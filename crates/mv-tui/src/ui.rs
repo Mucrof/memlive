@@ -1384,9 +1384,9 @@ fn made_by(app: &App, addr: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Seconds from where the timeline begins, as the timeline counts them.
 fn rel_secs(app: &App, ts: u64) -> f64 {
-    let start = app.view().event_log().front().map(|e| e.ts_ns).unwrap_or(ts);
-    ts.saturating_sub(start) as f64 / 1e9
+    app.timeline.rel(ts)
 }
 
 /// Columns of a thread's sparkline, and the recorded time each covers.
@@ -2308,10 +2308,12 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Enter (Mappings)", "show the selected mapping on the map"),
         Line::raw(""),
         section("Processes (start mviewer with -f to follow the child processes the program starts)"),
-        key("P", "show the next process; the bar above the header lists them (● live, ■ exited)"),
-        key("", "each child is collected as `mviewer attach` would, from when it is first seen, with its own"),
-        key("", "rewind buffer; a forked child opens on its parent's view (the copy-on-write view compares them)"),
-        key("", "`mviewer replay A.mvr B.mvr` shows several recordings the same way"),
+        key("P", "show the next process at the same moment; the bar above the header lists them (● live,"),
+        key("", "❚❚ at a moment of the past, ■ exited by then, ○ not started yet then)"),
+        key("", "one clock for all: times count from the first process's start, every timeline spans them all,"),
+        key("", "and pausing, moving in time or playing moves every process with the one shown"),
+        key("", "each child has its own rewind buffer; a forked child opens on its parent's view (the"),
+        key("", "copy-on-write view compares them); `mviewer replay A.mvr B.mvr` shows recordings the same way"),
         Line::raw(""),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", "switch tabs"),
@@ -2341,7 +2343,7 @@ pub(crate) fn time_state(app: &App) -> String {
     let at = app.timeline.rel(app.playhead());
     // How far the view is behind the present. The present keeps moving while
     // the view is paused, so this keeps growing, as it should.
-    let behind = (app.timeline.rel(app.present()) - at).max(0.0);
+    let behind = (app.timeline.rel(app.shared_present()) - at).max(0.0);
     // Held (`T`): nothing that counts on while the clock runs.
     if app.timeline_held() {
         let what = if matches!(app.mode, Mode::Frozen(_)) { "PAUSED" } else { "PAST" };

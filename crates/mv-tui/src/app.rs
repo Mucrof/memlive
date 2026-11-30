@@ -19,7 +19,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
-use crate::history::{Mark, Mode, RecordingInfo, Sample, Timeline, Watch, describe};
+use crate::history::{Mark, Mode, Moment, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::timeview::TimeView;
@@ -388,6 +388,10 @@ pub struct App {
     /// The present when the view stopped following it, where a held
     /// timeline ends.
     held_at: Option<u64>,
+    /// When several processes share one clock: the latest present among them,
+    /// where every one's timeline ends; zero otherwise. A child that exited, or
+    /// whose recording ends earlier, still draws the span of the others.
+    pub shared_end: u64,
     /// Samples of a replayed recording's model, for its curves, read in a
     /// thread of their own (see [`crate::history::sample_recording`]).
     samples: Option<Receiver<Sample>>,
@@ -551,6 +555,7 @@ impl App {
             time_view: None,
             hold_timeline: false,
             held_at: None,
+            shared_end: 0,
             samples: None,
             watch: None,
             prompt: None,
@@ -854,12 +859,65 @@ impl App {
         }
     }
 
+    /// The present of every process sharing this one's clock: the latest
+    /// of their presents (see [`App::shared_end`]), this one's alone
+    /// otherwise.
+    pub fn shared_present(&self) -> u64 {
+        self.present().max(self.shared_end)
+    }
+
     /// Where the timeline ends: the present, or while paused with the
     /// timeline held (`T`), the moment of pausing.
     pub fn timeline_end(&self) -> u64 {
         match self.held_at {
             Some(t) if self.timeline_held() => t,
-            _ => self.present(),
+            _ => self.shared_present(),
+        }
+    }
+
+    /// The moment shown, for the processes that share this one's clock to
+    /// follow (see [`App::follow_moment`]).
+    pub fn moment(&self) -> Moment {
+        match &self.mode {
+            Mode::Live => Moment::Live,
+            Mode::Frozen(_) => Moment::Paused,
+            Mode::History { .. } => Moment::At(self.playhead()),
+        }
+    }
+
+    /// Plays as `other` plays, when both show a moment of the past: `P`
+    /// during playback goes on playing the next process.
+    pub fn adopt_playback(&mut self, other: &App) {
+        if let (Mode::History { playing, speed }, Mode::History { playing: p, speed: s }) =
+            (&mut self.mode, &other.mode)
+        {
+            (*playing, *speed) = (*p, *s);
+        }
+    }
+
+    /// Shows `moment`, which the process shown chose: the present, a pause, or
+    /// a moment of the past, which this session's recording shows as it was
+    /// then. Nothing is said in the status line: it is the other session's.
+    pub fn follow_moment(&mut self, moment: Moment) {
+        match moment {
+            Moment::Live if !self.replay && !self.following() => {
+                self.mode = Mode::Live;
+                self.held_at = None;
+            }
+            Moment::Paused if self.following() => {
+                self.held_at = Some(self.shared_present());
+                self.mode = Mode::Frozen(Box::new(self.live.clone()));
+            }
+            // A session without a recording has no past to show.
+            Moment::At(t) if self.player.is_some() && self.enter_history() => {
+                if let Mode::History { playing, .. } = &mut self.mode {
+                    *playing = false;
+                }
+                if self.playhead() != t {
+                    self.seek(|p| p.seek_time(t));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -881,11 +939,12 @@ impl App {
         matches!(self.mode, Mode::Live)
     }
 
-    /// Time the view stands at.
+    /// Time the view stands at. Following the present, that is the present
+    /// of every process sharing the clock, also for one that has exited.
     pub fn playhead(&self) -> u64 {
         match &self.mode {
             Mode::History { .. } => self.player.as_ref().map_or(0, |p| p.playhead()),
-            Mode::Live => self.present(),
+            Mode::Live => self.shared_present(),
             Mode::Frozen(m) => m.last_ts_ns(),
         }
     }
@@ -1101,18 +1160,22 @@ impl App {
         if self.hex.as_ref().is_some_and(|h| player.model().capture_covering(h.cursor).is_none()) {
             self.hex = None;
         }
-        self.held_at = Some(self.present());
+        self.held_at = Some(self.shared_present());
         self.mode = Mode::History { playing: false, speed: 1.0 };
         true
     }
 
     fn go_live(&mut self) {
         if self.replay {
+            // The end of every recording sharing the clock: this one's
+            // final state once it ended.
+            let end = self.shared_end;
             self.seek(|p| {
-                let end = p.total_events();
-                p.seek_index(end)
+                let last = p.total_events();
+                p.seek_index(last)?;
+                if end > p.playhead() { p.seek_time(end) } else { Ok(()) }
             });
-            self.set_status("end of the recording");
+            self.set_status(if end > 0 { "end of the recordings" } else { "end of the recording" });
         } else {
             self.mode = Mode::Live;
             self.held_at = None;
@@ -1167,7 +1230,7 @@ impl App {
                 );
             }
             Mode::Live => {
-                self.held_at = Some(self.present());
+                self.held_at = Some(self.shared_present());
                 self.mode = Mode::Frozen(Box::new(self.live.clone()));
                 self.set_status(
                     "paused: display frozen, data still collected (no recording, so no rewind); T holds the timeline \
@@ -1289,7 +1352,7 @@ impl App {
             KeyCode::Char('c') if ctrl => return false,
             _ => {}
         }
-        let Some(start) = self.timeline.start else {
+        let Some(start) = self.timeline.first() else {
             self.set_status("nothing recorded yet");
             return true;
         };
@@ -1600,6 +1663,15 @@ impl App {
         });
         self.watch = watch;
         let at_end = player.position() >= player.total_events();
+        // Past the end of this recording, the others sharing its clock go
+        // on: the playhead goes on with them, over this one's final state.
+        if at_end && self.replay && hit.is_none() && player.playhead() < self.shared_end {
+            let t = target.min(self.shared_end);
+            if let Err(e) = player.seek_time(t) {
+                self.set_status(format!("reading the recording: {e:#}"));
+            }
+            return true;
+        }
         match result {
             Err(e) => self.set_status(format!("reading the recording: {e:#}")),
             Ok(_) if hit.is_some() => {
@@ -2293,6 +2365,10 @@ impl App {
         (self.grid.hilbert, self.grid.dense, self.grid.borders, self.grid.shading, self.grid.bars) =
             (g.hilbert, g.dense, g.borders, g.shading, g.bars);
         self.minimap = other.minimap;
+        // The processes share one clock: the full-screen timeline stays open on
+        // the same window of time.
+        self.hold_timeline = other.hold_timeline;
+        self.time_view = other.time_view.clone();
     }
 
     /// Starts this session's view as `other`'s: its look, and where it

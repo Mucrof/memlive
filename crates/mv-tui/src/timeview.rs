@@ -193,13 +193,22 @@ impl Curve {
 }
 
 /// The curves of the timeline over `cols`: RSS, the heap when it was
-/// traced, and the rate of events.
-fn curves(tl: &Timeline, cols: Columns) -> Vec<Curve> {
+/// traced, and the rate of events. Nothing is drawn in the columns after
+/// `until`, the session's own present: a process that ended before the
+/// others sharing its clock has no values there.
+fn curves(tl: &Timeline, cols: Columns, until: u64) -> Vec<Curve> {
+    // The first column that starts after `until`.
+    let after = (0..cols.n as u64)
+        .find(|&c| cols.from as u128 + cols.span as u128 * c as u128 / cols.n as u128 > until as u128)
+        .map_or(cols.n as usize, |c| c as usize);
     let spans = |series: &[Extremes]| -> Vec<Option<(f64, f64)>> {
-        tl.extremes(series, cols.from, cols.to(), cols.n as usize)
+        let mut v: Vec<Option<(f64, f64)>> = tl
+            .extremes(series, cols.from, cols.to(), cols.n as usize)
             .into_iter()
             .map(|e| e.map(|e| (e.min as f64, e.max as f64)))
-            .collect()
+            .collect();
+        v[after..].fill(None);
+        v
     };
     let mut curves = vec![Curve {
         name: "RSS",
@@ -223,7 +232,7 @@ fn curves(tl: &Timeline, cols: Columns) -> Vec<Curve> {
         about: "events a second, of every kind",
         color: Color::Magenta,
         unit: Unit::PerSecond,
-        cols: rates.into_iter().map(|r| Some((r, r))).collect(),
+        cols: rates.into_iter().enumerate().map(|(c, r)| (c < after).then_some((r, r))).collect(),
     });
     curves
 }
@@ -284,7 +293,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
         tl.rel(app.timeline_end()),
         recording_note(app),
     );
-    let Some(start) = tl.start else {
+    let Some(start) = tl.first() else {
         f.render_widget(Block::bordered().title(title).border_style(faint()), area);
         return;
     };
@@ -292,7 +301,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let width = area.width.saturating_sub(2 + NAME_W);
     // The present falls in the last column.
     let cols = Columns::new(start, present + 1, width);
-    let mut curves = curves(tl, cols);
+    let mut curves = curves(tl, cols, app.present());
     curves.truncate((area.height.saturating_sub(3) as usize).max(1));
     let block = Block::bordered().title(title).title_bottom(panel_legend(&curves, tl, cols)).border_style(faint());
     let inner = block.inner(area);
@@ -499,7 +508,7 @@ fn length(ns: u64) -> String {
 pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
     let view = app.time_view.clone().unwrap_or_default();
-    let Some(start) = tl.start else {
+    let Some(start) = tl.first() else {
         f.render_widget(Block::bordered().title(" timeline · nothing recorded yet ").border_style(faint()), area);
         return;
     };
@@ -524,7 +533,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().title(title).border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let curves = curves(tl, cols);
+    let curves = curves(tl, cols, app.present());
     // A line for the cursor, the marks, the axis and its labels; each
     // curve a band of a title and at least two rows.
     let bands = inner.height.saturating_sub(4);

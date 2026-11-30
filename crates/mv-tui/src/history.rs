@@ -28,6 +28,18 @@ pub enum Mode {
     History { playing: bool, speed: f64 },
 }
 
+/// What a process shows, for those sharing its clock to show the same: the
+/// process shown sets it, the others follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// The present.
+    Live,
+    /// The present when the user paused, in sessions without a recording.
+    Paused,
+    /// A moment of the recordings.
+    At(u64),
+}
+
 /// The recording being written, for the timeline title.
 #[derive(Clone, Debug)]
 pub struct RecordingInfo {
@@ -67,8 +79,15 @@ pub struct Timeline {
     pub marks: Vec<Mark>,
     /// Each exec of a new program: an epoch, with the program's name.
     pub execs: Vec<(u64, Arc<str>)>,
+    /// The first event, or the moment a forked child's session started
+    /// from its parent's model.
     pub start: Option<u64>,
     pub end: u64,
+    /// Where time is counted from when several processes share one clock: the
+    /// start of the first of them. A child that started later then draws its
+    /// timeline over the same span, and "+12.5s" is the same moment in every
+    /// process.
+    pub origin: Option<u64>,
 }
 
 impl Default for Timeline {
@@ -85,6 +104,7 @@ impl Default for Timeline {
             execs: Vec::new(),
             start: None,
             end: 0,
+            origin: None,
         }
     }
 }
@@ -383,9 +403,18 @@ impl Timeline {
             .collect()
     }
 
-    /// Seconds from the start of the session to `t`.
+    /// Where the timeline begins: the start of the session, or the earlier
+    /// moment the processes sharing its clock count from.
+    pub fn first(&self) -> Option<u64> {
+        match (self.origin, self.start) {
+            (Some(o), Some(s)) => Some(o.min(s)),
+            (o, s) => o.or(s),
+        }
+    }
+
+    /// Seconds from where the timeline begins to `t`.
     pub fn rel(&self, t: u64) -> f64 {
-        t.saturating_sub(self.start.unwrap_or(t)) as f64 / 1e9
+        t.saturating_sub(self.first().unwrap_or(t)) as f64 / 1e9
     }
 
     /// Marks and execs in time order, with what each is ("mark 2", "exec

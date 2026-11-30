@@ -44,8 +44,13 @@ pub fn run(app: App, rx: Receiver<Message>) -> Result<()> {
 /// stream, the first one shown. With `follow`, the child processes they
 /// report get sessions of their own.
 pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn Follow>) -> Result<()> {
+    run_with(Processes::new(sessions), follow)
+}
+
+/// Runs the interface on processes set up by the caller.
+pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, Processes::new(sessions), follow);
+    let result = event_loop(&mut terminal, procs, follow);
     ratatui::restore();
     result
 }

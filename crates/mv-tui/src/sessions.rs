@@ -5,6 +5,11 @@
 //! the interface and their recordings go on; what costs the program or mviewer
 //! extra work while it is shown (write heat, access heat, the copy-on-write
 //! scan) is collected only for the session shown.
+//!
+//! The processes share one clock: times count from the start of the first of
+//! them, every timeline spans them all, and the moment the process shown shows
+//! (the present, a pause, a moment of the past) is the one every process shows,
+//! so that `P` shows the next process at the same moment.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -18,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::App;
-use crate::history::Mode;
+use crate::history::{Mode, Moment};
 use crate::ui::{self, dim};
 
 /// A session: its interface and the stream it shows.
@@ -85,6 +90,14 @@ pub struct Process {
     exit_told: bool,
     /// When it was first seen to have ended (exited, or its stream gone).
     ended_at: Option<Instant>,
+    /// The moment it was last brought to, while the clock is shared.
+    synced: Option<Moment>,
+}
+
+impl Process {
+    fn new(app: App, rx: Receiver<Message>) -> Process {
+        Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None, synced: None }
+    }
 }
 
 /// The processes the interface shows, one at a time.
@@ -100,14 +113,15 @@ pub struct Processes {
     /// How long an ended process's session is kept before it can make room
     /// ([`KEEP_ENDED`]).
     pub keep_ended: Duration,
+    /// The processes share one clock (see the module's documentation).
+    /// Recordings made on different boots of a machine cannot: their
+    /// clocks have nothing in common.
+    pub shared_clock: bool,
 }
 
 impl Processes {
     pub fn new(sessions: Vec<Session>) -> Processes {
-        let list = sessions
-            .into_iter()
-            .map(|(app, rx)| Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None })
-            .collect();
+        let list = sessions.into_iter().map(|(app, rx)| Process::new(app, rx)).collect();
         let p = Processes {
             list,
             active: 0,
@@ -115,6 +129,7 @@ impl Processes {
             told_limit: false,
             told_follow: false,
             keep_ended: KEEP_ENDED,
+            shared_clock: true,
         };
         p.sync_focus();
         p
@@ -263,7 +278,7 @@ impl Processes {
                 } else {
                     format!("from {late:.2} s after it was reported")
                 };
-                self.list.push(Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None });
+                self.list.push(Process::new(app, rx));
                 self.sync_focus();
                 format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
             }
@@ -296,7 +311,34 @@ impl Processes {
         for (i, p) in self.list.iter_mut().enumerate() {
             dirty |= p.app.tick(elapsed) && i == self.active;
         }
+        if self.shared_clock && self.list.len() > 1 {
+            dirty |= self.share_clock();
+        }
         dirty
+    }
+
+    /// Gives every process the span of time they share, and brings those
+    /// not shown to the moment the one shown shows. True when one moved.
+    fn share_clock(&mut self) -> bool {
+        let origin = self.list.iter().filter_map(|p| p.app.timeline.start).min();
+        let end = self.list.iter().map(|p| p.app.present()).max().unwrap_or(0);
+        let moment = self.list[self.active].app.moment();
+        let mut moved = false;
+        for (i, p) in self.list.iter_mut().enumerate() {
+            p.app.timeline.origin = origin;
+            p.app.shared_end = end;
+            if i != self.active && p.synced != Some(moment) {
+                p.app.follow_moment(moment);
+                moved = true;
+            }
+            p.synced = Some(moment);
+        }
+        moved
+    }
+
+    /// The moment every process shows, while the clock is shared.
+    fn moment(&self) -> Option<Moment> {
+        (self.shared_clock && self.list.len() > 1).then(|| self.list[self.active].app.moment())
     }
 
     /// Shows the next process (`by` = 1) or the previous one (-1), the way
@@ -310,11 +352,27 @@ impl Processes {
             let (left, right) = self.list.split_at_mut(b);
             let (old, new) = if from < self.active { (&left[a], &mut right[0]) } else { (&right[0], &mut left[a]) };
             new.app.adopt_look(&old.app);
+            if self.shared_clock {
+                new.app.adopt_playback(&old.app);
+            }
         }
         self.sync_focus();
+        let moment = self.moment();
         let app = &mut self.list[self.active].app;
         let t = &app.target;
-        let text = format!("process {} ({}), {} of {}", t.pid, t.name, self.active + 1, n);
+        let mut text = format!("process {} ({}), {} of {}", t.pid, t.name, self.active + 1, n);
+        // The moment shown stays, unless the process had not started yet:
+        // every process then goes to its start.
+        if let (Some(Moment::At(at)), Some(start)) = (moment, app.timeline.start)
+            && at < start
+        {
+            text.push_str(&format!(
+                ": it started at +{:.1}s, after the moment shown (+{:.1}s), so every process now shows its start",
+                app.timeline.rel(start),
+                app.timeline.rel(at)
+            ));
+            app.follow_moment(Moment::At(start));
+        }
         app.set_status(text);
     }
 
@@ -365,8 +423,9 @@ impl Processes {
     /// highlighted. When they do not all fit, those nearest to the one
     /// shown are kept, and the others counted.
     fn bar_line(&self, width: usize) -> Line<'static> {
+        let moment = self.moment();
         let entries: Vec<Vec<Span<'static>>> =
-            self.list.iter().enumerate().map(|(i, p)| entry(p, i == self.active)).collect();
+            self.list.iter().enumerate().map(|(i, p)| entry(p, i == self.active, moment)).collect();
         let len = |e: &[Span]| e.iter().map(|s| s.width()).sum::<usize>();
         let head = Span::styled(" processes ", dim());
         let tail = Span::styled("  P next", dim());
@@ -405,15 +464,20 @@ impl Processes {
     }
 }
 
-/// A process's entry in the bar: its state, pid and name. A live session
-/// says whether the process runs now; a replay, whether it ran at the
-/// moment shown.
-fn entry(p: &Process, shown: bool) -> Vec<Span<'static>> {
+/// A process's entry in the bar: its state, pid and name. A session that
+/// follows the present says whether the process runs now; one that shows
+/// a moment of the past, whether it ran then, or had not started yet
+/// (`moment`, when the clock is shared).
+fn entry(p: &Process, shown: bool, moment: Option<Moment>) -> Vec<Span<'static>> {
     let app = &p.app;
-    let model = if app.replay { app.view() } else { app.live() };
-    let (glyph, color) = if model.exited().is_some() {
+    let model = if app.following() { app.live() } else { app.view() };
+    let not_yet = matches!(moment, Some(Moment::At(t)) if app.timeline.start.is_some_and(|s| t < s));
+    let (glyph, color) = if not_yet {
+        ("○", Color::DarkGray)
+    } else if model.exited().is_some() {
         ("■", Color::Red)
-    } else if p.ended {
+    } else if p.ended && !app.replay {
+        // Nothing more will come (a replay has no stream to end).
         ("■", Color::DarkGray)
     } else {
         match app.mode {

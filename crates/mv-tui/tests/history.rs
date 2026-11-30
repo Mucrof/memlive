@@ -174,7 +174,11 @@ fn playhead_column(panel: &str) -> Option<usize> {
 
 /// A live session fed with the ten-second session, through a live recording.
 fn live_app() -> (App, Writer, std::path::PathBuf) {
-    let path = temp(&format!("live-app-{:?}", std::thread::current().id()));
+    live_app_named("first")
+}
+
+fn live_app_named(name: &str) -> (App, Writer, std::path::PathBuf) {
+    let path = temp(&format!("live-app-{name}-{:?}", std::thread::current().id()));
     let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
     let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
     let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
@@ -384,4 +388,118 @@ fn enter_in_the_full_screen_timeline_shows_the_moment_of_its_cursor() {
     app.handle_key(key('t'));
     assert!(app.time_view.is_none());
     std::fs::remove_file(&path).unwrap();
+}
+
+/// A child's four seconds, from second 4 to 7 of its parent's session: a
+/// mapping a second, at addresses of its own.
+fn child_session() -> Vec<Event> {
+    (0..4u64)
+        .map(|i| {
+            let start = 0x900000 + 0x10000 * i;
+            Event::new(4 * SEC + i * SEC, Source::ProcPoll, Body::map(vma(start, start + 0x8000)))
+        })
+        .collect()
+}
+
+fn replayed(path: &std::path::Path, pid: u32) -> (App, mpsc::Receiver<Message>) {
+    let target = TargetSummary { pid, name: format!("p{pid}"), ..TargetSummary::default() };
+    let app = App::new(target).replaying(Player::new(Reader::open(path).unwrap()));
+    (app, mpsc::channel().1)
+}
+
+/// Several recordings replayed on one clock: their times count from the first
+/// one's start, the moment the process shown shows is the one every process
+/// shows, `P` keeps it, and playback goes on past the end of a shorter
+/// recording.
+#[test]
+fn recordings_replayed_together_share_one_clock() {
+    let (parent, child) = (temp("shared-parent"), temp("shared-child"));
+    record(&parent, &session());
+    record(&child, &child_session());
+    let mut procs = mv_tui::Processes::new(vec![replayed(&parent, 10), replayed(&child, 11)]);
+    procs.tick(Duration::ZERO);
+    let c = &procs.list[1].app;
+    assert_eq!(c.timeline.first(), Some(SEC), "the child's timeline begins where the parent's does");
+    assert_eq!(c.timeline.rel(4 * SEC), 3.0, "and counts from there");
+    assert_eq!(c.shared_end, 10 * SEC, "and ends with the parent's");
+    // Both start at their ends; the parent goes back to its start, and the
+    // child, which did not exist then, shows nothing yet.
+    procs.handle_key(key('^'));
+    procs.tick(Duration::ZERO);
+    assert_eq!(procs.list[1].app.view().vma_count(), 0);
+    assert_eq!(procs.list[1].app.playhead(), SEC);
+    // Playing the parent moves the child: at second 6 it has three mappings.
+    procs.handle_key(key(' '));
+    for _ in 0..50 {
+        procs.tick(Duration::from_millis(100));
+    }
+    procs.handle_key(key(' '));
+    procs.tick(Duration::ZERO);
+    let t = procs.list[0].app.playhead();
+    assert_eq!(t, 6 * SEC);
+    assert_eq!(procs.list[1].app.playhead(), t);
+    assert_eq!(procs.list[1].app.view().vma_count(), 3);
+    // P shows the child at that same moment, and the parent stays there.
+    procs.handle_key(key('P'));
+    procs.tick(Duration::ZERO);
+    assert_eq!((procs.active, procs.shown().playhead()), (1, t));
+    assert_eq!(procs.list[0].app.playhead(), t);
+    // The child's recording ends at second 7; playing it goes on to the
+    // parent's end, over the child's final state. P while playing goes on
+    // playing the other process.
+    procs.handle_key(key(' '));
+    for i in 0..60 {
+        procs.tick(Duration::from_millis(100));
+        if i == 10 || i == 20 {
+            procs.handle_key(key('P'));
+            assert!(matches!(procs.shown().mode, Mode::History { playing: true, .. }), "still playing");
+        }
+    }
+    assert_eq!(procs.shown().playhead(), 10 * SEC);
+    assert_eq!(procs.shown().view().vma_count(), 4);
+    assert_eq!(procs.list[0].app.view().vma_count(), 9, "the parent's final state");
+    // Back at the parent's start, P to the child moves every process to
+    // the child's start, since it had not started yet.
+    procs.handle_key(key('P'));
+    procs.handle_key(key('^'));
+    procs.tick(Duration::ZERO);
+    procs.handle_key(key('P'));
+    procs.tick(Duration::ZERO);
+    assert_eq!(procs.shown().playhead(), 4 * SEC);
+    assert_eq!(procs.list[0].app.playhead(), 4 * SEC);
+    assert!(procs.shown().status().unwrap_or_default().contains("it started at +3.0s"));
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::remove_file(&child).unwrap();
+}
+
+/// Live sessions of a program and its child pause together: pausing the
+/// one shown shows the other at the same moment of its rewind buffer, and
+/// returning to the present returns both.
+#[test]
+fn live_processes_pause_together() {
+    let (mut a, mut wa, pa) = live_app();
+    let (mut b, mut wb, pb) = live_app_named("second");
+    for e in session() {
+        feed(&mut a, &mut wa, e);
+    }
+    for e in child_session() {
+        feed(&mut b, &mut wb, e);
+    }
+    let mut procs = mv_tui::Processes::new(vec![(a, mpsc::channel().1), (b, mpsc::channel().1)]);
+    procs.tick(Duration::ZERO);
+    procs.handle_key(key(' '));
+    for _ in 0..3 {
+        procs.handle_key(key('<'));
+    }
+    procs.tick(Duration::ZERO);
+    let t = procs.list[0].app.playhead();
+    assert!(!procs.list[1].app.following(), "the child paused with the parent");
+    assert_eq!(procs.list[1].app.playhead(), t);
+    procs.handle_key(key('$'));
+    procs.tick(Duration::ZERO);
+    assert!(procs.list[1].app.following(), "and returned to the present with it");
+    wa.finish().unwrap();
+    wb.finish().unwrap();
+    std::fs::remove_file(&pa).unwrap();
+    std::fs::remove_file(&pb).unwrap();
 }

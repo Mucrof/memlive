@@ -1554,13 +1554,16 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
 }
 
 /// Replays recordings, each shown as a process of its own (`P` switches):
-/// a program's and those of the children it was followed with.
+/// a program's and those of the children it was followed with, on one
+/// clock when they were made on the same boot of the machine.
 fn replay(files: &[PathBuf]) -> Result<()> {
     let mut sessions = Vec::new();
+    let mut boots = Vec::new();
     for file in files {
         let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
         let recovered = reader.was_recovered();
         let h = reader.header().clone();
+        boots.push(boot_time_ns(&h));
         let target = TargetSummary {
             pid: h.target_pid,
             name: h.target_name.clone(),
@@ -1584,7 +1587,38 @@ fn replay(files: &[PathBuf]) -> Result<()> {
         let (_, rx) = mpsc::channel::<Message>();
         sessions.push((app, rx));
     }
-    mv_tui::run_processes(sessions, None)
+    let n = sessions.len();
+    let mut procs = mv_tui::Processes::new(sessions);
+    procs.shared_clock = same_boot(&boots);
+    if n > 1 {
+        let text = if procs.shared_clock {
+            format!("{n} recordings on one clock: P shows the next at the same moment, and time moves for all")
+        } else {
+            format!(
+                "{n} recordings made on different boots of the machine: their clocks have nothing in common, so each \
+                 keeps a timeline of its own (P switches)"
+            )
+        };
+        procs.shown().set_status(text);
+    }
+    mv_tui::run_with(procs, None)
+}
+
+/// When the machine that made a recording booted, in nanoseconds since
+/// 1970: the wall-clock time at its start less the monotonic clock's,
+/// which counts from the boot. Event times are monotonic, so they compare
+/// only between recordings of one boot.
+fn boot_time_ns(h: &Header) -> i128 {
+    h.created_unix_ms as i128 * 1_000_000 - h.monotonic_at_creation_ns as i128
+}
+
+/// Whether recordings were all made on one boot. The two clocks were read
+/// one after the other, and the wall clock can be stepped by a few seconds
+/// while the machine runs; another boot is at least the minute a reboot
+/// takes away.
+fn same_boot(boots: &[i128]) -> bool {
+    const SLACK_NS: i128 = 5_000_000_000;
+    boots.iter().all(|b| (b - boots[0]).abs() <= SLACK_NS)
 }
 
 /// The preload agent's part of `mviewer doctor`: whether it is built in, and
