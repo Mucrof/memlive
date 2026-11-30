@@ -594,17 +594,25 @@ pub fn to_color(rgb: (u8, u8, u8), truecolor: bool) -> Color {
 /// The terminal colors of the shades of `rgb` for all, some and no pages
 /// in RAM. Without 24-bit color, three entries of the 256-color palette,
 /// each darker than the one before: the palette's few dark colors would
-/// otherwise round two shades of some colors to the same entry.
+/// otherwise round two shades of some colors to the same entry. Finding
+/// them takes about 25 µs per color, so they are kept for the session.
 pub fn shade_colors(rgb: (u8, u8, u8), truecolor: bool) -> [Color; 3] {
     let shades = InRam::STEPS.map(|s| s.apply(rgb));
     if truecolor {
         return shades.map(|(r, g, b)| Color::Rgb(r, g, b));
     }
-    let mut below = f64::INFINITY;
-    shades.map(|shade| {
-        let i = nearest_entry(shade, below).unwrap_or_else(|| nearest_indexed(shade));
-        below = indexed_oklab()[i as usize - 16][0] - 0.005;
-        Color::Indexed(i)
+    thread_local! {
+        static INDEXED: std::cell::RefCell<HashMap<(u8, u8, u8), [Color; 3]>> = Default::default();
+    }
+    INDEXED.with(|known| {
+        *known.borrow_mut().entry(rgb).or_insert_with(|| {
+            let mut below = f64::INFINITY;
+            shades.map(|shade| {
+                let i = nearest_entry(shade, below).unwrap_or_else(|| nearest_indexed(shade));
+                below = indexed_oklab()[i as usize - 16][0] - 0.005;
+                Color::Indexed(i)
+            })
+        })
     })
 }
 
