@@ -620,7 +620,12 @@ impl Writer {
         let event = match &event.body {
             Body::Contents(capture) if !capture.bytes.is_empty() => {
                 self.flush_events()?;
-                let first_index = self.written_events;
+                // At the snapshots level no event is written, and positions
+                // are those of the model, as its keyframes give them.
+                let first_index = match self.cfg.snapshots_every {
+                    Some(_) => self.model.events_applied(),
+                    None => self.written_events,
+                };
                 self.send(Job::Contents { capture: capture.clone(), ts: event.ts_ns, first_index })?;
                 self.captures.0 += 1;
                 self.captures.1 += capture.bytes.len() as u64;
