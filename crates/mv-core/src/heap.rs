@@ -391,6 +391,9 @@ struct Page {
     large: u8,
     /// [`Heap::free_pages`] holds the whole page.
     whole_free: bool,
+    /// The page's place in its group of 64 ([`PageMap`]): the page number
+    /// modulo 64. It fits in what would be padding.
+    slot: u8,
 }
 
 /// A page as recordings store it: its blocks as a list, its free ranges,
@@ -465,7 +468,163 @@ impl<'de> Deserialize<'de> for Page {
                 Blocks::Many(Box::new(ManyBlocks { list, bytes: r.bytes, top: (r.top_stack, r.top_tid, r.top_bytes) }))
             }
         };
-        Ok(Page { blocks, free: r.free.into_iter().collect(), large: r.large, whole_free: r.whole_free })
+        Ok(Page { blocks, free: r.free.into_iter().collect(), large: r.large, whole_free: r.whole_free, slot: 0 })
+    }
+}
+
+/// The page records, by page number: groups of 64 consecutive pages, each
+/// a mask of the pages that have a record and their records in a list, in
+/// order. A heap with a block every page or so has a record for most pages
+/// of a group, and pays for the records themselves and little else, where
+/// an ordered map of records, filled in address order, kept its nodes half
+/// empty: 123 bytes per such block against 64 now. Recordings store it as
+/// the ordered map it was.
+#[derive(Clone, Debug, Default)]
+struct PageMap {
+    groups: BTreeMap<u64, PageGroup>,
+    len: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PageGroup {
+    mask: u64,
+    /// One per bit of `mask`, in order; each knows its bit (`Page::slot`).
+    pages: Vec<Page>,
+}
+
+impl PageGroup {
+    /// Where the record of page `slot` is, or would go, in `pages`.
+    fn index(&self, slot: u64) -> usize {
+        (self.mask & ((1u64 << slot) - 1)).count_ones() as usize
+    }
+
+    fn has(&self, slot: u64) -> bool {
+        self.mask & (1 << slot) != 0
+    }
+}
+
+/// The pages `range` takes, as inclusive bounds; None if it takes none.
+fn page_bounds(range: impl std::ops::RangeBounds<u64>) -> Option<(u64, u64)> {
+    use std::ops::Bound::*;
+    let lo = match range.start_bound() {
+        Included(&a) => a,
+        Excluded(&a) => a.checked_add(1)?,
+        Unbounded => 0,
+    };
+    let hi = match range.end_bound() {
+        Included(&b) => b,
+        Excluded(&b) => b.checked_sub(1)?,
+        Unbounded => u64::MAX,
+    };
+    (lo <= hi).then_some((lo, hi))
+}
+
+impl PageMap {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, p: &u64) -> Option<&Page> {
+        let g = self.groups.get(&(p / 64))?;
+        let slot = p % 64;
+        g.has(slot).then(|| &g.pages[g.index(slot)])
+    }
+
+    fn get_mut(&mut self, p: &u64) -> Option<&mut Page> {
+        let g = self.groups.get_mut(&(p / 64))?;
+        let slot = p % 64;
+        if !g.has(slot) {
+            return None;
+        }
+        let i = g.index(slot);
+        Some(&mut g.pages[i])
+    }
+
+    /// The record of page `p`, made by `make` if it has none.
+    fn get_or_insert_with(&mut self, p: u64, make: impl FnOnce() -> Page) -> &mut Page {
+        let g = self.groups.entry(p / 64).or_default();
+        let slot = p % 64;
+        let i = g.index(slot);
+        if !g.has(slot) {
+            let mut page = make();
+            page.slot = slot as u8;
+            g.pages.insert(i, page);
+            g.mask |= 1 << slot;
+            self.len += 1;
+        }
+        &mut g.pages[i]
+    }
+
+    fn remove(&mut self, p: &u64) -> Option<Page> {
+        let g = self.groups.get_mut(&(p / 64))?;
+        let slot = p % 64;
+        if !g.has(slot) {
+            return None;
+        }
+        let i = g.index(slot);
+        let page = g.pages.remove(i);
+        g.mask &= !(1 << slot);
+        if g.mask == 0 {
+            self.groups.remove(&(p / 64));
+        }
+        self.len -= 1;
+        Some(page)
+    }
+
+    /// The records of the pages in `range`, in order, with their numbers.
+    fn range(&self, range: impl std::ops::RangeBounds<u64>) -> impl DoubleEndedIterator<Item = (u64, &Page)> {
+        let bounds = page_bounds(range);
+        let (lo, hi) = bounds.unwrap_or((1, 0));
+        let groups = bounds.map(|_| self.groups.range(lo / 64..=hi / 64));
+        groups
+            .into_iter()
+            .flatten()
+            .flat_map(|(g, group)| group.pages.iter().map(move |p| (g * 64 + p.slot as u64, p)))
+            .filter(move |(p, _)| (lo..=hi).contains(p))
+    }
+
+    fn range_mut(&mut self, range: impl std::ops::RangeBounds<u64>) -> impl Iterator<Item = (u64, &mut Page)> {
+        let bounds = page_bounds(range);
+        let (lo, hi) = bounds.unwrap_or((1, 0));
+        let groups = bounds.map(|_| self.groups.range_mut(lo / 64..=hi / 64));
+        groups
+            .into_iter()
+            .flatten()
+            .flat_map(|(g, group)| {
+                let g = *g;
+                group.pages.iter_mut().map(move |p| (g * 64 + p.slot as u64, p))
+            })
+            .filter(move |(p, _)| (lo..=hi).contains(p))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Page> {
+        self.groups.values().flat_map(|g| g.pages.iter())
+    }
+}
+
+impl Serialize for PageMap {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.len()))?;
+        for (p, page) in self.range(..) {
+            map.serialize_entry(&p, page)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PageMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PageMap, D::Error> {
+        let pages = BTreeMap::<u64, Page>::deserialize(d)?;
+        let mut map = PageMap::default();
+        for (p, page) in pages {
+            *map.get_or_insert_with(p, Page::default) = Page { slot: (p % 64) as u8, ..page };
+        }
+        Ok(map)
     }
 }
 
@@ -667,7 +826,7 @@ struct RecentFree {
 pub struct Heap {
     /// The live blocks within a page and the memory known to be free, page
     /// by page.
-    pages: BTreeMap<u64, Page>,
+    pages: PageMap,
     /// Live blocks that cross from one page into another, by address.
     large: BTreeMap<u64, Allocation>,
     /// Pages known to be free from end to end, which have no record in
@@ -932,7 +1091,7 @@ impl Heap {
     pub fn largest_block(&self, start: u64, end: u64) -> Option<(u64, Allocation)> {
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             let mut best: Option<(u64, &Page)> = None;
-            for (&p, page) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
+            for (p, page) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
                 if page.blocks.top().2 > best.map_or(0, |(_, b)| b.blocks.top().2) {
                     best = Some((p, page));
                 }
@@ -985,7 +1144,7 @@ impl Heap {
             .pages
             .range(start / PAGE_SIZE..=(end - 1) / PAGE_SIZE)
             .filter(|(_, p)| !p.free.is_empty())
-            .map(|(&p, page)| {
+            .map(|(p, page)| {
                 let base = p * PAGE_SIZE;
                 let lo = (start.max(base) - base) as u16;
                 let hi = (end.min(base + PAGE_SIZE) - base) as u16;
@@ -1010,7 +1169,7 @@ impl Heap {
         }
         self.free_pages.insert(first_whole * PAGE_SIZE, end_whole * PAGE_SIZE);
         let mut emptied = Vec::new();
-        for (&p, page) in self.pages.range_mut(first_whole..end_whole) {
+        for (p, page) in self.pages.range_mut(first_whole..end_whole) {
             page.whole_free = true;
             page.free.clear();
             if page.is_empty() {
@@ -1030,7 +1189,7 @@ impl Heap {
 
     /// `[lo, hi)` of page `p` is known to be free.
     fn insert_free_in_page(&mut self, p: u64, lo: u16, hi: u16) {
-        let page = self.pages.entry(p).or_insert_with(|| Page::fresh(&self.large, &self.free_pages, p));
+        let page = self.pages.get_or_insert_with(p, || Page::fresh(&self.large, &self.free_pages, p));
         if !page.whole_free {
             page.insert_free(lo, hi);
         }
@@ -1066,7 +1225,7 @@ impl Heap {
             }
         }
         let mut emptied = Vec::new();
-        for (&p, page) in self.pages.range_mut(first..=last) {
+        for (p, page) in self.pages.range_mut(first..=last) {
             if page.free.is_empty() {
                 continue;
             }
@@ -1100,7 +1259,7 @@ impl Heap {
         let end = addr + al.size.max(1);
         let (first, last) = (addr / PAGE_SIZE, (end - 1) / PAGE_SIZE);
         if first == last {
-            let page = self.pages.entry(first).or_insert_with(|| Page::fresh(&self.large, &self.free_pages, first));
+            let page = self.pages.get_or_insert_with(first, || Page::fresh(&self.large, &self.free_pages, first));
             let i = page.blocks.as_slice().partition_point(|(a, _)| *a < addr);
             page.blocks.insert(i, (addr, al));
         } else {
@@ -1203,7 +1362,7 @@ impl Heap {
         if end > base + PAGE_SIZE {
             return false;
         }
-        let page = self.pages.entry(p).or_insert_with(|| Page::fresh(&self.large, &self.free_pages, p));
+        let page = self.pages.get_or_insert_with(p, || Page::fresh(&self.large, &self.free_pages, p));
         // Blocks do not overlap, so the last one starting before `end` is
         // the only one that may reach `addr`, among the page's own blocks and
         // among the large ones.
