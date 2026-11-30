@@ -67,6 +67,10 @@ pub struct Sequencer {
     arrivals: u64,
     /// Timestamp of the latest released event.
     released_up_to: u64,
+    /// Whether an event that is not a removal was released at
+    /// `released_up_to`: a removal at that time, which should have gone
+    /// first, arrives too late.
+    released_other_at_last: bool,
     stragglers: u64,
 }
 
@@ -81,6 +85,7 @@ impl Sequencer {
             held: 0,
             arrivals: 0,
             released_up_to: 0,
+            released_other_at_last: false,
             stragglers: 0,
         }
     }
@@ -88,7 +93,8 @@ impl Sequencer {
     /// Takes an event that arrives at `now_ns`. A straggler is returned at
     /// once; anything else is held until [`Sequencer::release`] lets it go.
     pub fn push(&mut self, event: Event, now_ns: u64) -> Option<Event> {
-        if event.ts_ns < self.released_up_to {
+        let late_removal = event.ts_ns == self.released_up_to && self.released_other_at_last && event.body.is_removal();
+        if event.ts_ns < self.released_up_to || late_removal {
             self.stragglers += 1;
             return Some(event);
         }
@@ -156,7 +162,12 @@ impl Sequencer {
                 }
             }
         }
-        self.released_up_to = self.released_up_to.max(h.event.ts_ns);
+        if h.event.ts_ns > self.released_up_to {
+            (self.released_up_to, self.released_other_at_last) = (h.event.ts_ns, false);
+        }
+        if h.event.ts_ns == self.released_up_to && !h.event.body.is_removal() {
+            self.released_other_at_last = true;
+        }
         out.push(h.event);
     }
 
@@ -194,6 +205,19 @@ mod tests {
         assert_eq!(times(&out), vec![300], "only what is a window old");
         s.release(600, &mut out);
         assert_eq!(times(&out), vec![300, 350, 400, 500]);
+    }
+
+    #[test]
+    fn a_removal_at_the_time_of_a_released_creation_is_a_straggler() {
+        let mut s = Sequencer::new(10);
+        let mut out = Vec::new();
+        assert!(s.push(mark(100), 0).is_none());
+        s.release(1000, &mut out);
+        let removal = Event::new(100, Source::Ebpf, Body::unmap(0x1000, 0x1000));
+        assert!(s.push(removal, 1000).is_some(), "it should have gone before the mark");
+        assert_eq!(s.stragglers(), 1);
+        // Another event at that time that is not a removal is in order.
+        assert!(s.push(mark(100), 1000).is_none());
     }
 
     #[test]
