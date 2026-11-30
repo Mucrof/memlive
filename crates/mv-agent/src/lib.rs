@@ -33,7 +33,7 @@
 #![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
 
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
@@ -706,5 +706,65 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
         rec.h.ts_ns = at;
         rec.h.len = RECORD_HEADER_BYTES as u16;
         call.finish(&mut rec, at, after, 1);
+    })
+}
+
+// ----- the annotation API ---------------------------------------
+
+/// Longest pool name or mark label recorded.
+const MAX_TEXT: usize = 64;
+
+/// A program built with `include/mviewer.h` reports blocks of its own
+/// pools, and moments, through these functions. It declares them as weak
+/// references, which the dynamic loader binds to the agent when the agent
+/// is preloaded and leaves null otherwise: without mviewer the program runs
+/// unchanged, at the cost of a test of a null pointer per call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mviewer_pool_alloc(pool: *const c_char, ptr: *const c_void, size: usize) {
+    let fp = frame_pointer();
+    annotate(fp, kind::POOL_ALLOC, pool, [ptr as u64, size as u64, 0], true);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mviewer_pool_free(pool: *const c_char, ptr: *const c_void) {
+    let fp = frame_pointer();
+    annotate(fp, kind::POOL_FREE, pool, [ptr as u64, 0, 0], false);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mviewer_mark(label: *const c_char) {
+    let fp = frame_pointer();
+    annotate(fp, kind::MARK, label, [0; 3], false);
+}
+
+/// Records an annotation: its arguments, the stack if `stack`, and `text`
+/// (a pool's name, a mark's label; at most [`MAX_TEXT`] bytes) after the
+/// frames.
+#[inline(always)]
+unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack: bool) {
+    if !active() {
+        return;
+    }
+    THREAD.with(|t| {
+        // Called from a signal handler inside the agent: left out.
+        let Some(call) = begin(t) else { return };
+        know_thread(t);
+        let ts = now();
+        let mut rec = new_record(k, 0, args);
+        rec.h.entry_ns = ts;
+        rec.h.ts_ns = ts;
+        let max = (MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize).min(MAX_FRAMES - MAX_TEXT / 8);
+        rec.h.nframes = if stack && max > 0 { walk(fp, t.stack_top.get(), &mut rec.frames, max) } else { 0 };
+        let mut n = 0;
+        if !text.is_null() {
+            while n < MAX_TEXT && *text.add(n) != 0 {
+                n += 1;
+            }
+        }
+        let at = rec.h.nframes as usize;
+        core::ptr::copy_nonoverlapping(text as *const u8, rec.frames.as_mut_ptr().add(at) as *mut u8, n);
+        rec.h.payload = n as u32;
+        rec.h.len = (RECORD_HEADER_BYTES + at * 8 + n.next_multiple_of(8)) as u16;
+        call.finish(&mut rec, ts, ts, 1);
     })
 }

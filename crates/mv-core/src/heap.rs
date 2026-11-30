@@ -99,6 +99,16 @@ pub fn is_allocator_frame(name: &str) -> bool {
     ALLOCATOR_FRAMES.iter().any(|p| name.starts_with(p))
 }
 
+/// A block of one of the program's own pools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolBlock {
+    pub pool: Arc<str>,
+    pub size: u64,
+    pub born_ns: u64,
+    pub tid: u32,
+    pub stack: StackId,
+}
+
 /// Live and total figures for one allocation stack or thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tally {
@@ -207,6 +217,11 @@ pub struct Heap {
     /// Free chunks of the latest heap walks that nothing has been allocated
     /// in since, by the address of their block: `(end, state)`.
     walked_free: BTreeMap<u64, (u64, ChunkState)>,
+    /// Blocks of the program's own pools, reported through the annotation
+    /// API. They usually lie inside blocks from malloc, so they are kept
+    /// apart from those, with figures per pool.
+    pool_blocks: BTreeMap<u64, PoolBlock>,
+    pools: HashMap<Arc<str>, Tally>,
     /// The latest heap walk.
     pub last_walk: Option<WalkSummary>,
 }
@@ -538,6 +553,51 @@ impl Heap {
         self.known_free.remove(start, end);
         self.fresh.remove(start, end);
         self.forget_walked_free(start, end);
+        let pooled: Vec<u64> = self.pool_blocks_in(start, end).map(|(a, _)| a).collect();
+        for a in pooled {
+            self.take_pool_block(a);
+        }
+    }
+
+    /// The program allocated `[addr, addr + size)` from its pool `pool` at
+    /// `ts`. A block of the same pool there before was freed without the
+    /// program saying so: it is replaced.
+    pub fn pool_alloc(&mut self, pool: Arc<str>, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) {
+        let end = addr + size.max(1);
+        let stale: Vec<u64> = self.pool_blocks_in(addr, end).filter(|(_, b)| b.pool == pool).map(|(a, _)| a).collect();
+        for a in stale {
+            self.take_pool_block(a);
+        }
+        self.pools.entry(pool.clone()).or_default().add(size);
+        self.pool_blocks.insert(addr, PoolBlock { pool, size, born_ns: ts, tid, stack });
+    }
+
+    /// The program freed its pool block at `addr`.
+    pub fn pool_free(&mut self, pool: &str, addr: u64) {
+        if self.pool_blocks.get(&addr).is_some_and(|b| &*b.pool == pool) {
+            self.take_pool_block(addr);
+        }
+    }
+
+    fn take_pool_block(&mut self, addr: u64) {
+        if let Some(b) = self.pool_blocks.remove(&addr) {
+            self.pools.entry(b.pool).or_default().remove(b.size);
+        }
+    }
+
+    /// Pool blocks that intersect `[start, end)`, in address order.
+    pub fn pool_blocks_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &PoolBlock)> {
+        // Pool blocks may overlap (pools inside pools), so the one starting
+        // last before `start` is not the only candidate: look back a bit.
+        let before = self.pool_blocks.range(..start).rev().take(8).filter(move |(a, b)| **a + b.size.max(1) > start);
+        let mut v: Vec<(u64, &PoolBlock)> = before.map(|(a, b)| (*a, b)).collect();
+        v.reverse();
+        v.into_iter().chain(self.pool_blocks.range(start..end.max(start)).map(|(a, b)| (*a, b)))
+    }
+
+    /// Live and total figures per pool.
+    pub fn pools(&self) -> &HashMap<Arc<str>, Tally> {
+        &self.pools
     }
 
     /// The state the latest walk found the free chunk containing `addr`

@@ -41,7 +41,8 @@ pub fn touches(e: &Event, start: u64, end: u64) -> bool {
             e.body.ranges().into_iter().any(|(s, e)| hit(s, e))
         }
         Body::ThreadStack { start: s, end: e, .. } => hit(*s, *e),
-        Body::Alloc { addr, size, .. } => *addr != 0 && hit(*addr, addr + size),
+        Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => *addr != 0 && hit(*addr, addr + size),
+        Body::PoolFree { addr, .. } => hit(*addr, addr + 1),
         Body::Free { addr, size } => *addr != 0 && hit(*addr, addr + size.unwrap_or(1)),
         // The old block's size is not in the event: its first byte stands
         // for it.

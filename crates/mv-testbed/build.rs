@@ -35,4 +35,17 @@ fn main() {
         println!("cargo::rustc-env=MV_POINTERS={}", out.display());
         println!("cargo::rustc-cfg=pointers_program");
     }
+    println!("cargo::rerun-if-changed=../../include");
+    println!("cargo::rustc-check-cfg=cfg(pools_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pools");
+    let status = Command::new("gcc")
+        .args(["-O2", "-fno-omit-frame-pointer", "-I../../include"])
+        .arg("cpp/pools.c")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_POOLS={}", out.display());
+        println!("cargo::rustc-cfg=pools_program");
+    }
 }

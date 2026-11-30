@@ -46,6 +46,15 @@ pub mod kind {
     /// pointer, the 8 bytes before it (glibc's chunk header, which holds the
     /// chunk size), and the size given to free_sized (0 if none).
     pub const FREE: u32 = 21;
+    /// Annotation API (preload agent only): a program allocated a block of
+    /// its own pool. Args are the block and its size; the pool's name
+    /// follows the frames (see `agent::RecordHeader::payload`).
+    pub const POOL_ALLOC: u32 = 22;
+    /// A program freed a block of its own pool: arg is the block, the
+    /// pool's name follows the frames.
+    pub const POOL_FREE: u32 = 23;
+    /// A program marked a moment: its label follows the (absent) frames.
+    pub const MARK: u32 = 24;
 }
 
 /// Allocation functions, in [`AllocRecord::func`].
@@ -363,7 +372,9 @@ pub mod agent {
         pub args: [u64; 3],
         pub ret: u64,
         pub nframes: u32,
-        pub _pad: u32,
+        /// Bytes of text (a pool's name, a mark's label) after the frames,
+        /// padded to a multiple of 8 in the record.
+        pub payload: u32,
     }
 
     pub const RECORD_HEADER_BYTES: usize = core::mem::size_of::<RecordHeader>();

@@ -418,7 +418,10 @@ impl Reader {
             let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
             let len = h.len as usize;
             let frames = h.nframes as usize;
-            if len != RECORD_HEADER_BYTES + frames * 8 || frames > MAX_FRAMES || tail + len as u64 > head {
+            // Annotations carry text after their frames.
+            let text = h.payload as usize;
+            let body = frames * 8 + text.next_multiple_of(8);
+            if len != RECORD_HEADER_BYTES + body || body > MAX_FRAMES * 8 || tail + len as u64 > head {
                 // Cannot happen with a well-behaved program; if it scribbled
                 // over the ring, skip what is there rather than misread it.
                 r.lost.fetch_add(1, Ordering::Relaxed);
@@ -431,7 +434,9 @@ impl Reader {
                 let at = RECORD_HEADER_BYTES + k * 8;
                 *f = u64::from_ne_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
             }
-            self.translate(&h, &stack[..frames], batch);
+            let at = RECORD_HEADER_BYTES + frames * 8;
+            let text = String::from_utf8_lossy(&raw[at..at + text]).into_owned();
+            self.translate(&h, &stack[..frames], &text, batch);
             tail += len as u64;
             records += 1;
         }
@@ -439,7 +444,7 @@ impl Reader {
         records
     }
 
-    fn translate(&mut self, h: &RecordHeader, frames: &[u64], batch: &mut Vec<Event>) {
+    fn translate(&mut self, h: &RecordHeader, frames: &[u64], text: &str, batch: &mut Vec<Event>) {
         match h.kind as u32 {
             kind::ALLOC => self.translator.translate_alloc_parts(
                 h.func as u32,
@@ -454,6 +459,20 @@ impl Reader {
             kind::FREE => {
                 let body = Body::Free { addr: h.args[0], size: glibc_usable_size(h.args[1]) };
                 batch.push(Event { ts_ns: h.entry_ns, tid: h.tid, src: Source::Agent, body });
+            }
+            // The annotation API.
+            kind::POOL_ALLOC => {
+                let stack = self.translator.intern(frames, h.ts_ns, batch);
+                let body = Body::PoolAlloc { pool: text.into(), addr: h.args[0], size: h.args[1], stack };
+                batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
+            }
+            kind::POOL_FREE => {
+                let body = Body::PoolFree { pool: text.into(), addr: h.args[0] };
+                batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
+            }
+            kind::MARK => {
+                let body = Body::Mark { label: text.into() };
+                batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
             }
             _ => {}
         }

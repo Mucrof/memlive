@@ -363,6 +363,18 @@ impl Model {
                 }
                 false
             }
+            Body::PoolAlloc { pool, addr, size, stack } => {
+                if !self.lean {
+                    self.heap.pool_alloc(pool.clone(), *addr, *size, event.tid, *stack, ts);
+                }
+                false
+            }
+            Body::PoolFree { pool, addr } => {
+                if !self.lean {
+                    self.heap.pool_free(pool, *addr);
+                }
+                false
+            }
             Body::Exit(info) => {
                 self.exited = Some(*info);
                 true

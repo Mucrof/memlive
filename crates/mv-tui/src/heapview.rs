@@ -102,6 +102,23 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
             row.growth = Some(row.live_bytes as i64 - before.get(name).copied().unwrap_or(0) as i64);
         }
     }
+    // The program's own pools (annotation API), one row each.
+    for (pool, t) in heap.pools() {
+        let name = format!("pool: {pool}");
+        rows.insert(
+            name.clone(),
+            SiteRow {
+                name,
+                live_bytes: t.live_bytes,
+                live_count: t.live_count,
+                allocs: t.allocs,
+                frees: t.frees,
+                allocated_bytes: t.allocated_bytes,
+                growth: None,
+                stacks: 0,
+            },
+        );
+    }
     // Blocks found by a heap walk are live without an allocation seen.
     let mut rows: Vec<SiteRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
     rows.sort_by(|a, b| {

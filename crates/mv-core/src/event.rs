@@ -258,6 +258,20 @@ pub enum Body {
     /// allocator's records (see `crate::walk`). Shared, because it can hold
     /// millions of chunks and events are cloned on their way.
     HeapWalk(Arc<HeapWalk>),
+    /// The program allocated a block of its own pool (an arena or pool
+    /// allocator of its own), and said so through the annotation API. Such
+    /// blocks usually lie inside blocks it got from malloc.
+    PoolAlloc {
+        pool: Arc<str>,
+        addr: u64,
+        size: u64,
+        stack: StackId,
+    },
+    /// The program freed a block of its own pool.
+    PoolFree {
+        pool: Arc<str>,
+        addr: u64,
+    },
 }
 
 impl Body {
@@ -271,7 +285,10 @@ impl Body {
             Body::Protect { start, len, .. } | Body::Discard { start, len } => {
                 Some((*start, start.saturating_add(*len)))
             }
-            Body::Alloc { addr, size, .. } => Some((*addr, addr.saturating_add((*size).max(1)))),
+            Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => {
+                Some((*addr, addr.saturating_add((*size).max(1))))
+            }
+            Body::PoolFree { addr, .. } => Some((*addr, addr.saturating_add(1))),
             Body::Free { addr, size } => Some((*addr, addr.saturating_add(size.unwrap_or(1).max(1)))),
             Body::Realloc { old, new, size, .. } => {
                 let (a, b) = if *old == 0 {
@@ -313,7 +330,14 @@ impl Body {
     /// Whether this event removes something. On equal timestamps, removals
     /// are ordered first.
     pub fn is_removal(&self) -> bool {
-        matches!(self, Body::Unmap { .. } | Body::Discard { .. } | Body::ThreadExit { .. } | Body::Free { .. })
+        matches!(
+            self,
+            Body::Unmap { .. }
+                | Body::Discard { .. }
+                | Body::ThreadExit { .. }
+                | Body::Free { .. }
+                | Body::PoolFree { .. }
+        )
     }
 }
 

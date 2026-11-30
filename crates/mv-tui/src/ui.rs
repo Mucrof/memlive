@@ -823,6 +823,19 @@ fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     if blocks.len() > 5 {
         lines.push(Line::styled(format!("… and {} more blocks", blocks.len() - 5), dim()));
     }
+    // Blocks of the program's own pools (annotation API).
+    let pooled: Vec<_> = heap.pool_blocks_in(start, end).collect();
+    for (a, b) in pooled.iter().take(3) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("{a:#x} "), Style::new().fg(Color::White)),
+            Span::raw(format!("{} ", format_size_short(b.size))),
+            Span::styled(format!("pool {} t{}", b.pool, b.tid), dim()),
+        ]));
+        lines.push(Line::styled(format!("  {}", short_name(&site_name(heap, b.stack))), dim()));
+    }
+    if pooled.len() > 3 {
+        lines.push(Line::styled(format!("… and {} more pool blocks", pooled.len() - 3), dim()));
+    }
     // Where glibc keeps the free memory here, as the latest walk found it.
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
     for &(s, e, state) in free.iter().take(2) {
@@ -1344,7 +1357,9 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::Stack { .. }
         | Body::StackNames { .. }
         | Body::TracerCost { .. }
-        | Body::HeapWalk(_) => ("", Color::Reset, String::new()),
+        | Body::HeapWalk(_)
+        | Body::PoolAlloc { .. }
+        | Body::PoolFree { .. } => ("", Color::Reset, String::new()),
         Body::HeapTraced { from_start: false } => {
             ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())
         }
@@ -1548,6 +1563,12 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line
         Body::Free { addr, size } => {
             ("free  ", Color::Red, format!("{addr:0aw$x} {:>7} {who}", size.map(format_size_short).unwrap_or_default()))
         }
+        Body::PoolAlloc { pool, addr, size, stack } => (
+            "pool+ ",
+            Color::Green,
+            format!("{addr:0aw$x} {:>7} {who:<8} {} (pool {pool})", format_size_short(*size), site(*stack)),
+        ),
+        Body::PoolFree { pool, addr } => ("pool- ", Color::Red, format!("{addr:0aw$x} {:>7} {who} (pool {pool})", "")),
         Body::Realloc { old, new, size, stack, .. } => (
             "realoc",
             Color::Yellow,
