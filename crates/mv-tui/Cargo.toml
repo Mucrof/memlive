@@ -1,0 +1,8 @@
+[package]
+name = "mv-tui"
+description = "ratatui front-end for mviewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

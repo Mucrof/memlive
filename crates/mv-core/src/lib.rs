@@ -1,0 +1,18 @@
+//! Core of mviewer: the event schema, the memory model built from events,
+//! snapshot diffing and the grid layout math.
+//!
+//! This crate deliberately has no operating-system dependencies, so that the
+//! model and the replay of recordings work on any platform. Everything
+//! Linux-specific lives in `mv-proc`.
+
+pub mod cells;
+pub mod event;
+pub mod layout;
+pub mod model;
+pub mod reconcile;
+pub mod units;
+pub mod vma;
+
+pub use event::{Body, Counters, Event, Source, VmaUsage};
+pub use model::Model;
+pub use vma::{Perms, Vma, VmaKind};

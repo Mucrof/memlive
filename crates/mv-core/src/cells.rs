@@ -1,0 +1,131 @@
+//! Summarizing the address range behind each grid cell.
+
+use crate::layout::Geometry;
+use crate::model::Model;
+use crate::vma::Vma;
+
+/// What the grid needs to draw one cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellSummary {
+    /// Bytes of the cell covered by mappings, `0..=bytes_per_cell`.
+    pub mapped: u64,
+    /// Class covering the most bytes, as returned by the classifier.
+    pub dominant: Option<u64>,
+    /// Number of distinct mappings touching the cell.
+    pub mappings: u32,
+}
+
+impl CellSummary {
+    /// Mapped fraction in `[0, 1]`.
+    pub fn fill(&self, bytes_per_cell: u64) -> f64 {
+        self.mapped as f64 / bytes_per_cell as f64
+    }
+}
+
+/// Fills `out` with one summary per cell of the row starting at `base`.
+///
+/// `class_of` assigns each mapping to a color class (its kind, its
+/// permissions, its backing file, ...). When several mappings share a cell
+/// at coarse zoom, the class covering the most bytes wins.
+///
+/// Cost is O(cells + mappings in the row), independent of mapping sizes.
+pub fn summarize_row(
+    model: &Model,
+    base: u64,
+    geom: Geometry,
+    class_of: impl Fn(&Vma) -> u64,
+    out: &mut Vec<CellSummary>,
+) {
+    out.clear();
+    let b = geom.bytes_per_cell;
+    let row_end = base.saturating_add(geom.row_bytes());
+    let vmas: Vec<&Vma> = model.overlapping(base, row_end).collect();
+    let mut first = 0;
+    let mut tally: Vec<(u64, u64)> = Vec::new();
+    for c in 0..geom.cells_per_row {
+        let cs = base + c * b;
+        let ce = cs.saturating_add(b);
+        tally.clear();
+        let mut summary = CellSummary::default();
+        for v in &vmas[first..] {
+            if v.start >= ce {
+                break;
+            }
+            let overlap = v.end.min(ce).saturating_sub(v.start.max(cs));
+            if overlap == 0 {
+                continue;
+            }
+            summary.mapped += overlap;
+            summary.mappings += 1;
+            let class = class_of(v);
+            match tally.iter_mut().find(|(k, _)| *k == class) {
+                Some(entry) => entry.1 += overlap,
+                None => tally.push((class, overlap)),
+            }
+        }
+        // Mappings that end inside this cell cannot reach the next one.
+        while first < vmas.len() && vmas[first].end <= ce {
+            first += 1;
+        }
+        let mut best: Option<(u64, u64)> = None;
+        for &(k, bytes) in &tally {
+            if best.is_none_or(|(_, top)| bytes > top) {
+                best = Some((k, bytes));
+            }
+        }
+        summary.dominant = best.map(|(k, _)| k);
+        out.push(summary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Body, Event, Source};
+    use crate::vma::{Perms, VmaKind, classify};
+
+    fn add(model: &mut Model, start: u64, end: u64, perms: &str) {
+        let perms = Perms::parse(perms).unwrap();
+        let vma = Vma {
+            start,
+            end,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: classify(perms, 0, None),
+        };
+        model.apply(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+    }
+
+    #[test]
+    fn coarse_cells_report_fill_and_dominant_class() {
+        let mut m = Model::default();
+        add(&mut m, 0x0000, 0x3000, "rw-p"); // 12 KiB anon
+        add(&mut m, 0x3000, 0x4000, "---p"); // 4 KiB guard
+        add(&mut m, 0x9000, 0xa000, "---p");
+        let mut out = Vec::new();
+        // Cells of 16 KiB, 4 per row.
+        summarize_row(&m, 0, Geometry::new(0x4000, 4), |v| v.kind as u64, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].mapped, 0x4000);
+        assert_eq!(out[0].mappings, 2);
+        assert_eq!(out[0].dominant, Some(VmaKind::Anon as u64));
+        assert_eq!(out[1].mapped, 0x0);
+        assert_eq!(out[1].dominant, None);
+        assert_eq!(out[2].mapped, 0x1000);
+        assert_eq!(out[2].dominant, Some(VmaKind::Guard as u64));
+        assert!((out[2].fill(0x4000) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_mapping_spanning_many_cells_fills_each() {
+        let mut m = Model::default();
+        add(&mut m, 0x1000, 0x7000, "r-xp");
+        let mut out = Vec::new();
+        summarize_row(&m, 0, Geometry::new(0x1000, 8), |v| v.kind as u64, &mut out);
+        let mapped: Vec<u64> = out.iter().map(|c| c.mapped).collect();
+        assert_eq!(mapped, vec![0, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0]);
+    }
+}

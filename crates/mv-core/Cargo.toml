@@ -1,0 +1,8 @@
+[package]
+name = "mv-core"
+description = "Event schema, memory model and layout math for mviewer (no OS dependencies)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

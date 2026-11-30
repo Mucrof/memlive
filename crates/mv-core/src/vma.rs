@@ -1,0 +1,267 @@
+//! Virtual memory areas (VMAs): the address-space layer of the model.
+
+use std::fmt;
+use std::sync::Arc;
+
+/// Access permissions of a mapping, as shown in `/proc/<pid>/maps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Perms {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    /// `s` (shared) as opposed to `p` (private, copy-on-write).
+    pub shared: bool,
+}
+
+impl Perms {
+    /// Parses the four-character permission field, e.g. `r-xp`.
+    pub fn parse(field: &str) -> Option<Perms> {
+        let b = field.as_bytes();
+        if b.len() != 4 {
+            return None;
+        }
+        Some(Perms {
+            read: b[0] == b'r',
+            write: b[1] == b'w',
+            exec: b[2] == b'x',
+            shared: b[3] == b's',
+        })
+    }
+
+    pub fn is_none(&self) -> bool {
+        !self.read && !self.write && !self.exec
+    }
+}
+
+impl fmt::Display for Perms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = |on: bool, ch: char| if on { ch } else { '-' };
+        write!(
+            f,
+            "{}{}{}{}",
+            c(self.read, 'r'),
+            c(self.write, 'w'),
+            c(self.exec, 'x'),
+            if self.shared { 's' } else { 'p' }
+        )
+    }
+}
+
+/// What a mapping is used for. Drives the default colors of the grid.
+///
+/// The classification is a best effort from what `/proc/<pid>/maps` exposes;
+/// later milestones refine it with event attribution (for example, telling a
+/// glibc arena apart from any other anonymous mapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VmaKind {
+    /// File-backed and executable: program or library text.
+    Code,
+    /// File-backed, read-only: rodata, relro after relocation, mapped files.
+    ReadOnly,
+    /// File-backed, writable private: initialized data of a binary.
+    Data,
+    /// The brk heap, `[heap]`.
+    Heap,
+    /// The main thread stack, `[stack]`.
+    Stack,
+    /// Anonymous private memory: malloc arenas, mmap'd buffers, bss, thread stacks.
+    Anon,
+    /// Shared memory: `s` mappings, memfd, `/dev/shm`, SysV segments.
+    Shared,
+    /// Anonymous executable memory, typically JIT-compiled code.
+    Jit,
+    /// No access at all (`---p`): guard pages and address reservations.
+    Guard,
+    /// Kernel-provided pages: `[vdso]`, `[vvar]`, `[vsyscall]`, `[uprobes]`.
+    Kernel,
+}
+
+impl VmaKind {
+    pub const ALL: [VmaKind; 10] = [
+        VmaKind::Code,
+        VmaKind::ReadOnly,
+        VmaKind::Data,
+        VmaKind::Heap,
+        VmaKind::Stack,
+        VmaKind::Anon,
+        VmaKind::Shared,
+        VmaKind::Jit,
+        VmaKind::Guard,
+        VmaKind::Kernel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VmaKind::Code => "code",
+            VmaKind::ReadOnly => "read-only",
+            VmaKind::Data => "data",
+            VmaKind::Heap => "heap",
+            VmaKind::Stack => "stack",
+            VmaKind::Anon => "anonymous",
+            VmaKind::Shared => "shared",
+            VmaKind::Jit => "jit/anon exec",
+            VmaKind::Guard => "guard/reserved",
+            VmaKind::Kernel => "kernel (vdso…)",
+        }
+    }
+}
+
+/// One mapping of the target's address space, `[start, end)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vma {
+    pub start: u64,
+    pub end: u64,
+    pub perms: Perms,
+    /// Offset into the backing file (0 for anonymous mappings).
+    pub offset: u64,
+    /// Device of the backing file as `major:minor`.
+    pub dev: (u32, u32),
+    /// Inode of the backing file (0 for anonymous mappings).
+    pub inode: u64,
+    /// Path or pseudo-name (`[heap]`, `[anon:name]`, `/usr/lib/libc.so.6`).
+    pub name: Option<Arc<str>>,
+    pub kind: VmaKind,
+}
+
+impl Vma {
+    pub fn len(&self) -> u64 {
+        self.end - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+
+    pub fn contains(&self, addr: u64) -> bool {
+        self.start <= addr && addr < self.end
+    }
+
+    pub fn is_file_backed(&self) -> bool {
+        self.inode != 0
+    }
+
+    /// Display name: the path, the bracketed pseudo-name, or `[anon]`.
+    pub fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or("[anon]")
+    }
+
+    /// The part of this VMA inside `[start, end)`, with the file offset
+    /// adjusted so that it still points at the same file bytes.
+    pub fn clipped(&self, start: u64, end: u64) -> Option<Vma> {
+        let s = self.start.max(start);
+        let e = self.end.min(end);
+        if s >= e {
+            return None;
+        }
+        let mut piece = self.clone();
+        if self.is_file_backed() {
+            piece.offset = self.offset + (s - self.start);
+        }
+        piece.start = s;
+        piece.end = e;
+        Some(piece)
+    }
+
+    /// Whether two snapshots describe the very same mapping. Used by the
+    /// snapshot diff: anything that differs is reported as unmap + map.
+    pub fn same_mapping(&self, other: &Vma) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.perms == other.perms
+            && self.offset == other.offset
+            && self.dev == other.dev
+            && self.inode == other.inode
+            && self.name == other.name
+    }
+}
+
+/// Classifies a mapping from its permissions and name.
+pub fn classify(perms: Perms, inode: u64, name: Option<&str>) -> VmaKind {
+    if let Some(n) = name {
+        match n {
+            "[heap]" => return VmaKind::Heap,
+            "[stack]" => return VmaKind::Stack,
+            "[vdso]" | "[vvar]" | "[vvar_vclock]" | "[vsyscall]" | "[uprobes]" => {
+                return VmaKind::Kernel;
+            }
+            _ => {}
+        }
+        if n.starts_with("[anon_shmem:")
+            || n.starts_with("/memfd:")
+            || n.starts_with("/dev/shm/")
+            || n.starts_with("/SYSV")
+        {
+            return VmaKind::Shared;
+        }
+    }
+    if perms.is_none() {
+        return VmaKind::Guard;
+    }
+    if perms.shared {
+        return VmaKind::Shared;
+    }
+    let file_backed = inode != 0 || name.is_some_and(|n| n.starts_with('/'));
+    if file_backed {
+        if perms.exec {
+            VmaKind::Code
+        } else if perms.write {
+            VmaKind::Data
+        } else {
+            VmaKind::ReadOnly
+        }
+    } else if perms.exec {
+        VmaKind::Jit
+    } else {
+        VmaKind::Anon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Perms {
+        Perms::parse(s).unwrap()
+    }
+
+    #[test]
+    fn perms_round_trip() {
+        for s in ["r-xp", "rw-p", "---p", "rw-s", "r--p"] {
+            assert_eq!(p(s).to_string(), s);
+        }
+        assert!(Perms::parse("rwx").is_none());
+    }
+
+    #[test]
+    fn classifies_common_mappings() {
+        assert_eq!(classify(p("r-xp"), 42, Some("/usr/lib/libc.so.6")), VmaKind::Code);
+        assert_eq!(classify(p("r--p"), 42, Some("/usr/lib/libc.so.6")), VmaKind::ReadOnly);
+        assert_eq!(classify(p("rw-p"), 42, Some("/usr/lib/libc.so.6")), VmaKind::Data);
+        assert_eq!(classify(p("rw-p"), 0, Some("[heap]")), VmaKind::Heap);
+        assert_eq!(classify(p("rw-p"), 0, Some("[stack]")), VmaKind::Stack);
+        assert_eq!(classify(p("r-xp"), 0, Some("[vdso]")), VmaKind::Kernel);
+        assert_eq!(classify(p("rw-p"), 0, None), VmaKind::Anon);
+        assert_eq!(classify(p("rw-p"), 0, Some("[anon:arena]")), VmaKind::Anon);
+        assert_eq!(classify(p("rwxp"), 0, None), VmaKind::Jit);
+        assert_eq!(classify(p("---p"), 0, None), VmaKind::Guard);
+        assert_eq!(classify(p("rw-s"), 7, Some("/memfd:ring (deleted)")), VmaKind::Shared);
+        assert_eq!(classify(p("rw-s"), 7, Some("/home/u/data.bin")), VmaKind::Shared);
+    }
+
+    #[test]
+    fn clipping_adjusts_file_offset() {
+        let v = Vma {
+            start: 0x1000,
+            end: 0x5000,
+            perms: p("r--p"),
+            offset: 0x10000,
+            dev: (8, 1),
+            inode: 9,
+            name: Some("/f".into()),
+            kind: VmaKind::ReadOnly,
+        };
+        let piece = v.clipped(0x3000, 0x9000).unwrap();
+        assert_eq!((piece.start, piece.end, piece.offset), (0x3000, 0x5000, 0x12000));
+        assert!(v.clipped(0x5000, 0x6000).is_none());
+    }
+}

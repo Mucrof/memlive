@@ -1,0 +1,79 @@
+//! The event schema shared by every collector, the model and (later) the
+//! recorder. It grows as mviewer learns to collect more.
+
+use std::sync::Arc;
+
+use crate::vma::Vma;
+
+/// One observation about the target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    /// CLOCK_MONOTONIC nanoseconds at the moment the change took effect, or,
+    /// for polled sources, the moment the snapshot was taken.
+    pub ts_ns: u64,
+    /// Thread that caused the change, when known (0 = unknown, as with polling).
+    pub tid: u32,
+    pub src: Source,
+    pub body: Body,
+}
+
+/// Which collector produced an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Diff of two `/proc/<pid>/maps` (or task list) snapshots.
+    ProcPoll,
+    /// The launcher, for process start and exit.
+    Launcher,
+}
+
+/// Process-wide memory counters from `/proc/<pid>/status`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub rss: u64,
+    pub rss_anon: u64,
+    pub rss_file: u64,
+    pub rss_shmem: u64,
+    pub swap: u64,
+    /// Peak RSS ("high-water mark").
+    pub rss_peak: u64,
+    pub threads: u32,
+}
+
+/// Per-mapping usage from `/proc/<pid>/smaps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VmaUsage {
+    pub start: u64,
+    pub end: u64,
+    pub rss: u64,
+    pub pss: u64,
+    pub swap: u64,
+    pub anonymous: u64,
+    pub anon_huge: u64,
+    pub private: u64,
+    pub shared: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    /// A mapping appeared. Anything already mapped in its range is replaced,
+    /// which matches the kernel's `MAP_FIXED` semantics.
+    Map(Vma),
+    /// `[start, start + len)` is no longer mapped. Partially covered mappings
+    /// are split, exactly as `munmap` does.
+    Unmap { start: u64, len: u64 },
+    /// A complete smaps sample. It replaces the previous sample; mappings
+    /// that changed since are simply missing until the next one.
+    Usage(Vec<VmaUsage>),
+    Counters(Counters),
+    ThreadStart { tid: u32, name: Arc<str> },
+    ThreadExit { tid: u32 },
+    ThreadRename { tid: u32, name: Arc<str> },
+    /// The target is gone. The model keeps its last state for inspection.
+    Exit { code: Option<i32> },
+}
+
+impl Event {
+    pub fn new(ts_ns: u64, src: Source, body: Body) -> Event {
+        Event { ts_ns, tid: 0, src, body }
+    }
+}
