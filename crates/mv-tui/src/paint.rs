@@ -403,7 +403,7 @@ mod tests {
             name: Some("/usr/lib/libdemo.so".into()),
             kind: classify(perms, 0, Some("/usr/lib/libdemo.so")),
         };
-        app.apply_live(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+        app.apply_live(Event::new(0, Source::ProcPoll, Body::map(vma)));
         app.grid.bytes_per_cell = 0x4000;
         app
     }

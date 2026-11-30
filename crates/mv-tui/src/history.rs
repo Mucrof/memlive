@@ -510,8 +510,8 @@ pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
 /// One-line description of an event, for status messages.
 pub fn describe(e: &Event) -> String {
     match &e.body {
-        Body::Map(v) => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
-        Body::Unmap { start, len } => format!("unmapped {:#x}-{:#x}", start, start + len),
+        Body::Map { vma: v, .. } => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
+        Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start + len),
         Body::PageRuns { .. } => "page residency changed".to_string(),
         Body::Mark { label } => format!("mark {label}"),
         Body::Fork { child, name } => format!("started child process {child} ({name})"),
@@ -635,7 +635,7 @@ mod tests {
             kind: classify(perms, 0, None),
         };
         let ev = |ts, body| Event { ts_ns: ts, tid: 7, src: Source::Agent, body };
-        model.apply(ev(1, Body::Map(vma)));
+        model.apply(ev(1, Body::map(vma)));
         model.apply(ev(2, Body::HeapTraced { from_start: true }));
         let mut watch = Watch::new(&model, 0x10000, 0x1000);
         for (ts, body) in

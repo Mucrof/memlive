@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::mpsc::Sender;
 
-use mv_core::heap::StackId;
+use mv_core::heap::{NO_STACK, StackId};
 use mv_core::vma::classify;
 use mv_core::{Body, Event, Perms, Source, Vma, VmaKind};
 use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind};
@@ -272,13 +272,13 @@ impl Translator {
                 if r.flags & FLAG_IN_ALLOCATOR != 0 && anonymous {
                     vma.kind = VmaKind::Malloc;
                 }
-                push(r.ts_ns, Body::Map(vma));
+                push(r.ts_ns, Body::map(vma));
             }
             kind::FREE => {
                 let size = if a[2] != 0 { Some(a[2]) } else { glibc_usable_size(a[1]) };
                 push(r.entry_ns, Body::Free { addr: a[0], size });
             }
-            kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]) }),
+            kind::MUNMAP => push(r.entry_ns, Body::unmap(a[0], page_up(a[1]))),
             kind::MREMAP => push(
                 r.ts_ns,
                 Body::Remap {
@@ -287,11 +287,13 @@ impl Translator {
                     new_start: r.ret as u64,
                     new_len: page_up(a[2]),
                     begin_ns: r.entry_ns,
+                    stack: NO_STACK,
                 },
             ),
-            kind::MPROTECT => {
-                push(r.ts_ns, Body::Protect { start: a[0], len: page_up(a[1]), perms: perms(a[2], false) })
-            }
+            kind::MPROTECT => push(
+                r.ts_ns,
+                Body::Protect { start: a[0], len: page_up(a[1]), perms: perms(a[2], false), stack: NO_STACK },
+            ),
             kind::BRK => {
                 let new = r.ret as u64;
                 if let Some(old) = self.brk.replace(new) {
@@ -310,13 +312,13 @@ impl Translator {
                             name: Some(name),
                             kind,
                         };
-                        push(r.ts_ns, Body::Map(heap));
+                        push(r.ts_ns, Body::map(heap));
                     } else if new_end < old_end {
-                        push(r.entry_ns, Body::Unmap { start: new_end, len: old_end - new_end });
+                        push(r.entry_ns, Body::unmap(new_end, old_end - new_end));
                     }
                 }
             }
-            kind::MADVISE => push(r.entry_ns, Body::Discard { start: a[0], len: page_up(a[1]) }),
+            kind::MADVISE => push(r.entry_ns, Body::discard(a[0], page_up(a[1]))),
             kind::CLONE3 => {
                 let (flags, stack, size, tls) = (a[0], a[1], a[2], a[3]);
                 if flags & CLONE_VM != 0 && stack != 0 && size != 0 {
@@ -359,7 +361,7 @@ impl Translator {
                     // kernel maps the new program without system calls, so
                     // the next /proc snapshot brings it in.
                     self.brk = None;
-                    push(r.ts_ns, Body::Unmap { start: 0, len: u64::MAX });
+                    push(r.ts_ns, Body::unmap(0, u64::MAX));
                     push(r.ts_ns, Body::Exec { name: name([a[2], a[3]]) });
                 }
             }
@@ -388,11 +390,11 @@ mod tests {
         let mut t = Translator::new(None, |_, _| None);
         let m = run(&mut t, rec(kind::MMAP, 100, 200, [0, 5000, 3, 0x22, u64::MAX, 0], 0x7f00_0000_0000));
         assert_eq!(m[0].ts_ns, 200);
-        let Body::Map(v) = &m[0].body else { panic!() };
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
         assert_eq!((v.start, v.end, v.perms.to_string()), (0x7f00_0000_0000, 0x7f00_0000_2000, "rw-p".into()));
         let u = run(&mut t, rec(kind::MUNMAP, 300, 400, [0x7f00_0000_0000, 4096, 0, 0, 0, 0], 0));
         assert_eq!(u[0].ts_ns, 300);
-        assert_eq!(u[0].body, Body::Unmap { start: 0x7f00_0000_0000, len: 4096 });
+        assert_eq!(u[0].body, Body::unmap(0x7f00_0000_0000, 4096));
     }
 
     #[test]
@@ -401,10 +403,10 @@ mod tests {
             (fd == 3).then(|| FileInfo { path: "/lib/libc.so.6".into(), dev: (8, 1), inode: 42 })
         });
         let m = run(&mut t, rec(kind::MMAP, 1, 2, [0, 8192, 5, 0x02, 3, 4096], 0x1000_0000));
-        let Body::Map(v) = &m[0].body else { panic!() };
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
         assert_eq!((v.display_name(), v.inode, v.offset, v.kind), ("/lib/libc.so.6", 42, 4096, mv_core::VmaKind::Code));
         let m = run(&mut t, rec(kind::MMAP, 1, 2, [0, 8192, 1, 0x02, 7, 0], 0x2000_0000));
-        let Body::Map(v) = &m[0].body else { panic!() };
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
         assert_eq!((v.display_name(), v.kind), ("[file, fd 7]", mv_core::VmaKind::ReadOnly));
     }
 
@@ -412,11 +414,11 @@ mod tests {
     fn brk_growth_and_shrinking_become_heap_changes() {
         let mut t = Translator::new(Some(0x55_0000_1000), |_, _| None);
         let grow = run(&mut t, rec(kind::BRK, 10, 20, [0x55_0002_2000, 0, 0, 0, 0, 0], 0x55_0002_2000));
-        let Body::Map(v) = &grow[0].body else { panic!() };
+        let Body::Map { vma: v, .. } = &grow[0].body else { panic!() };
         assert_eq!((v.start, v.end, v.display_name()), (0x55_0000_1000, 0x55_0002_2000, "[heap]"));
         let shrink = run(&mut t, rec(kind::BRK, 30, 40, [0x55_0001_0000, 0, 0, 0, 0, 0], 0x55_0001_0000));
         assert_eq!(shrink[0].ts_ns, 30);
-        assert_eq!(shrink[0].body, Body::Unmap { start: 0x55_0001_0000, len: 0x12000 });
+        assert_eq!(shrink[0].body, Body::unmap(0x55_0001_0000, 0x12000));
         assert!(run(&mut t, rec(kind::BRK, 50, 60, [0, 0, 0, 0, 0, 0], 0x55_0001_0000)).is_empty(), "a query");
     }
 
@@ -526,6 +528,6 @@ mod tests {
         // new epoch starts.
         let exec = run(&mut t, rec(kind::EXEC, 0, 10, [10, 0, comm(b"worker\0\0"), 0, 0, 0], 0));
         let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
-        assert_eq!(bodies, vec![Body::Unmap { start: 0, len: u64::MAX }, Body::Exec { name: "worker".into() }]);
+        assert_eq!(bodies, vec![Body::unmap(0, u64::MAX), Body::Exec { name: "worker".into() }]);
     }
 }

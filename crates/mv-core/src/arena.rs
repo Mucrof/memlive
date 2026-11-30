@@ -97,7 +97,7 @@ mod tests {
         let perms = Perms::parse(perms).unwrap();
         let kind = classify(perms, 0, name);
         let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: name.map(Into::into), kind };
-        m.apply(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+        m.apply(Event::new(0, Source::ProcPoll, Body::map(vma)));
     }
 
     #[test]

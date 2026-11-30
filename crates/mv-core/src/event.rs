@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::heap::StackId;
+use crate::heap::{NO_STACK, StackId};
 use crate::pages::PageRun;
 use crate::vma::{Perms, Vma};
 use crate::walk::HeapWalk;
@@ -93,12 +93,22 @@ pub struct ExitInfo {
 pub enum Body {
     /// A mapping appeared. Anything already mapped in its range is replaced,
     /// which matches the kernel's `MAP_FIXED` semantics.
-    Map(Vma),
+    ///
+    /// Here and in the other events that change the address space (`Unmap`,
+    /// `Protect`, `Remap`, `Discard`), `stack` is the call stack of the
+    /// system call that made the change, when a tracer saw the call (eBPF
+    /// as root, the preload agent in a launched program), and
+    /// [`crate::heap::NO_STACK`] for a change found in /proc.
+    Map {
+        vma: Vma,
+        stack: StackId,
+    },
     /// `[start, start + len)` is no longer mapped. Partially covered mappings
     /// are split, exactly as `munmap` does.
     Unmap {
         start: u64,
         len: u64,
+        stack: StackId,
     },
     /// Result of a residency scan of `[start, end)`: the pages in `runs`
     /// have the given flags, all other pages of the range are absent. The
@@ -137,6 +147,7 @@ pub enum Body {
         start: u64,
         len: u64,
         perms: Perms,
+        stack: StackId,
     },
     /// `mremap`: the mapping at `[old_start, old_start + old_len)` now lies
     /// at `[new_start, new_start + new_len)`, which may be the same place,
@@ -149,12 +160,14 @@ pub enum Body {
         new_start: u64,
         new_len: u64,
         begin_ns: u64,
+        stack: StackId,
     },
     /// `madvise(MADV_DONTNEED)` and similar: the pages of the range were
     /// discarded and are no longer in RAM, although the range stays mapped.
     Discard {
         start: u64,
         len: u64,
+        stack: StackId,
     },
     /// The stack given to a new thread, from `clone3` (exact) or `clone`
     /// (only the top is known; `start` is then 0). `tls` is the thread
@@ -315,14 +328,43 @@ pub enum Body {
 }
 
 impl Body {
+    /// A mapping found in /proc, with no call stack.
+    pub fn map(vma: Vma) -> Body {
+        Body::Map { vma, stack: NO_STACK }
+    }
+
+    /// A removal found in /proc (or made by no particular call, as when the
+    /// program executes another), with no call stack.
+    pub fn unmap(start: u64, len: u64) -> Body {
+        Body::Unmap { start, len, stack: NO_STACK }
+    }
+
+    /// Pages discarded, with no call stack known.
+    pub fn discard(start: u64, len: u64) -> Body {
+        Body::Discard { start, len, stack: NO_STACK }
+    }
+
+    /// The call stack of the system call that made this change of the
+    /// address space, if it is one and the stack is known.
+    pub fn call_stack(&self) -> Option<StackId> {
+        match self {
+            Body::Map { stack, .. }
+            | Body::Unmap { stack, .. }
+            | Body::Protect { stack, .. }
+            | Body::Remap { stack, .. }
+            | Body::Discard { stack, .. } => Some(*stack).filter(|&s| s != NO_STACK),
+            _ => None,
+        }
+    }
+
     /// The address range this event changes, if it changes one. Used to
     /// notice when something happens to a watched cell.
     pub fn range(&self) -> Option<(u64, u64)> {
         match self {
-            Body::Map(v) => Some((v.start, v.end)),
-            Body::Unmap { start, len } => Some((*start, start.saturating_add(*len))),
+            Body::Map { vma: v, .. } => Some((v.start, v.end)),
+            Body::Unmap { start, len, .. } => Some((*start, start.saturating_add(*len))),
             Body::PageRuns { start, end, .. } => Some((*start, *end)),
-            Body::Protect { start, len, .. } | Body::Discard { start, len } => {
+            Body::Protect { start, len, .. } | Body::Discard { start, len, .. } => {
                 Some((*start, start.saturating_add(*len)))
             }
             Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => {
@@ -364,7 +406,7 @@ impl Body {
 
     /// Whether this event changes which mappings exist or their permissions.
     pub fn changes_vmas(&self) -> bool {
-        matches!(self, Body::Map(_) | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. })
+        matches!(self, Body::Map { .. } | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. })
     }
 
     /// Whether this event removes something. On equal timestamps, removals

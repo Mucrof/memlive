@@ -397,7 +397,7 @@ mod tests {
             name: None,
             kind: VmaKind::Anon,
         };
-        app.apply_live(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+        app.apply_live(Event::new(0, Source::ProcPoll, Body::map(vma)));
         let anon = [(Hue::Kind(VmaKind::Anon), 4)];
         let text = |lines: &[Line]| -> Vec<String> { text(lines).iter().map(|l| l.trim_end().to_string()).collect() };
         let out = text(&lines(&app, &seen(&anon), 40, 20, Instant::now()));

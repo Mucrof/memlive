@@ -1674,7 +1674,7 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
 fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
     let t = Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim());
     let (tag, color, text) = match &e.body {
-        Body::Map(v) => (
+        Body::Map { vma: v, .. } => (
             "map   ",
             Color::Green,
             format!(
@@ -1686,7 +1686,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
                 v.display_name()
             ),
         ),
-        Body::Unmap { start, len } => {
+        Body::Unmap { start, len, .. } => {
             ("unmap ", Color::Red, format!("{start:0aw$x}-{:0aw$x}      {:>7}", start + len, format_size_short(*len)))
         }
         Body::ThreadStart { tid, name } => ("thread", Color::Cyan, format!("{tid} started ({name})")),
@@ -1696,7 +1696,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::Exec { name } => ("exec  ", Color::White, format!("executed {name}: a new epoch")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
-        Body::Protect { start, len, perms } => (
+        Body::Protect { start, len, perms, .. } => (
             "prot  ",
             Color::Magenta,
             format!("{start:0aw$x}-{:0aw$x} {perms} {:>7}", start + len, format_size_short(*len)),
@@ -1710,7 +1710,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
                 format_size_short(*new_len)
             ),
         ),
-        Body::Discard { start, len } => (
+        Body::Discard { start, len, .. } => (
             "discrd",
             Color::Blue,
             format!("{start:0aw$x}-{:0aw$x}      {:>7} pages dropped", start + len, format_size_short(*len)),

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
-use crate::heap::Heap;
+use crate::heap::{Heap, StackId};
 use crate::pages::{PageRun, Residency};
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
@@ -100,6 +100,42 @@ pub struct ThreadStack {
     pub exact: bool,
 }
 
+/// The traced system call that made `[start, end)` of the address space: which
+/// call, the thread that made it, when it returned, and its call stack. It
+/// belongs to the memory, not to a mapping: it stays as the kernel splits and
+/// merges mappings or changes their permissions, and goes when the memory is
+/// unmapped or replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub start: u64,
+    pub end: u64,
+    pub call: MapCall,
+    /// [`crate::heap::NO_STACK`] if the stack was not captured.
+    pub stack: StackId,
+    pub tid: u32,
+    pub ts_ns: u64,
+}
+
+/// The system call an [`Origin`] records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MapCall {
+    Mmap,
+    /// `mremap`, which moved or grew a mapping: the memory it moved or added.
+    Mremap,
+    /// `brk`, which grew the program break: the `[heap]` it added.
+    Brk,
+}
+
+impl MapCall {
+    pub fn name(self) -> &'static str {
+        match self {
+            MapCall::Mmap => "mmap",
+            MapCall::Mremap => "mremap",
+            MapCall::Brk => "brk",
+        }
+    }
+}
+
 /// A removal the model applied: `[start, end)` was released at `ts_ns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Tombstone {
@@ -141,11 +177,18 @@ pub struct Model {
     displaced: VecDeque<Displaced>,
     /// Thread stacks by start address.
     stacks: BTreeMap<u64, ThreadStack>,
+    /// Where the memory comes from, where a tracer saw the call that made
+    /// it, by start address (see [`Origin`]). The ranges never overlap.
+    origins: BTreeMap<u64, Origin>,
     /// Events lost by collectors so far.
     lost: u64,
     /// Whether any event came from eBPF, which makes the address space
     /// event-driven rather than polled.
     traced: bool,
+    /// Whether the preload agent reported the program's own calls that
+    /// change the address space: the C library's internal ones are still only
+    /// seen in /proc, so this is not `traced`.
+    calls_traced: bool,
     /// Comparisons with /proc snapshots so far, and what they found wrong.
     syncs: u64,
     drift_bytes: u64,
@@ -243,31 +286,39 @@ impl Model {
         if event.src == Source::Ebpf {
             self.traced = true;
         }
+        if event.src == Source::Agent && event.body.changes_vmas() {
+            self.calls_traced = true;
+        }
         // What the event log keeps of the event, when not the event itself.
         let mut logged = None;
         let keep_in_log = match &event.body {
-            Body::Map(vma) => {
+            Body::Map { vma, stack } => {
                 // A traced mmap creates new memory even where something was
                 // mapped (MAP_FIXED); a snapshot describes memory that exists.
-                self.map(vma.clone(), ts, event.src != Source::Ebpf);
-                if event.src == Source::Ebpf && !self.lean {
+                let traced = matches!(event.src, Source::Ebpf | Source::Agent);
+                let call = if vma.name.as_deref() == Some("[heap]") { MapCall::Brk } else { MapCall::Mmap };
+                let made =
+                    traced.then_some(Origin { start: 0, end: 0, call, stack: *stack, tid: event.tid, ts_ns: ts });
+                self.map(vma.clone(), ts, !traced, made);
+                if traced && !self.lean {
                     self.heap.mark_fresh(vma.start, vma.end);
                 }
                 true
             }
-            Body::Unmap { start, len } => {
+            Body::Unmap { start, len, .. } => {
                 self.unmap(*start, start.saturating_add(*len), ts);
                 true
             }
-            Body::Protect { start, len, perms } => {
+            Body::Protect { start, len, perms, .. } => {
                 self.protect(*start, start.saturating_add(*len), *perms, ts);
                 true
             }
-            Body::Remap { old_start, old_len, new_start, new_len, begin_ns } => {
-                self.remap(*old_start, *old_len, *new_start, *new_len, *begin_ns, ts);
+            Body::Remap { old_start, old_len, new_start, new_len, begin_ns, stack } => {
+                let made = Origin { start: 0, end: 0, call: MapCall::Mremap, stack: *stack, tid: event.tid, ts_ns: ts };
+                self.remap(*old_start, *old_len, *new_start, *new_len, *begin_ns, ts, made);
                 true
             }
-            Body::Discard { start, len } => {
+            Body::Discard { start, len, .. } => {
                 let end = start.saturating_add(*len);
                 for (s, e) in self.pieces_born_by(*start, end, ts) {
                     self.residency.apply_scan(s, e, &[]);
@@ -582,8 +633,9 @@ impl Model {
     /// `describes_existing`, it is a /proc snapshot's report of memory that
     /// exists, which the model may already have (see [`Model::describe`]);
     /// otherwise it is new memory, replacing whatever was mapped there, as
-    /// an mmap with `MAP_FIXED` does.
-    fn map(&mut self, vma: Vma, ts: u64, describes_existing: bool) {
+    /// an mmap with `MAP_FIXED` does, and `made` says by which call, if a
+    /// tracer saw it (its range is filled in here).
+    fn map(&mut self, vma: Vma, ts: u64, describes_existing: bool, made: Option<Origin>) {
         if vma.is_empty() {
             return;
         }
@@ -597,6 +649,9 @@ impl Model {
             self.remove_range(s, e);
             self.mapped_bytes += piece.len();
             self.born.insert(piece.start, ts);
+            if let Some(o) = made.filter(|_| !self.lean) {
+                self.origins.insert(piece.start, Origin { start: piece.start, end: piece.end, ..o });
+            }
             self.vmas.insert(piece.start, piece);
         }
         self.label_stacks(vma.start, vma.end);
@@ -628,6 +683,7 @@ impl Model {
                 label = label.or(Some(v.kind).filter(|k| k.is_label()));
             } else if !self.lean {
                 self.residency.clear(v.start, v.end);
+                self.forget_origins(v.start.max(piece.start), v.end.min(piece.end));
             }
             self.vmas.remove(&v.start);
             self.born.remove(&v.start);
@@ -697,7 +753,8 @@ impl Model {
     /// released at `begin`, so another thread may have been given it and be
     /// reported first, its mapping replacing the old one in the model: the
     /// mapping that moves is then the one that mapping displaced.
-    fn remap(&mut self, old_start: u64, old_len: u64, new_start: u64, new_len: u64, begin: u64, ts: u64) {
+    #[allow(clippy::too_many_arguments, reason = "the fields of one event")]
+    fn remap(&mut self, old_start: u64, old_len: u64, new_start: u64, new_len: u64, begin: u64, ts: u64, made: Origin) {
         let old_end = old_start.saturating_add(old_len);
         let new_end = new_start.saturating_add(new_len);
         let template = self
@@ -713,7 +770,7 @@ impl Model {
                 && let Some(grown) = (Vma { start: old_end, end: new_end, ..t.clone() }).into_nonempty()
             {
                 let offset = t.offset + (old_end - t.start);
-                self.map(Vma { offset, ..grown }, ts, false);
+                self.map(Vma { offset, ..grown }, ts, false, Some(made));
             }
             return;
         }
@@ -722,7 +779,7 @@ impl Model {
         self.unmap(old_start, old_end, begin);
         if let Some(t) = template {
             let offset = t.offset + (old_start - t.start);
-            self.map(Vma { start: new_start, end: new_end, offset, ..t }, ts, false);
+            self.map(Vma { start: new_start, end: new_end, offset, ..t }, ts, false, Some(made));
         }
     }
 
@@ -838,7 +895,61 @@ impl Model {
         if !self.lean {
             self.residency.clear(start, end);
             self.heap.forget_range(start, end);
+            self.forget_origins(start, end);
         }
+    }
+
+    /// Forgets where the memory of `[start, end)` came from, keeping the
+    /// parts of origins that reach outside it.
+    fn forget_origins(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let keys: Vec<u64> = self.origins_in(start, end).map(|o| o.start).collect();
+        for key in keys {
+            let Some(o) = self.origins.remove(&key) else { continue };
+            if o.start < start {
+                self.origins.insert(o.start, Origin { end: start, ..o });
+            }
+            if o.end > end {
+                self.origins.insert(end, Origin { start: end, ..o });
+            }
+        }
+    }
+
+    /// The traced call that made the memory at `addr`, if a tracer saw it.
+    pub fn origin_at(&self, addr: u64) -> Option<&Origin> {
+        self.origins.range(..=addr).next_back().map(|(_, o)| o).filter(|o| o.end > addr)
+    }
+
+    /// The origins of the memory in `[start, end)`, in address order (see
+    /// [`Origin`]).
+    pub fn origins_in(&self, start: u64, end: u64) -> impl Iterator<Item = &Origin> {
+        let before = self.origins.range(..start).next_back().map(|(_, o)| o).filter(|o| o.end > start);
+        before.into_iter().chain(self.origins.range(start..end.max(start)).map(|(_, o)| o))
+    }
+
+    /// The frame of `stack` that made a change of the address space on its
+    /// own account: the first that is neither in the C library, the
+    /// dynamic loader or mviewer's agent (the system call's wrapper, the
+    /// allocator's own mappings, a thread's stack made by `pthread_create`,
+    /// a library mapped by `dlopen`; see [`crate::heap::is_system_library`])
+    /// nor a function that allocates for its caller (see
+    /// [`crate::heap::is_allocator_frame`]). `None` while the frames have
+    /// no names yet, or when every frame is the C library's: the dynamic
+    /// loader mapping the program's libraries as it starts.
+    pub fn call_site(&self, stack: StackId) -> Option<usize> {
+        let st = self.heap.stack(stack)?;
+        if st.names.is_empty() {
+            return None;
+        }
+        st.frames.iter().zip(&st.names).position(|(&pc, name)| {
+            let system = self
+                .vma_at(pc.saturating_sub(1))
+                .and_then(|v| v.name.as_deref())
+                .is_some_and(crate::heap::is_system_library);
+            !system && !crate::heap::is_mapping_call(name) && !crate::heap::is_allocator_frame(name)
+        })
     }
 
     /// All mappings in address order.
@@ -951,6 +1062,12 @@ impl Model {
         self.traced
     }
 
+    /// Whether the program's own calls that change the address space are
+    /// reported by the preload agent, without eBPF.
+    pub fn calls_traced(&self) -> bool {
+        self.calls_traced
+    }
+
     /// How many times the model was compared with a /proc snapshot.
     pub fn syncs(&self) -> u64 {
         self.syncs
@@ -1011,6 +1128,7 @@ impl Model {
 mod tests {
     use super::*;
     use crate::event::Source;
+    use crate::heap::NO_STACK;
     use crate::vma::{Perms, VmaKind};
 
     fn file_vma(start: u64, end: u64, offset: u64) -> Vma {
@@ -1033,8 +1151,8 @@ mod tests {
     #[test]
     fn unmap_splits_straddling_mappings() {
         let mut m = Model::default();
-        m.apply(ev(Body::Map(file_vma(0x1000, 0x9000, 0))));
-        m.apply(ev(Body::Unmap { start: 0x3000, len: 0x2000 }));
+        m.apply(ev(Body::map(file_vma(0x1000, 0x9000, 0))));
+        m.apply(ev(Body::unmap(0x3000, 0x2000)));
         let got: Vec<_> = m.vmas().map(|v| (v.start, v.end, v.offset)).collect();
         assert_eq!(got, vec![(0x1000, 0x3000, 0), (0x5000, 0x9000, 0x4000)]);
         assert_eq!(m.mapped_bytes(), 0x6000);
@@ -1043,12 +1161,12 @@ mod tests {
     #[test]
     fn map_replaces_overlap_like_map_fixed() {
         let mut m = Model::default();
-        m.apply(ev(Body::Map(file_vma(0x1000, 0x9000, 0))));
+        m.apply(ev(Body::map(file_vma(0x1000, 0x9000, 0))));
         let mut anon = file_vma(0x2000, 0x4000, 0);
         anon.inode = 0;
         anon.name = None;
         anon.kind = VmaKind::Anon;
-        m.apply(ev(Body::Map(anon)));
+        m.apply(ev(Body::map(anon)));
         let got: Vec<_> = m.vmas().map(|v| (v.start, v.end, v.kind)).collect();
         assert_eq!(
             got,
@@ -1064,8 +1182,8 @@ mod tests {
     #[test]
     fn lookups_respect_boundaries() {
         let mut m = Model::default();
-        m.apply(ev(Body::Map(file_vma(0x1000, 0x2000, 0))));
-        m.apply(ev(Body::Map(file_vma(0x5000, 0x6000, 0))));
+        m.apply(ev(Body::map(file_vma(0x1000, 0x2000, 0))));
+        m.apply(ev(Body::map(file_vma(0x5000, 0x6000, 0))));
         assert_eq!(m.vma_at(0x1fff).map(|v| v.start), Some(0x1000));
         assert!(m.vma_at(0x2000).is_none());
         assert_eq!(m.next_vma(0x1000).map(|v| v.start), Some(0x5000));
@@ -1078,10 +1196,10 @@ mod tests {
     #[test]
     fn usage_is_dropped_when_mapping_changes() {
         let mut m = Model::default();
-        m.apply(ev(Body::Map(file_vma(0x1000, 0x3000, 0))));
+        m.apply(ev(Body::map(file_vma(0x1000, 0x3000, 0))));
         m.apply(ev(Body::Usage(vec![VmaUsage { start: 0x1000, end: 0x3000, rss: 4096, ..Default::default() }])));
         assert_eq!(m.usage(m.vma_at(0x1000).unwrap()).map(|u| u.rss), Some(4096));
-        m.apply(ev(Body::Unmap { start: 0x2000, len: 0x1000 }));
+        m.apply(ev(Body::unmap(0x2000, 0x1000)));
         assert!(m.usage(m.vma_at(0x1000).unwrap()).is_none());
     }
 
@@ -1089,15 +1207,15 @@ mod tests {
     fn scans_apply_only_to_mappings_older_than_the_scan() {
         use crate::pages::{PageFlags, PageRun};
         let mut m = Model::default();
-        m.apply(Event::new(10, Source::ProcPoll, Body::Map(file_vma(0x1000, 0x3000, 0))));
-        m.apply(Event::new(30, Source::ProcPoll, Body::Map(file_vma(0x5000, 0x6000, 0))));
+        m.apply(Event::new(10, Source::ProcPoll, Body::map(file_vma(0x1000, 0x3000, 0))));
+        m.apply(Event::new(30, Source::ProcPoll, Body::map(file_vma(0x5000, 0x6000, 0))));
         let runs = vec![PageRun { start: 0x1000, end: 0x6000, flags: PageFlags(PageFlags::PRESENT) }];
         // Taken at t=20: the second mapping did not exist yet.
         m.apply(Event::new(20, Source::ProcPoll, Body::PageRuns { start: 0, end: 0x10000, runs }));
         assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
         assert_eq!(m.residency().page(0x5000), None);
         // Unmapping forgets the pages.
-        m.apply(ev(Body::Unmap { start: 0x1000, len: 0x1000 }));
+        m.apply(ev(Body::unmap(0x1000, 0x1000)));
         assert_eq!(m.residency().page(0x1000), None);
         assert!(m.residency().page(0x2000).is_some());
     }
@@ -1164,9 +1282,9 @@ mod tests {
         // Thread 1 unmaps A at t=20; thread 2 then maps B at the same place
         // at t=30, but thread 1's event is delivered last.
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
-        m.apply(at(30, Body::Map(anon(0x1000, 0x5000, "r--p"))));
-        m.apply(at(20, Body::Unmap { start: 0x1000, len: 0x4000 }));
+        m.apply(at(10, Body::map(anon(0x1000, 0x5000, "rw-p"))));
+        m.apply(at(30, Body::map(anon(0x1000, 0x5000, "r--p"))));
+        m.apply(at(20, Body::unmap(0x1000, 0x4000)));
         assert_eq!(ranges(&m), vec![(0x1000, 0x5000, "r--p".into())]);
     }
 
@@ -1174,12 +1292,12 @@ mod tests {
     fn a_late_creation_does_not_resurrect_a_released_range() {
         // Mapped at 10, unmapped at 20; the map is delivered after the unmap.
         let mut m = Model::default();
-        m.apply(at(20, Body::Unmap { start: 0x1000, len: 0x4000 }));
-        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
+        m.apply(at(20, Body::unmap(0x1000, 0x4000)));
+        m.apply(at(10, Body::map(anon(0x1000, 0x5000, "rw-p"))));
         assert!(ranges(&m).is_empty());
         // Partly released: only the rest appears.
-        m.apply(at(30, Body::Unmap { start: 0x8000, len: 0x1000 }));
-        m.apply(at(25, Body::Map(anon(0x6000, 0xa000, "rw-p"))));
+        m.apply(at(30, Body::unmap(0x8000, 0x1000)));
+        m.apply(at(25, Body::map(anon(0x6000, 0xa000, "rw-p"))));
         assert_eq!(ranges(&m), vec![(0x6000, 0x8000, "rw-p".into()), (0x9000, 0xa000, "rw-p".into())]);
     }
 
@@ -1201,9 +1319,9 @@ mod tests {
                 let start = 0x10_0000 + rnd(16) * 0x1000;
                 let len = (1 + rnd(6)) * 0x1000;
                 let body = if rnd(3) == 0 {
-                    Body::Unmap { start, len }
+                    Body::unmap(start, len)
                 } else {
-                    Body::Map(anon(start, start + len, if rnd(2) == 0 { "rw-p" } else { "r--p" }))
+                    Body::map(anon(start, start + len, if rnd(2) == 0 { "rw-p" } else { "r--p" }))
                 };
                 events.push(at(ts, body));
             }
@@ -1231,10 +1349,13 @@ mod tests {
     fn protect_splits_and_keeps_pages() {
         use crate::pages::{PageFlags, PageRun};
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
         let runs = vec![PageRun { start: 0x1000, end: 0x9000, flags: PageFlags(PageFlags::PRESENT) }];
         m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x9000, runs }));
-        m.apply(at(12, Body::Protect { start: 0x3000, len: 0x2000, perms: Perms::parse("---p").unwrap() }));
+        m.apply(at(
+            12,
+            Body::Protect { start: 0x3000, len: 0x2000, perms: Perms::parse("---p").unwrap(), stack: NO_STACK },
+        ));
         assert_eq!(
             ranges(&m),
             vec![(0x1000, 0x3000, "rw-p".into()), (0x3000, 0x5000, "---p".into()), (0x5000, 0x9000, "rw-p".into())]
@@ -1247,19 +1368,39 @@ mod tests {
     #[test]
     fn remap_moves_grows_and_shrinks() {
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x3000, "rw-p"))));
         // Grown in place.
-        let grow = Body::Remap { old_start: 0x1000, old_len: 0x2000, new_start: 0x1000, new_len: 0x4000, begin_ns: 19 };
+        let grow = Body::Remap {
+            old_start: 0x1000,
+            old_len: 0x2000,
+            new_start: 0x1000,
+            new_len: 0x4000,
+            begin_ns: 19,
+            stack: NO_STACK,
+        };
         m.apply(at(20, grow));
         assert_eq!(m.mapped_bytes(), 0x4000);
         assert_eq!(m.overlapping(0x1000, 0x5000).map(|v| v.end).max(), Some(0x5000));
         // Moved elsewhere.
-        let mv = Body::Remap { old_start: 0x1000, old_len: 0x4000, new_start: 0x20000, new_len: 0x4000, begin_ns: 29 };
+        let mv = Body::Remap {
+            old_start: 0x1000,
+            old_len: 0x4000,
+            new_start: 0x20000,
+            new_len: 0x4000,
+            begin_ns: 29,
+            stack: NO_STACK,
+        };
         m.apply(at(30, mv));
         assert_eq!(ranges(&m), vec![(0x20000, 0x24000, "rw-p".into())]);
         // Shrunk in place.
-        let shrink =
-            Body::Remap { old_start: 0x20000, old_len: 0x4000, new_start: 0x20000, new_len: 0x1000, begin_ns: 39 };
+        let shrink = Body::Remap {
+            old_start: 0x20000,
+            old_len: 0x4000,
+            new_start: 0x20000,
+            new_len: 0x1000,
+            begin_ns: 39,
+            stack: NO_STACK,
+        };
         m.apply(at(40, shrink));
         assert_eq!(ranges(&m), vec![(0x20000, 0x21000, "rw-p".into())]);
     }
@@ -1271,9 +1412,16 @@ mod tests {
     #[test]
     fn an_mremap_reported_after_the_reuse_of_its_old_range_still_moves() {
         let mut m = Model::default();
-        m.apply(at(5, Body::Map(anon(0x20000, 0x21000, "---p"))));
-        m.apply(at(20, Body::Map(anon(0x1f000, 0x22000, "r--p"))));
-        let mv = Body::Remap { old_start: 0x20000, old_len: 0x1000, new_start: 0x50000, new_len: 0x2000, begin_ns: 10 };
+        m.apply(at(5, Body::map(anon(0x20000, 0x21000, "---p"))));
+        m.apply(at(20, Body::map(anon(0x1f000, 0x22000, "r--p"))));
+        let mv = Body::Remap {
+            old_start: 0x20000,
+            old_len: 0x1000,
+            new_start: 0x50000,
+            new_len: 0x2000,
+            begin_ns: 10,
+            stack: NO_STACK,
+        };
         m.apply(at(40, mv));
         assert_eq!(ranges(&m), vec![(0x1f000, 0x22000, "r--p".into()), (0x50000, 0x52000, "---p".into())]);
     }
@@ -1293,7 +1441,7 @@ mod tests {
     #[test]
     fn thread_stacks_follow_their_owners_through_the_cache() {
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x10000, 0x20000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x10000, 0x20000, "rw-p"))));
         m.apply(at(11, Body::ThreadStart { tid: 7, name: "worker".into() }));
         m.apply(at(12, Body::ThreadStack { tid: 7, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
         assert_eq!(m.vma_at(0x10000).unwrap().kind, VmaKind::Stack);
@@ -1310,10 +1458,10 @@ mod tests {
         m.apply(at(31, Body::ThreadStack { tid: 9, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
         assert_eq!(m.stack_at(0x12000).and_then(|s| s.owner), Some(9));
         // A /proc snapshot naming nothing new keeps the label.
-        m.apply(at(35, Body::Map(anon(0x10000, 0x20000, "rw-p"))));
+        m.apply(at(35, Body::map(anon(0x10000, 0x20000, "rw-p"))));
         assert_eq!(m.vma_at(0x10000).unwrap().kind, VmaKind::Stack);
         // Unmapped: no longer a stack.
-        m.apply(at(40, Body::Unmap { start: 0x10000, len: 0x10000 }));
+        m.apply(at(40, Body::unmap(0x10000, 0x10000)));
         assert!(m.stack_at(0x12000).is_none());
     }
 
@@ -1322,7 +1470,7 @@ mod tests {
         let unit = (8 << 20) + 4096;
         let mut m = Model::default();
         // Three stacks next to each other, merged into one mapping.
-        m.apply(at(10, Body::Map(anon(0x7000_0000_0000, 0x7000_0000_0000 + 3 * unit, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x7000_0000_0000, 0x7000_0000_0000 + 3 * unit, "rw-p"))));
         for (tid, k) in [(1u32, 0u64), (2, 1), (3, 2)] {
             m.apply(at(11, Body::ThreadStart { tid, name: "t".into() }));
             let top = 0x7000_0000_0000 + 3 * unit - k * unit;
@@ -1336,12 +1484,12 @@ mod tests {
     fn a_refreshed_mapping_keeps_its_pages() {
         use crate::pages::{PageFlags, PageRun};
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(file_vma(0x1000, 0x3000, 0))));
+        m.apply(at(10, Body::map(file_vma(0x1000, 0x3000, 0))));
         let runs = vec![PageRun { start: 0x1000, end: 0x3000, flags: PageFlags(PageFlags::PRESENT) }];
         m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x3000, runs }));
         let mut named = file_vma(0x1000, 0x3000, 0);
         named.name = Some("/lib/y.so".into());
-        m.apply(Event::new(12, Source::ProcPoll, Body::Map(named)));
+        m.apply(Event::new(12, Source::ProcPoll, Body::map(named)));
         assert_eq!(m.vma_at(0x1000).unwrap().display_name(), "/lib/y.so");
         assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
     }
@@ -1419,7 +1567,7 @@ mod tests {
     fn pages_found_written_are_stamped_and_forgotten_when_unmapped() {
         use crate::pages::{PageFlags, PageRun};
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
         let present = PageFlags(PageFlags::PRESENT);
         let dirty = PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY);
         let scan = |ts, runs: Vec<PageRun>| {
@@ -1444,14 +1592,14 @@ mod tests {
         assert_eq!((r.last_written(0x1000, 0x2000), r.last_written(0x2000, 0x3000)), (Some(30), Some(20)));
         assert_eq!(r.last_written(0x3000, 0x9000), None, "never written while heat was collected");
         assert_eq!(r.last_written(0x1000, 0x9000), Some(30), "a cell: its latest write");
-        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x1000 }));
+        m.apply(at(40, Body::unmap(0x1000, 0x1000)));
         assert_eq!(m.residency().last_written(0x1000, 0x2000), None);
     }
 
     #[test]
     fn rounds_of_access_heat_stamp_pages_and_say_what_they_could_track() {
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
         let round = |ts, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
             Event::new(ts, Source::PageScan, Body::Accesses { start: 0x1000, end: 0x9000, tracked, accessed })
         };
@@ -1464,11 +1612,11 @@ mod tests {
         // first said of 0x3000..0x5000 no longer holds.
         assert_eq!(r.access_tracked(0x1000, 0x9000), 0x3000);
         assert_eq!(r.access_tracked(0x3000, 0x6000), 0);
-        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x2000 }));
+        m.apply(at(40, Body::unmap(0x1000, 0x2000)));
         let r = m.residency();
         assert_eq!((r.last_accessed(0x1000, 0x3000), r.access_tracked(0x1000, 0x3000)), (None, 0));
         // A mapping made after a round started does not take its findings.
-        m.apply(at(50, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(at(50, Body::map(anon(0x1000, 0x3000, "rw-p"))));
         m.apply(round(45, vec![(0x1000, 0x3000)], vec![(0x1000, 0x3000)]));
         assert_eq!(m.residency().last_accessed(0x1000, 0x3000), None);
     }
@@ -1477,7 +1625,7 @@ mod tests {
     fn sharing_scans_say_which_pages_share_their_frames() {
         use crate::pages::Sharers;
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
         let scan = |ts, runs: Vec<(u64, u64, u8)>| {
             Event::new(ts, Source::PageScan, Body::Sharing { start: 0x1000, end: 0x9000, runs })
         };
@@ -1493,7 +1641,7 @@ mod tests {
         let c = m.residency().sharing(0x1000, 0x9000);
         assert_eq!((c.private, c.with_one, c.with_more, c.shared), (2, 5, 0, 1));
         assert_eq!(m.residency().sharing(0x1000, 0x2000).private, 1);
-        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x8000 }));
+        m.apply(at(40, Body::unmap(0x1000, 0x8000)));
         assert_eq!(m.residency().sharing(0x1000, 0x9000).total(), 0);
     }
 
@@ -1501,13 +1649,121 @@ mod tests {
     fn rss_and_discards_update_counters_and_pages() {
         use crate::pages::{PageFlags, PageRun};
         let mut m = Model::default();
-        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x1000, 0x5000, "rw-p"))));
         let runs = vec![PageRun { start: 0x1000, end: 0x5000, flags: PageFlags(PageFlags::PRESENT) }];
         m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x5000, runs }));
-        m.apply(at(12, Body::Discard { start: 0x2000, len: 0x2000 }));
+        m.apply(at(12, Body::discard(0x2000, 0x2000)));
         assert_eq!(m.residency().counts(0x1000, 0x5000).present, 2);
         m.apply(at(13, Body::Rss { file: 3 << 20, anon: 5 << 20, swap: 0, shmem: 1 << 20 }));
         assert_eq!(m.counters().rss, 9 << 20);
         assert!(m.is_traced());
+    }
+
+    /// An event of thread 7, traced with stack `stack`.
+    fn call(ts: u64, stack: StackId, body: Body) -> Event {
+        let body = match body {
+            Body::Map { vma, .. } => Body::Map { vma, stack },
+            Body::Remap { old_start, old_len, new_start, new_len, begin_ns, .. } => {
+                Body::Remap { old_start, old_len, new_start, new_len, begin_ns, stack }
+            }
+            other => other,
+        };
+        Event { ts_ns: ts, tid: 7, src: Source::Agent, body }
+    }
+
+    fn origins(m: &Model) -> Vec<(u64, u64, MapCall, StackId)> {
+        m.origins_in(0, u64::MAX).map(|o| (o.start, o.end, o.call, o.stack)).collect()
+    }
+
+    #[test]
+    fn traced_mappings_remember_the_call_that_made_them() {
+        let mut m = Model::default();
+        m.apply(call(10, 3, Body::map(anon(0x1000, 0x9000, "rw-p"))));
+        let o = *m.origin_at(0x4000).unwrap();
+        assert_eq!((o.call, o.stack, o.tid, o.ts_ns), (MapCall::Mmap, 3, 7, 10));
+        // A change of permissions splits the mapping, not its origin.
+        m.apply(at(12, Body::Protect { start: 0x3000, len: 0x2000, perms: Perms::parse("r--p").unwrap(), stack: 4 }));
+        assert_eq!(m.vma_count(), 3);
+        assert_eq!(origins(&m), vec![(0x1000, 0x9000, MapCall::Mmap, 3)]);
+        // Unmapping the middle cuts it in two.
+        m.apply(at(14, Body::unmap(0x4000, 0x1000)));
+        assert_eq!(origins(&m), vec![(0x1000, 0x4000, MapCall::Mmap, 3), (0x5000, 0x9000, MapCall::Mmap, 3)]);
+        assert!(m.origin_at(0x4000).is_none());
+        // A mapping only /proc saw has none.
+        m.apply(ev(Body::map(anon(0x20000, 0x21000, "rw-p"))));
+        assert!(m.origin_at(0x20000).is_none());
+        // Moved by mremap: the memory at the new place comes from that call.
+        let mv = Body::Remap {
+            old_start: 0x5000,
+            old_len: 0x4000,
+            new_start: 0x30000,
+            new_len: 0x5000,
+            begin_ns: 19,
+            stack: NO_STACK,
+        };
+        m.apply(call(20, 5, mv));
+        assert!(m.origin_at(0x5000).is_none());
+        assert_eq!(m.origin_at(0x34000).map(|o| (o.call, o.stack)), Some((MapCall::Mremap, 5)));
+        // The program break grows by brk.
+        let mut heap = anon(0x50000, 0x52000, "rw-p");
+        heap.name = Some("[heap]".into());
+        m.apply(call(30, 6, Body::map(heap)));
+        assert_eq!(m.origin_at(0x51000).map(|o| o.call), Some(MapCall::Brk));
+        // A new program: nothing of the old one is left.
+        m.apply(at(40, Body::unmap(0, u64::MAX)));
+        assert!(origins(&m).is_empty());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_origins_unless_it_shows_other_memory() {
+        let mut m = Model::default();
+        // Two traced mmaps side by side, which the kernel merges into one
+        // mapping: the next /proc snapshot lists it whole.
+        m.apply(call(10, 1, Body::map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(call(11, 2, Body::map(anon(0x3000, 0x5000, "rw-p"))));
+        m.apply(Event::new(15, Source::ProcPoll, Body::map(anon(0x1000, 0x5000, "rw-p"))));
+        assert_eq!(m.vma_count(), 1);
+        assert_eq!(origins(&m), vec![(0x1000, 0x3000, MapCall::Mmap, 1), (0x3000, 0x5000, MapCall::Mmap, 2)]);
+        // Where it shows a file instead, the memory is not the traced one.
+        let mut file = file_vma(0x3000, 0x5000, 0);
+        file.perms = Perms::parse("rw-p").unwrap();
+        m.apply(Event::new(20, Source::ProcPoll, Body::map(file)));
+        assert_eq!(origins(&m), vec![(0x1000, 0x3000, MapCall::Mmap, 1)]);
+    }
+
+    #[test]
+    fn the_call_site_is_the_first_frame_outside_the_c_library() {
+        let mut m = Model::default();
+        let mut libc = file_vma(0x7000, 0x8000, 0);
+        libc.name = Some("/usr/lib/x86_64-linux-gnu/libc.so.6".into());
+        m.apply(ev(Body::map(libc)));
+        let mut prog = file_vma(0x9000, 0xa000, 0);
+        prog.name = Some("/usr/bin/prog".into());
+        m.apply(ev(Body::map(prog)));
+        let mut agent = file_vma(0xb000, 0xc000, 0);
+        agent.name = Some("/memfd:libmv_agent.so (deleted)".into());
+        m.apply(ev(Body::map(agent)));
+        let named = |m: &mut Model, id: StackId, frames: Vec<u64>, names: &[&str]| {
+            m.apply(ev(Body::Stack { id, frames }));
+            m.apply(ev(Body::StackNames { id, names: names.iter().map(|&n| n.into()).collect() }));
+        };
+        // mmap's wrapper, the allocator's unnamed insides, malloc, then the
+        // program: the program's function made the mapping.
+        named(&mut m, 1, vec![0x7010, 0x7020, 0x7030, 0x9010, 0x9020], &["mmap", "0x7020", "malloc", "grab", "main"]);
+        assert_eq!(m.call_site(1), Some(3));
+        // The agent's stacks start in the caller.
+        named(&mut m, 2, vec![0x9030, 0x9020], &["map_region", "main"]);
+        assert_eq!(m.call_site(2), Some(0));
+        // Only the loader and the C library: no site in the program.
+        named(&mut m, 3, vec![0x7010, 0x7040], &["mmap", "0x7040"]);
+        assert_eq!(m.call_site(3), None);
+        // Names not known yet.
+        m.apply(ev(Body::Stack { id: 4, frames: vec![0x9030] }));
+        assert_eq!(m.call_site(4), None);
+        // A thread's stack, mapped by the C library's pthread_create, which
+        // the program called through mviewer's agent.
+        let frames = vec![0x7010, 0x7050, 0xb010, 0x9040];
+        named(&mut m, 5, frames, &["mmap", "0x7050", "pthread_create", "start_workers"]);
+        assert_eq!(m.call_site(5), Some(3));
     }
 }

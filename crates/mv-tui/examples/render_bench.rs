@@ -47,7 +47,7 @@ fn main() {
     };
     let mut app = App::new(TargetSummary::default());
     app.truecolor = true;
-    app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::Map(vma))]));
+    app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::map(vma))]));
 
     let scan = scan_event();
     let t = Instant::now();

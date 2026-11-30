@@ -61,8 +61,8 @@ pub fn diff_vmas(old: &[Vma], new: &[Vma]) -> Vec<Body> {
     }
     removed
         .into_iter()
-        .map(|v| Body::Unmap { start: v.start, len: v.len() })
-        .chain(added.into_iter().map(|v| Body::Map(v.clone())))
+        .map(|v| Body::unmap(v.start, v.len()))
+        .chain(added.into_iter().map(|v| Body::map(v.clone())))
         .collect()
 }
 
@@ -132,8 +132,8 @@ mod tests {
         apply_all(&mut model, diff_vmas(&[], &old));
         let bodies = diff_vmas(&old, &new);
         // Removals first.
-        let first_map = bodies.iter().position(|b| matches!(b, Body::Map(_))).unwrap();
-        assert!(bodies[first_map..].iter().all(|b| matches!(b, Body::Map(_))));
+        let first_map = bodies.iter().position(|b| matches!(b, Body::Map { .. })).unwrap();
+        assert!(bodies[first_map..].iter().all(|b| matches!(b, Body::Map { .. })));
         apply_all(&mut model, bodies);
         let got: Vec<_> = model.vmas().map(|v| (v.start, v.end, v.perms)).collect();
         let want: Vec<_> = new.iter().map(|v| (v.start, v.end, v.perms)).collect();
@@ -239,7 +239,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconc
                 if counts(v) {
                     drift += wrong_bytes(model, v);
                 }
-                maps.push(Body::Map(v.clone()));
+                maps.push(Body::map(v.clone()));
             }
             continue;
         }
@@ -250,7 +250,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconc
                 if counts(v) {
                     drift += wrong_bytes(model, &part);
                 }
-                maps.push(Body::Map(part));
+                maps.push(Body::map(part));
             }
         }
     }
@@ -269,7 +269,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconc
                 if count_drift && p.name.as_deref() != Some("[stack]") {
                     drift += e - s;
                 }
-                unmaps.push(Body::Unmap { start: s, len: e - s });
+                unmaps.push(Body::unmap(s, e - s));
             }
             match next {
                 Some(s) => {
@@ -381,7 +381,7 @@ mod reconcile_tests {
     #[test]
     fn an_up_to_date_model_needs_no_correction() {
         let mut m = Model::default();
-        m.apply(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))));
         let r = reconcile(&m, &[anon(0x1000, 0x3000, "rw-p")], &[]);
         assert!(r.bodies.is_empty());
     }
@@ -392,8 +392,8 @@ mod reconcile_tests {
         let mut out = Vec::new();
         rec.pass(sync(5, 4, vec![]), &mut out);
         // Two adjacent mmaps, which the kernel merges into one mapping.
-        rec.pass(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
-        rec.pass(traced(11, Body::Map(anon(0x3000, 0x5000, "rw-p"))), &mut out);
+        rec.pass(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
+        rec.pass(traced(11, Body::map(anon(0x3000, 0x5000, "rw-p"))), &mut out);
         let runs = vec![PageRun { start: 0x1000, end: 0x5000, flags: PageFlags(PageFlags::PRESENT) }];
         rec.pass(Event::new(12, Source::PageScan, Body::PageRuns { start: 0x1000, end: 0x5000, runs }), &mut out);
         rec.pass(sync(20, 19, vec![anon(0x1000, 0x5000, "rw-p")]), &mut out);
@@ -407,7 +407,7 @@ mod reconcile_tests {
     #[test]
     fn missed_changes_are_corrected_and_counted_as_drift() {
         let mut m = Model::default();
-        m.apply(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))));
         m.apply(sync(11, 10, vec![anon(0x1000, 0x3000, "rw-p")]));
         // eBPF missed an munmap of the first page and a new mapping.
         m.apply(sync(20, 19, vec![anon(0x2000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "r--p")]));
@@ -419,10 +419,10 @@ mod reconcile_tests {
     fn ranges_changed_during_the_read_are_left_for_the_next_snapshot() {
         let mut rec = Reconciler::default();
         let mut out = Vec::new();
-        rec.pass(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
+        rec.pass(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
         // The snapshot was read from 15 to 25; at 20 the mapping was
         // unmapped, but the snapshot read that part before the change.
-        rec.pass(traced(20, Body::Unmap { start: 0x1000, len: 0x2000 }), &mut out);
+        rec.pass(traced(20, Body::unmap(0x1000, 0x2000)), &mut out);
         out.clear();
         rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
         assert!(matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0 }, .. }]), "{out:?}");

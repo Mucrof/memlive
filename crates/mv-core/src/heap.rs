@@ -102,6 +102,47 @@ pub fn is_allocator_frame(name: &str) -> bool {
     ALLOCATOR_FRAMES.iter().any(|p| name.starts_with(p))
 }
 
+/// The C library's functions that make a system call changing the
+/// address space for their caller (`syscall` makes any).
+pub const MAPPING_CALLS: &[&str] = &[
+    "mmap",
+    "mmap64",
+    "__mmap",
+    "__mmap64",
+    "munmap",
+    "__munmap",
+    "mprotect",
+    "__mprotect",
+    "pkey_mprotect",
+    "mremap",
+    "__mremap",
+    "madvise",
+    "__madvise",
+    "brk",
+    "__brk",
+    "sbrk",
+    "__sbrk",
+    "syscall",
+];
+
+/// Whether `name` (a frame's function) is one of [`MAPPING_CALLS`].
+pub fn is_mapping_call(name: &str) -> bool {
+    MAPPING_CALLS.contains(&name)
+}
+
+/// Whether `path` is the C library, the dynamic loader or mviewer's own
+/// preload agent (a memory file, `/memfd:libmv_agent.so`), whose code
+/// makes system calls on behalf of the program: their frames in a call
+/// stack are the means, not the reason. The internal functions of a
+/// stripped C library have no names, so they are recognized by the file
+/// they are in.
+pub fn is_system_library(path: &str) -> bool {
+    let file = path.rsplit(['/', ':']).next().unwrap_or(path);
+    ["libc.so", "libc-", "ld-linux", "ld-musl", "ld.so", "libpthread", "libmv_agent"]
+        .iter()
+        .any(|p| file.starts_with(p))
+}
+
 /// A block of one of the program's own pools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolBlock {

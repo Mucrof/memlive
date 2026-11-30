@@ -422,7 +422,7 @@ mod tests {
         while stack.is_none() {
             if let ToViewer::Events(events) = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
                 stack = events.iter().find_map(|e| match &e.body {
-                    mv_core::Body::Map(v) if v.name.as_deref() == Some("[stack]") => Some(v.end - 4096),
+                    mv_core::Body::Map { vma: v, .. } if v.name.as_deref() == Some("[stack]") => Some(v.end - 4096),
                     _ => None,
                 });
             }

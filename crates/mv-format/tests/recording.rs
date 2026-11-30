@@ -42,8 +42,8 @@ fn session(n: usize, seed: u64) -> Vec<Event> {
         let start = BASE + slot * 0x40_0000;
         let len = (1 + rng.below(256)) * PAGE_SIZE;
         let body = match rng.below(10) {
-            0..=2 => Body::Map(vma(start, start + len, if rng.below(2) == 0 { "rw-p" } else { "r--p" })),
-            3 => Body::Unmap { start, len },
+            0..=2 => Body::map(vma(start, start + len, if rng.below(2) == 0 { "rw-p" } else { "r--p" })),
+            3 => Body::unmap(start, len),
             4..=6 => {
                 let mut runs = Vec::new();
                 let mut p = start;

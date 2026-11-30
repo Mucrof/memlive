@@ -72,7 +72,7 @@ impl Kind {
     /// The kind of an event the Events tab can list.
     pub fn of(body: &Body) -> Option<Kind> {
         Some(match body {
-            Body::Map(_) => Kind::Map,
+            Body::Map { .. } => Kind::Map,
             Body::Unmap { .. } => Kind::Unmap,
             Body::Protect { .. } => Kind::Protect,
             Body::Remap { .. } => Kind::Remap,
@@ -232,7 +232,7 @@ mod tests {
 
     fn mapping(start: u64, end: u64) -> Body {
         let perms = Perms::parse("rw-p").unwrap();
-        Body::Map(Vma {
+        Body::map(Vma {
             start,
             end,
             perms,
@@ -249,9 +249,9 @@ mod tests {
         let f = EventFilter::parse("unmap, prot t 42 0x1000+4K").unwrap();
         assert_eq!(f.tid, Some(42));
         assert_eq!(f.range, Range::Fixed(0x1000, 0x2000));
-        assert!(f.matches(&at(42, Body::Unmap { start: 0x1800, len: 0x100 }), None));
-        assert!(!f.matches(&at(42, Body::Unmap { start: 0x2000, len: 0x100 }), None), "outside the range");
-        assert!(!f.matches(&at(7, Body::Unmap { start: 0x1800, len: 0x100 }), None), "another thread");
+        assert!(f.matches(&at(42, Body::unmap(0x1800, 0x100)), None));
+        assert!(!f.matches(&at(42, Body::unmap(0x2000, 0x100)), None), "outside the range");
+        assert!(!f.matches(&at(7, Body::unmap(0x1800, 0x100)), None), "another thread");
         assert!(!f.matches(&at(42, mapping(0x1000, 0x2000)), None), "another kind");
         assert_eq!(EventFilter::parse("0x10-0x20").unwrap().range, Range::Fixed(0x10, 0x20));
         assert_eq!(EventFilter::parse("tid42").unwrap().tid, Some(42));

@@ -25,7 +25,7 @@ fn heap(start: u64) -> Event {
     Event::new(
         1,
         Source::ProcPoll,
-        Body::Map(Vma { start, end: start + 0x21000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind }),
+        Body::map(Vma { start, end: start + 0x21000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind }),
     )
 }
 

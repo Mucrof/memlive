@@ -15,7 +15,7 @@ fn vma(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Eve
     let name: Option<Arc<str>> = name.map(Arc::from);
     let v =
         Vma { start, end, perms, offset: 0, dev: (8, 1), inode, kind: classify(perms, inode, name.as_deref()), name };
-    Event::new(1, Source::ProcPoll, Body::Map(v))
+    Event::new(1, Source::ProcPoll, Body::map(v))
 }
 
 /// A small process: an executable, a heap, a glibc-style arena with a guard
@@ -352,7 +352,7 @@ fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
     let mut app = sample_app();
     let at = |ts: u64, body| Event::new(ts, Source::Ebpf, body);
     app.ingest(Message::Events(vec![
-        at(2_000_000_000, Body::Unmap { start: 0, len: u64::MAX }),
+        at(2_000_000_000, Body::unmap(0, u64::MAX)),
         at(2_000_000_000, Body::Exec { name: "worker".into() }),
         at(4_000_000_000, Body::Counters(Counters { rss: 4 << 20, threads: 1, ..Default::default() })),
     ]));

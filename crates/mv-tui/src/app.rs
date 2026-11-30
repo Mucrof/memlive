@@ -2640,7 +2640,7 @@ mod tests {
                 kind: classify(perms, 0, name.as_deref()),
                 name,
             };
-            app.apply_live(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+            app.apply_live(Event::new(0, Source::ProcPoll, Body::map(vma)));
         }
         app
     }
@@ -2757,7 +2757,7 @@ mod tests {
         // The executable is a file: an inode of its own.
         let mut exe = app.view().vma_at(0x10000).unwrap().clone();
         exe.inode = 42;
-        app.apply_live(Event::new(1, Source::ProcPoll, Body::Map(exe)));
+        app.apply_live(Event::new(1, Source::ProcPoll, Body::map(exe)));
         app = app.with_symbols(Arc::new(FakeSymbols));
         fixed_grid(&mut app);
         let type_in = |app: &mut App, text: &str| {
@@ -2924,7 +2924,7 @@ mod tests {
             name: None,
             kind: classify(perms, 0, None),
         };
-        app.ingest(Message::Events(vec![Event::new(0, Source::ProcPoll, Body::Map(vma))]));
+        app.ingest(Message::Events(vec![Event::new(0, Source::ProcPoll, Body::map(vma))]));
         assert_eq!(app.view().vma_count(), 0, "the frozen view does not change");
         assert_eq!(app.live().vma_count(), 1, "but the live model does");
         app.handle_key(key(KeyCode::Char(' ')));

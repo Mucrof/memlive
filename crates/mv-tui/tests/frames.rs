@@ -55,7 +55,7 @@ fn map(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Eve
     let name: Option<Arc<str>> = name.map(Arc::from);
     let v =
         Vma { start, end, perms, offset: 0, dev: (8, 1), inode, kind: classify(perms, inode, name.as_deref()), name };
-    at(S, Source::ProcPoll, Body::Map(v))
+    at(S, Source::ProcPoll, Body::map(v))
 }
 
 /// A residency scan of `[start, end)` at `ts`, with the given runs.

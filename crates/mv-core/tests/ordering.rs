@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use mv_core::heap::{Allocation, Tally, ThreadHeap};
+use mv_core::heap::{Allocation, NO_STACK, Tally, ThreadHeap};
 use mv_core::sequencer::Sequencer;
 use mv_core::vma::classify;
 use mv_core::{Body, Event, Model, Perms, Source, Vma};
@@ -195,7 +195,7 @@ impl Sim {
             name: None,
             kind: classify(p, 0, None),
         };
-        sim.emit(2 * STEP_NS, 1, Body::Map(arena));
+        sim.emit(2 * STEP_NS, 1, Body::map(arena));
         sim.now = 10 * STEP_NS;
         sim
     }
@@ -438,14 +438,15 @@ impl Sim {
                     p.published = true;
                 }
                 let v = self.vma(s, pages, perms);
-                self.emit(now, tid, Body::Map(v));
+                self.emit(now, tid, Body::map(v));
             }
             Op::Munmap { start, len } => {
-                self.emit(entry, tid, Body::Unmap { start: page_addr(start), len: len as u64 * PAGE });
+                self.emit(entry, tid, Body::unmap(page_addr(start), len as u64 * PAGE));
             }
             Op::Mprotect { start, len, perms: p } => {
                 self.lock_pages(start, len, false);
-                let body = Body::Protect { start: page_addr(start), len: len as u64 * PAGE, perms: perms(p) };
+                let body =
+                    Body::Protect { start: page_addr(start), len: len as u64 * PAGE, perms: perms(p), stack: NO_STACK };
                 self.emit(now, tid, body);
             }
             Op::Mremap { start, len, new_len, to } => {
@@ -460,6 +461,7 @@ impl Sim {
                     new_start: page_addr(d),
                     new_len: new_len as u64 * PAGE,
                     begin_ns: entry,
+                    stack: NO_STACK,
                 };
                 self.emit(now, tid, body);
             }

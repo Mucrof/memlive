@@ -25,10 +25,10 @@ fn session() -> Vec<Event> {
     for i in 0..10u64 {
         let ts = SEC + i * SEC;
         let start = 0x10000 * (i + 1);
-        v.push(Event::new(ts, Source::ProcPoll, Body::Map(vma(start, start + 0x8000))));
+        v.push(Event::new(ts, Source::ProcPoll, Body::map(vma(start, start + 0x8000))));
         v.push(Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss: (i + 1) << 20, ..Default::default() })));
         if i == 6 {
-            v.push(Event::new(ts + 1, Source::ProcPoll, Body::Unmap { start: 0x30000, len: 0x8000 }));
+            v.push(Event::new(ts + 1, Source::ProcPoll, Body::unmap(0x30000, 0x8000)));
         }
     }
     v
@@ -131,7 +131,7 @@ fn live_sessions_pause_rewind_and_return() {
     }
     assert_eq!(app.view().vma_count(), 5, "five seconds back, before the unmap");
     // The present keeps changing meanwhile.
-    let late = Event::new(20 * SEC, Source::ProcPoll, Body::Map(vma(0x900000, 0x908000)));
+    let late = Event::new(20 * SEC, Source::ProcPoll, Body::map(vma(0x900000, 0x908000)));
     writer.push(late.clone()).unwrap();
     app.ingest(Message::Events(vec![late]));
     assert_eq!(app.view().vma_count(), 5, "the past does not move");
@@ -211,7 +211,7 @@ fn a_paused_screen_does_not_change_while_the_present_does() {
     for i in 0..10u64 {
         let ts = 12 * SEC + i * SEC;
         let start = 0x10000 * (i + 1);
-        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Map(vma(start, start + 0x10000))));
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::map(vma(start, start + 0x10000))));
         let runs = vec![PageRun { start, end: start + 0x10000, flags: PageFlags(PageFlags::PRESENT) }];
         feed(
             &mut app,
@@ -298,7 +298,7 @@ fn session_time_keeps_running_while_no_events_arrive() {
     let clock = now.clone();
     let mut app = App::new(TargetSummary::default()).with_clock(move || clock.get());
     now.set(SEC);
-    app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::Map(vma(0x10000, 0x18000)))]));
+    app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("LIVE +0.0s") && panel.contains("session 0.0s"), "{panel}");
     now.set(8 * SEC + SEC / 2);
@@ -319,7 +319,7 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
     let path = temp("biography");
     let at = |ts: u64, tid: u32, body| Event { ts_ns: ts * SEC, tid, src: Source::Agent, body };
     let events = vec![
-        Event::new(SEC, Source::ProcPoll, Body::Map(vma(0x10000, 0x20000))),
+        Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x20000))),
         at(1, 7, Body::HeapTraced { from_start: true }),
         at(2, 7, Body::Alloc { addr: 0x10100, size: 64, stack: 1 }),
         at(3, 8, Body::Alloc { addr: 0x18000, size: 64, stack: 1 }), // elsewhere

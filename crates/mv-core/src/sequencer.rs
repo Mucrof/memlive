@@ -191,7 +191,7 @@ mod tests {
     fn removals_go_first_on_equal_time_and_stragglers_pass_through() {
         let mut s = Sequencer::new(10);
         s.push(Event::new(50, Source::Ebpf, Body::ThreadStart { tid: 1, name: "a".into() }), 50);
-        s.push(Event::new(50, Source::Ebpf, Body::Unmap { start: 0, len: 4096 }), 50);
+        s.push(Event::new(50, Source::Ebpf, Body::unmap(0, 4096)), 50);
         let mut out = Vec::new();
         s.release(100, &mut out);
         assert!(matches!(out[0].body, Body::Unmap { .. }));
@@ -249,7 +249,7 @@ mod tests {
                 let back = if next(10) == 0 { next(30) } else { 0 };
                 let ts = (now.saturating_sub(200) + clocks[c] % 200).saturating_sub(back).max(s.released_up_to + 1);
                 let e = if next(3) == 0 {
-                    Event::new(ts, Source::Ebpf, Body::Unmap { start: step, len: 1 })
+                    Event::new(ts, Source::Ebpf, Body::unmap(step, 1))
                 } else {
                     Event::new(ts, Source::Ebpf, Body::Mark { label: step.to_string().into() })
                 };

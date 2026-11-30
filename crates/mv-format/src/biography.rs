@@ -37,7 +37,7 @@ pub struct Biography {
 pub fn touches(e: &Event, start: u64, end: u64) -> bool {
     let hit = |s: u64, e: u64| s < end && e.max(s + 1) > start;
     match &e.body {
-        Body::Map(_) | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. } | Body::Discard { .. } => {
+        Body::Map { .. } | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. } | Body::Discard { .. } => {
             e.body.ranges().into_iter().any(|(s, e)| hit(s, e))
         }
         Body::ThreadStack { start: s, end: e, .. } => hit(*s, *e),
