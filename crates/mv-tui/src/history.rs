@@ -36,12 +36,15 @@ pub struct RecordingInfo {
     pub kept: bool,
 }
 
-/// What the timeline draws: RSS over time and the marks.
+/// What the timeline draws: RSS over time, the marks, and the programs
+/// the target executed.
 #[derive(Debug, Default)]
 pub struct Timeline {
     /// `(time, RSS)` samples from the counters events.
     pub samples: Vec<(u64, u64)>,
     pub marks: Vec<(u64, Arc<str>)>,
+    /// Each exec of a new program: an epoch, with the program's name.
+    pub execs: Vec<(u64, Arc<str>)>,
     pub start: Option<u64>,
     pub end: u64,
 }
@@ -61,6 +64,12 @@ impl Timeline {
                 }
             }
             Body::Mark { label } => self.marks.push((e.ts_ns, label.clone())),
+            // Reported by eBPF and again by /proc (see `Model::execs`).
+            Body::Exec { name }
+                if !self.execs.last().is_some_and(|(t, n)| n == name && e.ts_ns.abs_diff(*t) < 2_000_000_000) =>
+            {
+                self.execs.push((e.ts_ns, name.clone()))
+            }
             _ => {}
         }
     }
@@ -70,11 +79,13 @@ impl Timeline {
         t.saturating_sub(self.start.unwrap_or(t)) as f64 / 1e9
     }
 
-    /// First mark after `t`, wrapping around to the first mark.
-    pub fn next_mark(&self, t: u64) -> Option<u64> {
-        let mut times: Vec<u64> = self.marks.iter().map(|(t, _)| *t).collect();
-        times.sort_unstable();
-        times.iter().copied().find(|&m| m > t).or_else(|| times.first().copied())
+    /// First mark or exec after `t`, wrapping around to the first, with
+    /// what it is ("mark 2", "exec ls").
+    pub fn next_mark(&self, t: u64) -> Option<(u64, String)> {
+        let mut all: Vec<(u64, String)> = self.marks.iter().map(|(t, l)| (*t, l.to_string())).collect();
+        all.extend(self.execs.iter().map(|(t, n)| (*t, format!("exec {n}"))));
+        all.sort();
+        all.iter().find(|(m, _)| *m > t).or_else(|| all.first()).cloned()
     }
 }
 
@@ -140,6 +151,7 @@ pub fn describe(e: &Event) -> String {
         Body::PageRuns { .. } => "page residency changed".to_string(),
         Body::Mark { label } => format!("mark {label}"),
         Body::Fork { child, name } => format!("started child process {child} ({name})"),
+        Body::Exec { name } => format!("executed {name}"),
         Body::Alloc { addr, size, .. } => format!("thread {} allocated {size} bytes at {addr:#x}", e.tid),
         Body::Free { addr, .. } => format!("thread {} freed the block at {addr:#x}", e.tid),
         Body::Realloc { old, new, size, .. } => {

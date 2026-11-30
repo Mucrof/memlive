@@ -303,6 +303,15 @@ pub enum Body {
         child: u32,
         name: Arc<str>,
     },
+    /// The target executed a new program, named `name` (its new command
+    /// name), which starts a new epoch: the old program's memory is gone
+    /// (eBPF reports that as the removal of the whole address space, before
+    /// this event), and whatever comes after belongs to the new one. eBPF
+    /// stamps it when it happens; /proc snapshots when they first see the
+    /// new program.
+    Exec {
+        name: Arc<str>,
+    },
 }
 
 impl Body {

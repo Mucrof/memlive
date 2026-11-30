@@ -78,6 +78,29 @@ fn poller_builds_the_model_and_reports_exit() {
     drop(poller);
 }
 
+/// A shell that executes another program: the poller reports the exec
+/// once, with the new program's name.
+#[test]
+fn poller_reports_the_program_a_process_executes() {
+    let args = ["-c", "sleep 0.4; exec sleep 3"].map(OsString::from);
+    let child = launch::launch(&OsString::from("sh"), &args, None).expect("starting sh");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(20), ..Default::default() };
+    let poller = Poller::spawn(child.id(), cfg, Some(child), tx);
+    let mut execs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
+            execs.extend(evs.into_iter().filter_map(|e| match e.body {
+                Body::Exec { name } => Some(name.to_string()),
+                _ => None,
+            }));
+        }
+    }
+    drop(poller);
+    assert_eq!(execs, vec!["sleep".to_string()]);
+}
+
 #[test]
 fn rejects_missing_and_kernel_processes() {
     assert!(target::inspect(u32::MAX - 1).is_err());

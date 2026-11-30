@@ -41,10 +41,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// copy-on-write view; version 8, the target's child processes; version 9, the
 /// parent of a child process followed with `-f`; version 10, the heap kept page
 /// by page in keyframes; version 11, costs estimated for uprobes; version 12,
-/// the mappings a creation replaced, which a late mremap may still move. Older
-/// files cannot be read: neither their keyframes nor their events decode with
-/// the newer model.
-pub const VERSION: u32 = 12;
+/// the mappings a creation replaced, which a late mremap may still move;
+/// version 13, the programs the target executed. Older files cannot be read:
+/// neither their keyframes nor their events decode with the newer model.
+pub const VERSION: u32 = 13;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

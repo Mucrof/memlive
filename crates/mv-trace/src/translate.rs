@@ -331,11 +331,12 @@ impl Translator {
                     push(r.ts_ns, Body::Fork { child, name: name([a[2], a[3]]) });
                 } else {
                     // The target executed a new program: its whole address
-                    // space was replaced. The kernel maps the new program
-                    // without system calls, so the next /proc snapshot
-                    // brings it in.
+                    // space was replaced, and a new epoch starts. The
+                    // kernel maps the new program without system calls, so
+                    // the next /proc snapshot brings it in.
                     self.brk = None;
                     push(r.ts_ns, Body::Unmap { start: 0, len: u64::MAX });
+                    push(r.ts_ns, Body::Exec { name: name([a[2], a[3]]) });
                 }
             }
             kind::STACK_POINTER => push(r.ts_ns, Body::StackPointer { tid: r.tid, sp: a[0] }),
@@ -464,5 +465,10 @@ mod tests {
         let exec = run(&mut t, rec(kind::EXEC, 0, 9, [21, 1, comm(b"ls\0\0\0\0\0\0"), 0, 0, 0], 0));
         let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
         assert_eq!(bodies, vec![Body::ThreadExit { tid: 21 }, Body::Fork { child: 21, name: "ls".into() }]);
+        // The target itself executes a program: its memory is gone, and a
+        // new epoch starts.
+        let exec = run(&mut t, rec(kind::EXEC, 0, 10, [10, 0, comm(b"worker\0\0"), 0, 0, 0], 0));
+        let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
+        assert_eq!(bodies, vec![Body::Unmap { start: 0, len: u64::MAX }, Body::Exec { name: "worker".into() }]);
     }
 }

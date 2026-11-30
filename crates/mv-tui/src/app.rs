@@ -924,13 +924,13 @@ impl App {
     }
 
     fn jump_to_next_mark(&mut self) {
-        let Some(t) = self.timeline.next_mark(self.playhead()) else {
+        let Some((t, what)) = self.timeline.next_mark(self.playhead()) else {
             self.set_status("no marks yet: m sets one");
             return;
         };
         if self.enter_history() {
             self.seek(|p| p.seek_time(t));
-            self.set_status(format!("mark at +{:.1}s", self.timeline.rel(t)));
+            self.set_status(format!("{what} at +{:.1}s", self.timeline.rel(t)));
         }
     }
 

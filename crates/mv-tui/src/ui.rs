@@ -161,11 +161,16 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         None if t.launched => "run".into(),
         None => "attach".into(),
     };
-    let left = Line::from(vec![
+    let mut left = Line::from(vec![
         " mviewer".bold(),
         Span::styled(format!(" · pid {} · {mode} · ", t.pid), dim()),
         Span::raw(what),
     ]);
+    // The program it runs now, if it executed another since it started.
+    if let Some((_, name)) = app.view().execs().last() {
+        left.push_span(Span::styled("  ⇒ ", dim()));
+        left.push_span(Span::raw(name.to_string()).bold());
+    }
     let state = match (&app.mode, exit_text(app)) {
         (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
         (Mode::Live, None) => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
@@ -1436,6 +1441,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
         Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
         Body::Fork { child, name } => ("child ", Color::Cyan, format!("process {child} started ({name})")),
+        Body::Exec { name } => ("exec  ", Color::White, format!("executed {name}: a new epoch")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
         Body::Protect { start, len, perms } => (
@@ -1965,6 +1971,10 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     }
     for (t, _) in tl.marks.iter().filter(|(t, _)| *t <= end) {
         put(buf, inner.x + x_of(*t) as u16, marks_y, "◆", Style::new().fg(Color::Yellow));
+    }
+    // An exec starts a new epoch: the program before it is gone.
+    for (t, _) in tl.execs.iter().filter(|(t, _)| *t <= end) {
+        put(buf, inner.x + x_of(*t) as u16, marks_y, "▼", Style::new().fg(Color::White).bold());
     }
     put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());
 }

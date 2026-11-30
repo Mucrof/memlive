@@ -344,3 +344,21 @@ fn the_sharing_view_tells_private_pages_from_shared_ones() {
         assert!(screen.contains(label), "{label}");
     }
 }
+
+/// The target executed another program: the header names it, the timeline marks
+/// the epoch, and `'` goes to it.
+#[test]
+fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
+    let mut app = sample_app();
+    let at = |ts: u64, body| Event::new(ts, Source::Ebpf, body);
+    app.ingest(Message::Events(vec![
+        at(2_000_000_000, Body::Unmap { start: 0, len: u64::MAX }),
+        at(2_000_000_000, Body::Exec { name: "worker".into() }),
+        at(4_000_000_000, Body::Counters(Counters { rss: 4 << 20, threads: 1, ..Default::default() })),
+    ]));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.lines().next().is_some_and(|l| l.contains("⇒ worker")), "the header names the new program");
+    assert!(screen.contains('▼'), "the timeline marks the epoch");
+    // ' goes to marks and execs (in a session with a rewind buffer).
+    assert_eq!(app.timeline.next_mark(0), Some((2_000_000_000, "exec worker".to_string())));
+}

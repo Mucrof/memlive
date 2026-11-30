@@ -98,6 +98,8 @@ struct State {
     threads: BTreeMap<u32, Arc<str>>,
     /// The child processes listed at the last tick, all reported.
     children: BTreeSet<u32>,
+    /// The program the process runs, as the last tick saw it (see `Image`).
+    image: Option<Image>,
     counters: Counters,
     last_smaps: Option<Instant>,
     warned: bool,
@@ -107,6 +109,35 @@ struct State {
     /// Moving average of how long a tick plus its pause took, in seconds.
     avg_period: f64,
     avg_busy: f64,
+}
+
+/// What changes when a process executes a program: the executable, and
+/// where the kernel put the vdso, which address space randomization places
+/// anew at every exec, also when a program executes itself again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Image {
+    exe: std::path::PathBuf,
+    vdso: Option<u64>,
+}
+
+/// mviewer's own executable.
+fn own_exe() -> Option<&'static std::path::PathBuf> {
+    static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::fs::read_link("/proc/self/exe").ok()).as_ref()
+}
+
+impl Image {
+    fn of(pid: u32, vmas: &[Vma]) -> Option<Image> {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(Image { exe, vdso: vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start) })
+    }
+
+    /// Whether `now` is another program than `self`. Without a vdso in
+    /// both (randomization off, or a snapshot torn at the wrong place),
+    /// only a change of executable tells.
+    fn replaced_by(&self, now: &Image) -> bool {
+        self.exe != now.exe || matches!((self.vdso, now.vdso), (Some(a), Some(b)) if a != b)
+    }
 }
 
 fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
@@ -119,6 +150,7 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
         vmas: Vec::new(),
         threads: BTreeMap::new(),
         children: BTreeSet::new(),
+        image: None,
         counters: Counters::default(),
         last_smaps: None,
         warned: false,
@@ -223,6 +255,18 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             // model, turns it into corrections (mv_core::reconcile). It is
             // stamped when reading finished and says when reading started,
             // because changes in between may or may not be in it.
+            // A new program: an epoch, stamped before the snapshot that shows
+            // its memory.
+            if let Some(now) = Image::of(pid, &vmas) {
+                // A program mviewer launched runs mviewer's own executable
+                // until it executes the program: that exec is its start.
+                let launch = st.image.as_ref().is_some_and(|before| Some(&before.exe) == own_exe());
+                if !launch && st.image.as_ref().is_some_and(|before| before.replaced_by(&now)) {
+                    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                    events.push(ev(Body::Exec { name: name.trim_end().into() }));
+                }
+                st.image = Some(now);
+            }
             if cfg.always_sync || vmas != st.vmas {
                 if let Some(shared) = &cfg.publish_maps {
                     shared.publish(&vmas);

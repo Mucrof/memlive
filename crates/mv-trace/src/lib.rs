@@ -224,8 +224,8 @@ struct Probed {
     file: FileId,
 }
 
-/// How long after a launch the C library the program maps is compared
-/// with the one probed: the dynamic loader maps it within
+/// How long after a launch or an exec the C library the program maps is
+/// compared with the one probed: the dynamic loader maps it within
 /// milliseconds, a busy machine may take longer.
 const VERIFY_FOR: Duration = Duration::from_secs(10);
 /// How often it is compared: at every collection of records during the
@@ -515,6 +515,7 @@ impl Tracer {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TraceStats::default());
         let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
+        let launch_exec = cfg.from_start;
         let reader = Reader {
             ebpf,
             ring,
@@ -532,6 +533,7 @@ impl Tracer {
             pid,
             probed,
             verify_until,
+            launch_exec,
         };
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -588,8 +590,11 @@ struct Reader {
     /// The file whose allocator is probed, if allocations are traced.
     probed: Option<Probed>,
     /// Until when the C library the program maps is to be compared with
-    /// the one probed (after a launch).
+    /// the one probed (after a launch, and after an exec).
     verify_until: Option<Instant>,
+    /// A launched program is traced from before its exec, which is its
+    /// start rather than a new program: that first exec is no epoch.
+    launch_exec: bool,
 }
 
 /// Traced allocator calls so far, for what they cost the program.
@@ -622,6 +627,10 @@ impl Reader {
             let mut pfd = libc::pollfd { fd: self.ring.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
+            // An exec of the target among the records, handled once they
+            // are read (the ring is borrowed meanwhile); its events carry
+            // the exec's time, which orders them.
+            let mut exec_at = None;
             while let Some(item) = self.ring.next() {
                 if item.len() < 12 {
                     continue;
@@ -648,8 +657,18 @@ impl Reader {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     self.calls.frees += (kind == kind::FREE) as u64;
                     self.translator.translate(&r, &mut batch);
+                    if kind == kind::EXEC && batch.last().is_some_and(|e| matches!(e.body, Body::Exec { .. })) {
+                        exec_at = Some(r.ts_ns);
+                    }
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(ts) = exec_at {
+                if std::mem::take(&mut self.launch_exec) {
+                    batch.retain(|e| e.ts_ns != ts || !matches!(e.body, Body::Exec { .. }));
+                } else {
+                    self.after_exec(ts, &mut batch);
+                }
             }
             if let Some(until) = self.verify_until
                 && (until.saturating_duration_since(Instant::now()) > VERIFY_FOR - VERIFY_SOON
@@ -685,12 +704,32 @@ impl Reader {
         }
     }
 
+    /// The target executed a new program. Its allocations are traced from its
+    /// first one, so the heap starts over with nothing unknown, as for a
+    /// launched program; and the C library it maps is compared with the one
+    /// probed, since it may be another.
+    fn after_exec(&mut self, ts: u64, batch: &mut Vec<Event>) {
+        if self.probed.is_none() {
+            return;
+        }
+        batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        self.verify_until = Some(Instant::now() + VERIFY_FOR);
+        // State mode: the old program's blocks are gone with its memory.
+        if let Some(live) = &mut self.live {
+            let keys: Vec<u64> = live.keys().filter_map(Result::ok).collect();
+            for k in keys {
+                let _ = live.remove(&k);
+            }
+            self.known.clear();
+        }
+    }
+
     /// Compares the C library the program maps with the one whose
     /// allocator is probed, until `until`. Probes on another file would never
     /// fire, and allocations would go untraced without a word: where the
-    /// program maps another C library, or none (its allocator is then in the
-    /// executable), the probes are attached there too, and the user is told
-    /// what was missed.
+    /// program maps another C library, or none (a statically linked program it
+    /// executed), the probes are attached there too, and the user is told what
+    /// was missed.
     fn verify_allocator(&mut self, until: Instant) {
         let Some(probed) = self.probed.clone() else {
             self.verify_until = None;

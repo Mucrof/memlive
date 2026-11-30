@@ -26,6 +26,11 @@ pub const KEYFRAME_LOG: usize = 500;
 pub const TOMBSTONE_HORIZON_NS: u64 = 10_000_000_000;
 const MAX_TOMBSTONES: usize = 4096;
 
+/// How far apart two reports of the same exec can be: eBPF's, stamped when
+/// it happens, and the /proc poller's, stamped at the snapshot that first
+/// shows the new program, a poll interval or so later.
+const EXEC_REPORTS_NS: u64 = 2_000_000_000;
+
 mod trimmed_log {
     use std::collections::VecDeque;
 
@@ -154,6 +159,8 @@ pub struct Model {
     threads: BTreeMap<u32, ThreadInfo>,
     /// The target's child processes, in the order they were reported.
     children: Vec<ChildProcess>,
+    /// The programs the target executed, with when, oldest first.
+    execs: Vec<(u64, Arc<str>)>,
     counters: Counters,
     mapped_bytes: u64,
     exited: Option<ExitInfo>,
@@ -440,6 +447,15 @@ impl Model {
                 true
             }
             Body::Mark { .. } => true,
+            Body::Exec { name } => {
+                // eBPF reports an exec when it happens, and the next /proc
+                // snapshot sees the new program too: keep the first report.
+                let seen = self.execs.last().is_some_and(|(t, n)| n == name && ts.abs_diff(*t) < EXEC_REPORTS_NS);
+                if !seen {
+                    self.execs.push((ts, name.clone()));
+                }
+                !seen
+            }
             Body::Fork { child, name } => {
                 // eBPF reports a fork when it happens, and the next /proc
                 // snapshot finds the same child: keep the first report. A
@@ -951,6 +967,12 @@ impl Model {
     }
 
     /// The target's child processes reported so far, oldest first.
+    /// The programs the target executed while it was watched, with when,
+    /// oldest first: each starts a new epoch.
+    pub fn execs(&self) -> &[(u64, Arc<str>)] {
+        &self.execs
+    }
+
     pub fn children(&self) -> &[ChildProcess] {
         &self.children
     }
@@ -1225,6 +1247,18 @@ mod tests {
         let mv = Body::Remap { old_start: 0x20000, old_len: 0x1000, new_start: 0x50000, new_len: 0x2000, begin_ns: 10 };
         m.apply(at(40, mv));
         assert_eq!(ranges(&m), vec![(0x1f000, 0x22000, "r--p".into()), (0x50000, 0x52000, "---p".into())]);
+    }
+
+    /// An exec is an epoch; reported by eBPF and again by the next /proc
+    /// snapshot, it is one.
+    #[test]
+    fn an_exec_reported_twice_is_one_epoch() {
+        let mut m = Model::default();
+        m.apply(at(1_000_000_000, Body::Exec { name: "sh".into() }));
+        m.apply(Event::new(1_080_000_000, Source::ProcPoll, Body::Exec { name: "sh".into() }));
+        m.apply(at(5_000_000_000, Body::Exec { name: "heap-workers".into() }));
+        let names: Vec<(u64, &str)> = m.execs().iter().map(|(t, n)| (*t, n.as_ref())).collect();
+        assert_eq!(names, vec![(1_000_000_000, "sh"), (5_000_000_000, "heap-workers")]);
     }
 
     #[test]
