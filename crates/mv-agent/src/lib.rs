@@ -295,6 +295,15 @@ unsafe fn setup() -> bool {
     let h = header();
     h.clock_ns.store(clock, Ordering::Relaxed);
     h.images.fetch_add(1, Ordering::AcqRel);
+    // The fallback ring's lock, if a thread of the program this process ran
+    // before held it when the process executed this one: every such thread
+    // is gone, and the one that executed took the process's id, which is
+    // this thread's now (and this thread holds nothing yet).
+    let lock = &h.fallback_lock;
+    let holder = lock.load(Ordering::Acquire);
+    if holder != 0 && (holder == pid || thread_gone(holder)) {
+        let _ = lock.compare_exchange(holder, 0, Ordering::Release, Ordering::Relaxed);
+    }
     // If this process recorded before it executed this program, its rings
     // hold what the previous program wrote, and the threads that owned
     // them are gone: they go back to mviewer, which frees them once read.
@@ -598,6 +607,45 @@ unsafe fn publish(r: &RingHeader, index: u32, size: u64, head: u64, len: u64, re
     r.head.store(head + len, Ordering::Release);
 }
 
+/// Whether thread `tid` is gone: no such thread, or one that exited and
+/// waits to be reaped (a killed child's main thread stays a zombie until
+/// its parent reaps it, and `tkill` still finds it). Reads its state from
+/// /proc with system calls and a buffer on the stack: nothing allocates.
+unsafe fn thread_gone(tid: u32) -> bool {
+    if libc::syscall(libc::SYS_tkill, tid as libc::c_long, 0) == -1 {
+        return *libc::__errno_location() == libc::ESRCH;
+    }
+    // "/proc/<tid>/stat"
+    let mut path = [0u8; 32];
+    path[..6].copy_from_slice(b"/proc/");
+    let mut digits = [0u8; 10];
+    let (mut n, mut v) = (0, tid);
+    loop {
+        digits[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        path[6 + i] = digits[n - 1 - i];
+    }
+    path[6 + n..6 + n + 5].copy_from_slice(b"/stat");
+    let fd = libc::syscall(libc::SYS_open, path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) as c_int;
+    if fd < 0 {
+        return *libc::__errno_location() == libc::ENOENT;
+    }
+    let mut buf = [0u8; 256];
+    let got = libc::syscall(libc::SYS_read, fd, buf.as_mut_ptr(), buf.len()) as isize;
+    libc::syscall(libc::SYS_close, fd);
+    // The state follows the name, which is in parentheses and may hold
+    // any byte: after the last ") ".
+    let text = &buf[..got.max(0) as usize];
+    let Some(close) = text.iter().rposition(|&b| b == b')') else { return false };
+    matches!(text.get(close + 2), Some(b'Z' | b'X'))
+}
+
 /// Writes into the shared fallback ring. `wait_for_lock` is false for calls
 /// from a signal handler, which must not wait for a lock that the
 /// interrupted code may hold.
@@ -622,8 +670,7 @@ unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
             if spins.is_multiple_of(1024)
                 && holder != 0
                 && holder != me
-                && libc::syscall(libc::SYS_tkill, holder as libc::c_long, 0) == -1
-                && *libc::__errno_location() == libc::ESRCH
+                && thread_gone(holder)
                 && lock.compare_exchange(holder, me, Ordering::Acquire, Ordering::Relaxed).is_ok()
             {
                 break;
@@ -1453,4 +1500,35 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
         mapping_call(fp, kind::BRK, 0, [new, old as u64, 0], new, entry);
     }
     old
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_is_gone_when_it_does_not_exist_or_waits_to_be_reaped() {
+        // SAFETY: plain system calls; the child only exits.
+        unsafe {
+            let me = libc::syscall(libc::SYS_gettid) as u32;
+            assert!(!thread_gone(me), "this thread lives");
+            assert!(thread_gone(0x3fff_fff0), "no such thread");
+            let child = libc::fork();
+            if child == 0 {
+                libc::_exit(0);
+            }
+            // Exited and not reaped: a zombie, which tkill still finds.
+            let mut zombie = false;
+            for _ in 0..200 {
+                if thread_gone(child as u32) {
+                    zombie = true;
+                    break;
+                }
+                libc::usleep(5000);
+            }
+            assert!(zombie, "the exited child counts as gone before it is reaped");
+            libc::waitpid(child, core::ptr::null_mut(), 0);
+            assert!(thread_gone(child as u32), "reaped: no such thread");
+        }
+    }
 }
