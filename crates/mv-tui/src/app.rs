@@ -1,7 +1,7 @@
 //! Application state and input handling, independent of drawing.
 
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 use mv_core::focus::Focus;
@@ -11,6 +11,7 @@ use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{format_size, parse_addr, parse_size};
 use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
+use mv_format::biography::{self, Biography};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::heapview::{self, Baseline, SiteSort, Solo};
@@ -249,6 +250,9 @@ pub struct App {
     pub marks_tx: Option<SyncSender<Message>>,
     /// Asks the heap walker for a walk, when this session has one.
     pub walker: Option<SyncSender<()>>,
+    /// The biography of an address range shown in the Events tab, while one is
+    /// open.
+    pub biography: Option<BiographyView>,
     /// Time of the latest heap walk the status line announced.
     walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
@@ -284,6 +288,30 @@ pub struct App {
     pub quit: bool,
 }
 
+/// An address range's biography, being read from the recording or read.
+pub struct BiographyView {
+    pub start: u64,
+    pub end: u64,
+    pub state: BiographyState,
+    /// The selected event, an index into the biography's events.
+    pub selected: usize,
+}
+
+pub enum BiographyState {
+    /// Read in a thread of its own; the fraction of the recording read.
+    Reading {
+        progress: f64,
+        from: Receiver<BiographyNews>,
+    },
+    Done(Biography),
+    Failed(String),
+}
+
+pub enum BiographyNews {
+    Progress(f64),
+    Done(Result<Biography, String>),
+}
+
 impl App {
     pub fn new(target: TargetSummary) -> App {
         App {
@@ -301,6 +329,7 @@ impl App {
             recording: None,
             marks_tx: None,
             walker: None,
+            biography: None,
             walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
@@ -648,6 +677,96 @@ impl App {
     /// Advances playback by `elapsed` wall time. Returns true if the view
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
+        let read = self.poll_biography();
+        self.tick_playback(elapsed) || read
+    }
+
+    /// Takes what the thread reading a biography has sent; true if anything.
+    fn poll_biography(&mut self) -> bool {
+        let Some(BiographyView { state: BiographyState::Reading { progress, from }, .. }) = self.biography.as_mut()
+        else {
+            return false;
+        };
+        let mut news = false;
+        let mut done = None;
+        while let Ok(m) = from.try_recv() {
+            news = true;
+            match m {
+                BiographyNews::Progress(p) => *progress = p,
+                BiographyNews::Done(r) => done = Some(r),
+            }
+        }
+        if let Some(r) = done
+            && let Some(view) = self.biography.as_mut()
+        {
+            view.state = match r {
+                Ok(b) => {
+                    view.selected = b.events.len().saturating_sub(1);
+                    BiographyState::Done(b)
+                }
+                Err(e) => BiographyState::Failed(e),
+            };
+        }
+        news
+    }
+
+    /// `B`: reads the biography of the cursor's cell from the recording; in
+    /// the hex view, of the block under the hex cursor, or of its line of 16
+    /// bytes if no block is there.
+    fn open_biography(&mut self) {
+        let Some(player) = &self.player else {
+            self.set_status("no recording in this session (--no-dvr): an address's biography is read from it");
+            return;
+        };
+        let (start, end) = match (&self.hex, self.grid.cursor) {
+            (Some(hex), _) => match self.view().heap().at(hex.cursor) {
+                Some((a, al)) => (a, a + al.size.max(1)),
+                None => (hex.cursor & !(HEX_ROW_BYTES - 1), (hex.cursor & !(HEX_ROW_BYTES - 1)) + HEX_ROW_BYTES),
+            },
+            (None, Some(cell)) => (cell, cell.saturating_add(self.grid.bytes_per_cell)),
+            (None, None) => return,
+        };
+        let mut reader = match player.reader().reopen() {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_status(format!("reading the recording: {e:#}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("mv-biography".into()).spawn(move || {
+            let result = biography::scan(&mut reader, start, end, |p| tx.send(BiographyNews::Progress(p)).is_ok());
+            let _ = tx.send(BiographyNews::Done(result.map_err(|e| format!("{e:#}"))));
+        });
+        if let Err(e) = spawned {
+            self.set_status(format!("cannot read the biography: {e}"));
+            return;
+        }
+        self.biography =
+            Some(BiographyView { start, end, state: BiographyState::Reading { progress: 0.0, from: rx }, selected: 0 });
+        self.tab = Tab::Events;
+    }
+
+    /// Enter on a biography line: the view moves to just after that event.
+    fn show_biography_moment(&mut self) {
+        let Some(BiographyView { state: BiographyState::Done(b), selected, .. }) = &self.biography else { return };
+        let Some((index, e)) = b.events.get(*selected).cloned() else { return };
+        if !self.enter_history() {
+            return;
+        }
+        let Some(player) = self.player.as_mut() else { return };
+        match player.seek_index(index + 1) {
+            Ok(()) => {
+                self.mode = Mode::History { playing: false, speed: 1.0 };
+                self.tab = Tab::Map;
+                let t = self.timeline.rel(e.ts_ns);
+                self.set_status(format!("at +{t:.3}s, just after: {} (5 returns to the biography)", describe(&e)));
+            }
+            Err(err) => self.set_status(format!("reading the recording: {err:#}")),
+        }
+    }
+
+    fn tick_playback(&mut self, elapsed: Duration) -> bool {
         let Mode::History { playing: true, speed } = self.mode else { return false };
         let Some(player) = self.player.as_mut() else { return false };
         player.refresh();
@@ -1192,6 +1311,7 @@ impl App {
             KeyCode::Char('\'') => self.jump_to_next_mark(),
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(),
+            KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
                 self.color_mode = self.color_mode.next(traced);
@@ -1200,6 +1320,7 @@ impl App {
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
+            KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
             KeyCode::Esc => self.status = None,
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
@@ -1414,6 +1535,29 @@ impl App {
     }
 
     fn handle_events_key(&mut self, key: KeyEvent) {
+        if let Some(view) = self.biography.as_mut() {
+            let n = match &view.state {
+                BiographyState::Done(b) => b.events.len(),
+                _ => 0,
+            };
+            let page = self.grid.rows_visible as usize;
+            let last = n.saturating_sub(1);
+            view.selected = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => view.selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => (view.selected + 1).min(last),
+                KeyCode::PageUp => view.selected.saturating_sub(page),
+                KeyCode::PageDown => (view.selected + page).min(last),
+                KeyCode::Home => 0,
+                KeyCode::End => last,
+                _ => view.selected,
+            };
+            match key.code {
+                KeyCode::Enter => self.show_biography_moment(),
+                KeyCode::Char('B') => self.biography = None,
+                _ => {}
+            }
+            return;
+        }
         let n = self.view().event_log().len();
         let page = self.grid.rows_visible as usize;
         self.events_scroll = match key.code {

@@ -401,6 +401,7 @@ enum IndexSource {
 
 /// Reads a recording, finished or still being written.
 pub struct Reader {
+    path: std::path::PathBuf,
     file: File,
     header: Header,
     index: IndexSource,
@@ -432,7 +433,8 @@ impl Reader {
     pub fn open(path: &Path) -> Result<Reader> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (header, data_start) = read_header(&mut file)?;
-        let mut reader = Reader { file, header, index: IndexSource::Fixed(Vec::new()), recovered: false };
+        let mut reader =
+            Reader { path: path.to_path_buf(), file, header, index: IndexSource::Fixed(Vec::new()), recovered: false };
         let chunks = match reader.read_footer_index() {
             Ok(Some(chunks)) => chunks,
             _ => {
@@ -449,7 +451,18 @@ impl Reader {
     pub fn open_live(path: &Path, index: SharedIndex) -> Result<Reader> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (header, _) = read_header(&mut file)?;
-        Ok(Reader { file, header, index: IndexSource::Live(index), recovered: false })
+        Ok(Reader { path: path.to_path_buf(), file, header, index: IndexSource::Live(index), recovered: false })
+    }
+
+    /// Another reader of the same recording, with a position of its own,
+    /// for reading it in another thread.
+    pub fn reopen(&self) -> Result<Reader> {
+        let file = File::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
+        let index = match &self.index {
+            IndexSource::Fixed(c) => IndexSource::Fixed(c.clone()),
+            IndexSource::Live(shared) => IndexSource::Live(shared.clone()),
+        };
+        Ok(Reader { path: self.path.clone(), file, header: self.header.clone(), index, recovered: self.recovered })
     }
 
     pub fn header(&self) -> &Header {

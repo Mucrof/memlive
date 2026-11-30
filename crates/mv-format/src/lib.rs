@@ -10,6 +10,7 @@
 //! Like `mv-core`, this crate has no Linux dependencies, so recordings made
 //! on Linux can be replayed anywhere.
 
+pub mod biography;
 pub mod codec;
 pub mod export;
 pub mod file;

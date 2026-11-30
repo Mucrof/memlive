@@ -15,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
-use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
+use crate::app::{App, BiographyState, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
 use crate::legend;
@@ -1371,6 +1371,10 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
 fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let height = area.height.saturating_sub(2) as usize;
     app.grid.rows_visible = height.max(1) as u64;
+    if app.biography.is_some() {
+        draw_biography(f, area, app);
+        return;
+    }
     let log = app.view().event_log();
     let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
     let end = log.len().saturating_sub(app.events_scroll);
@@ -1384,6 +1388,99 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let title = format!(" events · {} kept · {follow} · {source} ", log.len());
     f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// The biography of an address range, read from the recording: every event that
+/// changed it, the selected one highlighted.
+fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
+    let Some(view) = &app.biography else { return };
+    let height = area.height.saturating_sub(2) as usize;
+    let aw = addr_width(view.end.saturating_sub(1));
+    let range = format!("[{:#x}, {:#x})", view.start, view.end);
+    let (title, lines): (String, Vec<Line>) = match &view.state {
+        BiographyState::Reading { progress, .. } => (
+            format!(" biography of {range} · reading the recording {:.0}% ", progress * 100.0),
+            vec![Line::styled(" every recorded event is read once; the interface stays usable meanwhile", dim())],
+        ),
+        BiographyState::Failed(why) => {
+            (format!(" biography of {range} "), vec![Line::styled(format!(" could not be read: {why}"), dim())])
+        }
+        BiographyState::Done(b) if b.events.is_empty() => (
+            format!(" biography of {range} · nothing recorded "),
+            vec![Line::styled(" no recorded event changed these addresses (Esc or B: back to the log)", dim())],
+        ),
+        BiographyState::Done(b) => {
+            let kept = if b.total > b.events.len() as u64 {
+                format!(", the last {} kept", b.events.len())
+            } else {
+                String::new()
+            };
+            let title = format!(
+                " biography of {range} · {} events{kept} · up to +{:.1}s · j k select, Enter: that moment, Esc: the log ",
+                b.total,
+                app.timeline.rel(b.scanned_to_ns)
+            );
+            // Keep the selection in view, near the bottom like the log.
+            let first =
+                view.selected.saturating_sub(height.saturating_sub(1)).min(b.events.len().saturating_sub(height));
+            let lines = b.events[first..(first + height).min(b.events.len())]
+                .iter()
+                .enumerate()
+                .map(|(i, (_, e))| {
+                    let line = biography_line(app, e, view.start, view.end, aw);
+                    if first + i == view.selected { line.style(Style::new().reversed()) } else { line }
+                })
+                .collect();
+            (title, lines)
+        }
+    };
+    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// One event of a biography: what `event_line` says, and for allocator
+/// events and walks, which it does not show, what they did here.
+fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line<'static> {
+    let heap = app.live().heap();
+    let site = |stack| short_name(&site_name(heap, stack)).to_string();
+    let who = format!("t{}", e.tid);
+    let (tag, color, text) = match &e.body {
+        Body::Alloc { addr, size, stack } => {
+            ("alloc ", Color::Green, format!("{addr:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)))
+        }
+        Body::Free { addr, size } => {
+            ("free  ", Color::Red, format!("{addr:0aw$x} {:>7} {who}", size.map(format_size_short).unwrap_or_default()))
+        }
+        Body::Realloc { old, new, size, stack, .. } => (
+            "realoc",
+            Color::Yellow,
+            format!("{old:0aw$x} -> {new:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)),
+        ),
+        Body::HeapWalk(w) => {
+            let here: Vec<_> = w.chunks.iter().filter(|c| c.addr < end && c.addr + c.size > start).collect();
+            let text = match here.first() {
+                Some(c) => format!(
+                    "{:0aw$x} {:>7} {}{}",
+                    c.block(),
+                    format_size_short(c.size),
+                    match c.state {
+                        ChunkState::Tcache { .. } | ChunkState::Binned | ChunkState::Top => {
+                            format!("free, {}", free_chunk_place(app, c.state))
+                        }
+                        other => other.describe(),
+                    },
+                    if here.len() > 1 { format!(" (and {} more chunks)", here.len() - 1) } else { String::new() }
+                ),
+                None => String::new(),
+            };
+            ("walk  ", Color::Cyan, text)
+        }
+        _ => return event_line(app, e, aw),
+    };
+    Line::from(vec![
+        Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim()),
+        Span::styled(tag, Style::new().fg(color)),
+        Span::raw(format!(" {text}")),
+    ])
 }
 
 /// The help tab: how to read the map first, then the keys. It scrolls, since
@@ -1442,6 +1539,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key(
             "W",
             "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept",
+        ),
+        key(
+            "B",
+            "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",
         ),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),

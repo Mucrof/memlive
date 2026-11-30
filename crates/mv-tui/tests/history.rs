@@ -274,3 +274,48 @@ fn session_time_keeps_running_while_no_events_arrive() {
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("session 8.0s"), "{panel}");
 }
+
+/// The biography of a cell lists every event that changed it, read from the
+/// recording, and Enter shows the moment of one.
+#[test]
+fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
+    let path = temp("biography");
+    let at = |ts: u64, tid: u32, body| Event { ts_ns: ts * SEC, tid, src: Source::Agent, body };
+    let events = vec![
+        Event::new(SEC, Source::ProcPoll, Body::Map(vma(0x10000, 0x20000))),
+        at(1, 7, Body::HeapTraced { from_start: true }),
+        at(2, 7, Body::Alloc { addr: 0x10100, size: 64, stack: 1 }),
+        at(3, 8, Body::Alloc { addr: 0x18000, size: 64, stack: 1 }), // elsewhere
+        at(4, 9, Body::Free { addr: 0x10100, size: None }),
+        at(5, 8, Body::Alloc { addr: 0x10100, size: 48, stack: 1 }),
+    ];
+    record(&path, &events);
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 256;
+    app.jump_to(0x10100);
+    app.handle_key(key('B'));
+    assert_eq!(app.tab, mv_tui::app::Tab::Events);
+    for _ in 0..200 {
+        app.tick(Duration::from_millis(5));
+        if matches!(app.biography.as_ref().map(|b| &b.state), Some(mv_tui::app::BiographyState::Done(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Some(mv_tui::app::BiographyState::Done(b)) = app.biography.as_ref().map(|b| &b.state) else {
+        panic!("the biography was not read");
+    };
+    let story: Vec<(u64, u32)> = b.events.iter().map(|(_, e)| (e.ts_ns / SEC, e.tid)).collect();
+    assert_eq!(
+        story,
+        vec![(1, 0), (2, 7), (4, 9), (5, 8)],
+        "the mapping, then alloc, free and reuse; not the block elsewhere"
+    );
+    // The free: the view moves to just after it, where the cell is empty.
+    app.handle_key(KeyEvent::from(KeyCode::Up));
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(app.mode, Mode::History { .. }));
+    assert_eq!(app.view().heap().len(), 1, "only the block elsewhere is live then");
+    std::fs::remove_file(&path).unwrap();
+}
