@@ -1,0 +1,101 @@
+//! Renders the interface into an in-memory terminal and checks what a user
+//! would see. Run with `--nocapture` to print the screens.
+
+use std::sync::Arc;
+
+use mv_core::vma::classify;
+use mv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
+use mv_tui::app::Tab;
+use mv_tui::{App, TargetSummary, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn vma(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Event {
+    let perms = Perms::parse(perms).unwrap();
+    let name: Option<Arc<str>> = name.map(Arc::from);
+    let v =
+        Vma { start, end, perms, offset: 0, dev: (8, 1), inode, kind: classify(perms, inode, name.as_deref()), name };
+    Event::new(1, Source::ProcPoll, Body::Map(v))
+}
+
+/// A small process: an executable, a heap, a glibc-style arena with a guard
+/// reservation, libc and a stack.
+fn sample_app() -> App {
+    let mut app =
+        App::new(TargetSummary { pid: 4242, name: "demo".into(), cmdline: "./demo --level 3".into(), launched: true });
+    app.truecolor = true;
+    app.ingest(Message::Events(vec![
+        vma(0x5555_5555_4000, 0x5555_5555_6000, "r--p", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5555_6000, 0x5555_5555_9000, "r-xp", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5555_9000, 0x5555_5555_a000, "rw-p", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5557_0000, 0x5555_5559_1000, "rw-p", 0, Some("[heap]")),
+        vma(0x7f00_0000_0000, 0x7f00_0002_1000, "rw-p", 0, None),
+        vma(0x7f00_0002_1000, 0x7f00_0400_0000, "---p", 0, None),
+        vma(0x7f00_1000_0000, 0x7f00_1002_8000, "r--p", 22, Some("/usr/lib/libc.so.6")),
+        vma(0x7f00_1002_8000, 0x7f00_101b_0000, "r-xp", 22, Some("/usr/lib/libc.so.6")),
+        vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
+        Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
+        Event::new(1, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+    ]));
+    app
+}
+
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    println!("{out}");
+    out
+}
+
+#[test]
+fn overview_fits_and_folds_gaps() {
+    let mut app = sample_app();
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("pid 4242"));
+    assert!(screen.contains("unmapped"), "gaps are folded");
+    assert!(screen.contains("555555550000") || screen.contains("555555554000"), "row gutter shows addresses");
+    assert!(screen.contains("[]"), "cursor is drawn");
+    assert!(screen.contains("/usr/bin/demo"), "inspector shows the mapping under the cursor");
+    assert!(app.grid.fit);
+}
+
+#[test]
+fn zooming_to_pages_shows_exact_rows() {
+    let mut app = sample_app();
+    render(&mut app, 120, 30);
+    app.jump_to(0x7f00_0000_0000);
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('Z')));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("7f0000000000"));
+    assert!(!app.grid.fit);
+}
+
+#[test]
+fn other_tabs_render() {
+    let mut app = sample_app();
+    for tab in [Tab::Mappings, Tab::Threads, Tab::Events, Tab::Help] {
+        app.tab = tab;
+        let screen = render(&mut app, 120, 30);
+        match tab {
+            Tab::Mappings => assert!(screen.contains("libc.so.6")),
+            Tab::Threads => assert!(screen.contains("4242")),
+            Tab::Events => assert!(screen.contains("map")),
+            _ => assert!(screen.contains("zoom")),
+        }
+    }
+}
+
+#[test]
+fn narrow_terminals_drop_the_inspector() {
+    let mut app = sample_app();
+    let screen = render(&mut app, 60, 20);
+    assert!(!screen.contains("inspect"));
+}

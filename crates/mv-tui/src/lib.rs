@@ -1,1 +1,75 @@
-//! ratatui front-end for mviewer (filled in by a later change).
+//! The terminal interface of mviewer.
+//!
+//! The interface consumes the same [`Message`] stream whatever produced it,
+//! so the live poller today and recorded sessions later drive it in exactly
+//! the same way.
+
+pub mod app;
+pub mod palette;
+pub mod ui;
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use mv_core::Message;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event as TermEvent};
+
+pub use app::{App, TargetSummary};
+
+/// Longest wait for input before checking for new data again. This also
+/// bounds the frame rate at roughly 30 frames per second.
+const INPUT_POLL: Duration = Duration::from_millis(33);
+/// Redraw at least this often, so that transient messages expire on time.
+const IDLE_REDRAW: Duration = Duration::from_millis(250);
+
+/// Runs the interface until the user quits. The terminal is restored even
+/// when drawing fails (and, through ratatui's panic hook, on panics).
+pub fn run(target: TargetSummary, rx: Receiver<Message>) -> Result<()> {
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, App::new(target), rx);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message>) -> Result<()> {
+    let mut drawn_generation = None;
+    let mut last_draw = Instant::now();
+    let mut dirty = true;
+    let mut collector_gone = false;
+    loop {
+        // Apply everything that arrived since the last frame.
+        while !collector_gone {
+            match rx.try_recv() {
+                Ok(msg) => app.ingest(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => collector_gone = true,
+            }
+        }
+        if dirty || drawn_generation != Some(app.model.generation()) || last_draw.elapsed() >= IDLE_REDRAW {
+            terminal.draw(|f| ui::draw(f, &mut app))?;
+            drawn_generation = Some(app.model.generation());
+            last_draw = Instant::now();
+            dirty = false;
+        }
+        if event::poll(INPUT_POLL)? {
+            // Handle every queued input event before the next frame, so that
+            // held-down keys do not lag behind.
+            loop {
+                match event::read()? {
+                    TermEvent::Key(key) => app.handle_key(key),
+                    TermEvent::Resize(..) => {}
+                    _ => {}
+                }
+                dirty = true;
+                if app.quit || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        if app.quit {
+            return Ok(());
+        }
+    }
+}

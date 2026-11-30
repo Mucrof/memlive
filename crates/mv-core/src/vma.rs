@@ -94,9 +94,9 @@ impl VmaKind {
             VmaKind::Stack => "stack",
             VmaKind::Anon => "anonymous",
             VmaKind::Shared => "shared",
-            VmaKind::Jit => "jit/anon exec",
-            VmaKind::Guard => "guard/reserved",
-            VmaKind::Kernel => "kernel (vdso…)",
+            VmaKind::Jit => "jit (anon x)",
+            VmaKind::Guard => "guard/reserve",
+            VmaKind::Kernel => "vdso/kernel",
         }
     }
 }

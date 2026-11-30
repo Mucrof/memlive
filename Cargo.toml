@@ -9,8 +9,12 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 mv-core = { path = "crates/mv-core" }
+mv-proc = { path = "crates/mv-proc" }
+mv-tui = { path = "crates/mv-tui" }
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 libc = "0.2"
+ratatui = "0.30"
 
 [package]
 name = "mviewer"
@@ -20,3 +24,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mv-proc.workspace = true
+mv-tui.workspace = true
+anyhow.workspace = true
+clap.workspace = true

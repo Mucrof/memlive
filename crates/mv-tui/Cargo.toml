@@ -6,3 +6,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mv-core.workspace = true
+anyhow.workspace = true
+ratatui.workspace = true
