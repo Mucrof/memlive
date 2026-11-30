@@ -39,15 +39,16 @@ impl Recorder {
     /// forwarding it to `output`. The thread ends, and finishes the file,
     /// when every sender of `input` is gone. With `limit`, recording stops
     /// (and the user is told) once the file reaches that many bytes; the
-    /// file stays valid up to there.
+    /// file stays valid up to there. `cfg` says how the file is created.
     pub fn spawn(
         path: &Path,
         header: &Header,
+        cfg: WriterConfig,
         input: Receiver<Message>,
         output: SyncSender<Message>,
         limit: Option<u64>,
     ) -> Result<Recorder> {
-        let writer = Writer::create(path, header, WriterConfig::default())?;
+        let writer = Writer::create(path, header, cfg)?;
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
         let thread_stats = stats.clone();

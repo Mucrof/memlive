@@ -158,6 +158,14 @@ pub struct WriterConfig {
     /// ...or once its oldest event has waited this long (wall time), so that
     /// live readers see recent events promptly.
     pub flush_every: Duration,
+    /// Create the file only if nothing exists at its path yet, which also
+    /// means never through a symbolic link. For a file whose name mviewer
+    /// chose in a directory another user can write: running as root, it
+    /// must not be tricked into overwriting what such a link points to.
+    pub exclusive: bool,
+    /// Hand the file to this user and group as soon as it exists. Done on
+    /// the open file, so that nothing put in its place can redirect it.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl Default for WriterConfig {
@@ -167,6 +175,8 @@ impl Default for WriterConfig {
             keyframe_every_events: 50_000,
             chunk_events: 4096,
             flush_every: Duration::from_millis(250),
+            exclusive: false,
+            owner: None,
         }
     }
 }
@@ -195,13 +205,23 @@ impl Writer {
     /// contents can be captured).
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true);
+        if cfg.exclusive {
+            opts.create_new(true);
+        } else {
+            opts.create(true).truncate(true);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
         let file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some((uid, gid)) = cfg.owner {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+                .with_context(|| format!("handing {} to user {uid}", path.display()))?;
+        }
         let mut out = BufWriter::new(file);
         let header_bytes = postcard::to_stdvec(header).context("encoding the header")?;
         out.write_all(FILE_MAGIC)?;

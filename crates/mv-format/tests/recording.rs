@@ -219,7 +219,7 @@ fn the_recorder_forwards_everything_it_records() {
     let path = temp_path("recorder");
     let (in_tx, in_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::sync_channel(1 << 16);
-    let recorder = Recorder::spawn(&path, &header(), in_rx, out_tx, None).unwrap();
+    let recorder = Recorder::spawn(&path, &header(), WriterConfig::default(), in_rx, out_tx, None).unwrap();
     let stats = recorder.stats();
     for chunk in events.chunks(100) {
         in_tx.send(Message::Events(chunk.to_vec())).unwrap();
@@ -234,4 +234,23 @@ fn the_recorder_forwards_everything_it_records() {
     player.seek_index(2_000).unwrap();
     assert_eq!(fingerprint(player.model()), reference(&events, 2_000));
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_exclusive_recording_is_never_created_through_a_link() {
+    let path = temp_path("exclusive");
+    let target = temp_path("exclusive-target");
+    std::fs::write(&target, b"precious").unwrap();
+    let _ = std::fs::remove_file(&path);
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let cfg = WriterConfig { exclusive: true, ..Default::default() };
+    assert!(Writer::create(&path, &header(), cfg).is_err(), "something is at the path already");
+    assert_eq!(std::fs::read(&target).unwrap(), b"precious", "the link's target is untouched");
+    std::fs::remove_file(&path).unwrap();
+    // With nothing there, it is created as usual.
+    Writer::create(&path, &header(), cfg).unwrap().finish().unwrap();
+    assert_eq!(Reader::open(&path).unwrap().header().target_pid, 42);
+    for p in [&path, &target] {
+        std::fs::remove_file(p).unwrap();
+    }
 }

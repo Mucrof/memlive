@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mv_core::Message;
 use mv_core::focus::Focus;
-use mv_format::{Header, Player, Reader, Recorder};
+use mv_format::{Header, Player, Reader, Recorder, WriterConfig};
 use mv_proc::{
     PollConfig, Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, doctor, launch, target,
 };
@@ -168,7 +168,7 @@ fn export(file: &Path, format: ExportFormat, at: Option<f64>, output: Option<Pat
         ExportFormat::Chrome => mv_format::export::chrome_trace(&mut player, 100_000_000)?.into_bytes(),
     };
     std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
-    give_to_sudo_user(&out);
+    give_to_invoking_user(&out);
     let when = match format {
         ExportFormat::Chrome => String::new(),
         _ => format!(" at +{:.1}s", (t - first) as f64 / 1e9),
@@ -339,9 +339,59 @@ fn recording_header(target: &TargetSummary) -> Header {
     }
 }
 
-/// Where the temporary rewind recordings go: the per-user runtime
-/// directory (a RAM-backed tmpfs on most systems), else the temp directory.
+/// The user mviewer works for when it runs as root through sudo, doas or
+/// pkexec: their user and group IDs. The files mviewer writes are handed
+/// to them, and the rewind buffer is kept in their runtime directory.
+fn invoking_user() -> Option<(u32, u32)> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let var = |k: &str| std::env::var(k).ok();
+    if let (Some(uid), Some(gid)) = (var("SUDO_UID"), var("SUDO_GID")) {
+        return Some((uid.parse().ok()?, gid.parse().ok()?));
+    }
+    if let Some(uid) = var("PKEXEC_UID") {
+        return user_ids(User::Id(uid.parse().ok()?));
+    }
+    user_ids(User::Name(&std::ffi::CString::new(var("DOAS_USER")?).ok()?))
+}
+
+enum User<'a> {
+    Id(u32),
+    Name(&'a std::ffi::CStr),
+}
+
+/// A user's user and group IDs, from the user database.
+fn user_ids(user: User) -> Option<(u32, u32)> {
+    // SAFETY: passwd is plain data, which the lookup fills.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 << 10];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: both lookups write only into the buffers they are given.
+    let status = unsafe {
+        match user {
+            User::Id(uid) => libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found),
+            User::Name(name) => libc::getpwnam_r(name.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found),
+        }
+    };
+    (status == 0 && !found.is_null()).then_some((pw.pw_uid, pw.pw_gid))
+}
+
+/// Where the temporary rewind recordings go: the runtime directory of the
+/// user mviewer works for, a RAM-backed tmpfs of their own on most systems,
+/// else the temp directory. sudo, doas and pkexec remove `XDG_RUNTIME_DIR`
+/// from the environment, but the directory is still at /run/user/UID; the
+/// temp directory instead is shared by all users, often with a quota per
+/// user, which the rewind buffer would eat into.
 fn rewind_dir() -> PathBuf {
+    if let Some((uid, _)) = invoking_user() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = PathBuf::from(format!("/run/user/{uid}"));
+        if std::fs::metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            return dir;
+        }
+    }
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
@@ -351,7 +401,9 @@ fn rewind_path(pid: u32) -> PathBuf {
 
 /// Deletes rewind recordings left behind by mviewer processes that no
 /// longer run (killed by a signal or for lack of memory, they could not
-/// clean up). Their names end in the pid of the mviewer that wrote them.
+/// clean up). Their names end in the pid of the mviewer that wrote them; a
+/// file that names this process is left from an earlier one with the same
+/// pid, since this one has not written it yet.
 fn remove_stale_rewind_files() {
     let Ok(entries) = std::fs::read_dir(rewind_dir()) else { return };
     for entry in entries.flatten() {
@@ -359,16 +411,18 @@ fn remove_stale_rewind_files() {
         let Some(rest) = name.strip_prefix("mviewer-rewind-").and_then(|r| r.strip_suffix(".mvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
         let comm = std::fs::read_to_string(format!("/proc/{owner}/comm")).unwrap_or_default();
-        if comm.trim() != "mviewer" {
+        if owner == std::process::id() || comm.trim() != "mviewer" {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// How large the temporary rewind recording may grow: half the space free
-/// where it is kept, at most 1 GiB. It lives in RAM on most systems, and a
+/// How large the temporary rewind recording may grow: half of what can
+/// still be written where it is kept, at most 1 GiB. That is the free space
+/// of the file system, or less when `owner`, who will own the file, has a
+/// quota there that leaves less. It lives in RAM on most systems, and a
 /// program allocating millions of times a second fills that quickly.
-fn rewind_limit(path: &Path) -> u64 {
+fn rewind_limit(path: &Path, owner: u32) -> u64 {
     let dir = path.parent().unwrap_or(Path::new("/"));
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 256 << 20 };
     // SAFETY: a valid path and an out-parameter of the right type.
@@ -378,7 +432,36 @@ fn rewind_limit(path: &Path) -> u64 {
     } else {
         256 << 20
     };
-    (free / 2).min(1 << 30)
+    let room = quota_left(dir, owner).map_or(free, |left| left.min(free));
+    (room / 2).min(1 << 30)
+}
+
+/// Bytes `uid` may still write on the file system that holds `dir`, if a
+/// quota limits that user there (as on a tmpfs mounted with `usrquota`).
+fn quota_left(dir: &Path, uid: u32) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    const USRQUOTA: libc::c_int = 0;
+    let d = std::fs::File::open(dir).ok()?;
+    // SAFETY: dqblk is plain data, which the call fills.
+    let mut q: libc::dqblk = unsafe { std::mem::zeroed() };
+    // SAFETY: quotactl_fd (Linux 5.14) with an open descriptor of the file
+    // system and an out-parameter of the type Q_GETQUOTA writes.
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_quotactl_fd,
+            d.as_raw_fd(),
+            libc::QCMD(libc::Q_GETQUOTA, USRQUOTA),
+            uid as libc::c_uint,
+            &mut q as *mut libc::dqblk,
+        )
+    };
+    if status != 0 || q.dqb_valid & libc::QIF_BLIMITS == 0 {
+        return None;
+    }
+    // Limits are in blocks of 1 KiB; 0 means no limit. Writing beyond the
+    // soft limit is refused once its grace time is over.
+    let limit = [q.dqb_bhardlimit, q.dqb_bsoftlimit].into_iter().filter(|&l| l > 0).min()?;
+    Some((limit * 1024).saturating_sub(q.dqb_curspace))
 }
 
 /// A launched program, terminated if mviewer fails before the poller (which
@@ -393,12 +476,12 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Under sudo, hands a recording to the user who ran sudo, so that it is
-/// not left owned by root in their directory.
-fn give_to_sudo_user(path: &Path) {
-    let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) else { return };
-    let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) else { return };
-    let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+/// Under sudo (or doas, pkexec), hands an exported file to the user mviewer
+/// works for, so that it is not left owned by root in their directory.
+fn give_to_invoking_user(path: &Path) {
+    if let Some((uid, gid)) = invoking_user() {
+        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+    }
 }
 
 /// A program started by `mviewer run`, held before it executes, with what
@@ -561,12 +644,18 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     let (rx, recorder) = match &record_path {
         Some((path, kept)) => {
             let (to_ui, rx) = mv_core::pipeline();
-            // The temporary rewind buffer is capped; a recording asked for
-            // with --record is not.
-            let limit = (!*kept).then(|| rewind_limit(path));
-            let recorder = Recorder::spawn(path, &recording_header(&target), collected, to_ui, limit)
+            // The recording belongs to the user mviewer works for. The
+            // temporary rewind buffer, whose name mviewer chose, may be in a
+            // directory that user can write while mviewer runs as root:
+            // nothing that already exists there is opened. It is capped; a
+            // recording asked for with --record is not.
+            let owner = invoking_user();
+            let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
+            // SAFETY: geteuid has no preconditions.
+            let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
+            let limit = (!*kept).then(|| rewind_limit(path, uid));
+            let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, to_ui, limit)
                 .with_context(|| format!("starting the recording at {}", path.display()))?;
-            give_to_sudo_user(path);
             let player = Player::new(Reader::open_live(path, recorder.index())?);
             let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
             app = app.with_recording(player, info, tx.clone());
