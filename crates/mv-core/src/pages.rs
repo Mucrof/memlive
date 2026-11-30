@@ -115,6 +115,16 @@ impl RangeSet {
         if start >= end {
             return;
         }
+        // Usual case for freed blocks, which glibc separates by chunk
+        // headers: the last range starting at or before `end` ends before
+        // `start`, so nothing overlaps or touches. One lookup.
+        match self.ranges.range(..=end).next_back() {
+            Some((_, &e)) if e >= start => {}
+            _ => {
+                self.ranges.insert(start, end);
+                return;
+            }
+        }
         // Absorb every range that overlaps or touches [start, end).
         if let Some((&s, &e)) = self.ranges.range(..=start).next_back()
             && e >= start
@@ -122,9 +132,10 @@ impl RangeSet {
             start = s;
             end = end.max(e);
         }
-        let touching: Vec<u64> = self.ranges.range(start..=end).map(|(&s, _)| s).collect();
-        for s in touching {
-            let e = self.ranges.remove(&s).expect("key just listed");
+        // One at a time, without collecting them first: this runs for every
+        // traced free, millions of times a second.
+        while let Some((&s, &e)) = self.ranges.range(start..=end).next() {
+            self.ranges.remove(&s);
             end = end.max(e);
         }
         self.ranges.insert(start, end);
@@ -134,20 +145,44 @@ impl RangeSet {
         if start >= end {
             return;
         }
-        let mut pieces = Vec::new();
-        let first = self.ranges.range(..start).next_back().filter(|&(_, &e)| e > start).map(|(&s, _)| s);
-        let keys: Vec<u64> = first.into_iter().chain(self.ranges.range(start..end).map(|(&s, _)| s)).collect();
-        for s in keys {
-            let e = self.ranges.remove(&s).expect("key just listed");
+        // The last range starting before `end` is the only one to check
+        // first: ranges do not overlap, so if it ends at or before `start`,
+        // nothing overlaps (an allocation in memory never freed, the usual
+        // case besides reuse). One lookup.
+        let Some((&s, &e)) = self.ranges.range(..end).next_back() else { return };
+        if e <= start {
+            return;
+        }
+        // It overlaps. If it starts at or before `start`, it is the only
+        // one: no other starts between it and `end`, and those before it
+        // end before it (the usual case of an allocation reusing a freed
+        // block).
+        if s <= start {
+            self.ranges.remove(&s);
             if s < start {
-                pieces.push((s, start));
+                self.ranges.insert(s, start);
             }
             if e > end {
-                pieces.push((end, e));
+                self.ranges.insert(end, e);
+            }
+            return;
+        }
+        // Several may overlap: the one straddling `start`, then every one
+        // starting inside, one at a time (no list to allocate).
+        if let Some((&s, &e)) = self.ranges.range(..start).next_back()
+            && e > start
+        {
+            self.ranges.insert(s, start);
+            if e > end {
+                self.ranges.insert(end, e);
+                return;
             }
         }
-        for (s, e) in pieces {
-            self.ranges.insert(s, e);
+        while let Some((&s, &e)) = self.ranges.range(start..end).next() {
+            self.ranges.remove(&s);
+            if e > end {
+                self.ranges.insert(end, e);
+            }
         }
     }
 
@@ -405,5 +440,38 @@ mod tests {
     fn zero_pages_are_present_but_not_resident() {
         let c = PageCounts { present: 10, zero: 4, ..Default::default() };
         assert_eq!(c.resident(), 6);
+    }
+
+    #[test]
+    fn range_sets_agree_with_a_plain_bitmap_under_random_changes() {
+        let mut set = RangeSet::default();
+        let mut bits = [false; 256];
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for step in 0..20_000 {
+            let start = rnd(250);
+            let end = start + 1 + rnd(12).min(255 - start);
+            if rnd(2) == 0 {
+                set.insert(start, end);
+                bits[start as usize..end as usize].fill(true);
+            } else {
+                set.remove(start, end);
+                bits[start as usize..end as usize].fill(false);
+            }
+            // Same coverage, and ranges kept disjoint and apart.
+            for a in 0..256u64 {
+                assert_eq!(set.contains(a), bits[a as usize], "address {a} after step {step}");
+            }
+            let mut last_end = None;
+            for (&s, &e) in &set.ranges {
+                assert!(s < e && last_end.is_none_or(|l| l < s), "ranges must not touch: {:?}", set.ranges);
+                last_end = Some(e);
+            }
+        }
     }
 }

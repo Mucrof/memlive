@@ -163,13 +163,20 @@ pub struct Heap {
     fresh: RangeSet,
     /// Recent frees (address, time), oldest first.
     recent_frees: VecDeque<(u64, u64)>,
+    /// Blocks evicted by a newer allocation that overlapped them, with the
+    /// time of that allocation, oldest first: their own free may still
+    /// arrive. A realloc releases its old block when it is entered but is
+    /// reported when it returns, so another thread can be given the same
+    /// address in between and be reported first.
+    evictions: VecDeque<(u64, Allocation, u64)>,
     newest_free_ns: u64,
     total: Tally,
     /// When allocation tracing started; mappings older than this may hold
     /// blocks nobody told us about ("attach blind spot").
     pub since_ns: Option<u64>,
-    /// Allocations evicted because a newer one overlapped them: a free was
-    /// missed (lost event) or happened before tracing started.
+    /// Allocations evicted because a newer one overlapped them, whose own
+    /// free has not arrived: it was missed (lost event) or happened before
+    /// tracing started.
     pub inferred_frees: u64,
     /// Frees of blocks allocated before tracing started.
     pub frees_of_unknown: u64,
@@ -237,6 +244,13 @@ impl Heap {
             .map(|(a, al)| (*a, al));
         let inside = self.allocs.range(start..end.max(start)).map(|(a, al)| (*a, al));
         before.into_iter().chain(inside)
+    }
+
+    /// Whether a block overlaps `[start, end)`: the last block starting
+    /// before `end` is the only candidate that needs checking, as blocks do
+    /// not overlap each other. One lookup.
+    fn any_overlapping(&self, start: u64, end: u64) -> bool {
+        self.allocs.range(..end.max(start + 1)).next_back().is_some_and(|(a, al)| a + al.size.max(1) > start)
     }
 
     pub fn next_after(&self, addr: u64) -> Option<(u64, &Allocation)> {
@@ -376,14 +390,13 @@ impl Heap {
             return;
         }
         let end = addr + size.max(1);
-        let overlapping: Vec<(u64, Allocation)> = self.overlapping(addr, end).map(|(a, al)| (a, *al)).collect();
-        if overlapping.iter().any(|(_, al)| al.born_ns > ts) {
-            // A newer block lives here: this one was freed in between.
-            return;
-        }
-        for (a, _) in overlapping {
-            self.take(a);
-            self.inferred_frees += 1;
+        // Usually nothing is there; only then is a list needed.
+        if self.any_overlapping(addr, end) {
+            self.evict_overlapping(addr, end, ts);
+            if self.overlapping(addr, end).next().is_some() {
+                // A newer block lives here: this one was freed in between.
+                return;
+            }
         }
         let al = Allocation { size, born_ns: ts, tid, stack };
         self.add_to_pages(addr, &al);
@@ -392,6 +405,24 @@ impl Heap {
         self.total.add(size);
         self.sites.entry(stack).or_default().add(size);
         self.threads.entry(tid).or_default().tally.add(size);
+    }
+
+    /// Before an allocation of `[addr, end)` at `ts`: evicts the older
+    /// blocks there, whose frees were missed or are still to come, unless a
+    /// newer block is there (then nothing changes).
+    fn evict_overlapping(&mut self, addr: u64, end: u64, ts: u64) {
+        let overlapping: Vec<(u64, Allocation)> = self.overlapping(addr, end).map(|(a, al)| (a, *al)).collect();
+        if overlapping.iter().any(|(_, al)| al.born_ns > ts) {
+            return;
+        }
+        for (a, old) in overlapping {
+            self.take(a);
+            self.inferred_frees += 1;
+            self.evictions.push_back((a, old, ts));
+            if self.evictions.len() > FREE_TOMBSTONES {
+                self.evictions.pop_front();
+            }
+        }
     }
 
     /// `tid` freed the block at `addr` at `ts`. `size_hint` is the usable
@@ -407,10 +438,8 @@ impl Heap {
         if self.recent_frees.len() > FREE_TOMBSTONES {
             self.recent_frees.pop_front();
         }
-        match self.allocs.get(&addr) {
-            Some(al) if al.born_ns <= ts => {
-                let owner = al.tid;
-                let size = al.size;
+        match self.allocs.get(&addr).map(|al| (al.born_ns, al.tid, al.size)) {
+            Some((born, owner, size)) if born <= ts => {
                 self.take(addr);
                 self.known_free.insert(addr, addr + size.max(1));
                 if owner != tid {
@@ -418,6 +447,9 @@ impl Heap {
                 }
                 self.threads.entry(tid).or_default().frees_done += 1;
             }
+            // This free belongs to an older block, which a newer one evicted
+            // before the free arrived: pair them, nothing was lost.
+            _ if self.pair_eviction(addr, tid, ts) => {}
             // A newer block: this free belongs to an older one, already gone.
             Some(_) => {}
             None => {
@@ -427,6 +459,21 @@ impl Heap {
                 }
             }
         }
+    }
+
+    /// Pairs a late free of `addr` at `ts` with the eviction of the block
+    /// it frees, if there was one.
+    fn pair_eviction(&mut self, addr: u64, tid: u32, ts: u64) -> bool {
+        let Some(i) = self.evictions.iter().position(|(a, al, at)| *a == addr && al.born_ns <= ts && ts <= *at) else {
+            return false;
+        };
+        let (_, al, _) = self.evictions.remove(i).expect("found above");
+        self.inferred_frees -= 1;
+        if al.tid != tid {
+            self.threads.entry(al.tid).or_default().freed_by_others += 1;
+        }
+        self.threads.entry(tid).or_default().frees_done += 1;
+        true
     }
 
     /// Forgets every allocation inside `[start, end)`, which is no longer
@@ -486,7 +533,8 @@ mod tests {
         h.alloc(0x5000, 64, 2, 2, 30);
         h.free(0x5000, None, 1, 20);
         assert_eq!(h.at(0x5000).map(|(_, al)| al.tid), Some(2));
-        assert_eq!(h.inferred_frees, 1, "the overlap evicted the old block");
+        // The overlap evicted the old block, and the late free explains it.
+        assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0), "nothing was lost");
         // An allocation delivered after its own free is not resurrected.
         h.free(0x9000, None, 1, 50);
         h.alloc(0x9000, 64, 1, 1, 40);
@@ -499,5 +547,30 @@ mod tests {
         h.add_stack(3, vec![1, 2, 3]);
         h.name_stack(3, vec!["operator new(unsigned long)".into(), "Cache::grow()".into(), "main".into()]);
         assert_eq!(h.stack(3).and_then(|s| s.site()), Some("Cache::grow()"));
+    }
+
+    #[test]
+    fn a_realloc_reported_after_the_reuse_of_its_old_block_loses_nothing() {
+        // Thread 1 reallocs p into q: p is released at 10, the call returns
+        // at 40. Thread 2 is given p at 20 and frees it at 30. In time
+        // order of the events (the realloc is stamped at its return), the
+        // reuse comes first and evicts thread 1's block.
+        let mut h = Heap::default();
+        let (p, q) = (0x1000, 0x2000);
+        h.alloc(p, 100, 1, 1, 5);
+        h.alloc(p, 80, 2, 2, 20);
+        assert_eq!(h.inferred_frees, 1, "looks like a loss for now");
+        h.free(p, None, 2, 30);
+        h.free(p, None, 1, 10); // the realloc's release
+        h.alloc(q, 200, 1, 1, 40);
+        assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0), "paired");
+        assert_eq!(h.total().live_bytes, 200);
+        assert_eq!(h.threads()[&1].frees_done, 1);
+        // The same when thread 2 still holds the block.
+        h.alloc(p, 64, 2, 2, 50);
+        h.alloc(p, 32, 3, 3, 60);
+        h.free(p, None, 2, 55);
+        assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0));
+        assert_eq!(h.total().live_bytes, 232);
     }
 }
