@@ -12,6 +12,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("heap-workers");
     let status = Command::new("g++")
         .args(["-O2", "-g", "-std=c++17", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
+        .arg("-I../../include")
         .arg("cpp/heap_workers.cpp")
         .arg("-o")
         .arg(&out)

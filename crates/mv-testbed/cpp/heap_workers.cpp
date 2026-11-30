@@ -10,9 +10,16 @@
 //
 //   tid <n> <worker>          once per worker, at the start
 //   site <name> <live bytes> <live blocks>
+//   window <name> <allocated bytes> <allocation calls> <live bytes> <live blocks>
 //   thread <tid> <live bytes> <live blocks>
 //   block <address> <usable size>   with MV_HEAP_BLOCKS=1, every live block
 //   quiet <phase>
+//
+// The window lines count, per site, what the phase just ended allocated, as
+// mviewer counts allocation calls (a realloc allocates its new block, so
+// grow_block makes two calls), and how much of what it allocated is still
+// live at the quiet point: what `mviewer export --range` over the phase
+// should give.
 //
 // The block lines name every block the program holds, with the size
 // malloc_usable_size reports, for checking the heap walker, which also finds
@@ -21,6 +28,8 @@
 // Before the first quiet point it allocates "early" blocks and waits, so
 // that mviewer can attach after them; phase 1 frees them, which a tracer
 // that attached in between only sees as frees of unknown blocks.
+//
+// Each quiet point is also a mark on mviewer's timeline (include/mviewer.h).
 //
 // With MV_HEAP_LOOP=1 in the environment it never waits: phases follow each
 // other every half second forever, which makes a lively target to watch.
@@ -42,12 +51,22 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 
+#include "mviewer.h"
+
 enum Site { NODES, BUFFERS, VECTORS, STRINGS, GROWN, SITES };
 static const char *SITE_NAMES[SITES] = {"make_node", "make_buffer", "make_vector", "make_string", "grow_block"};
 constexpr int WORKERS = 4;
 
 static std::atomic<long> live_bytes[WORKERS][SITES];
 static std::atomic<long> live_count[WORKERS][SITES];
+// Allocation calls of the current phase and their bytes.
+static std::atomic<long> phase_bytes[WORKERS][SITES];
+static std::atomic<long> phase_calls[WORKERS][SITES];
+
+static void allocated(int w, Site s, long bytes, int calls) {
+    phase_bytes[w][s] += bytes;
+    phase_calls[w][s] += calls;
+}
 
 static void counted(int w, Site s, long bytes, int blocks) {
     live_bytes[w][s] += bytes;
@@ -66,6 +85,7 @@ struct Block {
     Site site;
     long size;
     void *owner;  // the object to delete for C++ sites
+    int phase;    // when it was allocated
 };
 
 __attribute__((noinline)) Node *make_node() { return new Node(); }
@@ -105,42 +125,47 @@ static Block allocate(int w, unsigned &rng) {
     rng = rng * 1103515245 + 12345;
     unsigned r = rng >> 8;
     Site s = Site(r % SITES);
-    Block b{nullptr, w, s, 0, nullptr};
+    Block b{nullptr, w, s, 0, nullptr, 0};
     switch (s) {
         case NODES: {
             Node *n = make_node();
-            b = {n, w, s, (long)sizeof(Node), n};
+            b = {n, w, s, (long)sizeof(Node), n, 0};
             counted(w, s, sizeof(Node), 1);
+            allocated(w, s, sizeof(Node), 1);
             break;
         }
         case BUFFERS: {
             size_t n = 32 + (r >> 4) % 4000;
-            b = {make_buffer(n), w, s, (long)n, nullptr};
+            b = {make_buffer(n), w, s, (long)n, nullptr, 0};
             counted(w, s, n, 1);
+            allocated(w, s, n, 1);
             break;
         }
         case VECTORS: {
             size_t n = 8 + (r >> 4) % 500;
             auto *v = make_vector(n);
             long bytes = (long)(sizeof(std::vector<long>) + n * sizeof(long));
-            b = {v, w, s, bytes, v};
+            b = {v, w, s, bytes, v, 0};
             counted(w, s, bytes, 2);
+            allocated(w, s, bytes, 2);
             break;
         }
         case STRINGS: {
             size_t n = 16 + (r >> 4) % 200;
             auto *str = make_string(n);
             long bytes = (long)(sizeof(std::string) + n + 1);
-            b = {str, w, s, bytes, str};
+            b = {str, w, s, bytes, str, 0};
             counted(w, s, bytes, 2);
+            allocated(w, s, bytes, 2);
             break;
         }
         case GROWN: {
             size_t a = 64 + (r >> 4) % 256, c = a * 3;
             void *p = grow_block(nullptr, a);  // realloc(NULL, a): an allocation
             p = grow_block(p, c);              // moved or grown: one block of c bytes
-            b = {p, w, s, (long)c, nullptr};
+            b = {p, w, s, (long)c, nullptr, 0};
             counted(w, s, c, 1);
+            allocated(w, s, a + c, 2);
             break;
         }
         default: break;
@@ -152,6 +177,7 @@ static void work(int w, int phase, std::vector<Block> &kept) {
     unsigned rng = 1234567u * (w + 1) + 7919u * phase;
     for (int i = 0; i < 3000; i++) {
         Block b = allocate(w, rng);
+        b.phase = phase;
         switch ((rng >> 20) % 4) {
             case 0: release(b); break;                       // freed at once
             case 1: {                                        // handed to the next worker
@@ -185,6 +211,11 @@ static void print_block(const void *p) {
 }
 
 static void report(int phase, const long *tids, const std::vector<Block> *kept) {
+    // Marks the quiet point on mviewer's timeline: the window between two
+    // marks holds one phase.
+    char label[32];
+    snprintf(label, sizeof label, "quiet %d", phase);
+    MV_MARK(label);
     if (getenv("MV_HEAP_BLOCKS") != nullptr) {
         for (int w = 0; w < WORKERS; w++) {
             for (const Block &b : kept[w]) {
@@ -210,6 +241,19 @@ static void report(int phase, const long *tids, const std::vector<Block> *kept) 
         long bytes = 0, count = 0;
         for (int w = 0; w < WORKERS; w++) bytes += live_bytes[w][s], count += live_count[w][s];
         printf("site %s %ld %ld\n", SITE_NAMES[s], bytes, count);
+    }
+    for (int s = 0; s < SITES; s++) {
+        long bytes = 0, calls = 0, live = 0, blocks = 0;
+        for (int w = 0; w < WORKERS; w++) {
+            bytes += phase_bytes[w][s], calls += phase_calls[w][s];
+            for (const Block &b : kept[w]) {
+                if (b.site == s && b.phase == phase) {
+                    live += b.size;
+                    blocks += (b.site == VECTORS || b.site == STRINGS) ? 2 : 1;
+                }
+            }
+        }
+        printf("window %s %ld %ld %ld %ld\n", SITE_NAMES[s], bytes, calls, live, blocks);
     }
     for (int w = 0; w < WORKERS; w++) {
         long bytes = 0, count = 0;
@@ -259,6 +303,9 @@ int main() {
     for (int w = 0; w < WORKERS; w++) printf("tid %ld worker-%d\n", tids[w], w);
     for (void *p : early) free(p);
     for (int p = 1; loop || p <= 3; p++) {
+        for (int w = 0; w < WORKERS; w++) {
+            for (int s = 0; s < SITES; s++) phase_bytes[w][s] = 0, phase_calls[w][s] = 0;
+        }
         done = 0;
         phase = p;
         while (done.load() < WORKERS) usleep(1000);
