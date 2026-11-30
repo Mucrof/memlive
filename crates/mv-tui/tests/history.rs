@@ -322,3 +322,32 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
     assert_eq!(app.view().heap().len(), 1, "only the block elsewhere is live then");
     std::fs::remove_file(&path).unwrap();
 }
+
+/// The full-screen timeline (`t`) has a cursor of its own: moving it
+/// changes nothing shown until Enter brings the view to its moment.
+#[test]
+fn enter_in_the_full_screen_timeline_shows_the_moment_of_its_cursor() {
+    use ratatui::crossterm::event::KeyCode;
+    let path = temp("timeview");
+    record(&path, &session());
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+    app.handle_key(key('t'));
+    assert!(app.time_view.is_some());
+    // Seconds 1 to 10 across 100 columns (none drawn yet): the cursor goes
+    // to the start, then 40 columns on, 3.6 seconds later.
+    app.handle_key(KeyEvent::from(KeyCode::Home));
+    for _ in 0..5 {
+        app.handle_key(key('L'));
+    }
+    assert_eq!(app.view().vma_count(), 9, "moving the cursor shows nothing new");
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.playhead(), SEC + 40 * 90_000_000);
+    assert_eq!(app.view().vma_count(), 4, "the mappings of seconds 1 to 4");
+    assert_eq!(app.time_view.as_ref().unwrap().cursor, None, "the cursor is at the playhead again");
+    // Playback keys still work, and the cursor follows the playhead.
+    app.handle_key(key('>'));
+    assert_eq!(app.view().vma_count(), 5);
+    app.handle_key(key('t'));
+    assert!(app.time_view.is_none());
+    std::fs::remove_file(&path).unwrap();
+}

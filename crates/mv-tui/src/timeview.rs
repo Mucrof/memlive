@@ -1,8 +1,9 @@
-//! The timeline: the panel under every tab.
+//! The timeline: the panel under every tab, and the full screen `t` opens,
+//! which zooms into time and has a cursor of its own.
 //!
-//! It draws the timeline's buckets ([`Timeline`]): for RSS and the live
+//! Both draw the timeline's buckets ([`Timeline`]): for RSS and the live
 //! heap the highest value in each column, so that no peak is lost however
-//! long the session, and for events their rate.
+//! far out the view is, and for events their rate.
 
 use mv_core::units::format_size_short;
 use ratatui::Frame;
@@ -17,6 +18,12 @@ use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
 use crate::ui::{CURSOR_RGB, clip, dim, faint, format_count, put, time_state};
 
+/// The narrowest window the full-screen timeline zooms in to.
+pub const MIN_SPAN_NS: u64 = 100_000_000;
+
+/// Columns left of the full-screen timeline's curves, for their scale.
+pub const GUTTER: u16 = 8;
+
 /// Columns left of the panel's rows, for the curves' names.
 const NAME_W: u16 = 5;
 
@@ -24,6 +31,91 @@ const NAME_W: u16 = 5;
 const LABEL_MAX: usize = 24;
 
 const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/// Which part of the session the full-screen timeline shows, and where its
+/// cursor stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimeView {
+    /// How much time the window spans; None: the whole session.
+    pub span: Option<u64>,
+    /// Where the window ends; None: at the present, which it follows.
+    pub end: Option<u64>,
+    /// Where the cursor stands; None: at the playhead, which it follows.
+    pub cursor: Option<u64>,
+    /// Curves drawn from the lowest value in view rather than from zero.
+    pub fitted: bool,
+    /// Columns the curves took when last drawn: what the cursor moves by.
+    pub columns: u16,
+}
+
+impl TimeView {
+    /// The window shown, `[from, to)`, of a session from `start` to
+    /// `present`.
+    pub fn window(&self, start: u64, present: u64) -> (u64, u64) {
+        let total = present.saturating_sub(start).max(1);
+        let span = self.span.unwrap_or(total).clamp(1, total);
+        let end = self.end.unwrap_or(present).clamp(start + span, present.max(start + span));
+        (end - span, end)
+    }
+
+    /// Where the cursor stands: at the playhead while it follows it.
+    pub fn cursor_at(&self, playhead: u64, start: u64, present: u64) -> u64 {
+        self.cursor.unwrap_or(playhead).clamp(start, present.max(start))
+    }
+
+    /// Puts the cursor at `t`, and moves the window as little as it takes
+    /// to show it.
+    pub fn set_cursor(&mut self, t: u64, start: u64, present: u64) {
+        let t = t.clamp(start, present.max(start));
+        self.cursor = Some(t);
+        let (from, to) = self.window(start, present);
+        if t < from {
+            self.end = Some(t + (to - from));
+        } else if t >= to {
+            self.end = Some(t + 1);
+        }
+        if self.end.is_some_and(|e| e >= present) {
+            self.end = None;
+        }
+    }
+
+    /// Moves the cursor by `columns` columns.
+    pub fn move_cursor(&mut self, columns: i64, playhead: u64, start: u64, present: u64) {
+        let (from, to) = self.window(start, present);
+        let width = if self.columns == 0 { 100 } else { self.columns as u64 };
+        let step = ((to - from) / width).max(1);
+        let at = self.cursor_at(playhead, start, present);
+        let t = if columns < 0 {
+            at.saturating_sub(step * columns.unsigned_abs())
+        } else {
+            at.saturating_add(step * columns as u64)
+        };
+        self.set_cursor(t, start, present);
+    }
+
+    /// Halves (or doubles) the time shown, keeping the cursor where it is
+    /// on the screen.
+    pub fn zoom(&mut self, zoom_in: bool, playhead: u64, start: u64, present: u64) {
+        let (from, to) = self.window(start, present);
+        let span = to - from;
+        let total = present.saturating_sub(start).max(1);
+        let new = if zoom_in { (span / 2).max(MIN_SPAN_NS) } else { span.saturating_mul(2) };
+        if new >= total {
+            (self.span, self.end) = (None, None);
+            return;
+        }
+        let cursor = self.cursor_at(playhead, start, present);
+        let left = ((cursor - from) as u128 * new as u128 / span.max(1) as u128) as u64;
+        let new_from = cursor.saturating_sub(left).max(start);
+        self.span = Some(new);
+        self.end = (new_from + new < present).then_some(new_from + new);
+    }
+
+    /// The whole session again.
+    pub fn fit(&mut self) {
+        (self.span, self.end) = (None, None);
+    }
+}
 
 /// `n` columns over `[from, from + span)`.
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +155,8 @@ enum Unit {
 /// rate over the column twice).
 struct Curve {
     name: &'static str,
+    /// What it measures, for the full screen.
+    about: &'static str,
     color: Color,
     unit: Unit,
     cols: Vec<Option<(f64, f64)>>,
@@ -73,10 +167,27 @@ impl Curve {
         self.cols.iter().flatten().map(|c| c.1).fold(0.0, f64::max)
     }
 
+    fn lowest(&self) -> f64 {
+        self.cols.iter().flatten().map(|c| c.0).fold(f64::INFINITY, f64::min).min(self.peak())
+    }
+
     fn format(&self, v: f64) -> String {
         match self.unit {
             Unit::Bytes => format_size_short(v.round() as u64),
             Unit::PerSecond => format_count(v),
+        }
+    }
+
+    /// A value of the scale, in the gutter's six characters: "1003.1K"
+    /// loses its decimal.
+    fn short(&self, v: f64) -> String {
+        let text = self.format(v);
+        let fits = |t: &str| t.chars().count() <= GUTTER as usize - 2;
+        match text.split_once('.') {
+            Some((whole, rest)) if !fits(&text) => {
+                format!("{whole}{}", rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+            }
+            _ => text,
         }
     }
 }
@@ -90,13 +201,26 @@ fn curves(tl: &Timeline, cols: Columns) -> Vec<Curve> {
             .map(|e| e.map(|e| (e.min as f64, e.max as f64)))
             .collect()
     };
-    let mut curves = vec![Curve { name: "RSS", color: Color::Cyan, unit: Unit::Bytes, cols: spans(&tl.rss) }];
+    let mut curves = vec![Curve {
+        name: "RSS",
+        about: "memory in RAM",
+        color: Color::Cyan,
+        unit: Unit::Bytes,
+        cols: spans(&tl.rss),
+    }];
     if tl.heap_traced() {
-        curves.push(Curve { name: "heap", color: Color::Green, unit: Unit::Bytes, cols: spans(&tl.heap) });
+        curves.push(Curve {
+            name: "heap",
+            about: "bytes in live blocks",
+            color: Color::Green,
+            unit: Unit::Bytes,
+            cols: spans(&tl.heap),
+        });
     }
     let rates = tl.event_rates(cols.from, cols.to(), cols.n as usize);
     curves.push(Curve {
         name: "ev/s",
+        about: "events a second, of every kind",
         color: Color::Magenta,
         unit: Unit::PerSecond,
         cols: rates.into_iter().map(|r| Some((r, r))).collect(),
@@ -136,7 +260,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let watch =
         app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
     let title = format!(
-        " timeline · {} · session {:.1}s{}{watch} · space ,. <> () ^$ m ' w ",
+        " timeline · {} · session {:.1}s{}{watch} · t: full screen · space ,. <> () ^$ m ' w ",
         time_state(app),
         tl.rel(app.present()),
         recording_note(app),
@@ -285,5 +409,293 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline)
     for (x, kind, _) in points.into_iter().filter(|p| !covered[p.0 as usize]) {
         let (glyph, style) = kind.glyph();
         put(buf, x0 + x, y, glyph, style);
+    }
+}
+
+/// Time ticks of `cols`, at least `gap` columns apart: a round step from
+/// the start of the session, and where each tick falls.
+fn ticks(cols: Columns, start: u64, gap: u16) -> (u64, Vec<(u16, u64)>) {
+    const MS: u64 = 1_000_000;
+    const STEPS: [u64; 27] = [
+        1, 2, 5, 10, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000,
+        600_000, 900_000, 1_800_000, 3_600_000, 7_200_000, 14_400_000, 21_600_000, 43_200_000, 86_400_000,
+    ];
+    let step = STEPS
+        .iter()
+        .map(|s| s * MS)
+        .find(|&s| s as u128 * cols.n as u128 / cols.span as u128 >= gap as u128)
+        .unwrap_or(STEPS[STEPS.len() - 1] * MS);
+    let first = cols.from.saturating_sub(start).div_ceil(step) * step + start;
+    let ticks = (0..).map(|k| first + k * step).take_while(|&t| t < cols.to()).map(|t| (cols.x_of(t), t)).collect();
+    (step, ticks)
+}
+
+/// A moment of the session as its distance from the start, with as many
+/// decimals as `step` needs: "+12s", "+12.5s", "+1m30s".
+fn at(rel_ns: u64, step: u64) -> String {
+    let secs = rel_ns as f64 / 1e9;
+    if step >= 60_000_000_000 {
+        let m = rel_ns / 60_000_000_000;
+        return if m >= 60 { format!("+{}h{:02}m", m / 60, m % 60) } else { format!("+{m}m") };
+    }
+    if step >= 1_000_000_000 && rel_ns >= 60_000_000_000 {
+        let s = rel_ns / 1_000_000_000;
+        return format!("+{}m{:02}s", s / 60, s % 60);
+    }
+    let decimals = match step {
+        s if s >= 1_000_000_000 => 0,
+        s if s >= 100_000_000 => 1,
+        s if s >= 10_000_000 => 2,
+        _ => 3,
+    };
+    format!("+{secs:.decimals$}s")
+}
+
+/// A length of time: "47.0s", "350 ms".
+fn length(ns: u64) -> String {
+    match ns {
+        n if n >= 100_000_000_000 => format!("{:.0}s", n as f64 / 1e9),
+        n if n >= 1_000_000_000 => format!("{:.1}s", n as f64 / 1e9),
+        n if n >= 1_000_000 => format!("{:.0} ms", n as f64 / 1e6),
+        n => format!("{:.0} µs", n as f64 / 1e3),
+    }
+}
+
+/// The full-screen timeline (`t`): the window of time the view chose, a
+/// band per curve with its scale, the marks, a time axis, and a cursor
+/// whose moment Enter shows.
+pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
+    let tl = &app.timeline;
+    let view = app.time_view.clone().unwrap_or_default();
+    let Some(start) = tl.start else {
+        f.render_widget(Block::bordered().title(" timeline · nothing recorded yet ").border_style(faint()), area);
+        return;
+    };
+    let present = app.present().max(start + 1);
+    let (from, to) = view.window(start, present);
+    let width = area.width.saturating_sub(2 + GUTTER);
+    let cols = Columns::new(from, to, width);
+    let (step, ticks) = ticks(cols, start, 12);
+    let detail = if tl.bucket_ns > cols.span / cols.n as u64 {
+        format!(" · {} a column, data in steps of {}", length(cols.span / cols.n as u64), length(tl.bucket_ns))
+    } else {
+        format!(" · {} a column", length(cols.span / cols.n as u64))
+    };
+    let title = format!(
+        " timeline · {} · {} to {} of {}{detail}{} ",
+        time_state(app),
+        at(from.saturating_sub(start), step / 10),
+        at(to.saturating_sub(start), step / 10),
+        length(present - start),
+        if view.fitted { " · scale fitted to the view (a)" } else { "" },
+    );
+    let block = Block::bordered().title(title).border_style(faint());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let curves = curves(tl, cols);
+    // A line for the cursor, the marks, the axis and its labels; each
+    // curve a band of a title and at least two rows.
+    let bands = inner.height.saturating_sub(4);
+    let per = bands / curves.len() as u16;
+    if width < 20 || per < 3 {
+        let text = Line::styled(" too small for the full-screen timeline: t closes it", dim());
+        f.render_widget(text, inner);
+        return;
+    }
+    let playhead_t = app.playhead().clamp(start, present);
+    let cursor_t = view.cursor_at(playhead_t, start, present);
+    let (cursor, playhead) = (cols.shows(cursor_t).then(|| cols.x_of(cursor_t)), cols.x_of(playhead_t));
+    let x0 = inner.x + GUTTER;
+    let buf = f.buffer_mut();
+    // The cursor's line: where it is, and the nearest mark.
+    let mut line = vec![
+        Span::styled(" cursor ", dim()),
+        Span::styled(at(cursor_t.saturating_sub(start), step / 100), Style::new().fg(Color::White).bold()),
+    ];
+    if view.cursor.is_none() {
+        line.push(Span::styled(" (at the playhead: h l move it)", dim()));
+    } else {
+        line.push(Span::styled(
+            format!(
+                " · the view shows {}: Enter shows the cursor's moment",
+                at(playhead_t.saturating_sub(start), step / 100)
+            ),
+            dim(),
+        ));
+    }
+    let nearest = tl.marks.iter().map(|m| (m.t, &*m.label)).min_by_key(|(t, _)| t.abs_diff(cursor_t));
+    if let Some((t, label)) = nearest {
+        line.push(Span::styled(" · nearest mark ", dim()));
+        line.push(Span::styled(clip(label, LABEL_MAX), Style::new().fg(Color::Yellow)));
+        line.push(Span::styled(format!(" at {}", at(t.saturating_sub(start), step / 100)), dim()));
+    }
+    buf.set_line(inner.x, inner.y, &Line::from(line), inner.width);
+    for (i, c) in curves.iter().enumerate() {
+        let top = inner.y + 1 + i as u16 * per;
+        let rows = per - 1;
+        let (low, high) = if view.fitted { (c.lowest(), c.peak()) } else { (0.0, c.peak()) };
+        // The band's title: what it measures, at the cursor, and its peak.
+        let value = match cursor.map(|x| c.cols[x as usize]) {
+            Some(Some((lo, hi))) if c.format(lo) != c.format(hi) => format!("{} to {}", c.format(lo), c.format(hi)),
+            Some(Some((_, hi))) => c.format(hi),
+            Some(None) => "nothing yet".to_string(),
+            None => "out of view".to_string(),
+        };
+        let title = Line::from(vec![
+            Span::styled(format!(" {} ", c.name), Style::new().fg(c.color).bold()),
+            Span::styled(format!("{} · ", c.about), dim()),
+            Span::styled(value, Style::new().fg(Color::White)),
+            Span::styled(format!(" at the cursor · peak in view {}", c.format(high)), dim()),
+        ]);
+        buf.set_line(inner.x, top, &title, inner.width);
+        // The scale, on the left.
+        let mut label = |y: u16, v: f64| {
+            let text = format!("{:>w$} ┤", c.short(v), w = GUTTER as usize - 2);
+            buf.set_string(inner.x, y, text, dim());
+        };
+        label(top + 1, high);
+        label(top + rows, low);
+        if rows >= 6 {
+            // The middle of the row half way down.
+            let r = rows - 1 - rows / 2;
+            label(top + 1 + rows / 2, low + (high - low) * (r as f64 + 0.5) / rows as f64);
+        }
+        let range = (high - low).max(1e-9);
+        for (x, v) in c.cols.iter().enumerate() {
+            let x16 = x as u16;
+            let eighths = v.map_or(0, |(_, hi)| {
+                if hi <= low && low == 0.0 {
+                    0
+                } else {
+                    (((hi - low) / range * (rows * 8) as f64).round() as u16).clamp(1, rows * 8)
+                }
+            });
+            let fill = if Some(x16) == cursor {
+                Style::new().fg(Color::White).bold()
+            } else if x16 <= playhead {
+                Style::new().fg(c.color)
+            } else {
+                faint()
+            };
+            for r in 0..rows {
+                let y = top + rows - r;
+                let level = eighths.saturating_sub(r * 8).min(8) as usize;
+                if level > 0 {
+                    put(buf, x0 + x16, y, LEVELS[level], fill);
+                } else if Some(x16) == cursor {
+                    put(buf, x0 + x16, y, "│", Style::new().fg(Color::White));
+                } else if x16 == playhead && cols.shows(playhead_t) {
+                    put(buf, x0 + x16, y, "│", playhead_style(app).not_bold());
+                }
+            }
+        }
+    }
+    let marks_y = inner.y + 1 + per * curves.len() as u16;
+    buf.set_string(inner.x, marks_y, format!("{:>w$}  ", "marks", w = GUTTER as usize - 2), dim());
+    draw_moments(buf, x0, marks_y, cols, tl);
+    // The axis: a tick and a label at each round moment.
+    let (axis_y, labels_y) = (marks_y + 1, marks_y + 2);
+    for x in 0..cols.n {
+        put(buf, x0 + x, axis_y, "─", faint());
+    }
+    let mut free_from = 0u16;
+    for (x, t) in &ticks {
+        put(buf, x0 + x, axis_y, "┬", faint());
+        let text = at(t.saturating_sub(start), step);
+        if *x >= free_from && x + text.chars().count() as u16 <= cols.n {
+            buf.set_string(x0 + x, labels_y, &text, dim());
+            free_from = x + text.chars().count() as u16 + 2;
+        }
+    }
+    if let Some(x) = cursor {
+        put(buf, x0 + x, axis_y, "▲", Style::new().fg(Color::White).bold());
+    }
+    // The playhead is always visible: at the edge the window hides it
+    // beyond, with where it is.
+    if cols.shows(playhead_t) {
+        put(buf, x0 + playhead, axis_y, "▲", playhead_style(app));
+    } else {
+        let text = format!("view at {}", at(playhead_t.saturating_sub(start), step / 10));
+        let n = text.chars().count() as u16;
+        if playhead_t < cols.from {
+            put(buf, x0, axis_y, "◀", playhead_style(app));
+            buf.set_string(x0, labels_y, format!("{text:<w$}", w = n as usize + 1), playhead_style(app).not_bold());
+        } else {
+            put(buf, x0 + cols.n - 1, axis_y, "▶", playhead_style(app));
+            let x = (x0 + cols.n).saturating_sub(n + 1);
+            buf.set_string(x, labels_y, format!(" {text}"), playhead_style(app).not_bold());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    #[test]
+    fn zooming_keeps_the_cursor_where_it_is_on_screen() {
+        let mut v = TimeView { cursor: Some(30 * S), ..TimeView::default() };
+        // A session from 0 to 100 s: the cursor at 30% of the screen.
+        v.zoom(true, 0, 0, 100 * S);
+        assert_eq!(v.window(0, 100 * S), (15 * S, 65 * S));
+        v.zoom(true, 0, 0, 100 * S);
+        assert_eq!(v.window(0, 100 * S), (225 * S / 10, 475 * S / 10));
+        v.zoom(false, 0, 0, 100 * S);
+        assert_eq!(v.window(0, 100 * S), (15 * S, 65 * S));
+        v.zoom(false, 0, 0, 100 * S);
+        assert_eq!((v.span, v.end), (None, None), "the whole session again");
+        for _ in 0..20 {
+            v.zoom(true, 0, 0, 100 * S);
+        }
+        assert_eq!(v.span, Some(MIN_SPAN_NS));
+    }
+
+    #[test]
+    fn a_window_at_the_present_follows_it() {
+        let mut v = TimeView::default();
+        // The cursor follows the playhead, at the present.
+        v.zoom(true, 100 * S, 0, 100 * S);
+        assert_eq!(v.end, None);
+        assert_eq!(v.window(0, 200 * S), (150 * S, 200 * S), "the present moved on, and the window with it");
+    }
+
+    #[test]
+    fn the_cursor_drags_the_window_along() {
+        let mut v = TimeView { span: Some(10 * S), columns: 100, ..TimeView::default() };
+        assert_eq!(v.window(0, 100 * S), (90 * S, 100 * S));
+        v.set_cursor(50 * S, 0, 100 * S);
+        assert_eq!(v.window(0, 100 * S), (50 * S, 60 * S), "the window moved back to the cursor");
+        v.move_cursor(-1, 0, 0, 100 * S);
+        assert_eq!(v.cursor, Some(50 * S - 100_000_000), "a column is a hundredth of 10 s");
+        assert_eq!(v.window(0, 100 * S).0, 50 * S - 100_000_000);
+        v.set_cursor(99 * S, 0, 100 * S);
+        assert_eq!(v.window(0, 100 * S), (89 * S + 1, 99 * S + 1), "the window moved on to the cursor");
+        v.set_cursor(100 * S, 0, 100 * S);
+        assert_eq!(v.end, None, "back at the present, the window follows it again");
+        v.set_cursor(500 * S, 0, 100 * S);
+        assert_eq!(v.cursor, Some(100 * S), "never past the present");
+    }
+
+    #[test]
+    fn a_scale_fits_its_gutter() {
+        let c = Curve { name: "heap", about: "", color: Color::Green, unit: Unit::Bytes, cols: Vec::new() };
+        assert_eq!(c.short(1003.1 * 1024.0), "1003K");
+        assert_eq!(c.short(15.1 * 1024.0 * 1024.0), "15.1M");
+        let r = Curve { unit: Unit::PerSecond, ..c };
+        assert_eq!(r.short(118_700.0), "118.7k");
+    }
+
+    #[test]
+    fn ticks_fall_on_round_moments_far_enough_apart() {
+        let cols = Columns::new(10 * S + S / 2, 20 * S, 100);
+        let (step, ticks) = ticks(cols, 0, 12);
+        assert_eq!(step, 2 * S, "a second is 10.5 columns, two are 21");
+        assert_eq!(ticks.iter().map(|t| t.1 / S).collect::<Vec<_>>(), [12, 14, 16, 18]);
+        assert_eq!(at(12 * S, step), "+12s");
+        assert_eq!(at(12 * S + S / 4, 10_000_000), "+12.25s");
+        assert_eq!(at(95 * S, S), "+1m35s");
+        assert_eq!(at(3 * 3600 * S, 600 * S), "+3h00m");
     }
 }

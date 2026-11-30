@@ -66,6 +66,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// Draws `app` into `area` of the frame (all of it but the process bar,
 /// when several processes are shown).
 pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
+    if app.time_view.is_some() {
+        // The full-screen timeline takes the place of the tab and the
+        // panel.
+        let [header, tabs, body, status] =
+            Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
+                .areas(area);
+        if let Some(view) = app.time_view.as_mut() {
+            view.columns = body.width.saturating_sub(2 + timeview::GUTTER);
+        }
+        timeview::draw_full(f, body, app);
+        app.update_rates();
+        draw_header(f, header, app);
+        draw_tabs(f, tabs, app);
+        draw_status(f, status, app);
+        return;
+    }
     // The timeline's three curves when there is room for them and a map.
     let timeline_rows = if area.height >= TALL_TIMELINE_FROM { 6 } else { 4 };
     let [header, tabs, body, timeline, status] = Layout::vertical([
@@ -2115,6 +2131,12 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("(  )", "playback speed ÷2 / ×2"),
         key("^  $", "start of the recording / end (back to live)"),
         key("m  '", "set a mark / jump to the next mark (yours, the program's, or an exec)"),
+        key("t", "the timeline full screen: a band per curve with its scale, the marks named as far as they fit"),
+        key("  h l  H L  Home End", "move its cursor (it starts at the moment shown) by a column, eight, to an end"),
+        key("  + -  0", "zoom in and out around the cursor, down to 100 ms; the whole session"),
+        key("  '  \"", "the cursor to the next / previous mark"),
+        key("  Enter", "show the cursor's moment (pauses a live session; needs a recording)"),
+        key("  a", "scale each curve from zero, or from its lowest value in view; t or Esc closes"),
         key("w", "watch the cell under the cursor: playback stops when it changes"),
         key("", "the rewind buffer takes half the free space where it is kept, 1 GiB at most; once full,"),
         key("", "it keeps the latest part (the timeline title says from when)"),
@@ -2200,6 +2222,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow))
     } else {
         let hints = match app.tab {
+            _ if app.time_view.is_some() => {
+                " h l cursor  H L ×8  Home End  + - zoom  0 whole session  ' \" marks  Enter show that moment  a scale  t Esc close"
+            }
             Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
             Tab::Map => {
                 " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  f bars  b contour  D dense  C hilbert  x hex  ? help"

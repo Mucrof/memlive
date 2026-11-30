@@ -482,3 +482,33 @@ fn the_programs_marks_stay_quiet_on_the_timeline_panel() {
     // The panel: its title, three curves, the marks, its bottom line.
     insta::assert_snapshot!("timeline_panel_marks", snapshot_rows(&mut app, 37..43));
 }
+
+#[test]
+fn the_full_screen_timeline_zooms_in_until_the_marks_have_names() {
+    let mut app = process();
+    with_marks(&mut app);
+    app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    // Draw once, so that the cursor moves by the columns drawn.
+    snapshot(&mut app);
+    // From the playhead at the present to the first mark, then five times
+    // closer around it: 1.6 seconds across the screen.
+    app.handle_key(KeyEvent::from(KeyCode::Char('\'')));
+    for _ in 0..5 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(app.time_view.is_none(), "Esc closes the full-screen timeline");
+    app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+    snapshot(&mut app);
+    app.handle_key(KeyEvent::from(KeyCode::Char('\'')));
+    for _ in 0..5 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    }
+    insta::assert_snapshot!("timeline_full_screen", snapshot(&mut app));
+}

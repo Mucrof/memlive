@@ -20,6 +20,7 @@ use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
 use crate::history::{Mark, Mode, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
+use crate::timeview::TimeView;
 
 /// Zoom steps multiply or divide the granularity by this factor.
 pub const ZOOM_FACTOR: u64 = 4;
@@ -337,6 +338,8 @@ pub struct App {
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
     pub timeline: Timeline,
+    /// The full-screen timeline, while it is open (`t`).
+    pub time_view: Option<TimeView>,
     /// Samples of a replayed recording's model, for its curves, read in a
     /// thread of their own (see [`crate::history::sample_recording`]).
     samples: Option<Receiver<Sample>>,
@@ -484,6 +487,7 @@ impl App {
             walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
+            time_view: None,
             samples: None,
             watch: None,
             prompt: None,
@@ -994,6 +998,99 @@ impl App {
             self.seek(|p| p.seek_time(t));
             self.set_status(format!("{what} at +{:.1}s", self.timeline.rel(t)));
         }
+    }
+
+    /// Keys of the full-screen timeline (`t`). Returns false for those it
+    /// leaves to the rest: quitting, switching tabs (which closes it) and
+    /// playback, which moves the playhead the cursor follows.
+    fn handle_time_view_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('t') | KeyCode::Esc => {
+                self.time_view = None;
+                self.status = None;
+                return true;
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?') => {
+                self.time_view = None;
+                return false;
+            }
+            KeyCode::Char('q' | ' ' | ',' | '.' | '<' | '>' | '(' | ')' | '^' | '$' | 'm' | 'w') => {
+                // Playback moves the playhead: the cursor goes back to it.
+                if let Some(v) = self.time_view.as_mut() {
+                    v.cursor = None;
+                }
+                return false;
+            }
+            KeyCode::Char('c') if ctrl => return false,
+            _ => {}
+        }
+        let Some(start) = self.timeline.start else {
+            self.set_status("nothing recorded yet");
+            return true;
+        };
+        let (present, playhead) = (self.present(), self.playhead());
+        let Some(view) = self.time_view.as_mut() else { return false };
+        let cursor = view.cursor_at(playhead, start, present);
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') => view.move_cursor(-1, playhead, start, present),
+            KeyCode::Right | KeyCode::Char('l') => view.move_cursor(1, playhead, start, present),
+            KeyCode::Char('H') => view.move_cursor(-BIG_STEP, playhead, start, present),
+            KeyCode::Char('L') => view.move_cursor(BIG_STEP, playhead, start, present),
+            KeyCode::Home => view.set_cursor(start, start, present),
+            KeyCode::End => view.set_cursor(present, start, present),
+            KeyCode::Char('+' | '=') => view.zoom(true, playhead, start, present),
+            KeyCode::Char('-') => view.zoom(false, playhead, start, present),
+            KeyCode::Char('0') => view.fit(),
+            KeyCode::Char('a') => {
+                view.fitted = !view.fitted;
+                let text = if view.fitted {
+                    "each curve scaled from its lowest value in view to its highest (a: from zero)"
+                } else {
+                    "each curve scaled from zero to its highest value in view"
+                };
+                self.set_status(text);
+            }
+            KeyCode::Char('\'' | '"') => {
+                let found = if key.code == KeyCode::Char('"') {
+                    self.timeline.previous_mark(cursor)
+                } else {
+                    self.timeline.next_mark(cursor)
+                };
+                match found {
+                    Some((t, what)) => {
+                        view.set_cursor(t, start, present);
+                        let text = format!("{what} at +{:.3}s: Enter shows that moment", self.timeline.rel(t));
+                        self.set_status(text);
+                    }
+                    None => self.set_status("no marks yet: m sets one"),
+                }
+            }
+            KeyCode::Enter if view.cursor.is_none() => {
+                self.set_status("the cursor is at the moment shown: h l move it, Enter then shows its moment")
+            }
+            KeyCode::Enter => self.go_to_time(cursor),
+            _ => {
+                self.set_status("in the timeline: h l move, + - zoom, Enter shows the cursor's moment; t or Esc closes")
+            }
+        }
+        true
+    }
+
+    /// Shows the moment `t`, paused: Enter in the full-screen timeline.
+    fn go_to_time(&mut self, t: u64) {
+        if !self.enter_history() {
+            return;
+        }
+        if let Mode::History { playing, .. } = &mut self.mode {
+            *playing = false;
+        }
+        self.seek(|p| p.seek_time(t));
+        if let Some(v) = self.time_view.as_mut() {
+            v.cursor = None;
+        }
+        self.set_status(format!("showing +{:.3}s, paused: space plays, $ returns to live", self.timeline.rel(t)));
+        self.say_if_forgotten(t);
     }
 
     fn toggle_watch(&mut self) {
@@ -1834,6 +1931,9 @@ impl App {
             self.handle_prompt_key(key);
             return;
         }
+        if self.time_view.is_some() && self.handle_time_view_key(key) {
+            return;
+        }
         if self.tab == Tab::Map && self.hex.is_some() && self.handle_hex_key(key) {
             return;
         }
@@ -1856,6 +1956,10 @@ impl App {
             KeyCode::Char('$') => self.go_live(),
             KeyCode::Char('m') => self.set_mark(),
             KeyCode::Char('\'') => self.jump_to_next_mark(),
+            KeyCode::Char('t') => {
+                self.time_view = Some(TimeView::default());
+                self.set_status("the timeline, full screen: h l move its cursor, + - zoom, Enter shows that moment");
+            }
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(),
             KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
