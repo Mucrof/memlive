@@ -219,7 +219,7 @@ fn the_recorder_forwards_everything_it_records() {
     let path = temp_path("recorder");
     let (in_tx, in_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::sync_channel(1 << 16);
-    let recorder = Recorder::spawn(&path, &header(), in_rx, out_tx).unwrap();
+    let recorder = Recorder::spawn(&path, &header(), in_rx, out_tx, None).unwrap();
     let stats = recorder.stats();
     for chunk in events.chunks(100) {
         in_tx.send(Message::Events(chunk.to_vec())).unwrap();

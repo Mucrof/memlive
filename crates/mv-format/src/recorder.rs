@@ -37,15 +37,23 @@ pub struct Recorder {
 impl Recorder {
     /// Creates the file and starts recording everything received on `input`,
     /// forwarding it to `output`. The thread ends, and finishes the file,
-    /// when every sender of `input` is gone.
-    pub fn spawn(path: &Path, header: &Header, input: Receiver<Message>, output: SyncSender<Message>) -> Result<Recorder> {
+    /// when every sender of `input` is gone. With `limit`, recording stops
+    /// (and the user is told) once the file reaches that many bytes; the
+    /// file stays valid up to there.
+    pub fn spawn(
+        path: &Path,
+        header: &Header,
+        input: Receiver<Message>,
+        output: SyncSender<Message>,
+        limit: Option<u64>,
+    ) -> Result<Recorder> {
         let writer = Writer::create(path, header, WriterConfig::default())?;
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
         let thread_stats = stats.clone();
         let thread = thread::Builder::new()
             .name("mv-recorder".into())
-            .spawn(move || run(writer, input, output, &thread_stats))
+            .spawn(move || run(writer, input, output, &thread_stats, limit))
             .expect("spawning the recorder thread");
         Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
     }
@@ -72,8 +80,15 @@ impl Recorder {
     }
 }
 
-fn run(mut writer: Writer, input: Receiver<Message>, output: SyncSender<Message>, stats: &RecordingStats) -> Result<()> {
+fn run(
+    mut writer: Writer,
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    stats: &RecordingStats,
+    limit: Option<u64>,
+) -> Result<()> {
     let mut failed = false;
+    let mut full = false;
     let mut viewer_gone = false;
     loop {
         let msg = match input.recv_timeout(Duration::from_millis(100)) {
@@ -82,7 +97,7 @@ fn run(mut writer: Writer, input: Receiver<Message>, output: SyncSender<Message>
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut result = Ok(());
-        if !failed {
+        if !failed && !full {
             if let Some(Message::Events(events)) = &msg {
                 for e in events {
                     result = writer.push(e.clone());
@@ -97,6 +112,16 @@ fn run(mut writer: Writer, input: Receiver<Message>, output: SyncSender<Message>
             stats.bytes.store(writer.bytes_written(), Ordering::Relaxed);
             stats.raw_bytes.store(writer.bytes_raw(), Ordering::Relaxed);
             stats.events.store(writer.events_written(), Ordering::Relaxed);
+            if let Some(limit) = limit
+                && writer.bytes_written() >= limit
+                && result.is_ok()
+            {
+                full = true;
+                let _ = output.send(Message::Warning(format!(
+                    "the recording reached its size limit ({}): later events are shown but not kept",
+                    mv_core::units::format_size(limit)
+                )));
+            }
         }
         if let Err(e) = result {
             failed = true;

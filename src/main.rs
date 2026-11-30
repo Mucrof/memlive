@@ -339,11 +339,46 @@ fn recording_header(target: &TargetSummary) -> Header {
     }
 }
 
-/// Where the temporary rewind recording goes: the per-user runtime
+/// Where the temporary rewind recordings go: the per-user runtime
 /// directory (a RAM-backed tmpfs on most systems), else the temp directory.
+fn rewind_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+}
+
 fn rewind_path(pid: u32) -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    dir.join(format!("mviewer-rewind-{pid}-{}.mvr", std::process::id()))
+    rewind_dir().join(format!("mviewer-rewind-{pid}-{}.mvr", std::process::id()))
+}
+
+/// Deletes rewind recordings left behind by mviewer processes that no
+/// longer run (killed by a signal or for lack of memory, they could not
+/// clean up). Their names end in the pid of the mviewer that wrote them.
+fn remove_stale_rewind_files() {
+    let Ok(entries) = std::fs::read_dir(rewind_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("mviewer-rewind-").and_then(|r| r.strip_suffix(".mvr")) else { continue };
+        let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
+        let comm = std::fs::read_to_string(format!("/proc/{owner}/comm")).unwrap_or_default();
+        if comm.trim() != "mviewer" {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// How large the temporary rewind recording may grow: half the space free
+/// where it is kept, at most 1 GiB. It lives in RAM on most systems, and a
+/// program allocating millions of times a second fills that quickly.
+fn rewind_limit(path: &Path) -> u64 {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 256 << 20 };
+    // SAFETY: a valid path and an out-parameter of the right type.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let free = if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+        st.f_bavail as u64 * st.f_frsize as u64
+    } else {
+        256 << 20
+    };
+    (free / 2).min(1 << 30)
 }
 
 /// A launched program, terminated if mviewer fails before the poller (which
@@ -526,7 +561,10 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     let (rx, recorder) = match &record_path {
         Some((path, kept)) => {
             let (to_ui, rx) = mv_core::pipeline();
-            let recorder = Recorder::spawn(path, &recording_header(&target), collected, to_ui)
+            // The temporary rewind buffer is capped; a recording asked for
+            // with --record is not.
+            let limit = (!*kept).then(|| rewind_limit(path));
+            let recorder = Recorder::spawn(path, &recording_header(&target), collected, to_ui, limit)
                 .with_context(|| format!("starting the recording at {}", path.display()))?;
             give_to_sudo_user(path);
             let player = Player::new(Reader::open_live(path, recorder.index())?);
@@ -673,6 +711,7 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    remove_stale_rewind_files();
     match cli.command {
         Command::Attach { pid, poll } => {
             poll.config()?;
