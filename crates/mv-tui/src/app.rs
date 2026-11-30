@@ -629,6 +629,18 @@ impl App {
         if let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
             self.set_status(format!("reading the recording: {e:#}"));
         }
+        // Snapshots only: the time and the memory curve come from the snapshots
+        // themselves.
+        if player.snapshots_only() {
+            if let Some((first, last)) = player.time_range() {
+                (timeline.start, timeline.end) = (Some(first), last);
+            }
+            let samples = &mut timeline.samples;
+            if let Err(e) = player.for_each_keyframe(512, |t, m| samples.push((t, m.counters().rss))) {
+                self.set_status(format!("reading the recording: {e:#}"));
+            }
+            self.set_status("a recording of snapshots: , and . step from one snapshot to the next");
+        }
         let end = player.total_events();
         if let Err(e) = player.seek_index(end) {
             self.set_status(format!("reading the recording: {e:#}"));

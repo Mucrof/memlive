@@ -75,6 +75,14 @@ enum Command {
         /// Append a started program's stdout and stderr to this file.
         #[arg(long, value_name = "FILE")]
         program_output: Option<PathBuf>,
+        /// What to keep: every event, or only a snapshot of the program's
+        /// memory every --every, for programs watched for hours or days (a
+        /// replay then steps from one snapshot to the next).
+        #[arg(long, value_enum, default_value_t = Level::Full)]
+        level: Level,
+        /// How often the snapshots level takes one.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, default_value = "10s")]
+        every: Duration,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -186,6 +194,15 @@ struct LaunchArgs {
     /// When the agent's ring of a thread is full: wait or drop.
     #[arg(long, value_enum, default_value_t = OnFull::Block)]
     on_full: OnFull,
+}
+
+/// What `mviewer record` keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Level {
+    /// Every event.
+    Full,
+    /// A snapshot of the model every --every, and one at the end.
+    Snapshots,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -352,14 +369,22 @@ extern "C" fn stop_recording(_: libc::c_int) {
 
 /// Records `pid` into `path` without the interface (`mviewer record`), until
 /// the program exits, `duration` is over, or the user interrupts.
+/// What `mviewer record` was asked for.
+struct RecordArgs<'a> {
+    path: &'a Path,
+    duration: Option<Duration>,
+    /// At the snapshots level, how often.
+    snapshots: Option<Duration>,
+}
+
 fn record(
     pid: u32,
     poll: &PollArgs,
     mut target: TargetSummary,
     launch: Option<Launch>,
-    path: &Path,
-    duration: Option<Duration>,
+    args: RecordArgs,
 ) -> Result<()> {
+    let RecordArgs { path, duration, snapshots } = args;
     if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
         bail!("`mviewer record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
     }
@@ -377,13 +402,14 @@ fn record(
     // What the recorder forwards, which the interface would show: read
     // here only to see the program exit.
     let (forward, rx) = mv_core::pipeline();
-    let cfg = WriterConfig { owner: invoking_user(), ..WriterConfig::default() };
+    let cfg = WriterConfig { owner: invoking_user(), snapshots_every: snapshots, ..WriterConfig::default() };
     let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, forward, None)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
     let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
     eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events);
-    eprintln!("{}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
+    let level = snapshots.map_or(String::new(), |every| format!(", a snapshot every {every:.0?}"));
+    eprintln!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
     let started = std::time::Instant::now();
     let mut last_report = started;
     let mut exit = None;
@@ -427,8 +453,16 @@ fn record(
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
         None => eprintln!("recorded for {:.0?}", started.elapsed()),
     }
-    if let Some(k) = kept {
-        eprintln!("{}", k.report);
+    match (kept, snapshots) {
+        (Some(k), Some(every)) => eprintln!(
+            "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: mviewer replay {}",
+            load(&stats.events),
+            mv_core::units::format_size(load(&stats.bytes)),
+            k.path.display(),
+            k.path.display()
+        ),
+        (Some(k), None) => eprintln!("{}", k.report),
+        (None, _) => {}
     }
     Ok(())
 }
@@ -1392,12 +1426,14 @@ fn main() -> Result<()> {
             };
             watch(pid, &poll, target, Some(held))
         }
-        Command::Record { pid, output, duration, program_output, poll, launch, command } => {
+        Command::Record { pid, output, duration, program_output, level, every, poll, launch, command } => {
             poll.config()?;
+            let snapshots = (level == Level::Snapshots).then_some(every);
+            let args = RecordArgs { path: &output, duration, snapshots };
             match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;
-                    record(pid, &poll, summary(&info, false), None, &output, duration)
+                    record(pid, &poll, summary(&info, false), None, args)
                 }
                 None => {
                     let held = prepare_launch(&command, program_output.as_deref(), &poll, &launch)?;
@@ -1412,7 +1448,7 @@ fn main() -> Result<()> {
                         events: String::new(),
                         parent: None,
                     };
-                    record(pid, &poll, target, Some(held), &output, duration)
+                    record(pid, &poll, target, Some(held), args)
                 }
             }
         }

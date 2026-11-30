@@ -312,3 +312,47 @@ fn an_exclusive_recording_is_never_created_through_a_link() {
         std::fs::remove_file(p).unwrap();
     }
 }
+
+/// The snapshots level keeps a keyframe now and then and no events: a
+/// replay shows the program as each snapshot found it, and steps from one
+/// to the next.
+#[test]
+fn a_recording_of_snapshots_moves_from_one_to_the_next() {
+    let events = session(6_000, 21);
+    let path = temp_path("snapshots");
+    let span = events.last().unwrap().ts_ns - events[0].ts_ns;
+    let every = Duration::from_nanos(span / 5);
+    let cfg = WriterConfig { snapshots_every: Some(every), ..Default::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    assert_eq!(w.events_written(), events.len() as u64, "events seen");
+    w.finish().unwrap();
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    assert!(player.snapshots_only());
+    assert_eq!(player.total_events(), events.len() as u64, "the last snapshot holds every event");
+    let (first, last) = player.time_range().unwrap();
+    assert_eq!((first, last), (events[0].ts_ns, events.iter().map(|e| e.ts_ns).max().unwrap()));
+    // Each snapshot is the model after the events it had seen.
+    let mut positions = Vec::new();
+    player.seek_time(first).unwrap();
+    loop {
+        let n = player.position() as usize;
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "snapshot after {n} events");
+        positions.push(n);
+        if !player.step_forward().unwrap() {
+            break;
+        }
+    }
+    assert!(positions.len() >= 5 && positions.len() <= 8, "{positions:?}");
+    assert_eq!(*positions.last().unwrap(), events.len());
+    assert!(player.step_back().unwrap());
+    assert_eq!(player.position() as usize, positions[positions.len() - 2]);
+    // A time between two snapshots shows the earlier one.
+    player.seek_time(first + span / 2).unwrap();
+    let n = player.position() as usize;
+    assert!(n < events.len() && events[n - 1].ts_ns <= first + span / 2);
+    assert_eq!(fingerprint(player.model()), reference(&events, n));
+    std::fs::remove_file(&path).unwrap();
+}

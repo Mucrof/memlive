@@ -179,6 +179,10 @@ pub struct WriterConfig {
     /// Hand the file to this user and group as soon as it exists. Done on
     /// the open file, so that nothing put in its place can redirect it.
     pub owner: Option<(u32, u32)>,
+    /// Keep no events, only a keyframe this often (recorded time) and one
+    /// at the end: the "snapshots" recording level, for programs watched for
+    /// hours or days. A replay then moves from one snapshot to the next.
+    pub snapshots_every: Option<Duration>,
 }
 
 impl Default for WriterConfig {
@@ -190,6 +194,7 @@ impl Default for WriterConfig {
             flush_every: Duration::from_millis(250),
             exclusive: false,
             owner: None,
+            snapshots_every: None,
         }
     }
 }
@@ -541,13 +546,24 @@ impl Writer {
         self.sink().state.bytes_raw.load(Ordering::Relaxed)
     }
 
+    /// Events recorded so far; at the snapshots level, events seen.
     pub fn events_written(&self) -> u64 {
-        self.written_events + self.pending.len() as u64
+        match self.cfg.snapshots_every {
+            Some(_) => self.model.events_applied(),
+            None => self.written_events + self.pending.len() as u64,
+        }
     }
 
     /// Records one event.
     pub fn push(&mut self, event: Event) -> Result<()> {
         let ts = event.ts_ns;
+        if let Some(every) = self.cfg.snapshots_every {
+            self.model.apply(event);
+            if self.last_keyframe.is_none_or(|(t, _)| ts.saturating_sub(t) >= every.as_nanos() as u64) {
+                self.write_keyframe(ts)?;
+            }
+            return Ok(());
+        }
         self.model.apply(event.clone());
         if self.pending.is_empty() {
             self.pending_since = Some(Instant::now());
@@ -606,9 +622,14 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes the remaining events, the index and the footer.
+    /// Writes the remaining events (at the snapshots level, the last
+    /// state), the index and the footer.
     pub fn finish(mut self) -> Result<()> {
         self.flush_events()?;
+        if self.cfg.snapshots_every.is_some() && self.last_keyframe.is_none_or(|(_, n)| n < self.model.events_applied())
+        {
+            self.write_keyframe(self.model.last_ts_ns())?;
+        }
         let sink = self.sink.take().expect("present until finished");
         let (tx, rx) = channel();
         let sent = sink.jobs.send(Job::Finish(tx));

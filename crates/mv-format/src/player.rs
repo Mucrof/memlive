@@ -71,9 +71,23 @@ impl Player {
         self.chunks.iter().enumerate().filter(|(_, c)| c.kind == ChunkKind::Events)
     }
 
-    /// Total number of events available.
+    /// A recording of snapshots only: keyframes and no events, moved through
+    /// from one keyframe to the next.
+    pub fn snapshots_only(&self) -> bool {
+        self.event_chunks().next().is_none() && self.chunks.iter().any(|c| c.kind == ChunkKind::Keyframe)
+    }
+
+    fn keyframes(&self) -> impl DoubleEndedIterator<Item = &ChunkMeta> {
+        self.chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe)
+    }
+
+    /// Total number of events available (for snapshots, seen by the last
+    /// one).
     pub fn total_events(&self) -> u64 {
-        self.event_chunks().last().map_or(0, |(_, c)| c.first_index + c.count as u64)
+        match self.event_chunks().last() {
+            Some((_, c)) => c.first_index + c.count as u64,
+            None => self.keyframes().map(|k| k.first_index).max().unwrap_or(0),
+        }
     }
 
     /// The keyframe a recording starts with once it gave back its oldest
@@ -93,7 +107,7 @@ impl Player {
             Some(k) => k.t_last,
             None => self.event_chunks().next().map(|(_, c)| c.t_first)?,
         };
-        let last = self.event_chunks().map(|(_, c)| c.t_last).max()?;
+        let last = self.chunks.iter().filter(|c| c.kind != ChunkKind::Index).map(|c| c.t_last).max()?;
         Some((first, last))
     }
 
@@ -209,8 +223,16 @@ impl Player {
         Ok(stop)
     }
 
-    /// Applies exactly one more event. Returns false at the end.
+    /// Applies exactly one more event (for snapshots, moves to the next
+    /// one). Returns false at the end.
     pub fn step_forward(&mut self) -> Result<bool> {
+        if self.snapshots_only() {
+            let Some(k) = self.keyframes().find(|k| k.first_index > self.position()).copied() else {
+                return Ok(false);
+            };
+            self.restart_from(Some(k), true)?;
+            return Ok(true);
+        }
         let target = self.position() + 1;
         if target > self.total_events() {
             return Ok(false);
@@ -219,8 +241,16 @@ impl Player {
         Ok(true)
     }
 
-    /// Undoes the last applied event (by replaying up to the one before).
+    /// Undoes the last applied event (by replaying up to the one before;
+    /// for snapshots, moves to the one before).
     pub fn step_back(&mut self) -> Result<bool> {
+        if self.snapshots_only() {
+            let Some(k) = self.keyframes().rev().find(|k| k.first_index < self.position()).copied() else {
+                return Ok(false);
+            };
+            self.restart_from(Some(k), true)?;
+            return Ok(true);
+        }
         if self.position() <= self.earliest_index() {
             return Ok(false);
         }
@@ -231,6 +261,18 @@ impl Player {
             None => self.time_range().map_or(0, |(t, _)| t),
         };
         Ok(true)
+    }
+
+    /// Decodes keyframes, at most `limit` of them evenly spread, and hands
+    /// each model with its time to `f`. Builds the timeline of a recording
+    /// of snapshots, which has no events to build it from.
+    pub fn for_each_keyframe(&mut self, limit: usize, mut f: impl FnMut(u64, &Model)) -> Result<()> {
+        let keyframes: Vec<ChunkMeta> = self.keyframes().copied().collect();
+        let step = keyframes.len().div_ceil(limit.max(1)).max(1);
+        for k in keyframes.iter().step_by(step) {
+            f(k.t_last, &self.reader.read_keyframe(k)?);
+        }
+        Ok(())
     }
 
     /// Decodes every event chunk once and hands each event to `f`. Used to
