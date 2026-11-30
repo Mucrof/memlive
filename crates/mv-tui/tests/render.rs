@@ -140,3 +140,30 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     let screen = render(&mut app, 140, 30);
     assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
 }
+
+/// In dense mode a character holds two cells. Where only the lower one is
+/// mapped, the upper half must show the terminal's background: drawn as
+/// `▀` with the default foreground, it showed the text color instead, a
+/// light gray that no legend entry explained.
+#[test]
+fn dense_mode_leaves_empty_upper_halves_dark() {
+    let mut app = App::new(TargetSummary { pid: 1, ..TargetSummary::default() });
+    app.truecolor = true;
+    // The mapping starts one page into a row and fills the next row, which
+    // dense mode draws in the same characters: the row's first cell is
+    // empty above a mapped one.
+    app.ingest(Message::Events(vec![vma(0x7f00_0000_1000, 0x7f00_0020_0000, "rw-p", 0, None)]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.grid.dense = true;
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let cells: Vec<_> = buf.content().iter().collect();
+    assert!(cells.iter().any(|c| c.symbol() == "▄"), "upper half empty, lower half mapped");
+    for c in &cells {
+        if c.symbol() == "▀" || c.symbol() == "▄" {
+            assert_ne!(c.fg, ratatui::style::Color::Reset, "a half block in the text color");
+        }
+    }
+}

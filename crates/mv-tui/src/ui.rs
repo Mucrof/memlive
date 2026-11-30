@@ -539,12 +539,18 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 if x >= inner.right() {
                     break;
                 }
-                let upper = dense_rgb(&first, col, above[col]);
-                let lower = second.as_ref().and_then(|s| dense_rgb(s, col, first[col].1.owner));
-                let mut style = Style::new();
-                style = style.fg(upper.map_or(Color::Reset, |c| to_color(c, truecolor)));
-                style = style.bg(lower.map_or(Color::Reset, |c| to_color(c, truecolor)));
-                let glyph = if upper.is_none() && lower.is_none() { " " } else { "▀" };
+                let upper = dense_rgb(&first, col, above[col]).map(|c| to_color(c, truecolor));
+                let lower =
+                    second.as_ref().and_then(|s| dense_rgb(s, col, first[col].1.owner)).map(|c| to_color(c, truecolor));
+                // An empty half shows the terminal's background. The
+                // foreground's default is the text color instead, so an
+                // empty upper half above a mapped lower one is drawn with
+                // the lower half block.
+                let (glyph, style) = match (upper, lower) {
+                    (Some(u), l) => ("▀", Style::new().fg(u).bg(l.unwrap_or(Color::Reset))),
+                    (None, Some(l)) => ("▄", Style::new().fg(l).bg(Color::Reset)),
+                    (None, None) => (" ", Style::new()),
+                };
                 put(buf, x, sy, glyph, style);
             }
             above = owners(second.as_ref().unwrap_or(&first));
