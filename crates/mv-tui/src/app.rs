@@ -1716,7 +1716,11 @@ impl App {
     }
 
     fn fit_vma(&mut self) {
-        let Some(vma) = self.grid.cursor.and_then(|c| self.view().vma_at(c)).cloned() else {
+        // The mapping under the cursor, or when its cell starts before one,
+        // the first mapping in the cell: the one the inspector describes.
+        let cell = self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)));
+        let vma = cell.and_then(|(c, end)| self.view().vma_at(c).or_else(|| self.view().overlapping(c, end).next()));
+        let Some(vma) = vma.cloned() else {
             self.set_status("no mapping under the cursor");
             return;
         };
@@ -2794,6 +2798,18 @@ mod tests {
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Char('+')));
         assert_eq!(app.grid.cursor, Some(0x124000));
+    }
+
+    #[test]
+    fn z_fits_the_first_mapping_of_a_cell_that_starts_before_it() {
+        let mut app = app_with(&[(0x101000, 0x102000, "/usr/bin/x")]);
+        fixed_grid(&mut app);
+        app.grid.bytes_per_cell = 64 * 1024;
+        app.jump_to(0x101000);
+        assert_eq!(app.grid.cursor, Some(0x100000), "the cell starts before the mapping");
+        app.handle_key(key(KeyCode::Char('Z')));
+        assert_eq!(app.grid.cursor, Some(0x101000), "the mapping fits the screen");
+        assert!(app.grid.bytes_per_cell < 64 * 1024);
     }
 
     #[test]
