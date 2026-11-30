@@ -2,23 +2,23 @@
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
-/// Spawns `program` with `args`.
+/// The command that starts `program` with `args`.
 ///
 /// The terminal belongs to the viewer's interface, so the child cannot use
 /// it: stdin is connected to /dev/null, and stdout and stderr go to `output`
 /// (appended) or are discarded when no file is given. Otherwise the child's
 /// output would be painted over the interface.
-///
-/// `Command::spawn` returns only once `execve` has succeeded, so the first
-/// snapshot already shows the new program rather than a copy of mviewer.
-pub fn launch(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Child> {
+pub fn command(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Command> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
     match output {
@@ -34,7 +34,104 @@ pub fn launch(program: &OsString, args: &[OsString], output: Option<&Path>) -> R
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
     }
+    Ok(cmd)
+}
+
+/// Spawns `program` with `args` (see [`command`]).
+///
+/// `Command::spawn` returns only once `execve` has succeeded, so the first
+/// snapshot already shows the new program rather than a copy of mviewer.
+pub fn launch(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Child> {
+    let mut cmd = command(program, args, output)?;
     cmd.spawn().with_context(|| format!("starting {}", program.to_string_lossy()))
+}
+
+/// A child that has been forked but not yet executed its program: its pid is
+/// known, so tracing can be set up for it, and it waits until [`Held::release`]
+/// lets it call `execve`. Dropping it without releasing makes the child exit
+/// instead.
+pub struct Held {
+    pid: u32,
+    /// Writing a byte releases the child; closing it unreleased stops it.
+    release: OwnedFd,
+    /// The thread inside `Command::spawn`, which returns once the child has
+    /// executed the program (or failed to).
+    spawner: JoinHandle<io::Result<Child>>,
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: valid array of two; the result is checked.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: two fresh descriptors that nothing else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Forks `cmd` and holds the child before `execve`. `inherit` are
+/// close-on-exec descriptors the program must nevertheless inherit.
+pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
+    let (pid_r, pid_w) = pipe().context("creating a pipe")?;
+    let (hold_r, hold_w) = pipe().context("creating a pipe")?;
+    let (pid_w_raw, hold_r_raw) = (pid_w.as_raw_fd(), hold_r.as_raw_fd());
+    let (pid_r_raw, hold_w_raw) = (pid_r.as_raw_fd(), hold_w.as_raw_fd());
+    // SAFETY: the closure runs in the forked child before exec and only
+    // makes async-signal-safe system calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            // The parent's ends: without closing them here, the child would
+            // keep the hold pipe open itself and never see it closed.
+            libc::close(pid_r_raw);
+            libc::close(hold_w_raw);
+            for &fd in &inherit {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let pid = libc::getpid() as u32;
+            libc::write(pid_w_raw, (&pid as *const u32).cast(), 4);
+            let mut byte = 0u8;
+            if libc::read(hold_r_raw, (&mut byte as *mut u8).cast(), 1) != 1 {
+                return Err(io::Error::other("mviewer stopped before the program was started"));
+            }
+            Ok(())
+        });
+    }
+    let spawner = thread::Builder::new().name("mv-launch".into()).spawn(move || {
+        let child = cmd.spawn();
+        // Ends the parent's wait for a pid if the fork itself failed.
+        drop(pid_w);
+        drop(hold_r);
+        child
+    })?;
+    let mut buf = [0u8; 4];
+    let mut file = std::fs::File::from(pid_r);
+    if file.read_exact(&mut buf).is_err() {
+        let err = match spawner.join() {
+            Ok(Err(e)) => anyhow::Error::from(e),
+            _ => anyhow::anyhow!("the child did not report its pid"),
+        };
+        return Err(err.context("starting the program"));
+    }
+    Ok(Held { pid: u32::from_ne_bytes(buf), release: hold_w, spawner })
+}
+
+impl Held {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Lets the child execute its program, and returns it once it has.
+    pub fn release(self) -> Result<Child> {
+        let mut file = std::fs::File::from(self.release);
+        file.write_all(&[1]).context("releasing the program")?;
+        drop(file);
+        match self.spawner.join() {
+            Ok(result) => result.context("starting the program"),
+            Err(_) => bail!("the launcher thread panicked"),
+        }
+    }
 }
 
 /// Stops a launched child: SIGTERM first, so it can clean up, then SIGKILL
@@ -54,4 +151,111 @@ pub fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Where `program` is found, as `execvp` would find it: as given if it
+/// contains a slash, else in the first directory of PATH that has it.
+pub fn resolve(program: &OsString) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/') {
+        return Some(p.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(p))
+        .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// What matters about a program file for tracing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramFile {
+    /// It has a program interpreter (the dynamic loader), so LD_PRELOAD
+    /// applies; a statically linked program has none.
+    pub dynamic: bool,
+    /// Runs with other privileges (setuid or setgid): the loader ignores
+    /// LD_PRELOAD for it.
+    pub privileged: bool,
+    /// A script (`#!`): the interpreter is what runs.
+    pub script: bool,
+}
+
+/// Reads the ELF program headers of `path` to tell whether it is
+/// dynamically linked (a `PT_INTERP` header). 64-bit little-endian only,
+/// like the rest of mviewer.
+pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    let privileged = mode & 0o6000 != 0;
+    let mut f = std::fs::File::open(path)?;
+    let mut ehdr = [0u8; 64];
+    let n = f.read(&mut ehdr)?;
+    if n >= 2 && &ehdr[..2] == b"#!" {
+        return Ok(ProgramFile { dynamic: true, privileged, script: true });
+    }
+    if n < 64 || &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err(io::Error::other("not a 64-bit little-endian ELF file"));
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let phoff = u64::from_le_bytes(ehdr[32..40].try_into().expect("8 bytes"));
+    let (phentsize, phnum) = (u16_at(&ehdr, 54), u16_at(&ehdr, 56));
+    let mut phdrs = vec![0u8; phentsize * phnum];
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(phoff))?;
+    f.read_exact(&mut phdrs)?;
+    const PT_INTERP: u32 = 3;
+    let dynamic = phdrs
+        .chunks_exact(phentsize.max(4))
+        .any(|ph| u32::from_le_bytes(ph[..4].try_into().expect("4 bytes")) == PT_INTERP);
+    Ok(ProgramFile { dynamic, privileged, script: false })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_child_runs_only_once_released() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 7"]);
+        let held = spawn_held(cmd, Vec::new()).unwrap();
+        let pid = held.pid();
+        // Before release, the child is still a copy of this test program.
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        assert_eq!(exe, std::env::current_exe().unwrap());
+        let mut child = held.release().unwrap();
+        assert_eq!(child.id(), pid, "the pid survives exec");
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn a_child_never_released_exits_without_running_the_program() {
+        let marker = std::env::temp_dir().join(format!("mv-held-{}", std::process::id()));
+        let mut cmd = Command::new("touch");
+        cmd.arg(&marker);
+        let held = spawn_held(cmd, Vec::new()).unwrap();
+        let pid = held.pid();
+        drop(held);
+        // The child notices, fails its spawn and exits; wait for that.
+        for _ in 0..100 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.contains(") Z") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn programs_are_recognized() {
+        let sh = resolve(&"sh".into()).unwrap();
+        let p = inspect_program(&std::fs::canonicalize(sh).unwrap()).unwrap();
+        assert!(p.dynamic && !p.privileged && !p.script, "{p:?}");
+        let exe = std::env::current_exe().unwrap();
+        assert!(inspect_program(&exe).unwrap().dynamic);
+    }
 }
