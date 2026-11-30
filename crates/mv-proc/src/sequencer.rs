@@ -49,7 +49,8 @@ fn run(input: Receiver<Message>, output: SyncSender<Message>, window_ns: u64, st
         let done = match input.recv_timeout(TICK) {
             Ok(Message::Events(events)) => {
                 // Stragglers go out right away, before anything held.
-                released.extend(events.into_iter().filter_map(|e| seq.push(e)));
+                let now = monotonic_ns();
+                released.extend(events.into_iter().filter_map(|e| seq.push(e, now)));
                 false
             }
             Ok(warning @ Message::Warning(_)) => {
