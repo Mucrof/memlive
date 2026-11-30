@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use mv_core::Message;
 use mv_core::focus::Focus;
 use mv_format::{Header, Player, Reader, Recorder};
@@ -67,8 +67,24 @@ enum Command {
     },
 }
 
+/// How changes to the address space and threads are followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Via {
+    /// eBPF when running as root and the kernel allows it, else polling.
+    Auto,
+    /// eBPF tracepoints: every mmap, munmap, mprotect, brk and thread, with
+    /// its thread and exact time. Needs root. /proc is still read once per
+    /// second to name files and to correct anything eBPF could not see.
+    Ebpf,
+    /// Polling /proc only (works without root; misses short-lived changes).
+    Poll,
+}
+
 #[derive(Args)]
 struct PollArgs {
+    /// How to follow changes to the address space and threads.
+    #[arg(long, value_enum, default_value_t = Via::Auto)]
+    via: Via,
     /// Snapshots of the mapping list per second (1-100).
     #[arg(long, default_value_t = 10)]
     hz: u32,
@@ -120,6 +136,38 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
     }
 }
 
+/// While eBPF reports every change, /proc snapshots only fill in what
+/// events cannot know (file names of mappings whose descriptor was already
+/// closed, mappings made by the kernel itself at exec, stack growth) and
+/// correct anything missed. Once per second is enough for that.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
+/// tracer, or why it is not used (for the header).
+fn start_tracer(pid: u32, via: Via, tx: &mpsc::Sender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
+    let root = unsafe { libc::geteuid() } == 0;
+    match via {
+        Via::Poll => return Ok((None, String::new())),
+        Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
+        Via::Auto if !mv_trace::built_in() => return Ok((None, "built without eBPF".into())),
+        _ => {}
+    }
+    match mv_trace::Tracer::start(pid, mv_trace::TraceConfig::default(), tx.clone()) {
+        Ok(t) => {
+            if !t.missing.is_empty() {
+                let _ =
+                    tx.send(Message::Warning(format!("eBPF: some detail is unavailable: {}", t.missing.join("; "))));
+            }
+            Ok((Some(t), String::new()))
+        }
+        Err(e) if via == Via::Auto => {
+            let _ = tx.send(Message::Warning(format!("eBPF unavailable, polling /proc instead: {e:#}")));
+            Ok((None, "eBPF failed, see doctor".into()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn monotonic_ns() -> u64 {
     mv_proc::clock::monotonic_ns()
 }
@@ -167,7 +215,17 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     let (tx, unsorted) = mpsc::channel::<Message>();
     let (sorted_tx, collected) = mpsc::channel::<Message>();
     let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
-    target.events = format!("polling /proc {} Hz", 1000 / cfg.interval.as_millis().max(1));
+    // eBPF first, so that nothing the target does from the first /proc
+    // snapshot on is missed.
+    let (tracer, why_not) = start_tracer(pid, poll.via, &tx)?;
+    target.events = if tracer.is_some() {
+        cfg.interval = RECONCILE_INTERVAL;
+        cfg.always_sync = true;
+        "eBPF + /proc each 1s".into()
+    } else {
+        let hz = 1000 / cfg.interval.as_millis().max(1);
+        if why_not.is_empty() { format!("polling /proc {hz} Hz") } else { format!("polling /proc {hz} Hz ({why_not})") }
+    };
     let focus = Arc::new(Focus::default());
     let maps = Arc::new(SharedMaps::default());
     // Residency first: it opens pagemap now, so a permission problem is
@@ -223,6 +281,7 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     // recorder write its index and footer.
     drop(residency);
     drop(poller);
+    drop(tracer);
     // With every collector gone, the sequencer releases what it holds and
     // stops, which in turn lets the recorder finish.
     let _ = sequencer.join();
@@ -271,6 +330,62 @@ fn replay(file: &Path) -> Result<()> {
     mv_tui::run(app, rx)
 }
 
+/// The eBPF part of `mviewer doctor`: as root, it loads every program, so that
+/// the kernel's verifier has its say.
+fn ebpf_checks() -> (String, Vec<doctor::Check>) {
+    use doctor::{Check, Status};
+    let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
+    let mut checks = Vec::new();
+    let built = mv_trace::built_in();
+    checks.push(check(
+        "programs built in",
+        if built { Status::Yes } else { Status::No },
+        if built {
+            "this mviewer contains its eBPF programs".into()
+        } else {
+            "built without nightly Rust or bpf-linker (see crates/mv-ebpf/README.md)".into()
+        },
+    ));
+    let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
+    if let Some(mode) = lockdown.split_whitespace().find(|w| w.starts_with('[')) {
+        let ok = mode != "[confidentiality]";
+        checks.push(check(
+            "kernel lockdown",
+            if ok { Status::Yes } else { Status::No },
+            format!("{mode}: {}", if ok { "does not block tracing" } else { "blocks reading kernel memory from BPF" }),
+        ));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        checks.push(check(
+            "programs load",
+            Status::Unknown,
+            "run `sudo mviewer doctor` to try loading them (tracefs and BPF need root)".into(),
+        ));
+        return ("eBPF tracing".into(), checks);
+    }
+    if !built {
+        return ("eBPF tracing".into(), checks);
+    }
+    match mv_trace::probe() {
+        Ok(results) => {
+            let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
+            checks.push(check(
+                "programs load",
+                if ok == results.len() { Status::Yes } else { Status::No },
+                format!("{ok} of {} accepted by the kernel's verifier", results.len()),
+            ));
+            for (name, r) in results {
+                if let Err(e) = r {
+                    checks.push(check(&format!("  {name}"), Status::No, e));
+                }
+            }
+        }
+        Err(e) => checks.push(check("programs load", Status::No, format!("{e:#}"))),
+    }
+    ("eBPF tracing".into(), checks)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -302,7 +417,11 @@ fn main() -> Result<()> {
         }
         Command::Replay { file } => replay(&file),
         Command::Doctor { pid } => {
-            print!("{}", doctor::run(pid));
+            let mut report = doctor::run(pid);
+            // After "Kernel features", before the target's own section.
+            let at = report.sections.len().min(3);
+            report.sections.insert(at, ebpf_checks());
+            print!("{report}");
             Ok(())
         }
     }

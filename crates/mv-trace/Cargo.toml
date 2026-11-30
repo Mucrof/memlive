@@ -1,0 +1,13 @@
+[package]
+name = "mv-trace"
+description = "eBPF tracing of system calls and threads for mviewer (loader side)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mv-core.workspace = true
+mv-ebpf-common = { path = "../mv-ebpf-common", features = ["user"] }
+anyhow.workspace = true
+libc.workspace = true
+aya = "0.16"

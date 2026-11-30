@@ -1,5 +1,14 @@
 [workspace]
-members = ["crates/mv-core", "crates/mv-format", "crates/mv-proc", "crates/mv-tui"]
+members = [
+    "crates/mv-core",
+    "crates/mv-format",
+    "crates/mv-proc",
+    "crates/mv-trace",
+    "crates/mv-tui",
+    "crates/mv-ebpf-common",
+]
+# Built for the BPF target by mv-trace's build script, with its own toolchain.
+exclude = ["crates/mv-ebpf"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +20,7 @@ license = "MIT OR Apache-2.0"
 mv-core = { path = "crates/mv-core" }
 mv-format = { path = "crates/mv-format" }
 mv-proc = { path = "crates/mv-proc" }
+mv-trace = { path = "crates/mv-trace" }
 mv-tui = { path = "crates/mv-tui" }
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -29,6 +39,8 @@ license.workspace = true
 mv-core.workspace = true
 mv-format.workspace = true
 mv-proc.workspace = true
+mv-trace.workspace = true
 mv-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true

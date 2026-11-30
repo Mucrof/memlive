@@ -1,0 +1,78 @@
+//! Compiles the eBPF programs (crate `mv-ebpf`) and embeds the result.
+//!
+//! BPF programs need a nightly toolchain and `bpf-linker` (see the README
+//! of `mv-ebpf`). Without them mviewer still builds: the embedded object is
+//! empty, the build prints a warning, and at run time eBPF reports itself as
+//! unavailable, so mviewer falls back to polling /proc. Set MVIEWER_NO_EBPF=1
+//! to skip the eBPF build on purpose.
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
+    let ebpf = manifest.join("../mv-ebpf");
+    let common = manifest.join("../mv-ebpf-common");
+    for p in [ebpf.join("src"), ebpf.join("Cargo.toml"), ebpf.join("rust-toolchain.toml"), common.join("src")] {
+        println!("cargo::rerun-if-changed={}", p.display());
+    }
+    println!("cargo::rerun-if-env-changed=MVIEWER_NO_EBPF");
+    println!("cargo::rustc-check-cfg=cfg(mv_ebpf)");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
+    let object = out_dir.join("mv-ebpf.o");
+
+    let skip = |why: &str| {
+        println!("cargo::warning=building without eBPF support: {why}");
+        fs::write(&object, b"").expect("writing the empty eBPF object");
+    };
+    if env::var_os("MVIEWER_NO_EBPF").is_some_and(|v| v != "0") {
+        return skip("MVIEWER_NO_EBPF is set");
+    }
+
+    // The nested build must not inherit the settings cargo gave this build
+    // script: they name the stable compiler, its flags and its target
+    // directory. `rustup run nightly` selects the toolchain explicitly.
+    let target_dir = out_dir.join("ebpf-target");
+    let mut cmd = Command::new("rustup");
+    cmd.args(["run", "nightly", "cargo", "build", "--release"]).current_dir(&ebpf);
+    for (key, _) in env::vars_os() {
+        let k = key.to_string_lossy();
+        let inherited = (k.starts_with("CARGO_") && k != "CARGO_HOME")
+            || matches!(
+                &*k,
+                "CARGO"
+                    | "RUSTC"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "RUSTDOC"
+                    | "RUSTFLAGS"
+                    | "RUSTUP_TOOLCHAIN"
+            );
+        if inherited {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("CARGO_TARGET_DIR", &target_dir);
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => return skip(&format!("could not run rustup ({e})")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+        for line in tail.into_iter().rev() {
+            println!("cargo::warning=  {line}");
+        }
+        return skip(
+            "the eBPF build failed; it needs `rustup toolchain install nightly --component rust-src` \
+             and bpf-linker (see crates/mv-ebpf/README.md)",
+        );
+    }
+    let built = target_dir.join("bpfel-unknown-none/release/mv-ebpf");
+    if let Err(e) = fs::copy(&built, &object) {
+        return skip(&format!("copying {}: {e}", built.display()));
+    }
+    println!("cargo::rustc-cfg=mv_ebpf");
+}
