@@ -792,8 +792,16 @@ fn prepare_launch(command: &[OsString], output: Option<&Path>, poll: &PollArgs, 
     } else {
         None
     };
+    // The file whose allocator uprobes probe, placed before the program
+    // runs: a statically linked program's own executable, or the C library
+    // a dynamically linked one will map, which need not be mviewer's. Without
+    // an answer, the probes go on mviewer's, and the tracer moves them once it
+    // sees another mapped.
     let allocator_object = match &file {
         Some(f) if !use_agent && !f.dynamic => Some(path.to_string_lossy().into_owned()),
+        Some(f) if !use_agent && root && poll.alloc != Alloc::Off && !f.privileged => {
+            launch::c_library(&path).map(|p| p.to_string_lossy().into_owned())
+        }
         _ => None,
     };
     let mut cmd = launch::command(program, rest, output)?;

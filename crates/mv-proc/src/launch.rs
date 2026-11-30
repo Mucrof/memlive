@@ -205,6 +205,43 @@ pub fn resolve(program: &OsString) -> Option<PathBuf> {
         .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// The C library the dynamic loader will map for `program`, asked of the
+/// loader itself: with `LD_TRACE_LOADED_OBJECTS` set, ld.so lists the
+/// libraries it would load and exits before the program runs, which is
+/// what `ldd` does. The loader finds them by the program's own search path
+/// and the environment mviewer passes on, which may lead to another C
+/// library than mviewer's own. The program is run anyway right after, so
+/// asking its loader runs nothing the launch would not; not so for a setuid
+/// or setgid program, whose loader ignores the variable and would run it:
+/// those are not asked. A loader that has not answered within two seconds
+/// is stopped.
+pub fn c_library(program: &Path) -> Option<PathBuf> {
+    let mut child = Command::new(program)
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    // Lines such as "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)".
+    out.lines().find_map(|l| {
+        let (name, rest) = l.trim().split_once(" => ")?;
+        let path = rest.rsplit_once(" (").map_or(rest, |(p, _)| p);
+        (name.starts_with("libc.so") && path.starts_with('/')).then(|| PathBuf::from(path))
+    })
+}
+
 /// What matters about a program file for tracing it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramFile {
@@ -251,6 +288,16 @@ pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loader names the C library a program will map, without running
+    /// the program.
+    #[test]
+    fn the_loader_names_the_c_library_a_program_will_map() {
+        let sh = resolve(&OsString::from("sh")).expect("sh is on PATH");
+        let libc = c_library(&sh).expect("sh is dynamically linked");
+        assert!(libc.file_name().is_some_and(|f| f.to_string_lossy().starts_with("libc.so")), "{libc:?}");
+        assert!(libc.exists());
+    }
 
     #[test]
     fn a_held_child_runs_only_once_released() {

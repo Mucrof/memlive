@@ -173,16 +173,66 @@ pub struct Tracer {
     _symbols: Option<Symbols>,
 }
 
+/// Whether the file at `path` is a C library, by its name.
+fn is_libc(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or("");
+    file.starts_with("libc.so") || file.starts_with("libc-")
+}
+
 /// The C library `pid` uses, as a path that reaches it from our mount
 /// namespace too (through /proc/<pid>/root).
 fn libc_of(pid: u32) -> Option<String> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    let path = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).find(|p| {
-        let file = p.rsplit('/').next().unwrap_or("");
-        file.starts_with("libc.so") || file.starts_with("libc-")
-    })?;
-    Some(format!("/proc/{pid}/root{path}"))
+    mapped_libc(pid).map(|(path, _)| format!("/proc/{pid}/root{path}"))
 }
+
+/// The C library `pid` maps, as its maps file names it, with the file's
+/// device and inode.
+fn mapped_libc(pid: u32) -> Option<(String, FileId)> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    maps.lines().find_map(|l| {
+        let mut f = l.split_whitespace();
+        let (dev, inode, path) = (f.nth(3)?, f.next()?, f.next()?);
+        if !is_libc(path) {
+            return None;
+        }
+        let (major, minor) = dev.split_once(':')?;
+        let dev = (u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
+        Some((path.to_string(), FileId { dev, inode: inode.parse().ok()? }))
+    })
+}
+
+/// A file, as the kernel tells files apart: uprobes are placed on one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: (u32, u32),
+    inode: u64,
+}
+
+impl FileId {
+    fn of(path: &str) -> Option<FileId> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileId { dev: (libc::major(m.dev()), libc::minor(m.dev())), inode: m.ino() })
+    }
+}
+
+/// The file whose allocator is probed.
+#[derive(Clone, Debug)]
+struct Probed {
+    /// As the probes were attached to it.
+    path: String,
+    file: FileId,
+}
+
+/// How long after a launch the C library the program maps is compared
+/// with the one probed: the dynamic loader maps it within
+/// milliseconds, a busy machine may take longer.
+const VERIFY_FOR: Duration = Duration::from_secs(10);
+/// How often it is compared: at every collection of records during the
+/// first second, since allocations go untraced until probes are moved to
+/// another C library, and four times a second after that.
+const VERIFY_SOON: Duration = Duration::from_secs(1);
+const VERIFY_EVERY: Duration = Duration::from_millis(250);
 
 /// The probes of `include/mviewer.h` (provider "mviewer"), with the eBPF
 /// program that receives each.
@@ -410,10 +460,17 @@ impl Tracer {
             }
         }
 
+        let object = cfg.allocator_object.clone().or_else(|| libc_of(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
-            _ => attach_allocator(&mut ebpf, pid, cfg.allocator_object.as_deref()),
+            _ => attach_allocator(&mut ebpf, pid, object.as_deref()),
         };
+        let probed =
+            allocator.as_ref().ok().and(object).and_then(|path| Some(Probed { file: FileId::of(&path)?, path }));
+        // A launched program has not mapped its C library yet: whether it
+        // maps the one probed is checked once it has.
+        let verify_until =
+            (cfg.from_start && probed.as_ref().is_some_and(|p| is_libc(&p.path))).then(|| Instant::now() + VERIFY_FOR);
         // The program's own annotations, where they are USDT probes in the
         // files it has mapped. A launched program has not mapped its own yet:
         // it gets the preload agent instead.
@@ -472,6 +529,9 @@ impl Tracer {
             cost: uprobe_cost.clone().ok(),
             calls: CallCounts::default(),
             own_pid: std::process::id(),
+            pid,
+            probed,
+            verify_until,
         };
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -524,6 +584,12 @@ struct Reader {
     calls: CallCounts,
     /// mviewer's process, whose records are dropped (see `calibrate`).
     own_pid: u32,
+    pid: u32,
+    /// The file whose allocator is probed, if allocations are traced.
+    probed: Option<Probed>,
+    /// Until when the C library the program maps is to be compared with
+    /// the one probed (after a launch).
+    verify_until: Option<Instant>,
 }
 
 /// Traced allocator calls so far, for what they cost the program.
@@ -548,6 +614,7 @@ impl Reader {
         let mut last_counters = Instant::now();
         let mut last_scan = Instant::now();
         let mut last_cost = Instant::now();
+        let mut last_verify = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = 0u64;
         let mut batch = Vec::new();
@@ -584,6 +651,13 @@ impl Reader {
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(until) = self.verify_until
+                && (until.saturating_duration_since(Instant::now()) > VERIFY_FOR - VERIFY_SOON
+                    || last_verify.elapsed() >= VERIFY_EVERY)
+            {
+                last_verify = Instant::now();
+                self.verify_allocator(until);
+            }
             if self.live.is_some() && last_scan.elapsed() >= Duration::from_secs(1) {
                 last_scan = Instant::now();
                 self.scan_live(&mut batch);
@@ -609,6 +683,44 @@ impl Reader {
                 return;
             }
         }
+    }
+
+    /// Compares the C library the program maps with the one whose
+    /// allocator is probed, until `until`. Probes on another file would never
+    /// fire, and allocations would go untraced without a word: where the
+    /// program maps another C library, or none (its allocator is then in the
+    /// executable), the probes are attached there too, and the user is told
+    /// what was missed.
+    fn verify_allocator(&mut self, until: Instant) {
+        let Some(probed) = self.probed.clone() else {
+            self.verify_until = None;
+            return;
+        };
+        let target = match mapped_libc(self.pid) {
+            Some((_, file)) if file == probed.file => {
+                self.verify_until = None;
+                return;
+            }
+            Some((path, _)) => format!("/proc/{}/root{path}", self.pid),
+            // Not mapped yet; at the end, a program without one.
+            None if Instant::now() < until => return,
+            None => format!("/proc/{}/exe", self.pid),
+        };
+        self.verify_until = None;
+        let Some(file) = FileId::of(&target).filter(|f| *f != probed.file) else { return };
+        let shown = target.split("/root").nth(1).unwrap_or(&target).to_string();
+        let was = probed.path.split("/root").nth(1).unwrap_or(&probed.path).to_string();
+        let text = match attach_allocator(&mut self.ebpf, self.pid, Some(&target)) {
+            Ok(_) => {
+                self.probed = Some(Probed { path: target, file });
+                format!(
+                    "the program's allocator is in {shown}, not in {was}, which was probed: allocations are traced \
+                     from now on, and earlier ones were missed"
+                )
+            }
+            Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
+        };
+        let _ = self.tx.send(Message::Warning(text));
     }
 
     /// State mode: compares the kernel's live blocks with the last scan.
