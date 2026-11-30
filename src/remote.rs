@@ -973,15 +973,20 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
         bail!("the collector speaks protocol version {}, this viewer {}", hello.version, wire::VERSION);
     }
     // The processes served now, the target first, each with its stream.
+    // The collector joins this viewer to each in turn, so the stream of a
+    // process joined first can send frames before the next process is
+    // announced: those are kept, and routed first once routing starts.
     let routes: Routes = Arc::default();
     let mut initial = Vec::new();
-    for _ in 0..hello.processes {
+    let mut early = Vec::new();
+    while initial.len() < hello.processes as usize {
         match wire::read_frame::<ToViewer>(&mut reader).context("reading what the collector serves")? {
             ToViewer::Process(p) => {
                 let (tx, rx) = mv_core::pipeline();
                 lock(&routes).insert(p.pid, tx);
                 initial.push((p, rx));
             }
+            frame @ (ToViewer::Events { .. } | ToViewer::Warning { .. }) if !initial.is_empty() => early.push(frame),
             _ => bail!("the collector did not say what it serves"),
         }
     }
@@ -1005,7 +1010,8 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
                     lock(&routes).remove(&pid);
                 }
             };
-            while let Ok(frame) = wire::read_frame::<ToViewer>(&mut reader) {
+            let mut early = early.into_iter();
+            while let Some(frame) = early.next().or_else(|| wire::read_frame::<ToViewer>(&mut reader).ok()) {
                 match frame {
                     ToViewer::Events { pid, events } => route(pid, Message::Events(events)),
                     ToViewer::Warning { pid, text } => route(pid, Message::Warning(text)),
