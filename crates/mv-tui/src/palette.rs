@@ -13,8 +13,11 @@
 //!   blue cell not in RAM is navy, not gray. The page-state mode shows
 //!   residency as colors instead, and the grays of the heap modes (memory
 //!   without a live block) have no shades. `o` turns shading off.
-//! - **Glyph**: how much of the cell is mapped, or in the allocator's memory
-//!   while allocations are traced, how much of it is in live blocks.
+//! - **Shape**: how much of the cell is mapped, or in the allocator's memory
+//!   while allocations are traced, how much of it is in live blocks, as the
+//!   height of a bar (`paint::FillLevel`). A bar is the cell's color, never
+//!   a darker version of it, so a short bar cannot be read as "less in
+//!   RAM". `f` turns the bars off.
 //!
 //! Red is the cursor's alone, and magenta stands for bloat: the colors that
 //! are spread over many keys (files, sites, threads, arenas) avoid both.

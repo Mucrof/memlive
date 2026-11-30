@@ -15,6 +15,82 @@ use crate::app::App;
 use crate::heapview::{Solo, site_name};
 use crate::palette::{ColorMode, Family, Hue, InRam, PageState, Shades, kind_from_key, object_key};
 
+/// How much of a cell its bar fills: the cell's mapped share, or in the
+/// allocator's memory its share in live blocks ([`FillOf`]).
+///
+/// The bar's height shows it, in the cell's own color. The shading glyphs
+/// `░▒▓` that earlier versions used mix the color with the background
+/// into what looks like a darker shade of it, and a darker shade already
+/// means "less in RAM"; a lower bar cannot be mistaken for that. The 7/8
+/// bar `▇` is left out: it is the full cell with a contour along its top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FillLevel {
+    Empty,
+    /// Less than half.
+    Less,
+    /// At least half.
+    Half,
+    /// At least three quarters.
+    ThreeQuarters,
+    Full,
+}
+
+impl FillLevel {
+    /// The levels a bar is drawn at, fullest first.
+    pub const BARS: [FillLevel; 4] = [FillLevel::Full, FillLevel::ThreeQuarters, FillLevel::Half, FillLevel::Less];
+
+    pub fn of(share: f64) -> FillLevel {
+        if share >= 1.0 {
+            FillLevel::Full
+        } else if share >= 0.75 {
+            FillLevel::ThreeQuarters
+        } else if share >= 0.5 {
+            FillLevel::Half
+        } else if share > 0.0 {
+            FillLevel::Less
+        } else {
+            FillLevel::Empty
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            FillLevel::Full => "█",
+            FillLevel::ThreeQuarters => "▆",
+            FillLevel::Half => "▄",
+            FillLevel::Less => "▂",
+            FillLevel::Empty => "·",
+        }
+    }
+
+    /// The level next to its bar in the legend.
+    pub fn label(self) -> &'static str {
+        match self {
+            FillLevel::Full => "all",
+            FillLevel::ThreeQuarters => "¾",
+            FillLevel::Half => "½",
+            FillLevel::Less => "less",
+            FillLevel::Empty => "none",
+        }
+    }
+}
+
+/// What a cell's bar measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FillOf {
+    /// The share of the cell covered by mappings.
+    Mapped,
+    /// In the allocator's memory while allocations are traced: the share of
+    /// the cell in live blocks.
+    LiveBlocks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub level: FillLevel,
+    pub of: FillOf,
+}
+
 /// The color of one cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
@@ -28,6 +104,10 @@ pub struct Look {
     pub color: Color,
     /// The cell's residency, when shades show it.
     pub in_ram: Option<InRam>,
+    /// The cell's bar, when bars are drawn (`f`, and not in dense mode).
+    pub fill: Option<Fill>,
+    /// Allocator memory from before tracing started: drawn hatched.
+    pub unknown: bool,
 }
 
 impl Look {
@@ -35,6 +115,18 @@ impl Look {
     /// with its usual glyph.
     pub fn unscanned(&self) -> bool {
         self.in_ram == Some(InRam::Unscanned) || self.hue == Hue::Page(PageState::Unknown)
+    }
+
+    /// The glyph the grid draws in both characters of the cell, before
+    /// contours: hatching, `?` or the bar.
+    pub fn glyph(&self) -> &'static str {
+        if self.unknown {
+            "╱"
+        } else if self.unscanned() {
+            "?"
+        } else {
+            self.fill.map_or("█", |f| f.level.glyph())
+        }
     }
 }
 
@@ -48,8 +140,8 @@ pub struct Seen {
     /// The hex view drew this frame instead of the grid: its colors are
     /// those of the mappings pointers point into.
     pub hex: bool,
-    /// Glyphs drawn: the share of a cell in live blocks (in the allocator's
-    /// memory) rather than its mapped share.
+    /// Bars drawn that show the share of a cell in live blocks (in the
+    /// allocator's memory) rather than its mapped share.
     pub heap_glyphs: bool,
     /// `╱╱`: allocator memory from before tracing.
     pub hatched: bool,
@@ -71,6 +163,10 @@ pub struct Painter<'a> {
     /// "not scanned"; it is better then to show the colors as they are and
     /// say so in the legend.
     shading: bool,
+    /// Whether cells get bars: the user wants them (`f`) and the grid has
+    /// room for glyphs (not in dense mode).
+    bars: bool,
+    bytes_per_cell: u64,
     shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
     objects: RefCell<HashMap<u64, Arc<str>>>,
@@ -86,6 +182,8 @@ impl<'a> Painter<'a> {
             app,
             view,
             shading: residency_shown(app),
+            bars: app.grid.bars && !app.grid.dense,
+            bytes_per_cell: app.grid.bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
             sites: HashMap::new(),
@@ -127,8 +225,23 @@ impl<'a> Painter<'a> {
         if let Some(step) = in_ram {
             self.seen.steps.insert(step);
         }
-        *self.seen.hues.entry(hue.clone()).or_default() += 1;
-        Some(Look { hue, base, rgb: shades.rgb(step), color: shades.color(step), in_ram })
+        let fill = self.bars.then(|| self.fill(cell, &hue));
+        let look =
+            Look { base, rgb: shades.rgb(step), color: shades.color(step), in_ram, fill, unknown: cell.unknown, hue };
+        *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
+        Some(look)
+    }
+
+    /// The bar of a cell: its share in live blocks inside the allocator's
+    /// memory while allocations are traced, where that tells more than "all
+    /// of it is mapped", and its mapped share elsewhere. Bloat has no live
+    /// block by definition, and memory that shrank since the baseline often
+    /// has none left: their bar shows the mapped share, so that they are
+    /// solid patches of color rather than dots.
+    fn fill(&self, cell: &CellSummary, hue: &Hue) -> Fill {
+        let heap = cell.heap_like && !cell.unknown && !matches!(hue, Hue::Bloat | Hue::Shrank);
+        let (of, bytes) = if heap { (FillOf::LiveBlocks, cell.heap.allocated) } else { (FillOf::Mapped, cell.mapped) };
+        Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of }
     }
 
     /// In the heap modes: what the blocks of the cell are, or why it has
@@ -212,6 +325,11 @@ pub fn residency_shown(app: &App) -> bool {
     app.grid.shading && app.color_mode != ColorMode::Pages && !app.view().residency().is_empty()
 }
 
+/// Whether bars show the fill of cells in the current view.
+pub fn bars_shown(app: &App) -> bool {
+    app.grid.bars && !app.grid.dense && app.hex.is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +353,7 @@ mod tests {
             kind: classify(perms, 0, Some("/usr/lib/libdemo.so")),
         };
         app.apply_live(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+        app.grid.bytes_per_cell = 0x4000;
         app
     }
 
@@ -249,11 +368,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shade_follows_residency_in_three_steps() {
+    fn scanned() -> App {
         let mut app = app();
         let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: PageFlags(PageFlags::PRESENT) }];
         app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x20000, runs }));
+        app
+    }
+
+    #[test]
+    fn shade_follows_residency_in_three_steps() {
+        let app = scanned();
         let mut p = Painter::new(&app);
         let all = p.look(0x10000, &cell(4)).unwrap();
         let some = p.look(0x10000, &cell(1)).unwrap();
@@ -273,6 +397,35 @@ mod tests {
         let mut p = Painter::new(&app);
         let look = p.look(0x10000, &cell(0)).unwrap();
         assert_eq!((look.in_ram, look.rgb), (None, look.base));
+    }
+
+    #[test]
+    fn bars_show_the_mapped_share_and_can_be_turned_off() {
+        let mut app = scanned();
+        let mut half = cell(2);
+        half.mapped = 0x2000;
+        let mut p = Painter::new(&app);
+        let look = p.look(0x10000, &half).unwrap();
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::Mapped }));
+        assert_eq!(look.glyph(), "▄");
+        assert_eq!(look.in_ram, Some(InRam::All), "both mapped pages are in RAM: the bar is not a shade");
+        app.grid.bars = false;
+        let mut p = Painter::new(&app);
+        let look = p.look(0x10000, &half).unwrap();
+        assert_eq!((look.fill, look.glyph()), (None, "█"));
+        app.grid.bars = true;
+        app.grid.dense = true;
+        let mut p = Painter::new(&app);
+        assert_eq!(p.look(0x10000, &half).unwrap().fill, None, "dense mode has no room for glyphs");
+    }
+
+    #[test]
+    fn fill_levels_never_use_the_contour_glyph() {
+        let shares = [0.0, 0.01, 0.49, 0.5, 0.74, 0.75, 0.99, 1.0];
+        let levels: Vec<_> = shares.iter().map(|s| FillLevel::of(*s)).collect();
+        use FillLevel::*;
+        assert_eq!(levels, [Empty, Less, Less, Half, Half, ThreeQuarters, ThreeQuarters, Full]);
+        assert!(levels.iter().all(|l| l.glyph() != "▇" && l.glyph() != "▊"));
     }
 
     #[test]

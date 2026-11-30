@@ -16,8 +16,8 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
-use crate::paint::{Painter, Seen, residency_shown};
-use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, mix, perms_label, to_color};
+use crate::paint::{FillLevel, FillOf, Look, Painter, Seen, bars_shown, residency_shown};
+use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label, to_color};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -270,32 +270,10 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
 
 // ----- the grid ----------------------------------------------------------
 
-/// Glyph for a cell's mapped fraction: the "defragmenter" shading.
-fn fill_glyph(fill: f64) -> &'static str {
-    if fill >= 1.0 {
-        "█"
-    } else if fill >= 0.75 {
-        "▓"
-    } else if fill >= 0.5 {
-        "▒"
-    } else if fill > 0.0 {
-        "░"
-    } else {
-        "·"
-    }
-}
-
 fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.set_symbol(symbol).set_style(style);
     }
-}
-
-/// Whether the glyph of a cell shows its share in live blocks rather than
-/// its mapped share: inside the allocator's memory, while allocations are
-/// traced, where that tells more than "all of it is mapped".
-fn shows_heap_fill(cell: &CellSummary) -> bool {
-    cell.heap_like && !cell.unknown
 }
 
 /// Summarizing a row once serves all of its screen lines (a Hilbert band
@@ -346,6 +324,14 @@ fn contour_glyphs(right: bool, top: bool) -> (&'static str, &'static str) {
         (true, false) => ("█", "▊"),
         (true, true) => ("▇", "▊"),
     }
+}
+
+/// The style and glyph of a cell in block mode, which the inspector also
+/// shows for the cursor's cell: hatched, `??` in the color itself, or the
+/// cell's bar in its shade.
+fn cell_style(look: &Look, truecolor: bool) -> (Style, &'static str) {
+    let color = if look.unscanned() && !look.unknown { to_color(look.base, truecolor) } else { look.color };
+    (Style::new().fg(color), look.glyph())
 }
 
 fn draw_gap(buf: &mut Buffer, inner: Rect, sy: u16, start: u64, end: u64) {
@@ -470,49 +456,34 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     put(buf, x + 1, sy, "·", faint());
                     continue;
                 };
-                let color = look.color;
                 if sp_cells.contains(addr) {
                     painter.seen.stack_pointers = true;
-                    let style = Style::new().fg(Color::White).bg(color).bold();
+                    let style = Style::new().fg(Color::White).bg(look.color).bold();
                     put(buf, x, sy, "▸", style);
                     put(buf, x + 1, sy, "◂", style);
                     continue;
                 }
-                if cell.unknown {
+                let (style, glyph) = cell_style(&look, truecolor);
+                if look.unknown {
                     // Allocator memory that predates tracing: contents not
                     // known yet.
                     painter.seen.hatched = true;
-                    put(buf, x, sy, "╱", Style::new().fg(color));
-                    put(buf, x + 1, sy, "╱", Style::new().fg(color));
-                    continue;
-                }
-                if look.unscanned() {
+                } else if look.unscanned() {
                     // Whether these pages are in RAM is not known yet: say
                     // so rather than draw them as if they were not.
                     painter.seen.unscanned = true;
-                    let style = Style::new().fg(to_color(look.base, truecolor));
-                    put(buf, x, sy, "?", style);
-                    put(buf, x + 1, sy, "?", style);
-                    continue;
+                } else {
+                    painter.seen.heap_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::LiveBlocks);
                 }
-                // Bloat has no live block by definition, and memory that
-                // shrank since the baseline often has none left: their glyph
-                // shows how much of the cell is mapped, so that they are
-                // solid patches of color rather than dots.
-                let heap_fill = shows_heap_fill(cell) && !matches!(look.hue, Hue::Bloat | Hue::Shrank);
-                painter.seen.heap_glyphs |= heap_fill;
-                let bytes = if heap_fill { cell.heap.allocated } else { cell.mapped };
-                let fill = bytes as f64 / geom.bytes_per_cell as f64;
-                let (a, b) = if fill >= 1.0 && borders {
+                let (a, b) = if glyph == "█" && borders {
                     let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
                     let top_edge = above[col] != cell.owner;
                     contour_glyphs(right, top_edge)
                 } else {
-                    let g = fill_glyph(fill);
-                    (g, g)
+                    (glyph, glyph)
                 };
-                put(buf, x, sy, a, Style::new().fg(color));
-                put(buf, x + 1, sy, b, Style::new().fg(color));
+                put(buf, x, sy, a, style);
+                put(buf, x + 1, sy, b, style);
             }
             above = owners(&first);
         } else {
@@ -520,31 +491,25 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 Some(GridLine::Row { base, sub }) => Some(line_cells(&painter, app, &mut cache, geom, base, sub)),
                 _ => None,
             });
-            // In dense mode a cell is only a color: its shade is residency
-            // as everywhere, and since a character has no room for a
-            // contour, cells on a mapping boundary are drawn lighter
-            // (darker would read as "not in RAM").
-            let mut dense_color = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
+            // In dense mode a cell is only a color, its shade residency as
+            // everywhere. A character has no room for a contour, and
+            // drawing boundary cells lighter or darker would read as more
+            // or less in RAM: mapping boundaries are not drawn.
+            let mut dense_color = |cells: &[(u64, CellSummary)], col: usize| {
                 let (addr, cell) = &cells[col];
                 let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
                     return Some(to_color(CURSOR_RGB, truecolor));
                 }
-                let look = look?;
-                let boundary = (col > 0 && cells[col - 1].1.owner != cell.owner) || above_owner != cell.owner;
-                Some(if borders && boundary {
-                    to_color(mix(look.rgb, (255, 255, 255), DENSE_EDGE_LIGHTEN), truecolor)
-                } else {
-                    look.color
-                })
+                Some(look?.color)
             };
             for col in 0..first.len() {
                 let x = inner.x + gutter + col as u16;
                 if x >= inner.right() {
                     break;
                 }
-                let upper = dense_color(&first, col, above[col]);
-                let lower = second.as_ref().and_then(|s| dense_color(s, col, first[col].1.owner));
+                let upper = dense_color(&first, col);
+                let lower = second.as_ref().and_then(|s| dense_color(s, col));
                 // An empty half shows the terminal's background. The
                 // foreground's default is the text color instead, so an
                 // empty upper half above a mapped lower one is drawn with
@@ -561,9 +526,6 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     }
     painter.seen
 }
-
-/// How much lighter dense mode draws a cell on a mapping boundary.
-const DENSE_EDGE_LIGHTEN: f64 = 0.35;
 
 // ----- hex view ----------------------------------------------------------
 
@@ -1025,9 +987,17 @@ fn legend_lines(app: &App, seen: &Seen, width: usize, budget: usize) -> Vec<Line
         }
     }
     if !seen.hex && !dense {
-        footer.push(note("mapped █ all ▓ ¾ ▒ ½ ░ less · none"));
-        if seen.heap_glyphs {
-            footer.push(note("  in heaps: share in live blocks"));
+        if bars_shown(app) {
+            let mut text = "mapped".to_string();
+            for level in FillLevel::BARS {
+                text.push_str(&format!(" {} {}", level.glyph(), level.label()));
+            }
+            footer.push(note(&format!("{text} · none (f)")));
+            if seen.heap_glyphs {
+                footer.push(note("  in heaps: share in live blocks"));
+            }
+        } else {
+            footer.push(note("mapped: not shown (f shows it)"));
         }
         if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {
             footer.push(note("╱╱ heap from before tracing"));
@@ -1037,13 +1007,13 @@ fn legend_lines(app: &App, seen: &Seen, width: usize, budget: usize) -> Vec<Line
         }
     }
     if dense {
-        footer.push(note("dense: color only, no glyphs (D)"));
+        footer.push(note("dense: color only, no bars or contours (D)"));
         if seen.steps.contains(&InRam::Unscanned) {
-            footer.push(note("dark also: pages not scanned yet"));
+            footer.push(note("darkest also: pages not scanned yet"));
         }
     }
-    if app.grid.borders && !seen.hex {
-        footer.push(note(if dense { "lighter: mapping boundary (b)" } else { "thin dark line: mapping boundary (b)" }));
+    if app.grid.borders && !seen.hex && !dense {
+        footer.push(note("thin dark line: mapping boundary (b)"));
     }
     if seen.stack_pointers {
         footer.push(note("▸◂ where a thread's stack pointer is"));
@@ -1517,9 +1487,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("[  ]", "previous / next mapping"),
         key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
         key("c", "color by kind / permissions / object / page state / site / thread / arena"),
-        key("o", "residency shading on/off: bright = all in RAM, darker = some, darkest = none"),
+        key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
+        key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
         key("b", "contours between mappings on/off"),
-        key("D", "dense mode: half blocks, four times as many cells"),
+        key("D", "dense mode: half blocks, four times as many cells, color only"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
         Line::raw(""),
@@ -1560,13 +1531,13 @@ fn draw_help(f: &mut Frame, area: Rect) {
         section("Reading the map (the legend under the inspector lists every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
         Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line."),
-        Line::raw("  Color says what the memory is, by the mode c selects. Brightness says how much of a"),
+        Line::raw("  Color says what the memory is, by the mode c selects. Its shade says how much of a"),
         Line::raw("  cell is in RAM, in three steps: all of it, some, none (swapped-out pages and the zero"),
         Line::raw("  page count as not in RAM; the page-state mode tells them apart). ?? marks pages not"),
         Line::raw("  scanned yet. Each legend entry shows its color in RAM and, beside it, not in RAM."),
-        Line::raw("  Glyphs show how much of a cell is mapped (█ all … · none); in the allocator's memory,"),
-        Line::raw("  while allocations are traced, how much is in live blocks, and ╱╱ marks allocator"),
-        Line::raw("  memory from before tracing started, whose contents are unknown."),
+        Line::raw("  A cell's bar shows how much of it is mapped (█ all ▆ ¾ ▄ ½ ▂ less, f turns bars off);"),
+        Line::raw("  in the allocator's memory, while allocations are traced, how much is in live blocks,"),
+        Line::raw("  and ╱╱ marks allocator memory from before tracing started, whose contents are unknown."),
         Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
         Line::raw("  gray is memory without a live block. Red is always the cursor."),
         Line::raw("  The hex view reads only resident pages: reading any other page would fault it in."),
@@ -1691,7 +1662,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         let hints = match app.tab {
             Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
             Tab::Map => {
-                " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  b contour  D dense  C hilbert  x hex  ? help"
+                " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  f bars  b contour  D dense  C hilbert  x hex  ? help"
             }
             Tab::Mappings => " j/k select  Enter show on map  s sort  Tab next tab  q quit",
             _ => " j/k scroll  Tab next tab  ? help  q quit",

@@ -141,8 +141,11 @@ pub struct GridState {
     pub dense: bool,
     /// Draw a dark contour where one mapping ends and the next begins.
     pub borders: bool,
-    /// Dim cells by how little of them is resident in RAM.
+    /// Shade cells darker the less of them is in RAM (`o`).
     pub shading: bool,
+    /// Draw each cell as a bar as high as its mapped share, or in the
+    /// allocator's memory its share in live blocks (`f`).
+    pub bars: bool,
 }
 
 impl Default for GridState {
@@ -160,6 +163,7 @@ impl Default for GridState {
             dense: false,
             borders: true,
             shading: true,
+            bars: true,
         }
     }
 }
@@ -1178,7 +1182,19 @@ impl App {
             }
             KeyCode::Char('o') => {
                 self.grid.shading = !self.grid.shading;
-                self.set_status(if self.grid.shading { "residency shading on" } else { "residency shading off" });
+                self.set_status(if self.grid.shading {
+                    "shades on: the less of a cell is in RAM, the darker its color"
+                } else {
+                    "shades off: every cell in its full color"
+                });
+            }
+            KeyCode::Char('f') => {
+                self.grid.bars = !self.grid.bars;
+                self.set_status(if self.grid.bars {
+                    "bars on: a cell's bar is as high as its mapped share (in heaps: its live blocks)"
+                } else {
+                    "bars off: every cell drawn whole"
+                });
             }
             KeyCode::Char('D') => {
                 self.grid.dense = !self.grid.dense;
