@@ -52,8 +52,11 @@ The Help tab (`?`) explains every color and key.
 | Write heat / access heat | yes / no | yes / yes |
 
 `sudo mviewer serve PID` collects as root and `mviewer view SOCKET` shows it
-as yourself, with your terminal and files. `mviewer doctor [PID]` reports
-what this machine allows and what tracing costs on it.
+as yourself, with your terminal and files. `mviewer serve -- cmd args`
+starts a program without root that keeps this terminal, for interactive
+programs (a shell, Python's prompt), watched with `mviewer view` from
+another. `mviewer doctor [PID]` reports what this machine allows and what
+tracing costs on it.
 
 ## Recording
 
