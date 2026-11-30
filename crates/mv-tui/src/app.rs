@@ -1318,7 +1318,9 @@ impl App {
             self.set_status("this session has no access to memory contents");
             return;
         }
-        let addr = self.view().vma_at(cursor).map_or(cursor, |v| v.start.max(cursor));
+        // The cell's first mapped byte: a cell can start before its mapping.
+        let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
+        let addr = self.view().overlapping(cursor, cell_end).next().map_or(cursor, |v| v.start.max(cursor));
         self.hex = Some(HexState { cursor: addr & !7, top: addr & !(HEX_ROW_BYTES - 1), rows: 16, back: Vec::new() });
         self.publish_hex_focus();
     }
