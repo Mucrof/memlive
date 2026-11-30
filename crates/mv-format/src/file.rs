@@ -1,0 +1,503 @@
+//! The `.mvr` file: layout, writer and reader.
+//!
+//! ```text
+//! "MVREC\0\0\0"  u32 version  u32 header length  header (postcard)
+//! chunk*         48-byte chunk header + zstd payload
+//! index chunk    the list of all chunks (postcard), written on close
+//! footer         u64 offset of the index chunk, "MVRINDEX"
+//! ```
+//!
+//! Every chunk header starts with a magic number and carries a CRC-32 of
+//! its payload, so chunks are self-delimiting. A file whose writer crashed
+//! or was killed has no index and no footer; the reader then rebuilds the
+//! index by walking the chunks from the start and stops at the first one
+//! that is incomplete or damaged. Everything written before that point is
+//! recovered.
+
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use mv_core::{Event, Model};
+use serde::{Deserialize, Serialize};
+
+use crate::codec;
+
+const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
+const CHUNK_MAGIC: &[u8; 4] = b"MVCK";
+const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
+pub const VERSION: u32 = 1;
+const CHUNK_HEADER_LEN: u64 = 48;
+/// Refuse chunks claiming to be larger than this: a damaged length field
+/// must not make the reader allocate gigabytes.
+const MAX_CHUNK_BYTES: u32 = 1 << 30;
+
+/// Facts about the recorded session, stored at the start of the file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Header {
+    pub version: u32,
+    /// Program that wrote the file, e.g. "mviewer 0.1.0".
+    pub tool: String,
+    /// Wall-clock time at the start, in milliseconds since 1970.
+    pub created_unix_ms: u64,
+    /// The same instant on CLOCK_MONOTONIC, which all event timestamps use,
+    /// so that event times can be converted to wall-clock times.
+    pub monotonic_at_creation_ns: u64,
+    /// Kernel and architecture of the machine that recorded.
+    pub host: String,
+    pub target_pid: u32,
+    pub target_name: String,
+    pub target_cmdline: String,
+    pub launched: bool,
+    /// How residency was collected, for example "PAGEMAP_SCAN".
+    pub residency: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChunkKind {
+    Events = 1,
+    Keyframe = 2,
+    Index = 3,
+}
+
+impl ChunkKind {
+    fn from_u8(v: u8) -> Option<ChunkKind> {
+        match v {
+            1 => Some(ChunkKind::Events),
+            2 => Some(ChunkKind::Keyframe),
+            3 => Some(ChunkKind::Index),
+            _ => None,
+        }
+    }
+}
+
+/// Where a chunk is and what it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkMeta {
+    /// File offset of the chunk header.
+    pub offset: u64,
+    pub kind: ChunkKind,
+    /// Index (in the whole recording) of the first event in the chunk; for a
+    /// keyframe, the number of events its model has already applied.
+    pub first_index: u64,
+    /// Number of events (0 for keyframes).
+    pub count: u32,
+    /// Time of the first and last event (for a keyframe: of the last event
+    /// it contains).
+    pub t_first: u64,
+    pub t_last: u64,
+    pub raw_len: u32,
+    pub comp_len: u32,
+    pub crc: u32,
+}
+
+impl ChunkMeta {
+    fn encode_header(&self) -> [u8; CHUNK_HEADER_LEN as usize] {
+        let mut h = [0u8; CHUNK_HEADER_LEN as usize];
+        h[0..4].copy_from_slice(CHUNK_MAGIC);
+        h[4] = self.kind as u8;
+        h[8..12].copy_from_slice(&self.count.to_le_bytes());
+        h[12..20].copy_from_slice(&self.first_index.to_le_bytes());
+        h[20..28].copy_from_slice(&self.t_first.to_le_bytes());
+        h[28..36].copy_from_slice(&self.t_last.to_le_bytes());
+        h[36..40].copy_from_slice(&self.raw_len.to_le_bytes());
+        h[40..44].copy_from_slice(&self.comp_len.to_le_bytes());
+        h[44..48].copy_from_slice(&self.crc.to_le_bytes());
+        h
+    }
+
+    fn decode_header(offset: u64, h: &[u8; CHUNK_HEADER_LEN as usize]) -> Option<ChunkMeta> {
+        if &h[0..4] != CHUNK_MAGIC {
+            return None;
+        }
+        let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
+        let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().expect("8 bytes"));
+        Some(ChunkMeta {
+            offset,
+            kind: ChunkKind::from_u8(h[4])?,
+            count: u32_at(8),
+            first_index: u64_at(12),
+            t_first: u64_at(20),
+            t_last: u64_at(28),
+            raw_len: u32_at(36),
+            comp_len: u32_at(40),
+            crc: u32_at(44),
+        })
+    }
+
+    /// File offset just after this chunk.
+    pub fn end(&self) -> u64 {
+        self.offset + CHUNK_HEADER_LEN + self.comp_len as u64
+    }
+}
+
+/// The chunk list of a recording, shared between a writer and readers of
+/// the same file while it is still being written (live rewind).
+pub type SharedIndex = Arc<Mutex<Vec<ChunkMeta>>>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriterConfig {
+    /// Write a keyframe after this much recorded time...
+    pub keyframe_every: Duration,
+    /// ...or after this many events, whichever comes first.
+    pub keyframe_every_events: u64,
+    /// Close an events chunk after this many events...
+    pub chunk_events: usize,
+    /// ...or once its oldest event has waited this long (wall time), so that
+    /// live readers see recent events promptly.
+    pub flush_every: Duration,
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        WriterConfig {
+            keyframe_every: Duration::from_secs(2),
+            keyframe_every_events: 50_000,
+            chunk_events: 4096,
+            flush_every: Duration::from_millis(250),
+        }
+    }
+}
+
+/// Writes a recording. It applies every event to a model of its own, so
+/// that it can write keyframes without depending on the interface.
+pub struct Writer {
+    out: BufWriter<File>,
+    pos: u64,
+    index: SharedIndex,
+    cfg: WriterConfig,
+    model: Model,
+    pending: Vec<Event>,
+    pending_since: Option<Instant>,
+    written_events: u64,
+    last_keyframe: Option<(u64, u64)>,
+    bytes_raw: u64,
+}
+
+impl Writer {
+    /// Creates `path` (readable and writable by the owner only: a recording
+    /// describes another process and may become sensitive once memory
+    /// contents can be captured).
+    pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut out = BufWriter::new(file);
+        let header_bytes = postcard::to_stdvec(header).context("encoding the header")?;
+        out.write_all(FILE_MAGIC)?;
+        out.write_all(&VERSION.to_le_bytes())?;
+        out.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&header_bytes)?;
+        out.flush()?;
+        let pos = 16 + header_bytes.len() as u64;
+        Ok(Writer {
+            out,
+            pos,
+            index: Arc::new(Mutex::new(Vec::new())),
+            cfg,
+            model: Model::default(),
+            pending: Vec::new(),
+            pending_since: None,
+            written_events: 0,
+            last_keyframe: None,
+            bytes_raw: 0,
+        })
+    }
+
+    pub fn index(&self) -> SharedIndex {
+        self.index.clone()
+    }
+
+    /// Bytes written to the file so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.pos
+    }
+
+    /// Bytes of payload before compression, for reporting the ratio.
+    pub fn bytes_raw(&self) -> u64 {
+        self.bytes_raw
+    }
+
+    pub fn events_written(&self) -> u64 {
+        self.written_events + self.pending.len() as u64
+    }
+
+    /// Records one event.
+    pub fn push(&mut self, event: Event) -> Result<()> {
+        let ts = event.ts_ns;
+        self.model.apply(event.clone());
+        if self.pending.is_empty() {
+            self.pending_since = Some(Instant::now());
+        }
+        self.pending.push(event);
+        if self.pending.len() >= self.cfg.chunk_events {
+            self.flush_events()?;
+        }
+        let applied = self.model.events_applied();
+        let due = match self.last_keyframe {
+            None => true,
+            Some((t, n)) => {
+                ts.saturating_sub(t) >= self.cfg.keyframe_every.as_nanos() as u64
+                    || applied - n >= self.cfg.keyframe_every_events
+            }
+        };
+        if due {
+            self.flush_events()?;
+            self.write_keyframe(ts)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the pending events if they have waited long enough. Call this
+    /// regularly when no events arrive.
+    pub fn tick(&mut self) -> Result<()> {
+        if self.pending_since.is_some_and(|t| t.elapsed() >= self.cfg.flush_every) {
+            self.flush_events()?;
+        }
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8]) -> Result<()> {
+        let compressed = codec::compress(raw)?;
+        meta.offset = self.pos;
+        meta.raw_len = raw.len() as u32;
+        meta.comp_len = compressed.len() as u32;
+        meta.crc = crc32fast::hash(&compressed);
+        self.out.write_all(&meta.encode_header())?;
+        self.out.write_all(&compressed)?;
+        self.out.flush()?;
+        self.pos = meta.end();
+        self.bytes_raw += raw.len() as u64;
+        if meta.kind != ChunkKind::Index
+            && let Ok(mut idx) = self.index.lock()
+        {
+            idx.push(meta);
+        }
+        Ok(())
+    }
+
+    fn flush_events(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let events = std::mem::take(&mut self.pending);
+        self.pending_since = None;
+        let t_first = events[0].ts_ns;
+        let t_last = events.iter().map(|e| e.ts_ns).max().unwrap_or(t_first);
+        let raw = codec::encode_events(&events, t_first)?;
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Events,
+            first_index: self.written_events,
+            count: events.len() as u32,
+            t_first,
+            t_last,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, &raw)?;
+        self.written_events += events.len() as u64;
+        Ok(())
+    }
+
+    fn write_keyframe(&mut self, ts: u64) -> Result<()> {
+        let raw = codec::encode_model(&self.model)?;
+        let applied = self.model.events_applied();
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Keyframe,
+            first_index: applied,
+            count: 0,
+            t_first: ts,
+            t_last: ts,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, &raw)?;
+        self.last_keyframe = Some((ts, applied));
+        Ok(())
+    }
+
+    /// Writes the remaining events, the index and the footer.
+    pub fn finish(mut self) -> Result<()> {
+        self.flush_events()?;
+        let chunks = self.index.lock().map(|i| i.clone()).unwrap_or_default();
+        let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
+        let index_offset = self.pos;
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Index,
+            first_index: 0,
+            count: chunks.len() as u32,
+            t_first: 0,
+            t_last: 0,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, &raw)?;
+        self.out.write_all(&index_offset.to_le_bytes())?;
+        self.out.write_all(FOOTER_MAGIC)?;
+        self.out.flush()?;
+        Ok(())
+    }
+}
+
+enum IndexSource {
+    Fixed(Vec<ChunkMeta>),
+    Live(SharedIndex),
+}
+
+/// Reads a recording, finished or still being written.
+pub struct Reader {
+    file: File,
+    header: Header,
+    index: IndexSource,
+    recovered: bool,
+}
+
+fn read_header(file: &mut File) -> Result<(Header, u64)> {
+    let mut start = [0u8; 16];
+    file.read_exact(&mut start).context("reading the file header")?;
+    if &start[0..8] != FILE_MAGIC {
+        bail!("not an mviewer recording (bad magic number)");
+    }
+    let version = u32::from_le_bytes(start[8..12].try_into().expect("4 bytes"));
+    if version != VERSION {
+        bail!("recording format version {version} is not supported (this build reads version {VERSION})");
+    }
+    let len = u32::from_le_bytes(start[12..16].try_into().expect("4 bytes"));
+    if len > MAX_CHUNK_BYTES {
+        bail!("damaged file header");
+    }
+    let mut raw = vec![0u8; len as usize];
+    file.read_exact(&mut raw).context("reading the file header")?;
+    let header = postcard::from_bytes(&raw).context("decoding the file header")?;
+    Ok((header, 16 + len as u64))
+}
+
+impl Reader {
+    /// Opens a finished recording, or recovers what a crashed writer left.
+    pub fn open(path: &Path) -> Result<Reader> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let (header, data_start) = read_header(&mut file)?;
+        let mut reader = Reader { file, header, index: IndexSource::Fixed(Vec::new()), recovered: false };
+        let chunks = match reader.read_footer_index() {
+            Ok(Some(chunks)) => chunks,
+            _ => {
+                reader.recovered = true;
+                reader.scan_chunks(data_start)?
+            }
+        };
+        reader.index = IndexSource::Fixed(chunks);
+        Ok(reader)
+    }
+
+    /// Opens a recording that a writer in this process is still writing,
+    /// using the writer's live chunk list.
+    pub fn open_live(path: &Path, index: SharedIndex) -> Result<Reader> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let (header, _) = read_header(&mut file)?;
+        Ok(Reader { file, header, index: IndexSource::Live(index), recovered: false })
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// True when the file had no valid index and was reconstructed.
+    pub fn was_recovered(&self) -> bool {
+        self.recovered
+    }
+
+    /// Current chunk list (it grows while a live recording is written).
+    pub fn chunks(&self) -> Vec<ChunkMeta> {
+        match &self.index {
+            IndexSource::Fixed(c) => c.clone(),
+            IndexSource::Live(shared) => shared.lock().map(|c| c.clone()).unwrap_or_default(),
+        }
+    }
+
+    fn read_footer_index(&mut self) -> Result<Option<Vec<ChunkMeta>>> {
+        let len = self.file.metadata()?.len();
+        if len < 16 {
+            return Ok(None);
+        }
+        self.file.seek(SeekFrom::Start(len - 16))?;
+        let mut footer = [0u8; 16];
+        self.file.read_exact(&mut footer)?;
+        if &footer[8..16] != FOOTER_MAGIC {
+            return Ok(None);
+        }
+        let offset = u64::from_le_bytes(footer[0..8].try_into().expect("8 bytes"));
+        let Some(meta) = self.read_chunk_header(offset)? else { return Ok(None) };
+        if meta.kind != ChunkKind::Index {
+            return Ok(None);
+        }
+        let raw = self.read_payload(&meta)?;
+        Ok(Some(postcard::from_bytes(&raw).context("decoding the index")?))
+    }
+
+    fn read_chunk_header(&mut self, offset: u64) -> Result<Option<ChunkMeta>> {
+        self.file.seek(SeekFrom::Start(offset))?;
+        let mut h = [0u8; CHUNK_HEADER_LEN as usize];
+        if self.file.read_exact(&mut h).is_err() {
+            return Ok(None);
+        }
+        Ok(ChunkMeta::decode_header(offset, &h))
+    }
+
+    /// Walks the chunks from `start` and returns every complete, intact one
+    /// before the first that is not.
+    fn scan_chunks(&mut self, start: u64) -> Result<Vec<ChunkMeta>> {
+        let len = self.file.metadata()?.len();
+        let mut chunks = Vec::new();
+        let mut offset = start;
+        while offset + CHUNK_HEADER_LEN <= len {
+            let Some(meta) = self.read_chunk_header(offset)? else { break };
+            if meta.comp_len > MAX_CHUNK_BYTES || meta.end() > len || self.read_payload(&meta).is_err() {
+                break;
+            }
+            if meta.kind == ChunkKind::Index {
+                break;
+            }
+            chunks.push(meta);
+            offset = meta.end();
+        }
+        Ok(chunks)
+    }
+
+    /// Reads, checks and decompresses a chunk's payload.
+    fn read_payload(&mut self, meta: &ChunkMeta) -> Result<Vec<u8>> {
+        if meta.comp_len > MAX_CHUNK_BYTES || meta.raw_len > MAX_CHUNK_BYTES {
+            bail!("chunk at {} claims an impossible size", meta.offset);
+        }
+        self.file.seek(SeekFrom::Start(meta.offset + CHUNK_HEADER_LEN))?;
+        let mut compressed = vec![0u8; meta.comp_len as usize];
+        self.file.read_exact(&mut compressed).context("reading a chunk")?;
+        if crc32fast::hash(&compressed) != meta.crc {
+            bail!("chunk at {} is damaged (checksum mismatch)", meta.offset);
+        }
+        codec::decompress(&compressed, meta.raw_len as usize)
+    }
+
+    pub fn read_events(&mut self, meta: &ChunkMeta) -> Result<Vec<Event>> {
+        let raw = self.read_payload(meta)?;
+        codec::decode_events(&raw, meta.t_first)
+    }
+
+    pub fn read_keyframe(&mut self, meta: &ChunkMeta) -> Result<Model> {
+        let raw = self.read_payload(meta)?;
+        codec::decode_model(&raw)
+    }
+}

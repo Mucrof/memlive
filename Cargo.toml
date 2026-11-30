@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mv-core", "crates/mv-proc", "crates/mv-tui"]
+members = ["crates/mv-core", "crates/mv-format", "crates/mv-proc", "crates/mv-tui"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 mv-core = { path = "crates/mv-core" }
+mv-format = { path = "crates/mv-format" }
 mv-proc = { path = "crates/mv-proc" }
 mv-tui = { path = "crates/mv-tui" }
 anyhow = "1"

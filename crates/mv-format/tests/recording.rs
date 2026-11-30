@@ -1,0 +1,237 @@
+//! End-to-end tests of recording and replay with a synthetic session.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
+use mv_core::vma::classify;
+use mv_core::{Body, Counters, Event, Message, Model, Perms, Source, Vma};
+use mv_format::{Header, Player, Reader, Recorder, Stop, Writer, WriterConfig};
+
+/// A small deterministic pseudo-random generator (no dependencies needed).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+const BASE: u64 = 0x7f00_0000_0000;
+
+fn vma(start: u64, end: u64, perms: &str) -> Vma {
+    let perms = Perms::parse(perms).unwrap();
+    Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) }
+}
+
+/// A session of `n` events over simulated time: mappings come and go, pages
+/// are scanned, threads start and stop, counters change, marks are set.
+fn session(n: usize, seed: u64) -> Vec<Event> {
+    let mut rng = Rng(seed);
+    let mut ts = 1_000_000_000u64;
+    let mut events = Vec::with_capacity(n);
+    for i in 0..n {
+        ts += rng.below(5_000_000); // up to 5 ms between events
+        let slot = rng.below(64);
+        let start = BASE + slot * 0x40_0000;
+        let len = (1 + rng.below(256)) * PAGE_SIZE;
+        let body = match rng.below(10) {
+            0..=2 => Body::Map(vma(start, start + len, if rng.below(2) == 0 { "rw-p" } else { "r--p" })),
+            3 => Body::Unmap { start, len },
+            4..=6 => {
+                let mut runs = Vec::new();
+                let mut p = start;
+                while p < start + len {
+                    let run = (1 + rng.below(8)) * PAGE_SIZE;
+                    if rng.below(2) == 0 {
+                        let flags = PageFlags(if rng.below(5) == 0 { PageFlags::SWAPPED } else { PageFlags::PRESENT });
+                        runs.push(PageRun { start: p, end: (p + run).min(start + len), flags });
+                    }
+                    p += run + PAGE_SIZE;
+                }
+                Body::PageRuns { start, end: start + len, runs }
+            }
+            7 => Body::ThreadStart { tid: 100 + rng.below(8) as u32, name: format!("t{}", rng.below(5)).into() },
+            8 => Body::ThreadExit { tid: 100 + rng.below(8) as u32 },
+            _ if i % 97 == 0 => Body::Mark { label: format!("mark {i}").into() },
+            _ => {
+                Body::Counters(Counters { rss: rng.below(1 << 30), threads: rng.below(8) as u32, ..Default::default() })
+            }
+        };
+        events.push(Event::new(ts, Source::ProcPoll, body));
+    }
+    events
+}
+
+/// A description of a model that two equal models share. (The model does
+/// not implement equality, and its hash maps serialize in arbitrary order.)
+fn fingerprint(m: &Model) -> String {
+    let mut out = format!("applied={} threads={:?} counters={:?}\n", m.events_applied(), m.threads(), m.counters());
+    for v in m.vmas() {
+        let c = m.residency().counts(v.start, v.end);
+        out += &format!(
+            "{:x}-{:x} {} known={} present={} swapped={}\n",
+            v.start, v.end, v.perms, c.known, c.present, c.swapped
+        );
+    }
+    out
+}
+
+fn reference(events: &[Event], n: usize) -> String {
+    let mut m = Model::default();
+    events[..n].iter().cloned().for_each(|e| m.apply(e));
+    fingerprint(&m)
+}
+
+fn temp_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mviewer-test-{}-{name}.mvr", std::process::id()))
+}
+
+fn header() -> Header {
+    Header { version: mv_format::file::VERSION, tool: "test".into(), target_pid: 42, ..Default::default() }
+}
+
+fn write(path: &Path, events: &[Event]) {
+    let mut w = Writer::create(path, &header(), WriterConfig::default()).unwrap();
+    for e in events {
+        w.push(e.clone()).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+#[test]
+fn replay_reaches_any_position_in_any_order() {
+    let events = session(20_000, 7);
+    let path = temp_path("positions");
+    write(&path, &events);
+    let reader = Reader::open(&path).unwrap();
+    assert!(!reader.was_recovered());
+    assert_eq!(reader.header().target_pid, 42);
+    let keyframes = reader.chunks().iter().filter(|c| c.kind == mv_format::ChunkKind::Keyframe).count();
+    assert!(keyframes > 10, "keyframes every two seconds of recorded time: {keyframes}");
+    let mut player = Player::new(reader);
+    assert_eq!(player.total_events(), events.len() as u64);
+    // Forward, backward, far forward, to the very start and the very end.
+    for n in [5_000usize, 1_234, 19_999, 0, 12_345, 12_346, 12_344, 20_000] {
+        player.seek_index(n as u64).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "position {n}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn seeking_by_time_applies_exactly_the_events_up_to_that_time() {
+    let events = session(5_000, 11);
+    let path = temp_path("time");
+    write(&path, &events);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    for i in [4_000usize, 100, 2_500] {
+        let t = events[i].ts_ns;
+        player.seek_time(t).unwrap();
+        let n = events.iter().take_while(|e| e.ts_ns <= t).count();
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "time of event {i}");
+        assert_eq!(player.playhead(), t);
+    }
+    // Stepping one event at a time in both directions.
+    player.seek_index(1000).unwrap();
+    player.step_forward().unwrap();
+    assert_eq!(player.position(), 1001);
+    player.step_back().unwrap();
+    player.step_back().unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 999));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn advance_stops_when_the_callback_says_so() {
+    let events = session(3_000, 3);
+    let path = temp_path("advance");
+    write(&path, &events);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    let first_mark = events.iter().position(|e| matches!(e.body, Body::Mark { .. })).unwrap();
+    let stop = player.advance_to(u64::MAX, |_, e| matches!(e.body, Body::Mark { .. })).unwrap();
+    assert_eq!(stop, Stop::Callback);
+    assert_eq!(player.position(), first_mark as u64 + 1);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_truncated_file_recovers_every_complete_chunk() {
+    let events = session(20_000, 5);
+    let path = temp_path("truncated");
+    write(&path, &events);
+    let full = std::fs::read(&path).unwrap();
+    // Cut the file at several points, including in the middle of chunks, as
+    // a crash or `kill -9` of the writer would.
+    for cut in [full.len() - 16, full.len() * 3 / 4, full.len() / 2 + 7, full.len() / 5] {
+        let cut_path = temp_path(&format!("cut{cut}"));
+        std::fs::write(&cut_path, &full[..cut]).unwrap();
+        let reader = Reader::open(&cut_path).unwrap();
+        assert!(reader.was_recovered());
+        let mut player = Player::new(reader);
+        let n = player.total_events();
+        // Cutting only the footer loses nothing; deeper cuts lose the tail.
+        assert!(n > 0 && n <= events.len() as u64, "cut at {cut}: {n} events");
+        if cut < full.len() * 3 / 4 + 1 {
+            assert!(n < events.len() as u64, "cut at {cut} must lose events");
+        }
+        player.seek_index(n).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, n as usize), "cut at {cut}");
+        std::fs::remove_file(&cut_path).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_recording_can_be_read_while_it_is_written() {
+    let events = session(10_000, 9);
+    let path = temp_path("live");
+    let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    let mut player = Player::new(Reader::open_live(&path, w.index()).unwrap());
+    for e in &events[..6_000] {
+        w.push(e.clone()).unwrap();
+    }
+    w.tick().unwrap();
+    player.refresh();
+    assert_eq!(player.total_events(), 6_000);
+    player.seek_index(6_000).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 6_000));
+    for e in &events[6_000..] {
+        w.push(e.clone()).unwrap();
+    }
+    w.finish().unwrap();
+    player.refresh();
+    player.seek_index(10_000).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 10_000));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn the_recorder_forwards_everything_it_records() {
+    let events = session(2_000, 13);
+    let path = temp_path("recorder");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::channel();
+    let recorder = Recorder::spawn(&path, &header(), in_rx, out_tx).unwrap();
+    let stats = recorder.stats();
+    for chunk in events.chunks(100) {
+        in_tx.send(Message::Events(chunk.to_vec())).unwrap();
+    }
+    in_tx.send(Message::Warning("hello".into())).unwrap();
+    drop(in_tx);
+    recorder.finish().unwrap();
+    let forwarded: Vec<Message> = out_rx.try_iter().collect();
+    assert_eq!(forwarded.len(), 21);
+    assert_eq!(stats.events.load(std::sync::atomic::Ordering::Relaxed), 2_000);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    player.seek_index(2_000).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 2_000));
+    std::fs::remove_file(&path).unwrap();
+}

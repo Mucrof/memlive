@@ -1,0 +1,20 @@
+//! The `.mvr` recording format.
+//!
+//! - [`file`]: the on-disk layout, the [`Writer`] and the [`Reader`],
+//!   including recovery of files whose writer crashed;
+//! - [`codec`]: how events and keyframes are encoded and compressed;
+//! - [`player`]: reconstructing the model at any time of a recording;
+//! - [`recorder`]: the thread that records a live session while passing
+//!   everything on to the viewer.
+//!
+//! Like `mv-core`, this crate has no Linux dependencies, so recordings made
+//! on Linux can be replayed anywhere.
+
+pub mod codec;
+pub mod file;
+pub mod player;
+pub mod recorder;
+
+pub use file::{ChunkKind, ChunkMeta, Header, Reader, SharedIndex, Writer, WriterConfig};
+pub use player::{Player, Stop};
+pub use recorder::{Recorder, RecordingStats};

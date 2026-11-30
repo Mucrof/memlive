@@ -1,0 +1,114 @@
+//! The recorder thread: a tee between the collectors and the interface.
+//!
+//! Collectors send their messages to the recorder instead of straight to
+//! the interface. The recorder writes every event to the file and then
+//! forwards the message unchanged, so recording is exactly what the viewer
+//! saw ("recording is a tee of the stream"). If writing fails, for example
+//! because the disk is full, the recorder tells the user once and keeps
+//! forwarding, so a broken recording never breaks the live view.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use anyhow::Result;
+use mv_core::Message;
+
+use crate::file::{Header, SharedIndex, Writer, WriterConfig};
+
+/// Size counters the interface can show while recording.
+#[derive(Debug, Default)]
+pub struct RecordingStats {
+    pub bytes: AtomicU64,
+    pub raw_bytes: AtomicU64,
+    pub events: AtomicU64,
+}
+
+pub struct Recorder {
+    thread: Option<JoinHandle<Result<()>>>,
+    index: SharedIndex,
+    path: PathBuf,
+    stats: Arc<RecordingStats>,
+}
+
+impl Recorder {
+    /// Creates the file and starts recording everything received on `input`,
+    /// forwarding it to `output`. The thread ends, and finishes the file,
+    /// when every sender of `input` is gone.
+    pub fn spawn(path: &Path, header: &Header, input: Receiver<Message>, output: Sender<Message>) -> Result<Recorder> {
+        let writer = Writer::create(path, header, WriterConfig::default())?;
+        let index = writer.index();
+        let stats = Arc::new(RecordingStats::default());
+        let thread_stats = stats.clone();
+        let thread = thread::Builder::new()
+            .name("mv-recorder".into())
+            .spawn(move || run(writer, input, output, &thread_stats))
+            .expect("spawning the recorder thread");
+        Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
+    }
+
+    pub fn index(&self) -> SharedIndex {
+        self.index.clone()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn stats(&self) -> Arc<RecordingStats> {
+        self.stats.clone()
+    }
+
+    /// Waits for the recorder to finish the file (after all senders are
+    /// dropped) and reports whether writing succeeded.
+    pub fn finish(mut self) -> Result<()> {
+        match self.thread.take() {
+            Some(t) => t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recorder thread panicked"))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn run(mut writer: Writer, input: Receiver<Message>, output: Sender<Message>, stats: &RecordingStats) -> Result<()> {
+    let mut failed = false;
+    let mut viewer_gone = false;
+    loop {
+        let msg = match input.recv_timeout(Duration::from_millis(100)) {
+            Ok(msg) => Some(msg),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let mut result = Ok(());
+        if !failed {
+            if let Some(Message::Events(events)) = &msg {
+                for e in events {
+                    result = writer.push(e.clone());
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            }
+            if result.is_ok() {
+                result = writer.tick();
+            }
+            stats.bytes.store(writer.bytes_written(), Ordering::Relaxed);
+            stats.raw_bytes.store(writer.bytes_raw(), Ordering::Relaxed);
+            stats.events.store(writer.events_written(), Ordering::Relaxed);
+        }
+        if let Err(e) = result {
+            failed = true;
+            let _ = output.send(Message::Warning(format!("recording stopped: {e:#}")));
+        }
+        if let Some(msg) = msg
+            && !viewer_gone
+            && output.send(msg).is_err()
+        {
+            // The viewer quit; keep recording until the collectors stop.
+            viewer_gone = true;
+        }
+    }
+    if failed { Ok(()) } else { writer.finish() }
+}
