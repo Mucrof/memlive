@@ -289,7 +289,7 @@ impl Player {
             }
             self.playhead = self.playhead.max(ev.ts_ns);
             before(&self.model, &ev);
-            self.model.apply(ev.clone());
+            self.model.apply_ref(&ev);
             if on_event(&self.model, &ev) {
                 return Ok(Stop::Callback);
             }
