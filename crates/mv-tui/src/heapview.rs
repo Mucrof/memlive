@@ -248,6 +248,24 @@ pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     rows
 }
 
+/// Per call stack, the bytes and blocks of the blocks a leak scan found
+/// unreachable that are still live in `heap`: the same block, born at the
+/// same time, not one allocated at its address since.
+pub fn leaked_by_stack(heap: &Heap, blocks: &[(u64, u64)]) -> HashMap<StackId, (u64, u64)> {
+    let mut out: HashMap<StackId, (u64, u64)> = HashMap::new();
+    for &(addr, born) in blocks {
+        if let Some((at, al)) = heap.at(addr)
+            && at == addr
+            && al.born_ns == born
+        {
+            let t = out.entry(al.stack).or_default();
+            t.0 += al.size;
+            t.1 += 1;
+        }
+    }
+    out
+}
+
 /// Per thread, the arena holding most of its live bytes and that share.
 pub type ThreadArenas = HashMap<u32, (ArenaId, f64)>;
 

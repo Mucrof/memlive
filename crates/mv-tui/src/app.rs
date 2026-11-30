@@ -318,6 +318,10 @@ pub struct App {
     /// The result of a pointer scan shown in the Events tab, while one is
     /// open.
     pub findings: Option<FindingsView>,
+    /// The blocks the latest leak scan found unreachable, `(address, birth
+    /// time)`, for the Sites tab's leaked column; a block counts as long as
+    /// it lives.
+    pub leaks: Option<(u64, Vec<(u64, u64)>)>,
     /// The minimap of the whole address space under the inspector, toggled with
     /// `M`.
     pub minimap: bool,
@@ -469,6 +473,7 @@ impl App {
             biography: None,
             pointers: None,
             findings: None,
+            leaks: None,
             minimap: false,
             search: None,
             shown: std::cell::Cell::new(None),
@@ -1017,6 +1022,12 @@ impl App {
         let Some(view) = self.findings.as_mut() else { return false };
         let FindingsState::Working(rx) = &view.state else { return false };
         let Ok(result) = rx.try_recv() else { return false };
+        if let Ok(Found::Leaks(r)) = &result {
+            let heap = self.live.heap();
+            let blocks =
+                r.unreachable.iter().filter_map(|&(a, _)| heap.at(a).map(|(at, al)| (at, al.born_ns))).collect();
+            self.leaks = Some((self.live.last_ts_ns(), blocks));
+        }
         view.state = match result {
             Ok(found) => FindingsState::Done(found),
             Err(e) => FindingsState::Failed(e),

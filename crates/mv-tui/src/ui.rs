@@ -2,7 +2,7 @@
 //! the grid's size and scroll position, through `App::prepare_grid`.
 
 use mv_core::cells::{CellSummary, summarize_row};
-use mv_core::heap::{TCACHE_STRUCT, WALKED};
+use mv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
 use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
@@ -1398,6 +1398,18 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     let total = heap.total();
     let size = |b: u64| format_size_short(b);
     let share = |b: u64| if total.live_bytes > 0 { 100.0 * b as f64 / total.live_bytes as f64 } else { 0.0 };
+    // What the latest leak scan found unreachable and still lives, per
+    // stack, and so per site and per call path.
+    let leaked = app.leaks.as_ref().map(|(_, blocks)| crate::heapview::leaked_by_stack(heap, blocks));
+    let mut leaked_sites: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for (stack, (bytes, _)) in leaked.iter().flatten() {
+        *leaked_sites.entry(site_name(heap, *stack)).or_default() += bytes;
+    }
+    let leaked_path = |stacks: &[StackId]| -> String {
+        let Some(l) = &leaked else { return String::new() };
+        let bytes: u64 = stacks.iter().filter_map(|s| l.get(s)).map(|t| t.0).sum();
+        if bytes == 0 { String::new() } else { size(bytes) }
+    };
     let table_rows: Vec<Row> = lines
         .iter()
         .map(|line| match line {
@@ -1419,6 +1431,7 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Cell::from(r.frees.to_string()),
                     Cell::from(size(r.allocated_bytes)),
                     Cell::from(r.growth.map(signed_size).unwrap_or_default()),
+                    Cell::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()),
                     Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])),
                 ])
                 .style(style)
@@ -1440,6 +1453,7 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Cell::from(path.frees.to_string()),
                     Cell::from(size(path.allocated_bytes)),
                     Cell::from(path.growth.map(signed_size).unwrap_or_default()),
+                    Cell::from(leaked_path(&path.stacks)),
                     Cell::from(Line::from(vec![
                         Span::styled(branch, dim()),
                         Span::raw(callers),
@@ -1460,6 +1474,7 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         "frees",
         "total",
         "growth",
+        "leaked",
         "site (first frame outside the allocator)",
     ])
     .style(dim().bold());
@@ -1467,8 +1482,12 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
         None => " · d: baseline".into(),
     };
+    let leaks = match &app.leaks {
+        Some((ts, _)) => format!(" · leaked: scan at +{:.1}s", app.timeline.rel(*ts)),
+        None => " · R: leak scan".into(),
+    };
     let title = format!(
-        " sites · {n} · {} live in {} blocks · by {} (s){diff} · l: call paths · Enter: on the map ",
+        " sites · {n} · {} live in {} blocks · by {} (s){diff}{leaks} · l: call paths · Enter: on the map ",
         size(total.live_bytes),
         total.live_count,
         app.sites_sort.label()
@@ -1479,6 +1498,7 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(9),
         Constraint::Length(6),
         Constraint::Length(8),
+        Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
