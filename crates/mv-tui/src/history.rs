@@ -115,7 +115,9 @@ impl Watch {
 }
 
 /// Everything visible about a cell, condensed into a number: which
-/// mappings cover it, with which permissions, and the state of its pages.
+/// mappings cover it, with which permissions, the state of its pages, and
+/// while allocations are traced, its blocks. Every allocation or free in
+/// the cell changes the bytes it has allocated or known to be free.
 pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
     let mut h = DefaultHasher::new();
     for v in model.overlapping(addr, addr + len) {
@@ -123,6 +125,10 @@ pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
     }
     let c = model.residency().counts(addr, addr + len);
     (c.known, c.present, c.swapped, c.zero, c.huge, c.file).hash(&mut h);
+    if model.heap().since_ns.is_some() {
+        let s = model.heap().summary(addr, addr + len);
+        (s.allocated, s.count, s.known_free).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -133,6 +139,50 @@ pub fn describe(e: &Event) -> String {
         Body::Unmap { start, len } => format!("unmapped {:#x}-{:#x}", start, start + len),
         Body::PageRuns { .. } => "page residency changed".to_string(),
         Body::Mark { label } => format!("mark {label}"),
+        Body::Alloc { addr, size, .. } => format!("thread {} allocated {size} bytes at {addr:#x}", e.tid),
+        Body::Free { addr, .. } => format!("thread {} freed the block at {addr:#x}", e.tid),
+        Body::Realloc { old, new, size, .. } => {
+            format!("thread {} reallocated {old:#x} to {size} bytes at {new:#x}", e.tid)
+        }
         other => format!("{other:?}").chars().take(60).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_core::vma::classify;
+    use mv_core::{Perms, Source, Vma};
+
+    #[test]
+    fn a_watched_cell_changes_when_a_block_is_allocated_or_freed_in_it() {
+        let mut model = Model::default();
+        let perms = Perms::parse("rw-p").unwrap();
+        let vma = Vma {
+            start: 0x10000,
+            end: 0x20000,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: classify(perms, 0, None),
+        };
+        let ev = |ts, body| Event { ts_ns: ts, tid: 7, src: Source::Agent, body };
+        model.apply(ev(1, Body::Map(vma)));
+        model.apply(ev(2, Body::HeapTraced { from_start: true }));
+        let mut watch = Watch::new(&model, 0x10000, 0x1000);
+        for (ts, body) in
+            [(3, Body::Alloc { addr: 0x10100, size: 64, stack: 0 }), (4, Body::Free { addr: 0x10100, size: None })]
+        {
+            let e = ev(ts, body);
+            model.apply(e.clone());
+            assert!(watch.check(&model, &e), "{} changes the cell", describe(&e));
+        }
+        assert_eq!(watch.hits, 2);
+        // A block elsewhere does not.
+        let e = ev(5, Body::Alloc { addr: 0x18000, size: 64, stack: 0 });
+        model.apply(e.clone());
+        assert!(!watch.check(&model, &e));
     }
 }
