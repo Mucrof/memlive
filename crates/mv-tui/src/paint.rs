@@ -13,7 +13,9 @@ use ratatui::style::Color;
 
 use crate::app::App;
 use crate::heapview::{Solo, site_name};
-use crate::palette::{ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, kind_from_key, object_key};
+use crate::palette::{
+    ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, kind_from_key, object_key,
+};
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
 /// allocator's memory its share in live blocks ([`FillOf`]).
@@ -241,7 +243,12 @@ impl<'a> Painter<'a> {
                 age => Hue::Accessed(age),
             },
             ColorMode::Sharing => Sharing::dominant(&cell.sharing).map_or(Hue::NotTracked, Hue::Shared),
-            ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => self.heap_hue(addr, cell),
+            ColorMode::Site
+            | ColorMode::Thread
+            | ColorMode::Arena
+            | ColorMode::Age
+            | ColorMode::Size
+            | ColorMode::Diff => self.heap_hue(addr, cell),
         };
         let base = hue.rgb();
         let in_ram = (self.shading && hue.shows_residency()).then(|| InRam::of(&cell.pages, mapped_pages));
@@ -307,12 +314,23 @@ impl<'a> Painter<'a> {
                 return Hue::SoloOther;
             }
         }
-        // Found by a heap walk: no site and no thread to color by.
+        // Found by a heap walk: no site, no thread and no time of birth to
+        // color by (its size is known).
         let untraced = matches!(h.top_stack, mv_core::heap::WALKED | mv_core::heap::TCACHE_STRUCT);
-        if untraced && matches!(app.color_mode, ColorMode::Site | ColorMode::Thread) {
+        if untraced && matches!(app.color_mode, ColorMode::Site | ColorMode::Thread | ColorMode::Age) {
             return Hue::Untraced;
         }
         match app.color_mode {
+            ColorMode::Age | ColorMode::Size => {
+                let end = addr.saturating_add(self.bytes_per_cell);
+                match self.view.heap().largest_block(addr, end) {
+                    Some((_, al)) if app.color_mode == ColorMode::Age => {
+                        Hue::Born(HeatAge::since(al.born_ns, self.now))
+                    }
+                    Some((_, al)) => Hue::Sized(SizeClass::of(al.size)),
+                    None => Hue::NoBlock,
+                }
+            }
             ColorMode::Thread => Hue::Thread { tid: h.top_tid, slot: self.slot(Family::Thread, h.top_tid as u64) },
             ColorMode::Arena => {
                 // The brk heap has a color of its own and takes no slot.

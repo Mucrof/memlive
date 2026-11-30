@@ -526,6 +526,46 @@ impl Heap {
         s
     }
 
+    /// The live block with the most bytes in `[start, end)`: the one whose
+    /// site and thread [`Heap::summary`] gives, for coloring a cell by the
+    /// block's age or size. For a range of pages, the page summaries say which
+    /// page holds it and by its site, thread and bytes in that page which block
+    /// it is; only that page's blocks are looked at.
+    pub fn largest_block(&self, start: u64, end: u64) -> Option<(u64, Allocation)> {
+        if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
+            let mut best: Option<(u64, &Page)> = None;
+            for (&p, page) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
+                if page.top_bytes > best.map_or(0, |(_, b)| b.top_bytes) {
+                    best = Some((p, page));
+                }
+            }
+            let (p, page) = best?;
+            let (base, page_end) = (p * PAGE_SIZE, (p + 1) * PAGE_SIZE);
+            let top = (page.top_stack, page.top_tid, page.top_bytes);
+            if let Some(inc) = page.incoming
+                && (inc.stack, inc.tid, (inc.end.min(page_end) - base) as u32) == top
+            {
+                let first = self.pages.get(&(inc.start / PAGE_SIZE))?;
+                let i = first.blocks.binary_search_by_key(&inc.start, |(a, _)| *a).ok()?;
+                return Some(first.blocks[i]);
+            }
+            page.blocks
+                .iter()
+                .find(|(a, al)| (al.stack, al.tid, ((a + al.size.max(1)).min(page_end) - a) as u32) == top)
+                .copied()
+        } else {
+            let mut best = None;
+            let mut top = 0;
+            for (a, al) in self.overlapping(start, end) {
+                let bytes = (a + al.size).min(end) - a.max(start);
+                if bytes > top {
+                    (top, best) = (bytes, Some((a, *al)));
+                }
+            }
+            best
+        }
+    }
+
     /// Bytes allocated in `[start, end)`.
     pub fn allocated_in(&self, start: u64, end: u64) -> u64 {
         self.overlapping(start, end).map(|(a, al)| (a + al.size).min(end) - a.max(start)).sum()
@@ -1036,6 +1076,30 @@ mod tests {
         h.free(0x1100, None, 2, 3);
         let s = h.summary(0x1000, 0x2000);
         assert_eq!((s.allocated, s.top_stack, s.top_tid), (0x100, 1, 1));
+    }
+
+    #[test]
+    fn the_largest_block_is_the_one_the_summary_names() {
+        let mut h = Heap::default();
+        // A page with three blocks, and a large block reaching from the
+        // page before into the next two.
+        h.alloc(0x10010, 0x40, 1, 1, 100);
+        h.alloc(0x10100, 0x300, 2, 2, 200);
+        h.alloc(0x10500, 0x20, 3, 3, 300);
+        h.alloc(0x11f00, 0x1800, 4, 4, 400);
+        let (a, al) = h.largest_block(0x10000, 0x11000).unwrap();
+        assert_eq!((a, al.size, al.born_ns), (0x10100, 0x300, 200));
+        // The second page: its own part of the large block is the largest.
+        let (a, al) = h.largest_block(0x12000, 0x13000).unwrap();
+        assert_eq!((a, al.size, al.tid), (0x11f00, 0x1800, 4), "found through the page it starts in");
+        // Several pages: the page with the largest block, as the summary.
+        let s = h.summary(0x10000, 0x14000);
+        let (_, al) = h.largest_block(0x10000, 0x14000).unwrap();
+        assert_eq!((al.stack, al.tid), (s.top_stack, s.top_tid));
+        // Less than a page: the block with the most bytes in it.
+        let (a, _) = h.largest_block(0x10000, 0x10200).unwrap();
+        assert_eq!(a, 0x10100);
+        assert_eq!(h.largest_block(0x20000, 0x21000), None);
     }
 
     #[test]

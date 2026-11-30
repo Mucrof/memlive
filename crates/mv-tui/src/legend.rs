@@ -129,6 +129,8 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         Hue::NotTracked if app.color_mode == ColorMode::Sharing => "not in RAM, or not scanned yet".to_string(),
         Hue::NotTracked => "not tracked: not in RAM, or shared".to_string(),
         Hue::Shared(s) => s.label().to_string(),
+        Hue::Born(age) => age.age_label().to_string(),
+        Hue::Sized(class) => class.label().to_string(),
     }
 }
 

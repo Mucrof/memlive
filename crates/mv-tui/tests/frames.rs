@@ -388,6 +388,16 @@ fn diff() {
     check(ColorMode::Diff, "diff");
 }
 
+#[test]
+fn age() {
+    check(ColorMode::Age, "age");
+}
+
+#[test]
+fn size() {
+    check(ColorMode::Size, "size");
+}
+
 /// Call stacks with callers for two of the sites, and a cell that holds
 /// blocks of two call paths of the same site, for the inspector and the
 /// Sites tab.

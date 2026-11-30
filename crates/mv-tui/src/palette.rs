@@ -69,6 +69,13 @@ pub enum ColorMode {
     /// Heap blocks by allocator arena: the brk heap, each of glibc's
     /// per-thread arenas, and blocks mapped on their own.
     Arena,
+    /// Heap blocks by how long ago they were allocated: a cell takes its
+    /// largest block's age, in the heat modes' colors from orange (the last
+    /// second) to blue (over a minute).
+    Age,
+    /// Heap blocks by size class, in the same colors from orange (up to
+    /// 64 bytes) to blue (over 128 KiB).
+    Size,
     /// Heap memory compared with a baseline taken with `d`.
     Diff,
 }
@@ -87,13 +94,18 @@ impl ColorMode {
             ColorMode::Sharing if heap => ColorMode::Site,
             ColorMode::Site => ColorMode::Thread,
             ColorMode::Thread => ColorMode::Arena,
+            ColorMode::Arena => ColorMode::Age,
+            ColorMode::Age => ColorMode::Size,
             _ => ColorMode::Kind,
         }
     }
 
     /// Whether the mode colors heap blocks rather than mappings.
     pub fn is_heap(self) -> bool {
-        matches!(self, ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff)
+        matches!(
+            self,
+            ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Age | ColorMode::Size | ColorMode::Diff
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -108,6 +120,8 @@ impl ColorMode {
             ColorMode::Site => "allocation site",
             ColorMode::Thread => "allocating thread",
             ColorMode::Arena => "arena",
+            ColorMode::Age => "block age",
+            ColorMode::Size => "block size",
             ColorMode::Diff => "diff against baseline",
         }
     }
@@ -166,6 +180,11 @@ pub enum Hue {
         id: ArenaId,
         slot: u32,
     },
+    /// Age mode: when the cell's largest block was allocated. Listed before
+    /// the heap modes' special colors, as what the mode is about.
+    Born(HeatAge),
+    /// Size mode: the size class of the cell's largest block.
+    Sized(SizeClass),
     /// Heap modes: memory the allocator has free but that is still in RAM,
     /// the reason RSS does not drop after free.
     Bloat,
@@ -198,6 +217,48 @@ pub enum Hue {
     /// The copy-on-write view: how most of the cell's pages in RAM are
     /// shared.
     Shared(Sharing),
+}
+
+/// The size classes the size mode colors, from small to large: up to 64
+/// bytes (a few of malloc's 16-byte granules), up to 1 KiB, up to 128 KiB
+/// (glibc's first threshold for mapping a block on its own), and larger.
+/// They take the heat modes' colors in order, from orange to blue, chosen
+/// over colors of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SizeClass {
+    Tiny,
+    Small,
+    Medium,
+    Large,
+}
+
+impl SizeClass {
+    pub fn of(size: u64) -> SizeClass {
+        match size {
+            0..=64 => SizeClass::Tiny,
+            65..=1024 => SizeClass::Small,
+            1025..=131_072 => SizeClass::Medium,
+            _ => SizeClass::Large,
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            SizeClass::Tiny => HeatAge::Second.rgb(),
+            SizeClass::Small => HeatAge::TenSeconds.rgb(),
+            SizeClass::Medium => HeatAge::Minute.rgb(),
+            SizeClass::Large => HeatAge::Older.rgb(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SizeClass::Tiny => "blocks up to 64 B",
+            SizeClass::Small => "blocks of 65 B to 1 KiB",
+            SizeClass::Medium => "blocks of 1 KiB to 128 KiB",
+            SizeClass::Large => "blocks over 128 KiB",
+        }
+    }
 }
 
 /// How widely a cell's pages in RAM share their frames, in the steps the
@@ -277,6 +338,27 @@ impl HeatAge {
         }
     }
 
+    /// The step of a block allocated at `born`, at `now`: within the last
+    /// second, 10 seconds, minute, or longer ago.
+    pub fn since(born: u64, now: u64) -> HeatAge {
+        match now.saturating_sub(born) {
+            ns if ns <= 1_000_000_000 => HeatAge::Second,
+            ns if ns <= 10_000_000_000 => HeatAge::TenSeconds,
+            ns if ns <= 60_000_000_000 => HeatAge::Minute,
+            _ => HeatAge::Older,
+        }
+    }
+
+    /// The step, for a block's age.
+    pub fn age_label(self) -> &'static str {
+        match self {
+            HeatAge::Second => "allocated in the last second",
+            HeatAge::TenSeconds => "allocated 1 to 10 s ago",
+            HeatAge::Minute => "allocated 10 s to 1 min ago",
+            HeatAge::Older => "allocated over a minute ago",
+        }
+    }
+
     pub fn label(self, verb: &str) -> String {
         match self {
             HeatAge::Second => format!("{verb} in the last second"),
@@ -312,6 +394,8 @@ impl Hue {
             Hue::Written(age) | Hue::Accessed(age) => age.rgb(),
             Hue::NotTracked => (48, 48, 54),
             Hue::Shared(s) => s.rgb(),
+            Hue::Born(age) => age.rgb(),
+            Hue::Sized(class) => class.rgb(),
         }
     }
 
@@ -848,6 +932,21 @@ fn parent_of(stat: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_are_colored_by_age_and_size_in_the_heat_colors() {
+        let s = 1_000_000_000u64;
+        let steps = [0, s, 10 * s, 60 * s + 1].map(|age| HeatAge::since(100 * s - age, 100 * s));
+        assert_eq!(steps, [HeatAge::Second, HeatAge::Second, HeatAge::TenSeconds, HeatAge::Older]);
+        let sizes = [1, 64, 65, 1024, 1025, 131_072, 131_073].map(SizeClass::of);
+        use SizeClass::*;
+        assert_eq!(sizes, [Tiny, Tiny, Small, Small, Medium, Medium, Large]);
+        assert_eq!(Large.rgb(), HeatAge::Older.rgb(), "from orange for the smallest to blue for the largest");
+        assert_eq!(ColorMode::Arena.next(true), ColorMode::Age);
+        assert_eq!(ColorMode::Age.next(true), ColorMode::Size);
+        assert_eq!(ColorMode::Size.next(true), ColorMode::Kind);
+        assert!(ColorMode::Age.is_heap() && ColorMode::Size.is_heap());
+    }
 
     #[test]
     fn write_heat_steps_from_hot_to_cold() {
