@@ -161,6 +161,9 @@ pub struct CostSample {
     pub sampled: u64,
     pub sampled_ns: u64,
     pub blocked_ns: u64,
+    /// Estimated from what a probed call costs on this machine (eBPF
+    /// uprobes), rather than measured on the calls themselves (the agent).
+    pub estimated: bool,
 }
 
 /// What tracing allocations costs the program, between two reports.
@@ -174,6 +177,8 @@ pub struct TracerCost {
     pub cores: f64,
     /// Of that, the share spent waiting for room.
     pub blocked_cores: f64,
+    /// Estimated from a calibration of uprobes, not measured on each call.
+    pub estimated: bool,
 }
 
 impl Model {
@@ -351,6 +356,7 @@ impl Model {
                     sampled: *sampled,
                     sampled_ns: *sampled_ns,
                     blocked_ns: *blocked_ns,
+                    estimated: event.src == Source::Ebpf,
                 };
                 // Counters restart with a new tracer (after a rewind, say):
                 // a sample that goes backwards starts over.
@@ -845,6 +851,7 @@ impl Model {
             ns_per_call,
             cores: calls * ns_per_call / 1e9 / secs + blocked,
             blocked_cores: blocked,
+            estimated: b.estimated,
         })
     }
 

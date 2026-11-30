@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod bpf_stack;
+pub mod calibrate;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
@@ -164,6 +165,10 @@ pub struct Tracer {
     /// Annotation probe sites (USDT, from `include/mviewer.h`) attached in
     /// the program's files.
     pub annotations: usize,
+    /// What a traced allocation call costs the program, as measured on
+    /// this machine when tracing started (see `calibrate`), or why it could
+    /// not be.
+    pub uprobe_cost: Result<calibrate::UprobeCost, String>,
     /// Stops after the reader, which holds its sender.
     _symbols: Option<Symbols>,
 }
@@ -368,6 +373,18 @@ pub fn probe() -> Result<Vec<(String, Result<(), String>)>> {
     Ok(out)
 }
 
+/// What a traced allocator call costs a program on this machine (see
+/// `calibrate`), for `mviewer doctor`: loads the allocation programs and
+/// measures them on mviewer itself.
+pub fn uprobe_cost() -> Result<calibrate::UprobeCost> {
+    let mut ebpf = load(&TraceConfig::default())?;
+    for prog in ["free_entry", "malloc_enter", "alloc_return"] {
+        let p: &mut UProbe = ebpf.program_mut(prog).context("missing from the object")?.try_into()?;
+        p.load().with_context(|| format!("the kernel rejected {prog}"))?;
+    }
+    calibrate::measure(&mut ebpf).map_err(|e| anyhow::anyhow!(e))
+}
+
 impl Tracer {
     /// Starts tracing `pid`. Events go to `tx` as they are read.
     pub fn start(pid: u32, cfg: TraceConfig, tx: SyncSender<Message>) -> Result<Tracer> {
@@ -401,6 +418,13 @@ impl Tracer {
         // files it has mapped. A launched program has not mapped its own yet:
         // it gets the preload agent instead.
         let annotations = if allocator.is_ok() && !cfg.from_start { attach_annotations(&mut ebpf, pid) } else { 0 };
+        // What each traced call will cost the program. State mode reports
+        // no calls, so their cost cannot be added up.
+        let uprobe_cost = match (&allocator, cfg.alloc) {
+            (Ok(_), AllocMode::Events) => calibrate::measure(&mut ebpf),
+            (Ok(_), _) => Err("not measured in state mode".to_string()),
+            (Err(why), _) => Err(why.clone()),
+        };
 
         // The kernel side only sees counters change from now on, so start
         // from their current values.
@@ -445,13 +469,25 @@ impl Tracer {
             tx,
             cfg,
             stats: stats.clone(),
+            cost: uprobe_cost.clone().ok(),
+            calls: CallCounts::default(),
+            own_pid: std::process::id(),
         };
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-ebpf".into())
             .spawn(move || reader.run(&flag))
             .context("spawning the eBPF reader thread")?;
-        Ok(Tracer { stop, thread: Some(thread), stats, missing, allocator, annotations, _symbols: symbols })
+        Ok(Tracer {
+            stop,
+            thread: Some(thread),
+            stats,
+            missing,
+            allocator,
+            annotations,
+            uprobe_cost,
+            _symbols: symbols,
+        })
     }
 
     pub fn stats(&self) -> Arc<TraceStats> {
@@ -483,7 +519,24 @@ struct Reader {
     tx: SyncSender<Message>,
     cfg: TraceConfig,
     stats: Arc<TraceStats>,
+    /// What a traced call costs the program, when it was measured.
+    cost: Option<calibrate::UprobeCost>,
+    calls: CallCounts,
+    /// mviewer's process, whose records are dropped (see `calibrate`).
+    own_pid: u32,
 }
+
+/// Traced allocator calls so far, for what they cost the program.
+#[derive(Default)]
+struct CallCounts {
+    /// Calls of allocation functions, probed at their entry and return.
+    allocs: u64,
+    /// Calls of free, probed at its entry.
+    frees: u64,
+}
+
+/// How often the tracer's cost is reported.
+const COST_EVERY: Duration = Duration::from_secs(1);
 
 /// How often records are collected. The kernel side does not wake the
 /// reader for each record (only when a lot is waiting), so this is also the
@@ -494,6 +547,7 @@ impl Reader {
     fn run(mut self, stop: &AtomicBool) {
         let mut last_counters = Instant::now();
         let mut last_scan = Instant::now();
+        let mut last_cost = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = 0u64;
         let mut batch = Vec::new();
@@ -502,15 +556,21 @@ impl Reader {
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
             while let Some(item) = self.ring.next() {
-                if item.len() < 4 {
+                if item.len() < 12 {
                     continue;
                 }
                 let kind = u32::from_ne_bytes(item[..4].try_into().expect("4 bytes"));
+                // Every record starts with its kind, thread and process.
+                // mviewer's own come from measuring what a probe costs.
+                if u32::from_ne_bytes(item[8..12].try_into().expect("4 bytes")) == self.own_pid {
+                    continue;
+                }
                 // SAFETY (both reads): the kernel side writes whole records of
                 // the type its kind says; the ring gives no alignment
                 // guarantee, hence unaligned reads.
                 if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    self.calls.allocs += 1;
                     self.translator.translate_alloc(&r, &mut batch);
                 } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
                     && item.len() >= size_of::<NoteRecord>()
@@ -519,6 +579,7 @@ impl Reader {
                     self.translator.translate_note(&r, &mut batch);
                 } else if item.len() >= size_of::<Record>() {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    self.calls.frees += (kind == kind::FREE) as u64;
                     self.translator.translate(&r, &mut batch);
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
@@ -530,6 +591,19 @@ impl Reader {
             if last_counters.elapsed() >= self.cfg.rss_interval {
                 last_counters = Instant::now();
                 self.read_counters(&mut rss_updates, &mut lost_seen, &mut batch);
+            }
+            if let Some(cost) = self.cost
+                && last_cost.elapsed() >= COST_EVERY
+            {
+                last_cost = Instant::now();
+                // An estimate: each call reported, at the cost measured for
+                // its kind of probe. Calls that report nothing (free of a
+                // null pointer, calls inside the allocator) are not counted.
+                let c = &self.calls;
+                let ns = c.allocs as f64 * cost.entry_and_return_ns + c.frees as f64 * cost.entry_ns;
+                let calls = c.allocs + c.frees;
+                let body = Body::TracerCost { calls, sampled: calls, sampled_ns: ns as u64, blocked_ns: 0 };
+                batch.push(Event::new(mv_core_clock(), Source::Ebpf, body));
             }
             if !batch.is_empty() && self.tx.send(Message::Events(std::mem::take(&mut batch))).is_err() {
                 return;

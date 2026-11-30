@@ -258,18 +258,26 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(line), line2);
 }
 
-/// What tracing allocations costs the program, as measured by the agent:
+/// What tracing allocations costs the program: as measured by the agent,
 /// time per call, the share of a core that adds up to, and the time threads
-/// waited for mviewer to make room in their rings.
+/// waited for mviewer to make room in their rings; with eBPF, the cost of
+/// the uprobes as measured on this machine when tracing started, times the
+/// calls.
 fn cost_text(app: &App) -> String {
     let Some(c) = app.view().tracer_cost() else { return String::new() };
-    if c.calls_per_s < 1.0 {
-        return format!(" · tracing {:.0} ns/call", c.ns_per_call);
-    }
     let pct = |cores: f64| {
         let p = cores * 100.0;
         if p < 10.0 { format!("{p:.1}%") } else { format!("{p:.0}%") }
     };
+    if c.estimated {
+        if c.calls_per_s < 1.0 {
+            return String::new();
+        }
+        return format!(" · uprobes ≈ {:.1} µs/call = {} of a core", c.ns_per_call / 1e3, pct(c.cores));
+    }
+    if c.calls_per_s < 1.0 {
+        return format!(" · tracing {:.0} ns/call", c.ns_per_call);
+    }
     let mut text = format!(" · tracing {:.0} ns/call = {} of a core", c.ns_per_call, pct(c.cores - c.blocked_cores));
     if c.blocked_cores >= 0.001 {
         text.push_str(&format!(" + {} waiting for mviewer", pct(c.blocked_cores)));

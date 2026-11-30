@@ -1204,6 +1204,19 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         }
         Err(e) => checks.push(check("programs load", Status::No, format!("{e:#}"))),
     }
+    // What tracing allocations will cost a program here, per call.
+    match mv_trace::uprobe_cost() {
+        Ok(c) => checks.push(check(
+            "uprobe cost",
+            Status::Yes,
+            format!(
+                "{:.1} µs per malloc (entry and return probes), {:.1} µs per free, measured on mviewer itself",
+                c.entry_and_return_ns / 1e3,
+                c.entry_ns / 1e3
+            ),
+        )),
+        Err(e) => checks.push(check("uprobe cost", Status::Unknown, format!("not measured: {e:#}"))),
+    }
     ("eBPF tracing".into(), checks)
 }
 
