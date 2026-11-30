@@ -25,8 +25,12 @@ pub struct Player {
     reader: Reader,
     chunks: Vec<ChunkMeta>,
     model: Model,
-    /// Decoded events of the chunk read last: (its offset, events).
-    cached: Option<(u64, Vec<Event>)>,
+    /// Decoded events of the chunk read last: (its offset, the index of
+    /// its first event, events).
+    cached: Option<(u64, u64, Vec<Event>)>,
+    /// Copies of the model kept while stepping back, dropped by any other
+    /// move (see [`Player::step_back`]).
+    stepping: Option<Stepping>,
     /// Time the view stands at: the last applied event, or a seek target
     /// between two events.
     playhead: u64,
@@ -36,6 +40,22 @@ pub struct Player {
     /// The capture of memory contents read last, by the offset of its
     /// chunk: the hex view reads the same one frame after frame.
     capture: Option<(u64, Arc<Capture>)>,
+}
+
+/// How far before the event stepped back to the model is copied, so that
+/// the next steps back replay at most this many events.
+const ANCHOR_SPAN: u64 = 4096;
+
+/// What stepping back keeps between steps.
+#[derive(Default)]
+struct Stepping {
+    /// The keyframe stepped back from, by its offset, and its model:
+    /// copying a model is several times cheaper than reading and decoding
+    /// it.
+    keyframe: Option<(u64, Model)>,
+    /// A copy of the model a little before the event stepped back to, with
+    /// the playhead and keyframe there.
+    anchor: Option<(Model, u64, Option<u64>)>,
 }
 
 /// Why `advance` stopped.
@@ -53,7 +73,16 @@ impl Player {
     pub fn new(reader: Reader) -> Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
-        Player { reader, chunks, model: Model::default(), cached: None, playhead, base: None, capture: None }
+        Player {
+            reader,
+            chunks,
+            model: Model::default(),
+            cached: None,
+            stepping: None,
+            playhead,
+            base: None,
+            capture: None,
+        }
     }
 
     pub fn reader(&self) -> &Reader {
@@ -163,9 +192,19 @@ impl Player {
 
     /// The event at recording index `index`, if it exists.
     fn event_at(&mut self, index: u64) -> Result<Option<Event>> {
-        let found = self.event_chunks().find(|(_, c)| index >= c.first_index && index < c.first_index + c.count as u64);
-        let Some(meta) = found.map(|(_, c)| *c) else { return Ok(None) };
-        if self.cached.as_ref().is_none_or(|(at, _)| *at != meta.offset) {
+        // Events are read in order: most come from the chunk read last.
+        if let Some((_, first, events)) = &self.cached
+            && index >= *first
+            && index < first + events.len() as u64
+        {
+            return Ok(events.get((index - first) as usize).cloned());
+        }
+        // Chunks are in the order of their events: the last that starts at
+        // or before `index` is the only one that can hold it.
+        let i = self.chunks.partition_point(|c| c.first_index <= index);
+        let found = self.chunks[..i].iter().rev().find(|c| c.kind == ChunkKind::Events);
+        let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64).copied() else { return Ok(None) };
+        if self.cached.as_ref().is_none_or(|(at, _, _)| *at != meta.offset) {
             let events = match self.reader.read_events(&meta) {
                 Ok(events) => events,
                 // A live recording may have given the chunk back since the
@@ -181,9 +220,9 @@ impl Player {
             if events.len() != meta.count as usize {
                 bail!("chunk at {} holds {} events instead of {}", meta.offset, events.len(), meta.count);
             }
-            self.cached = Some((meta.offset, events));
+            self.cached = Some((meta.offset, meta.first_index, events));
         }
-        let (_, events) = self.cached.as_ref().expect("just cached");
+        let (_, _, events) = self.cached.as_ref().expect("just cached");
         Ok(events.get((index - meta.first_index) as usize).cloned())
     }
 
@@ -259,6 +298,7 @@ impl Player {
 
     /// Moves to position `index` (the first `index` events applied).
     pub fn seek_index(&mut self, index: u64) -> Result<()> {
+        self.stepping = None;
         let index = index.min(self.total_events()).max(self.earliest_index());
         let keyframe =
             self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.first_index <= index).copied();
@@ -269,6 +309,7 @@ impl Player {
 
     /// Moves to time `t`: every event at or before `t` applied, none after.
     pub fn seek_time(&mut self, t: u64) -> Result<()> {
+        self.stepping = None;
         let t = t.max(self.earliest().map_or(0, |k| k.t_last));
         let keyframe = self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= t).copied();
         let going_back = t < self.playhead;
@@ -293,6 +334,7 @@ impl Player {
         before: impl FnMut(&Model, &Event),
         on_event: impl FnMut(&Model, &Event) -> bool,
     ) -> Result<Stop> {
+        self.stepping = None;
         let stop = self.run(|ev, _| ev.ts_ns > t, before, on_event)?;
         if stop == Stop::Target {
             self.playhead = self.playhead.max(t);
@@ -303,6 +345,7 @@ impl Player {
     /// Applies exactly one more event (for snapshots, moves to the next
     /// one). Returns false at the end.
     pub fn step_forward(&mut self) -> Result<bool> {
+        self.stepping = None;
         if self.snapshots_only() {
             let Some(k) = self.keyframes().find(|k| k.first_index > self.position()).copied() else {
                 return Ok(false);
@@ -318,10 +361,16 @@ impl Player {
         Ok(true)
     }
 
-    /// Undoes the last applied event (by replaying up to the one before;
-    /// for snapshots, moves to the one before).
+    /// Undoes the last applied event, by replaying up to the one before
+    /// (for snapshots, moves to the one before). The first step back
+    /// replays from the keyframe before, and keeps a copy of the model
+    /// [`ANCHOR_SPAN`] / 2 events before the new position, and of the
+    /// keyframe's; the next steps back replay from that copy, at most
+    /// [`ANCHOR_SPAN`] events, instead of from the keyframe, which can be
+    /// 50 000 events back. Any other move drops the copies.
     pub fn step_back(&mut self) -> Result<bool> {
         if self.snapshots_only() {
+            self.stepping = None;
             let Some(k) = self.keyframes().rev().find(|k| k.first_index < self.position()).copied() else {
                 return Ok(false);
             };
@@ -332,11 +381,48 @@ impl Player {
             return Ok(false);
         }
         let Some(target) = self.position().checked_sub(1) else { return Ok(false) };
-        self.seek_index(target)?;
+        let mut stepping = self.stepping.take().unwrap_or_default();
+        let anchor = stepping.anchor.as_ref().filter(|(m, _, _)| {
+            let at = m.events_applied();
+            at <= target && target - at <= ANCHOR_SPAN && at >= self.earliest_index()
+        });
+        if let Some((model, playhead, base)) = anchor {
+            self.model = model.clone();
+            (self.playhead, self.base) = (*playhead, *base);
+        } else {
+            let keyframe = self
+                .chunks
+                .iter()
+                .rev()
+                .find(|c| c.kind == ChunkKind::Keyframe && c.first_index <= target)
+                .copied()
+                .filter(|k| k.first_index >= self.earliest_index());
+            match keyframe {
+                Some(k) => {
+                    self.model = match &stepping.keyframe {
+                        Some((at, model)) if *at == k.offset => model.clone(),
+                        _ => {
+                            let model = self.reader.read_keyframe(&k)?;
+                            stepping.keyframe = Some((k.offset, model.clone()));
+                            model
+                        }
+                    };
+                    (self.playhead, self.base) = (k.t_last, Some(k.offset));
+                }
+                None => self.restart_from(None, true)?,
+            }
+            let at = target.saturating_sub(ANCHOR_SPAN / 2);
+            if at > self.position() {
+                self.run(|_, pos| pos >= at, |_, _| {}, |_, _| false)?;
+            }
+            stepping.anchor = Some((self.model.clone(), self.playhead, self.base));
+        }
+        self.run(|_, pos| pos >= target, |_, _| {}, |_, _| false)?;
         self.playhead = match target.checked_sub(1) {
             Some(i) => self.event_at(i)?.map_or(self.playhead, |e| e.ts_ns),
             None => self.time_range().map_or(0, |(t, _)| t),
         };
+        self.stepping = Some(stepping);
         Ok(true)
     }
 

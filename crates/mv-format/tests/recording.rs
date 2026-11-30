@@ -126,6 +126,50 @@ fn replay_reaches_any_position_in_any_order() {
 }
 
 #[test]
+fn stepping_back_far_lands_on_every_position_exactly() {
+    // Heap blocks too, whose model the fingerprint sums up.
+    let mut events = session(8_000, 11);
+    let mut ts = events.last().unwrap().ts_ns;
+    events.push(Event::new(ts, Source::Agent, Body::HeapTraced { from_start: true }));
+    for i in 0..4_000u64 {
+        ts += 1_000;
+        let addr = BASE + (i % 700) * 64;
+        let body = if i % 3 == 2 { Body::Free { addr, size: None } } else { Body::Alloc { addr, size: 48, stack: 1 } };
+        events.push(Event::new(ts, Source::Agent, body));
+    }
+    let path = temp_path("step-back");
+    let cfg = WriterConfig { keyframe_every_events: 3_000, ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    events.iter().for_each(|e| w.push(e.clone()).unwrap());
+    w.finish().unwrap();
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    player.seek_index(events.len() as u64).unwrap();
+    let with_heap = |m: &Model| format!("{}heap {} {:?}\n", fingerprint(m), m.heap().len(), m.heap().total());
+    let reference = |n: usize| {
+        let mut m = Model::default();
+        events[..n].iter().cloned().for_each(|e| m.apply(e));
+        with_heap(&m)
+    };
+    // Across several anchors and keyframes.
+    let mut n = events.len();
+    for _ in 0..4_500 {
+        assert!(player.step_back().unwrap());
+        n -= 1;
+        if n.is_multiple_of(997) || n % 3_000 <= 1 {
+            assert_eq!(with_heap(player.model()), reference(n), "position {n}");
+        }
+    }
+    // Any other move drops what stepping kept, and stepping starts over.
+    player.seek_index(9_000).unwrap();
+    player.step_back().unwrap();
+    assert_eq!(with_heap(player.model()), reference(8_999));
+    player.seek_index(1).unwrap();
+    assert!(player.step_back().unwrap());
+    assert!(!player.step_back().unwrap(), "nothing before the start");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn seeking_by_time_applies_exactly_the_events_up_to_that_time() {
     let events = session(5_000, 11);
     let path = temp_path("time");
