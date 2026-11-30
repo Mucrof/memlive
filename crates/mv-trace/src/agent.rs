@@ -21,7 +21,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -404,6 +404,25 @@ struct Reader {
     unknown: u64,
 }
 
+/// Sends `msg`, waiting while the pipeline is full; false if it is gone.
+/// While it waits, the heartbeat goes on: the program's threads wait for
+/// room in their rings only while mviewer shows it is there, and a full
+/// pipeline is mviewer asking them to wait (precision first), not mviewer
+/// gone.
+fn send_waiting(tx: &SyncSender<Message>, mut msg: Message, shared: &Shared, clock: fn() -> u64) -> bool {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(m)) => {
+                msg = m;
+                shared.header().heartbeat_ns.store(clock(), Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 /// How long the reader sleeps between rounds at most: a thread whose ring
 /// becomes half full wakes it earlier. While nothing arrives, longer.
 const SLEEP: Duration = Duration::from_millis(2);
@@ -457,7 +476,7 @@ impl Reader {
                 }
                 None => std::mem::take(&mut p.held),
             };
-            if ready.is_empty() || p.tx.send(Message::Events(ready)).is_ok() {
+            if ready.is_empty() || send_waiting(&p.tx, Message::Events(ready), &self.shared, self.clock) {
                 continue;
             }
             if pid == self.pid {
@@ -847,6 +866,9 @@ impl Reader {
         let gone: Vec<u32> =
             self.procs.keys().copied().filter(|&p| p != self.pid && (dead.contains(&p) || !self.alive(p))).collect();
         for pid in gone {
+            // Its rings were given back above: their counters are in its
+            // record now, with what it cost and lost since the last report.
+            self.report_costs(pid);
             let p = self.procs.get_mut(&pid).expect("listed");
             let rest = std::mem::take(&mut p.held);
             if !rest.is_empty() {
@@ -872,31 +894,34 @@ impl Reader {
         t
     }
 
+    /// Reports what the agent cost process `pid` so far, and its losses,
+    /// in its stream.
+    fn report_costs(&mut self, pid: u32) {
+        let now = (self.clock)();
+        let t = self.totals(pid);
+        let Some(p) = self.procs.get_mut(&pid) else { return };
+        p.held.push(Event::new(
+            now,
+            Source::Agent,
+            Body::TracerCost { calls: t.calls, sampled: t.sampled, sampled_ns: t.sampled_ns, blocked_ns: t.blocked_ns },
+        ));
+        if t.lost > p.reported_lost {
+            let count = t.lost - p.reported_lost;
+            p.reported_lost = t.lost;
+            p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
+            let warning = format!(
+                "the agent dropped {count} allocator calls because a ring was full (--on-full drop, or mviewer \
+                 read nothing for over a second)"
+            );
+            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+        }
+    }
+
     /// Reports what the agent costs each process, and its losses.
     fn report(&mut self) {
-        let now = (self.clock)();
         let pids: Vec<u32> = self.procs.keys().copied().collect();
         for pid in pids {
-            let t = self.totals(pid);
-            let p = self.procs.get_mut(&pid).expect("listed");
-            p.held.push(Event::new(
-                now,
-                Source::Agent,
-                Body::TracerCost {
-                    calls: t.calls,
-                    sampled: t.sampled,
-                    sampled_ns: t.sampled_ns,
-                    blocked_ns: t.blocked_ns,
-                },
-            ));
-            if t.lost > p.reported_lost {
-                let count = t.lost - p.reported_lost;
-                p.reported_lost = t.lost;
-                p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
-                let _ = p.tx.send(Message::Warning(format!(
-                    "the agent dropped {count} allocator calls because a ring was full (--on-full drop)"
-                )));
-            }
+            self.report_costs(pid);
         }
         let target = self.procs.get(&self.pid).expect("the target is always followed");
         if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
