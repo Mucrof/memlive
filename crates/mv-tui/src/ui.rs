@@ -218,7 +218,7 @@ struct RowCache {
 /// The cells of one screen line, as `(address, summary)` per column.
 fn line_cells(app: &App, cache: &mut RowCache, geom: Geometry, base: u64, sub: u64) -> Vec<(u64, CellSummary)> {
     if cache.base != Some(base) {
-        summarize_row(&app.model, base, geom, |v| app.color_mode.class_of(v), &mut cache.cells);
+        summarize_row(app.view(), base, geom, |v| app.color_mode.class_of(v), &mut cache.cells);
         cache.base = Some(base);
     }
     (0..geom.columns)
@@ -486,7 +486,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
     let footer = match app.hex_word() {
         Ok(v) => {
             let target = app
-                .model
+                .view()
                 .vma_at(v)
                 .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
                 .unwrap_or_default();
@@ -778,7 +778,7 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     app.grid.rows_visible = rows_visible.max(1);
     let now = app.view().last_ts_ns();
     let rows: Vec<Row> = app
-        .model
+        .view()
         .threads()
         .values()
         .map(|t| {
@@ -920,7 +920,9 @@ fn time_state(app: &App) -> String {
             if app.replay {
                 format!("{icon} REPLAY{speed} +{at:.1}s")
             } else {
-                let behind = app.timeline.rel(app.model.last_ts_ns()) - at;
+                // Measured from the moment of pausing, so that it stays put
+                // while the present moves on.
+                let behind = app.timeline.rel(app.timeline_end()) - at;
                 format!("{icon} PAST{speed} −{behind:.1}s")
             }
         }
@@ -934,6 +936,13 @@ fn time_state(app: &App) -> String {
 fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
     let rec = match &app.recording {
+        // While paused the recording keeps growing; its size is not shown,
+        // so that nothing on screen moves.
+        Some(r) if !r.kept && !app.following() => " · recording continues".to_string(),
+        Some(r) if !app.following() => {
+            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            format!(" · REC {name} (continues)")
+        }
         Some(r) => {
             let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -950,7 +959,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     let title = format!(
         " timeline · {} · session {:.1}s{rec}{watch} · space ,. <> () ^$ m ' w ",
         time_state(app),
-        tl.rel(tl.end)
+        tl.rel(app.timeline_end())
     );
     let block = Block::bordered().title(title).border_style(faint());
     let inner = block.inner(area);
@@ -959,16 +968,17 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     if w < 2 || inner.height < 2 {
         return;
     }
-    let span = tl.end.saturating_sub(start).max(1);
+    let end = app.timeline_end();
+    let span = end.saturating_sub(start).max(1);
     let x_of = |t: u64| ((t.saturating_sub(start) as u128 * (w - 1) as u128) / span as u128) as u64;
     // Highest RSS in each column. Counters are only reported when they
     // change, so a column without a sample carries the previous value on.
     let mut cols: Vec<Option<u64>> = vec![None; w as usize];
-    for &(t, rss) in &tl.samples {
+    for &(t, rss) in tl.samples.iter().filter(|(t, _)| *t <= end) {
         let x = x_of(t) as usize;
         cols[x] = Some(cols[x].map_or(rss, |v| v.max(rss)));
     }
-    let last_x = x_of(tl.end) as usize;
+    let last_x = x_of(end) as usize;
     let mut carried = 0;
     let cols: Vec<u64> = cols
         .iter()
@@ -983,14 +993,14 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     let peak = cols.iter().copied().max().unwrap_or(0).max(1);
     const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     let buf = f.buffer_mut();
-    let playhead = x_of(app.playhead().clamp(start, tl.end));
+    let playhead = x_of(app.playhead().clamp(start, end));
     for (x, &v) in cols.iter().enumerate() {
         let level = ((v as u128 * 8).div_ceil(peak as u128)) as usize;
         let style = if (x as u64) <= playhead { Style::new().fg(Color::Cyan) } else { faint() };
         put(buf, inner.x + x as u16, inner.y, LEVELS[level.min(8)], style);
     }
     let marks_y = inner.y + 1;
-    for (t, _) in &tl.marks {
+    for (t, _) in tl.marks.iter().filter(|(t, _)| *t <= end) {
         put(buf, inner.x + x_of(*t) as u16, marks_y, "◆", Style::new().fg(Color::Yellow));
     }
     put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());

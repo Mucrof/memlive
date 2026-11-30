@@ -53,7 +53,7 @@ fn main() {
     let t = Instant::now();
     const SCANS: u32 = 5;
     for _ in 0..SCANS {
-        app.model.apply(scan.clone());
+        app.apply_live(scan.clone());
     }
     println!("apply one 10 GiB scan (131 073 runs): {:?}", t.elapsed() / SCANS);
 

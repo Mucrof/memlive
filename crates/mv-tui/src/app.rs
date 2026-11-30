@@ -208,7 +208,14 @@ fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 
 }
 
 pub struct App {
-    pub model: Model,
+    /// The present: every incoming event is applied here, in every mode.
+    /// Private, so that drawing code cannot read it by accident: what is
+    /// drawn must always come from `view()`.
+    live: Model,
+    /// End of the timeline while not following the present: the moment the
+    /// user paused (extended if playback goes past it). The timeline does
+    /// not grow while paused, although recording continues underneath.
+    frozen_end: Option<u64>,
     pub target: TargetSummary,
     pub tab: Tab,
     pub grid: GridState,
@@ -246,7 +253,8 @@ pub struct App {
 impl App {
     pub fn new(target: TargetSummary) -> App {
         App {
-            model: Model::default(),
+            live: Model::default(),
+            frozen_end: None,
             target,
             tab: Tab::Map,
             grid: GridState::default(),
@@ -315,12 +323,31 @@ impl App {
         self
     }
 
+    /// The present, whatever is shown.
+    pub fn live(&self) -> &Model {
+        &self.live
+    }
+
+    /// Applies an event to the present without going through `ingest`
+    /// (benchmarks and tests).
+    pub fn apply_live(&mut self, event: Event) {
+        self.live.apply(event);
+    }
+
+    /// End of the part of the session the timeline shows.
+    pub fn timeline_end(&self) -> u64 {
+        match self.frozen_end {
+            Some(end) if !self.following() => end.max(self.playhead()),
+            _ => self.timeline.end,
+        }
+    }
+
     /// The model being shown.
     pub fn view(&self) -> &Model {
         match &self.mode {
-            Mode::Live => &self.model,
+            Mode::Live => &self.live,
             Mode::Frozen(m) => m,
-            Mode::History { .. } => self.player.as_ref().map_or(&self.model, |p| p.model()),
+            Mode::History { .. } => self.player.as_ref().map_or(&self.live, |p| p.model()),
         }
     }
 
@@ -343,13 +370,13 @@ impl App {
             Message::Events(events) => {
                 for e in events {
                     self.timeline.observe(&e);
-                    self.model.apply(e.clone());
+                    self.live.apply(e.clone());
                     // While following the present, a change to the watched
                     // cell is announced; playback of the past stops on it
                     // instead (see `tick`).
                     if self.following()
                         && let Some(w) = self.watch.as_mut()
-                        && w.check(&self.model, &e)
+                        && w.check(&self.live, &e)
                     {
                         let msg = format!("watched cell changed: {}", describe(&e));
                         self.set_status(msg);
@@ -382,6 +409,7 @@ impl App {
         }
         // The hex view reads the live process, which no longer matches.
         self.hex = None;
+        self.frozen_end = Some(self.timeline.end);
         self.mode = Mode::History { playing: false, speed: 1.0 };
         true
     }
@@ -421,7 +449,8 @@ impl App {
                 self.set_status("paused: collection and recording continue; space plays, $ returns to live");
             }
             Mode::Live => {
-                self.mode = Mode::Frozen(Box::new(self.model.clone()));
+                self.frozen_end = Some(self.timeline.end);
+                self.mode = Mode::Frozen(Box::new(self.live.clone()));
                 self.set_status("paused: display frozen, data still collected (no recording, so no rewind)");
             }
             Mode::Frozen(_) => self.mode = Mode::Live,
@@ -471,8 +500,7 @@ impl App {
             && let Some(tx) = &self.marks_tx
         {
             // The mark travels through the event stream, so it is recorded.
-            let ev =
-                Event::new(self.model.last_ts_ns(), mv_core::Source::Launcher, Body::Mark { label: label.clone() });
+            let ev = Event::new(self.live.last_ts_ns(), mv_core::Source::Launcher, Body::Mark { label: label.clone() });
             let _ = tx.send(Message::Events(vec![ev]));
             self.set_status(format!("{label} set"));
         } else {
@@ -838,7 +866,7 @@ impl App {
         let after = self.grid.cursor.unwrap_or(0);
         let matches = |v: &&Vma| v.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle));
         let hit = self
-            .model
+            .view()
             .vmas()
             .filter(|v| v.start > after)
             .find(matches)
@@ -1235,7 +1263,7 @@ mod tests {
                 kind: classify(perms, 0, name.as_deref()),
                 name,
             };
-            app.model.apply(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+            app.apply_live(Event::new(0, Source::ProcPoll, Body::Map(vma)));
         }
         app
     }
@@ -1392,7 +1420,7 @@ mod tests {
         fixed_grid(&mut app);
         let present = PageFlags(PageFlags::PRESENT);
         let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: present }];
-        app.model.apply(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
+        app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10000);
         app.handle_key(key(KeyCode::Right));
@@ -1433,7 +1461,7 @@ mod tests {
         };
         app.ingest(Message::Events(vec![Event::new(0, Source::ProcPoll, Body::Map(vma))]));
         assert_eq!(app.view().vma_count(), 0, "the frozen view does not change");
-        assert_eq!(app.model.vma_count(), 1, "but the live model does");
+        assert_eq!(app.live().vma_count(), 1, "but the live model does");
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(app.view().vma_count(), 1);
     }

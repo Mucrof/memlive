@@ -140,3 +140,59 @@ fn live_sessions_pause_rewind_and_return() {
     writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
 }
+
+fn screen(app: &mut App) -> String {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| mv_tui::ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+        .collect()
+}
+
+/// Regression test: while paused, nothing on screen may change, however
+/// much the present changes underneath. (The grid used to draw the contents
+/// of its cells from the live model, and the timeline kept growing.)
+#[test]
+fn a_paused_screen_does_not_change_while_the_present_does() {
+    use mv_core::pages::{PageFlags, PageRun};
+    let path = temp("frozen");
+    let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
+    let mut writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
+    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false };
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
+    let mut feed = |app: &mut App, e: Event| {
+        writer.push(e.clone()).unwrap();
+        writer.tick().unwrap();
+        app.ingest(Message::Events(vec![e]));
+    };
+    for e in session() {
+        feed(&mut app, e);
+    }
+    app.handle_key(key(' '));
+    assert_eq!(app.view().vma_count(), 9, "paused on the latest recorded state");
+    let before = screen(&mut app);
+    // The present moves on: the mappings grow, pages become resident,
+    // RSS rises, and time passes.
+    for i in 0..10u64 {
+        let ts = 12 * SEC + i * SEC;
+        let start = 0x10000 * (i + 1);
+        feed(&mut app, Event::new(ts, Source::ProcPoll, Body::Map(vma(start, start + 0x10000))));
+        let runs = vec![PageRun { start, end: start + 0x10000, flags: PageFlags(PageFlags::PRESENT) }];
+        feed(&mut app, Event::new(ts, Source::PageScan, Body::PageRuns { start, end: start + 0x10000, runs }));
+        feed(
+            &mut app,
+            Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss: 50 << 20, ..Default::default() })),
+        );
+    }
+    let after = screen(&mut app);
+    assert_eq!(before, after, "the paused screen changed");
+    // Back in the present, the new state is shown.
+    app.handle_key(key('$'));
+    assert_ne!(screen(&mut app), after);
+    std::fs::remove_file(&path).unwrap();
+}
