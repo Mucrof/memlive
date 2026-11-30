@@ -180,7 +180,9 @@ pub struct WriterConfig {
     /// full copy of the model every few seconds would dominate the file (for
     /// a process with 20 000 mappings, 0.5 GiB per hour of an idle target).
     pub keyframe_every: Duration,
-    /// Always write a keyframe after this many events.
+    /// Write a keyframe after this many events even if less time has
+    /// passed, or after a quarter as many as the model holds heap blocks if
+    /// that is more.
     pub keyframe_every_events: u64,
     /// Close an events chunk after this many events...
     pub chunk_events: usize,
@@ -655,7 +657,17 @@ impl Writer {
                 let waited = ts.saturating_sub(t) >= self.cfg.keyframe_every.as_nanos() as u64;
                 let worth_it = state.event_bytes_since_keyframe.load(Ordering::Relaxed)
                     >= state.last_keyframe_bytes.load(Ordering::Relaxed);
-                (waited && worth_it) || applied - n >= self.cfg.keyframe_every_events
+                // After many events: 50 000, or a quarter as many as the
+                // model holds heap blocks. A keyframe of a million blocks
+                // takes 7 MiB and 0.1 s to write, which every 50 000 events
+                // throttled recording to about 400 000 events a second; a
+                // quarter of the blocks keeps the replay of a seek (or of a
+                // pause, which seeks to the end) to a few hundred thousand
+                // events in such a heap. (Counting events, not the bytes the
+                // writer thread has compressed so far, keeps it the same
+                // from one run to the next.)
+                let many = self.cfg.keyframe_every_events.max(self.model.heap().len() as u64 / 4);
+                (waited && worth_it) || applied - n >= many
             }
         };
         if due {

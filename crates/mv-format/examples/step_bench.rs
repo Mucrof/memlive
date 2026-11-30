@@ -105,6 +105,26 @@ fn main() {
         let t = Instant::now();
         let copy = model.clone();
         println!("copying that model: {:.2?} ({} blocks)", t.elapsed(), copy.heap().len());
+        let t = Instant::now();
+        let raw = mv_format::codec::encode_model(&model).unwrap();
+        let encoded = t.elapsed();
+        let t = Instant::now();
+        let packed = mv_format::codec::compress(&raw).unwrap();
+        println!(
+            "encoding it: {encoded:.2?} ({:.1} MiB), compressing: {:.2?} ({:.1} MiB)",
+            raw.len() as f64 / (1 << 20) as f64,
+            t.elapsed(),
+            packed.len() as f64 / (1 << 20) as f64
+        );
+        for level in [-3, 1, 2] {
+            let t = Instant::now();
+            let packed = zstd::bulk::compress(&raw, level).unwrap();
+            println!(
+                "  at zstd level {level}: {:.2?} ({:.1} MiB)",
+                t.elapsed(),
+                packed.len() as f64 / (1 << 20) as f64
+            );
+        }
     }
 
     let mut p = Player::new(reader);

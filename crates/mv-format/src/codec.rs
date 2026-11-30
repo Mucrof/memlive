@@ -23,9 +23,10 @@ use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::{Body, Event, Model, Source};
 use serde::{Deserialize, Serialize};
 
-/// zstd level 3: fast enough to keep up with live collection on one core,
-/// and within a few percent of the higher levels on this kind of data.
-const ZSTD_LEVEL: i32 = 3;
+/// zstd level 2: on a keyframe of a million heap blocks, as small as level
+/// 3 in half the time (67 against 123 ms for 14.4 MiB); on events, 3.7%
+/// larger in three quarters of the time (82 against 111 ns per event).
+const ZSTD_LEVEL: i32 = 2;
 
 #[derive(Serialize, Deserialize)]
 enum StoredBody {
