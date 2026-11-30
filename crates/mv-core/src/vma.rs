@@ -177,6 +177,38 @@ impl Vma {
         (!self.is_empty()).then_some(self)
     }
 
+    /// Whether `later`, a newer description of addresses this mapping
+    /// covers, can be the same memory, so that what is known about its
+    /// pages still holds. Permissions, boundaries and names may differ:
+    /// mprotect, merges and splits change them, and a mapping is sometimes
+    /// named only later. Memory known to be private and anonymous is not a
+    /// file, and a file is only the same memory as the same bytes of the
+    /// same file. When the identity of either is unknown (a file mapped
+    /// through a descriptor that was closed before tracing could look it
+    /// up, or shared memory that tracing saw without its name), it is
+    /// taken to be the same.
+    pub fn may_be_same_memory(&self, later: &Vma) -> bool {
+        // 0: private anonymous memory, 1: identity unknown, 2: a known file.
+        let identity = |v: &Vma| {
+            if v.inode != 0 {
+                2
+            } else if v.perms.shared || v.name.as_deref().is_some_and(|n| n.starts_with('/') || n.starts_with("[file"))
+            {
+                1
+            } else {
+                0
+            }
+        };
+        match (identity(self), identity(later)) {
+            (2, 2) => {
+                (self.dev, self.inode) == (later.dev, later.inode)
+                    && self.offset.wrapping_sub(self.start) == later.offset.wrapping_sub(later.start)
+            }
+            (0, 2) | (2, 0) => false,
+            _ => true,
+        }
+    }
+
     /// Whether two snapshots describe the very same mapping. Used by the
     /// snapshot diff: anything that differs is reported as unmap + map.
     pub fn same_mapping(&self, other: &Vma) -> bool {
@@ -261,6 +293,38 @@ mod tests {
         assert_eq!(classify(p("---p"), 0, None), VmaKind::Guard);
         assert_eq!(classify(p("rw-s"), 7, Some("/memfd:ring (deleted)")), VmaKind::Shared);
         assert_eq!(classify(p("rw-s"), 7, Some("/home/u/data.bin")), VmaKind::Shared);
+    }
+
+    #[test]
+    fn same_memory_ignores_permissions_names_and_boundaries_only() {
+        let file = |start, offset, inode| Vma {
+            start,
+            end: start + 0x4000,
+            perms: p("r--p"),
+            offset,
+            dev: (8, 1),
+            inode,
+            name: Some("/f".into()),
+            kind: VmaKind::ReadOnly,
+        };
+        let anon = |start, perms: &str| Vma {
+            start,
+            end: start + 0x4000,
+            perms: p(perms),
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: classify(p(perms), 0, None),
+        };
+        assert!(anon(0x1000, "---p").may_be_same_memory(&anon(0x1000, "rw-p")), "mprotect");
+        assert!(file(0x1000, 0, 9).may_be_same_memory(&file(0x3000, 0x2000, 9)), "a later part of the file");
+        assert!(!file(0x1000, 0, 9).may_be_same_memory(&file(0x1000, 0x2000, 9)), "another part of it");
+        assert!(!file(0x1000, 0, 9).may_be_same_memory(&file(0x1000, 0, 10)), "another file");
+        assert!(!anon(0x1000, "rw-p").may_be_same_memory(&file(0x1000, 0, 9)));
+        // Tracing saw a file mapped through a descriptor it could not look up.
+        let unknown = Vma { inode: 0, name: Some("[file, fd 3]".into()), ..file(0x1000, 0, 0) };
+        assert!(unknown.may_be_same_memory(&file(0x1000, 0, 9)));
     }
 
     #[test]

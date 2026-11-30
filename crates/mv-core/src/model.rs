@@ -434,50 +434,69 @@ impl Model {
     }
 
     /// A mapping appeared at `ts` (guarded, see [`Model::apply`]). With
-    /// `describes_existing`, it may be memory the model already has, under
-    /// another name or split differently.
+    /// `describes_existing`, it is a /proc snapshot's report of memory that
+    /// exists, which the model may already have (see [`Model::describe`]);
+    /// otherwise it is new memory, replacing whatever was mapped there, as
+    /// an mmap with `MAP_FIXED` does.
     fn map(&mut self, vma: Vma, ts: u64, describes_existing: bool) {
         if vma.is_empty() {
             return;
         }
-        // The same memory reported again: with more detail (eBPF sees an mmap
-        // of a file descriptor, the next /proc snapshot names the file), or
-        // as one mapping where the model has several adjacent pieces with
-        // the same permissions (the kernel merged them). Nothing moved, so
-        // what is known about the pages stays.
-        if describes_existing && self.free_for_creation(vma.start, vma.end, ts) == [(vma.start, vma.end)] {
-            let pieces: Vec<(u64, u64, Perms, VmaKind)> =
-                self.overlapping(vma.start, vma.end).map(|v| (v.start, v.end, v.perms, v.kind)).collect();
-            let contiguous = pieces.first().is_some_and(|p| p.0 == vma.start)
-                && pieces.last().is_some_and(|p| p.1 == vma.end)
-                && pieces.windows(2).all(|w| w[0].1 == w[1].0);
-            if contiguous && pieces.iter().all(|p| p.2 == vma.perms) {
-                for &(start, ..) in &pieces {
-                    self.vmas.remove(&start);
-                    self.born.remove(&start);
-                    self.usage.remove(&start);
-                }
-                // A label given by tracing (stack, allocator) is not in /proc.
-                let label = pieces.iter().map(|p| p.3).find(|k| k.is_label());
-                let kind = match label {
-                    Some(k) if vma.kind == VmaKind::Anon => k,
-                    _ => vma.kind,
-                };
-                // The report proves the mapping existed at `ts`, so a removal
-                // stamped earlier that arrives later must leave it alone.
-                self.born.insert(vma.start, ts);
-                self.vmas.insert(vma.start, Vma { kind, ..vma });
-                return;
-            }
-        }
         for (s, e) in self.free_for_creation(vma.start, vma.end, ts) {
             let Some(piece) = vma.clipped(s, e) else { continue };
+            if describes_existing {
+                self.describe(piece, ts);
+                continue;
+            }
             self.remove_range(s, e);
             self.mapped_bytes += piece.len();
             self.born.insert(piece.start, ts);
             self.vmas.insert(piece.start, piece);
         }
         self.label_stacks(vma.start, vma.end);
+    }
+
+    /// A /proc snapshot taken at `ts` lists `piece`, where the model has
+    /// nothing newer. Whatever the model has there is the same memory
+    /// described differently: the kernel merged or split mappings, mprotect
+    /// changed their permissions (a glibc arena grows by making more of its
+    /// reserved space read-write), or the file now has a name (eBPF sees a
+    /// file mapped through a descriptor that the program may close before
+    /// it can be looked up). Where the model has nothing, the memory was
+    /// mapped since the last snapshot, or before the first one. Either way
+    /// the pages did not move, and neither did the blocks the allocator
+    /// handed out in them, which the allocation events track on their own:
+    /// before the first snapshot, every block lies in memory the model has
+    /// not seen mapped yet. Only where the snapshot shows other memory (a
+    /// file where there was private anonymous memory, another file, or
+    /// another part of the file, see [`Vma::may_be_same_memory`]) are the
+    /// pages known there no longer these.
+    fn describe(&mut self, piece: Vma, ts: u64) {
+        self.split_at(piece.start);
+        self.split_at(piece.end);
+        let old: Vec<Vma> = self.overlapping(piece.start, piece.end).cloned().collect();
+        // A label given by tracing (stack, allocator) is not in /proc.
+        let mut label = None;
+        for v in old {
+            if v.may_be_same_memory(&piece) {
+                label = label.or(Some(v.kind).filter(|k| k.is_label()));
+            } else if !self.lean {
+                self.residency.clear(v.start, v.end);
+            }
+            self.vmas.remove(&v.start);
+            self.born.remove(&v.start);
+            self.usage.remove(&v.start);
+            self.mapped_bytes -= v.len();
+        }
+        let kind = match label {
+            Some(k) if piece.kind == VmaKind::Anon => k,
+            _ => piece.kind,
+        };
+        self.mapped_bytes += piece.len();
+        // The report proves the mapping existed at `ts`, so a removal
+        // stamped earlier that arrives later must leave it alone.
+        self.born.insert(piece.start, ts);
+        self.vmas.insert(piece.start, Vma { kind, ..piece });
     }
 
     /// `[start, end)` was unmapped at `ts` (guarded).
@@ -1096,6 +1115,75 @@ mod tests {
         named.name = Some("/lib/y.so".into());
         m.apply(Event::new(12, Source::ProcPoll, Body::Map(named)));
         assert_eq!(m.vma_at(0x1000).unwrap().display_name(), "/lib/y.so");
+        assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
+    }
+
+    fn sync(ts: u64, vmas: Vec<Vma>) -> Event {
+        Event::new(ts, Source::ProcPoll, Body::VmaSync { vmas, started_ns: ts - 1 })
+    }
+
+    fn alloc(ts: u64, addr: u64, size: u64) -> Event {
+        Event { ts_ns: ts, tid: 7, src: Source::Agent, body: Body::Alloc { addr, size, stack: 1 } }
+    }
+
+    fn free(ts: u64, addr: u64) -> Event {
+        Event { ts_ns: ts, tid: 7, src: Source::Agent, body: Body::Free { addr, size: None } }
+    }
+
+    #[test]
+    fn snapshots_of_a_growing_arena_keep_its_blocks_and_pages() {
+        use crate::pages::{PageFlags, PageRun};
+        // Without eBPF, mappings are known only from /proc snapshots, and
+        // allocations from the preload agent.
+        let (a, reserve) = (0x7f00_0000_0000u64, 0x10_0000u64);
+        let mut m = Model::default();
+        m.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+        // Blocks allocated before the first snapshot lie in memory the
+        // model has not seen mapped yet.
+        m.apply(alloc(5, a + 0x100, 0x80));
+        m.apply(sync(10, vec![anon(a, a + 0x2000, "rw-p"), anon(a + 0x2000, a + reserve, "---p")]));
+        let runs = vec![PageRun { start: a, end: a + 0x2000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(Event::new(11, Source::PageScan, Body::PageRuns { start: a, end: a + 0x2000, runs }));
+        // glibc grows the arena with mprotect and allocates in the new part
+        // before the next snapshot shows it.
+        m.apply(alloc(12, a + 0x1000, 0x1800));
+        m.apply(alloc(13, a + 0x2800, 0x100));
+        m.apply(sync(20, vec![anon(a, a + 0x4000, "rw-p"), anon(a + 0x4000, a + reserve, "---p")]));
+        assert_eq!(ranges(&m), vec![(a, a + 0x4000, "rw-p".into()), (a + 0x4000, a + reserve, "---p".into())]);
+        assert_eq!(m.heap().len(), 3, "the snapshots described memory that holds blocks");
+        assert_eq!(m.residency().counts(a, a + 0x2000).present, 2, "no page moved");
+        assert_eq!(m.mapped_bytes(), reserve);
+        for (ts, addr) in [(30, a + 0x100), (31, a + 0x1000), (32, a + 0x2800)] {
+            m.apply(free(ts, addr));
+        }
+        assert_eq!((m.heap().len(), m.heap().frees_of_unknown), (0, 0));
+    }
+
+    #[test]
+    fn a_snapshot_showing_other_memory_forgets_the_pages_known_there() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(sync(10, vec![file_vma(0x1000, 0x3000, 0), anon(0x5000, 0x7000, "rw-p")]));
+        for (start, end) in [(0x1000, 0x3000), (0x5000, 0x7000)] {
+            let runs = vec![PageRun { start, end, flags: PageFlags(PageFlags::PRESENT) }];
+            m.apply(Event::new(11, Source::PageScan, Body::PageRuns { start, end, runs }));
+        }
+        // Between two snapshots, the file was unmapped and another one
+        // mapped at the same place, and the anonymous memory was replaced
+        // by a file.
+        let mut other = file_vma(0x1000, 0x3000, 0);
+        other.inode = 78;
+        let mut file_now = file_vma(0x5000, 0x7000, 0x5000);
+        file_now.inode = 79;
+        m.apply(sync(20, vec![other, file_now]));
+        assert_eq!(m.residency().counts(0x1000, 0x3000).present, 0);
+        assert_eq!(m.residency().counts(0x5000, 0x7000).present, 0);
+        // The same file bytes, only reprotected: the pages stay.
+        let runs = vec![PageRun { start: 0x1000, end: 0x3000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(Event::new(21, Source::PageScan, Body::PageRuns { start: 0x1000, end: 0x3000, runs }));
+        let mut reprotected = file_vma(0x1000, 0x3000, 0);
+        (reprotected.inode, reprotected.perms) = (78, Perms::parse("rw-p").unwrap());
+        m.apply(sync(30, vec![reprotected]));
         assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
     }
 

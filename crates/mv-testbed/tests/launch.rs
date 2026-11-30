@@ -1,7 +1,9 @@
 //! A multi-threaded C++ program launched with the preload agent, without root,
 //! has every allocation captured from its first instruction. At each quiet
 //! point, mviewer's live heap per site and per thread matches the program's own
-//! accounting, and no free ever names a block mviewer did not see allocated.
+//! accounting, and no free ever names a block mviewer did not see allocated,
+//! while the mappings are followed from /proc snapshots as `mviewer run` does
+//! without root.
 //!
 //! Needs g++ (the program is built by this crate's build script) and an
 //! mviewer built with the agent; otherwise the test says so and passes.
@@ -92,6 +94,10 @@ fn every_allocation_is_captured_from_the_first_instruction() {
     let mut p = Pipeline::new();
     writeln!(stdin, "go").unwrap();
 
+    // Without root, `mviewer run` follows the mappings by reading
+    // /proc/<pid>/maps ten times a second, and the model reconciles each
+    // snapshot: a glibc arena that grew in between must keep its blocks.
+    let mut last_snapshot = Instant::now();
     for phase in 1..=3 {
         let mut truth_sites = BTreeMap::new();
         let mut truth_threads = BTreeMap::new();
@@ -99,6 +105,10 @@ fn every_allocation_is_captured_from_the_first_instruction() {
         loop {
             assert!(Instant::now() < deadline, "phase {phase} never went quiet");
             p.pump(&rx, Duration::from_millis(5));
+            if last_snapshot.elapsed() >= Duration::from_millis(100) {
+                last_snapshot = Instant::now();
+                p.feed(vec![common::snapshot(pid)], false);
+            }
             let Ok(line) = lines.try_recv() else { continue };
             let f: Vec<&str> = line.split_whitespace().collect();
             match f.as_slice() {
@@ -116,6 +126,7 @@ fn every_allocation_is_captured_from_the_first_instruction() {
                 _ => {}
             }
         }
+        p.feed(vec![common::snapshot(pid)], false);
         p.settle(&rx, Duration::from_millis(1000));
         let heap = p.model.heap();
         let (sites, threads) = measured(&p.model);
