@@ -1592,18 +1592,52 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     let log = app.view().event_log();
+    let shown = app.events_shown();
     let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
-    let end = log.len().saturating_sub(app.events_scroll);
+    let end = shown.len().saturating_sub(app.events_scroll);
     let start = end.saturating_sub(height);
-    let lines: Vec<Line> = log.range(start..end).map(|e| event_line(app, e, aw)).collect();
+    let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, aw)).collect();
     let follow = if app.events_scroll == 0 { "following" } else { "scrolled (End to follow)" };
     let source = if app.view().is_traced() {
         "traced through eBPF: every change, with the thread that made it"
     } else {
         "from /proc snapshots: changes shorter than one poll are not seen"
     };
-    let title = format!(" events · {} kept · {follow} · {source} ", log.len());
+    let title = if app.events_filter.is_empty() {
+        format!(" events · {} kept · {follow} · {source} · f filters ", log.len())
+    } else {
+        // The log keeps no allocator calls: the recording has them, and B reads
+        // them for a range.
+        let range = app.events_filter.range_with(app.cursor_cell());
+        let hint = if range.is_some() { " · B: its whole history, allocations included" } else { "" };
+        format!(
+            " events · {} of {} kept · {} · {follow}{hint} · f, Esc clears ",
+            shown.len(),
+            log.len(),
+            filter_label(app)
+        )
+    };
+    if shown.is_empty() && !app.events_filter.is_empty() {
+        lines.push(Line::styled(" nothing in the log passes the filter", dim()));
+        lines.push(Line::styled(
+            " the log keeps changes to mappings and threads, not allocator calls: B reads a range's whole history",
+            dim(),
+        ));
+    }
     f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// The Events tab's filter in words, with the range it stands for.
+fn filter_label(app: &App) -> String {
+    let f = &app.events_filter;
+    match f.range_with(app.cursor_cell()) {
+        Some((s, e)) if f.range == crate::eventfilter::Range::Cell => {
+            let rest = f.text.split_whitespace().filter(|w| !matches!(*w, "cell" | "here")).collect::<Vec<_>>();
+            let rest = if rest.is_empty() { String::new() } else { format!(" {}", rest.join(" ")) };
+            format!("cell {s:#x}+{}{rest}", format_size_short(e - s))
+        }
+        _ => f.text.clone(),
+    }
 }
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
@@ -1726,22 +1760,31 @@ fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 String::new()
             };
+            let shown = app.biography_shown();
+            let filtered = if app.events_filter.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} shown, filter: {} (f)", shown.len(), filter_label(app))
+            };
             let title = format!(
-                " biography of {range} · {} events{kept} · up to +{:.1}s · j k select, Enter: that moment, Esc: the log ",
+                " biography of {range} · {} events{kept}{filtered} · up to +{:.1}s · j k select, Enter: that moment, Esc: the log ",
                 b.total,
                 app.timeline.rel(b.scanned_to_ns)
             );
             // Keep the selection in view, near the bottom like the log.
-            let first =
-                view.selected.saturating_sub(height.saturating_sub(1)).min(b.events.len().saturating_sub(height));
-            let lines = b.events[first..(first + height).min(b.events.len())]
+            let selected = view.selected.min(shown.len().saturating_sub(1));
+            let first = selected.saturating_sub(height.saturating_sub(1)).min(shown.len().saturating_sub(height));
+            let mut lines: Vec<Line> = shown[first..(first + height).min(shown.len())]
                 .iter()
                 .enumerate()
-                .map(|(i, (_, e))| {
-                    let line = biography_line(app, e, view.start, view.end, aw);
-                    if first + i == view.selected { line.style(Style::new().reversed()) } else { line }
+                .map(|(i, &k)| {
+                    let line = biography_line(app, &b.events[k].1, view.start, view.end, aw);
+                    if first + i == selected { line.style(Style::new().reversed()) } else { line }
                 })
                 .collect();
+            if shown.is_empty() {
+                lines.push(Line::styled(" no event of the biography passes the filter (f changes it)", dim()));
+            }
             (title, lines)
         }
     };
@@ -1906,6 +1949,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Mappings / Threads / Events / Help"),
         key("j k PgUp PgDn Home End", "move / scroll"),
+        key("f (Events)", "filter the log or the biography shown: kinds (map unmap prot remap discard thread stack"),
+        key("", "process mark lost alloc free realloc pool walk; vm, heap), t TID, a range (0xA-0xB, 0xA+16K),"),
+        key("", "cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to mappings and"),
+        key("", "threads; B then reads the range's whole history, allocations included, from the recording"),
         key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
         key("Enter (Mappings)", "show the selected mapping on the map"),
         Line::raw(""),
@@ -2054,6 +2101,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Goto => "go to (hex address or name): ",
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ",
             PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ",
+            PromptKind::EventFilter => "show events: ",
         };
         Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(p.input.clone()), "█".into()])
     } else if let Some(s) = app.status() {

@@ -5,6 +5,7 @@
 //! the same way.
 
 pub mod app;
+pub mod eventfilter;
 pub mod heapview;
 pub mod history;
 pub mod legend;

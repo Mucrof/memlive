@@ -15,6 +15,7 @@ use mv_format::Player;
 use mv_format::biography::{self, Biography};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::eventfilter::EventFilter;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
 use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
@@ -85,6 +86,8 @@ pub enum PromptKind {
     Goto,
     Granularity,
     Search,
+    /// The filter of the Events tab (`f` there).
+    EventFilter,
 }
 
 /// What `/` looks for.
@@ -352,6 +355,8 @@ pub struct App {
     rate_sample: Option<(Instant, u64)>,
     /// Lines scrolled up from the newest event; 0 follows new events.
     pub events_scroll: usize,
+    /// What the Events tab keeps of its list (`f` there).
+    pub events_filter: EventFilter,
     /// First line of the help tab shown.
     pub help_scroll: u16,
     /// The hex view, when open (it replaces the grid on the Map tab).
@@ -475,6 +480,7 @@ impl App {
             sites_sort: SiteSort::Live,
             sites_open: None,
             picked: None,
+            events_filter: EventFilter::default(),
             solo: None,
             diff: None,
             heap_rate: 0.0,
@@ -1058,7 +1064,9 @@ impl App {
         {
             view.state = match r {
                 Ok(b) => {
-                    view.selected = b.events.len().saturating_sub(1);
+                    // The newest event; drawing keeps it within what the
+                    // filter shows.
+                    view.selected = usize::MAX;
                     BiographyState::Done(b)
                 }
                 Err(e) => BiographyState::Failed(e),
@@ -1071,10 +1079,6 @@ impl App {
     /// the hex view, of the block under the hex cursor, or of its line of 16
     /// bytes if no block is there.
     fn open_biography(&mut self) {
-        let Some(player) = &self.player else {
-            self.set_status("no recording in this session (--no-dvr): an address's biography is read from it");
-            return;
-        };
         let (start, end) = match (&self.hex, self.grid.cursor) {
             (Some(hex), _) => match self.view().heap().at(hex.cursor) {
                 Some((a, al)) => (a, a + al.size.max(1)),
@@ -1082,6 +1086,16 @@ impl App {
             },
             (None, Some(cell)) => (cell, cell.saturating_add(self.grid.bytes_per_cell)),
             (None, None) => return,
+        };
+        self.open_biography_of(start, end);
+    }
+
+    /// Reads the biography of `[start, end)` from the recording, in a
+    /// thread of its own, into the Events tab.
+    fn open_biography_of(&mut self, start: u64, end: u64) {
+        let Some(player) = &self.player else {
+            self.set_status("no recording in this session (--no-dvr): an address's biography is read from it");
+            return;
         };
         let mut reader = match player.reader().reopen() {
             Ok(r) => r,
@@ -1107,8 +1121,9 @@ impl App {
 
     /// Enter on a biography line: the view moves to just after that event.
     fn show_biography_moment(&mut self) {
+        let shown = self.biography_shown();
         let Some(BiographyView { state: BiographyState::Done(b), selected, .. }) = &self.biography else { return };
-        let Some((index, e)) = b.events.get(*selected).cloned() else { return };
+        let Some((index, e)) = shown.get(*selected).and_then(|&i| b.events.get(i)).cloned() else { return };
         if !self.enter_history() {
             return;
         }
@@ -1755,6 +1770,11 @@ impl App {
             KeyCode::Char('N') => self.next_match(false),
             KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
             KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
+            KeyCode::Esc if self.tab == Tab::Events && !self.events_filter.is_empty() => {
+                self.events_filter = EventFilter::default();
+                self.events_scroll = 0;
+                self.set_status("events: everything kept");
+            }
             KeyCode::Esc => self.status = None,
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
@@ -1926,6 +1946,25 @@ impl App {
         }
     }
 
+    /// The cursor's cell, `[start, end)`.
+    pub fn cursor_cell(&self) -> Option<(u64, u64)> {
+        self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)))
+    }
+
+    /// The events of the log the Events tab lists, through its filter.
+    pub fn events_shown(&self) -> Vec<&Event> {
+        let cell = self.cursor_cell();
+        self.view().event_log().iter().filter(|e| self.events_filter.matches(e, cell)).collect()
+    }
+
+    /// The events of the open biography the Events tab lists, through its
+    /// filter, as indices into the biography's events.
+    pub fn biography_shown(&self) -> Vec<usize> {
+        let Some(BiographyView { state: BiographyState::Done(b), .. }) = &self.biography else { return Vec::new() };
+        let cell = self.cursor_cell();
+        (0..b.events.len()).filter(|&i| self.events_filter.matches(&b.events[i].1, cell)).collect()
+    }
+
     /// The lines of the Sites tab as they are drawn.
     pub fn sites_lines(&self) -> Vec<SitesLine> {
         heapview::sites_lines(self.view().heap(), self.diff.as_ref(), self.sites_sort, self.sites_open.as_deref())
@@ -2040,6 +2079,11 @@ impl App {
     }
 
     fn handle_events_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('f') && self.findings.is_none() {
+            let input = self.events_filter.text.clone();
+            self.prompt = Some(Prompt { kind: PromptKind::EventFilter, input });
+            return;
+        }
         if let Some(view) = self.findings.as_mut() {
             let last = view.len().saturating_sub(1);
             let page = self.grid.rows_visible as usize;
@@ -2057,11 +2101,10 @@ impl App {
             }
             return;
         }
-        if let Some(view) = self.biography.as_mut() {
-            let n = match &view.state {
-                BiographyState::Done(b) => b.events.len(),
-                _ => 0,
-            };
+        if self.biography.is_some() {
+            let n = self.biography_shown().len();
+            let Some(view) = self.biography.as_mut() else { return };
+            view.selected = view.selected.min(n.saturating_sub(1));
             let page = self.grid.rows_visible as usize;
             let last = n.saturating_sub(1);
             view.selected = match key.code {
@@ -2080,7 +2123,14 @@ impl App {
             }
             return;
         }
-        let n = self.view().event_log().len();
+        if key.code == KeyCode::Char('B') {
+            match self.events_filter.range_with(self.cursor_cell()) {
+                Some((start, end)) => self.open_biography_of(start, end),
+                None => self.set_status("B reads the history of a range: give the filter one (f), or `cell`"),
+            }
+            return;
+        }
+        let n = self.events_shown().len();
         let page = self.grid.rows_visible as usize;
         self.events_scroll = match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.events_scroll + 1,
@@ -2122,6 +2172,16 @@ impl App {
                     PromptKind::Goto => self.goto(&input),
                     PromptKind::Granularity => self.set_granularity(&input),
                     PromptKind::Search => self.start_search(&input),
+                    PromptKind::EventFilter => match EventFilter::parse(&input) {
+                        Ok(f) => {
+                            self.events_filter = f;
+                            self.events_scroll = 0;
+                            if let Some(view) = self.biography.as_mut() {
+                                view.selected = usize::MAX;
+                            }
+                        }
+                        Err(e) => self.set_status(e),
+                    },
                 }
             }
             _ => {}
