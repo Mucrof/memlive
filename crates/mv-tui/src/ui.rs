@@ -311,6 +311,13 @@ fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
 
 // ----- the grid ----------------------------------------------------------
 
+/// Draws `symbol` in the foreground of `style`, keeping the background the
+/// cell already has.
+fn keep_bg(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
+    let bg = buf[(x, y)].bg;
+    put(buf, x, y, symbol, style.bg(bg));
+}
+
 fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.set_symbol(symbol).set_style(style);
@@ -455,6 +462,8 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         _ => vec![None; geom.columns as usize],
     };
 
+    let selection = app.selected_range();
+    let hilbert = app.grid.hilbert;
     for (y, srow) in screen_rows(&layout, top, term_rows as u64, dense).into_iter().enumerate() {
         let sy = inner.y + 1 + y as u16;
         let (base, sub) = match layout.line(srow.first) {
@@ -563,6 +572,32 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 put(buf, x, sy, glyph, style);
             }
             above = owners(second.as_ref().unwrap_or(&first));
+        }
+        // The selection (`v`): a bar in the gutter beside each row it
+        // covers, and brackets at its two ends, in the cursor's color. Its
+        // cells keep their look, whose colors, shades and bars all mean
+        // something already. Cells of a Hilbert tile are not in address
+        // order along a row: there the inspector alone tells.
+        if let Some((sel_start, sel_end)) = selection.filter(|_| !hilbert)
+            && let (Some((row_first, _)), Some((row_last, _))) = (first.first(), first.last())
+            && *row_first < sel_end
+            && row_last + geom.bytes_per_cell > sel_start
+        {
+            let mark = Style::new().fg(to_color(CURSOR_RGB, truecolor)).bold();
+            put(buf, inner.x + gutter - 1, sy, "┃", mark);
+            let cell_w = if dense { 1 } else { 2 };
+            for (col, (addr, _)) in first.iter().enumerate() {
+                let x = inner.x + gutter + col as u16 * cell_w;
+                if x + cell_w > inner.right() || dense || cursor == Some(*addr) {
+                    continue;
+                }
+                if *addr == sel_start {
+                    keep_bg(buf, x, sy, "[", mark);
+                }
+                if addr + geom.bytes_per_cell == sel_end {
+                    keep_bg(buf, x + 1, sy, "]", mark);
+                }
+            }
         }
     }
     painter.seen
@@ -783,6 +818,9 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
         lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
         lines.push(kv("", format!("…{cell_end:#x})")));
+        if let Some((start, end)) = app.selected_range().filter(|_| app.hex.is_none()) {
+            lines.extend(selection_lines(app, start, end));
+        }
         if let Some(look) = &seen.cursor {
             lines.extend(look_lines(app, look));
         }
@@ -872,6 +910,31 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
     f.render_widget(Paragraph::new(legend), bottom);
+}
+
+/// The range selected with `v`: where it is, and what it holds.
+fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    let mark = Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold();
+    let mut lines = vec![
+        Line::from(vec![Span::styled(format!("{:<8}", "select"), mark), Span::raw(format!("{start:#x}"))]),
+        kv("", format!("…{end:#x}) {}", format_size(end - start))),
+    ];
+    let mapped: u64 = app.view().overlapping(start, end).map(|v| v.end.min(end) - v.start.max(start)).sum();
+    let pages = app.view().residency().counts(start, end);
+    let mut what = vec![format!("{} mapped", format_size_short(mapped))];
+    if pages.known > 0 {
+        what.push(format!("{} in RAM", format_size_short(pages.resident() * PAGE_SIZE)));
+    }
+    lines.push(kv("", what.join(", ")));
+    let heap = app.view().heap();
+    if heap.since_ns.is_some() {
+        let s = heap.summary(start, end);
+        if s.count > 0 {
+            lines.push(kv("", format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)));
+        }
+    }
+    lines.push(Line::styled("        Z fits it, B, p; v ends it", dim()));
+    lines
 }
 
 /// How the cursor's cell looks on the map, which the cursor hides, and
@@ -2015,6 +2078,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
         key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack"),
+        key("v", "select a range: from the cell where v was pressed to the cursor's; with a selection, Z fits"),
+        key("", "it to the screen, B tells its biography, p finds who points into it; v or Esc ends it"),
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
         key(
             "W",

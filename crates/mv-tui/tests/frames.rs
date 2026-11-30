@@ -436,3 +436,20 @@ fn sites_open_into_their_call_paths() {
     app.handle_key(KeyEvent::from(KeyCode::Esc));
     insta::assert_snapshot!("sites_call_paths", snapshot(&mut app));
 }
+
+#[test]
+fn a_selection_is_marked_beside_its_rows_and_at_its_ends() {
+    let mut app = process();
+    app.color_mode = ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1024;
+    app.jump_to(ARENA + 0x2000);
+    app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    for k in ['l', 'l', 'l', 'j', 'j'] {
+        app.handle_key(KeyEvent::from(KeyCode::Char(k)));
+    }
+    assert_eq!(app.selected_range(), Some((ARENA + 0x2000, ARENA + 0x2000 + 2 * 64 * 1024 + 4 * 1024)));
+    insta::assert_snapshot!("selection", snapshot(&mut app));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert_eq!(app.selected_range(), None, "Esc ends a selection");
+}

@@ -327,6 +327,9 @@ pub struct App {
     pub minimap: bool,
     /// The latest search (`/`), which `n` and `N` move through.
     pub search: Option<Search>,
+    /// Where a range selection (`v`) started: it reaches from this cell to
+    /// the cursor's, both included.
+    pub selection: Option<u64>,
     /// The address range the map shows, as last drawn.
     pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
@@ -476,6 +479,7 @@ impl App {
             leaks: None,
             minimap: false,
             search: None,
+            selection: None,
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
@@ -1078,6 +1082,10 @@ impl App {
     /// `p`: who points at the block under the hex cursor (or its line), or
     /// into the cursor's cell.
     fn who_points_here(&mut self) {
+        if let Some((start, end)) = self.selected_range().filter(|_| self.hex.is_none()) {
+            self.scan_pointers(FindingsKind::WhoPoints { start, end });
+            return;
+        }
         let (start, end) = match (&self.hex, self.grid.cursor) {
             (Some(hex), _) => match self.view().heap().at(hex.cursor) {
                 Some((a, al)) => (a, a + al.size.max(1)),
@@ -1136,6 +1144,10 @@ impl App {
     /// the hex view, of the block under the hex cursor, or of its line of 16
     /// bytes if no block is there.
     fn open_biography(&mut self) {
+        if let Some((start, end)) = self.selected_range().filter(|_| self.hex.is_none()) {
+            self.open_biography_of(start, end);
+            return;
+        }
         let (start, end) = match (&self.hex, self.grid.cursor) {
             (Some(hex), _) => match self.view().heap().at(hex.cursor) {
                 Some((a, al)) => (a, a + al.size.max(1)),
@@ -1484,6 +1496,49 @@ impl App {
     }
 
     /// Zooms so that the mapping under the cursor fills the grid.
+    /// The selected range, `[start, end)`: from the anchor's cell to the
+    /// cursor's, both included, at the current granularity.
+    pub fn selected_range(&self) -> Option<(u64, u64)> {
+        let (anchor, cursor) = (self.selection?, self.grid.cursor?);
+        let geom = self.geometry();
+        let (a, c) = (geom.cell_base(anchor), geom.cell_base(cursor));
+        Some((a.min(c), a.max(c).saturating_add(geom.bytes_per_cell)))
+    }
+
+    /// `v`: starts a selection at the cursor's cell, or ends it.
+    fn toggle_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.set_status("selection ended");
+            return;
+        }
+        let Some(cursor) = self.grid.cursor else { return };
+        self.selection = Some(cursor);
+        self.set_status("selecting: move to the other end; Z fits it, B tells its biography, p who points into it; v or Esc ends it");
+    }
+
+    /// `Z` with a selection: the selection's mapped parts fill the screen.
+    fn fit_selection(&mut self) {
+        let Some((start, end)) = self.selected_range() else { return };
+        let mut parts: Vec<(u64, u64)> =
+            self.view().overlapping(start, end).map(|v| (v.start.max(start), v.end.min(end))).collect();
+        if parts.is_empty() {
+            parts.push((start, end));
+        }
+        let b = self.fit_granularity(&parts);
+        self.set_bytes_per_cell(b, true);
+        // The selection keeps its ends: the anchor at its start, the
+        // cursor at its last cell.
+        let geom = self.geometry();
+        self.selection = Some(start);
+        self.grid.cursor = Some(geom.cell_base(end - 1));
+        let layout = self.layout();
+        if let Some(line) = layout.line_of_addr(geom.cell_base(start)) {
+            self.grid.top_line = line;
+        }
+        self.scroll_to_cursor(&layout);
+        self.set_status(format!("selection {start:#x}…{end:#x} ({}) fits the screen", format_size(end - start)));
+    }
+
     fn fit_vma(&mut self) {
         let Some(vma) = self.grid.cursor.and_then(|c| self.view().vma_at(c)).cloned() else {
             self.set_status("no mapping under the cursor");
@@ -1832,6 +1887,10 @@ impl App {
                 self.events_scroll = 0;
                 self.set_status("events: everything kept");
             }
+            KeyCode::Esc if self.tab == Tab::Map && self.hex.is_none() && self.selection.is_some() => {
+                self.selection = None;
+                self.set_status("selection ended");
+            }
             KeyCode::Esc => self.status = None,
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
@@ -1866,7 +1925,9 @@ impl App {
             KeyCode::Char('-') => self.zoom_out(),
             KeyCode::Backspace => self.zoom_back(),
             KeyCode::Char('0') => self.fit_overview(),
+            KeyCode::Char('Z') if self.selection.is_some() => self.fit_selection(),
             KeyCode::Char('Z') => self.fit_vma(),
+            KeyCode::Char('v') => self.toggle_selection(),
             KeyCode::Char(']') => self.jump_vma(true),
             KeyCode::Char('[') => self.jump_vma(false),
             KeyCode::Char('}') => self.jump_allocation(true),
