@@ -10,3 +10,6 @@ mv-core.workspace = true
 mv-format.workspace = true
 anyhow.workspace = true
 ratatui.workspace = true
+
+[dev-dependencies]
+insta = "1"

@@ -1,0 +1,381 @@
+//! Snapshots of rendered frames: the map in every color mode, with its legend
+//! and the inspector, in 24-bit color and in the 256-color palette, over the
+//! whole address space and zoomed into the heap. The colors are settled; these
+//! snapshots keep them as they are, and show any change to them as a diff to
+//! review.
+//!
+//! A snapshot lists the screen's rows, each followed by the styles of its
+//! cells as runs, once for 24-bit color and once for 256 colors. A style is
+//! named by a hash of what it is (foreground, background, modifiers), so
+//! that a change to one style renames no other. The table of names comes
+//! first.
+//!
+//! After an intended change, `INSTA_UPDATE=always cargo test --release -p
+//! mv-tui --test frames` writes the new snapshots; review them with `git
+//! diff` before committing.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use mv_core::pages::{PageFlags, PageRun, Sharers};
+use mv_core::vma::classify;
+use mv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
+use mv_tui::palette::ColorMode;
+use mv_tui::{App, TargetSummary, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Cell;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::style::{Color, Modifier};
+
+const S: u64 = 1_000_000_000;
+const EXE: u64 = 0x5555_5555_4000;
+const HEAP: u64 = 0x5555_5557_0000;
+const HEAP_END: u64 = 0x5555_5559_1000;
+const ARENA: u64 = 0x7f00_0000_0000;
+const ANON: u64 = 0x7f00_0800_0000;
+const JIT: u64 = 0x7f00_0900_0000;
+const MEMFD: u64 = 0x7f00_0a00_0000;
+const FILE: u64 = 0x7f00_0b00_0000;
+const THREAD_STACK: u64 = 0x7f00_0c00_0000;
+const LIBC: u64 = 0x7f00_1000_0000;
+const STACK: u64 = 0x7ffc_0000_0000;
+const VVAR: u64 = 0x7ffc_1000_0000;
+
+fn at(ts: u64, src: Source, body: Body) -> Event {
+    Event { ts_ns: ts, tid: 4242, src, body }
+}
+
+fn by(ts: u64, tid: u32, body: Body) -> Event {
+    Event { ts_ns: ts, tid, src: Source::Ebpf, body }
+}
+
+fn map(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Event {
+    let perms = Perms::parse(perms).unwrap();
+    let name: Option<Arc<str>> = name.map(Arc::from);
+    let v =
+        Vma { start, end, perms, offset: 0, dev: (8, 1), inode, kind: classify(perms, inode, name.as_deref()), name };
+    at(S, Source::ProcPoll, Body::Map(v))
+}
+
+/// A residency scan of `[start, end)` at `ts`, with the given runs.
+fn scan(ts: u64, start: u64, end: u64, runs: &[(u64, u64, u8)]) -> Event {
+    let runs = runs.iter().map(|&(s, e, f)| PageRun { start: s, end: e, flags: PageFlags(f) }).collect();
+    at(ts, Source::PageScan, Body::PageRuns { start, end, runs })
+}
+
+const P: u8 = PageFlags::PRESENT;
+const F: u8 = PageFlags::FILE;
+const K: u64 = 1024;
+
+/// A process with a bit of everything the map can show: an executable,
+/// the brk heap from before tracing started, a glibc arena with its
+/// reservation, an anonymous mapping half on the zero page, JIT code,
+/// shared memory, a file, a thread stack, libc, the main stack, vvar and
+/// vdso; pages in RAM, swapped out, on the zero page and untouched; recent
+/// writes and accesses; pages shared after a fork; blocks of three sites
+/// and three threads, and memory freed but still in RAM.
+fn process() -> App {
+    let mut app = App::new(TargetSummary {
+        pid: 4242,
+        name: "demo".into(),
+        cmdline: "./demo --level 3".into(),
+        launched: false,
+        residency: "PAGEMAP_SCAN".into(),
+        events: "eBPF".into(),
+        parent: None,
+    });
+    let mut events = vec![
+        map(EXE, EXE + 0x2000, "r--p", 11, Some("/usr/bin/demo")),
+        map(EXE + 0x2000, EXE + 0x5000, "r-xp", 11, Some("/usr/bin/demo")),
+        map(EXE + 0x5000, EXE + 0x7000, "rw-p", 11, Some("/usr/bin/demo")),
+        map(HEAP, HEAP_END, "rw-p", 0, Some("[heap]")),
+        map(ARENA, ARENA + 0x21000, "rw-p", 0, None),
+        map(ARENA + 0x21000, ARENA + (64 << 20), "---p", 0, None),
+        map(ANON, ANON + (1 << 20), "rw-p", 0, None),
+        map(JIT, JIT + 0x10000, "r-xp", 0, None),
+        map(MEMFD, MEMFD + 0x40000, "rw-s", 99, Some("/memfd:pool (deleted)")),
+        map(FILE, FILE + (1 << 20), "r--p", 33, Some("/usr/share/demo/data.bin")),
+        map(THREAD_STACK, THREAD_STACK + (8 << 20) + 0x1000, "rw-p", 0, None),
+        map(LIBC, LIBC + 0x28000, "r--p", 22, Some("/usr/lib/libc.so.6")),
+        map(LIBC + 0x28000, LIBC + 0x1b0000, "r-xp", 22, Some("/usr/lib/libc.so.6")),
+        map(LIBC + 0x1b0000, LIBC + 0x1b4000, "rw-p", 22, Some("/usr/lib/libc.so.6")),
+        map(STACK, STACK + 0x21000, "rw-p", 0, Some("[stack]")),
+        map(VVAR, VVAR + 0x4000, "r--p", 0, Some("[vvar]")),
+        map(VVAR + 0x4000, VVAR + 0x6000, "r-xp", 0, Some("[vdso]")),
+        at(S, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
+        at(S, Source::ProcPoll, Body::ThreadStart { tid: 4243, name: "loader".into() }),
+        at(S, Source::ProcPoll, Body::ThreadStart { tid: 4244, name: "render".into() }),
+        by(S, 4242, Body::ThreadStack { tid: 4243, start: THREAD_STACK, end: THREAD_STACK + (8 << 20), tls: 0 }),
+    ];
+    // Pages: a scan of each mapping, as the residency scanner sends them.
+    let heap_runs = [(HEAP, HEAP + 64 * K, P), (HEAP + 64 * K, HEAP + 96 * K, PageFlags::SWAPPED)];
+    events.extend([
+        scan(2 * S, EXE, EXE + 0x7000, &[(EXE, EXE + 0x7000, P | F)]),
+        scan(2 * S, HEAP, HEAP_END, &heap_runs),
+        scan(2 * S, ARENA, ARENA + 0x21000, &[(ARENA, ARENA + 0x18000, P)]),
+        scan(
+            2 * S,
+            ANON,
+            ANON + (1 << 20),
+            &[(ANON, ANON + 256 * K, P), (ANON + 256 * K, ANON + 768 * K, P | PageFlags::ZERO)],
+        ),
+        scan(2 * S, JIT, JIT + 0x10000, &[(JIT, JIT + 0x8000, P)]),
+        scan(2 * S, MEMFD, MEMFD + 0x40000, &[(MEMFD, MEMFD + 0x20000, P | F)]),
+        scan(2 * S, FILE, FILE + (1 << 20), &[(FILE, FILE + 256 * K, P | F)]),
+        scan(
+            2 * S,
+            THREAD_STACK + (8 << 20) - 0x10000,
+            THREAD_STACK + (8 << 20) + 0x1000,
+            &[(THREAD_STACK + (8 << 20) - 0x10000, THREAD_STACK + (8 << 20) + 0x1000, P)],
+        ),
+        scan(2 * S, LIBC, LIBC + 0x1b4000, &[(LIBC, LIBC + 0x28000, P | F), (LIBC + 0x40000, LIBC + 0x120000, P | F)]),
+        scan(2 * S, STACK, STACK + 0x21000, &[(STACK + 0x1d000, STACK + 0x21000, P)]),
+    ]);
+    // Allocations, traced from 3 s on: the brk heap holds blocks from
+    // before then, unknown until they are freed.
+    let site = |id: u32, name: &str| at(3 * S, Source::Ebpf, Body::StackNames { id, names: vec![name.into()] });
+    events.extend([
+        at(3 * S, Source::Ebpf, Body::HeapTraced { from_start: false }),
+        site(1, "Cache::grow()"),
+        site(2, "Parser::token()"),
+        site(3, "Image::decode()"),
+    ]);
+    let mut t = 3 * S;
+    for k in 0..24u64 {
+        t += S / 4;
+        let (tid, stack) = (4242 + (k % 3) as u32, 1 + (k % 3) as u32);
+        let size = [96, 4000, 640, 3000, 48, 2048][(k % 6) as usize];
+        events.push(by(t, tid, Body::Alloc { addr: ARENA + 0x10 + k * 0x1000, size, stack }));
+        events.push(by(t, tid, Body::Alloc { addr: HEAP + 0x8000 + k * 0x800, size: size.min(0x7f0), stack }));
+    }
+    // A block over several pages.
+    events.push(by(t, 4244, Body::Alloc { addr: ARENA + 0x19010, size: 0x2ff0, stack: 3 }));
+    // Freed blocks of the arena: free memory still in RAM (bloat).
+    for k in [2u64, 5, 9, 14] {
+        t += S / 4;
+        events.push(by(t, 4243, Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None }));
+    }
+    // Recent writes: scans that find soft-dirty pages (one second ago, and
+    // twenty seconds ago), with the same pages in RAM.
+    let d = PageFlags::SOFT_DIRTY;
+    events.extend([
+        scan(10 * S, ARENA, ARENA + 0x21000, &[(ARENA, ARENA + 0x8000, P | d), (ARENA + 0x8000, ARENA + 0x18000, P)]),
+        scan(29 * S, HEAP, HEAP_END, &[(HEAP, HEAP + 16 * K, P | d), (HEAP + 16 * K, HEAP + 64 * K, P), heap_runs[1]]),
+    ]);
+    // Recent accesses: two rounds of idle page tracking over the heap.
+    let accesses = |ts: u64, accessed: Vec<(u64, u64)>| {
+        let body = Body::Accesses { start: HEAP, end: HEAP_END, tracked: vec![(HEAP, HEAP + 64 * K)], accessed };
+        at(ts, Source::PageScan, body)
+    };
+    events
+        .extend([accesses(22 * S, vec![(HEAP + 32 * K, HEAP + 48 * K)]), accesses(29 * S, vec![(HEAP, HEAP + 8 * K)])]);
+    // Sharing after a fork: the executable and libc with many, part of the
+    // arena with one other (the child), the rest private.
+    let sharing = |start: u64, end: u64, runs: Vec<(u64, u64, u8)>| {
+        at(29 * S, Source::PageScan, Body::Sharing { start, end, runs })
+    };
+    events.extend([
+        sharing(EXE, EXE + 0x7000, vec![(EXE, EXE + 0x7000, 40)]),
+        sharing(
+            ARENA,
+            ARENA + 0x21000,
+            vec![(ARENA, ARENA + 0x8000, 2), (ARENA + 0x8000, ARENA + 0x18000, Sharers::PRIVATE)],
+        ),
+        sharing(
+            LIBC,
+            LIBC + 0x1b4000,
+            vec![(LIBC, LIBC + 0x28000, Sharers::SHARED), (LIBC + 0x40000, LIBC + 0x120000, Sharers::MANY)],
+        ),
+    ]);
+    events.push(at(
+        30 * S,
+        Source::ProcPoll,
+        Body::Counters(Counters {
+            rss: 3 << 20,
+            rss_anon: 2 << 20,
+            rss_file: 1 << 20,
+            threads: 3,
+            ..Default::default()
+        }),
+    ));
+    events.sort_by_key(|e| e.ts_ns);
+    app.ingest(Message::Events(events));
+    app
+}
+
+/// Takes a baseline, then allocates and frees some more, for the diff mode.
+fn with_diff(app: &mut App) {
+    app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+    let mut events = Vec::new();
+    for k in 0..6u64 {
+        events.push(by(31 * S + k, 4244, Body::Alloc { addr: ARENA + 0x1c010 + k * 0x400, size: 0x300, stack: 3 }));
+    }
+    for k in [0u64, 3, 7] {
+        events.push(by(31 * S + 10 + k, 4242, Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None }));
+    }
+    app.ingest(Message::Events(events));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+}
+
+fn color(c: Color) -> String {
+    match c {
+        Color::Reset => "-".into(),
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Color::Indexed(i) => format!("i{i}"),
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
+fn style_of(c: &Cell) -> String {
+    let mut s = format!("fg={} bg={}", color(c.fg), color(c.bg));
+    for (m, name) in [
+        (Modifier::BOLD, "bold"),
+        (Modifier::DIM, "dim"),
+        (Modifier::ITALIC, "italic"),
+        (Modifier::UNDERLINED, "underlined"),
+        (Modifier::REVERSED, "reversed"),
+        (Modifier::CROSSED_OUT, "crossed-out"),
+    ] {
+        if c.modifier.contains(m) {
+            s.push(' ');
+            s.push_str(name);
+        }
+    }
+    s
+}
+
+/// A short name for a style that depends only on the style (FNV-1a).
+fn name_of(style: &str) -> String {
+    let h = style.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("{:04x}", h >> 48)
+}
+
+/// One drawn frame: the text of each row, the runs of style names in each
+/// row, and what each name stands for.
+struct Drawn {
+    rows: Vec<String>,
+    runs: Vec<Vec<(String, usize)>>,
+    names: BTreeMap<String, String>,
+}
+
+/// Draws the frame in 24-bit color or in 256 colors.
+fn draw(app: &mut App, truecolor: bool) -> Drawn {
+    app.truecolor = truecolor;
+    let (w, h) = (120, 44);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    let mut names = BTreeMap::new();
+    let (mut rows, mut runs) = (Vec::new(), Vec::new());
+    for y in 0..h {
+        let mut text = String::new();
+        let mut line: Vec<(String, usize)> = Vec::new();
+        for x in 0..w {
+            let cell = &buf[(x, y)];
+            text.push_str(cell.symbol());
+            let style = style_of(cell);
+            let name = name_of(&style);
+            if let Some(other) = names.insert(name.clone(), style.clone()) {
+                assert_eq!(other, style, "two styles hash to the same name: change name_of's seed");
+            }
+            match line.last_mut() {
+                Some((n, count)) if *n == name => *count += 1,
+                _ => line.push((name, 1)),
+            }
+        }
+        rows.push(text.trim_end().to_string());
+        runs.push(line);
+    }
+    Drawn { rows, runs, names }
+}
+
+/// The snapshot of one view in both color depths.
+fn snapshot(app: &mut App) -> String {
+    let Drawn { rows, runs: deep, names: deep_names } = draw(app, true);
+    let Drawn { rows: rows_256, runs: shallow, names: shallow_names } = draw(app, false);
+    assert_eq!(rows, rows_256, "the same text in both color depths");
+    let mut out = String::from("styles, 24-bit:\n");
+    for (n, s) in &deep_names {
+        out.push_str(&format!("  {n} {s}\n"));
+    }
+    out.push_str("styles, 256 colors:\n");
+    for (n, s) in &shallow_names {
+        out.push_str(&format!("  {n} {s}\n"));
+    }
+    let runs = |line: &[(String, usize)]| line.iter().map(|(n, c)| format!("{n}×{c}")).collect::<Vec<_>>().join(" ");
+    for (y, row) in rows.iter().enumerate() {
+        out.push_str(&format!("{y:02}|{row}\n"));
+        out.push_str(&format!("  24  {}\n", runs(&deep[y])));
+        out.push_str(&format!("  256 {}\n", runs(&shallow[y])));
+    }
+    out
+}
+
+fn check(mode: ColorMode, name: &str) {
+    let mut app = process();
+    if mode == ColorMode::Diff {
+        with_diff(&mut app);
+    }
+    app.color_mode = mode;
+    insta::assert_snapshot!(format!("{name}_overview"), snapshot(&mut app));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1024;
+    app.jump_to(HEAP);
+    insta::assert_snapshot!(format!("{name}_heap"), snapshot(&mut app));
+}
+
+#[test]
+fn kind() {
+    check(ColorMode::Kind, "kind");
+}
+
+#[test]
+fn permissions() {
+    check(ColorMode::Perms, "permissions");
+}
+
+#[test]
+fn object() {
+    check(ColorMode::Object, "object");
+}
+
+#[test]
+fn pages() {
+    check(ColorMode::Pages, "pages");
+}
+
+#[test]
+fn writes() {
+    check(ColorMode::Writes, "writes");
+}
+
+#[test]
+fn accesses() {
+    check(ColorMode::Accesses, "accesses");
+}
+
+#[test]
+fn sharing() {
+    check(ColorMode::Sharing, "sharing");
+}
+
+#[test]
+fn site() {
+    check(ColorMode::Site, "site");
+}
+
+#[test]
+fn thread() {
+    check(ColorMode::Thread, "thread");
+}
+
+#[test]
+fn arena() {
+    check(ColorMode::Arena, "arena");
+}
+
+#[test]
+fn diff() {
+    check(ColorMode::Diff, "diff");
+}
