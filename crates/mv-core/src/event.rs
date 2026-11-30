@@ -53,6 +53,17 @@ pub struct VmaUsage {
     pub shared: u64,
 }
 
+/// How the target ended. Both fields are `None` when mviewer attached to a
+/// process that is not its child, because only the parent can collect the
+/// exit status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitInfo {
+    /// Exit code passed to `exit()`, if the process exited normally.
+    pub code: Option<i32>,
+    /// Number of the signal that killed the process, if it was killed.
+    pub signal: Option<i32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
     /// A mapping appeared. Anything already mapped in its range is replaced,
@@ -69,7 +80,7 @@ pub enum Body {
     ThreadExit { tid: u32 },
     ThreadRename { tid: u32, name: Arc<str> },
     /// The target is gone. The model keeps its last state for inspection.
-    Exit { code: Option<i32> },
+    Exit(ExitInfo),
 }
 
 impl Event {

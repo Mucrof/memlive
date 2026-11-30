@@ -1,0 +1,133 @@
+//! Reading one target process from `/proc`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use mv_core::Vma;
+
+use crate::parse::{Status, parse_maps, parse_smaps, parse_status};
+use mv_core::VmaUsage;
+
+/// Static facts about the target, shown in the header and by `doctor`.
+#[derive(Clone, Debug)]
+pub struct TargetInfo {
+    pub pid: u32,
+    /// Main thread name from `/proc/<pid>/status`.
+    pub name: String,
+    /// Full command line, arguments separated by spaces.
+    pub cmdline: String,
+    /// Path of the executable, if readable (needs ptrace-read access).
+    pub exe: Option<PathBuf>,
+}
+
+/// Outcome of reading a process's mapping list.
+pub enum MapsRead {
+    Live(Vec<Vma>),
+    /// The process has exited (or is a zombie, whose address space is gone).
+    Gone,
+}
+
+fn proc_path(pid: u32, file: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/{pid}/{file}"))
+}
+
+/// Explains an I/O error from `/proc/<pid>/...` in terms of what the user
+/// can do about it.
+fn explain(pid: u32, file: &str, err: io::Error) -> anyhow::Error {
+    match err.kind() {
+        io::ErrorKind::NotFound => anyhow!("no process with pid {pid}"),
+        io::ErrorKind::PermissionDenied => anyhow!(
+            "permission denied reading /proc/{pid}/{file}: the process belongs to another user \
+             (run mviewer as that user, or with sudo)"
+        ),
+        _ => anyhow!(err).context(format!("reading /proc/{pid}/{file}")),
+    }
+}
+
+pub fn read_status(pid: u32) -> Result<Status> {
+    let text = fs::read_to_string(proc_path(pid, "status")).map_err(|e| explain(pid, "status", e))?;
+    Ok(parse_status(&text))
+}
+
+/// Checks that `pid` exists, is a process (not a thread of another process)
+/// with a user address space we may read, and collects its static facts.
+pub fn inspect(pid: u32) -> Result<TargetInfo> {
+    let status = read_status(pid)?;
+    if status.tgid != 0 && status.tgid != pid {
+        bail!("{pid} is a thread of process {}; attach to the process instead", status.tgid);
+    }
+    let maps = fs::read_to_string(proc_path(pid, "maps")).map_err(|e| explain(pid, "maps", e))?;
+    if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
+        bail!("{pid} ({}) is a kernel thread and has no user address space", status.name);
+    }
+    let cmdline = fs::read(proc_path(pid, "cmdline"))
+        .map(|raw| {
+            raw.split(|&b| b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let exe = fs::read_link(proc_path(pid, "exe")).ok();
+    Ok(TargetInfo { pid, name: status.name, cmdline, exe })
+}
+
+pub fn read_maps(pid: u32) -> Result<MapsRead> {
+    match fs::read_to_string(proc_path(pid, "maps")) {
+        Ok(text) if text.trim().is_empty() => Ok(MapsRead::Gone),
+        Ok(text) => parse_maps(&text).map(MapsRead::Live),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) => Ok(MapsRead::Gone),
+        Err(e) => Err(explain(pid, "maps", e)),
+    }
+}
+
+pub fn read_smaps(pid: u32) -> Result<Vec<VmaUsage>> {
+    let text = fs::read_to_string(proc_path(pid, "smaps")).map_err(|e| explain(pid, "smaps", e))?;
+    Ok(parse_smaps(&text))
+}
+
+/// Thread ids and names from `/proc/<pid>/task/*/comm`. Threads that exit
+/// while we are listing are skipped silently.
+pub fn read_threads(pid: u32) -> Result<BTreeMap<u32, Arc<str>>> {
+    let dir = fs::read_dir(proc_path(pid, "task")).map_err(|e| explain(pid, "task", e))?;
+    let mut threads = BTreeMap::new();
+    for entry in dir.flatten() {
+        let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
+        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+            threads.insert(tid, Arc::from(comm.trim_end()));
+        }
+    }
+    Ok(threads)
+}
+
+/// Whether the process still exists as something other than a zombie.
+pub fn is_alive(pid: u32) -> bool {
+    match read_status(pid) {
+        Ok(st) => !matches!(st.state, 'Z' | 'X'),
+        Err(_) => false,
+    }
+}
+
+/// Reads the first byte of the first readable mapping with
+/// `process_vm_readv`, to find out whether memory contents are accessible.
+/// That needs ptrace *attach* access, which Yama `ptrace_scope=1` grants only
+/// for descendants (or root), unlike the maps and pagemap files.
+pub fn can_read_memory(pid: u32) -> Result<()> {
+    let MapsRead::Live(vmas) = read_maps(pid)? else { bail!("process is gone") };
+    let vma = vmas
+        .iter()
+        .find(|v| v.perms.read && v.name.as_deref() != Some("[vvar]") && v.name.as_deref() != Some("[vsyscall]"))
+        .context("no readable mapping")?;
+    let mut byte = [0u8; 1];
+    let local = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let remote = libc::iovec { iov_base: vma.start as *mut libc::c_void, iov_len: 1 };
+    // SAFETY: both iovecs describe valid memory of length 1; the remote one
+    // is only interpreted by the kernel in the target's address space.
+    let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    if n == 1 { Ok(()) } else { Err(io::Error::last_os_error().into()) }
+}

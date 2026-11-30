@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use crate::event::{Body, Counters, Event, VmaUsage};
+use crate::event::{Body, Counters, Event, ExitInfo, VmaUsage};
 use crate::vma::Vma;
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
@@ -25,7 +25,7 @@ pub struct Model {
     threads: BTreeMap<u32, ThreadInfo>,
     counters: Counters,
     mapped_bytes: u64,
-    exited: Option<Option<i32>>,
+    exited: Option<ExitInfo>,
     log: VecDeque<Event>,
     last_ts_ns: u64,
     generation: u64,
@@ -69,8 +69,8 @@ impl Model {
                 }
                 true
             }
-            Body::Exit { code } => {
-                self.exited = Some(*code);
+            Body::Exit(info) => {
+                self.exited = Some(*info);
                 true
             }
         };
@@ -173,9 +173,8 @@ impl Model {
         self.mapped_bytes
     }
 
-    /// `Some(exit code)` once the target is gone; the code is unknown when
-    /// attached to a process that is not our child.
-    pub fn exited(&self) -> Option<Option<i32>> {
+    /// `Some` once the target is gone.
+    pub fn exited(&self) -> Option<ExitInfo> {
         self.exited
     }
 
@@ -279,8 +278,8 @@ mod tests {
         assert_eq!(&*m.threads()[&5].name, "b");
         m.apply(ev(Body::ThreadExit { tid: 5 }));
         assert!(m.threads().is_empty());
-        m.apply(ev(Body::Exit { code: Some(3) }));
-        assert_eq!(m.exited(), Some(Some(3)));
+        m.apply(ev(Body::Exit(ExitInfo { code: Some(3), signal: None })));
+        assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
     }
 }

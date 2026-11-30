@@ -7,6 +7,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[workspace.dependencies]
+mv-core = { path = "crates/mv-core" }
+anyhow = "1"
+libc = "0.2"
+
 [package]
 name = "mviewer"
 description = "Live, zoomable memory-layout viewer for Linux processes"
