@@ -253,6 +253,28 @@ impl Model {
         Model { lean: true, ..Model::default() }
     }
 
+    /// A copy of this model's address space alone, as the reconciler keeps
+    /// one (see [`Model::address_space_only`]): for the reconciler of a
+    /// forked child, whose model starts as a copy of its parent's.
+    pub fn address_space(&self) -> Model {
+        Model {
+            vmas: self.vmas.clone(),
+            born: self.born.clone(),
+            tombstones: self.tombstones.clone(),
+            newest_removal_ns: self.newest_removal_ns,
+            displaced: self.displaced.clone(),
+            stacks: self.stacks.clone(),
+            traced: self.traced,
+            calls_traced: self.calls_traced,
+            syncs: self.syncs,
+            mapped_bytes: self.mapped_bytes,
+            threads: self.threads.clone(),
+            last_ts_ns: self.last_ts_ns,
+            lean: true,
+            ..Model::default()
+        }
+    }
+
     /// The model of `child`, a process this one forked at `ts_ns` from
     /// thread `forking_tid`. A forked child starts with a copy of its parent's
     /// memory: the same mappings, pages and heap blocks, each with the stack

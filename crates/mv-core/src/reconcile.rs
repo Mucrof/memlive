@@ -305,6 +305,14 @@ impl Default for Reconciler {
 }
 
 impl Reconciler {
+    /// A reconciler whose copy of the address space starts as `shadow`
+    /// (see `Model::address_space`): a forked child's starts with its
+    /// parent's mappings, which a /proc snapshot must find gone once they
+    /// are, also when the change that removed them was not traced.
+    pub fn with_shadow(shadow: Model) -> Reconciler {
+        Reconciler { shadow, recent: VecDeque::new() }
+    }
+
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
         match event.body {
             Body::VmaSync { vmas, started_ns } => {
@@ -413,6 +421,29 @@ mod reconcile_tests {
         m.apply(sync(20, 19, vec![anon(0x2000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "r--p")]));
         assert_eq!(ranges(&m), vec![(0x2000, 0x3000, "rw-p".into()), (0x8000, 0x9000, "r--p".into())]);
         assert_eq!(m.drift_bytes(), 0x2000, "one page wrongly mapped, one page missing");
+    }
+
+    #[test]
+    fn a_forked_childs_reconciler_finds_inherited_mappings_gone() {
+        // The parent had two mappings; its child inherits both, and one goes
+        // without a traced call (the C library's own munmap, which the
+        // preload agent does not see).
+        let mut parent = Model::default();
+        parent.apply(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))));
+        parent.apply(traced(11, Body::map(anon(0x8000, 0x9000, "rw-p"))));
+        let mut child = parent.inherit(77, 0, 12);
+        let mut rec = Reconciler::with_shadow(child.address_space());
+        let mut out = Vec::new();
+        rec.pass(sync(20, 19, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
+        out.into_iter().for_each(|e| child.apply(e));
+        assert_eq!(ranges(&child), vec![(0x1000, 0x3000, "rw-p".into())]);
+        // An empty shadow would leave it there: the snapshot only lists
+        // what exists.
+        let mut stale = parent.inherit(77, 0, 12);
+        let mut out = Vec::new();
+        Reconciler::default().pass(sync(20, 19, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
+        out.into_iter().for_each(|e| stale.apply(e));
+        assert_eq!(stale.vmas().count(), 2);
     }
 
     #[test]

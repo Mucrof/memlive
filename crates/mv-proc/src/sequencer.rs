@@ -31,18 +31,34 @@ pub fn spawn(
     output: SyncSender<Message>,
     window_ns: u64,
 ) -> (JoinHandle<()>, Arc<SequencerStats>) {
+    spawn_from(input, output, window_ns, Reconciler::default())
+}
+
+/// As [`spawn`], with `reconciler` (one that starts from a forked child's
+/// inherited address space, see `Reconciler::with_shadow`).
+pub fn spawn_from(
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    window_ns: u64,
+    reconciler: Reconciler,
+) -> (JoinHandle<()>, Arc<SequencerStats>) {
     let stats = Arc::new(SequencerStats::default());
     let shared = stats.clone();
     let handle = thread::Builder::new()
         .name("mv-sequencer".into())
-        .spawn(move || run(input, output, window_ns, &shared))
+        .spawn(move || run(input, output, window_ns, reconciler, &shared))
         .expect("spawning the sequencer thread");
     (handle, stats)
 }
 
-fn run(input: Receiver<Message>, output: SyncSender<Message>, window_ns: u64, stats: &SequencerStats) {
+fn run(
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    window_ns: u64,
+    mut reconciler: Reconciler,
+    stats: &SequencerStats,
+) {
     let mut seq = Sequencer::new(window_ns);
-    let mut reconciler = Reconciler::default();
     let mut released = Vec::new();
     let mut out = Vec::new();
     loop {

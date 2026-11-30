@@ -3,10 +3,14 @@
 //! The target's tracer (eBPF as root) and its preload agent's reader watch
 //! the target's children along with it, from the moment each is created.
 //! When one of them sees a child start, it opens the child's stream here,
-//! before it reads the child's first event: a pipeline into a sequencer of
-//! the child's own, which holds the events until the interface follows the
-//! child. The follower then takes the stream and builds the child's other
-//! collectors (polling, residency and the rest) around it. When both the
+//! before it reads the child's first event: a channel that holds the
+//! child's events until the interface follows the child. The follower then
+//! takes the stream and builds the child's collectors around it: the
+//! sequencer, whose reconciler starts from the address space the child
+//! inherited, and polling, residency and the rest. The reconciler compares
+//! /proc snapshots with what it saw happen, and it must know the inherited
+//! mappings to find those that went without a traced call, such as the C
+//! library's own munmaps, which the agent does not see. When both the
 //! tracer and the agent watch a child (a program launched as root), they
 //! share its stream.
 //!
@@ -22,7 +26,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Mutex, MutexGuard};
-use std::thread::JoinHandle;
 
 use mv_core::{Message, Source};
 
@@ -30,14 +33,18 @@ use mv_core::{Message, Source};
 /// besides the target.
 pub const MAX_STREAMS: usize = mv_tui::sessions::MAX_PROCESSES - 1;
 
+/// Messages a child's stream holds before its readers wait: more than a
+/// pipeline stage, since nothing reads it until the interface has followed
+/// the child, a tenth of a second or more after the fork.
+const STREAM_DEPTH: usize = 4 * mv_core::PIPELINE_DEPTH;
+
 /// A child's stream.
 struct Stream {
     /// Where the readers send the child's events; the collectors send
     /// into it too.
     tx: SyncSender<Message>,
-    /// The child's events in time order, and the sequencer that orders
-    /// them, until the child's session takes them.
-    pipeline: Option<(Receiver<Message>, JoinHandle<()>)>,
+    /// The child's events, until the child's session takes them.
+    events: Option<Receiver<Message>>,
     /// A fork, whose model starts as its parent's.
     copy: bool,
     /// Who reports the child: eBPF, the agent, or both.
@@ -48,8 +55,11 @@ struct Stream {
 /// A child's stream as its collectors take it.
 pub struct Feed {
     pub tx: SyncSender<Message>,
-    pub collected: Receiver<Message>,
-    pub sequencer: JoinHandle<()>,
+    /// The child's events as they arrive, for its sequencer.
+    pub events: Receiver<Message>,
+    /// The address space the child starts with (see
+    /// `Model::address_space`), for its reconciler; set by the follower.
+    pub seed: Option<mv_core::Model>,
     /// The child started as a copy of its parent (a fork).
     pub copy: bool,
     /// eBPF traces the child's address space (and the agent, its heap).
@@ -83,10 +93,8 @@ impl Family {
             return None;
         }
         let s = streams.entry(child).or_insert_with(|| {
-            let (tx, unsorted) = mv_core::pipeline();
-            let (sorted_tx, collected) = mv_core::pipeline();
-            let (sequencer, _) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
-            Stream { tx, pipeline: Some((collected, sequencer)), copy, ebpf: false, agent: false }
+            let (tx, events) = std::sync::mpsc::sync_channel(STREAM_DEPTH);
+            Stream { tx, events: Some(events), copy, ebpf: false, agent: false }
         });
         match source {
             Source::Agent => s.agent = true,
@@ -106,8 +114,8 @@ impl Family {
     pub fn take(&self, child: u32) -> Option<Feed> {
         let mut streams = self.streams();
         let s = streams.get_mut(&child)?;
-        let (collected, sequencer) = s.pipeline.take()?;
-        Some(Feed { tx: s.tx.clone(), collected, sequencer, copy: s.copy, ebpf: s.ebpf, agent: s.agent })
+        let events = s.events.take()?;
+        Some(Feed { tx: s.tx.clone(), events, seed: None, copy: s.copy, ebpf: s.ebpf, agent: s.agent })
     }
 
     /// A reader follows children from their fork.
@@ -134,7 +142,7 @@ impl Family {
     /// took are closed, so that no reader waits for room in one.
     pub fn close_all(&self) {
         self.closed.store(true, Ordering::Release);
-        self.streams().retain(|_, s| s.pipeline.is_none());
+        self.streams().retain(|_, s| s.events.is_none());
     }
 }
 

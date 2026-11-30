@@ -933,7 +933,14 @@ impl Collectors {
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
         let (tx, collected, sequencer) = match feed {
-            Some(f) => (f.tx, f.collected, f.sequencer),
+            Some(f) => {
+                // The child's reconciler starts from what it inherited.
+                let (sorted_tx, collected) = mv_core::pipeline();
+                let reconciler = f.seed.map(mv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
+                let window = mv_core::sequencer::DEFAULT_WINDOW_NS;
+                let (sequencer, _) = mv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
+                (f.tx, collected, sequencer)
+            }
             None => {
                 let (tx, unsorted) = mv_core::pipeline();
                 let (sorted_tx, collected) = mv_core::pipeline();
@@ -1342,8 +1349,11 @@ impl mv_tui::Follow for Follower {
         let family = self.family.clone();
         // A child followed from its fork has its events collected already,
         // and starts from its parent's model if it is a copy of it.
-        let feed = family.take(child);
+        let mut feed = family.take(child);
         let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
+        if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
+            f.seed = Some(model.address_space());
+        }
         let start = move || {
             let info = match target::inspect(child) {
                 Ok(info) => info,
