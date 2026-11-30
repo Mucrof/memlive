@@ -197,6 +197,16 @@ impl Page {
         self.blocks.is_empty() && self.incoming.is_none() && self.free.is_empty()
     }
 
+    /// Inserts a block at position `i`. The first block of a page gets a
+    /// list of exactly one: a list grows to four at once otherwise, and in
+    /// a sparse heap (a block every page or two) that was 96 bytes a page.
+    fn insert_block(&mut self, i: usize, addr: u64, al: Allocation) {
+        if self.blocks.capacity() == 0 {
+            self.blocks.reserve_exact(1);
+        }
+        self.blocks.insert(i, (addr, al));
+    }
+
     /// Adds `bytes` of a block of `stack` and `tid` to the summary.
     fn add_bytes(&mut self, bytes: u32, stack: StackId, tid: u32) {
         self.bytes += bytes;
@@ -590,7 +600,7 @@ impl Heap {
             let page = self.pages.entry(p).or_default();
             if p == first {
                 let i = page.blocks.partition_point(|(a, _)| *a < addr);
-                page.blocks.insert(i, (addr, al));
+                page.insert_block(i, addr, al);
             } else {
                 page.incoming = Some(Incoming { start: addr, end, stack: al.stack, tid: al.tid });
             }
@@ -705,7 +715,7 @@ impl Heap {
         if blocked {
             return false;
         }
-        page.blocks.insert(i, (addr, al));
+        page.insert_block(i, addr, al);
         page.add_bytes((end - addr) as u32, al.stack, al.tid);
         page.remove_free((addr - base) as u16, (end - base) as u16);
         self.count += 1;
