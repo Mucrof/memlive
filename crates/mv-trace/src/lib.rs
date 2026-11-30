@@ -472,7 +472,7 @@ fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut Inherite
     let offsets = inherit::offsets(libc, &symbols).map_err(|e| format!("{e:#}"))?;
     let at = |s: &str| symbols.iter().position(|x| *x == s).and_then(|i| offsets[i]);
     let tids = inherit::threads(pid);
-    let mut put = |prog: &str, offset: u64, ret: bool| -> Result<(), String> {
+    let mut put_in = |path: &str, prog: &str, offset: u64, ret: bool| -> Result<(), String> {
         let p: &mut UProbe = ebpf
             .program_mut(prog)
             .ok_or_else(|| format!("{prog} missing from the object"))?
@@ -482,8 +482,9 @@ fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut Inherite
             p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
         }
         let fd = p.fd().map_err(|e| format!("{e}"))?;
-        probes.attach(fd.as_fd(), libc, offset, ret, &tids).map_err(|e| format!("{e:#}"))
+        probes.attach(fd.as_fd(), path, offset, ret, &tids).map_err(|e| format!("{e:#}"))
     };
+    let mut put = |prog: &str, offset: u64, ret: bool| put_in(libc, prog, offset, ret);
     for &(symbol, prog) in ALLOC_FUNCTIONS {
         match at(symbol) {
             Some(offset) if put(prog, offset, false).is_ok() => put("alloc_return", offset, true)?,
@@ -495,6 +496,22 @@ fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut Inherite
         FREE_FUNCTIONS.iter().filter(|&&(symbol, prog)| at(symbol).is_some_and(|o| put(prog, o, false).is_ok()));
     if frees.count() == 0 {
         return Err(format!("cannot probe free in {libc}"));
+    }
+    drop(put);
+    // An allocator linked into the program (see STATIC_ALLOCATORS). Its
+    // children that run other programs are not probed there.
+    let exe = format!("/proc/{pid}/exe");
+    for (_, set) in STATIC_ALLOCATORS {
+        let names: Vec<&str> = set.iter().map(|p| p.0).collect();
+        let Ok(found) = inherit::offsets(&exe, &names) else { continue };
+        for (&(_, prog, ret), offset) in set.iter().zip(found) {
+            if let Some(offset) = offset
+                && put_in(&exe, prog, offset, false).is_ok()
+                && ret
+            {
+                put_in(&exe, "alloc_return", offset, true)?;
+            }
+        }
     }
     // Threads made while the events were opened one by one have only some
     // of them: open them all for those, until no new thread turns up.
