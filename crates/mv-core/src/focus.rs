@@ -15,6 +15,9 @@ pub struct Focus {
     /// Write heat is shown: the residency scanner clears the target's
     /// soft-dirty bits periodically and reports written pages.
     heat: AtomicBool,
+    /// Access heat is shown: the residency scanner marks the pages in view idle
+    /// periodically and reports those used since.
+    access_heat: AtomicBool,
 }
 
 impl Focus {
@@ -35,5 +38,13 @@ impl Focus {
 
     pub fn heat(&self) -> bool {
         self.heat.load(Ordering::Relaxed)
+    }
+
+    pub fn set_access_heat(&self, on: bool) {
+        self.access_heat.store(on, Ordering::Relaxed);
+    }
+
+    pub fn access_heat(&self) -> bool {
+        self.access_heat.load(Ordering::Relaxed)
     }
 }

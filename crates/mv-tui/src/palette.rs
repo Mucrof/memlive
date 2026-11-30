@@ -52,6 +52,11 @@ pub enum ColorMode {
     /// pages are written again, which costs the program a page fault per page
     /// it writes per second.
     Writes,
+    /// How recently each cell was read or written (access heat). While it is
+    /// shown live, mviewer marks the pages in view idle every second and reads
+    /// back which were used since, through the kernel's idle page tracking;
+    /// that needs root.
+    Accesses,
     /// Heap blocks by allocation site (the code that asked for them); other
     /// memory is gray. Needs allocation tracing.
     Site,
@@ -73,7 +78,8 @@ impl ColorMode {
             ColorMode::Perms => ColorMode::Object,
             ColorMode::Object => ColorMode::Pages,
             ColorMode::Pages => ColorMode::Writes,
-            ColorMode::Writes if heap => ColorMode::Site,
+            ColorMode::Writes => ColorMode::Accesses,
+            ColorMode::Accesses if heap => ColorMode::Site,
             ColorMode::Site => ColorMode::Thread,
             ColorMode::Thread => ColorMode::Arena,
             _ => ColorMode::Kind,
@@ -92,6 +98,7 @@ impl ColorMode {
             ColorMode::Object => "backing object",
             ColorMode::Pages => "page state",
             ColorMode::Writes => "recent writes",
+            ColorMode::Accesses => "recent accesses",
             ColorMode::Site => "allocation site",
             ColorMode::Thread => "allocating thread",
             ColorMode::Arena => "arena",
@@ -174,13 +181,19 @@ pub enum Hue {
     /// Diff: as many live bytes as at the baseline.
     Same,
     /// Write heat: how long ago the cell was last seen written.
-    Written(WriteAge),
+    Written(HeatAge),
+    /// Access heat: how long ago the cell was last seen read or written.
+    Accessed(HeatAge),
+    /// Access heat: no page of the cell could be told about (none in RAM,
+    /// or all shared with other processes), nor was one seen used lately.
+    NotTracked,
 }
 
-/// How long ago a cell was last seen written, in the steps the write heat
-/// mode colors. Hues from hot to cold, none of them red (the cursor's).
+/// How long ago a cell was last seen written (or used), in the steps the
+/// heat modes color. Hues from hot to cold, none of them red (the
+/// cursor's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum WriteAge {
+pub enum HeatAge {
     Second,
     TenSeconds,
     Minute,
@@ -188,31 +201,31 @@ pub enum WriteAge {
     Older,
 }
 
-impl WriteAge {
-    pub fn of(written: Option<u64>, now: u64) -> WriteAge {
+impl HeatAge {
+    pub fn of(written: Option<u64>, now: u64) -> HeatAge {
         match written.map(|t| now.saturating_sub(t)) {
-            Some(ns) if ns <= 1_500_000_000 => WriteAge::Second,
-            Some(ns) if ns <= 10_000_000_000 => WriteAge::TenSeconds,
-            Some(ns) if ns <= 60_000_000_000 => WriteAge::Minute,
-            _ => WriteAge::Older,
+            Some(ns) if ns <= 1_500_000_000 => HeatAge::Second,
+            Some(ns) if ns <= 10_000_000_000 => HeatAge::TenSeconds,
+            Some(ns) if ns <= 60_000_000_000 => HeatAge::Minute,
+            _ => HeatAge::Older,
         }
     }
 
     pub fn rgb(self) -> (u8, u8, u8) {
         match self {
-            WriteAge::Second => (255, 150, 40),
-            WriteAge::TenSeconds => (235, 215, 70),
-            WriteAge::Minute => (110, 200, 120),
-            WriteAge::Older => (85, 130, 210),
+            HeatAge::Second => (255, 150, 40),
+            HeatAge::TenSeconds => (235, 215, 70),
+            HeatAge::Minute => (110, 200, 120),
+            HeatAge::Older => (85, 130, 210),
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, verb: &str) -> String {
         match self {
-            WriteAge::Second => "written in the last second",
-            WriteAge::TenSeconds => "written in the last 10 s",
-            WriteAge::Minute => "written in the last minute",
-            WriteAge::Older => "not written in the last minute",
+            HeatAge::Second => format!("{verb} in the last second"),
+            HeatAge::TenSeconds => format!("{verb} in the last 10 s"),
+            HeatAge::Minute => format!("{verb} in the last minute"),
+            HeatAge::Older => format!("not {verb} in the last minute"),
         }
     }
 }
@@ -239,14 +252,15 @@ impl Hue {
             Hue::Grew => (80, 220, 90),
             Hue::Shrank => (240, 140, 40),
             Hue::Same => (90, 125, 200),
-            Hue::Written(age) => age.rgb(),
+            Hue::Written(age) | Hue::Accessed(age) => age.rgb(),
+            Hue::NotTracked => (48, 48, 54),
         }
     }
 
     /// Whether brightness shows residency for this hue. The page states are
     /// residency already, and the grays mean "nothing to color here".
     pub fn shows_residency(&self) -> bool {
-        !matches!(self, Hue::Page(_) | Hue::NoBlock | Hue::SoloOther | Hue::UnknownHeap)
+        !matches!(self, Hue::Page(_) | Hue::NoBlock | Hue::SoloOther | Hue::UnknownHeap | Hue::NotTracked)
     }
 
     /// The color slot of one of the many generated colors (a file, a site,
@@ -781,14 +795,15 @@ mod tests {
     fn write_heat_steps_from_hot_to_cold() {
         let s = 1_000_000_000u64;
         let now = 100 * s;
-        assert_eq!(WriteAge::of(Some(now - s / 2), now), WriteAge::Second);
-        assert_eq!(WriteAge::of(Some(now - 5 * s), now), WriteAge::TenSeconds);
-        assert_eq!(WriteAge::of(Some(now - 30 * s), now), WriteAge::Minute);
-        assert_eq!(WriteAge::of(Some(now - 90 * s), now), WriteAge::Older);
-        assert_eq!(WriteAge::of(None, now), WriteAge::Older);
+        assert_eq!(HeatAge::of(Some(now - s / 2), now), HeatAge::Second);
+        assert_eq!(HeatAge::of(Some(now - 5 * s), now), HeatAge::TenSeconds);
+        assert_eq!(HeatAge::of(Some(now - 30 * s), now), HeatAge::Minute);
+        assert_eq!(HeatAge::of(Some(now - 90 * s), now), HeatAge::Older);
+        assert_eq!(HeatAge::of(None, now), HeatAge::Older);
         assert_eq!(ColorMode::Pages.next(false), ColorMode::Writes);
-        assert_eq!(ColorMode::Writes.next(true), ColorMode::Site);
-        assert_eq!(ColorMode::Writes.next(false), ColorMode::Kind);
+        assert_eq!(ColorMode::Writes.next(false), ColorMode::Accesses);
+        assert_eq!(ColorMode::Accesses.next(true), ColorMode::Site);
+        assert_eq!(ColorMode::Accesses.next(false), ColorMode::Kind);
     }
 
     #[test]

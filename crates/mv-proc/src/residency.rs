@@ -54,7 +54,7 @@ impl SharedMaps {
         }
     }
 
-    fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {
+    pub(crate) fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {
         self.ranges.lock().map(|r| r.clone()).unwrap_or_default()
     }
 }

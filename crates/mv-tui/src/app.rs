@@ -1593,10 +1593,11 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_inner(key);
-        // Write heat costs the program page faults: it is collected only
-        // while it is shown.
+        // Write heat costs the program page faults, access heat costs
+        // mviewer time in the kernel: each is collected only while shown.
         if let Some(focus) = &self.focus {
             focus.set_heat(self.color_mode == ColorMode::Writes);
+            focus.set_access_heat(self.color_mode == ColorMode::Accesses);
         }
     }
 
@@ -1646,6 +1647,11 @@ impl App {
                     self.set_status(
                         "color by recent writes: mviewer clears the program's soft-dirty bits every second, \
                          and its first write to each page after that costs it a page fault",
+                    );
+                } else if self.color_mode == ColorMode::Accesses && self.focus.is_some() {
+                    self.set_status(
+                        "color by recent accesses: every second mviewer marks the pages in view idle and reads \
+                         back which were used (needs root; costs mviewer about 1 µs per page in RAM)",
                     );
                 } else {
                     self.set_status(format!("color by {}", self.color_mode.label()));

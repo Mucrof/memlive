@@ -124,7 +124,9 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         Hue::Grew => "grew".to_string(),
         Hue::Shrank => "shrank".to_string(),
         Hue::Same => "unchanged".to_string(),
-        Hue::Written(age) => age.label().to_string(),
+        Hue::Written(age) => age.label("written"),
+        Hue::Accessed(age) => age.label("accessed"),
+        Hue::NotTracked => "not tracked: not in RAM, or shared".to_string(),
     }
 }
 

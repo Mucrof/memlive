@@ -277,3 +277,36 @@ fn search_finds_blocks_and_n_goes_through_them() {
     assert_eq!(mv_tui::app::Query::parse("tid 77"), Ok(mv_tui::app::Query::Thread(77)));
     assert_eq!(mv_tui::app::Query::parse("1K-2K"), Ok(mv_tui::app::Query::Size { lo: 1024, hi: 2048 }));
 }
+
+/// Access heat: cells are colored by how long ago a page of theirs was found
+/// used, and cells with no page that could be told about say so, instead of
+/// passing for cold ones.
+#[test]
+fn recent_accesses_color_cells_by_age_and_say_what_is_not_tracked() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let base = 0x7f00_0000_0000u64;
+    let round = |s: u64, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
+        let body = Body::Accesses { start: base, end: base + 0x21000, tracked, accessed };
+        Event::new(s * 1_000_000_000, Source::PageScan, body)
+    };
+    app.ingest(Message::Events(vec![
+        round(1, vec![(base, base + 0x10000)], vec![(base + 0x2000, base + 0x3000)]),
+        round(5, vec![(base, base + 0x10000)], vec![(base, base + 0x1000)]),
+    ]));
+    app.color_mode = mv_tui::palette::ColorMode::Accesses;
+    render(&mut app, 160, 40);
+    app.jump_to(base);
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    let screen = render(&mut app, 160, 40);
+    for label in [
+        "color: recent accesses",
+        "accessed in the last second",
+        "accessed in the last 10 s",
+        "not accessed in the last minute",
+        "not tracked: not in RAM, or shared",
+    ] {
+        assert!(screen.contains(label), "{label}");
+    }
+    assert!(screen.contains("looks   ██ accessed in the last second"), "the cursor's cell");
+}

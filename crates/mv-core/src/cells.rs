@@ -34,6 +34,12 @@ pub struct CellSummary {
     /// When a page of the cell was last found written, while write heat
     /// was collected.
     pub written: Option<u64>,
+    /// When a page of the cell was last found read or written, while
+    /// access heat was collected.
+    pub accessed: Option<u64>,
+    /// Whether the latest round of access heat could tell about a page of
+    /// the cell.
+    pub access_tracked: bool,
 }
 
 impl CellSummary {
@@ -117,6 +123,8 @@ pub fn summarize_row(
         if summary.mapped > 0 {
             summary.pages = model.residency().counts(cs, ce);
             summary.written = model.residency().last_written(cs, ce);
+            summary.accessed = model.residency().last_accessed(cs, ce);
+            summary.access_tracked = model.residency().access_tracked(cs, ce) > 0;
             if traced {
                 summary.heap = heap.summary(cs, ce);
                 let owner = vmas[owner_index];

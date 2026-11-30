@@ -32,9 +32,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// Version 2 stores signed timestamp steps and the model of the address space
 /// and its threads; version 3 adds the preload agent's events, heap tracing
 /// from a program's start and the tracer's cost; version 4, heap walks, and
-/// what the model keeps of them. Older files cannot be read: neither their
+/// what the model keeps of them; version 5, the pools and marks programs report
+/// themselves and access heat. Older files cannot be read: neither their
 /// keyframes nor their events decode with the newer model.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

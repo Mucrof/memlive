@@ -22,6 +22,13 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_PAGES: usize = 512;
 pub const CHUNK_BYTES: u64 = PAGE_SIZE * CHUNK_PAGES as u64;
 
+/// `addr` rounded up to a page boundary, or the last page boundary if that
+/// would overflow (the interface's view of the address space ends at
+/// `u64::MAX`).
+pub fn page_ceil(addr: u64) -> u64 {
+    addr.checked_next_multiple_of(PAGE_SIZE).unwrap_or(u64::MAX - (PAGE_SIZE - 1))
+}
+
 /// State of one page, as reported by the kernel's pagemap interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageFlags(pub u8);
@@ -234,13 +241,69 @@ impl Chunk {
     }
 }
 
-/// When the pages of a 2 MiB chunk were last seen written.
+/// When the pages of a 2 MiB chunk were last seen written, or accessed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Written {
-    /// Per page, the time of the latest scan that found it written (0:
-    /// never); always `CHUNK_PAGES` long.
+struct Stamps {
+    /// Per page, the time of the latest scan that found it so (0: never);
+    /// always `CHUNK_PAGES` long.
     at: Box<[u64]>,
     latest: u64,
+}
+
+/// Per page, when it was last found written (or accessed), stored by 2 MiB
+/// chunk and only for chunks with a page found so.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Heat(BTreeMap<u64, Stamps>);
+
+impl Heat {
+    /// Stamps the pages of `[start, end)` (page-aligned) with `ts`, or
+    /// forgets their stamps if `ts` is 0.
+    fn stamp(&mut self, start: u64, end: u64, ts: u64) {
+        if start >= end || (ts == 0 && self.0.is_empty()) {
+            return;
+        }
+        let mut page = start;
+        while page < end {
+            let k = chunk_of(page);
+            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
+            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
+            if ts == 0 {
+                if let Some(w) = self.0.get_mut(&k) {
+                    w.at[from..to].fill(0);
+                    w.latest = w.at.iter().copied().max().unwrap_or(0);
+                    if w.latest == 0 {
+                        self.0.remove(&k);
+                    }
+                }
+            } else {
+                let w = self
+                    .0
+                    .entry(k)
+                    .or_insert_with(|| Stamps { at: vec![0; CHUNK_PAGES].into_boxed_slice(), latest: 0 });
+                w.at[from..to].fill(ts);
+                w.latest = w.latest.max(ts);
+            }
+            page = chunk_end;
+        }
+    }
+
+    /// The latest stamp of a page of `[start, end)`, if any.
+    fn latest(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end || self.0.is_empty() {
+            return None;
+        }
+        let mut latest = 0;
+        for (&k, w) in self.0.range(chunk_of(start)..=chunk_of(end - 1)) {
+            let base = k * CHUNK_BYTES;
+            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
+            latest = latest.max(if s == base && e == base + CHUNK_BYTES {
+                w.latest
+            } else {
+                w.at[page_in_chunk(s)..page_in_chunk(e - 1) + 1].iter().copied().max().unwrap_or(0)
+            });
+        }
+        (latest > 0).then_some(latest)
+    }
 }
 
 /// Residency of the whole address space.
@@ -251,7 +314,14 @@ pub struct Residency {
     /// Write heat: while it is collected, scans report pages written since the
     /// kernel's soft-dirty bits were last cleared, and each such page is
     /// stamped with the scan's time.
-    written: BTreeMap<u64, Written>,
+    written: Heat,
+    /// Access heat: pages found read or written by a round of idle page
+    /// tracking, stamped with the round's time.
+    accessed: Heat,
+    /// The pages the latest round of idle page tracking that covered them
+    /// could tell about: in RAM, mapped by this process alone, and watched
+    /// since the round before. About the others nothing is known.
+    access_tracked: RangeSet,
 }
 
 fn chunk_of(addr: u64) -> u64 {
@@ -308,60 +378,57 @@ impl Residency {
         let end = end.next_multiple_of(PAGE_SIZE);
         self.known.remove(start, end);
         self.zero_range(start, end);
-        self.stamp_written(start, end, 0);
+        self.written.stamp(start, end, 0);
+        self.accessed.stamp(start, end, 0);
+        self.access_tracked.remove(start, end);
     }
 
     /// The pages of `[start, end)` were found written by a scan at `ts`.
     pub fn mark_written(&mut self, start: u64, end: u64, ts: u64) {
-        self.stamp_written(start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE), ts);
-    }
-
-    fn stamp_written(&mut self, start: u64, end: u64, ts: u64) {
-        if start >= end || (ts == 0 && self.written.is_empty()) {
-            return;
-        }
-        let mut page = start;
-        while page < end {
-            let k = chunk_of(page);
-            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
-            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
-            if ts == 0 {
-                if let Some(w) = self.written.get_mut(&k) {
-                    w.at[from..to].fill(0);
-                    w.latest = w.at.iter().copied().max().unwrap_or(0);
-                    if w.latest == 0 {
-                        self.written.remove(&k);
-                    }
-                }
-            } else {
-                let w = self
-                    .written
-                    .entry(k)
-                    .or_insert_with(|| Written { at: vec![0; CHUNK_PAGES].into_boxed_slice(), latest: 0 });
-                w.at[from..to].fill(ts);
-                w.latest = w.latest.max(ts);
-            }
-            page = chunk_end;
-        }
+        self.written.stamp(start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE), ts);
     }
 
     /// When a page of `[start, end)` was last found written, if ever while
     /// write heat was collected.
     pub fn last_written(&self, start: u64, end: u64) -> Option<u64> {
-        if start >= end || self.written.is_empty() {
-            return None;
+        self.written.latest(start, end)
+    }
+
+    /// The result of a round of idle page tracking over `[start, end)`: the
+    /// pages of `tracked` could be told about, and those of `accessed`
+    /// among them were read or written since the round before, which ended
+    /// at `ts`. What earlier rounds said of the rest of the range no longer
+    /// holds, so it is forgotten; the times pages were found accessed are
+    /// kept.
+    pub fn apply_accesses(&mut self, start: u64, end: u64, tracked: &[(u64, u64)], accessed: &[(u64, u64)], ts: u64) {
+        let (start, end) = (start - start % PAGE_SIZE, page_ceil(end));
+        // Runs clipped to the range and widened to whole pages.
+        let pages = |runs: &[(u64, u64)]| -> Vec<(u64, u64)> {
+            runs.iter()
+                .map(|&(s, e)| (s.max(start), e.min(end)))
+                .filter(|(s, e)| s < e)
+                .map(|(s, e)| (s - s % PAGE_SIZE, page_ceil(e)))
+                .collect()
+        };
+        self.access_tracked.remove(start, end);
+        for (s, e) in pages(tracked) {
+            self.access_tracked.insert(s, e);
         }
-        let mut latest = 0;
-        for (&k, w) in self.written.range(chunk_of(start)..=chunk_of(end - 1)) {
-            let base = k * CHUNK_BYTES;
-            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
-            latest = latest.max(if s == base && e == base + CHUNK_BYTES {
-                w.latest
-            } else {
-                w.at[page_in_chunk(s)..page_in_chunk(e - 1) + 1].iter().copied().max().unwrap_or(0)
-            });
+        for (s, e) in pages(accessed) {
+            self.accessed.stamp(s, e, ts);
         }
-        (latest > 0).then_some(latest)
+    }
+
+    /// When a page of `[start, end)` was last found accessed, if ever while
+    /// access heat was collected.
+    pub fn last_accessed(&self, start: u64, end: u64) -> Option<u64> {
+        self.accessed.latest(start, end)
+    }
+
+    /// Bytes of `[start, end)` that the latest round of access heat covering
+    /// them could tell about.
+    pub fn access_tracked(&self, start: u64, end: u64) -> u64 {
+        self.access_tracked.covered(start, end)
     }
 
     /// Sets the flag bytes of `[start, end)` to zero, dropping chunks that
@@ -437,6 +504,12 @@ mod tests {
 
     const P: u64 = PAGE_SIZE;
     const PRESENT: PageFlags = PageFlags(PageFlags::PRESENT);
+
+    #[test]
+    fn page_ceil_does_not_wrap_at_the_top_of_the_address_space() {
+        assert_eq!((page_ceil(0), page_ceil(1), page_ceil(4096)), (0, 4096, 4096));
+        assert_eq!(page_ceil(u64::MAX), u64::MAX - 4095);
+    }
 
     #[test]
     fn range_set_merges_and_splits() {

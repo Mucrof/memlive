@@ -272,6 +272,18 @@ pub enum Body {
         pool: Arc<str>,
         addr: u64,
     },
+    /// A round of idle page tracking over `[start, end)` (access heat), stamped
+    /// when it looked. The pages of `tracked` were watched since the round
+    /// before, and those of `accessed` among them were read or written in that
+    /// time. Nothing is known of the other pages of the range: not in RAM,
+    /// shared with another process (whose accesses would count as well), or not
+    /// watched long enough yet. Both lists are sorted and disjoint.
+    Accesses {
+        start: u64,
+        end: u64,
+        tracked: Vec<(u64, u64)>,
+        accessed: Vec<(u64, u64)>,
+    },
 }
 
 impl Body {

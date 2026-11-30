@@ -9,6 +9,7 @@
 pub mod clock;
 pub mod doctor;
 pub mod heapwalk;
+pub mod idle;
 pub mod launch;
 pub mod memory;
 pub mod pagemap;

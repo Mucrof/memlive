@@ -231,6 +231,19 @@ impl Model {
                 self.apply_scan(ts, *start, *end, runs);
                 false
             }
+            Body::Accesses { start, end, tracked, accessed } => {
+                // Runs are sorted and disjoint: give each mapping its own.
+                let within = |runs: &'_ [(u64, u64)], s: u64, e: u64| {
+                    let first = runs.partition_point(|r| r.1 <= s);
+                    let last = first + runs[first..].partition_point(|r| r.0 < e);
+                    first..last
+                };
+                for (s, e) in self.pieces_born_by(*start, *end, ts) {
+                    let (t, a) = (within(tracked, s, e), within(accessed, s, e));
+                    self.residency.apply_accesses(s, e, &tracked[t], &accessed[a], ts);
+                }
+                false
+            }
             Body::Usage(sample) => {
                 self.usage = sample.iter().map(|u| (u.start, *u)).collect();
                 false
@@ -1241,6 +1254,31 @@ mod tests {
         assert_eq!(r.last_written(0x1000, 0x9000), Some(30), "a cell: its latest write");
         m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x1000 }));
         assert_eq!(m.residency().last_written(0x1000, 0x2000), None);
+    }
+
+    #[test]
+    fn rounds_of_access_heat_stamp_pages_and_say_what_they_could_track() {
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        let round = |ts, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
+            Event::new(ts, Source::PageScan, Body::Accesses { start: 0x1000, end: 0x9000, tracked, accessed })
+        };
+        m.apply(round(20, vec![(0x1000, 0x5000)], vec![(0x2000, 0x3000)]));
+        m.apply(round(30, vec![(0x1000, 0x3000), (0x6000, 0x7000)], vec![(0x1000, 0x2000)]));
+        let r = m.residency();
+        assert_eq!((r.last_accessed(0x1000, 0x2000), r.last_accessed(0x2000, 0x3000)), (Some(30), Some(20)));
+        assert_eq!(r.last_accessed(0x3000, 0x9000), None);
+        // The latest round says which pages it could tell about; what the
+        // first said of 0x3000..0x5000 no longer holds.
+        assert_eq!(r.access_tracked(0x1000, 0x9000), 0x3000);
+        assert_eq!(r.access_tracked(0x3000, 0x6000), 0);
+        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x2000 }));
+        let r = m.residency();
+        assert_eq!((r.last_accessed(0x1000, 0x3000), r.access_tracked(0x1000, 0x3000)), (None, 0));
+        // A mapping made after a round started does not take its findings.
+        m.apply(at(50, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(round(45, vec![(0x1000, 0x3000)], vec![(0x1000, 0x3000)]));
+        assert_eq!(m.residency().last_accessed(0x1000, 0x3000), None);
     }
 
     #[test]

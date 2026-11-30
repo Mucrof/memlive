@@ -101,7 +101,10 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
             while let Ok(request) = wire::read_frame::<ToServer>(&mut reader) {
                 match request {
                     ToServer::Focus { start, end } => focus.set(start, end),
-                    ToServer::Heat(on) => focus.set_heat(on),
+                    ToServer::Heat { writes, accesses } => {
+                        focus.set_heat(writes);
+                        focus.set_access_heat(accesses);
+                    }
                     ToServer::Walk => {
                         if let Some(w) = &walker {
                             let _ = w.try_send(());
@@ -299,14 +302,14 @@ pub fn view(socket: &Path, no_dvr: bool) -> Result<()> {
             }
         })?;
     }
-    // What the interface shows, and whether it shows write heat, go to the
-    // collector when they change.
+    // What the interface shows, and whether it shows write or access heat,
+    // go to the collector when they change.
     let focus = Arc::new(Focus::default());
     let done = Arc::new(AtomicBool::new(false));
     {
         let (focus, client, done) = (focus.clone(), client.clone(), done.clone());
         std::thread::Builder::new().name("mv-view-focus".into()).spawn(move || {
-            let (mut range, mut heat) = (None, false);
+            let (mut range, mut heat) = (None, (false, false));
             while !done.load(Ordering::Relaxed) {
                 let now = focus.get();
                 if now != range
@@ -317,9 +320,9 @@ pub fn view(socket: &Path, no_dvr: bool) -> Result<()> {
                     }
                     range = now;
                 }
-                if focus.heat() != heat {
-                    heat = focus.heat();
-                    if !client.send(&ToServer::Heat(heat)) {
+                if (focus.heat(), focus.access_heat()) != heat {
+                    heat = (focus.heat(), focus.access_heat());
+                    if !client.send(&ToServer::Heat { writes: heat.0, accesses: heat.1 }) {
                         return;
                     }
                 }

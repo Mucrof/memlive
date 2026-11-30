@@ -43,7 +43,8 @@ pub struct Hello {
     pub pointers: bool,
 }
 
-pub const VERSION: u32 = 1;
+/// Version 2 tells access heat apart from write heat.
+pub const VERSION: u32 = 2;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,8 +71,12 @@ pub enum ToServer {
         start: u64,
         end: u64,
     },
-    /// Whether write heat is shown (and must be collected).
-    Heat(bool),
+    /// Whether write heat and access heat are shown (and must be
+    /// collected).
+    Heat {
+        writes: bool,
+        accesses: bool,
+    },
     /// Walk the heap.
     Walk,
     /// A mark the user set, to put into the stream.

@@ -13,7 +13,7 @@ use ratatui::style::Color;
 
 use crate::app::App;
 use crate::heapview::{Solo, site_name};
-use crate::palette::{ColorMode, Family, Hue, InRam, PageState, Shades, WriteAge, kind_from_key, object_key};
+use crate::palette::{ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, kind_from_key, object_key};
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
 /// allocator's memory its share in live blocks ([`FillOf`]).
@@ -233,7 +233,13 @@ impl<'a> Painter<'a> {
                 None => Hue::Anonymous,
             },
             ColorMode::Pages => Hue::Page(PageState::dominant(&cell.pages, mapped_pages)),
-            ColorMode::Writes => Hue::Written(WriteAge::of(cell.written, self.now)),
+            ColorMode::Writes => Hue::Written(HeatAge::of(cell.written, self.now)),
+            // A cell seen used lately says so even if it is not watched any
+            // more; one never seen used is cold only if it was watched.
+            ColorMode::Accesses => match HeatAge::of(cell.accessed, self.now) {
+                HeatAge::Older if !cell.access_tracked => Hue::NotTracked,
+                age => Hue::Accessed(age),
+            },
             ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => self.heap_hue(addr, cell),
         };
         let base = hue.rgb();
