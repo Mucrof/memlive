@@ -94,9 +94,23 @@ fn other_tabs_render() {
             Tab::Mappings => assert!(screen.contains("libc.so.6")),
             Tab::Threads => assert!(screen.contains("4242")),
             Tab::Events => assert!(screen.contains("map")),
-            _ => assert!(screen.contains("zoom")),
+            _ => assert!(screen.contains("Reading the map") && screen.contains("shade")),
         }
     }
+}
+
+/// The help tab is taller than most terminals: it scrolls to its end.
+#[test]
+fn help_scrolls_to_its_end() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    app.tab = Tab::Help;
+    assert!(!render(&mut app, 120, 30).contains("quit (a launched program is terminated)"));
+    app.handle_key(KeyEvent::from(KeyCode::End));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("quit (a launched program is terminated)"), "the last line is reachable");
+    app.handle_key(KeyEvent::from(KeyCode::Home));
+    assert!(render(&mut app, 120, 30).contains("Reading the map"));
 }
 
 #[test]

@@ -77,7 +77,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Stats => draw_stats(f, body, app),
         Tab::Threads => draw_threads(f, body, app),
         Tab::Events => draw_events(f, body, app),
-        Tab::Help => draw_help(f, body),
+        Tab::Help => draw_help(f, body, app),
     }
     app.update_rates();
     draw_header(f, header, app);
@@ -1328,12 +1328,36 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
 }
 
-fn draw_help(f: &mut Frame, area: Rect) {
+/// The help tab: how to read the map first, then the keys. It scrolls, since
+/// it is taller than most terminals.
+fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
     let key = |k: &str, what: &str| {
         Line::from(vec![Span::styled(format!("  {k:<22}"), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
     };
+    let channel = |name: &str, what: &str| {
+        Line::from(vec![
+            Span::styled(format!("    {name:<7}"), Style::new().fg(Color::Cyan)),
+            Span::raw(what.to_string()),
+        ])
+    };
     let text = Text::from(vec![
+        section("Reading the map (the legend under the inspector explains every color on screen)"),
+        Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
+        Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line. A cell says three things:"),
+        channel("color", "what the memory is, by the mode c selects (kind, permissions, file, site, ...)"),
+        channel("shade", "how much of it is in RAM: the color itself = all of it, darker = some, darkest = none."),
+        channel("", "Swapped-out pages and the zero page are not in RAM; the page-state mode tells them apart."),
+        channel("bar", "how much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the allocator's memory, while"),
+        channel("", "allocations are traced: how much of it is in live blocks."),
+        Line::raw("  o turns shades off and on, f bars. Each legend entry shows its color in its three shades;"),
+        Line::raw("  the entry of the cursor's cell is highlighted, and the inspector's 'looks' line spells out"),
+        Line::raw("  what that cell shows (the cursor hides it). ?? marks pages not scanned yet, ╱╱ allocator"),
+        Line::raw("  memory from before tracing started, whose contents are unknown."),
+        Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
+        Line::raw("  gray is memory without a live block. Red is always the cursor."),
+        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in."),
+        Line::raw(""),
         section("Map"),
         key("h j k l / arrows", "move the cursor one cell / row"),
         key("Shift+arrows, H J K L", "move 8 cells / rows"),
@@ -1377,32 +1401,30 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("g <addr>", "go to an address"),
         key("x  Esc", "close the hex view"),
         Line::raw(""),
+        section("Mappings / Threads / Events / Help"),
+        key("j k PgUp PgDn Home End", "move / scroll"),
+        key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
+        key("Enter (Mappings)", "show the selected mapping on the map"),
+        Line::raw(""),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", "switch tabs"),
         key("space", "pause the display (data keeps being collected)"),
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
-        Line::raw(""),
-        section("Mappings / Threads / Events"),
-        key("j k PgUp PgDn Home End", "move / scroll"),
-        key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
-        key("Enter (Mappings)", "show the selected mapping on the map"),
-        Line::raw(""),
-        section("Reading the map (the legend under the inspector lists every color on screen)"),
-        Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
-        Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line."),
-        Line::raw("  Color says what the memory is, by the mode c selects. Its shade says how much of a"),
-        Line::raw("  cell is in RAM, in three steps: all of it, some, none (swapped-out pages and the zero"),
-        Line::raw("  page count as not in RAM; the page-state mode tells them apart). ?? marks pages not"),
-        Line::raw("  scanned yet. Each legend entry shows its color's three shades: all, some, none in RAM."),
-        Line::raw("  A cell's bar shows how much of it is mapped (█ all ▆ ¾ ▄ ½ ▂ less, f turns bars off);"),
-        Line::raw("  in the allocator's memory, while allocations are traced, how much is in live blocks,"),
-        Line::raw("  and ╱╱ marks allocator memory from before tracing started, whose contents are unknown."),
-        Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
-        Line::raw("  gray is memory without a live block. Red is always the cursor."),
-        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in."),
     ]);
-    f.render_widget(Paragraph::new(text).block(table_block(" help ".into())), area);
+    let total = text.lines.len() as u16;
+    let last = total.saturating_sub(area.height.saturating_sub(2));
+    app.help_scroll = app.help_scroll.min(last);
+    let title = if last > 0 {
+        format!(
+            " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll ",
+            app.help_scroll + 1,
+            (app.help_scroll + area.height.saturating_sub(2)).min(total)
+        )
+    } else {
+        " help ".to_string()
+    };
+    f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help_scroll, 0)), area);
 }
 
 // ----- timeline ----------------------------------------------------------

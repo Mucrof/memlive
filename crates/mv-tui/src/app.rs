@@ -269,6 +269,8 @@ pub struct App {
     rate_sample: Option<(Instant, u64)>,
     /// Lines scrolled up from the newest event; 0 follows new events.
     pub events_scroll: usize,
+    /// First line of the help tab shown.
+    pub help_scroll: u16,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
     /// Access to memory contents, if this session has any.
@@ -310,6 +312,7 @@ impl App {
             heap_rate: 0.0,
             rate_sample: None,
             events_scroll: 0,
+            help_scroll: 0,
             hex: None,
             memory: None,
             focus: None,
@@ -1148,7 +1151,8 @@ impl App {
                 Tab::Sites => self.handle_sites_key(key),
                 Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
-                Tab::Stats | Tab::Help => {}
+                Tab::Help => self.handle_help_key(key),
+                Tab::Stats => {}
             },
         }
     }
@@ -1366,6 +1370,20 @@ impl App {
             _ => self.events_scroll,
         }
         .min(n.saturating_sub(1));
+    }
+
+    /// Scrolls the help tab; drawing keeps it within the text.
+    fn handle_help_key(&mut self, key: KeyEvent) {
+        const PAGE: u16 = 10;
+        self.help_scroll = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.help_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.help_scroll.saturating_add(1),
+            KeyCode::PageUp => self.help_scroll.saturating_sub(PAGE),
+            KeyCode::PageDown => self.help_scroll.saturating_add(PAGE),
+            KeyCode::Home => 0,
+            KeyCode::End => u16::MAX,
+            _ => self.help_scroll,
+        };
     }
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {
