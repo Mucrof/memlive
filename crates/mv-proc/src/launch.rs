@@ -7,10 +7,36 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+/// The limit on open files mviewer started with, when
+/// [`raise_open_files_limit`] raised it.
+static STARTING_NOFILE: OnceLock<libc::rlimit> = OnceLock::new();
+
+/// Raises mviewer's soft limit on open files to the hard limit. Each eBPF
+/// tracer holds about a hundred descriptors (its programs, maps and
+/// attachments), and following child processes (`-f`) runs one per
+/// process: under sudo, whose soft limit is 1024, the tenth or so would
+/// fail. The programs mviewer starts get the limit it started with back
+/// (see [`command`]), since some close every descriptor up to the limit
+/// or use `select`, which cannot go beyond 1024.
+pub fn raise_open_files_limit() {
+    // SAFETY: rlimit is plain data, which getrlimit fills.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out-parameter.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur >= lim.rlim_max {
+        return;
+    }
+    let raised = libc::rlimit { rlim_cur: lim.rlim_max, rlim_max: lim.rlim_max };
+    // SAFETY: a valid limit, no higher than the hard one.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+        let _ = STARTING_NOFILE.set(lim);
+    }
+}
 
 /// The command that starts `program` with `args`.
 ///
@@ -21,6 +47,16 @@ use anyhow::{Context, Result, bail};
 pub fn command(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Command> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
+    if let Some(&lim) = STARTING_NOFILE.get() {
+        // SAFETY: setrlimit is async-signal-safe, as code between fork and
+        // exec must be.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                Ok(())
+            });
+        }
+    }
     match output {
         Some(path) => {
             let file = OpenOptions::new()

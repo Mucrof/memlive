@@ -942,6 +942,7 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    launch::raise_open_files_limit();
     remove_stale_rewind_files();
     match cli.command {
         Command::Attach { pid, poll } => {
