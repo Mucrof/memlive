@@ -36,7 +36,7 @@ use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
 use mv_core::{Body, Event, Message, Source};
-use mv_ebpf_common::{AllocRecord, Config, LiveBlock, NoteRecord, Record, kind, role, rss};
+use mv_ebpf_common::{AllocRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss};
 
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
@@ -171,7 +171,7 @@ pub struct Tracer {
     /// not be.
     pub uprobe_cost: Result<calibrate::UprobeCost, String>,
     /// Stops after the reader, which holds its sender.
-    _symbols: Option<Symbols>,
+    _symbols: Symbols,
 }
 
 /// Whether the file at `path` is a C library, by its name.
@@ -502,11 +502,9 @@ impl Tracer {
         let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
         let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
-        let symbols = allocator.is_ok().then(|| Symbols::spawn(pid, tx.clone(), mv_core_clock, Source::Ebpf));
-        let mut translator = Translator::new(current_brk(pid), resolve_fd);
-        if let Some(s) = &symbols {
-            translator = translator.with_symbolizer(s.sender());
-        }
+        // Stacks come with allocations and with changes of the address space.
+        let symbols = Symbols::spawn(pid, tx.clone(), mv_core_clock, Source::Ebpf);
+        let translator = Translator::new(current_brk(pid), resolve_fd).with_symbolizer(symbols.sender());
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
             let body = Body::HeapTraced { from_start: cfg.from_start };
@@ -649,6 +647,13 @@ impl Reader {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     self.calls.allocs += 1;
                     self.translator.translate_alloc(&r, &mut batch);
+                } else if matches!(
+                    kind,
+                    kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE
+                ) && item.len() >= size_of::<MapRecord>()
+                {
+                    let m: MapRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    self.translator.translate_map(&m, &mut batch);
                 } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
                     && item.len() >= size_of::<NoteRecord>()
                 {

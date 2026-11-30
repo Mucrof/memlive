@@ -174,6 +174,28 @@ pub struct Record {
     pub ret: i64,
 }
 
+/// A system call that changed the address space (a [`Record`] of kind
+/// [`kind::MMAP`], [`kind::MUNMAP`], [`kind::MREMAP`], [`kind::MPROTECT`],
+/// [`kind::BRK`] or [`kind::MADVISE`]) with the user call stack of the
+/// thread that made it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MapRecord {
+    pub r: Record,
+    /// The return address at the top of the user stack, when the system
+    /// call instruction is in a function that keeps no frame of its own
+    /// (glibc's `munmap`, `mprotect`, `madvise` and `brk` on x86-64): the
+    /// frame pointer chain then goes from that function straight to its
+    /// caller's caller, and this is the caller. 0 otherwise.
+    pub leaf_ret: u64,
+    /// How many of `frames` are valid.
+    pub nframes: u32,
+    pub _pad: u32,
+    /// Return addresses, innermost first: the first is the instruction
+    /// after the system call, in the function that made it.
+    pub frames: [u64; ALLOC_FRAMES],
+}
+
 /// Index into the `RSS` array map of each of the kernel's per-process
 /// memory counters (`enum mm_counter`), as reported by `kmem:rss_stat`.
 pub mod rss {
@@ -247,13 +269,14 @@ impl Default for Config {
 
 #[cfg(feature = "user")]
 mod user {
-    // SAFETY: both types are `#[repr(C)]`, `Copy`, contain only integers
-    // and have no padding the kernel could leave uninitialised (the explicit
-    // `_pad` field takes the only gap).
+    // SAFETY: these types are `#[repr(C)]`, `Copy`, contain only integers
+    // and have no padding the kernel could leave uninitialised (explicit
+    // `_pad` fields take the gaps).
     unsafe impl aya::Pod for super::Record {}
     unsafe impl aya::Pod for super::Config {}
     unsafe impl aya::Pod for super::AllocRecord {}
     unsafe impl aya::Pod for super::LiveBlock {}
+    unsafe impl aya::Pod for super::MapRecord {}
 }
 
 /// The shared memory between the preload agent (`mv-agent`, loaded into a

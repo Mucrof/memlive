@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::mpsc::Sender;
 
-use mv_core::heap::{NO_STACK, StackId};
+use mv_core::heap::StackId;
 use mv_core::vma::classify;
 use mv_core::{Body, Event, Perms, Source, Vma, VmaKind};
-use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind};
+use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
@@ -73,7 +73,11 @@ pub struct Translator {
     brk: Option<u64>,
     /// Looks up an open file descriptor of the target: `(tgid, fd)`.
     resolve_fd: Box<dyn FnMut(u32, i32) -> Option<FileInfo> + Send>,
-    /// Interned stacks. Ids start at 1 (0 is "no stack").
+    /// Interned stacks. Ids are odd for eBPF and even for the preload agent
+    /// (0 is "no stack"): when both trace one program (launched as root,
+    /// eBPF sees the system calls and the agent the allocations), their
+    /// stacks go to one model and must not share an id. The step of two
+    /// costs a bit per id in a recording.
     stacks: HashMap<Vec<u64>, StackId, BuildHasherDefault<FrameHasher>>,
     next_stack: StackId,
     /// Where new stacks go to be named.
@@ -128,9 +132,10 @@ impl Translator {
     }
 
     /// Marks the events as coming from `source` (the preload agent uses
-    /// the same records for allocations).
+    /// the same records), and numbers its stacks accordingly.
     pub fn with_source(mut self, source: Source) -> Translator {
         self.source = source;
+        self.next_stack = if source == Source::Agent { 2 } else { 1 };
         self
     }
 
@@ -156,7 +161,7 @@ impl Translator {
             return id;
         }
         let id = self.next_stack;
-        self.next_stack += 1;
+        self.next_stack += 2;
         self.stacks.insert(frames.to_vec(), id);
         out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec() }));
         if let Some(tx) = &self.symbolize {
@@ -220,7 +225,30 @@ impl Translator {
         out.push(Event { ts_ns, tid, src: self.source, body });
     }
 
+    /// A change of the address space with its call stack, from the kernel
+    /// side: the stack walked through frame pointers, with the caller of a
+    /// C library function that keeps no frame put back in (see
+    /// [`MapRecord::leaf_ret`]).
+    pub fn translate_map(&mut self, m: &MapRecord, out: &mut Vec<Event>) {
+        let frames = &m.frames[..(m.nframes as usize).min(m.frames.len())];
+        if m.leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&m.leaf_ret) {
+            let mut fixed = Vec::with_capacity(frames.len() + 1);
+            fixed.push(frames[0]);
+            fixed.push(m.leaf_ret);
+            fixed.extend_from_slice(&frames[1..]);
+            self.translate_with_stack(&m.r, &fixed, out);
+        } else {
+            self.translate_with_stack(&m.r, frames, out);
+        }
+    }
+
     pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
+        self.translate_with_stack(r, &[], out);
+    }
+
+    /// A record, and for a change of the address space the call stack of
+    /// the system call that made it (innermost first; empty if unknown).
+    pub fn translate_with_stack(&mut self, r: &Record, frames: &[u64], out: &mut Vec<Event>) {
         let a = r.args;
         // A free of the same block by the same thread, with nothing of
         // that thread between the two: the probe fired twice for one call.
@@ -235,6 +263,9 @@ impl Translator {
             self.last_free.remove(&r.tid);
         }
         let src = self.source;
+        let changes_mappings =
+            matches!(r.kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE);
+        let stack = if changes_mappings { self.intern(frames, r.ts_ns, out) } else { mv_core::heap::NO_STACK };
         let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src, body });
         match r.kind {
             kind::MMAP => {
@@ -272,13 +303,13 @@ impl Translator {
                 if r.flags & FLAG_IN_ALLOCATOR != 0 && anonymous {
                     vma.kind = VmaKind::Malloc;
                 }
-                push(r.ts_ns, Body::map(vma));
+                push(r.ts_ns, Body::Map { vma, stack });
             }
             kind::FREE => {
                 let size = if a[2] != 0 { Some(a[2]) } else { glibc_usable_size(a[1]) };
                 push(r.entry_ns, Body::Free { addr: a[0], size });
             }
-            kind::MUNMAP => push(r.entry_ns, Body::unmap(a[0], page_up(a[1]))),
+            kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]), stack }),
             kind::MREMAP => push(
                 r.ts_ns,
                 Body::Remap {
@@ -287,13 +318,12 @@ impl Translator {
                     new_start: r.ret as u64,
                     new_len: page_up(a[2]),
                     begin_ns: r.entry_ns,
-                    stack: NO_STACK,
+                    stack,
                 },
             ),
-            kind::MPROTECT => push(
-                r.ts_ns,
-                Body::Protect { start: a[0], len: page_up(a[1]), perms: perms(a[2], false), stack: NO_STACK },
-            ),
+            kind::MPROTECT => {
+                push(r.ts_ns, Body::Protect { start: a[0], len: page_up(a[1]), perms: perms(a[2], false), stack })
+            }
             kind::BRK => {
                 let new = r.ret as u64;
                 if let Some(old) = self.brk.replace(new) {
@@ -312,13 +342,13 @@ impl Translator {
                             name: Some(name),
                             kind,
                         };
-                        push(r.ts_ns, Body::map(heap));
+                        push(r.ts_ns, Body::Map { vma: heap, stack });
                     } else if new_end < old_end {
-                        push(r.entry_ns, Body::unmap(new_end, old_end - new_end));
+                        push(r.entry_ns, Body::Unmap { start: new_end, len: old_end - new_end, stack });
                     }
                 }
             }
-            kind::MADVISE => push(r.entry_ns, Body::discard(a[0], page_up(a[1]))),
+            kind::MADVISE => push(r.entry_ns, Body::Discard { start: a[0], len: page_up(a[1]), stack }),
             kind::CLONE3 => {
                 let (flags, stack, size, tls) = (a[0], a[1], a[2], a[3]);
                 if flags & CLONE_VM != 0 && stack != 0 && size != 0 {
@@ -529,5 +559,48 @@ mod tests {
         let exec = run(&mut t, rec(kind::EXEC, 0, 10, [10, 0, comm(b"worker\0\0"), 0, 0, 0], 0));
         let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
         assert_eq!(bodies, vec![Body::unmap(0, u64::MAX), Body::Exec { name: "worker".into() }]);
+    }
+
+    fn map_rec(r: Record, frames: &[u64], leaf_ret: u64) -> MapRecord {
+        let mut m = MapRecord { r, leaf_ret, nframes: frames.len() as u32, ..Default::default() };
+        m.frames[..frames.len()].copy_from_slice(frames);
+        m
+    }
+
+    #[test]
+    fn changes_of_the_address_space_carry_their_call_stack() {
+        let mut t = Translator::new(None, |_, _| None);
+        let mut out = Vec::new();
+        // mmap keeps a frame: the walk has its caller.
+        let m = map_rec(rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000), &[0x7f10, 0x5510], 0);
+        t.translate_map(&m, &mut out);
+        let [Event { body: Body::Stack { id, frames }, .. }, Event { body: Body::Map { stack, .. }, .. }] = &out[..]
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!((id, stack, frames.as_slice()), (&1, &1, &[0x7f10, 0x5510][..]));
+        // munmap keeps none: its caller comes from the top of the stack.
+        out.clear();
+        let u = map_rec(rec(kind::MUNMAP, 3, 4, [0x7000_0000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5590], 0x5520);
+        t.translate_map(&u, &mut out);
+        let Body::Stack { id, frames } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!((id, frames.as_slice()), (&3, &[0x7f20, 0x5520, 0x5590][..]), "odd ids for eBPF");
+        assert_eq!(out[1].body, Body::Unmap { start: 0x7000_0000, len: 4096, stack: 3 });
+        // Unless the walk had it anyway.
+        out.clear();
+        let again = map_rec(rec(kind::MUNMAP, 5, 6, [0x7000_1000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5520], 0x5520);
+        t.translate_map(&again, &mut out);
+        let Body::Stack { frames, .. } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!(frames, &[0x7f20, 0x5520]);
+    }
+
+    #[test]
+    fn the_agent_numbers_its_stacks_apart() {
+        let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent);
+        let mut out = Vec::new();
+        let r = rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000);
+        t.translate_with_stack(&r, &[0x5510], &mut out);
+        let Body::Map { stack, .. } = &out[1].body else { panic!("{out:?}") };
+        assert_eq!((*stack, out[1].src), (2, Source::Agent), "even ids for the agent");
     }
 }

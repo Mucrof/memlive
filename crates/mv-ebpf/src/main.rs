@@ -8,9 +8,11 @@
 //! System calls are traced in two halves. At entry the arguments and the
 //! time are stashed in `STASH`, keyed by thread id. At exit, if the call
 //! succeeded, one record with both times, the arguments and the result is
-//! written to the `EVENTS` ring buffer. The user side stamps removals with
-//! the entry time and creations with the exit time (the effect-timestamp
-//! rule). A failed call produces nothing, so no cancellation is ever needed.
+//! written to the `EVENTS` ring buffer, with the user call stack of the
+//! thread for the calls that change the address space. The user side stamps
+//! removals with the entry time and creations with the exit time (the
+//! effect-timestamp rule). A failed call produces nothing, so no cancellation
+//! is ever needed.
 //!
 //! The uprobe programs (allocations) keep their stack under 64 bytes: from
 //! that size the kernel runs a program on a per-CPU private stack, which a
@@ -32,8 +34,8 @@ use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use mv_ebpf_common::{
-    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, LIVE_FRAMES, LiveBlock, NoteRecord, Record, func, kind, role,
-    rss,
+    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, LIVE_FRAMES, LiveBlock, MapRecord, NoteRecord, Record, func,
+    kind, role, rss,
 };
 
 /// Thread group ids being watched, with their [`role`].
@@ -162,17 +164,76 @@ fn exit(ctx: &TracePointContext, kind: u32) {
     if (-4095..0).contains(&ret) {
         return;
     }
-    let r = Record {
-        kind,
-        tid,
-        tgid,
-        flags: s.flags,
-        entry_ns: s.entry_ns,
-        ts_ns: unsafe { bpf_ktime_get_ns() },
-        args: s.args,
-        ret,
+    let ts_ns = unsafe { bpf_ktime_get_ns() };
+    if matches!(kind, kind::CLONE | kind::CLONE3) {
+        emit(&Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret });
+        return;
+    }
+    // A change of the address space, with the stack of the code that made
+    // it, written in place in the ring.
+    let Some(mut entry) = EVENTS.reserve::<MapRecord>(0) else {
+        count_lost();
+        return;
     };
-    emit(&r);
+    let m = entry.as_mut_ptr();
+    // SAFETY: `m` points to a reserved, writable record in the ring; the
+    // helper writes at most the given number of bytes.
+    unsafe {
+        (*m).r.kind = kind;
+        (*m).r.tid = tid;
+        (*m).r.tgid = tgid;
+        (*m).r.flags = s.flags;
+        (*m).r.entry_ns = s.entry_ns;
+        (*m).r.ts_ns = ts_ns;
+        (*m).r.args = s.args;
+        (*m).r.ret = ret;
+        (*m)._pad = 0;
+        let n =
+            bpf_get_stack(ctx.as_ptr(), (*m).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
+        (*m).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
+        (*m).leaf_ret = if n > 0 { leaf_return((*m).frames[0]) } else { 0 };
+    }
+    entry.submit(wake_flags());
+}
+
+/// The return address at the top of the user stack, if the system call
+/// instruction before `ip` is the body of a function that keeps no frame:
+/// `endbr64; mov $N, %eax; syscall` from its start, which is how glibc's
+/// `munmap`, `mprotect`, `madvise` and `brk` look on x86-64. The frame
+/// pointer still holds the caller's frame then, so the stack walk goes from
+/// that function to its caller's caller, and the caller's return address is
+/// only at the stack pointer. 0 for anything else.
+#[inline(always)]
+fn leaf_return(ip: u64) -> u64 {
+    let Some(cfg) = config() else { return 0 };
+    if cfg.pt_regs_sp == u32::MAX || ip < 11 {
+        return 0;
+    }
+    // SAFETY: reading user memory through the helper, which fails safely.
+    let Ok(code) = (unsafe { bpf_probe_read_user((ip - 11) as *const [u8; 11]) }) else { return 0 };
+    let stub = code[0] == 0xf3
+        && code[1] == 0x0f
+        && code[2] == 0x1e
+        && code[3] == 0xfa
+        && code[4] == 0xb8
+        && code[9] == 0x0f
+        && code[10] == 0x05;
+    if !stub {
+        return 0;
+    }
+    // SAFETY: helpers that return the current task and its saved registers.
+    let regs = unsafe { bpf_task_pt_regs(bpf_get_current_task_btf()) } as *const u8;
+    if regs.is_null() {
+        return 0;
+    }
+    // SAFETY: reading kernel and user memory through the helpers, which
+    // fail safely.
+    let sp: u64 =
+        unsafe { bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_sp as usize) as *const u64) }.unwrap_or(0);
+    if sp == 0 {
+        return 0;
+    }
+    unsafe { bpf_probe_read_user(sp as *const u64) }.unwrap_or(0)
 }
 
 macro_rules! syscall {

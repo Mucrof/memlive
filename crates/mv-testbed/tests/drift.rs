@@ -129,3 +129,101 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     }
     assert_eq!(model.drift_bytes(), 0);
 }
+
+/// As root, every change of the address space comes with the call stack of the
+/// code that made it, and the call site found in it is the program's own
+/// function, not the C library's wrapper of the system call (nor the frame
+/// pointer chain's skip over a wrapper without frame). The storm's workers also
+/// unmap the signal stacks Rust's runtime gave them, as they exit: that is the
+/// runtime's code, and named so.
+#[test]
+fn every_traced_mapping_carries_the_stack_that_made_it() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mv-testbed"))
+        .args(["mmap-storm", "2", "1"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting the testbed");
+    let pid = child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx).expect("starting eBPF tracing");
+    let mut p = Pipeline::new();
+    p.feed(vec![snapshot(pid)], false);
+    let mut quiet = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (quiet_tx, quiet_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if quiet.any(|l| l.is_ok_and(|l| l == "quiet")) {
+            let _ = quiet_tx.send(());
+        }
+    });
+    // The storm's workers start before tracing does. The other threads
+    // are the main one and the short-lived ones it starts and names.
+    let mut brief = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut quiet_since = None;
+    // The names of the last stacks follow within a second of the end.
+    while quiet_since.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(2)) {
+        assert!(Instant::now() < deadline, "the testbed never went quiet");
+        if quiet_since.is_none() && quiet_rx.try_recv().is_ok() {
+            quiet_since = Some(Instant::now());
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Message::Events(batch)) => {
+                for e in &batch {
+                    if let mv_core::Body::ThreadRename { tid, name } | mv_core::Body::ThreadStart { tid, name } =
+                        &e.body
+                        && name.starts_with("brief-")
+                    {
+                        brief.insert(*tid);
+                    }
+                }
+                p.feed(batch, false);
+            }
+            Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
+            Err(_) => p.feed(Vec::new(), false),
+        }
+    }
+    p.feed(Vec::new(), true);
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(tracer);
+    assert!(!brief.is_empty(), "the short-lived threads were not seen");
+    let mut changes = 0;
+    let mut sites = std::collections::BTreeMap::<String, usize>::new();
+    let mut map_sites = std::collections::BTreeMap::<String, usize>::new();
+    for e in p.history.iter().filter(|e| e.src == mv_core::Source::Ebpf) {
+        let changes_mappings = matches!(
+            e.body,
+            mv_core::Body::Map { .. }
+                | mv_core::Body::Unmap { .. }
+                | mv_core::Body::Protect { .. }
+                | mv_core::Body::Remap { .. }
+                | mv_core::Body::Discard { .. }
+        );
+        // A new program's memory goes all at once, with no call.
+        if !changes_mappings || matches!(e.body, mv_core::Body::Unmap { start: 0, len: u64::MAX, .. }) {
+            continue;
+        }
+        changes += 1;
+        let stack = e.body.call_stack().unwrap_or_else(|| panic!("no stack: {e:x?}"));
+        if e.tid == pid || brief.contains(&e.tid) {
+            continue;
+        }
+        let st = p.model.heap().stack(stack).expect("a stack announced before its use");
+        let site = p.model.call_site(stack).and_then(|i| st.names.get(i)).map_or("(none)".into(), |n| n.to_string());
+        if matches!(e.body, mv_core::Body::Map { .. }) {
+            *map_sites.entry(site.clone()).or_default() += 1;
+        }
+        *sites.entry(site).or_default() += 1;
+    }
+    eprintln!("{changes} changes of the address space; the storm's call sites: {sites:?}");
+    assert!(changes > 1000, "only {changes} changes");
+    assert!(
+        !map_sites.is_empty() && map_sites.keys().all(|s| s.starts_with("mv_testbed::")),
+        "the storm's mappings are made by the testbed's own code: {map_sites:?}"
+    );
+}
