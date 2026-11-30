@@ -1545,8 +1545,11 @@ fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                             Span::styled(place, dim()),
                         ])
                     }
-                    mv_core::pointers::Holder::Register { tid, name } => Line::from(vec![
-                        Span::styled(format!("{:>aw$} ", format!("register {name}")), Style::new().fg(Color::White)),
+                    mv_core::pointers::Holder::Register { tid, .. } => Line::from(vec![
+                        Span::styled(
+                            format!("{:>aw$} ", format!("register {}", h.holder.register().unwrap_or("?"))),
+                            Style::new().fg(Color::White),
+                        ),
                         Span::raw(format!("holds {:#x}  ", h.value)),
                         Span::styled(format!("of thread {}", thread_label(app, tid)), dim()),
                     ]),

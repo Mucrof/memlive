@@ -20,6 +20,8 @@ use mv_proc::{
 use mv_tui::history::RecordingInfo;
 use mv_tui::{App, TargetSummary};
 
+mod remote;
+
 #[derive(Parser)]
 #[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
 struct Cli {
@@ -55,6 +57,28 @@ enum Command {
         /// The program and its arguments (put them after `--`).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
+    },
+    /// Collect for a viewer that runs as you, in another process: run this
+    /// with sudo (eBPF and stopping threads need root), then `mviewer view
+    /// SOCKET` as yourself. The interface then has your terminal and
+    /// environment, and keeps its files as you.
+    Serve {
+        /// Process id to watch.
+        pid: u32,
+        /// Where to listen (default: your runtime directory, /run/user/UID).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        #[command(flatten)]
+        poll: PollArgs,
+    },
+    /// Show what `mviewer serve` collects.
+    View {
+        /// The socket `mviewer serve` printed.
+        socket: PathBuf,
+        /// Do not keep the temporary recording that lets you pause and
+        /// rewind.
+        #[arg(long)]
+        no_dvr: bool,
     },
     /// Replay a recording made with --record (or recovered from a crash).
     Replay {
@@ -567,78 +591,150 @@ fn prepare_launch(command: &[OsString], output: Option<&Path>, poll: &PollArgs, 
     Ok(Launch { held, agent, allocator_object, notes })
 }
 
-/// Starts the collectors for `pid`, records the session if asked (or into
-/// a temporary rewind buffer), runs the interface and stops everything when
-/// the user quits. With `launch`, the program is held before it executes:
-/// tracing is set up first, then it is released.
-fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
-    let mut cfg = poll.config()?;
-    // Collectors send into `tx`. The sequencer puts their events into one
-    // timestamp order and sends them on, into the recorder if there is one,
-    // which writes everything and forwards it to the interface's `rx`.
-    let (tx, unsorted) = mv_core::pipeline();
-    let (sorted_tx, collected) = mv_core::pipeline();
-    let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
-    // eBPF first, so that nothing the target does from the first /proc
-    // snapshot on is missed.
-    let (tracer, why_not) = start_tracer(pid, poll, launch.as_ref(), &tx)?;
-    let mut sources = Vec::new();
-    if let Some(t) = &tracer {
-        cfg.interval = RECONCILE_INTERVAL;
-        cfg.always_sync = true;
-        sources.push(match (&t.allocator, poll.alloc) {
-            (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
-            (Ok(_), _) => "eBPF + malloc",
-            (Err(_), _) => "eBPF",
-        });
-    }
-    // Then the agent, and only then is a launched program let go.
-    let mut agent_reader = None;
-    let mut child = ChildGuard(match launch {
-        Some(mut l) => {
-            if let Some(agent) = l.agent.take() {
-                agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
-                sources.push("agent (malloc)");
-            }
-            for note in l.notes.drain(..) {
-                let _ = tx.send(Message::Warning(note));
-            }
-            Some(l.held.release()?)
-        }
-        None => None,
-    });
-    let hz = 1000 / cfg.interval.as_millis().max(1);
-    target.events = match (&tracer, why_not.is_empty()) {
-        (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
-        (None, true) => {
-            format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
-        }
-        (None, false) => format!(
-            "{}polling /proc {hz} Hz ({why_not})",
-            sources.iter().map(|s| format!("{s} + ")).collect::<String>()
-        ),
-    };
-    let focus = Arc::new(Focus::default());
-    let maps = Arc::new(SharedMaps::default());
-    // Residency first: it opens pagemap now, so a permission problem is
-    // reported in the header rather than failing silently later.
-    let residency = if poll.no_pages {
-        target.residency = "off (--no-pages)".into();
-        None
-    } else {
-        match ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps.clone(), focus.clone(), tx.clone()) {
-            Ok(w) => {
-                target.residency = w.method().label().into();
-                cfg.publish_maps = Some(maps);
-                Some(w)
-            }
-            Err(e) => {
-                target.residency = format!("unavailable ({e:#})");
-                None
-            }
-        }
-    };
+/// The collectors of a session, from the program to the sequencer, and
+/// what an interface, in this process or another (`mviewer serve`), may ask
+/// of them.
+struct Collectors {
+    /// Into the sequencer: the collectors' channel, where marks go too.
+    tx: Option<mpsc::SyncSender<Message>>,
+    /// The sequencer's output, in timestamp order, for whoever consumes it.
+    collected: Option<mpsc::Receiver<Message>>,
+    sequencer: std::thread::JoinHandle<()>,
+    /// What the interface shows, for the residency scanner.
+    focus: Arc<Focus>,
+    walker: Option<mv_proc::heapwalk::HeapWalker>,
+    pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
+    residency: Option<ResidencyWatcher>,
+    poller: Option<Poller>,
+    agent_reader: Option<mv_trace::agent::AgentReader>,
+    tracer: Option<mv_trace::Tracer>,
+}
 
+impl Collectors {
+    /// Starts the collectors for `pid`. With `launch`, the program is held
+    /// before it executes: tracing is set up first, then it is released.
+    /// Fills in how events and residency are collected in `target`.
+    fn start(pid: u32, poll: &PollArgs, target: &mut TargetSummary, launch: Option<Launch>) -> Result<Collectors> {
+        let mut cfg = poll.config()?;
+        // Collectors send into `tx`. The sequencer puts their events into
+        // one timestamp order and sends them on to `collected`.
+        let (tx, unsorted) = mv_core::pipeline();
+        let (sorted_tx, collected) = mv_core::pipeline();
+        let (sequencer, _seq_stats) =
+            mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+        // eBPF first, so that nothing the target does from the first /proc
+        // snapshot on is missed.
+        let (tracer, why_not) = start_tracer(pid, poll, launch.as_ref(), &tx)?;
+        let mut sources = Vec::new();
+        if let Some(t) = &tracer {
+            cfg.interval = RECONCILE_INTERVAL;
+            cfg.always_sync = true;
+            sources.push(match (&t.allocator, poll.alloc) {
+                (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
+                (Ok(_), _) => "eBPF + malloc",
+                (Err(_), _) => "eBPF",
+            });
+        }
+        // Then the agent, and only then is a launched program let go.
+        let mut agent_reader = None;
+        let mut child = ChildGuard(match launch {
+            Some(mut l) => {
+                if let Some(agent) = l.agent.take() {
+                    agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
+                    sources.push("agent (malloc)");
+                }
+                for note in l.notes.drain(..) {
+                    let _ = tx.send(Message::Warning(note));
+                }
+                Some(l.held.release()?)
+            }
+            None => None,
+        });
+        let hz = 1000 / cfg.interval.as_millis().max(1);
+        target.events = match (&tracer, why_not.is_empty()) {
+            (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
+            (None, true) => {
+                format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
+            }
+            (None, false) => format!(
+                "{}polling /proc {hz} Hz ({why_not})",
+                sources.iter().map(|s| format!("{s} + ")).collect::<String>()
+            ),
+        };
+        let focus = Arc::new(Focus::default());
+        let maps = Arc::new(SharedMaps::default());
+        // Residency first: it opens pagemap now, so a permission problem is
+        // reported in the header rather than failing silently later.
+        let residency = if poll.no_pages {
+            target.residency = "off (--no-pages)".into();
+            None
+        } else {
+            match ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps.clone(), focus.clone(), tx.clone()) {
+                Ok(w) => {
+                    target.residency = w.method().label().into();
+                    cfg.publish_maps = Some(maps);
+                    Some(w)
+                }
+                Err(e) => {
+                    target.residency = format!("unavailable ({e:#})");
+                    None
+                }
+            }
+        };
+        // The heap walker and pointer scans stop the program's threads with
+        // ptrace, which needs root or a program mviewer started. When
+        // attaching while allocations are traced, the walker walks once
+        // right away, so that the blocks from before tracing are known.
+        // SAFETY: geteuid has no preconditions.
+        let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some();
+        let walker = can_stop.then(|| {
+            let traced = tracer.as_ref().is_some_and(|t| t.allocator.is_ok()) && poll.alloc != Alloc::Off;
+            let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
+            mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
+        });
+        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+        // The poller owns a launched child: it collects the exit status and
+        // terminates the program when dropped.
+        let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());
+        Ok(Collectors {
+            tx: Some(tx),
+            collected: Some(collected),
+            sequencer,
+            focus,
+            walker,
+            pointers,
+            residency,
+            poller: Some(poller),
+            agent_reader,
+            tracer,
+        })
+    }
+
+    fn sender(&self) -> mpsc::SyncSender<Message> {
+        self.tx.clone().expect("present until stopped")
+    }
+
+    /// Stops every collector, which drops the last senders: the sequencer
+    /// releases what it holds and stops, which in turn lets a recorder
+    /// write its index and footer.
+    fn stop(mut self) {
+        self.tx.take();
+        drop(self.walker.take());
+        drop(self.residency.take());
+        drop(self.poller.take());
+        // The program is gone now: the agent's rings are read one last time.
+        drop(self.agent_reader.take());
+        drop(self.tracer.take());
+        let _ = self.sequencer.join();
+    }
+}
+
+/// Runs the interface on the collectors of `pid`, records the session if
+/// asked (or into a temporary rewind buffer), and stops everything when the
+/// user quits.
+fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
+    let mut c = Collectors::start(pid, poll, &mut target, launch)?;
+    let collected = c.collected.take().expect("not taken yet");
     let record_path = match (&poll.record, poll.no_dvr) {
         (Some(path), _) => Some((path.clone(), true)),
         (None, false) => Some((rewind_path(pid), false)),
@@ -646,88 +742,75 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     };
     let mut app = App::new(target.clone())
         .with_clock(monotonic_ns)
-        .with_focus(focus)
+        .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)));
-    let (rx, recorder) = match &record_path {
-        Some((path, kept)) => {
-            let (to_ui, rx) = mv_core::pipeline();
-            // The recording belongs to the user mviewer works for. The
-            // temporary rewind buffer, whose name mviewer chose, may be in a
-            // directory that user can write while mviewer runs as root:
-            // nothing that already exists there is opened. It is capped; a
-            // recording asked for with --record is not.
-            let owner = invoking_user();
-            let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
-            // SAFETY: geteuid has no preconditions.
-            let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
-            let limit = (!*kept).then(|| rewind_limit(path, uid));
-            let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, to_ui, limit)
-                .with_context(|| format!("starting the recording at {}", path.display()))?;
-            let player = Player::new(Reader::open_live(path, recorder.index())?);
-            let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
-            app = app.with_recording(player, info, tx.clone());
-            (rx, Some(recorder))
-        }
-        None => {
-            app = app.with_marks(tx.clone());
-            (collected, None)
-        }
-    };
-
-    // The heap walker: it stops the program's threads with ptrace, which
-    // needs root or a program mviewer started. When attaching while
-    // allocations are traced, it walks once right away, so that the blocks
-    // from before tracing are known.
-    // SAFETY: geteuid has no preconditions.
-    let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some();
-    let walker = can_stop.then(|| {
-        let traced = tracer.as_ref().is_some_and(|t| t.allocator.is_ok()) && poll.alloc != Alloc::Off;
-        let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
-        mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
-    });
-    if let Some(w) = &walker {
+    let (rx, recorder) = start_recording(&target, record_path.as_ref(), collected, &mut app, c.sender())?;
+    if let Some(w) = &c.walker {
         app = app.with_heap_walker(w.requester());
     }
-    // Pointer scans (who points here, leaks) stop and read the program
-    // like the walker.
-    if can_stop {
-        app = app.with_pointer_scanner(Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+    if let Some(p) = &c.pointers {
+        app = app.with_pointer_scanner(p.clone());
     }
-    // The poller owns a launched child: it collects the exit status and
-    // terminates the program when dropped.
-    let poller = Poller::spawn(pid, cfg, child.0.take(), tx);
     let result = mv_tui::run(app, rx);
-    // Stopping the collectors drops the last senders, which lets the
-    // recorder write its index and footer.
-    drop(walker);
-    drop(residency);
-    drop(poller);
-    // The program is gone now: the agent's rings are read one last time.
-    drop(agent_reader);
-    drop(tracer);
-    // With every collector gone, the sequencer releases what it holds and
-    // stops, which in turn lets the recorder finish.
-    let _ = sequencer.join();
-    if let (Some(recorder), Some((path, kept))) = (recorder, record_path) {
-        let stats = recorder.stats();
-        let finished = recorder.finish();
-        if kept {
-            let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
-            let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
-            match &finished {
-                Ok(()) => eprintln!(
-                    "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
-                    mv_core::units::format_size(bytes),
-                    path.display(),
-                    path.display()
-                ),
-                Err(e) => eprintln!("the recording at {} is incomplete: {e:#}", path.display()),
-            }
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
+    c.stop();
+    finish_recording(recorder, record_path);
     result
+}
+
+/// Records the stream `collected` into `record`, `(path, kept)`, if any,
+/// and gives the interface what it needs to move through time and set
+/// marks. Returns what the interface reads, and the recorder.
+fn start_recording(
+    target: &TargetSummary,
+    record: Option<&(PathBuf, bool)>,
+    collected: mpsc::Receiver<Message>,
+    app: &mut App,
+    marks: mpsc::SyncSender<Message>,
+) -> Result<(mpsc::Receiver<Message>, Option<Recorder>)> {
+    let Some((path, kept)) = record else {
+        *app = std::mem::replace(app, App::new(target.clone())).with_marks(marks);
+        return Ok((collected, None));
+    };
+    let (to_ui, rx) = mv_core::pipeline();
+    // The recording belongs to the user mviewer works for. The temporary
+    // rewind buffer, whose name mviewer chose, may be in a directory that
+    // user can write while mviewer runs as root: nothing that already
+    // exists there is opened. It is capped; a recording asked for with
+    // --record is not.
+    let owner = invoking_user();
+    let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
+    // SAFETY: geteuid has no preconditions.
+    let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
+    let limit = (!*kept).then(|| rewind_limit(path, uid));
+    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit)
+        .with_context(|| format!("starting the recording at {}", path.display()))?;
+    let player = Player::new(Reader::open_live(path, recorder.index())?);
+    let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
+    *app = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
+    Ok((rx, Some(recorder)))
+}
+
+/// Finishes a recording once the stream has ended: says where a kept one
+/// is, and deletes a temporary rewind buffer.
+fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>) {
+    let (Some(recorder), Some((path, kept))) = (recorder, record) else { return };
+    let stats = recorder.stats();
+    let finished = recorder.finish();
+    if kept {
+        let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
+        match &finished {
+            Ok(()) => eprintln!(
+                "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
+                mv_core::units::format_size(bytes),
+                path.display(),
+                path.display()
+            ),
+            Err(e) => eprintln!("the recording at {} is incomplete: {e:#}", path.display()),
+        }
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 fn replay(file: &Path) -> Result<()> {
@@ -851,6 +934,15 @@ fn main() -> Result<()> {
             };
             watch(pid, &poll, target, Some(held))
         }
+        Command::Serve { pid, socket, poll } => {
+            poll.config()?;
+            if poll.record.is_some() {
+                bail!("--record belongs to `mviewer view`, which records what it shows");
+            }
+            let info = target::inspect(pid)?;
+            remote::serve(pid, &poll, summary(&info, false), socket)
+        }
+        Command::View { socket, no_dvr } => remote::view(&socket, no_dvr),
         Command::Replay { file } => replay(&file),
         Command::Export { file, format, at, output } => export(&file, format, at, output),
         Command::Doctor { pid } => {

@@ -4,24 +4,42 @@
 //! read its memory and its threads' registers), so `mv-proc` implements them
 //! and the interface asks through [`PointerScanner`].
 
+use serde::{Deserialize, Serialize};
+
+/// The general registers of x86-64, in the order threads' registers are
+/// given in.
+pub const REGISTER_NAMES: [&str; 16] =
+    ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
 /// Where a pointer was found.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Holder {
     /// In memory, at this address.
     Memory(u64),
-    /// In a register of a stopped thread.
-    Register { tid: u32, name: &'static str },
+    /// In a register of a stopped thread, by its index in
+    /// [`REGISTER_NAMES`].
+    Register { tid: u32, reg: u8 },
+}
+
+impl Holder {
+    /// The register's name, for a register.
+    pub fn register(&self) -> Option<&'static str> {
+        match self {
+            Holder::Register { reg, .. } => REGISTER_NAMES.get(*reg as usize).copied(),
+            Holder::Memory(_) => None,
+        }
+    }
 }
 
 /// A word that points into the range asked about.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PointerHit {
     pub holder: Holder,
     pub value: u64,
 }
 
 /// The result of a leak scan.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reachability {
     /// The blocks nothing reachable points at, `[start, end)`, in address
     /// order: leaked, unless the program hides its pointers (in files,

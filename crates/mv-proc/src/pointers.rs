@@ -17,7 +17,7 @@ use mv_core::pointers::{Holder, PointerHit, PointerScanner, Reachability, block_
 use mv_core::vma::Vma;
 
 use crate::ProcessMemory;
-use crate::stop::{REGISTER_NAMES, Stopped, StoppedThread};
+use crate::stop::{Stopped, StoppedThread};
 
 /// Memory is read in pieces of this size.
 const PIECE: usize = 1 << 20;
@@ -115,10 +115,7 @@ impl PointerScanner for ProcessPointers {
         for t in stopped.threads() {
             for (i, &r) in t.regs.iter().enumerate() {
                 if (start..end).contains(&r) {
-                    hits.push(PointerHit {
-                        holder: Holder::Register { tid: t.tid, name: REGISTER_NAMES[i] },
-                        value: r,
-                    });
+                    hits.push(PointerHit { holder: Holder::Register { tid: t.tid, reg: i as u8 }, value: r });
                 }
             }
         }

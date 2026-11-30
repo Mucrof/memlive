@@ -1,0 +1,427 @@
+//! Collecting and viewing in two processes: `sudo mviewer serve PID` runs the
+//! collectors, with the privileges eBPF and ptrace need, and serves their
+//! stream on a Unix socket that belongs to the user who ran sudo; `mviewer view
+//! SOCKET` runs the interface as that user. The interface then has the user's
+//! terminal settings and environment, and writes its rewind buffer as the user,
+//! in the user's runtime directory.
+//!
+//! The protocol is `mv_format::wire`. The viewer asks the collector for
+//! what only the collector can do: scan the range on screen most often,
+//! collect write heat, walk the heap, read memory for the hex view, scan
+//! for pointers, and put the user's marks into the stream.
+
+use std::collections::HashMap;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use mv_core::Message;
+use mv_core::focus::Focus;
+use mv_core::memory::MemoryReader;
+use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mv_format::wire::{self, Hello, Reply, ToServer, ToViewer};
+use mv_tui::{App, TargetSummary};
+
+use super::{
+    Collectors, PollArgs, ProcessMemory, finish_recording, invoking_user, monotonic_ns, rewind_dir, rewind_path,
+    start_recording,
+};
+
+/// Where `serve` listens unless told otherwise: the runtime directory of
+/// the user mviewer works for, which only that user can enter.
+pub fn default_socket(pid: u32) -> PathBuf {
+    rewind_dir().join(format!("mviewer-{pid}.sock"))
+}
+
+/// Writes frames to the other end; shared by the threads that send.
+type Writer = Arc<Mutex<UnixStream>>;
+
+fn send(writer: &Writer, frame: &ToViewer) -> bool {
+    writer.lock().map(|mut w| wire::write_frame(&mut *w, frame).is_ok()).unwrap_or(false)
+}
+
+fn request(writer: &Writer, frame: &ToServer) -> bool {
+    writer.lock().map(|mut w| wire::write_frame(&mut *w, frame).is_ok()).unwrap_or(false)
+}
+
+/// `mviewer serve`: waits for one viewer on `socket`, then collects for it
+/// until it goes away.
+pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Option<PathBuf>) -> Result<()> {
+    let path = socket.unwrap_or_else(|| default_socket(pid));
+    // A socket left by an earlier `serve` is replaced; nothing else is.
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if !m.file_type().is_socket() {
+            bail!("{} exists and is not a socket", path.display());
+        }
+        std::fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+    // Only the user mviewer works for (and root) may connect: the socket is
+    // theirs, and readable and writable by them alone.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    if let Some((uid, gid)) = invoking_user() {
+        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
+    }
+    eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
+    let (stream, _) = listener.accept().context("waiting for a viewer")?;
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+
+    let mut c = Collectors::start(pid, poll, &mut target, None)?;
+    let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let hello = Hello {
+        version: wire::VERSION,
+        pid,
+        name: target.name.clone(),
+        cmdline: target.cmdline.clone(),
+        launched: target.launched,
+        residency: target.residency.clone(),
+        events: target.events.clone(),
+        monotonic_ns: monotonic_ns(),
+        memory: true,
+        walker: c.walker.is_some(),
+        pointers: c.pointers.is_some(),
+    };
+    if !send(&writer, &ToViewer::Hello(hello)) {
+        c.stop();
+        bail!("the viewer went away");
+    }
+    let gone = Arc::new(AtomicBool::new(false));
+    let requests = {
+        let (writer, gone, focus, tx) = (writer.clone(), gone.clone(), c.focus.clone(), c.sender());
+        let walker = c.walker.as_ref().map(|w| w.requester());
+        let pointers = c.pointers.clone();
+        let mut reader = stream.try_clone()?;
+        std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
+            let memory = ProcessMemory::new(pid);
+            while let Ok(request) = wire::read_frame::<ToServer>(&mut reader) {
+                match request {
+                    ToServer::Focus { start, end } => focus.set(start, end),
+                    ToServer::Heat(on) => focus.set_heat(on),
+                    ToServer::Walk => {
+                        if let Some(w) = &walker {
+                            let _ = w.try_send(());
+                        }
+                    }
+                    ToServer::Mark(e) => {
+                        let _ = tx.try_send(Message::Events(vec![e]));
+                    }
+                    ToServer::Read { id, addr, len } => {
+                        let mut buf = vec![0u8; len.min(1 << 20) as usize];
+                        let read = memory.read(addr, &mut buf).map(|n| {
+                            buf.truncate(n);
+                            buf
+                        });
+                        send(&writer, &ToViewer::Reply { id, reply: Reply::Memory(read) });
+                    }
+                    // Scans take a while: in threads of their own, so that
+                    // focus and reads go on meanwhile.
+                    ToServer::WhoPoints { id, start, end, limit } => {
+                        let (writer, pointers) = (writer.clone(), pointers.clone());
+                        std::thread::spawn(move || {
+                            let hits = match &pointers {
+                                Some(p) => p.who_points(start, end, limit as usize),
+                                None => Err("this collector cannot stop the program".into()),
+                            };
+                            send(&writer, &ToViewer::Reply { id, reply: Reply::Pointers(hits) });
+                        });
+                    }
+                    ToServer::Reach { id, blocks } => {
+                        let (writer, pointers) = (writer.clone(), pointers.clone());
+                        std::thread::spawn(move || {
+                            let reach = match &pointers {
+                                Some(p) => p.reachability(&blocks),
+                                None => Err("this collector cannot stop the program".into()),
+                            };
+                            send(&writer, &ToViewer::Reply { id, reply: Reply::Reach(reach) });
+                        });
+                    }
+                }
+            }
+            gone.store(true, Ordering::Relaxed);
+        })?
+    };
+    // The stream, until the viewer goes away.
+    let collected = c.collected.take().expect("not taken yet");
+    while !gone.load(Ordering::Relaxed) {
+        let frame = match collected.recv_timeout(Duration::from_millis(200)) {
+            Ok(Message::Events(e)) => ToViewer::Events(e),
+            Ok(Message::Warning(w)) => ToViewer::Warning(w),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if !send(&writer, &frame) {
+            break;
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = requests.join();
+    drop(collected);
+    c.stop();
+    eprintln!("the viewer went away; collection stopped");
+    Ok(())
+}
+
+/// The viewer's end of the connection: sends requests and hands each
+/// reply to the caller waiting for it.
+struct Client {
+    writer: Writer,
+    next: AtomicU64,
+    waiting: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+}
+
+impl Client {
+    fn send(&self, r: &ToServer) -> bool {
+        request(&self.writer, r)
+    }
+
+    /// Sends the request `make(id)` and waits for its reply.
+    fn call(&self, make: impl FnOnce(u64) -> ToServer, timeout: Duration) -> Result<Reply, String> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut w) = self.waiting.lock() {
+            w.insert(id, tx);
+        }
+        let forget = || {
+            if let Ok(mut w) = self.waiting.lock() {
+                w.remove(&id);
+            }
+        };
+        if !self.send(&make(id)) {
+            forget();
+            return Err("the collector is gone".into());
+        }
+        rx.recv_timeout(timeout).map_err(|_| {
+            forget();
+            "the collector did not answer in time".to_string()
+        })
+    }
+
+    fn deliver(&self, id: u64, reply: Reply) {
+        if let Some(tx) = self.waiting.lock().ok().and_then(|mut w| w.remove(&id)) {
+            let _ = tx.send(reply);
+        }
+    }
+}
+
+/// The hex view's memory, read by the collector.
+struct RemoteMemory(Arc<Client>);
+
+impl MemoryReader for RemoteMemory {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let len = buf.len() as u32;
+        match self.0.call(|id| ToServer::Read { id, addr, len }, Duration::from_secs(2))? {
+            Reply::Memory(Ok(bytes)) => {
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            Reply::Memory(Err(e)) => Err(e),
+            _ => Err("an unexpected answer from the collector".into()),
+        }
+    }
+}
+
+/// Pointer scans, done by the collector.
+struct RemotePointers(Arc<Client>);
+
+/// Scans stop the program and read all of its memory: give them time.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
+
+impl PointerScanner for RemotePointers {
+    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String> {
+        let limit = limit as u32;
+        match self.0.call(|id| ToServer::WhoPoints { id, start, end, limit }, SCAN_TIMEOUT)? {
+            Reply::Pointers(r) => r,
+            _ => Err("an unexpected answer from the collector".into()),
+        }
+    }
+
+    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
+        let blocks = blocks.to_vec();
+        match self.0.call(|id| ToServer::Reach { id, blocks }, SCAN_TIMEOUT)? {
+            Reply::Reach(r) => r,
+            _ => Err("an unexpected answer from the collector".into()),
+        }
+    }
+}
+
+/// `mviewer view`: shows what a collector serves on `socket`.
+pub fn view(socket: &Path, no_dvr: bool) -> Result<()> {
+    let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
+    let mut reader = stream.try_clone()?;
+    let hello = match wire::read_frame::<ToViewer>(&mut reader).context("reading the collector's greeting")? {
+        ToViewer::Hello(h) => h,
+        _ => bail!("the collector did not greet first"),
+    };
+    if hello.version != wire::VERSION {
+        bail!("the collector speaks protocol version {}, this viewer {}", hello.version, wire::VERSION);
+    }
+    // The present is the collector's: on another machine (a socket
+    // forwarded over SSH), its clock differs from ours by this much.
+    let offset = hello.monotonic_ns as i128 - monotonic_ns() as i128;
+    let clock = move || (monotonic_ns() as i128 + offset).max(0) as u64;
+    let target = TargetSummary {
+        pid: hello.pid,
+        name: hello.name.clone(),
+        cmdline: hello.cmdline.clone(),
+        launched: hello.launched,
+        residency: hello.residency.clone(),
+        events: format!("{} · served", hello.events),
+    };
+    let client = Arc::new(Client {
+        writer: Arc::new(Mutex::new(stream.try_clone()?)),
+        next: AtomicU64::new(1),
+        waiting: Mutex::new(HashMap::new()),
+    });
+    // What arrives: the stream for the interface, replies for their callers.
+    let (in_tx, collected) = mv_core::pipeline();
+    {
+        let client = client.clone();
+        std::thread::Builder::new().name("mv-view-reader".into()).spawn(move || {
+            while let Ok(frame) = wire::read_frame::<ToViewer>(&mut reader) {
+                let sent = match frame {
+                    ToViewer::Events(e) => in_tx.send(Message::Events(e)).is_ok(),
+                    ToViewer::Warning(w) => in_tx.send(Message::Warning(w)).is_ok(),
+                    ToViewer::Reply { id, reply } => {
+                        client.deliver(id, reply);
+                        true
+                    }
+                    ToViewer::Hello(_) => true,
+                };
+                if !sent {
+                    break;
+                }
+            }
+        })?;
+    }
+    // What the interface shows, and whether it shows write heat, go to the
+    // collector when they change.
+    let focus = Arc::new(Focus::default());
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let (focus, client, done) = (focus.clone(), client.clone(), done.clone());
+        std::thread::Builder::new().name("mv-view-focus".into()).spawn(move || {
+            let (mut range, mut heat) = (None, false);
+            while !done.load(Ordering::Relaxed) {
+                let now = focus.get();
+                if now != range
+                    && let Some((start, end)) = now
+                {
+                    if !client.send(&ToServer::Focus { start, end }) {
+                        return;
+                    }
+                    range = now;
+                }
+                if focus.heat() != heat {
+                    heat = focus.heat();
+                    if !client.send(&ToServer::Heat(heat)) {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })?;
+    }
+    // Marks go into the collector's stream, and come back in it.
+    let (marks_tx, marks_rx) = mv_core::pipeline();
+    {
+        let client = client.clone();
+        std::thread::spawn(move || {
+            for m in marks_rx {
+                if let Message::Events(events) = m {
+                    for e in events {
+                        client.send(&ToServer::Mark(e));
+                    }
+                }
+            }
+        });
+    }
+    let mut app = App::new(target.clone()).with_clock(clock).with_focus(focus);
+    if hello.memory {
+        app = app.with_memory(Box::new(RemoteMemory(client.clone())));
+    }
+    let record = (!no_dvr).then(|| (rewind_path(hello.pid), false));
+    let (rx, recorder) = start_recording(&target, record.as_ref(), collected, &mut app, marks_tx)?;
+    if hello.walker {
+        let (walk_tx, walk_rx) = mpsc::sync_channel::<()>(1);
+        let client = client.clone();
+        std::thread::spawn(move || {
+            for () in walk_rx {
+                client.send(&ToServer::Walk);
+            }
+        });
+        app = app.with_heap_walker(walk_tx);
+    }
+    if hello.pointers {
+        app = app.with_pointer_scanner(Arc::new(RemotePointers(client.clone())));
+    }
+    let result = mv_tui::run(app, rx);
+    done.store(true, Ordering::Relaxed);
+    // Closing the connection ends the reader, and with it the stream the
+    // recorder reads: it finishes the file.
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    finish_recording(recorder, record);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// `serve` against a child of the test (which may read its memory
+    /// without root), with a viewer's end made by hand: the greeting, the
+    /// stream, a read of memory, and the end when the viewer goes away.
+    #[test]
+    fn a_viewer_is_served_the_stream_and_its_requests() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep");
+        let pid = child.id();
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}.sock", std::process::id()));
+        let args = ["mviewer", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let super::super::Command::Serve { pid, socket: path, poll } = super::super::Cli::parse_from(args).command
+        else {
+            panic!("parsed as another command");
+        };
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(pid, &poll, target, path));
+        let stream = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                UnixStream::connect(&socket).ok()
+            })
+            .expect("the server listens");
+        let mut reader = stream.try_clone().unwrap();
+        let ToViewer::Hello(hello) = wire::read_frame::<ToViewer>(&mut reader).unwrap() else {
+            panic!("no greeting first");
+        };
+        assert_eq!((hello.pid, hello.version, hello.memory), (pid, wire::VERSION, true));
+        // The stream: the first snapshot of the mappings, among others.
+        let mut stack = None;
+        while stack.is_none() {
+            if let ToViewer::Events(events) = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                stack = events.iter().find_map(|e| match &e.body {
+                    mv_core::Body::Map(v) if v.name.as_deref() == Some("[stack]") => Some(v.end - 4096),
+                    _ => None,
+                });
+            }
+        }
+        let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+        assert!(request(&writer, &ToServer::Read { id: 9, addr: stack.unwrap(), len: 64 }));
+        let reply = loop {
+            if let ToViewer::Reply { id, reply } = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                break (id, reply);
+            }
+        };
+        assert!(matches!(reply, (9, Reply::Memory(Ok(ref bytes))) if bytes.len() == 64), "{reply:?}");
+        // The viewer goes away: the server stops collecting and returns.
+        drop((stream, reader, writer));
+        server.join().unwrap().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

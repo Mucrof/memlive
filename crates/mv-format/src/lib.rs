@@ -16,6 +16,7 @@ pub mod export;
 pub mod file;
 pub mod player;
 pub mod recorder;
+pub mod wire;
 
 pub use file::{ChunkKind, ChunkMeta, Header, Reader, SharedIndex, Writer, WriterConfig};
 pub use player::{Player, Stop};

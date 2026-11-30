@@ -47,8 +47,7 @@ pub struct StoppedThread {
 }
 
 /// Names of [`StoppedThread::regs`].
-pub const REGISTER_NAMES: [&str; 16] =
-    ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+pub use mv_core::pointers::REGISTER_NAMES;
 
 impl StoppedThread {
     pub fn sp(&self) -> u64 {
