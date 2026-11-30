@@ -623,6 +623,94 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     seen
 }
 
+// ----- minimap -------------------------------------------------------------
+
+/// Rows of braille the minimap takes.
+const MINIMAP_ROWS: u16 = 8;
+
+/// The minimap: every accessible mapping of the address space, one after the
+/// other without the gaps between them, in braille characters of 2 by 4 dots.
+/// Each dot stands for an equal share of the mapped bytes and is lit where a
+/// page of it is in RAM; each character has the color of the kind of memory
+/// that covers most of it (the colors of the kind mode), and the part the map
+/// shows has a lighter background. An image with a pixel per page (kitty or
+/// sixel graphics) was planned; braille works in every terminal and through
+/// tmux.
+fn minimap_lines(app: &App, width: usize, rows: usize) -> Vec<Line<'static>> {
+    let view = app.view();
+    // Reservations without access hold no memory (glibc's arenas reserve 64
+    // MiB each), and the rings of mviewer's own agent are not the
+    // program's: both would only crowd out its memory.
+    let vmas: Vec<&mv_core::Vma> = view
+        .vmas()
+        .filter(|v| v.start < 1 << 63 && !v.perms.is_none())
+        .filter(|v| !v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:mviewer-agent")))
+        .collect();
+    let total: u64 = vmas.iter().map(|v| v.len()).sum();
+    let (pw, ph) = (width * 2, rows * 4);
+    if total == 0 || pw == 0 {
+        return Vec::new();
+    }
+    let per_dot = total.div_ceil((pw * ph) as u64).next_multiple_of(PAGE_SIZE);
+    let scanned = !view.residency().is_empty();
+    let mut lit = vec![false; pw * ph];
+    let mut kinds = vec![[0u64; mv_core::VmaKind::ALL.len()]; width * rows];
+    let mut in_view = vec![false; width * rows];
+    let shown = app.shown.get();
+    let (mut d, mut left) = (0usize, per_dot);
+    for v in vmas {
+        let mut pos = v.start;
+        while pos < v.end && d < pw * ph {
+            let take = (v.end - pos).min(left);
+            let (s, e) = (pos, pos + take);
+            let c = (d / pw / 4) * width + (d % pw) / 2;
+            lit[d] |= !scanned || view.residency().counts(s, e).resident() > 0;
+            kinds[c][v.kind as usize] += take;
+            in_view[c] |= shown.is_some_and(|(vs, ve)| s < ve && e > vs);
+            pos = e;
+            left -= take;
+            if left == 0 {
+                (d, left) = (d + 1, per_dot);
+            }
+        }
+    }
+    const BITS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+    let mut lines = vec![Line::styled(
+        format!(
+            "minimap · a dot is {} · lit: {} (M)",
+            format_size_short(per_dot),
+            if scanned { "in RAM" } else { "mapped (no page scanned)" }
+        ),
+        Style::new().fg(Color::White),
+    )];
+    for cy in 0..rows {
+        let spans: Vec<Span> = (0..width)
+            .map(|cx| {
+                let mut bits = 0;
+                for (dy, row) in BITS.iter().enumerate() {
+                    for (dx, bit) in row.iter().enumerate() {
+                        if lit[(cy * 4 + dy) * pw + cx * 2 + dx] {
+                            bits |= bit;
+                        }
+                    }
+                }
+                let c = cy * width + cx;
+                let kind = (0..kinds[c].len()).max_by_key(|&k| kinds[c][k]).map(|k| mv_core::VmaKind::ALL[k]);
+                let mut style = Style::new();
+                if let Some(k) = kind.filter(|_| kinds[c].iter().any(|&b| b > 0)) {
+                    style = style.fg(to_color(kind_rgb(k), app.truecolor));
+                }
+                if in_view[c] {
+                    style = style.bg(to_color((60, 60, 72), app.truecolor));
+                }
+                Span::styled(char::from_u32(0x2800 + bits).unwrap_or(' ').to_string(), style)
+            })
+            .collect();
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
 // ----- inspector ---------------------------------------------------------
 
 fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
@@ -635,8 +723,17 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     f.render_widget(block, area);
     let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
     let legend = legend::lines(app, seen, inner.width as usize, budget, std::time::Instant::now());
-    let [top, bottom] =
-        Layout::vertical([Constraint::Min(4), Constraint::Length(legend.len() as u16 + 1)]).areas(inner);
+    let minimap_rows: u16 = if app.minimap && inner.height >= 30 { MINIMAP_ROWS } else { 0 };
+    let [top, map_area, bottom] = Layout::vertical([
+        Constraint::Min(4),
+        Constraint::Length(if minimap_rows > 0 { minimap_rows + 2 } else { 0 }),
+        Constraint::Length(legend.len() as u16 + 1),
+    ])
+    .areas(inner);
+    if minimap_rows > 0 {
+        let lines = minimap_lines(app, map_area.width as usize, minimap_rows as usize);
+        f.render_widget(Paragraph::new(lines), map_area);
+    }
 
     let mut lines: Vec<Line> = Vec::new();
     let geom = app.geometry();
@@ -1670,6 +1767,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
         ),
         key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+        key("M", "minimap of the whole address space under the inspector: braille dots lit where pages are in RAM"),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),

@@ -221,3 +221,17 @@ fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
     assert!(screen.contains("heap walk +") && screen.contains("1 block from before tracing found"));
     assert!(screen.contains("main arena (brk heap) ") && !screen.contains("main arena (brk heap) *"), "complete");
 }
+
+/// The minimap: braille dots for the whole address space under the inspector,
+/// toggled with M.
+#[test]
+fn the_minimap_shows_the_whole_space_in_braille() {
+    let mut app = sample_app();
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
+    let screen = render(&mut app, 160, 50);
+    assert!(screen.contains("minimap · a dot is"), "its title");
+    assert!(screen.contains("lit: mapped (no page scanned)"), "without residency, dots show mapped memory");
+    assert!(screen.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "lit braille dots");
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
+    assert!(!render(&mut app, 160, 50).contains("minimap ·"), "M turns it off");
+}

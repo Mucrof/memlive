@@ -260,6 +260,11 @@ pub struct App {
     /// The result of a pointer scan shown in the Events tab, while one is
     /// open.
     pub findings: Option<FindingsView>,
+    /// The minimap of the whole address space under the inspector, toggled with
+    /// `M`.
+    pub minimap: bool,
+    /// The address range the map shows, as last drawn.
+    pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
     walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
@@ -390,6 +395,8 @@ impl App {
             biography: None,
             pointers: None,
             findings: None,
+            minimap: false,
+            shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
@@ -1032,9 +1039,9 @@ impl App {
         layout
     }
 
-    /// Tells the residency scanner which address range is on screen.
+    /// Tells the residency scanner which address range is on screen, and
+    /// keeps it for the minimap.
     fn publish_focus(&self, layout: &Layout) {
-        let Some(focus) = &self.focus else { return };
         let rb = layout.geometry().row_bytes();
         let (mut first, mut last) = (None, None);
         for line in self.grid.top_line..self.grid.top_line + self.grid.rows_visible {
@@ -1044,7 +1051,10 @@ impl App {
             }
         }
         if let (Some(s), Some(e)) = (first, last) {
-            focus.set(s, e);
+            self.shown.set(Some((s, e)));
+            if let Some(focus) = &self.focus {
+                focus.set(s, e);
+            }
         }
     }
 
@@ -1467,6 +1477,10 @@ impl App {
             KeyCode::Char('W') => self.request_walk(),
             KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
             KeyCode::Char('p') => self.who_points_here(),
+            KeyCode::Char('M') => {
+                self.minimap = !self.minimap;
+                self.set_status(if self.minimap { "minimap on (M)" } else { "minimap off (M)" });
+            }
             KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
