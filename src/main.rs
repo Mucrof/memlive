@@ -621,6 +621,13 @@ fn record(
                 f.unannounced
             );
         }
+        if f.unmapped > 0 {
+            eprintln!(
+                "warning: {} allocations were judged before /proc showed the program's mappings, which took more \
+                 than a second: those through functions not known by then were left out",
+                f.unmapped
+            );
+        }
         let missing = f.sites_not_found();
         if !missing.is_empty() {
             eprintln!(

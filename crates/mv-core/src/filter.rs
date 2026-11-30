@@ -16,7 +16,11 @@
 //! when its call stack passes through the function: one of the stack's
 //! return addresses lies in it. The functions are looked up in the files
 //! the program maps, when their code is mapped; stacks seen before then
-//! are judged again, but their allocations made in between are gone.
+//! are judged again. Allocations wait for the first comparison with /proc
+//! (`Synced`) of each program, which names every file mapped by then: a
+//! launched program allocates before the first snapshot of its mappings
+//! is read, and those allocations would otherwise be judged without the
+//! code of its sites.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -79,6 +83,15 @@ pub struct Dropped {
 const STACK_WAIT_NS: u64 = 1_000_000_000;
 const MAX_HELD: usize = 1 << 20;
 
+/// What an allocation waits for before it is judged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Its call stack's announcement.
+    Stack,
+    /// The first comparison of the program's mappings with /proc.
+    Mappings,
+}
+
 /// A filter at work on one process's events.
 pub struct Filtering {
     filter: Filter,
@@ -100,6 +113,13 @@ pub struct Filtering {
     /// Allocations judged without their stack, which was not announced in
     /// time: none were kept.
     pub unannounced: u64,
+    /// Allocations judged before /proc showed the program's mappings,
+    /// because that took longer than a second: kept only if the code of a
+    /// site was known by then.
+    pub unmapped: u64,
+    /// Whether the mappings of the current program have been compared with
+    /// /proc once (a `Synced` event since the start or the latest `Exec`).
+    synced: bool,
     /// Allocations kept.
     pub kept_allocs: u64,
     pub dropped: Dropped,
@@ -122,6 +142,8 @@ impl Filtering {
             kept: HashSet::new(),
             held: VecDeque::new(),
             unannounced: 0,
+            unmapped: 0,
+            synced: false,
             kept_allocs: 0,
             dropped: Dropped::default(),
             found: HashSet::new(),
@@ -170,7 +192,9 @@ impl Filtering {
                 self.files.clear();
                 self.searched.clear();
                 self.functions.clear();
+                self.synced = false;
             }
+            Body::Synced { .. } => self.synced = true,
             Body::Stack { id, frames } => {
                 let through = self.through_site(frames);
                 self.stacks.insert(*id, (frames.clone(), through));
@@ -179,15 +203,25 @@ impl Filtering {
         }
     }
 
-    /// Whether `e` is an allocation whose stack is not known yet.
-    fn waits(&self, e: &Event) -> bool {
-        let unknown = |stack: StackId| stack != NO_STACK && !self.stacks.contains_key(&stack);
-        !self.filter.sites.is_empty()
-            && match e.body {
-                Body::Alloc { stack, .. } => unknown(stack),
-                Body::Realloc { new, stack, .. } => new != 0 && unknown(stack),
-                _ => false,
-            }
+    /// Why `e` cannot be judged yet, if it cannot: it is an allocation
+    /// whose stack is not known yet, or made before the program's mappings
+    /// are known.
+    fn waits(&self, e: &Event) -> Option<Wait> {
+        if self.filter.sites.is_empty() {
+            return None;
+        }
+        let stack = match e.body {
+            Body::Alloc { stack, .. } => stack,
+            Body::Realloc { new, stack, .. } if new != 0 => stack,
+            _ => return None,
+        };
+        if stack != NO_STACK && !self.stacks.contains_key(&stack) {
+            Some(Wait::Stack)
+        } else if !self.synced {
+            Some(Wait::Mappings)
+        } else {
+            None
+        }
     }
 
     /// Passes on the events held, in order, up to the first that still
@@ -195,12 +229,14 @@ impl Filtering {
     fn release(&mut self, newest: u64, all: bool, out: &mut Vec<Event>) {
         while let Some(front) = self.held.front() {
             let overdue = all || newest.saturating_sub(front.ts_ns) > STACK_WAIT_NS || self.held.len() > MAX_HELD;
-            if !overdue && self.waits(front) {
+            if !overdue && self.waits(front).is_some() {
                 break;
             }
             let e = self.held.pop_front().expect("checked above");
-            if self.waits(&e) {
-                self.unannounced += 1;
+            match self.waits(&e) {
+                Some(Wait::Stack) => self.unannounced += 1,
+                Some(Wait::Mappings) => self.unmapped += 1,
+                None => {}
             }
             self.decide(e, out);
         }
@@ -372,6 +408,11 @@ mod tests {
         ev(1, Body::map(vma))
     }
 
+    /// The first comparison of the mappings with /proc.
+    fn synced() -> Event {
+        ev(0, Body::Synced { drift_bytes: 0 })
+    }
+
     fn kinds(events: &[Event]) -> Vec<&'static str> {
         events
             .iter()
@@ -406,6 +447,7 @@ mod tests {
         let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
         let out = f.apply(vec![
             code(),
+            synced(),
             // Called from make_buffer, and from main elsewhere.
             ev(1, Body::Stack { id: 1, frames: vec![0x1180, 0x1500] }),
             ev(1, Body::Stack { id: 2, frames: vec![0x1500] }),
@@ -428,17 +470,43 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_seen_before_the_code_is_judged_again() {
+    fn allocations_before_the_first_snapshot_wait_for_the_code() {
+        // A launched program allocates before /proc's first snapshot maps
+        // its code: those allocations wait for it and are kept.
         let filter = Filter { sites: vec!["make_buffer".into()], ..Filter::default() };
         let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
-        let out = f.apply(vec![
+        let mut out = f.apply(vec![
             ev(1, Body::Stack { id: 1, frames: vec![0x1180] }),
             ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
             code(),
-            ev(1, Body::Alloc { addr: 0x20, size: 8, stack: 1 }),
         ]);
-        assert_eq!(kinds(&out).iter().filter(|k| **k == "alloc").count(), 1);
-        assert_eq!(f.dropped.allocs, 1);
+        assert_eq!(kinds(&out), ["other"], "the stack passes, the allocation waits");
+        out.extend(f.apply(vec![synced(), ev(1, Body::Alloc { addr: 0x20, size: 8, stack: 1 })]));
+        assert_eq!(kinds(&out).iter().filter(|k| **k == "alloc").count(), 2);
+        assert_eq!((f.dropped.allocs, f.unmapped), (0, 0));
+
+        // A new program waits for its own first snapshot.
+        let mut out = f.apply(vec![
+            ev(1, Body::Exec { name: "demo".into() }),
+            ev(1, Body::Alloc { addr: 0x30, size: 8, stack: 1 }),
+        ]);
+        assert_eq!(kinds(&out), ["other"]);
+        out.extend(f.apply(vec![code(), synced()]));
+        assert_eq!(kinds(&out), ["other", "alloc", "other", "other"]);
+    }
+
+    #[test]
+    fn a_snapshot_that_never_comes_is_counted() {
+        let filter = Filter { sites: vec!["make_buffer".into()], ..Filter::default() };
+        let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
+        let at = |ts: u64, body: Body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
+        let mut out = f.apply(vec![
+            at(1, Body::Stack { id: 1, frames: vec![0x1180] }),
+            at(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
+        ]);
+        out.extend(f.apply(vec![at(2 + STACK_WAIT_NS, Body::Mark { label: "later".into() })]));
+        assert_eq!(kinds(&out), ["other", "other"]);
+        assert_eq!((f.unmapped, f.dropped.allocs), (1, 1));
     }
 
     #[test]
@@ -448,17 +516,18 @@ mod tests {
         let at = |ts: u64, body: Body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
         let mut out = f.apply(vec![
             code(),
+            synced(),
             // Another thread's use comes first in time, its announcement
             // later.
             at(10, Body::Alloc { addr: 0x10, size: 8, stack: 5 }),
             at(11, Body::Mark { label: "between".into() }),
         ]);
-        assert_eq!(out.len(), 1, "only the mapping passes; the rest waits");
+        assert_eq!(out.len(), 2, "only the mapping and the snapshot pass; the rest waits");
         out.extend(f.apply(vec![
             at(12, Body::Stack { id: 5, frames: vec![0x1180] }),
             at(12, Body::Alloc { addr: 0x20, size: 8, stack: 5 }),
         ]));
-        assert_eq!(kinds(&out), ["other", "alloc", "other", "other", "alloc"]);
+        assert_eq!(kinds(&out), ["other", "other", "alloc", "other", "other", "alloc"]);
         // A stack never announced: the allocation goes on a second later,
         // not kept.
         let mut out = f.apply(vec![at(20, Body::Alloc { addr: 0x30, size: 8, stack: 6 })]);
