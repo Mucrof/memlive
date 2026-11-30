@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::pages::{PAGE_SIZE, RangeSet};
+use crate::walk::{ChunkState, HeapWalk, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
 /// carry the id, and the frames come once, in a [`crate::Body::Stack`] event.
@@ -26,6 +27,21 @@ pub type StackId = u32;
 
 /// No stack (not captured, or capture failed).
 pub const NO_STACK: StackId = 0;
+
+/// The "stack" of blocks a heap walk found that tracing had not seen
+/// allocated: they were allocated before tracing started, from an unknown
+/// place. Collectors number their stacks from 1 up and never reach it.
+pub const WALKED: StackId = u32::MAX;
+
+/// The "stack" of glibc's per-thread cache structures, which the allocator
+/// allocates for itself without going through malloc.
+pub const TCACHE_STRUCT: StackId = u32::MAX - 1;
+
+/// How long after a heap walk a traced allocation at the address of a
+/// block the walk found is taken to be that same block: the walk can stop a
+/// thread inside malloc, after the allocator handed out the chunk and
+/// before the allocation is reported.
+const WALK_IN_PROGRESS_NS: u64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
@@ -94,6 +110,12 @@ pub struct Tally {
 }
 
 impl Tally {
+    /// A block that is live without its allocation having been seen.
+    fn add_live(&mut self, size: u64) {
+        self.live_bytes += size;
+        self.live_count += 1;
+    }
+
     fn add(&mut self, size: u64) {
         self.live_bytes += size;
         self.live_count += 1;
@@ -182,6 +204,11 @@ pub struct Heap {
     pub frees_of_unknown: u64,
     /// Tracing started with the program itself: no block is unknown.
     all_known: bool,
+    /// Free chunks of the latest heap walks that nothing has been allocated
+    /// in since, by the address of their block: `(end, state)`.
+    walked_free: BTreeMap<u64, (u64, ChunkState)>,
+    /// The latest heap walk.
+    pub last_walk: Option<WalkSummary>,
 }
 
 impl Heap {
@@ -418,6 +445,7 @@ impl Heap {
         self.add_to_pages(addr, &al);
         self.allocs.insert(addr, al);
         self.known_free.remove(addr, end);
+        self.forget_walked_free(addr, end);
         self.total.add(size);
         self.sites.entry(stack).or_default().add(size);
         self.threads.entry(tid).or_default().tally.add(size);
@@ -433,6 +461,11 @@ impl Heap {
         }
         for (a, old) in overlapping {
             self.take(a);
+            // The walk stopped a thread inside malloc, and saw the block
+            // this allocation reports: nothing was missed.
+            if old.stack == WALKED && a == addr && ts - old.born_ns <= WALK_IN_PROGRESS_NS {
+                continue;
+            }
             self.inferred_frees += 1;
             self.evictions.push_back((a, old, ts));
             if self.evictions.len() > FREE_TOMBSTONES {
@@ -504,6 +537,114 @@ impl Heap {
         }
         self.known_free.remove(start, end);
         self.fresh.remove(start, end);
+        self.forget_walked_free(start, end);
+    }
+
+    /// The state the latest walk found the free chunk containing `addr`
+    /// in, with the chunk's block range, if nothing was allocated in that
+    /// chunk since.
+    pub fn walked_free_at(&self, addr: u64) -> Option<(u64, u64, ChunkState)> {
+        self.walked_free.range(..=addr).next_back().filter(|(_, (end, _))| addr < *end).map(|(&s, &(e, st))| (s, e, st))
+    }
+
+    fn forget_walked_free(&mut self, start: u64, end: u64) {
+        if self.walked_free.is_empty() {
+            return;
+        }
+        let first = self.walked_free.range(..start).next_back().filter(|(_, (e, _))| *e > start).map(|(&s, _)| s);
+        let inside: Vec<u64> = first.into_iter().chain(self.walked_free.range(start..end).map(|(&s, _)| s)).collect();
+        for s in inside {
+            self.walked_free.remove(&s);
+        }
+    }
+
+    /// Applies what a walk of the allocator's records found at `ts` (see
+    /// `crate::walk`). Blocks tracing knows stay as they are, with their
+    /// call stacks. A block the walk finds and tracing never saw was
+    /// allocated before tracing started; it is added with the walk's time
+    /// and the `WALKED` stack. A block the model holds where the walk finds
+    /// free memory was freed without the free being seen, or is being freed
+    /// by a thread the walk stopped: it is evicted, and a free that arrives
+    /// for it later pairs with the eviction, as for overlapping
+    /// allocations. Free chunks become memory known to be free, and the
+    /// walked regions become known: nothing in them is unknown any more.
+    pub fn apply_walk(&mut self, walk: &HeapWalk, ts: u64) {
+        self.start(ts);
+        let mut summary = WalkSummary {
+            ts_ns: ts,
+            chunks: walk.chunks.len() as u64,
+            stopped_ns: walk.stopped_ns,
+            retries: walk.retries,
+            skipped: walk.skipped.len() as u32,
+            ..WalkSummary::default()
+        };
+        for &(start, end) in &walk.regions {
+            self.fresh.insert(start, end);
+        }
+        // Blocks whose free was reported just before the walk: the walk can
+        // stop a thread inside free, before glibc takes the chunk back.
+        let being_freed: std::collections::HashSet<u64> = self
+            .recent_frees
+            .iter()
+            .rev()
+            .take_while(|&&(_, t)| t + WALK_IN_PROGRESS_NS >= ts)
+            .filter(|&&(_, t)| t <= ts)
+            .map(|&(a, _)| a)
+            .collect();
+        for c in &walk.chunks {
+            let (block, end) = (c.block(), c.block() + c.usable());
+            if c.state.is_free() {
+                summary.free_bytes += c.size;
+                summary.tcache_chunks += matches!(c.state, ChunkState::Tcache { .. }) as u64;
+                summary.stale += self.evict_for_walk(block, c.addr + c.size, ts);
+                self.known_free.insert(block, c.addr + c.size);
+                self.walked_free.insert(block, (c.addr + c.size, c.state));
+                continue;
+            }
+            summary.in_use += 1;
+            if self.allocs.contains_key(&block) || being_freed.contains(&block) {
+                continue;
+            }
+            summary.stale += self.evict_for_walk(block, end, ts);
+            if self.any_overlapping(block, end) {
+                // Newer than the walk.
+                continue;
+            }
+            let (tid, stack) = match c.state {
+                ChunkState::TcacheStruct { tid } => (tid, TCACHE_STRUCT),
+                _ => (0, WALKED),
+            };
+            let al = Allocation { size: end - block, born_ns: ts, tid, stack };
+            self.add_to_pages(block, &al);
+            self.allocs.insert(block, al);
+            self.known_free.remove(block, end);
+            self.forget_walked_free(block, end);
+            self.total.add_live(al.size);
+            self.sites.entry(stack).or_default().add_live(al.size);
+            self.threads.entry(tid).or_default().tally.add_live(al.size);
+            summary.found += 1;
+        }
+        self.last_walk = Some(summary);
+    }
+
+    /// Before the walk's chunk `[start, end)` is recorded: evicts the blocks
+    /// born at or before `ts` that overlap it, which the walk shows were
+    /// freed, and returns how many there were.
+    fn evict_for_walk(&mut self, start: u64, end: u64, ts: u64) -> u64 {
+        if !self.any_overlapping(start, end) {
+            return 0;
+        }
+        let stale: Vec<(u64, Allocation)> =
+            self.overlapping(start, end).filter(|(_, al)| al.born_ns <= ts).map(|(a, al)| (a, *al)).collect();
+        for &(a, old) in &stale {
+            self.take(a);
+            self.inferred_frees += 1;
+            self.evictions.push_back((a, old, ts));
+            if self.evictions.len() > FREE_TOMBSTONES {
+                self.evictions.pop_front();
+            }
+        }
+        stale.len() as u64
     }
 }
 
@@ -555,6 +696,81 @@ mod tests {
         h.free(0x9000, None, 1, 50);
         h.alloc(0x9000, 64, 1, 1, 40);
         assert!(h.at(0x9000).is_none());
+    }
+
+    fn walk(chunks: &[(u64, u64, ChunkState)]) -> HeapWalk {
+        use crate::walk::Chunk;
+        let chunks: Vec<Chunk> = chunks.iter().map(|&(addr, size, state)| Chunk { addr, size, state }).collect();
+        let end = chunks.last().map_or(0, |c| c.addr + c.size);
+        HeapWalk { regions: vec![(chunks[0].addr, end)], chunks, ..HeapWalk::default() }
+    }
+
+    #[test]
+    fn a_walk_finds_the_blocks_from_before_tracing_and_keeps_the_traced_ones() {
+        let mut h = Heap::default();
+        h.start(10);
+        h.alloc(0x1050, 0x20, 3, 5, 12);
+        let w = walk(&[
+            (0x1000, 0x40, ChunkState::InUse),
+            (0x1040, 0x30, ChunkState::InUse),
+            (0x1070, 0x50, ChunkState::Tcache { tid: 3 }),
+            (0x10c0, 0x40, ChunkState::Binned),
+            (0x1100, 0x300, ChunkState::TcacheStruct { tid: 3 }),
+            (0x1400, 0xc00, ChunkState::Top),
+        ]);
+        assert!(!h.is_fresh(0x1000, 0x2000), "from before tracing");
+        h.apply_walk(&w, 20);
+        assert!(h.is_fresh(0x1000, 0x2000), "the walk accounts for all of it");
+        // Found: usable size is the chunk without its header, plus the
+        // first word of the next header.
+        let (a, al) = h.at(0x1010).unwrap();
+        assert_eq!((a, al.size, al.stack, al.born_ns), (0x1010, 0x38, WALKED, 20));
+        assert_eq!(h.at(0x1050).map(|(_, al)| (al.stack, al.size)), Some((5, 0x20)), "traced, kept");
+        assert_eq!(h.at(0x1110).map(|(_, al)| (al.stack, al.tid)), Some((TCACHE_STRUCT, 3)));
+        assert_eq!(h.walked_free_at(0x1090).map(|(s, _, st)| (s, st)), Some((0x1080, ChunkState::Tcache { tid: 3 })));
+        assert_eq!(h.known_free().covered(0x1000, 0x2000), 0x40 + 0x30 + 0xbf0);
+        let s = h.last_walk.unwrap();
+        assert_eq!((s.chunks, s.in_use, s.found, s.stale, s.tcache_chunks), (6, 3, 2, 0, 1));
+        // A block found by the walk is freed like any other, and the
+        // tallies do not count it as an allocation seen.
+        h.free(0x1010, None, 4, 30);
+        assert_eq!((h.frees_of_unknown, h.total().allocs, h.total().live_count), (0, 1, 2));
+        // Allocating in a walked free chunk retires what the walk said of it.
+        h.alloc(0x1080, 0x40, 3, 5, 31);
+        assert!(h.walked_free_at(0x1090).is_none());
+    }
+
+    #[test]
+    fn a_walk_settles_with_calls_it_interrupted() {
+        let mut h = Heap::default();
+        h.start(10);
+        // Freed without the free being seen yet: the walk evicts it, and the
+        // free arriving later pairs with the eviction.
+        h.alloc(0x2010, 0x20, 1, 5, 11);
+        // A free reported just before the walk, of a chunk glibc had not
+        // taken back yet: the walk sees it in use, and must not revive it.
+        h.alloc(0x3010, 0x20, 1, 5, 12);
+        h.free(0x3010, None, 1, 19);
+        h.apply_walk(
+            &walk(&[
+                (0x2000, 0x30, ChunkState::Tcache { tid: 1 }),
+                (0x2030, 0xfd0, ChunkState::InUse),
+                (0x3000, 0x30, ChunkState::InUse),
+                (0x3030, 0x1000, ChunkState::Top),
+            ]),
+            20,
+        );
+        assert!(h.at(0x2010).is_none());
+        assert_eq!(h.inferred_frees, 1, "looks like a missed free for now");
+        h.free(0x2010, None, 1, 18);
+        assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0), "paired");
+        assert!(h.at(0x3010).is_none(), "being freed");
+        // A malloc in progress at the walk: the walk found its block, and
+        // its report replaces that block without counting a missed free.
+        assert_eq!(h.at(0x2040).map(|(_, al)| al.stack), Some(WALKED));
+        h.alloc(0x2040, 0xf00, 2, 6, 21);
+        assert_eq!(h.at(0x2040).map(|(_, al)| (al.stack, al.size)), Some((6, 0xf00)));
+        assert_eq!(h.inferred_frees, 0);
     }
 
     #[test]

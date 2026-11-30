@@ -1284,7 +1284,8 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::Realloc { .. }
         | Body::Stack { .. }
         | Body::StackNames { .. }
-        | Body::TracerCost { .. } => ("", Color::Reset, String::new()),
+        | Body::TracerCost { .. }
+        | Body::HeapWalk(_) => ("", Color::Reset, String::new()),
         Body::HeapTraced { from_start: false } => {
             ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())
         }

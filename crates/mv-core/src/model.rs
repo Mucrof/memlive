@@ -357,6 +357,12 @@ impl Model {
                 self.heap.name_stack(*id, names.clone());
                 false
             }
+            Body::HeapWalk(walk) => {
+                if !self.lean {
+                    self.heap.apply_walk(walk, ts);
+                }
+                false
+            }
             Body::Exit(info) => {
                 self.exited = Some(*info);
                 true

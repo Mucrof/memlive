@@ -18,6 +18,7 @@ pub mod reconcile;
 pub mod sequencer;
 pub mod units;
 pub mod vma;
+pub mod walk;
 
 pub use event::{Body, Counters, Event, ExitInfo, MAX_BATCH, Message, PIPELINE_DEPTH, Source, VmaUsage, pipeline};
 pub use model::Model;

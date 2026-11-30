@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::heap::StackId;
 use crate::pages::PageRun;
 use crate::vma::{Perms, Vma};
+use crate::walk::HeapWalk;
 
 /// One observation about the target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,9 @@ pub enum Source {
     Reconcile,
     /// The preload agent inside a launched program: allocations and frees.
     Agent,
+    /// The heap walker, which reads glibc's own records of the heap while the
+    /// program's threads are stopped.
+    Walker,
 }
 
 /// Process-wide memory counters from `/proc/<pid>/status`.
@@ -250,6 +254,10 @@ pub enum Body {
         sampled_ns: u64,
         blocked_ns: u64,
     },
+    /// Every chunk of the heap at the event's time, from a walk of the
+    /// allocator's records (see `crate::walk`). Shared, because it can hold
+    /// millions of chunks and events are cloned on their way.
+    HeapWalk(Arc<HeapWalk>),
 }
 
 impl Body {
