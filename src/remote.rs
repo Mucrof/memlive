@@ -42,13 +42,16 @@ use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
 use mv_core::{Body, Message, Model};
 use mv_format::Recorder;
 use mv_format::wire::{self, Hello, Reply, Request, ToServer, ToViewer};
+#[cfg(feature = "collect")]
 use mv_proc::target;
 use mv_tui::{App, TargetSummary};
 
+#[cfg(feature = "collect")]
+use super::{Collectors, LaunchArgs, PollArgs, ProcessMemory, ProgramIo, launched_summary, prepare_launch, summary};
 use super::{
-    Collectors, Kept, LaunchArgs, PollArgs, ProcessMemory, ProgramIo, RewindSize, finish_recording, invoking_user,
-    launched_summary, monotonic_ns, prepare_launch, record_path_for, rewind_dir, start_recording, summary,
+    Kept, RewindSize, finish_recording, invoking_user, monotonic_ns, record_path_for, rewind_dir, start_recording,
 };
+#[cfg(feature = "collect")]
 use crate::family::Family;
 
 /// Where `serve` listens unless told otherwise: the runtime directory of
@@ -62,6 +65,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What `serve` collects for its viewers.
+#[cfg(feature = "collect")]
 pub enum Served<'a> {
     /// A process that runs already.
     Running(u32, TargetSummary),
@@ -74,10 +78,13 @@ pub enum Served<'a> {
 /// are the program's: they reach serve too, being sent to the terminal's
 /// whole foreground process group, and serve goes on. Once the program has
 /// ended, Ctrl-C ends serve.
+#[cfg(feature = "collect")]
 static PROGRAM_RUNS: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "collect")]
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// The settings of the terminal on standard input, if it is one.
+#[cfg(feature = "collect")]
 fn saved_terminal() -> Option<libc::termios> {
     // SAFETY: termios is plain data, which tcgetattr fills on success.
     let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -85,6 +92,7 @@ fn saved_terminal() -> Option<libc::termios> {
     (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } == 0).then_some(t)
 }
 
+#[cfg(feature = "collect")]
 extern "C" fn on_interrupt(_: libc::c_int) {
     if !PROGRAM_RUNS.load(Ordering::Relaxed) {
         INTERRUPTED.store(true, Ordering::Relaxed);
@@ -94,12 +102,14 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 // ----- serve ---------------------------------------------------------------
 
 /// A viewer connected to serve.
+#[cfg(feature = "collect")]
 struct Viewer {
     writer: Mutex<UnixStream>,
     /// Its connection closed: nothing more is sent to it.
     gone: AtomicBool,
 }
 
+#[cfg(feature = "collect")]
 impl Viewer {
     fn send(&self, frame: &ToViewer) -> bool {
         if self.gone.load(Ordering::Relaxed) {
@@ -114,6 +124,7 @@ impl Viewer {
 }
 
 /// What a process's stream goes through on serve.
+#[cfg(feature = "collect")]
 struct Stream {
     /// Every event sent so far applied: what a viewer that joins starts
     /// from.
@@ -128,6 +139,7 @@ struct Stream {
 /// What the viewers' requests reach: handles on the collectors, which are
 /// dropped before the collectors stop (they wait for these channels to
 /// close).
+#[cfg(feature = "collect")]
 struct Handles {
     focus: Arc<Focus>,
     marks: mpsc::SyncSender<Message>,
@@ -137,6 +149,7 @@ struct Handles {
 }
 
 /// A process serve collects from: the target, or a child it follows.
+#[cfg(feature = "collect")]
 struct Process {
     pid: u32,
     target: TargetSummary,
@@ -153,6 +166,7 @@ struct Process {
     forwarder: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+#[cfg(feature = "collect")]
 impl Process {
     /// Starts serving `c`'s stream, from `model`.
     fn spawn(
@@ -321,6 +335,7 @@ impl Process {
 
 /// Sends a process's stream to its viewers, applying it to its model on
 /// the way, until its collectors stop.
+#[cfg(feature = "collect")]
 fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Message>) {
     let copies = |child: u32| server.family.as_ref().is_some_and(|f| f.copies(child));
     for message in collected {
@@ -376,6 +391,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
 }
 
 /// Everything serve collects from, and its viewers.
+#[cfg(feature = "collect")]
 struct Server {
     poll: PollArgs,
     /// With -f, the streams of the target's children from their fork.
@@ -391,6 +407,7 @@ struct Server {
     viewers: Mutex<Vec<Arc<Viewer>>>,
 }
 
+#[cfg(feature = "collect")]
 impl Server {
     fn find(&self, pid: u32) -> Option<Arc<Process>> {
         lock(&self.processes).iter().find(|p| p.pid == pid).cloned()
@@ -543,6 +560,7 @@ impl Server {
 /// connects, so that it is traced from its first instruction; its pid
 /// names the socket. With -f in `poll`, the viewers may ask serve to follow
 /// the target's children.
+#[cfg(feature = "collect")]
 pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool) -> Result<()> {
     let (pid, mut target, launch) = match what {
         Served::Running(pid, target) => (pid, target, None),
@@ -846,10 +864,12 @@ impl ViewContext {
         let clock = move || (monotonic_ns() as i128 + offset).max(0) as u64;
         let focus = Arc::new(Focus::default());
         lock(&self.focuses).push((pid, focus.clone()));
-        let mut app = App::new(target.clone())
-            .with_clock(clock)
-            .with_focus(focus)
-            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+        let app = App::new(target.clone()).with_clock(clock).with_focus(focus);
+        // `g` finds functions by name in the program's files, which are
+        // there only when serve runs on this machine.
+        #[cfg(feature = "collect")]
+        let app = app.with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+        let mut app = app;
         // A viewer that connects after collection began, and a child
         // followed from its fork, start from the collector's model.
         if let Some(m) = &model {
@@ -1113,7 +1133,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "collect"))]
 mod tests {
     use super::*;
     use clap::Parser;

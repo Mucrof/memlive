@@ -114,6 +114,16 @@ without them the build warns and mviewer polls /proc instead.
 `MVIEWER_NO_EBPF=1` skips them on purpose. Linux on x86-64 only, glibc for
 the allocator layer.
 
+```
+cargo build --release --no-default-features
+```
+
+builds a viewer without the collectors, which only replays recordings,
+shows what `mviewer serve` sends (over a forwarded socket, say) and
+exports: for looking at a recording on another system. It is checked to
+compile for macOS; finding functions by name (`g`) is left out there,
+since the traced program's files are on the machine that traced it.
+
 ## Testing
 
 ```
@@ -127,7 +137,7 @@ tracking need root; build them, then run each from `crates/mv-testbed`:
 ```
 cargo test -p mv-testbed --release --no-run
 cd crates/mv-testbed
-sudo ../../target/release/build/mv-testbed/*/out/heap-* --test-threads=1   # and drift, walk, access, ...
+sudo ../../target/release/build/mv-testbed/*/out/heap-[0-9a-f]* --test-threads=1   # and drift, walk, access, ...
 ```
 
 `cargo run --release -p mv-core --example apply_bench` and `sequence_bench`

@@ -4,6 +4,9 @@
 //! collector from `mv-proc` feeds events through a channel into the
 //! interface from `mv-tui`.
 
+// Without the collectors, what only they use is left unused.
+#![cfg_attr(not(feature = "collect"), allow(dead_code, unused_imports))]
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -14,14 +17,17 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use mv_core::Message;
 use mv_core::focus::Focus;
 use mv_format::{Header, Player, Reader, Recorder, WriterConfig};
+#[cfg(feature = "collect")]
 use mv_proc::{
     PollConfig, Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, doctor, launch, target,
 };
 use mv_tui::history::RecordingInfo;
 use mv_tui::{App, TargetSummary};
 
+#[cfg(feature = "collect")]
 use crate::family::{Family, Feed};
 
+#[cfg(feature = "collect")]
 mod family;
 mod remote;
 
@@ -34,6 +40,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "collect")]
     /// Watch a running process.
     ///
     /// Works without root for processes of the same user: the address-space
@@ -44,6 +51,7 @@ enum Command {
         #[command(flatten)]
         poll: PollArgs,
     },
+    #[cfg(feature = "collect")]
     /// Start a program and watch it from its first instruction, like strace.
     ///
     /// The program's stdin is /dev/null and its output is discarded unless
@@ -61,6 +69,7 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
+    #[cfg(feature = "collect")]
     /// Record a process without the interface.
     ///
     /// Records as long as the process runs, for --duration, or until
@@ -107,6 +116,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
+    #[cfg(feature = "collect")]
     /// Collect for a viewer in another terminal (`mviewer view`).
     ///
     /// To watch a running process as root, run this with sudo (eBPF and
@@ -192,6 +202,7 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    #[cfg(feature = "collect")]
     /// Report what mviewer can observe on this machine.
     ///
     /// Which kernel features and privileges are available, what tracing an
@@ -434,6 +445,7 @@ struct PollArgs {
     no_heap_walk: bool,
 }
 
+#[cfg(feature = "collect")]
 impl PollArgs {
     fn config(&self) -> Result<PollConfig> {
         if !(1..=100).contains(&self.hz) {
@@ -495,6 +507,7 @@ struct RecordArgs<'a> {
     filter: Option<mv_core::filter::Filter>,
 }
 
+#[cfg(feature = "collect")]
 fn record(
     pid: u32,
     poll: &PollArgs,
@@ -656,6 +669,7 @@ fn describe_exit(info: mv_core::ExitInfo) -> String {
     }
 }
 
+#[cfg(feature = "collect")]
 fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
     TargetSummary {
         pid: info.pid,
@@ -672,12 +686,14 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
 /// events cannot know (file names of mappings whose descriptor was already
 /// closed, mappings made by the kernel itself at exec, stack growth) and
 /// correct anything missed. Once per second is enough for that.
+#[cfg(feature = "collect")]
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
 /// tracer, or why it is not used (for the header). For a launched program,
 /// which has not started yet, allocations are left to the agent if it is
 /// used, and the allocator of a static executable is probed in the file.
+#[cfg(feature = "collect")]
 fn start_tracer(
     pid: u32,
     poll: &PollArgs,
@@ -732,8 +748,13 @@ fn start_tracer(
     }
 }
 
+/// CLOCK_MONOTONIC, the clock of every event (mv-proc's, without needing
+/// mv-proc).
 fn monotonic_ns() -> u64 {
-    mv_proc::clock::monotonic_ns()
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 fn recording_header(target: &TargetSummary) -> Header {
@@ -826,7 +847,10 @@ fn remove_stale_rewind_files() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix("mviewer-rewind-").and_then(|r| r.strip_suffix(".mvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
-        let comm = mv_proc::target::read_text(format!("/proc/{owner}/comm")).unwrap_or_default();
+        // A buffer whose mviewer is gone: its pid is free, or another
+        // program's now. Where there is no /proc, none is known to live.
+        let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
+        let comm = comm.unwrap_or_default();
         if owner == std::process::id() || comm.trim() != "mviewer" {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -867,6 +891,7 @@ fn rewind_limit(path: &Path, owner: u32, size: RewindSize) -> u64 {
 
 /// Bytes `uid` may still write on the file system that holds `dir`, if a
 /// quota limits that user there (as on a tmpfs mounted with `usrquota`).
+#[cfg(target_os = "linux")]
 fn quota_left(dir: &Path, uid: u32) -> Option<u64> {
     use std::os::fd::AsRawFd;
     const USRQUOTA: libc::c_int = 0;
@@ -893,10 +918,18 @@ fn quota_left(dir: &Path, uid: u32) -> Option<u64> {
     Some((limit * 1024).saturating_sub(q.dqb_curspace))
 }
 
+/// Quotas are read through Linux's quotactl_fd only.
+#[cfg(not(target_os = "linux"))]
+fn quota_left(_dir: &Path, _uid: u32) -> Option<u64> {
+    None
+}
+
 /// A launched program, terminated if mviewer fails before the poller (which
 /// then owns it) starts.
+#[cfg(feature = "collect")]
 struct ChildGuard(Option<std::process::Child>);
 
+#[cfg(feature = "collect")]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(child) = &mut self.0 {
@@ -915,6 +948,7 @@ fn give_to_invoking_user(path: &Path) {
 
 /// A program started by `mviewer run`, held before it executes, with what
 /// will trace it.
+#[cfg(feature = "collect")]
 struct Launch {
     held: launch::Held,
     /// The preload agent, when it traces the allocations.
@@ -929,6 +963,7 @@ struct Launch {
 /// The header's description of a program mviewer started, `pid`. It has
 /// not executed yet, so /proc still shows a copy of mviewer: it is
 /// described from its command line.
+#[cfg(feature = "collect")]
 fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
     let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
     TargetSummary {
@@ -944,6 +979,7 @@ fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
 
 /// Where a launched program's input and output go.
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "collect")]
 enum ProgramIo<'a> {
     /// Away from the terminal, which the interface owns: input from
     /// /dev/null, output appended to the file or discarded.
@@ -955,6 +991,7 @@ enum ProgramIo<'a> {
 
 /// Prepares `mviewer run`: decides how the allocations will be traced,
 /// then forks the program and holds it before it executes.
+#[cfg(feature = "collect")]
 fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &LaunchArgs) -> Result<Launch> {
     let (program, rest) = command.split_first().context("no program given")?;
     let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
@@ -1034,6 +1071,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
 /// The collectors of a session, from the program to the sequencer, and
 /// what an interface, in this process or another (`mviewer serve`), may ask
 /// of them.
+#[cfg(feature = "collect")]
 struct Collectors {
     /// Into the sequencer: the collectors' channel, where marks go too.
     tx: Option<mpsc::SyncSender<Message>>,
@@ -1057,6 +1095,7 @@ struct Collectors {
     family: Option<(Arc<Family>, u32)>,
 }
 
+#[cfg(feature = "collect")]
 impl Collectors {
     /// Starts the collectors for `pid`. With `launch`, the program is held
     /// before it executes: tracing is set up first, then it is released.
@@ -1282,6 +1321,7 @@ impl Collectors {
 /// Runs the interface on the collectors of `pid`, records the session if
 /// asked (or into a temporary rewind buffer), and stops everything when the
 /// user quits.
+#[cfg(feature = "collect")]
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
     let launched = launch.is_some();
     // With -f, the tracer and the agent follow children from their fork.
@@ -1365,6 +1405,7 @@ fn record_path_for(record: Option<&PathBuf>, no_dvr: bool, pid: u32, parent: Opt
 /// (`-f`), and stops them once the interface is done. Each child is collected
 /// as `mviewer attach` would collect it, with the same options, as soon as it
 /// is reported.
+#[cfg(feature = "collect")]
 struct Follower {
     poll: PollArgs,
     /// The children are mviewer's descendants (those of a launched
@@ -1386,8 +1427,10 @@ struct Follower {
 
 /// A child's collectors, started for the child, with its target summary
 /// and, for a child followed from its fork, its parent's model then.
+#[cfg(feature = "collect")]
 type Started = (u32, Result<(Collectors, TargetSummary, Option<mv_core::Model>), String>);
 
+#[cfg(feature = "collect")]
 struct FollowedChild {
     pid: u32,
     collectors: Option<Collectors>,
@@ -1399,6 +1442,7 @@ struct FollowedChild {
     record: Option<(PathBuf, bool)>,
 }
 
+#[cfg(feature = "collect")]
 impl FollowedChild {
     fn new(pid: u32, collectors: Collectors) -> FollowedChild {
         FollowedChild { pid, collectors: Some(collectors), releasing: None, recorder: None, record: None }
@@ -1426,6 +1470,7 @@ impl FollowedChild {
     }
 }
 
+#[cfg(feature = "collect")]
 impl Follower {
     fn new(
         poll: &PollArgs,
@@ -1514,6 +1559,7 @@ impl Follower {
     }
 }
 
+#[cfg(feature = "collect")]
 impl mv_tui::Follow for Follower {
     fn follow(&mut self, child: u32, parent: u32, inherited: Option<mv_core::Model>) {
         let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
@@ -1688,9 +1734,12 @@ fn replay(files: &[PathBuf]) -> Result<()> {
             parent: h.parent_pid,
         };
         // The program's files are read where the recording says they were.
-        let mut app = App::new(target)
-            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::new(None)))
-            .replaying(Player::new(reader));
+        let app = App::new(target);
+        // `g` finds functions by name in the program's files, read where
+        // the recording says they were: only where they were recorded.
+        #[cfg(feature = "collect")]
+        let app = app.with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::new(None)));
+        let mut app = app.replaying(Player::new(reader));
         if recovered {
             let status = match unread {
                 0 => format!("{} was not closed properly; every chunk was recovered", file.display()),
@@ -1743,6 +1792,7 @@ fn same_boot(boots: &[i128]) -> bool {
 
 /// The preload agent's part of `mviewer doctor`: whether it is built in, and
 /// whether it starts inside a program.
+#[cfg(feature = "collect")]
 fn agent_checks() -> (String, Vec<doctor::Check>) {
     use doctor::{Check, Status};
     let title = "Preload agent for `mviewer run`".to_string();
@@ -1759,6 +1809,7 @@ fn agent_checks() -> (String, Vec<doctor::Check>) {
 
 /// The eBPF part of `mviewer doctor`: as root, it loads every program, so that
 /// the kernel's verifier has its say.
+#[cfg(feature = "collect")]
 fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     use doctor::{Check, Status};
     let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
@@ -1828,20 +1879,24 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(feature = "collect")]
     launch::raise_open_files_limit();
     remove_stale_rewind_files();
     match cli.command {
+        #[cfg(feature = "collect")]
         Command::Attach { pid, poll } => {
             poll.config()?;
             let info = target::inspect(pid)?;
             watch(pid, &poll, summary(&info, false), None)
         }
+        #[cfg(feature = "collect")]
         Command::Run { output, poll, launch, command } => {
             poll.config()?;
             let held = prepare_launch(&command, ProgramIo::Away(output.as_deref()), &poll, &launch)?;
             let pid = held.held.pid();
             watch(pid, &poll, launched_summary(pid, &command), Some(held))
         }
+        #[cfg(feature = "collect")]
         Command::Record {
             pid,
             output,
@@ -1891,6 +1946,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        #[cfg(feature = "collect")]
         Command::Serve { pid, socket, stay, poll, launch, command } => {
             poll.config()?;
             if poll.record.is_some() {
@@ -1907,6 +1963,7 @@ fn main() -> Result<()> {
         Command::View { socket, record, no_dvr, rewind_limit } => remote::view(&socket, record, no_dvr, rewind_limit),
         Command::Replay { files } => replay(&files),
         Command::Export { file, format, at, range, output } => export(&file, format, at, range, output),
+        #[cfg(feature = "collect")]
         Command::Doctor { pid } => {
             let mut report = doctor::run(pid);
             // After "Kernel features", before the target's own section.

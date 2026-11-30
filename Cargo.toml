@@ -37,11 +37,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The collectors: attach, run, record, serve and doctor, which need Linux.
+# Without them the binary replays, views what serve sends, and exports:
+# what another system can do with a recording.
+default = ["collect"]
+collect = ["dep:mv-proc", "dep:mv-trace"]
+
 [dependencies]
 mv-core.workspace = true
 mv-format.workspace = true
-mv-proc.workspace = true
-mv-trace.workspace = true
+mv-proc = { workspace = true, optional = true }
+mv-trace = { workspace = true, optional = true }
 mv-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
