@@ -6,13 +6,15 @@
 //! recording continue underneath. A replayed recording is the same thing
 //! without a present to return to.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 use mv_core::{Body, Event, Model};
-use mv_format::RecordingStats;
+use mv_format::{Player, RecordingStats};
 
 /// What the interface shows.
 #[derive(Debug)]
@@ -36,12 +38,28 @@ pub struct RecordingInfo {
     pub kept: bool,
 }
 
-/// What the timeline draws: RSS over time, the marks, and the programs
-/// the target executed.
-#[derive(Debug, Default)]
+/// What the timeline draws: RSS, the live heap and the rate of events
+/// over time, the marks, and the programs the target executed; and, for
+/// the Threads tab, how many allocations and frees each thread made.
+#[derive(Debug)]
 pub struct Timeline {
     /// `(time, RSS)` samples from the counters events.
     pub samples: Vec<(u64, u64)>,
+    /// `(time, live heap bytes)`, sampled every [`SAMPLE_NS`] of recorded
+    /// time while allocations are traced.
+    pub heap: Vec<(u64, u64)>,
+    /// Events in each [`Timeline::bucket_ns`] of recorded time since
+    /// `start`.
+    pub events: Vec<u32>,
+    pub bucket_ns: u64,
+    /// The bucket the latest event went to, `[start, end)` and its index,
+    /// so that the next one in it costs a comparison rather than a
+    /// division.
+    bucket: (u64, u64, usize),
+    /// Per thread, its allocations and frees over time.
+    pub threads: HashMap<u32, ThreadSeries>,
+    /// Recorded time of the next sample of the model.
+    pub next_sample_ns: u64,
     pub marks: Vec<(u64, Arc<str>)>,
     /// Each exec of a new program: an epoch, with the program's name.
     pub execs: Vec<(u64, Arc<str>)>,
@@ -49,13 +67,103 @@ pub struct Timeline {
     pub end: u64,
 }
 
+impl Default for Timeline {
+    fn default() -> Timeline {
+        Timeline {
+            samples: Vec::new(),
+            heap: Vec::new(),
+            events: Vec::new(),
+            bucket_ns: FIRST_BUCKET_NS,
+            bucket: (0, 0, 0),
+            threads: HashMap::new(),
+            next_sample_ns: 0,
+            marks: Vec::new(),
+            execs: Vec::new(),
+            start: None,
+            end: 0,
+        }
+    }
+}
+
 /// Keep the sample list bounded; halving it keeps the shape of the curve.
 const MAX_SAMPLES: usize = 8192;
 
+/// How often the model is sampled for the heap curve and the threads'
+/// rates, in recorded time.
+pub const SAMPLE_NS: u64 = 250_000_000;
+
+/// The events are counted in buckets of this much recorded time at first;
+/// the buckets double once [`MAX_SAMPLES`] of them span the session.
+const FIRST_BUCKET_NS: u64 = 100_000_000;
+
+/// What the model said at a moment, for the curves and the rates.
+#[derive(Clone, Debug, Default)]
+pub struct Sample {
+    pub ts_ns: u64,
+    /// Live bytes of the traced heap, when allocations are traced.
+    pub heap: Option<u64>,
+    pub threads: Vec<ThreadSample>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadSample {
+    pub tid: u32,
+    /// Allocations it made and frees it did, since tracing started.
+    pub allocs: u64,
+    pub frees: u64,
+}
+
+impl Sample {
+    /// The model as it is at `ts_ns`.
+    pub fn of(model: &Model, ts_ns: u64) -> Sample {
+        let heap = model.heap();
+        if heap.since_ns.is_none() {
+            return Sample { ts_ns, heap: None, threads: Vec::new() };
+        }
+        let threads = heap
+            .threads()
+            .iter()
+            .map(|(&tid, t)| ThreadSample { tid, allocs: t.tally.allocs, frees: t.frees_done })
+            .collect();
+        Sample { ts_ns, heap: Some(heap.total().live_bytes), threads }
+    }
+}
+
+/// A thread's allocations and frees over time, as running totals at the
+/// moments they changed.
+#[derive(Clone, Debug, Default)]
+pub struct ThreadSeries {
+    /// `(time, allocations, frees)`.
+    pub points: Vec<(u64, u64, u64)>,
+}
+
+impl ThreadSeries {
+    /// The running totals at `t`: those of the latest point not after it.
+    fn at(&self, t: u64) -> Option<(u64, u64, u64)> {
+        let i = self.points.partition_point(|p| p.0 <= t);
+        i.checked_sub(1).map(|i| self.points[i])
+    }
+
+    /// Allocations and frees a second over `(t - span, t]`, from the
+    /// points nearest each end.
+    pub fn rates(&self, t: u64, span: u64) -> (f64, f64) {
+        let (Some(now), before) = (self.at(t), self.at(t.saturating_sub(span))) else { return (0.0, 0.0) };
+        let before = before.unwrap_or((t.saturating_sub(span), 0, 0));
+        let secs = span as f64 / 1e9;
+        (now.1.saturating_sub(before.1) as f64 / secs, now.2.saturating_sub(before.2) as f64 / secs)
+    }
+}
+
 impl Timeline {
     pub fn observe(&mut self, e: &Event) {
-        self.start.get_or_insert(e.ts_ns);
+        let start = *self.start.get_or_insert(e.ts_ns);
         self.end = self.end.max(e.ts_ns);
+        let (from, to, index) = self.bucket;
+        if e.ts_ns >= from && e.ts_ns < to {
+            self.events[index] = self.events[index].saturating_add(1);
+        } else {
+            self.count_event(start, e.ts_ns);
+        }
         match &e.body {
             Body::Counters(c) => {
                 self.samples.push((e.ts_ns, c.rss));
@@ -74,6 +182,78 @@ impl Timeline {
         }
     }
 
+    /// Counts an event at `ts` outside the latest event's bucket.
+    fn count_event(&mut self, start: u64, ts: u64) {
+        let mut bucket = (ts.saturating_sub(start) / self.bucket_ns) as usize;
+        while bucket >= MAX_SAMPLES {
+            // Twice as long buckets, half as many.
+            self.events = self.events.chunks(2).map(|c| c.iter().sum()).collect();
+            self.bucket_ns *= 2;
+            bucket = (ts.saturating_sub(start) / self.bucket_ns) as usize;
+        }
+        if bucket >= self.events.len() {
+            self.events.resize(bucket + 1, 0);
+        }
+        self.events[bucket] = self.events[bucket].saturating_add(1);
+        let from = start + bucket as u64 * self.bucket_ns;
+        self.bucket = (from, from + self.bucket_ns, bucket);
+    }
+
+    /// Takes in a sample of the model.
+    pub fn add(&mut self, sample: Sample) {
+        let ts = sample.ts_ns;
+        self.next_sample_ns = ts + SAMPLE_NS;
+        if let Some(bytes) = sample.heap {
+            self.heap.push((ts, bytes));
+            if self.heap.len() > MAX_SAMPLES {
+                self.heap = self.heap.iter().step_by(2).copied().collect();
+            }
+        }
+        for t in sample.threads {
+            let series = self.threads.entry(t.tid).or_default();
+            if series.points.last().is_some_and(|p| (p.1, p.2) == (t.allocs, t.frees)) {
+                continue;
+            }
+            series.points.push((ts, t.allocs, t.frees));
+            if series.points.len() > MAX_SAMPLES {
+                // Running totals: dropping every other point only makes the
+                // rates coarser. The latest stays.
+                let last = *series.points.last().expect("not empty");
+                series.points = series.points.iter().step_by(2).copied().collect();
+                if series.points.last() != Some(&last) {
+                    series.points.push(last);
+                }
+            }
+        }
+    }
+
+    /// Events a second in each of `n` equal parts of `[from, to)`, from the
+    /// counts per bucket; a bucket that spans several parts is shared among
+    /// them by how much of it each covers.
+    pub fn event_rates(&self, from: u64, to: u64, n: usize) -> Vec<f64> {
+        let Some(start) = self.start else { return vec![0.0; n] };
+        let (span, bw) = (to.saturating_sub(from).max(1) as u128, self.bucket_ns as u128);
+        (0..n as u128)
+            .map(|c| {
+                let c0 = (from as u128 + span * c / n as u128).max(start as u128);
+                let c1 = from as u128 + span * (c + 1) / n as u128;
+                if c1 <= c0 {
+                    return 0.0;
+                }
+                let first = (c0 - start as u128) / bw;
+                let last = ((c1 - start as u128).div_ceil(bw)).min(self.events.len() as u128);
+                let events: f64 = (first..last)
+                    .map(|b| {
+                        let (b0, b1) = (start as u128 + b * bw, start as u128 + (b + 1) * bw);
+                        let overlap = b1.min(c1).saturating_sub(b0.max(c0));
+                        self.events[b as usize] as f64 * overlap as f64 / bw as f64
+                    })
+                    .sum();
+                events / ((c1 - c0) as f64 / 1e9)
+            })
+            .collect()
+    }
+
     /// Seconds from the start of the session to `t`.
     pub fn rel(&self, t: u64) -> f64 {
         t.saturating_sub(self.start.unwrap_or(t)) as f64 / 1e9
@@ -86,6 +266,24 @@ impl Timeline {
         all.extend(self.execs.iter().map(|(t, n)| (*t, format!("exec {n}"))));
         all.sort();
         all.iter().find(|(m, _)| *m > t).or_else(|| all.first()).cloned()
+    }
+}
+
+/// Replays a recording in a thread of its own and sends a [`Sample`] of
+/// its model every [`SAMPLE_NS`] of recorded time, for the curves of a
+/// replay, whose timeline is otherwise read without a model. Stops when the
+/// receiver is gone.
+pub fn sample_recording(mut player: Player, to: Sender<Sample>) {
+    let Some((first, last)) = player.time_range() else { return };
+    if player.seek_index(0).is_err() {
+        return;
+    }
+    let mut t = first;
+    loop {
+        if player.advance_to(t, |_, _| false).is_err() || to.send(Sample::of(player.model(), t)).is_err() || t >= last {
+            return;
+        }
+        t = (t + SAMPLE_NS).min(last);
     }
 }
 
@@ -166,6 +364,42 @@ mod tests {
     use super::*;
     use mv_core::vma::classify;
     use mv_core::{Perms, Source, Vma};
+
+    #[test]
+    fn events_are_counted_per_bucket_and_spread_over_the_columns_drawn() {
+        let mut tl = Timeline::default();
+        let ev = |ts| Event { ts_ns: ts, tid: 1, src: Source::Agent, body: Body::Free { addr: 0x10, size: None } };
+        // 10 events in the first 100 ms, 30 in the next.
+        (0..10).for_each(|i| tl.observe(&ev(i * 1_000_000)));
+        (0..30).for_each(|i| tl.observe(&ev(100_000_000 + i * 1_000_000)));
+        assert_eq!(tl.events, [10, 30]);
+        let rates = tl.event_rates(0, 200_000_000, 4);
+        assert_eq!(rates, [100.0, 100.0, 300.0, 300.0], "per second, a bucket shared by two columns");
+        assert_eq!(tl.event_rates(0, 200_000_000, 1), [200.0]);
+        // A session longer than the buckets can count doubles them.
+        tl.observe(&ev(FIRST_BUCKET_NS * MAX_SAMPLES as u64));
+        assert_eq!(tl.bucket_ns, 2 * FIRST_BUCKET_NS);
+        assert_eq!(tl.events[0], 40);
+    }
+
+    #[test]
+    fn a_threads_rates_come_from_its_running_totals() {
+        let mut tl = Timeline::default();
+        let s = |ts: u64, allocs, frees| Sample {
+            ts_ns: ts * 250_000_000,
+            heap: Some(0),
+            threads: vec![ThreadSample { tid: 3, allocs, frees }],
+        };
+        for (ts, allocs, frees) in [(0, 0, 0), (1, 100, 10), (2, 200, 20), (3, 200, 20), (4, 400, 40), (5, 400, 40)] {
+            tl.add(s(ts, allocs, frees));
+        }
+        let series = &tl.threads[&3];
+        assert_eq!(series.points.len(), 4, "unchanged totals are not kept");
+        // From 250 ms to 1.25 s: 300 allocations, 30 frees.
+        assert_eq!(series.rates(1_250_000_000, 1_000_000_000), (300.0, 30.0));
+        assert_eq!(series.rates(5_000_000_000, 1_000_000_000), (0.0, 0.0), "idle since");
+        assert_eq!(tl.heap.len(), 6);
+    }
 
     #[test]
     fn a_watched_cell_changes_when_a_block_is_allocated_or_freed_in_it() {

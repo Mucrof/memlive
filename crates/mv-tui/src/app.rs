@@ -17,7 +17,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
-use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
+use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 
@@ -330,6 +330,9 @@ pub struct App {
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
     pub timeline: Timeline,
+    /// Samples of a replayed recording's model, for its curves, read in a
+    /// thread of their own (see [`crate::history::sample_recording`]).
+    samples: Option<Receiver<Sample>>,
     pub watch: Option<Watch>,
     pub prompt: Option<Prompt>,
     status: Option<(String, Instant)>,
@@ -337,6 +340,9 @@ pub struct App {
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
     pub threads_selected: usize,
+    /// The Threads tab's arenas per thread, and when they were found: they
+    /// are found again at most twice a second.
+    pub thread_arenas: std::cell::RefCell<Option<(Instant, heapview::ThreadArenas)>>,
     pub sites_selected: usize,
     pub sites_sort: SiteSort,
     /// The site of the Sites tab opened into its call paths (`l`), by name.
@@ -469,6 +475,7 @@ impl App {
             walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
+            samples: None,
             watch: None,
             prompt: None,
             status: None,
@@ -476,6 +483,7 @@ impl App {
             mappings_selected: 0,
             mappings_sort: SortKey::Address,
             threads_selected: 0,
+            thread_arenas: Default::default(),
             sites_selected: 0,
             sites_sort: SiteSort::Live,
             sites_open: None,
@@ -649,11 +657,26 @@ impl App {
             if let Some((first, last)) = player.time_range() {
                 (timeline.start, timeline.end) = (Some(first), last);
             }
-            let samples = &mut timeline.samples;
-            if let Err(e) = player.for_each_keyframe(512, |t, m| samples.push((t, m.counters().rss))) {
+            let mut taken = Vec::new();
+            if let Err(e) = player.for_each_keyframe(512, |t, m| taken.push((t, m.counters().rss, Sample::of(m, t)))) {
                 self.set_status(format!("reading the recording: {e:#}"));
             }
+            for (t, rss, sample) in taken {
+                timeline.samples.push((t, rss));
+                timeline.add(sample);
+            }
             self.set_status("a recording of snapshots: , and . step from one snapshot to the next");
+        } else if let Ok(reader) = player.reader().reopen() {
+            // The heap curve and the threads' rates need the model over
+            // time: another player reads them meanwhile.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let player = Player::new(reader);
+            let spawned = std::thread::Builder::new()
+                .name("mv-samples".into())
+                .spawn(move || crate::history::sample_recording(player, tx));
+            if spawned.is_ok() {
+                self.samples = Some(rx);
+            }
         }
         let end = player.total_events();
         if let Err(e) = player.seek_index(end) {
@@ -717,6 +740,9 @@ impl App {
                 for e in events {
                     self.timeline.observe(&e);
                     self.live.apply_ref(&e);
+                    if e.ts_ns >= self.timeline.next_sample_ns {
+                        self.timeline.add(Sample::of(&self.live, e.ts_ns));
+                    }
                     // While following the present, a change to the watched
                     // cell is announced; playback of the past stops on it
                     // instead (see `tick`).
@@ -962,8 +988,28 @@ impl App {
     /// Advances playback by `elapsed` wall time. Returns true if the view
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
-        let read = self.poll_biography() | self.poll_findings();
+        let read = self.poll_biography() | self.poll_findings() | self.poll_samples();
         self.tick_playback(elapsed) || read
+    }
+
+    /// Takes the samples a replay's sampler sent; true if any.
+    fn poll_samples(&mut self) -> bool {
+        let Some(rx) = &self.samples else { return false };
+        let mut any = false;
+        loop {
+            match rx.try_recv() {
+                Ok(sample) => {
+                    self.timeline.add(sample);
+                    any = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.samples = None;
+                    break;
+                }
+            }
+        }
+        any
     }
 
     /// Takes the result of a pointer scan, once it is there.

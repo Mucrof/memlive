@@ -248,6 +248,32 @@ pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     rows
 }
 
+/// Per thread, the arena holding most of its live bytes and that share.
+pub type ThreadArenas = HashMap<u32, (ArenaId, f64)>;
+
+/// Per thread, the arena holding most of its live bytes, and the share of
+/// them it holds. glibc gives each thread an arena, but a thread's cache
+/// (tcache) also hands it chunks that other threads freed, from their
+/// arenas: a thread that frees blocks of others allocates in their arenas
+/// too. Blocks mapped on their own count as a place of their own.
+pub fn thread_arenas(model: &Model) -> ThreadArenas {
+    let mut bytes: HashMap<u32, HashMap<ArenaId, u64>> = HashMap::new();
+    for v in model.vmas() {
+        let Some(id) = model.arena_of(v) else { continue };
+        for (_, al) in model.heap().overlapping(v.start, v.end) {
+            *bytes.entry(al.tid).or_default().entry(id).or_default() += al.size;
+        }
+    }
+    bytes
+        .into_iter()
+        .filter_map(|(tid, by_arena)| {
+            let total: u64 = by_arena.values().sum();
+            let (id, most) = by_arena.into_iter().max_by_key(|(id, b)| (*b, std::cmp::Reverse(*id)))?;
+            (total > 0).then(|| (tid, (id, most as f64 / total as f64)))
+        })
+        .collect()
+}
+
 /// The largest cell whose blocks the inspector lists one by one; for a
 /// larger cell it gives totals.
 pub const BLOCK_LIST_MAX_CELL: u64 = 64 * 1024;

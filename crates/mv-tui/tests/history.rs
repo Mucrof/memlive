@@ -158,9 +158,11 @@ fn screen(app: &mut App) -> String {
 fn split_screen(screen: &str) -> (String, String) {
     let lines: Vec<&str> = screen.lines().collect();
     let top = lines.iter().position(|l| l.contains(" timeline · ")).expect("a timeline panel");
-    // The panel is its title line, two lines of chart and its bottom border.
-    let time = [&lines[..1], &lines[top..top + 4]].concat().join("\n");
-    let rest = [&lines[1..top], &lines[top + 4..]].concat().join("\n");
+    // The panel is its title line, its curves and marks, and its bottom
+    // border, which names the curves and their peaks.
+    let end = top + lines[top..].iter().position(|l| l.starts_with('└')).expect("the panel's bottom border") + 1;
+    let time = [&lines[..1], &lines[top..end]].concat().join("\n");
+    let rest = [&lines[1..top], &lines[end..]].concat().join("\n");
     (time, rest)
 }
 
@@ -246,7 +248,7 @@ fn the_playhead_is_visible_while_following_the_present() {
     let width = panel.lines().next().unwrap().chars().count();
     let col = playhead_column(&panel).expect("the playhead is drawn");
     assert!(col + 3 >= width, "at the right end: column {col} of {width}\n{panel}");
-    assert!(panel.contains("peak RSS"), "{panel}");
+    assert!(panel.contains("RSS ▇ peak"), "{panel}");
     writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
 }

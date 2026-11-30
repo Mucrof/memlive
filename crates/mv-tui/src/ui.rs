@@ -37,6 +37,9 @@ const INSPECTOR_MIN_LINES: u16 = 16;
 const KERNEL_HALF: u64 = 1 << 63;
 /// Below this width the inspector would squeeze the grid too much.
 const MIN_WIDTH_FOR_INSPECTOR: u16 = 90;
+/// From this terminal height on, the timeline draws the live heap and the
+/// rate of events under RSS; below it, RSS alone.
+const TALL_TIMELINE_FROM: u16 = 40;
 
 /// The cursor is bright red in every view. The kind, permission and page-state
 /// palettes avoid saturated red so that it stands out; in the per-object
@@ -62,11 +65,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// Draws `app` into `area` of the frame (all of it but the process bar,
 /// when several processes are shown).
 pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
+    // The timeline's three curves when there is room for them and a map.
+    let timeline_rows = if area.height >= TALL_TIMELINE_FROM { 6 } else { 4 };
     let [header, tabs, body, timeline, status] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(1),
         Constraint::Min(3),
-        Constraint::Length(4),
+        Constraint::Length(timeline_rows),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -1191,13 +1196,46 @@ fn rel_secs(app: &App, ts: u64) -> f64 {
     ts.saturating_sub(start) as f64 / 1e9
 }
 
+/// Columns of a thread's sparkline, and the recorded time each covers.
+const SPARK_COLUMNS: usize = 16;
+const SPARK_STEP_NS: u64 = 2_000_000_000;
+
 fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
     let view = app.view();
     let now = view.last_ts_ns();
+    let playhead = app.playhead();
     let main_stack = view.vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| (v.start, v.end));
     let size = |b: u64| format_size_short(b);
+    let traced = view.heap().since_ns.is_some();
+    // Allocations a second in each step of the last 32 seconds, per
+    // thread, on one scale for all threads.
+    let spark: std::collections::HashMap<u32, Vec<f64>> = app
+        .timeline
+        .threads
+        .iter()
+        .map(|(tid, series)| {
+            let cols = (0..SPARK_COLUMNS as u64)
+                .map(|i| {
+                    let t = playhead.saturating_sub((SPARK_COLUMNS as u64 - 1 - i) * SPARK_STEP_NS);
+                    series.rates(t, SPARK_STEP_NS).0
+                })
+                .collect();
+            (*tid, cols)
+        })
+        .collect();
+    let spark_peak = spark.values().flatten().copied().fold(0.0, f64::max).max(1e-9);
+    // Which arena holds each thread's live bytes: a walk over every block,
+    // so done at most twice a second.
+    let arenas = {
+        let mut cache = app.thread_arenas.borrow_mut();
+        if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(500)) {
+            *cache = Some((std::time::Instant::now(), crate::heapview::thread_arenas(view)));
+        }
+        cache.as_ref().map(|(_, a)| a.clone()).unwrap_or_default()
+    };
+    const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let rows: Vec<Row> = view
         .threads()
         .values()
@@ -1216,19 +1254,54 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 String::new()
             };
-            let traced = view.heap().since_ns.is_some();
+            let series = app.timeline.threads.get(&t.tid);
+            let (alloc_rate, free_rate) = series.map_or((0.0, 0.0), |s| s.rates(playhead, 1_000_000_000));
+            let rate = |r: f64| if traced && series.is_some() { format_count(r) } else { String::new() };
+            let sparkline: String = spark
+                .get(&t.tid)
+                .map(|cols| {
+                    cols.iter()
+                        .map(|&v| {
+                            if v <= 0.0 {
+                                LEVELS[0]
+                            } else {
+                                LEVELS[((v / spark_peak * 8.0).ceil() as usize).clamp(1, 8)]
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let arena = match arenas.get(&t.tid) {
+                Some(&(id, share)) => {
+                    let name = match id {
+                        mv_core::arena::ArenaId::Main => "brk".to_string(),
+                        mv_core::arena::ArenaId::At(base) => format!("{base:x}"),
+                        mv_core::arena::ArenaId::OnTheirOwn => "own maps".to_string(),
+                    };
+                    format!("{name} {:.0}%", 100.0 * share)
+                }
+                None => String::new(),
+            };
+            let growth = app.diff.as_ref().filter(|_| traced).map(|b| {
+                let before = b.heap.threads().get(&t.tid).map_or(0, |bt| bt.tally.live_bytes);
+                signed_size(h.tally.live_bytes as i64 - before as i64)
+            });
             Row::new(vec![
                 Cell::from(t.tid.to_string()),
                 Cell::from(format!("{}{}", t.name, if main { " (main)" } else { "" })),
-                Cell::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
                 Cell::from(if traced { size(h.tally.live_bytes) } else { String::new() }),
+                Cell::from(growth.unwrap_or_default()),
+                Cell::from(rate(alloc_rate)),
+                Cell::from(rate(free_rate)),
+                Cell::from(Span::styled(sparkline, Style::new().fg(Color::Magenta))),
+                Cell::from(arena),
+                Cell::from(xfree),
                 Cell::from(if traced { h.tally.allocs.to_string() } else { String::new() }),
                 Cell::from(if traced { h.frees_done.to_string() } else { String::new() }),
-                Cell::from(xfree),
+                Cell::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
                 Cell::from(stack.map(|(s, e)| size(e - s)).unwrap_or_default()),
                 Cell::from(used(t.sp)),
                 Cell::from(used(t.sp_lowest)),
-                Cell::from(stack.map(|(s, _)| format!("{s:#x}")).unwrap_or_default()),
             ])
         })
         .collect();
@@ -1236,38 +1309,51 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let header = Row::new([
         "tid",
         "name",
-        "seen for",
         "live heap",
+        "growth",
+        "alloc/s",
+        "free/s",
+        "allocations, 32s",
+        "arena of its bytes",
+        "x-free",
         "allocs",
         "frees",
-        "x-free",
+        "seen for",
         "stack",
         "sp depth",
         "deepest",
-        "stack at",
     ])
     .style(dim().bold());
+    let baseline = match &app.diff {
+        Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
+        None if traced => " · d: baseline".to_string(),
+        None => String::new(),
+    };
     let title = if view.is_traced() {
         format!(
-            " threads · {n} · traced: stacks from clone3, depth from the stack pointer when switched out · Enter shows the stack "
+            " threads · {n}{baseline} · traced: stacks from clone3, depth from the stack pointer when switched out · Enter shows the stack "
         )
     } else {
-        format!(" threads · {n} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
+        format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
     };
     let mut state = TableState::default().with_selected(Some(app.threads_selected.min(n.saturating_sub(1))));
     *state.offset_mut() = app.threads_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let widths = [
+        Constraint::Length(8),
+        Constraint::Length(20),
         Constraint::Length(9),
-        Constraint::Length(26),
-        Constraint::Length(9),
-        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(SPARK_COLUMNS as u16),
+        Constraint::Length(18),
+        Constraint::Length(6),
+        Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(8),
         Constraint::Length(7),
         Constraint::Length(8),
-        Constraint::Length(9),
         Constraint::Length(8),
-        Constraint::Length(16),
     ];
     let table = Table::new(rows, widths)
         .header(header)
@@ -2037,62 +2123,105 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
         time_state(app),
         tl.rel(app.present())
     );
-    let block = Block::bordered().title(title).border_style(faint());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let (Some(start), w) = (tl.start, inner.width as u64) else { return };
-    if w < 2 || inner.height < 2 {
+    let (Some(start), w) = (tl.start, area.width.saturating_sub(2) as u64) else {
+        f.render_widget(Block::bordered().title(title).border_style(faint()), area);
         return;
-    }
+    };
     // The timeline always reaches the present, also while the view is
     // paused in the past: what was recorded since then piles up, dimmed, to
     // the right of the playhead.
     let end = app.present();
     let span = end.saturating_sub(start).max(1);
-    let x_of = |t: u64| ((t.saturating_sub(start) as u128 * (w - 1) as u128) / span as u128) as u64;
-    // Highest RSS in each column. Counters are only reported when they
-    // change, so a column without a sample carries the previous value on.
-    let mut cols: Vec<Option<u64>> = vec![None; w as usize];
-    for &(t, rss) in tl.samples.iter().filter(|(t, _)| *t <= end) {
-        let x = x_of(t) as usize;
-        cols[x] = Some(cols[x].map_or(rss, |v| v.max(rss)));
-    }
+    let x_of = |t: u64| ((t.saturating_sub(start) as u128 * w.saturating_sub(1) as u128) / span as u128) as u64;
     let last_x = x_of(end) as usize;
-    let mut carried = 0;
-    let cols: Vec<u64> = cols
+    // Highest value in each column. Samples come when something changed,
+    // so a column without one carries the previous value on.
+    let columns = |samples: &[(u64, u64)]| -> Vec<f64> {
+        let mut cols: Vec<Option<u64>> = vec![None; w as usize];
+        for &(t, v) in samples.iter().filter(|(t, _)| *t <= end) {
+            let x = x_of(t) as usize;
+            cols[x] = Some(cols[x].map_or(v, |c| c.max(v)));
+        }
+        let mut carried = 0;
+        cols.iter()
+            .enumerate()
+            .map(|(x, c)| {
+                if let Some(v) = c {
+                    carried = *v;
+                }
+                if x <= last_x { carried as f64 } else { 0.0 }
+            })
+            .collect()
+    };
+    // What fits under the title: RSS, then the heap if allocations are
+    // traced, then the rate of events, each in a color of its own.
+    let rows = area.height.saturating_sub(3) as usize;
+    let mut curves: Vec<(&str, Color, Vec<f64>, String)> = Vec::new();
+    let rss = columns(&tl.samples);
+    let peak = rss.iter().copied().fold(0.0, f64::max);
+    curves.push(("RSS", Color::Cyan, rss, format!("peak {}", format_size_short(peak as u64))));
+    if !tl.heap.is_empty() && curves.len() < rows {
+        let heap = columns(&tl.heap);
+        let peak = heap.iter().copied().fold(0.0, f64::max);
+        curves.push(("heap", Color::Green, heap, format!("peak {}", format_size_short(peak as u64))));
+    }
+    if curves.len() < rows {
+        let mut rates = tl.event_rates(start, end, (last_x + 1).min(w as usize));
+        rates.resize(w as usize, 0.0);
+        let peak = rates.iter().copied().fold(0.0, f64::max);
+        curves.push(("events", Color::Magenta, rates, format!("peak {}/s", format_count(peak))));
+    }
+    let legend: Vec<Span> = curves
         .iter()
         .enumerate()
-        .map(|(x, c)| {
-            if let Some(v) = c {
-                carried = *v;
-            }
-            if x <= last_x { carried } else { 0 }
+        .flat_map(|(i, (name, color, _, peak))| {
+            [
+                Span::styled(if i == 0 { " " } else { " · " }, faint()),
+                Span::styled(format!("{name} "), dim()),
+                Span::styled("▇", Style::new().fg(*color)),
+                Span::styled(format!(" {peak}"), dim()),
+            ]
         })
+        .chain([Span::raw(" ")])
         .collect();
-    let peak = cols.iter().copied().max().unwrap_or(0).max(1);
+    let block = Block::bordered().title(title).title_bottom(Line::from(legend)).border_style(faint());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if w < 2 || inner.height < 2 {
+        return;
+    }
     const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
     let buf = f.buffer_mut();
     let playhead = x_of(app.playhead().clamp(start, end));
-    for (x, &v) in cols.iter().enumerate() {
-        let level = ((v as u128 * 8).div_ceil(peak as u128)) as usize;
-        let style = if (x as u64) <= playhead { Style::new().fg(Color::Cyan) } else { faint() };
-        put(buf, inner.x + x as u16, inner.y, LEVELS[level.min(8)], style);
+    for (row, (_, color, values, _)) in curves.iter().enumerate() {
+        let peak = values.iter().copied().fold(0.0, f64::max).max(1e-9);
+        for (x, &v) in values.iter().enumerate() {
+            let level = if v <= 0.0 { 0 } else { ((v / peak * 8.0).ceil() as usize).clamp(1, 8) };
+            let style = if (x as u64) <= playhead { Style::new().fg(*color) } else { faint() };
+            put(buf, inner.x + x as u16, inner.y + row as u16, LEVELS[level], style);
+        }
     }
-    let marks_y = inner.y + 1;
-    // The peak goes on the left of the marks line, out of the way of the
-    // playhead, which sits at the right end while following the present
-    // (drawn there, the label used to hide it). Marks and the playhead are
-    // drawn after it, so that they are never covered.
-    let peak_label = format!("peak RSS {}", format_size_short(peak));
-    if (peak_label.len() as u64) < w / 2 {
-        buf.set_string(inner.x, marks_y, peak_label, faint());
-    }
-    for (t, _) in tl.marks.iter().filter(|(t, _)| *t <= end) {
-        put(buf, inner.x + x_of(*t) as u16, marks_y, "◆", Style::new().fg(Color::Yellow));
-    }
-    // An exec starts a new epoch: the program before it is gone.
-    for (t, _) in tl.execs.iter().filter(|(t, _)| *t <= end) {
-        put(buf, inner.x + x_of(*t) as u16, marks_y, "▼", Style::new().fg(Color::White).bold());
+    // Marks and epochs on the last line, named where the name fits before
+    // the next one; the playhead is drawn last, so that nothing covers it.
+    let marks_y = inner.y + inner.height - 1;
+    let mut points: Vec<(u64, &str, Style, &str)> = tl
+        .marks
+        .iter()
+        .filter(|(t, _)| *t <= end)
+        .map(|(t, label)| (x_of(*t), "◆", Style::new().fg(Color::Yellow), &**label))
+        .chain(tl.execs.iter().filter(|(t, _)| *t <= end).map(|(t, name)| {
+            // An exec starts a new epoch: the program before it is gone.
+            (x_of(*t), "▼", Style::new().fg(Color::White).bold(), &**name)
+        }))
+        .collect();
+    points.sort_by_key(|p| p.0);
+    for (i, &(x, symbol, style, label)) in points.iter().enumerate() {
+        put(buf, inner.x + x as u16, marks_y, symbol, style);
+        let room = points.get(i + 1).map_or(w, |next| next.0).saturating_sub(x + 2) as usize;
+        if room >= 3 {
+            let text = clip(label, room.min(24));
+            buf.set_string(inner.x + x as u16 + 2, marks_y, text, style.remove_modifier(Modifier::BOLD));
+        }
     }
     put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());
 }
