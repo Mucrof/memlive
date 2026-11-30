@@ -61,4 +61,16 @@ fn main() {
         println!("cargo::rustc-env=MV_POOLS={}", out.display());
         println!("cargo::rustc-cfg=pools_program");
     }
+    println!("cargo::rustc-check-cfg=cfg(forks_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("forks");
+    let status = Command::new("gcc")
+        .args(["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
+        .arg("cpp/forks.c")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_FORKS={}", out.display());
+        println!("cargo::rustc-cfg=forks_program");
+    }
 }

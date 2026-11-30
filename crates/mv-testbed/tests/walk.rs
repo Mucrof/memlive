@@ -91,7 +91,7 @@ fn a_walk_completes_the_heap_of_a_running_program() {
     // Attach: trace allocations from now on, then walk what was there.
     let attach = Instant::now();
     let (tx, rx) = mpsc::sync_channel(1 << 16);
-    let tracer = Tracer::start(pid, TraceConfig::default(), tx).expect("starting eBPF tracing");
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx, None).expect("starting eBPF tracing");
     assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
     let mut p = Pipeline::new();
     p.feed(vec![snapshot(pid)], false);

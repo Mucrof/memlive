@@ -320,17 +320,26 @@ fn simple(kind: u32, tid: u32, tgid: u32, args: [u64; 6]) -> Record {
 
 #[tracepoint]
 pub fn task_newtask(ctx: TracePointContext) -> u32 {
-    // Runs in the parent, which must belong to the target.
-    let Some((tid, tgid, _)) = tracked() else { return 0 };
+    // Runs in the parent, which must belong to the target, before the
+    // child runs: a child added to `TARGETS` here is watched from its
+    // first instruction.
+    let Some((tid, tgid, parent)) = tracked() else { return 0 };
     let Some(cfg) = config() else { return 0 };
     let child: i32 = field(&ctx, cfg.newtask_pid);
     let flags: u64 = field(&ctx, cfg.newtask_flags);
-    // A forked process (neither flag) has an address space of its own: it
-    // is reported, as a child, but not watched.
     if flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0 {
-        // Not a thread, but it shares the target's memory: its mmaps land
-        // in our address space until it executes a program or exits.
-        let _ = TARGETS.insert(&(child as u32), &role::SHARES_MEMORY, 0);
+        // Not a thread, but it shares its parent's memory: its mmaps land
+        // in that address space until it executes a program or exits.
+        let shares = if matches!(parent, role::FORKED | role::SHARES_FORKED) {
+            role::SHARES_FORKED
+        } else {
+            role::SHARES_MEMORY
+        };
+        let _ = TARGETS.insert(&(child as u32), &shares, 0);
+    } else if flags & CLONE_THREAD == 0 && cfg.follow_forks != 0 {
+        // A forked process, with an address space of its own: watched when
+        // children are followed, reported as a child in any case.
+        let _ = TARGETS.insert(&(child as u32), &role::FORKED, 0);
     }
     let [c0, c1] = comm(&ctx, cfg.newtask_comm);
     emit(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]));
@@ -342,7 +351,8 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     let Some((tid, tgid, role)) = tracked() else { return 0 };
     let Some(cfg) = config() else { return 0 };
     let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
-    if role == role::SHARES_MEMORY && (group_dead != 0 || tid == tgid) {
+    let shares = matches!(role, role::SHARES_MEMORY | role::SHARES_FORKED);
+    if (shares && (group_dead != 0 || tid == tgid)) || (role == role::FORKED && group_dead != 0) {
         let _ = TARGETS.remove(&tgid);
     }
     let _ = LAST_SP.remove(&tid);
@@ -354,10 +364,15 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
 #[tracepoint]
 pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let Some((tid, tgid, role)) = tracked() else { return 0 };
-    let shared = role == role::SHARES_MEMORY;
+    let shared = matches!(role, role::SHARES_MEMORY | role::SHARES_FORKED);
     if shared {
-        // It has its own, new address space now.
-        let _ = TARGETS.remove(&tgid);
+        // It has its own, new address space now: a child process, watched
+        // from here on when children are followed.
+        if config().is_some_and(|c| c.follow_forks != 0) {
+            let _ = TARGETS.insert(&tgid, &role::FORKED, 0);
+        } else {
+            let _ = TARGETS.remove(&tgid);
+        }
     }
     // The name of the program it now runs.
     let name = bpf_get_current_comm().unwrap_or_default();
@@ -417,8 +432,10 @@ pub fn rss_stat(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     // `curr` says the counters belong to the current task's process; other
     // updates (reclaim by kswapd, for example) are picked up by polling.
+    // Only the target's address space has its counters here; a child's
+    // come from polling its /proc files.
     let curr: u32 = field(&ctx, cfg.rss_curr);
-    if curr == 0 || tracked().is_none() {
+    if curr == 0 || !matches!(tracked(), Some((_, _, role::TARGET | role::SHARES_MEMORY))) {
         return 0;
     }
     let member: i32 = field(&ctx, cfg.rss_member);

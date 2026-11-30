@@ -91,7 +91,7 @@ fn live_heap_matches_the_programs_own_accounting() {
     let state = std::env::var("MV_HEAP_ALLOC").is_ok_and(|v| v == "state");
     let alloc = if state { mv_trace::AllocMode::State } else { mv_trace::AllocMode::Events };
     let tracer =
-        Tracer::start(pid, TraceConfig { alloc, ..TraceConfig::default() }, tx).expect("starting eBPF tracing");
+        Tracer::start(pid, TraceConfig { alloc, ..TraceConfig::default() }, tx, None).expect("starting eBPF tracing");
     assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
     let mut p = Pipeline::new();
     p.feed(vec![snapshot(pid)], false);

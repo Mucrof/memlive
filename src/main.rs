@@ -20,6 +20,9 @@ use mv_proc::{
 use mv_tui::history::RecordingInfo;
 use mv_tui::{App, TargetSummary};
 
+use crate::family::{Family, Feed};
+
+mod family;
 mod remote;
 
 #[derive(Parser)]
@@ -369,10 +372,12 @@ struct PollArgs {
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
     rewind_limit: Option<u64>,
     /// Follow child processes: each process the program forks or spawns gets a
-    /// session of its own, collected like the program's, from when it is first
-    /// seen. P switches between them. At most 16 are shown; the oldest that
-    /// have ended make room for new ones. With --record, a child's recording is
-    /// named after the program's, with the child's pid.
+    /// session of its own, collected like the program's. Attached as root, a
+    /// child is traced from its fork, and its session starts with its parent's
+    /// memory, heap blocks included; otherwise it is followed from when it is
+    /// first seen. P switches between them. At most 16 are shown; the oldest
+    /// that have ended make room for new ones. With --record, a child's
+    /// recording is named after the program's, with the child's pid.
     #[arg(long, short = 'f')]
     follow_forks: bool,
     /// Do not walk the heap when attaching. A walk reads glibc's records of
@@ -463,7 +468,7 @@ fn record(
         libc::signal(libc::SIGINT, stop_recording as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop_recording as *const () as libc::sighandler_t);
     }
-    let mut c = Collectors::start(pid, poll, &mut target, launch, false)?;
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let collected = c.collected.take().expect("not taken yet");
     // What the recorder forwards, which the interface would show: read
     // here only to see the program exit.
@@ -568,6 +573,7 @@ fn start_tracer(
     poll: &PollArgs,
     launch: Option<&Launch>,
     tx: &mpsc::SyncSender<Message>,
+    family: Option<&Arc<Family>>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
@@ -590,7 +596,11 @@ fn start_tracer(
         from_start: launch.is_some(),
         ..Default::default()
     };
-    match mv_trace::Tracer::start(pid, cfg, tx.clone()) {
+    // Children are followed from their fork by the tracer when it traces
+    // their allocations too; the agent, which does it for a launched
+    // program, stops in its children.
+    let streams = family.filter(|_| !agent).map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+    match mv_trace::Tracer::start(pid, cfg, tx.clone(), streams) {
         Ok(t) => {
             if let Err(why) = &t.allocator
                 && poll.alloc != Alloc::Off
@@ -895,31 +905,50 @@ struct Collectors {
     poller: Option<Poller>,
     agent_reader: Option<mv_trace::agent::AgentReader>,
     tracer: Option<mv_trace::Tracer>,
+    /// A child followed from its fork: its stream belongs to the family,
+    /// which forgets it when the collectors stop.
+    family: Option<(Arc<Family>, u32)>,
 }
 
 impl Collectors {
     /// Starts the collectors for `pid`. With `launch`, the program is held
     /// before it executes: tracing is set up first, then it is released.
     /// `descendant` says that mviewer may stop and read the process without
-    /// root, being its ancestor: a child of a launched program. Fills in
-    /// how events and residency are collected in `target`.
+    /// root, being its ancestor: a child of a launched program. With
+    /// `family`, the tracer and the agent follow the target's children
+    /// from their fork. A child followed so comes with its `feed`: its events,
+    /// from its parent's tracer and agent, and the sequencer that orders them.
+    /// Fills in how events and residency are collected in `target`.
     fn start(
         pid: u32,
         poll: &PollArgs,
         target: &mut TargetSummary,
         launch: Option<Launch>,
         descendant: bool,
+        family: Option<&Arc<Family>>,
+        feed: Option<Feed>,
     ) -> Result<Collectors> {
         let mut cfg = poll.config()?;
+        let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
-        let (tx, unsorted) = mv_core::pipeline();
-        let (sorted_tx, collected) = mv_core::pipeline();
-        let (sequencer, _seq_stats) =
-            mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+        let (tx, collected, sequencer) = match feed {
+            Some(f) => (f.tx, f.collected, f.sequencer),
+            None => {
+                let (tx, unsorted) = mv_core::pipeline();
+                let (sorted_tx, collected) = mv_core::pipeline();
+                let (sequencer, _seq_stats) =
+                    mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+                (tx, collected, sequencer)
+            }
+        };
         // eBPF first, so that nothing the target does from the first /proc
-        // snapshot on is missed.
-        let (tracer, why_not) = start_tracer(pid, poll, launch.as_ref(), &tx)?;
+        // snapshot on is missed. A child followed from its fork is traced
+        // by its parent's tracer and agent already.
+        let (tracer, why_not) = match fed {
+            Some(_) => (None, String::new()),
+            None => start_tracer(pid, poll, launch.as_ref(), &tx, family)?,
+        };
         let mut sources: Vec<String> = Vec::new();
         if let Some(t) = &tracer {
             cfg.interval = RECONCILE_INTERVAL;
@@ -958,8 +987,21 @@ impl Collectors {
             }
             None => None,
         });
+        if let Some((ebpf, agent)) = fed {
+            if ebpf {
+                cfg.interval = RECONCILE_INTERVAL;
+                cfg.always_sync = true;
+            }
+            let by = match (ebpf, agent) {
+                (true, true) => "eBPF + agent",
+                (true, false) => "eBPF",
+                _ => "agent",
+            };
+            sources.push(format!("{by} from the fork"));
+        }
         let hz = 1000 / cfg.interval.as_millis().max(1);
         target.events = match (&tracer, why_not.is_empty()) {
+            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 1s", sources.join(" + ")),
             (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
             (None, true) => {
                 format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
@@ -1025,6 +1067,7 @@ impl Collectors {
             poller: Some(poller),
             agent_reader,
             tracer,
+            family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
         })
     }
 
@@ -1052,6 +1095,12 @@ impl Collectors {
     /// senders of its own, for heap walks and marks.
     fn stop(mut self) {
         self.tx.take();
+        // Events no interface took: nobody reads them, and the sequencer
+        // must not wait for room for them.
+        self.collected.take();
+        if let Some((family, pid)) = self.family.take() {
+            family.close(pid);
+        }
         drop(self.walker.take());
         self.release_target();
         let _ = self.sequencer.join();
@@ -1063,7 +1112,9 @@ impl Collectors {
 /// user quits.
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
     let launched = launch.is_some();
-    let mut c = Collectors::start(pid, poll, &mut target, launch, false)?;
+    // With -f, the tracer and the agent follow children from their fork.
+    let family = poll.follow_forks.then(|| Arc::new(Family::default()));
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     let collected = c.collected.take().expect("not taken yet");
     let record_path = record_path(poll, pid, None);
     let mut app = App::new(target.clone())
@@ -1071,19 +1122,27 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
         .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+    if let Some(f) = family.clone() {
+        app = app.with_fork_snapshots(move |child| f.copies(child));
+    }
     let size = RewindSize { asked: poll.rewind_limit, reserved: 0 };
-    let (rx, recorder, limit) = start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender())?;
+    let (rx, recorder, limit) =
+        start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {
         app = app.with_heap_walker(w.requester());
     }
     if let Some(p) = &c.pointers {
         app = app.with_pointer_scanner(p.clone());
     }
-    let mut follower = poll.follow_forks.then(|| {
+    let mut follower = family.clone().map(|family| {
         let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
-        Follower::new(poll, launched, buffers)
+        Follower::new(poll, launched, buffers, family)
     });
     let result = mv_tui::run_processes(vec![(app, rx)], follower.as_mut().map(|f| f as &mut dyn mv_tui::Follow));
+    // No new child from here on, and no reader waits for one nobody reads.
+    if let Some(f) = &family {
+        f.close_all();
+    }
     // Stopping takes about a second with eBPF (detaching uprobes waits for
     // the kernel): the children's sessions stop in parallel with this one.
     let children = follower.map(|f| std::thread::spawn(move || f.finish()));
@@ -1131,6 +1190,8 @@ struct Follower {
     /// The children are mviewer's descendants (those of a launched
     /// program), which it may stop and read without root.
     descendants: bool,
+    /// The streams of children followed from their fork.
+    family: Arc<Family>,
     /// The limits of the session's rewind buffers and how much each holds:
     /// a new buffer leaves room for what the others may still grow by.
     buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
@@ -1143,8 +1204,9 @@ struct Follower {
     finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
 }
 
-/// A child's collectors, started for the child, with its target summary.
-type Started = (u32, Result<(Collectors, TargetSummary), String>);
+/// A child's collectors, started for the child, with its target summary
+/// and, for a child followed from its fork, its parent's model then.
+type Started = (u32, Result<(Collectors, TargetSummary, Option<mv_core::Model>), String>);
 
 struct FollowedChild {
     pid: u32,
@@ -1185,11 +1247,17 @@ impl FollowedChild {
 }
 
 impl Follower {
-    fn new(poll: &PollArgs, descendants: bool, buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>) -> Self {
+    fn new(
+        poll: &PollArgs,
+        descendants: bool,
+        buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
+        family: Arc<Family>,
+    ) -> Self {
         let (started_tx, started_rx) = mpsc::channel();
         Follower {
             poll: poll.clone(),
             descendants,
+            family,
             buffers,
             started_tx,
             started_rx,
@@ -1203,18 +1271,30 @@ impl Follower {
         self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
     }
 
-    /// Gives a child's started collectors an interface and a recording.
-    fn open(&mut self, child: u32, mut c: Collectors, target: TargetSummary) -> Result<(App, mpsc::Receiver<Message>)> {
+    /// Gives a child's started collectors an interface and a recording,
+    /// both starting from `inherited` for a child followed from its fork.
+    fn open(
+        &mut self,
+        child: u32,
+        mut c: Collectors,
+        target: TargetSummary,
+        inherited: Option<mv_core::Model>,
+    ) -> Result<(App, mpsc::Receiver<Message>)> {
         let collected = c.collected.take().expect("not taken yet");
         let record = record_path(&self.poll, child, target.parent);
+        let family = self.family.clone();
         let mut app = App::new(target.clone())
             .with_clock(monotonic_ns)
             .with_focus(c.focus.clone())
             .with_memory(Box::new(ProcessMemory::new(child)))
-            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)));
+            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)))
+            .with_fork_snapshots(move |grandchild| family.copies(grandchild));
+        if let Some(model) = &inherited {
+            app = app.with_model(model.clone());
+        }
         let size = RewindSize { asked: self.poll.rewind_limit, reserved: self.reserved() };
         let (rx, recorder, limit) =
-            match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender()) {
+            match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender(), inherited) {
                 Ok(r) => r,
                 Err(e) => {
                     c.stop();
@@ -1242,7 +1322,7 @@ impl Follower {
         // starts some is gone, also if it panicked without a word.
         drop(self.started_tx);
         for (pid, started) in self.started_rx.iter() {
-            if let Ok((c, _)) = started {
+            if let Ok((c, _, _)) = started {
                 self.children.push(FollowedChild::new(pid, c));
             }
         }
@@ -1252,14 +1332,25 @@ impl Follower {
 }
 
 impl mv_tui::Follow for Follower {
-    fn follow(&mut self, child: u32, parent: u32) {
+    fn follow(&mut self, child: u32, parent: u32, inherited: Option<mv_core::Model>) {
         let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
+        let family = self.family.clone();
+        // A child followed from its fork has its events collected already,
+        // and starts from its parent's model if it is a copy of it.
+        let feed = family.take(child);
+        let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
         let start = move || {
-            let info = target::inspect(child)?;
+            let info = match target::inspect(child) {
+                Ok(info) => info,
+                Err(e) => {
+                    family.close(child);
+                    return Err(e);
+                }
+            };
             let mut target = summary(&info, false);
             target.parent = Some(parent);
-            let c = Collectors::start(child, &poll, &mut target, None, descendants)?;
-            anyhow::Ok((c, target))
+            let c = Collectors::start(child, &poll, &mut target, None, descendants, Some(&family), feed)?;
+            anyhow::Ok((c, target, inherited))
         };
         // Whatever happens, one answer comes back for the child (or its
         // thread goes away, see `finish`).
@@ -1274,10 +1365,16 @@ impl mv_tui::Follow for Follower {
     fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {
         let mut out = Vec::new();
         while let Ok((child, result)) = self.started_rx.try_recv() {
-            let session = result.and_then(|(c, target)| self.open(child, c, target).map_err(|e| format!("{e:#}")));
+            let session = result.and_then(|(c, target, inherited)| {
+                self.open(child, c, target, inherited).map_err(|e| format!("{e:#}"))
+            });
             out.push((child, session));
         }
         out
+    }
+
+    fn decline(&mut self, child: u32) {
+        self.family.close(child);
     }
 
     fn exited(&mut self, child: u32) {
@@ -1308,6 +1405,7 @@ fn start_recording(
     collected: mpsc::Receiver<Message>,
     app: &mut App,
     marks: mpsc::SyncSender<Message>,
+    initial: Option<mv_core::Model>,
 ) -> Result<Recording> {
     let Some((path, kept)) = record else {
         *app = std::mem::replace(app, App::new(target.clone())).with_marks(marks);
@@ -1324,7 +1422,7 @@ fn start_recording(
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
-    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit, None)
+    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit, initial)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };

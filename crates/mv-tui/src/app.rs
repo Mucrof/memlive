@@ -405,6 +405,15 @@ pub struct App {
     pub memory: Option<Box<dyn MemoryReader>>,
     /// Where to tell the residency scanner what is on screen.
     pub focus: Option<Arc<Focus>>,
+    /// Which forked children start as a copy of this process's model: those
+    /// followed from their fork.
+    fork_copies: Option<Box<dyn Fn(u32) -> bool>>,
+    /// Copies of the present taken at those forks, by child, until the
+    /// child's session takes its own.
+    forks: Vec<(u32, Model)>,
+    /// This is a child's session, followed from its fork: it started from
+    /// its parent's model.
+    pub from_fork: bool,
     pub quit: bool,
 }
 
@@ -538,8 +547,41 @@ impl App {
             hex: None,
             memory: None,
             focus: None,
+            fork_copies: None,
+            forks: Vec::new(),
+            from_fork: false,
             quit: false,
         }
+    }
+
+    /// Copies the present at each fork of a child that `copies` says
+    /// starts as a copy of this process, for the child's session to start from
+    /// (see [`App::take_fork`]). The copy is taken right after the fork is
+    /// applied: the model is then exactly what the child inherits.
+    pub fn with_fork_snapshots(mut self, copies: impl Fn(u32) -> bool + 'static) -> App {
+        self.fork_copies = Some(Box::new(copies));
+        self
+    }
+
+    /// The copy of the present taken when `child` was forked, if one was.
+    pub fn take_fork(&mut self, child: u32) -> Option<Model> {
+        let i = self.forks.iter().position(|(c, _)| *c == child)?;
+        Some(self.forks.swap_remove(i).1)
+    }
+
+    /// Starts the present from `model`: a forked child's, which starts with
+    /// its parent's memory (see `Model::inherit`). The timeline starts at
+    /// the fork.
+    pub fn with_model(mut self, model: Model) -> App {
+        let ts = model.last_ts_ns();
+        self.timeline.start = Some(ts);
+        self.timeline.end = ts;
+        if model.heap().since_ns.is_some() {
+            self.timeline.heap_at(ts, model.heap().total().live_bytes);
+        }
+        self.live = model;
+        self.from_fork = true;
+        self
     }
 
     pub fn with_memory(mut self, memory: Box<dyn MemoryReader>) -> App {
@@ -811,7 +853,21 @@ impl App {
             Message::Events(events) => {
                 for e in events {
                     self.timeline.observe(&e);
+                    // A fork reported for the first time, of a child that
+                    // starts as a copy of this process.
+                    let fork = match &e.body {
+                        Body::Fork { child, .. }
+                            if self.fork_copies.as_ref().is_some_and(|copies| copies(*child))
+                                && !self.live.children().iter().any(|c| c.pid == *child) =>
+                        {
+                            Some(*child)
+                        }
+                        _ => None,
+                    };
                     self.live.apply_ref(&e);
+                    if let Some(child) = fork {
+                        self.forks.push((child, self.live.inherit(child, e.tid, e.ts_ns)));
+                    }
                     let heap = self.live.heap();
                     if heap.since_ns.is_some() {
                         self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);

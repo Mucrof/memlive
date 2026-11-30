@@ -1,0 +1,211 @@
+//! Child processes followed from their fork: as root, the target's tracer
+//! watches each child it forks from its first instruction, and the child's
+//! model starts as a copy of its parent's. A program that forks three children,
+//! which free blocks their parent allocated and allocate their own, and a
+//! grandchild, which frees the blocks its parent allocated, then shows in each
+//! process exactly the blocks its own accounting says it holds, and every free
+//! a process makes finds its block: none is "from before tracing". The parent
+//! is still traced once its children have exited.
+//!
+//! Needs root (eBPF). Without it the test says so and passes; run the test
+//! binary under sudo.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Pipeline, snapshot};
+use mv_core::{Message, Model, Source};
+use mv_trace::{Streams, TraceConfig, Tracer};
+
+/// A stream the tracer opened: parent, child, whether it is a fork, and
+/// the child's events.
+type Opened = (u32, u32, bool, Receiver<Message>);
+
+/// The streams the tracer opens for children, kept for the test to read.
+#[derive(Default)]
+struct TestStreams {
+    opened: Mutex<Vec<Opened>>,
+}
+
+impl Streams for TestStreams {
+    fn open(&self, parent: u32, child: u32, copy: bool, _source: Source) -> Option<SyncSender<Message>> {
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        self.opened.lock().unwrap().push((parent, child, copy, rx));
+        Some(tx)
+    }
+}
+
+/// Live (blocks, bytes) per function the program allocates from.
+fn live_by_site(model: &Model) -> BTreeMap<&'static str, (u64, u64)> {
+    let mut out = BTreeMap::new();
+    for (_, al) in model.heap().allocations() {
+        let Some(site) = model.heap().stack(al.stack).and_then(|s| s.site()) else { continue };
+        let sites = ["parent_block", "child_block", "grand_block"];
+        let Some(name) = sites.into_iter().find(|n| site.starts_with(n)) else { continue };
+        let e = out.entry(name).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += al.size;
+    }
+    out
+}
+
+/// Ends the program however the test ends.
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(forks_program)]
+#[test]
+fn forked_children_are_followed_from_their_fork() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let mut program = Reap(
+        Command::new(env!("MV_FORKS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"),
+    );
+    let pid = program.0.id();
+    let mut stdin = program.0.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = program.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+
+    let streams = Arc::new(TestStreams::default());
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx, Some(streams.clone() as Arc<dyn Streams>))
+        .expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+    let mut parent = Pipeline::new();
+    parent.snapshot_forks = true;
+    parent.feed(vec![snapshot(pid)], false);
+    writeln!(stdin, "go").unwrap();
+
+    // Each child's stream, its parent, and its pipeline once the parent's
+    // model was copied at its fork.
+    let mut children: BTreeMap<u32, (u32, Receiver<Message>, Option<Pipeline>)> = BTreeMap::new();
+    let mut truth: BTreeMap<&str, Vec<Vec<u64>>> = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut done = false;
+    type Children = BTreeMap<u32, (u32, Receiver<Message>, Option<Pipeline>)>;
+    let pump = |parent: &mut Pipeline, children: &mut Children| {
+        parent.pump(&rx, Duration::from_millis(5));
+        for (p, child, copy, crx) in streams.opened.lock().unwrap().drain(..) {
+            assert!(copy, "child {child} of {p} is a fork");
+            children.insert(child, (p, crx, None));
+        }
+        // The copies of the models taken at forks, the parent's and the
+        // children's.
+        let mut forks: Vec<(u32, Model)> = std::mem::take(&mut parent.forks);
+        for (_, _, p) in children.values_mut() {
+            forks.extend(p.iter_mut().flat_map(|p| p.forks.drain(..)));
+        }
+        for (child, model) in forks {
+            let entry = children.get_mut(&child).expect("a stream was opened before the fork was reported");
+            let mut p = Pipeline::from_model(model);
+            p.snapshot_forks = true;
+            entry.2 = Some(p);
+        }
+        for (_, crx, pipeline) in children.values_mut() {
+            if let Some(p) = pipeline {
+                p.pump(crx, Duration::from_millis(1));
+            }
+        }
+    };
+    while !done {
+        assert!(Instant::now() < deadline, "the program never finished");
+        pump(&mut parent, &mut children);
+        while let Ok(line) = lines.try_recv() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let numbers = f[1..].iter().map(|n| n.parse::<u64>().unwrap()).collect();
+            match f[0] {
+                "done" => done = true,
+                "parent" => truth.entry("parent").or_default().push(numbers),
+                "child" => truth.entry("child").or_default().push(numbers),
+                "grandchild" => truth.entry("grandchild").or_default().push(numbers),
+                "after" => truth.entry("after").or_default().push(numbers),
+                _ => {}
+            }
+        }
+    }
+    // Let every record and every stack's names arrive.
+    let settle = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < settle {
+        pump(&mut parent, &mut children);
+    }
+    parent.feed(Vec::new(), true);
+    for (_, crx, p) in children.values_mut() {
+        let p = p.as_mut().expect("every child's model was copied at its fork");
+        p.settle(crx, Duration::from_millis(1));
+    }
+    let lost = tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(lost, 0, "records were lost");
+
+    let (blocks, bytes) = (truth["parent"][0][1], truth["parent"][0][2]);
+    let after = (truth["after"][0][0], truth["after"][0][1]);
+    assert_eq!(live_by_site(&parent.model).get("parent_block"), Some(&after), "the parent, traced after its children");
+    assert_eq!(parent.model.heap().frees_of_unknown, 0);
+    let (child_truth, grand) = (&truth["child"], &truth["grandchild"]);
+    assert_eq!((child_truth.len(), grand.len()), (3, 1), "three children and a grandchild reported");
+    assert_eq!(children.len(), 4);
+    let check = |pid: u32, want: BTreeMap<&'static str, (u64, u64)>| {
+        let p = children[&pid].2.as_ref().unwrap();
+        let model = &p.model;
+        let sites = live_by_site(model);
+        eprintln!("{pid}: {sites:?}, {} frees of unknown blocks, {} events", model.heap().frees_of_unknown, p.events);
+        assert_eq!(sites, want, "process {pid}'s live blocks by site");
+        assert_eq!(model.heap().frees_of_unknown, 0, "process {pid} freed blocks the model did not know");
+        // One thread, the process's own, which has exited by now; none of
+        // its parent's.
+        assert!(model.threads().is_empty(), "{:?}", model.threads());
+        let exits: Vec<u32> = model
+            .event_log()
+            .iter()
+            .filter_map(|e| match e.body {
+                mv_core::Body::ThreadExit { tid } => Some(tid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exits, vec![pid], "process {pid}'s threads");
+    };
+    for c in child_truth {
+        let (child, freed, freed_bytes, live, live_bytes) = (c[0] as u32, c[1], c[2], c[3], c[4]);
+        assert_eq!(children[&child].0, pid);
+        check(
+            child,
+            BTreeMap::from([
+                ("parent_block", (blocks - freed, bytes - freed_bytes)),
+                ("child_block", (live, live_bytes)),
+            ]),
+        );
+    }
+    // The grandchild freed every block its parent, the last child, made.
+    let (g, own, own_bytes) = (grand[0][0] as u32, grand[0][1], grand[0][2]);
+    let last = child_truth[2][0] as u32;
+    assert_eq!(children[&g].0, last, "the grandchild is the last child's");
+    let inherited = live_by_site(&children[&last].2.as_ref().unwrap().model)["parent_block"];
+    check(g, BTreeMap::from([("parent_block", inherited), ("grand_block", (own, own_bytes))]));
+    drop(stdin);
+    let _ = program.0.wait();
+}
+
+#[cfg(not(forks_program))]
+#[test]
+fn forked_children_are_followed_from_their_fork() {
+    eprintln!("skipped: gcc was not available to build the forking program");
+}

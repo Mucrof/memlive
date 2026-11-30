@@ -68,17 +68,22 @@ impl Hasher for FrameHasher {
     }
 }
 
+/// How long before a fork a stack may have been announced and still be
+/// named only after it (see [`Translator::fork`]): the symbolizer names
+/// stacks within milliseconds, and a busy machine may take much longer.
+const NAMES_LATE_NS: u64 = 2_000_000_000;
+
 pub struct Translator {
     /// The current program break (end of the brk heap), once known.
     brk: Option<u64>,
     /// Looks up an open file descriptor of the target: `(tgid, fd)`.
-    resolve_fd: Box<dyn FnMut(u32, i32) -> Option<FileInfo> + Send>,
-    /// Interned stacks. Ids are odd for eBPF and even for the preload agent
-    /// (0 is "no stack"): when both trace one program (launched as root,
-    /// eBPF sees the system calls and the agent the allocations), their
-    /// stacks go to one model and must not share an id. The step of two
-    /// costs a bit per id in a recording.
-    stacks: HashMap<Vec<u64>, StackId, BuildHasherDefault<FrameHasher>>,
+    resolve_fd: fn(u32, i32) -> Option<FileInfo>,
+    /// Interned stacks, with when each was announced. Ids are odd for eBPF
+    /// and even for the preload agent (0 is "no stack"): when both trace
+    /// one program (launched as root, eBPF sees the system calls and the
+    /// agent the allocations), their stacks go to one model and must not
+    /// share an id. The step of two costs a bit per id in a recording.
+    stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>,
     next_stack: StackId,
     /// Where new stacks go to be named.
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
@@ -107,6 +112,11 @@ fn perms(prot: u64, shared: bool) -> Perms {
     Perms { read: prot & PROT_READ != 0, write: prot & PROT_WRITE != 0, exec: prot & PROT_EXEC != 0, shared }
 }
 
+/// The name of a task, from the 16 bytes of `comm` a record carries.
+pub(crate) fn comm_name(words: [u64; 2]) -> Arc<str> {
+    name(words)
+}
+
 fn name(words: [u64; 2]) -> Arc<str> {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&words[0].to_le_bytes());
@@ -118,10 +128,10 @@ fn name(words: [u64; 2]) -> Arc<str> {
 impl Translator {
     /// `brk` is the program break when tracing starts (the end of `[heap]`
     /// in the maps, or the start of the heap area if it is still empty).
-    pub fn new(brk: Option<u64>, resolve_fd: impl FnMut(u32, i32) -> Option<FileInfo> + Send + 'static) -> Translator {
+    pub fn new(brk: Option<u64>, resolve_fd: fn(u32, i32) -> Option<FileInfo>) -> Translator {
         Translator {
             brk,
-            resolve_fd: Box::new(resolve_fd),
+            resolve_fd,
             stacks: HashMap::default(),
             next_stack: 1,
             symbolize: None,
@@ -152,17 +162,48 @@ impl Translator {
         self
     }
 
+    /// The translator of a child process this one's process forked at
+    /// `fork_ns`, whose stacks go to `symbolize`. The child's memory is a copy
+    /// of its parent's, so the program break and the stacks seen so far mean
+    /// the same in it, with the same ids: the child's model starts as a copy of
+    /// the parent's, which knows them (`Model::inherit`). It knows only those
+    /// announced before the fork, though, so only those are kept; and the names
+    /// of those announced shortly before it may reach the parent's model only
+    /// after the fork, so the child's symbolizer is asked for them again. New
+    /// stacks take new ids in each process, which never meet in one model.
+    pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<(StackId, Vec<u64>)>>) -> Translator {
+        let stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>> =
+            self.stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect();
+        if let Some(tx) = &symbolize {
+            for (frames, (id, ts)) in &stacks {
+                if fork_ns - ts < NAMES_LATE_NS {
+                    let _ = tx.send((*id, frames.clone()));
+                }
+            }
+        }
+        Translator {
+            brk: self.brk,
+            resolve_fd: self.resolve_fd,
+            stacks,
+            next_stack: self.next_stack,
+            symbolize,
+            source: self.source,
+            last_free: HashMap::new(),
+            repeated_frees: 0,
+        }
+    }
+
     /// The id of `frames`, announcing a new stack with a `Stack` event.
     pub fn intern(&mut self, frames: &[u64], ts: u64, out: &mut Vec<Event>) -> StackId {
         if frames.is_empty() {
             return mv_core::heap::NO_STACK;
         }
-        if let Some(&id) = self.stacks.get(frames) {
+        if let Some(&(id, _)) = self.stacks.get(frames) {
             return id;
         }
         let id = self.next_stack;
         self.next_stack += 2;
-        self.stacks.insert(frames.to_vec(), id);
+        self.stacks.insert(frames.to_vec(), (id, ts));
         out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec() }));
         if let Some(tx) = &self.symbolize {
             let _ = tx.send((id, frames.to_vec()));
@@ -418,6 +459,28 @@ mod tests {
         let mut out = Vec::new();
         t.translate(&r, &mut out);
         out
+    }
+
+    #[test]
+    fn a_forked_child_keeps_the_stacks_known_before_the_fork() {
+        let mut t = Translator::new(Some(0x55_0000_9000), |_, _| None);
+        let mut out = Vec::new();
+        let old = t.intern(&[0x401000, 0x402000], 10, &mut out);
+        let late = t.intern(&[0x403000], 3_000_000_010, &mut out);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Forked between the two: the second stack is not in the child's
+        // model (it comes after the fork in the parent's stream).
+        let mut c = t.fork(3_000_000_000, Some(tx));
+        out.clear();
+        assert_eq!(c.intern(&[0x401000, 0x402000], 3_000_000_100, &mut out), old, "the same id, announced already");
+        assert!(out.is_empty());
+        let again = c.intern(&[0x403000], 3_000_000_100, &mut out);
+        assert!(again != late && again > late, "a new id, announced to the child");
+        assert!(matches!(out[0].body, Body::Stack { id, .. } if id == again));
+        // The first stack was announced long before the fork: its names
+        // reached the parent's model in time and are not asked for again.
+        assert_eq!(rx.try_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![again]);
+        assert_eq!(c.brk, Some(0x55_0000_9000));
     }
 
     #[test]

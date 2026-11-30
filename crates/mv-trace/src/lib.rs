@@ -13,13 +13,14 @@
 pub mod agent;
 pub mod bpf_stack;
 pub mod calibrate;
+pub mod inherit;
 pub mod inspect;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
 pub mod usdt;
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -38,8 +39,25 @@ use aya::{Ebpf, EbpfLoader};
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::{AllocRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss};
 
+use crate::inherit::InheritedProbes;
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
+
+/// Where the events of the target's child processes go when they are
+/// followed from their fork. The tracer and the agent's reader then watch the
+/// children along with the target, and send each one's events to a stream of
+/// its own.
+pub trait Streams: Send + Sync {
+    /// `child`, a child process of `parent`, starts: as a copy of it
+    /// (`copy`, a fork), or with a program of its own (it shared its
+    /// parent's memory, as `vfork` and `posix_spawn` make it, and then
+    /// executed one). `source` says who reports it (eBPF or the agent;
+    /// both report the same child when a program is launched as root, and
+    /// share its stream). Returns where its events go, or `None` if it is
+    /// not followed. Called before any event of the child is read: the
+    /// stream must exist by then, even if nothing reads it yet.
+    fn open(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>>;
+}
 
 /// The compiled programs (empty when built without eBPF support).
 static OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mv-ebpf.o"));
@@ -279,7 +297,16 @@ fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
     attached
 }
 
-fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<String, String> {
+/// Puts the allocation probes on the C library of `pid` (or on `object`).
+/// With `inherited`, through probes that the threads and processes it
+/// creates inherit (see [`inherit`]), so that its child processes are
+/// traced too.
+fn attach_allocator(
+    ebpf: &mut Ebpf,
+    pid: u32,
+    object: Option<&str>,
+    inherited: Option<&mut InheritedProbes>,
+) -> Result<String, String> {
     // A uprobe program on a private stack can crash the kernel (see
     // `bpf_stack`); the test of this crate keeps that from being built, and
     // this keeps a build with another compiler from attaching one.
@@ -290,6 +317,10 @@ fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<S
         Some(path) => path.to_string(),
         None => libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
     };
+    if let Some(probes) = inherited {
+        attach_inherited(ebpf, pid, &libc, probes)?;
+        return Ok(libc.split("/root").nth(1).unwrap_or(&libc).to_string());
+    }
     let scope = UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?);
     let mut attach = |prog: &str, symbol: &str| -> Result<(), String> {
         let p: &mut UProbe = ebpf
@@ -322,6 +353,40 @@ fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<S
         return Err(format!("cannot probe free in {libc}"));
     }
     Ok(libc.split("/root").nth(1).unwrap_or(&libc).to_string())
+}
+
+/// [`attach_allocator`] through tracefs, for probes the target's threads
+/// pass on to what they create.
+fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut InheritedProbes) -> Result<(), String> {
+    let symbols: Vec<&str> = ALLOC_FUNCTIONS.iter().chain(FREE_FUNCTIONS).map(|&(s, _)| s).collect();
+    let offsets = inherit::offsets(libc, &symbols).map_err(|e| format!("{e:#}"))?;
+    let at = |s: &str| symbols.iter().position(|x| *x == s).and_then(|i| offsets[i]);
+    let tids = inherit::threads(pid);
+    let mut put = |prog: &str, offset: u64, ret: bool| -> Result<(), String> {
+        let p: &mut UProbe = ebpf
+            .program_mut(prog)
+            .ok_or_else(|| format!("{prog} missing from the object"))?
+            .try_into()
+            .map_err(|e| format!("{e}"))?;
+        if p.fd().is_err() {
+            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+        }
+        let fd = p.fd().map_err(|e| format!("{e}"))?;
+        probes.attach(fd.as_fd(), libc, offset, ret, &tids).map_err(|e| format!("{e:#}"))
+    };
+    for &(symbol, prog) in ALLOC_FUNCTIONS {
+        match at(symbol) {
+            Some(offset) if put(prog, offset, false).is_ok() => put("alloc_return", offset, true)?,
+            _ if symbol == "malloc" => return Err(format!("cannot probe malloc in {libc}")),
+            _ => {}
+        }
+    }
+    let frees =
+        FREE_FUNCTIONS.iter().filter(|&&(symbol, prog)| at(symbol).is_some_and(|o| put(prog, o, false).is_ok()));
+    if frees.count() == 0 {
+        return Err(format!("cannot probe free in {libc}"));
+    }
+    Ok(())
 }
 
 /// The tracepoint layouts this kernel uses.
@@ -437,13 +502,24 @@ pub fn uprobe_cost() -> Result<calibrate::UprobeCost> {
 }
 
 impl Tracer {
-    /// Starts tracing `pid`. Events go to `tx` as they are read.
-    pub fn start(pid: u32, cfg: TraceConfig, tx: SyncSender<Message>) -> Result<Tracer> {
+    /// Starts tracing `pid`. Events go to `tx` as they are read. With
+    /// `streams`, the target's child processes are followed from their fork:
+    /// each is watched with the target, and its events go where `streams` says.
+    /// State mode does not follow them: its table of live blocks is keyed by
+    /// address, which a forked child shares with its parent.
+    pub fn start(
+        pid: u32,
+        cfg: TraceConfig,
+        tx: SyncSender<Message>,
+        streams: Option<Arc<dyn Streams>>,
+    ) -> Result<Tracer> {
+        let streams = streams.filter(|_| cfg.alloc != AllocMode::State);
         let mut ebpf = load(&cfg)?;
         let mut layout = layout();
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
         layout.min_alloc = cfg.min_alloc;
         layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
+        layout.follow_forks = streams.is_some() as u32;
         Array::<_, Config>::try_from(ebpf.map_mut("CONFIG").context("CONFIG map")?)?.set(0, &layout, 0)?;
 
         let mut missing = Vec::new();
@@ -461,10 +537,22 @@ impl Tracer {
             }
         }
 
+        // Followed children need probes they inherit; without tracefs,
+        // only the target's allocations are traced.
+        let mut inherited = match (&streams, cfg.alloc) {
+            (Some(_), AllocMode::Events) => match InheritedProbes::new() {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    missing.push(format!("allocations of child processes: {e:#}"));
+                    None
+                }
+            },
+            _ => None,
+        };
         let object = cfg.allocator_object.clone().or_else(|| libc_of(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
-            _ => attach_allocator(&mut ebpf, pid, object.as_deref()),
+            _ => attach_allocator(&mut ebpf, pid, object.as_deref(), inherited.as_mut()),
         };
         let probed =
             allocator.as_ref().ok().and(object).and_then(|path| Some(Probed { file: FileId::of(&path)?, path }));
@@ -515,6 +603,8 @@ impl Tracer {
         let stats = Arc::new(TraceStats::default());
         let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
         let launch_exec = cfg.from_start;
+        let target =
+            Proc { tx: tx.clone(), translator, calls: CallCounts::default(), batch: Vec::new(), symbols: None };
         let reader = Reader {
             ebpf,
             ring,
@@ -522,12 +612,19 @@ impl Tracer {
             lost,
             live: state_mode.then_some(live),
             known: StdHashMap::new(),
-            translator,
+            followed: Followed {
+                pid,
+                procs: StdHashMap::from([(pid, target)]),
+                owners: StdHashMap::new(),
+                streams,
+                heap_traced: allocator.is_ok(),
+                unwatch: Vec::new(),
+            },
+            inherited,
             tx,
             cfg,
             stats: stats.clone(),
             cost: uprobe_cost.clone().ok(),
-            calls: CallCounts::default(),
             own_pid: std::process::id(),
             pid,
             probed,
@@ -565,6 +662,166 @@ impl Drop for Tracer {
     }
 }
 
+/// A process whose records the reader turns into events: the target, or
+/// a child process followed from its fork, with an address space of its own and
+/// so a translator of its own.
+struct Proc {
+    tx: SyncSender<Message>,
+    translator: Translator,
+    calls: CallCounts,
+    /// Its events read so far in this round.
+    batch: Vec<Event>,
+    /// A child's own symbolizer, since what is mapped where may change
+    /// differently in it after the fork. The target's belongs to the
+    /// tracer.
+    symbols: Option<Symbols>,
+}
+
+/// The processes a reader follows: the target, and when children are
+/// followed, the child processes created since.
+struct Followed {
+    /// The target.
+    pid: u32,
+    /// The processes followed, by pid.
+    procs: StdHashMap<u32, Proc>,
+    /// Processes that share another's address space (made by `vfork` or
+    /// `posix_spawn`, until they execute a program), with the followed
+    /// process whose address space it is.
+    owners: StdHashMap<u32, u32>,
+    /// Where the events of child processes go, when they are followed.
+    streams: Option<Arc<dyn Streams>>,
+    /// Whether allocations are traced.
+    heap_traced: bool,
+    /// Processes to take out of the kernel side's targets.
+    unwatch: Vec<u32>,
+}
+
+impl Followed {
+    fn target(&mut self) -> &mut Proc {
+        self.procs.get_mut(&self.pid).expect("the target is always followed")
+    }
+
+    /// Sends what each process's batch holds, the target's first, so that
+    /// a child's stream is announced before its events can hold the reader
+    /// up. False once the target's pipeline is gone. A child whose stream
+    /// is gone (its session was closed, or never opened) is no longer
+    /// followed.
+    fn send(&mut self) -> bool {
+        let target = self.target();
+        if !target.batch.is_empty() && target.tx.send(Message::Events(std::mem::take(&mut target.batch))).is_err() {
+            return false;
+        }
+        let mut gone = Vec::new();
+        for (&pid, p) in self.procs.iter_mut().filter(|(pid, _)| **pid != self.pid) {
+            if !p.batch.is_empty() && p.tx.send(Message::Events(std::mem::take(&mut p.batch))).is_err() {
+                gone.push(pid);
+            }
+        }
+        for pid in gone {
+            self.unfollow(pid, false);
+        }
+        true
+    }
+
+    /// A process was created, executed a program or exited (`r`, a record
+    /// of `owner`'s address space, already translated): keeps track of
+    /// which processes are followed and whose address space each uses.
+    fn lifecycle(&mut self, owner: u32, r: &Record) {
+        let a = r.args;
+        match r.kind {
+            kind::TASK_NEW => {
+                let (child, flags) = (a[0] as u32, a[1]);
+                if flags & CLONE_THREAD != 0 {
+                    return;
+                }
+                if flags & CLONE_VM != 0 {
+                    self.owners.insert(child, owner);
+                } else {
+                    self.follow(owner, child, r.ts_ns, true);
+                }
+            }
+            kind::EXEC if a[1] != 0 => {
+                // It shared `owner`'s memory and now has its own, with the
+                // program it executed: a child process (reported in the
+                // owner's stream already).
+                self.owners.remove(&r.tgid);
+                self.follow(owner, r.tgid, r.ts_ns, false);
+                if let Some(p) = self.procs.get_mut(&r.tgid) {
+                    let name = translate::comm_name([a[2], a[3]]);
+                    p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::Exec { name }));
+                }
+            }
+            kind::EXEC if owner != self.pid => {
+                // A followed child executed a program: a new epoch, whose
+                // allocations are traced from its first one, and whose
+                // addresses hold other code.
+                let traced = self.heap_traced;
+                if let Some(p) = self.procs.get_mut(&owner) {
+                    p.translator.forget_stacks();
+                    if traced {
+                        p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
+                    }
+                }
+            }
+            kind::TASK_EXIT => {
+                let (tid, last) = (a[0] as u32, a[1] != 0);
+                if r.tgid != owner && (last || tid == r.tgid) {
+                    self.owners.remove(&r.tgid);
+                } else if last && owner != self.pid {
+                    // The child's last thread: nothing more will come, and
+                    // the kernel side forgot it already.
+                    self.unfollow(owner, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Follows `child`, a child process of `parent` created at `ts`, as a
+    /// copy of it or (`copy` false) with a program of its own.
+    fn follow(&mut self, parent: u32, child: u32, ts: u64, copy: bool) {
+        let Some(streams) = &self.streams else { return };
+        let Some(tx) = streams.open(parent, child, copy, Source::Ebpf) else {
+            self.unwatch(child);
+            return;
+        };
+        let symbols = Symbols::spawn(child, tx.clone(), mv_core_clock, Source::Ebpf);
+        let translator = match self.procs.get(&parent) {
+            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender())),
+            _ => Translator::new(None, resolve_fd).with_symbolizer(symbols.sender()),
+        };
+        let mut batch = Vec::new();
+        if !copy && self.heap_traced {
+            batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        }
+        self.procs.insert(child, Proc { tx, translator, calls: CallCounts::default(), batch, symbols: Some(symbols) });
+    }
+
+    /// Stops following child `pid`: sends what it has, takes it out of the
+    /// kernel side's targets unless it `exited` (they forget it then), and
+    /// lets its symbolizer go in the background (it may wait for room in
+    /// the child's stream).
+    fn unfollow(&mut self, pid: u32, exited: bool) {
+        let Some(mut p) = self.procs.remove(&pid) else { return };
+        if !p.batch.is_empty() {
+            let _ = p.tx.send(Message::Events(std::mem::take(&mut p.batch)));
+        }
+        self.owners.retain(|_, o| *o != pid);
+        if !exited {
+            self.unwatch(pid);
+        }
+        if let Some(symbols) = p.symbols.take() {
+            let _ = thread::Builder::new().name("mv-symbols-end".into()).spawn(move || drop(symbols));
+        }
+    }
+
+    /// Takes `pid` out of the processes the kernel side watches, once the
+    /// records read so far are sent.
+    fn unwatch(&mut self, pid: u32) {
+        self.unwatch.push(pid);
+    }
+}
+
 struct Reader {
     /// Kept alive: dropping it detaches the programs.
     #[allow(dead_code, reason = "owns the attached programs")]
@@ -576,13 +833,17 @@ struct Reader {
     /// (address → size, time).
     live: Option<HashMap<MapData, u64, LiveBlock>>,
     known: StdHashMap<u64, (u64, u64)>,
-    translator: Translator,
+    /// The target and the child processes followed with it.
+    followed: Followed,
+    /// Probes the target's threads pass on to the threads and processes
+    /// they create (see [`inherit`]), when children are followed.
+    inherited: Option<InheritedProbes>,
+    /// The target's stream.
     tx: SyncSender<Message>,
     cfg: TraceConfig,
     stats: Arc<TraceStats>,
     /// What a traced call costs the program, when it was measured.
     cost: Option<calibrate::UprobeCost>,
-    calls: CallCounts,
     /// mviewer's process, whose records are dropped (see `calibrate`).
     own_pid: u32,
     pid: u32,
@@ -613,6 +874,9 @@ const COST_EVERY: Duration = Duration::from_secs(1);
 /// usual delay before an event is seen.
 const POLL_MS: i32 = 10;
 
+const CLONE_VM: u64 = 0x100;
+const CLONE_THREAD: u64 = 0x10000;
+
 impl Reader {
     fn run(mut self, stop: &AtomicBool) {
         let mut last_counters = Instant::now();
@@ -621,7 +885,6 @@ impl Reader {
         let mut last_verify = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = 0u64;
-        let mut batch = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let mut pfd = libc::pollfd { fd: self.ring.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
@@ -637,43 +900,53 @@ impl Reader {
                 let kind = u32::from_ne_bytes(item[..4].try_into().expect("4 bytes"));
                 // Every record starts with its kind, thread and process.
                 // mviewer's own come from measuring what a probe costs.
-                if u32::from_ne_bytes(item[8..12].try_into().expect("4 bytes")) == self.own_pid {
+                let tgid = u32::from_ne_bytes(item[8..12].try_into().expect("4 bytes"));
+                if tgid == self.own_pid {
                     continue;
                 }
-                // SAFETY (both reads): the kernel side writes whole records of
+                // The followed process whose address space it is.
+                let f = &mut self.followed;
+                let owner = if tgid == f.pid { tgid } else { f.owners.get(&tgid).copied().unwrap_or(tgid) };
+                // A child that is not followed (any more): nothing to show.
+                let Some(p) = f.procs.get_mut(&owner) else { continue };
+                // SAFETY (all reads): the kernel side writes whole records of
                 // the type its kind says; the ring gives no alignment
                 // guarantee, hence unaligned reads.
                 if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-                    self.calls.allocs += 1;
-                    self.translator.translate_alloc(&r, &mut batch);
+                    p.calls.allocs += 1;
+                    p.translator.translate_alloc(&r, &mut p.batch);
                 } else if matches!(
                     kind,
                     kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE
                 ) && item.len() >= size_of::<MapRecord>()
                 {
                     let m: MapRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-                    self.translator.translate_map(&m, &mut batch);
+                    p.translator.translate_map(&m, &mut p.batch);
                 } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
                     && item.len() >= size_of::<NoteRecord>()
                 {
                     let r: NoteRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-                    self.translator.translate_note(&r, &mut batch);
+                    p.translator.translate_note(&r, &mut p.batch);
                 } else if item.len() >= size_of::<Record>() {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-                    self.calls.frees += (kind == kind::FREE) as u64;
-                    self.translator.translate(&r, &mut batch);
-                    if kind == kind::EXEC && batch.last().is_some_and(|e| matches!(e.body, Body::Exec { .. })) {
-                        exec_at = Some(r.ts_ns);
+                    p.calls.frees += (kind == kind::FREE) as u64;
+                    p.translator.translate(&r, &mut p.batch);
+                    if matches!(kind, kind::TASK_NEW | kind::TASK_EXIT | kind::EXEC) {
+                        if kind == kind::EXEC && owner == self.pid && r.args[1] == 0 {
+                            exec_at = Some(r.ts_ns);
+                        }
+                        f.lifecycle(owner, &r);
                     }
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(ts) = exec_at {
                 if std::mem::take(&mut self.launch_exec) {
+                    let batch = &mut self.target().batch;
                     batch.retain(|e| e.ts_ns != ts || !matches!(e.body, Body::Exec { .. }));
                 } else {
-                    self.after_exec(ts, &mut batch);
+                    self.after_exec(ts);
                 }
             }
             if let Some(until) = self.verify_until
@@ -685,11 +958,11 @@ impl Reader {
             }
             if self.live.is_some() && last_scan.elapsed() >= Duration::from_secs(1) {
                 last_scan = Instant::now();
-                self.scan_live(&mut batch);
+                self.scan_live();
             }
             if last_counters.elapsed() >= self.cfg.rss_interval {
                 last_counters = Instant::now();
-                self.read_counters(&mut rss_updates, &mut lost_seen, &mut batch);
+                self.read_counters(&mut rss_updates, &mut lost_seen);
             }
             if let Some(cost) = self.cost
                 && last_cost.elapsed() >= COST_EVERY
@@ -698,27 +971,50 @@ impl Reader {
                 // An estimate: each call reported, at the cost measured for
                 // its kind of probe. Calls that report nothing (free of a
                 // null pointer, calls inside the allocator) are not counted.
-                let c = &self.calls;
-                let ns = c.allocs as f64 * cost.entry_and_return_ns + c.frees as f64 * cost.entry_ns;
-                let calls = c.allocs + c.frees;
-                let body = Body::TracerCost { calls, sampled: calls, sampled_ns: ns as u64, blocked_ns: 0 };
-                batch.push(Event::new(mv_core_clock(), Source::Ebpf, body));
+                for p in self.followed.procs.values_mut() {
+                    let c = &p.calls;
+                    let ns = c.allocs as f64 * cost.entry_and_return_ns + c.frees as f64 * cost.entry_ns;
+                    let calls = c.allocs + c.frees;
+                    let body = Body::TracerCost { calls, sampled: calls, sampled_ns: ns as u64, blocked_ns: 0 };
+                    p.batch.push(Event::new(mv_core_clock(), Source::Ebpf, body));
+                }
             }
-            if !batch.is_empty() && self.tx.send(Message::Events(std::mem::take(&mut batch))).is_err() {
+            if !self.send() {
                 return;
             }
         }
+    }
+
+    fn target(&mut self) -> &mut Proc {
+        self.followed.target()
+    }
+
+    /// Sends what was read (see [`Followed::send`]); false once the
+    /// target's pipeline is gone. Takes the processes no longer followed
+    /// out of the kernel side's targets.
+    fn send(&mut self) -> bool {
+        let alive = self.followed.send();
+        for pid in std::mem::take(&mut self.followed.unwatch) {
+            // A new process may have the pid by now, and be followed.
+            if self.followed.procs.contains_key(&pid) {
+                continue;
+            }
+            if let Some(Ok(mut targets)) = self.ebpf.map_mut("TARGETS").map(HashMap::<_, u32, u32>::try_from) {
+                let _ = targets.remove(&pid);
+            }
+        }
+        alive
     }
 
     /// The target executed a new program. Its allocations are traced from its
     /// first one, so the heap starts over with nothing unknown, as for a
     /// launched program; and the C library it maps is compared with the one
     /// probed, since it may be another.
-    fn after_exec(&mut self, ts: u64, batch: &mut Vec<Event>) {
+    fn after_exec(&mut self, ts: u64) {
         if self.probed.is_none() {
             return;
         }
-        batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        self.target().batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
         self.verify_until = Some(Instant::now() + VERIFY_FOR);
         // State mode: the old program's blocks are gone with its memory.
         if let Some(live) = &mut self.live {
@@ -755,7 +1051,7 @@ impl Reader {
         let Some(file) = FileId::of(&target).filter(|f| *f != probed.file) else { return };
         let shown = target.split("/root").nth(1).unwrap_or(&target).to_string();
         let was = probed.path.split("/root").nth(1).unwrap_or(&probed.path).to_string();
-        let text = match attach_allocator(&mut self.ebpf, self.pid, Some(&target)) {
+        let text = match attach_allocator(&mut self.ebpf, self.pid, Some(&target), self.inherited.as_mut()) {
             Ok(_) => {
                 self.probed = Some(Probed { path: target, file });
                 format!(
@@ -772,8 +1068,10 @@ impl Reader {
     /// New blocks are reported with their allocation time; blocks that are
     /// gone are reported freed at the scan, the latest time they can have
     /// been freed.
-    fn scan_live(&mut self, batch: &mut Vec<Event>) {
+    fn scan_live(&mut self) {
         let Some(live) = &self.live else { return };
+        let target = self.followed.procs.get_mut(&self.pid).expect("the target is always followed");
+        let batch = &mut target.batch;
         let now = mv_core_clock();
         let mut seen = StdHashMap::with_capacity(self.known.len());
         let mut fresh = Vec::new();
@@ -800,7 +1098,7 @@ impl Reader {
         }
         for (addr, b) in fresh {
             let frames = &b.frames[..(b.nframes as usize).min(b.frames.len())];
-            let stack = self.translator.intern(frames, b.ts_ns, batch);
+            let stack = target.translator.intern(frames, b.ts_ns, batch);
             let mut e = Event::new(b.ts_ns, Source::Ebpf, Body::Alloc { addr, size: b.size, stack });
             e.tid = b.tid;
             batch.push(e);
@@ -808,7 +1106,9 @@ impl Reader {
         self.known = seen;
     }
 
-    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut u64, batch: &mut Vec<Event>) {
+    /// The target's memory counters, and the records lost: those may have
+    /// been of any process followed, so each is told.
+    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut u64) {
         let now = mv_core_clock();
         let get = |i| self.rss.get(&i, 0).unwrap_or(0);
         let updates = get(rss::UPDATES);
@@ -816,17 +1116,20 @@ impl Reader {
             *rss_updates = updates;
             let body =
                 Body::Rss { file: get(rss::FILE), anon: get(rss::ANON), swap: get(rss::SWAP), shmem: get(rss::SHMEM) };
-            batch.push(Event::new(now, Source::Ebpf, body));
+            self.target().batch.push(Event::new(now, Source::Ebpf, body));
         }
         let lost: u64 = self.lost.get(&0, 0).map(|v| v.iter().sum()).unwrap_or(0);
         if lost > *lost_seen {
             let count = lost - *lost_seen;
             *lost_seen = lost;
             self.stats.lost.store(lost, Ordering::Relaxed);
-            batch.push(Event::new(now, Source::Ebpf, Body::Lost { count }));
-            let _ = self.tx.send(Message::Warning(format!(
-                "the eBPF ring buffer overflowed: {count} events lost; the map is corrected by the next /proc snapshot"
-            )));
+            for p in self.followed.procs.values_mut() {
+                p.batch.push(Event::new(now, Source::Ebpf, Body::Lost { count }));
+                let _ = p.tx.send(Message::Warning(format!(
+                    "the eBPF ring buffer overflowed: {count} events lost; the map is corrected by the next /proc \
+                     snapshot"
+                )));
+            }
         }
     }
 }

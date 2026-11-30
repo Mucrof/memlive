@@ -218,6 +218,14 @@ pub mod role {
     /// without `CLONE_THREAD`, as `vfork` and `posix_spawn` do), until it
     /// executes a program or exits.
     pub const SHARES_MEMORY: u32 = 2;
+    /// A child process followed from its fork: a process of its own, with its
+    /// own address space, watched by the same tracer as the target. Also a
+    /// process that shared memory and then executed a program, while children
+    /// are followed.
+    pub const FORKED: u32 = 3;
+    /// A process sharing the address space of a [`FORKED`] one, as
+    /// [`SHARES_MEMORY`] does the target's.
+    pub const SHARES_FORKED: u32 = 4;
 }
 
 /// Settings the loader fills in before attaching the programs. Field
@@ -245,7 +253,9 @@ pub struct Config {
     /// 0: report every allocation and free; 1: state mode, only keep the
     /// live blocks in the `LIVE` map, which the user side reads.
     pub alloc_state_mode: u32,
-    pub _pad: u32,
+    /// 1: watch the target's child processes from their fork, each as a
+    /// [`role::FORKED`] process.
+    pub follow_forks: u32,
 }
 
 impl Default for Config {
@@ -264,7 +274,7 @@ impl Default for Config {
             sp_interval_ns: 50_000_000,
             min_alloc: 0,
             alloc_state_mode: 0,
-            _pad: 0,
+            follow_forks: 0,
         }
     }
 }

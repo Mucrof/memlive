@@ -1,0 +1,114 @@
+//! The streams of child processes followed from their fork.
+//!
+//! The target's tracer (eBPF as root) and its preload agent's reader watch
+//! the target's children along with it, from the moment each is created.
+//! When one of them sees a child start, it opens the child's stream here,
+//! before it reads the child's first event: a pipeline into a sequencer of
+//! the child's own, which holds the events until the interface follows the
+//! child. The follower then takes the stream and builds the child's other
+//! collectors (polling, residency and the rest) around it. When both the
+//! tracer and the agent watch a child (a program launched as root), they
+//! share its stream.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
+
+use mv_core::{Message, Source};
+
+/// A child's stream.
+struct Stream {
+    /// Where the readers send the child's events; the collectors send
+    /// into it too.
+    tx: SyncSender<Message>,
+    /// The child's events in time order, and the sequencer that orders
+    /// them, until the child's session takes them.
+    pipeline: Option<(Receiver<Message>, JoinHandle<()>)>,
+    /// A fork, whose model starts as its parent's.
+    copy: bool,
+    /// Who reports the child: eBPF, the agent, or both.
+    ebpf: bool,
+    agent: bool,
+}
+
+/// A child's stream as its collectors take it.
+pub struct Feed {
+    pub tx: SyncSender<Message>,
+    pub collected: Receiver<Message>,
+    pub sequencer: JoinHandle<()>,
+    /// The child started as a copy of its parent (a fork).
+    pub copy: bool,
+    /// eBPF traces the child's address space (and the agent, its heap).
+    pub ebpf: bool,
+    pub agent: bool,
+}
+
+#[derive(Default)]
+pub struct Family {
+    streams: Mutex<HashMap<u32, Stream>>,
+    /// Set once mviewer quits: no new child is followed.
+    closed: AtomicBool,
+}
+
+impl Family {
+    fn streams(&self) -> MutexGuard<'_, HashMap<u32, Stream>> {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Opens `child`'s stream for a reader of `source`, or gives the one
+    /// already open (the other reader opened it).
+    pub fn open_for(&self, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut streams = self.streams();
+        let s = streams.entry(child).or_insert_with(|| {
+            let (tx, unsorted) = mv_core::pipeline();
+            let (sorted_tx, collected) = mv_core::pipeline();
+            let (sequencer, _) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+            Stream { tx, pipeline: Some((collected, sequencer)), copy, ebpf: false, agent: false }
+        });
+        match source {
+            Source::Agent => s.agent = true,
+            _ => s.ebpf = true,
+        }
+        Some(s.tx.clone())
+    }
+
+    /// Whether `child` has a stream and started as a copy of its parent:
+    /// its session then starts from its parent's model at the fork.
+    pub fn copies(&self, child: u32) -> bool {
+        self.streams().get(&child).is_some_and(|s| s.copy)
+    }
+
+    /// Takes `child`'s stream for its collectors. The family keeps a sender
+    /// until [`Family::close`], for a reader that reports the child later.
+    pub fn take(&self, child: u32) -> Option<Feed> {
+        let mut streams = self.streams();
+        let s = streams.get_mut(&child)?;
+        let (collected, sequencer) = s.pipeline.take()?;
+        Some(Feed { tx: s.tx.clone(), collected, sequencer, copy: s.copy, ebpf: s.ebpf, agent: s.agent })
+    }
+
+    /// Forgets `child`'s stream. If no session took it, its events go:
+    /// the readers find it closed when they next send, and stop following
+    /// the child.
+    pub fn close(&self, child: u32) {
+        self.streams().remove(&child);
+    }
+
+    /// Mviewer quits: no new child is followed, and the streams no session
+    /// took are closed, so that no reader waits for room in one.
+    pub fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.streams().retain(|_, s| s.pipeline.is_none());
+    }
+}
+
+impl mv_trace::Streams for Family {
+    fn open(&self, _parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
+        self.open_for(child, copy, source)
+    }
+}

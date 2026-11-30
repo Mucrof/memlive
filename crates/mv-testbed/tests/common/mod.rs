@@ -30,16 +30,28 @@ pub struct Pipeline {
     /// Every address-space change and sync that reached the model.
     pub history: Vec<Event>,
     pub events: usize,
+    /// Copies the model at each fork, as the interface does for a child
+    /// followed from its fork (see `Model::inherit`).
+    pub snapshot_forks: bool,
+    /// Those copies, by child.
+    pub forks: Vec<(u32, Model)>,
 }
 
 impl Pipeline {
     pub fn new() -> Pipeline {
+        Pipeline::from_model(Model::default())
+    }
+
+    /// A pipeline whose model starts as `model` (a forked child's).
+    pub fn from_model(model: Model) -> Pipeline {
         Pipeline {
             seq: Sequencer::new(mv_core::sequencer::DEFAULT_WINDOW_NS),
             rec: Reconciler::default(),
-            model: Model::default(),
+            model,
             history: Vec::new(),
             events: 0,
+            snapshot_forks: false,
+            forks: Vec::new(),
         }
     }
 
@@ -56,7 +68,21 @@ impl Pipeline {
         released.into_iter().for_each(|e| self.rec.pass(e, &mut out));
         self.history
             .extend(out.iter().filter(|e| e.body.changes_vmas() || matches!(e.body, Body::Synced { .. })).cloned());
-        out.into_iter().for_each(|e| self.model.apply(e));
+        for e in out {
+            let fork = match &e.body {
+                Body::Fork { child, .. }
+                    if self.snapshot_forks && !self.model.children().iter().any(|c| c.pid == *child) =>
+                {
+                    Some(*child)
+                }
+                _ => None,
+            };
+            let (tid, ts) = (e.tid, e.ts_ns);
+            self.model.apply(e);
+            if let Some(child) = fork {
+                self.forks.push((child, self.model.inherit(child, tid, ts)));
+            }
+        }
     }
 
     /// Processes what arrives during `time` (stack pointer samples and

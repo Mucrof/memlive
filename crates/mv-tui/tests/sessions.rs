@@ -38,6 +38,7 @@ struct FakeFollow {
     feeds: Vec<SyncSender<Message>>,
     exited: Vec<u32>,
     unfollowed: Vec<u32>,
+    declined: Vec<u32>,
 }
 
 impl FakeFollow {
@@ -47,8 +48,12 @@ impl FakeFollow {
 }
 
 impl Follow for FakeFollow {
-    fn follow(&mut self, child: u32, parent: u32) {
+    fn follow(&mut self, child: u32, parent: u32, _inherited: Option<mv_core::Model>) {
         self.asked.push((child, parent));
+    }
+
+    fn decline(&mut self, child: u32) {
+        self.declined.push(child);
     }
 
     fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {

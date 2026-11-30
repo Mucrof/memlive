@@ -52,7 +52,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     // Only the address space is checked here, not allocation tracing.
     let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
-    let tracer = Tracer::start(pid, cfg, tx).expect("starting eBPF tracing");
+    let tracer = Tracer::start(pid, cfg, tx, None).expect("starting eBPF tracing");
     assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
 
     // The same pipeline as mviewer: sequencer, then reconciler, then model.
@@ -150,7 +150,7 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
     let pid = child.id();
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
-    let tracer = Tracer::start(pid, cfg, tx).expect("starting eBPF tracing");
+    let tracer = Tracer::start(pid, cfg, tx, None).expect("starting eBPF tracing");
     let mut p = Pipeline::new();
     p.feed(vec![snapshot(pid)], false);
     let mut quiet = BufReader::new(child.stdout.take().unwrap()).lines();

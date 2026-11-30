@@ -1,0 +1,141 @@
+/* A program that forks, for the tests that follow child processes from their
+ * fork.
+ *
+ * It waits for a line on stdin (the tracer is ready), allocates INHERITED
+ * blocks from parent_block and prints "parent <pid> <blocks> <bytes>". Then
+ * it forks CHILDREN children, one after the other. Child k frees every
+ * other inherited block (those it did not allocate, which only a model
+ * copied from its parent knows), allocates CHILD_BLOCKS blocks of its own
+ * from child_block, frees a third of them, and prints
+ * "child <pid> <inherited freed> <their bytes> <own live> <their bytes>"
+ * before it exits. The last child first forks a grandchild, which frees
+ * every block its parent allocated itself (known only from a copy of that
+ * child's model), allocates GRAND_BLOCKS of its own from grand_block, and
+ * prints "grandchild <pid> <own live> <their bytes>". Once all have
+ * exited, the parent frees every other of its own blocks (it is still
+ * traced after its children), prints "after <live> <their bytes>" and
+ * "done", and waits for another line or the end of stdin.
+ *
+ * Its stdout must be a pipe or a file: it is flushed before each fork, so
+ * that a child does not print what the parent buffered. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define INHERITED 64
+#define CHILDREN 3
+#define CHILD_BLOCKS 200
+#define GRAND_BLOCKS 10
+
+static void *keep[INHERITED];
+
+__attribute__((noinline)) static void *parent_block(size_t n) {
+    void *p = malloc(n);
+    memset(p, 1, n);
+    return p;
+}
+
+__attribute__((noinline)) static void *child_block(size_t n) {
+    void *p = malloc(n);
+    memset(p, 2, n);
+    return p;
+}
+
+__attribute__((noinline)) static void *grand_block(size_t n) {
+    void *p = malloc(n);
+    memset(p, 3, n);
+    return p;
+}
+
+static void grandchild(void **mine, int count) {
+    for (int i = 0; i < count; i++)
+        free(mine[i]);
+    long bytes = 0;
+    void *own[GRAND_BLOCKS];
+    for (int i = 0; i < GRAND_BLOCKS; i++) {
+        own[i] = grand_block(4000 + i);
+        bytes += 4000 + i;
+    }
+    __asm__ volatile("" : : "r"(own) : "memory");
+    printf("grandchild %d %d %ld\n", getpid(), GRAND_BLOCKS, bytes);
+    fflush(stdout);
+    usleep(200000);
+    _exit(0);
+}
+
+static void child(int k) {
+    long freed = 0, freed_bytes = 0;
+    for (int i = k % 2; i < INHERITED; i += 2) {
+        free(keep[i]);
+        keep[i] = 0;
+        freed++;
+        freed_bytes += 1000 + i;
+    }
+    void *mine[CHILD_BLOCKS];
+    long live = 0, live_bytes = 0;
+    for (int i = 0; i < CHILD_BLOCKS; i++)
+        mine[i] = child_block(64 + i + 100 * k);
+    for (int i = 0; i < CHILD_BLOCKS; i++) {
+        if (i % 3 == 0) {
+            free(mine[i]);
+            mine[i] = 0;
+        } else {
+            live++;
+            live_bytes += 64 + i + 100 * k;
+        }
+    }
+    printf("child %d %ld %ld %ld %ld\n", getpid(), freed, freed_bytes, live, live_bytes);
+    fflush(stdout);
+    if (k == CHILDREN - 1) {
+        void *own[CHILD_BLOCKS];
+        int n = 0;
+        for (int i = 0; i < CHILD_BLOCKS; i++)
+            if (mine[i])
+                own[n++] = mine[i];
+        pid_t g = fork();
+        if (g == 0)
+            grandchild(own, n);
+        waitpid(g, 0, 0);
+    }
+    /* Still running while the tracer reads what it did. */
+    usleep(200000);
+    _exit(0);
+}
+
+int main(void) {
+    char line[16];
+    if (!fgets(line, sizeof line, stdin))
+        return 1;
+    long bytes = 0;
+    for (int i = 0; i < INHERITED; i++) {
+        keep[i] = parent_block(1000 + i);
+        bytes += 1000 + i;
+    }
+    printf("parent %d %d %ld\n", getpid(), INHERITED, bytes);
+    fflush(stdout);
+    /* Lets the parent's stacks be named before the first fork. */
+    usleep(300000);
+    for (int k = 0; k < CHILDREN; k++) {
+        pid_t p = fork();
+        if (p == 0)
+            child(k);
+        waitpid(p, 0, 0);
+    }
+    long live = 0, live_bytes = 0;
+    for (int i = 0; i < INHERITED; i++) {
+        if (i % 2) {
+            free(keep[i]);
+        } else {
+            live++;
+            live_bytes += 1000 + i;
+        }
+    }
+    printf("after %ld %ld\n", live, live_bytes);
+    printf("done\n");
+    fflush(stdout);
+    if (!fgets(line, sizeof line, stdin))
+        return 0;
+    return 0;
+}

@@ -9,7 +9,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use mv_core::Message;
+use mv_core::{Message, Model};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
@@ -30,8 +30,13 @@ pub trait Follow {
     /// Starts collecting for `child`, a child process of `parent`, in the
     /// background: starting collectors takes tens of milliseconds with
     /// eBPF, which the interface does not wait for. The session arrives
-    /// through [`Follow::started`].
-    fn follow(&mut self, child: u32, parent: u32);
+    /// through [`Follow::started`]. `inherited` is the parent's model at
+    /// the fork, for a child whose events are collected from its fork: its
+    /// session starts from it.
+    fn follow(&mut self, child: u32, parent: u32, inherited: Option<Model>);
+    /// `child` is not followed (there is no room for it): whatever was
+    /// made ready for it goes.
+    fn decline(&mut self, child: u32);
     /// The sessions started since the last call, by child, or why one
     /// could not be started (the child may be gone already).
     fn started(&mut self) -> Vec<(u32, Result<Session, String>)>;
@@ -143,22 +148,30 @@ impl Processes {
                 }
             }
         }
-        // The children reported since the last call, by every process.
-        let mut new: Vec<Pending> = Vec::new();
+        // The children reported since the last call, by every process, with
+        // the copy of the parent's model taken at the fork, if one was.
+        let mut new: Vec<(Pending, Option<Model>)> = Vec::new();
         for p in &mut self.list {
             let children = p.app.live().children();
             if children.len() == p.children_seen || p.app.replay {
                 continue;
             }
-            new.extend(children[p.children_seen..].iter().map(|c| Pending {
-                child: c.pid,
-                parent: p.app.target.pid,
-                name: c.name.to_string(),
-                seen_ns: c.seen_ns,
-            }));
+            let reported: Vec<Pending> = children[p.children_seen..]
+                .iter()
+                .map(|c| Pending {
+                    child: c.pid,
+                    parent: p.app.target.pid,
+                    name: c.name.to_string(),
+                    seen_ns: c.seen_ns,
+                })
+                .collect();
             p.children_seen = children.len();
+            new.extend(reported.into_iter().map(|c| {
+                let inherited = p.app.take_fork(c.child);
+                (c, inherited)
+            }));
         }
-        for p in new {
+        for (p, inherited) in new {
             let Some(follow) = follow.as_deref_mut() else {
                 if !self.told_follow {
                     self.told_follow = true;
@@ -177,6 +190,7 @@ impl Processes {
                 continue;
             }
             if self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow) {
+                follow.decline(p.child);
                 if !self.told_limit {
                     self.told_limit = true;
                     let text = format!(
@@ -188,7 +202,7 @@ impl Processes {
                 }
                 continue;
             }
-            follow.follow(p.child, p.parent);
+            follow.follow(p.child, p.parent, inherited);
             self.pending.push(p);
         }
     }
@@ -204,16 +218,18 @@ impl Processes {
                     // A forked child starts with its parent's memory.
                     app.adopt_view(parent);
                 }
-                // What the child's session misses: it starts once its
-                // collectors run.
+                // What the child's session misses: nothing when it was
+                // collected from its fork, otherwise what came before its
+                // collectors ran.
                 let late = parent.map_or(0, |a| a.present().saturating_sub(p.seen_ns)) as f64 / 1e9;
+                let from = if app.from_fork {
+                    "from its fork".to_string()
+                } else {
+                    format!("from {late:.2} s after it was reported")
+                };
                 self.list.push(Process { app, rx, ended: false, children_seen: 0, exit_told: false });
                 self.sync_focus();
-                format!(
-                    "following child process {pid} ({}) from {late:.2} s after it was reported: P switches \
-                     between processes",
-                    p.name
-                )
+                format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
             }
             Err(why) => format!("cannot follow child process {pid} ({}): {why}", p.name),
         };

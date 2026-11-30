@@ -114,7 +114,7 @@ fn annotations_arrive_through_usdt_probes_when_attaching() {
     let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
     let a = hex(line.split_whitespace().nth(1).unwrap());
     let (tx, rx) = mv_core::pipeline();
-    let tracer = Tracer::start(pid, TraceConfig::default(), tx).expect("starting eBPF tracing");
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx, None).expect("starting eBPF tracing");
     assert!(tracer.annotations >= 3, "{} probe sites attached", tracer.annotations);
     writeln!(child.0.stdin.as_mut().unwrap(), "again").unwrap();
     line.clear();
