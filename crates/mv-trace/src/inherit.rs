@@ -98,6 +98,10 @@ pub struct InheritedProbes {
     group: String,
     /// Names of the events defined so far, within `group`.
     events: Vec<String>,
+    /// Their perf attributes, to open them for threads found later.
+    attrs: Vec<PerfEventAttr>,
+    /// The threads every event was opened for.
+    covered: std::collections::HashSet<u32>,
     /// The perf events, one per probe and thread.
     fds: Vec<OwnedFd>,
 }
@@ -107,7 +111,14 @@ impl InheritedProbes {
         let group = format!("mviewer_{}_{}", std::process::id(), GROUPS.fetch_add(1, Ordering::Relaxed));
         let root = root()?;
         remove_stale(root);
-        Ok(InheritedProbes { root, group, events: Vec::new(), fds: Vec::new() })
+        Ok(InheritedProbes {
+            root,
+            group,
+            events: Vec::new(),
+            attrs: Vec::new(),
+            covered: Default::default(),
+            fds: Vec::new(),
+        })
     }
 
     fn define(&self, line: &str) -> std::io::Result<()> {
@@ -143,25 +154,6 @@ impl InheritedProbes {
             wakeup_events: 1,
             ..PerfEventAttr::default()
         };
-        let open = |attr: &PerfEventAttr, tid: u32| -> std::io::Result<OwnedFd> {
-            // SAFETY: a valid attribute block of the size it says; the
-            // result is checked.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_perf_event_open,
-                    attr as *const PerfEventAttr,
-                    tid as libc::pid_t,
-                    -1,
-                    -1,
-                    PERF_FLAG_FD_CLOEXEC,
-                )
-            };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: a fresh descriptor that nothing else owns.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
-        };
         let mut opened = Vec::with_capacity(tids.len() + 1);
         for &tid in tids {
             match open(&attr, tid) {
@@ -190,7 +182,36 @@ impl InheritedProbes {
             }
         }
         self.fds.extend(opened);
+        self.attrs.push(attr);
+        self.covered.extend(tids.iter().copied());
         Ok(())
+    }
+
+    /// Opens every event for the threads of `tids` that they were not
+    /// opened for: threads the target created while the events were being
+    /// opened one after another inherited only those opened before, and
+    /// were not listed for those opened after. A thread that has an event
+    /// twice runs the program once per hit (the program is on the carrier
+    /// event, not on these). Returns how many threads were added.
+    pub fn cover(&mut self, tids: &[u32]) -> Result<usize> {
+        let new: Vec<u32> = tids.iter().copied().filter(|t| !self.covered.contains(t)).collect();
+        for &tid in &new {
+            for attr in &self.attrs {
+                match open(attr, tid) {
+                    Ok(fd) => {
+                        // SAFETY: a plain ioctl on our own descriptor.
+                        if unsafe { libc::ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_ENABLE, 0) } != 0 {
+                            return Err(std::io::Error::last_os_error()).context("enabling the uprobe event");
+                        }
+                        self.fds.push(fd);
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => break,
+                    Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
+                }
+            }
+            self.covered.insert(tid);
+        }
+        Ok(new.len())
     }
 
     /// How many probes are defined.
@@ -201,6 +222,27 @@ impl InheritedProbes {
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
+}
+
+/// Opens the perf event `attr` for thread `tid`.
+fn open(attr: &PerfEventAttr, tid: u32) -> std::io::Result<OwnedFd> {
+    // SAFETY: a valid attribute block of the size it says; the result is
+    // checked.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            attr as *const PerfEventAttr,
+            tid as libc::pid_t,
+            -1,
+            -1,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a fresh descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
 impl Drop for InheritedProbes {

@@ -406,6 +406,13 @@ fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut Inherite
     if frees.count() == 0 {
         return Err(format!("cannot probe free in {libc}"));
     }
+    // Threads made while the events were opened one by one have only some
+    // of them: open them all for those, until no new thread turns up.
+    for _ in 0..16 {
+        if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
+            break;
+        }
+    }
     Ok(())
 }
 
