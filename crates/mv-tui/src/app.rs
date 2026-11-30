@@ -186,6 +186,10 @@ pub struct GridState {
     pub fit: bool,
     /// Cell-aligned address under the cursor; `None` until data arrives.
     pub cursor: Option<u64>,
+    /// The exact address the cursor was sent to (`g`, Enter in a list):
+    /// while the cursor is on its cell, zooming in goes towards it rather
+    /// than to the cell's start.
+    pub aim: Option<u64>,
     /// First layout line shown.
     pub top_line: u64,
     /// Granularities to return to with Backspace.
@@ -216,6 +220,7 @@ impl Default for GridState {
             bytes_per_cell: 16 * 1024,
             fit: true,
             cursor: None,
+            aim: None,
             top_line: 0,
             history: Vec::new(),
             columns: 64,
@@ -1563,10 +1568,12 @@ impl App {
         if remember {
             self.grid.history.push(self.grid.bytes_per_cell);
         }
+        let before = self.grid.bytes_per_cell;
         self.grid.fit = false;
         self.grid.bytes_per_cell = bytes;
         if let Some(c) = self.grid.cursor {
-            self.grid.cursor = Some(self.geometry().cell_base(c));
+            let at = self.grid.aim.filter(|a| (c..c.saturating_add(before)).contains(a)).unwrap_or(c);
+            self.grid.cursor = Some(self.geometry().cell_base(at));
         }
         let layout = self.layout();
         if let (Some(row), Some(line)) = (screen_row, self.cursor_line(&layout)) {
@@ -1684,6 +1691,7 @@ impl App {
     pub fn jump_to(&mut self, addr: u64) {
         self.tab = Tab::Map;
         self.grid.cursor = Some(self.geometry().cell_base(addr));
+        self.grid.aim = Some(addr);
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
     }
@@ -1761,9 +1769,12 @@ impl App {
             self.set_status("this session has no access to memory contents");
             return;
         }
-        // The cell's first mapped byte: a cell can start before its mapping.
+        // Where `g` went, in this cell; or the cell's first mapped byte: a
+        // cell can start before its mapping.
         let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
-        let addr = self.view().overlapping(cursor, cell_end).next().map_or(cursor, |v| v.start.max(cursor));
+        let first = self.view().overlapping(cursor, cell_end).next().map_or(cursor, |v| v.start.max(cursor));
+        let aim = self.grid.aim.filter(|a| (cursor..cell_end).contains(a) && self.view().vma_at(*a).is_some());
+        let addr = aim.unwrap_or(first);
         self.hex = Some(HexState { cursor: addr & !7, top: addr & !(HEX_ROW_BYTES - 1), rows: 16, back: Vec::new() });
         self.publish_hex_focus();
     }
@@ -2582,6 +2593,28 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.grid.cursor, Some(0x10000), "name search wraps around");
+    }
+
+    #[test]
+    fn zooming_in_after_goto_closes_in_on_the_address() {
+        let mut app = app_with(&[(0x100000, 0x200000, "")]);
+        fixed_grid(&mut app);
+        app.grid.bytes_per_cell = 256 * 1024;
+        for c in "g1234f0".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.grid.cursor, Some(0x100000), "the cell holding the address");
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.grid.cursor, Some(0x120000), "64 KiB cells: the one holding it, not the first");
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.grid.cursor, Some(0x120000), "16 KiB cells: 0x1234f0 is in the first");
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.grid.cursor, Some(0x123000));
+        // Moved away, the cursor zooms around itself again.
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Char('+')));
+        assert_eq!(app.grid.cursor, Some(0x124000));
     }
 
     #[test]
