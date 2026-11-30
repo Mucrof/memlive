@@ -103,6 +103,18 @@ struct Tombstone {
     ts_ns: u64,
 }
 
+/// A mapping that a creation replaced, as it was then: `vma` was created at
+/// `born_ns` and replaced at `ts_ns`. Kept for a while, because the creation
+/// may be the reuse of memory that an mremap released when it was entered
+/// and that its record, stamped when it returned, has not moved yet (see
+/// [`Model::remap`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Displaced {
+    vma: Vma,
+    born_ns: u64,
+    ts_ns: u64,
+}
+
 /// The model serializes completely, so that recordings can store it as a
 /// keyframe and replay can start from there instead of from the beginning.
 /// Only the event log is shortened, to its last [`KEYFRAME_LOG`] entries,
@@ -120,6 +132,8 @@ pub struct Model {
     /// The latest time among `tombstones`. In timestamp order a creation is
     /// never older than it, and the tombstones need not be searched.
     newest_removal_ns: u64,
+    /// Mappings that creations replaced lately, oldest first.
+    displaced: VecDeque<Displaced>,
     /// Thread stacks by start address.
     stacks: BTreeMap<u64, ThreadStack>,
     /// Events lost by collectors so far.
@@ -509,6 +523,35 @@ impl Model {
         self.newest_removal_ns = self.newest_removal_ns.max(ts_ns);
     }
 
+    /// Remembers the mappings in `[start, end)`, which a creation at `ts`
+    /// is about to replace.
+    fn remember_displaced(&mut self, start: u64, end: u64, ts: u64) {
+        let old: Vec<Displaced> = self
+            .overlapping(start, end)
+            .filter_map(|v| {
+                v.clipped(start, end).map(|vma| Displaced { vma, born_ns: self.born_at(v.start), ts_ns: ts })
+            })
+            .collect();
+        if old.is_empty() {
+            return;
+        }
+        let horizon = self.last_ts_ns.saturating_sub(TOMBSTONE_HORIZON_NS);
+        while self.displaced.front().is_some_and(|d| d.ts_ns < horizon) || self.displaced.len() >= MAX_TOMBSTONES {
+            self.displaced.pop_front();
+        }
+        self.displaced.extend(old);
+    }
+
+    /// The mapping that held `addr` at `ts`, if a creation later than `ts`
+    /// replaced it: the latest such.
+    fn displaced_at(&self, addr: u64, ts: u64) -> Option<Vma> {
+        self.displaced
+            .iter()
+            .rev()
+            .find(|d| d.vma.contains(addr) && d.born_ns <= ts && ts <= d.ts_ns)
+            .map(|d| d.vma.clone())
+    }
+
     /// A mapping appeared at `ts` (guarded, see [`Model::apply`]). With
     /// `describes_existing`, it is a /proc snapshot's report of memory that
     /// exists, which the model may already have (see [`Model::describe`]);
@@ -524,6 +567,7 @@ impl Model {
                 self.describe(piece, ts);
                 continue;
             }
+            self.remember_displaced(s, e, ts);
             self.remove_range(s, e);
             self.mapped_bytes += piece.len();
             self.born.insert(piece.start, ts);
@@ -623,10 +667,18 @@ impl Model {
         self.vmas.insert(high.start, high);
     }
 
+    /// `mremap`, entered at `begin` and returned at `ts`. The old range was
+    /// released at `begin`, so another thread may have been given it and be
+    /// reported first, its mapping replacing the old one in the model: the
+    /// mapping that moves is then the one that mapping displaced.
     fn remap(&mut self, old_start: u64, old_len: u64, new_start: u64, new_len: u64, begin: u64, ts: u64) {
         let old_end = old_start.saturating_add(old_len);
         let new_end = new_start.saturating_add(new_len);
-        let template = self.vma_at(old_start).filter(|_| self.born_at(old_start) <= begin).cloned();
+        let template = self
+            .vma_at(old_start)
+            .filter(|v| self.born_at(v.start) <= begin)
+            .cloned()
+            .or_else(|| self.displaced_at(old_start, begin));
         if new_start == old_start {
             // Resized in place: the pages that stay keep their state.
             if new_end < old_end {
@@ -1159,6 +1211,20 @@ mod tests {
             Body::Remap { old_start: 0x20000, old_len: 0x4000, new_start: 0x20000, new_len: 0x1000, begin_ns: 39 };
         m.apply(at(40, shrink));
         assert_eq!(ranges(&m), vec![(0x20000, 0x21000, "rw-p".into())]);
+    }
+
+    /// Thread 1's mremap moves a mapping: entered at 10, it releases the
+    /// old range, and it returns at 40. Thread 2 is given the old range at
+    /// 20, in a mapping that starts below it, and is reported first. The
+    /// move still happens, with the permissions the old mapping had.
+    #[test]
+    fn an_mremap_reported_after_the_reuse_of_its_old_range_still_moves() {
+        let mut m = Model::default();
+        m.apply(at(5, Body::Map(anon(0x20000, 0x21000, "---p"))));
+        m.apply(at(20, Body::Map(anon(0x1f000, 0x22000, "r--p"))));
+        let mv = Body::Remap { old_start: 0x20000, old_len: 0x1000, new_start: 0x50000, new_len: 0x2000, begin_ns: 10 };
+        m.apply(at(40, mv));
+        assert_eq!(ranges(&m), vec![(0x1f000, 0x22000, "r--p".into()), (0x50000, 0x52000, "---p".into())]);
     }
 
     #[test]
