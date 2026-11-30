@@ -35,8 +35,21 @@ fn measure(label: &str, blocks: u64, spacing: u64, size: u64) {
 }
 
 fn main() {
-    let n: u64 = std::env::args().nth(1).map_or(1_000_000, |a| a.parse().unwrap());
-    measure("packed (64 B apart)", n, 64, 48);
-    measure("sparse (a page apart)", n, 4096, 48);
-    measure("1 MiB blocks", (n / 100).max(10), 1 << 20, 1 << 20);
+    let args: Vec<String> = std::env::args().collect();
+    let n: u64 = args.get(1).map_or(1_000_000, |a| a.parse().unwrap());
+    // Each case runs in a process of its own: memory a case frees stays
+    // with this process's allocator, and the next case would reuse it
+    // without its resident size growing (which made the sparse case look
+    // much cheaper than it is when it followed the packed one).
+    match args.get(2).map(String::as_str) {
+        Some("packed") => measure("packed (64 B apart)", n, 64, 48),
+        Some("sparse") => measure("sparse (a page apart)", n, 4096, 48),
+        Some("large") => measure("1 MiB blocks", (n / 100).max(10), 1 << 20, 1 << 20),
+        _ => {
+            for case in ["packed", "sparse", "large"] {
+                let status = std::process::Command::new(&args[0]).args([n.to_string(), case.to_string()]).status();
+                assert!(status.is_ok_and(|s| s.success()), "the {case} case failed");
+            }
+        }
+    }
 }
