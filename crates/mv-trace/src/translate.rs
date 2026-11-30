@@ -93,8 +93,9 @@ pub struct Translator {
     /// while nothing else of that thread came after it. This kernel's
     /// uprobes report a thread's first free twice when return probes are
     /// in use in the process: the repeat is the same free with nothing in
-    /// between, and is dropped.
-    last_free: HashMap<u32, (u64, u64)>,
+    /// between, and is dropped. Looked up for every allocation and free: a fast
+    /// hash of the thread.
+    last_free: mv_core::heap::FastMap<u32, (u64, u64)>,
     /// Frees reported twice, whose repeat was dropped.
     pub repeated_frees: u64,
 }
@@ -136,7 +137,7 @@ impl Translator {
             next_stack: 1,
             symbolize: None,
             source: Source::Ebpf,
-            last_free: HashMap::new(),
+            last_free: Default::default(),
             repeated_frees: 0,
         }
     }
@@ -188,7 +189,7 @@ impl Translator {
             next_stack: self.next_stack,
             symbolize,
             source: self.source,
-            last_free: HashMap::new(),
+            last_free: Default::default(),
             repeated_frees: 0,
         }
     }

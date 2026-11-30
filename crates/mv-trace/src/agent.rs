@@ -15,7 +15,7 @@
 //! request to reset everything when the program executes another one, and
 //! reports what the agent costs the program.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,6 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
     ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
@@ -267,8 +268,8 @@ impl Agent {
         let target = Proc::new(tx, translator, None, None);
         let reader = Reader {
             shared: self.shared,
-            procs: HashMap::from([(pid, target)]),
-            ignored: HashMap::new(),
+            procs: FastMap::from_iter([(pid, target)]),
+            ignored: FastMap::default(),
             streams,
             clock,
             pid,
@@ -386,10 +387,10 @@ fn process_state(pid: u32) -> Option<(u64, bool)> {
 struct Reader {
     shared: Arc<Shared>,
     /// The processes followed, by pid: the target and its children.
-    procs: HashMap<u32, Proc>,
+    procs: FastMap<u32, Proc>,
     /// Children that are not followed, whose records are dropped, with
     /// when each started, to tell it from a later process with its pid.
-    ignored: HashMap<u32, Option<u64>>,
+    ignored: FastMap<u32, Option<u64>>,
     /// Where the events of child processes go, when they are followed.
     streams: Option<Arc<dyn crate::Streams>>,
     clock: fn() -> u64,
@@ -468,13 +469,15 @@ impl Reader {
         for pid in pids {
             let horizon = if all { None } else { self.horizon(pid) };
             let p = self.procs.get_mut(&pid).expect("listed");
+            // Usually everything held is before the horizon: then it all
+            // goes, and the list keeps room for the next round's events
+            // (new lists every round cost page faults at this rate).
             let ready: Vec<Event> = match horizon {
-                Some(h) => {
-                    let (now, later): (Vec<Event>, Vec<Event>) = p.held.drain(..).partition(|e| e.ts_ns < h);
-                    p.held = later;
-                    now
+                Some(h) if p.held.iter().any(|e| e.ts_ns >= h) => p.held.extract_if(.., |e| e.ts_ns < h).collect(),
+                _ => {
+                    let room = p.held.capacity();
+                    std::mem::replace(&mut p.held, Vec::with_capacity(room))
                 }
-                None => std::mem::take(&mut p.held),
             };
             if ready.is_empty() || send_waiting(&p.tx, Message::Events(ready), &self.shared, self.clock) {
                 continue;
@@ -649,7 +652,9 @@ impl Reader {
                 *f = u64::from_ne_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
             }
             let at = RECORD_HEADER_BYTES + frames * 8;
-            let text = String::from_utf8_lossy(&raw[at..at + text]).into_owned();
+            // Only annotations and names carry text.
+            let text =
+                if text == 0 { String::new() } else { String::from_utf8_lossy(&raw[at..at + text]).into_owned() };
             self.translate(i, &h, &stack[..frames], &text);
             self.round += 1;
             records += 1;
