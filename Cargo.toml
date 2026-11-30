@@ -6,6 +6,7 @@ members = [
     "crates/mv-trace",
     "crates/mv-tui",
     "crates/mv-ebpf-common",
+    "crates/mv-testbed",
 ]
 # Built for the BPF target by mv-trace's build script, with its own toolchain.
 exclude = ["crates/mv-ebpf"]
