@@ -303,7 +303,7 @@ mod tests {
     fn a_profile_holds_the_live_blocks_per_stack() {
         let mut m = Model::default();
         let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Ebpf, body };
-        m.apply(ev(Body::HeapTraced));
+        m.apply(ev(Body::HeapTraced { from_start: false }));
         m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000] }));
         m.apply(ev(Body::StackNames { id: 1, names: vec!["make_thing".into(), "main".into()] }));
         m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));

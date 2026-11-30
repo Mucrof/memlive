@@ -180,6 +180,8 @@ pub struct Heap {
     pub inferred_frees: u64,
     /// Frees of blocks allocated before tracing started.
     pub frees_of_unknown: u64,
+    /// Tracing started with the program itself: no block is unknown.
+    all_known: bool,
 }
 
 impl Heap {
@@ -189,6 +191,20 @@ impl Heap {
 
     pub fn start(&mut self, ts: u64) {
         self.since_ns.get_or_insert(ts);
+    }
+
+    /// Tracing starts together with a program (it was launched, or it
+    /// executed a new one): every block it allocates will be seen, and
+    /// whatever an earlier program had is gone. Stacks are kept, because
+    /// their ids stay valid.
+    pub fn restart(&mut self, ts: u64) {
+        let stacks = std::mem::take(&mut self.stacks);
+        *self = Heap { stacks, since_ns: Some(ts), all_known: true, ..Heap::default() };
+    }
+
+    /// Whether tracing started with the program, so that nothing is unknown.
+    pub fn all_known(&self) -> bool {
+        self.all_known
     }
 
     pub fn len(&self) -> usize {
@@ -314,7 +330,7 @@ impl Heap {
 
     /// Whether everything in `[start, end)` was mapped while tracing.
     pub fn is_fresh(&self, start: u64, end: u64) -> bool {
-        self.fresh.covered(start, end) >= end - start
+        self.all_known || self.fresh.covered(start, end) >= end - start
     }
 
     fn pages_of(addr: u64, size: u64) -> impl Iterator<Item = (u64, u64)> {

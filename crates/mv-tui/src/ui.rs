@@ -1292,6 +1292,9 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
             Color::Cyan,
             format!("{start:0aw$x}-{end:0aw$x} {:>12} for thread {tid}", format_size_short(end - start)),
         ),
+        Body::Lost { count } if e.src == mv_core::Source::Agent => {
+            ("LOST  ", Color::Red, format!("{count} allocator calls dropped by the agent (its ring was full)"))
+        }
         Body::Lost { count } => ("LOST  ", Color::Red, format!("{count} events lost by the eBPF ring buffer")),
         Body::Usage(_)
         | Body::Counters(_)
@@ -1304,8 +1307,14 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::Free { .. }
         | Body::Realloc { .. }
         | Body::Stack { .. }
-        | Body::StackNames { .. } => ("", Color::Reset, String::new()),
-        Body::HeapTraced => ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into()),
+        | Body::StackNames { .. }
+        | Body::TracerCost { .. } => ("", Color::Reset, String::new()),
+        Body::HeapTraced { from_start: false } => {
+            ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())
+        }
+        Body::HeapTraced { from_start: true } => {
+            ("heap  ", Color::Yellow, "allocation tracing started with the program".into())
+        }
     };
     // While tracing, a change found only by comparing with /proc is either
     // something events cannot see (a file name, the main stack growing) or

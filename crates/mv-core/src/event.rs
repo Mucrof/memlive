@@ -43,6 +43,8 @@ pub enum Source {
     /// A correction computed by comparing a /proc snapshot with the model
     /// (see `reconcile`).
     Reconcile,
+    /// The preload agent inside a launched program: allocations and frees.
+    Agent,
 }
 
 /// Process-wide memory counters from `/proc/<pid>/status`.
@@ -196,9 +198,14 @@ pub enum Body {
     Synced {
         drift_bytes: u64,
     },
-    /// Allocation tracing started now: blocks allocated before this are not
-    /// known until they are freed (or the heap is walked).
-    HeapTraced,
+    /// Allocation tracing started now. When attaching, blocks allocated
+    /// before are not known until they are freed (or the heap is walked).
+    /// With `from_start`, tracing starts with a new program (launch, or the
+    /// program executed another): no block is unknown, and the blocks of an
+    /// earlier program are gone.
+    HeapTraced {
+        from_start: bool,
+    },
     /// malloc and its relatives returned a block (stamped at the return).
     /// The event's thread made the call.
     Alloc {
@@ -232,6 +239,16 @@ pub enum Body {
     StackNames {
         id: StackId,
         names: Vec<Arc<str>>,
+    },
+    /// What tracing allocations costs the program, counted since tracing
+    /// started: allocator calls, how many of them had their cost measured
+    /// and the total of those measurements, and the time threads waited for
+    /// room in a full ring.
+    TracerCost {
+        calls: u64,
+        sampled: u64,
+        sampled_ns: u64,
+        blocked_ns: u64,
     },
 }
 

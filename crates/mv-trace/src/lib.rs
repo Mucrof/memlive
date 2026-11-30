@@ -116,6 +116,13 @@ pub struct TraceConfig {
     pub min_alloc: u64,
     /// Most live blocks state mode can hold.
     pub live_capacity: u32,
+    /// The file whose allocator is probed: by default the C library the
+    /// target has mapped. A launched program is probed before it runs, so
+    /// its executable is named here when it is statically linked.
+    pub allocator_object: Option<String>,
+    /// The target has not started yet (it is launched): tracing covers it
+    /// from its first instruction.
+    pub from_start: bool,
 }
 
 impl Default for TraceConfig {
@@ -127,6 +134,8 @@ impl Default for TraceConfig {
             alloc: AllocMode::Events,
             min_alloc: 0,
             live_capacity: 1 << 20,
+            allocator_object: None,
+            from_start: false,
         }
     }
 }
@@ -163,8 +172,11 @@ fn libc_of(pid: u32) -> Option<String> {
     Some(format!("/proc/{pid}/root{path}"))
 }
 
-fn attach_allocator(ebpf: &mut Ebpf, pid: u32) -> Result<String, String> {
-    let libc = libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?;
+fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<String, String> {
+    let libc = match object {
+        Some(path) => path.to_string(),
+        None => libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
+    };
     let scope = UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?);
     let mut attach = |prog: &str, symbol: &str| -> Result<(), String> {
         let p: &mut UProbe = ebpf
@@ -326,7 +338,7 @@ impl Tracer {
 
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
-            _ => attach_allocator(&mut ebpf, pid),
+            _ => attach_allocator(&mut ebpf, pid, cfg.allocator_object.as_deref()),
         };
 
         // The kernel side only sees counters change from now on, so start
@@ -354,7 +366,8 @@ impl Tracer {
         }
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
-            let _ = tx.send(Message::Events(vec![Event::new(mv_core_clock(), Source::Ebpf, Body::HeapTraced)]));
+            let body = Body::HeapTraced { from_start: cfg.from_start };
+            let _ = tx.send(Message::Events(vec![Event::new(mv_core_clock(), Source::Ebpf, body)]));
         }
 
         let stop = Arc::new(AtomicBool::new(false));

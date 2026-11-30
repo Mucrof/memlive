@@ -137,6 +137,32 @@ pub struct Model {
     last_ts_ns: u64,
     generation: u64,
     applied: u64,
+    /// The two latest reports of what tracing allocations costs the
+    /// program, oldest first.
+    cost: [Option<CostSample>; 2],
+}
+
+/// One report of the tracer's cost counters (see [`Body::TracerCost`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostSample {
+    pub ts_ns: u64,
+    pub calls: u64,
+    pub sampled: u64,
+    pub sampled_ns: u64,
+    pub blocked_ns: u64,
+}
+
+/// What tracing allocations costs the program, between two reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TracerCost {
+    pub calls_per_s: f64,
+    /// Mean time the tracer adds to one allocator call.
+    pub ns_per_call: f64,
+    /// Time added per second of wall-clock time, in cores (0.1 = a tenth
+    /// of one core's time), waiting for room in full rings included.
+    pub cores: f64,
+    /// Of that, the share spent waiting for room.
+    pub blocked_cores: f64,
 }
 
 impl Model {
@@ -278,9 +304,29 @@ impl Model {
                 self.drift_bytes += drift_bytes;
                 false
             }
-            Body::HeapTraced => {
-                self.heap.start(ts);
+            Body::HeapTraced { from_start } => {
+                if *from_start {
+                    self.heap.restart(ts);
+                } else {
+                    self.heap.start(ts);
+                }
                 true
+            }
+            Body::TracerCost { calls, sampled, sampled_ns, blocked_ns } => {
+                let now = CostSample {
+                    ts_ns: ts,
+                    calls: *calls,
+                    sampled: *sampled,
+                    sampled_ns: *sampled_ns,
+                    blocked_ns: *blocked_ns,
+                };
+                // Counters restart with a new tracer (after a rewind, say):
+                // a sample that goes backwards starts over.
+                self.cost = match self.cost {
+                    [_, Some(last)] if last.calls <= now.calls && last.ts_ns < ts => [Some(last), Some(now)],
+                    _ => [None, Some(now)],
+                };
+                false
             }
             Body::Alloc { addr, size, stack } => {
                 if !self.lean {
@@ -696,6 +742,24 @@ impl Model {
     /// The allocator layer: blocks, stacks, sites, per-thread figures.
     pub fn heap(&self) -> &Heap {
         &self.heap
+    }
+
+    /// The tracer's cost over the last reporting interval, once two
+    /// reports have arrived.
+    pub fn tracer_cost(&self) -> Option<TracerCost> {
+        let [Some(a), Some(b)] = self.cost else { return None };
+        let secs = (b.ts_ns - a.ts_ns) as f64 / 1e9;
+        let calls = (b.calls - a.calls) as f64;
+        // The mean of all measurements so far: the recent interval may hold
+        // only a few.
+        let ns_per_call = if b.sampled > 0 { b.sampled_ns as f64 / b.sampled as f64 } else { 0.0 };
+        let blocked = b.blocked_ns.saturating_sub(a.blocked_ns) as f64 / 1e9 / secs;
+        Some(TracerCost {
+            calls_per_s: calls / secs,
+            ns_per_call,
+            cores: calls * ns_per_call / 1e9 / secs + blocked,
+            blocked_cores: blocked,
+        })
     }
 
     /// Events lost by collectors so far.

@@ -114,7 +114,7 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
     let arena = 0x7f00_0000_0000u64;
     app.ingest(Message::Events(vec![
-        ebpf(Body::HeapTraced),
+        ebpf(Body::HeapTraced { from_start: false }),
         ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000, 0x5555_5555_7100] }),
         ebpf(Body::StackNames {
             id: 1,
