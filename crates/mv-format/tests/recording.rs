@@ -192,6 +192,26 @@ fn seeking_by_time_applies_exactly_the_events_up_to_that_time() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A keyframe taken right after a late event (one stamped earlier than the
+/// events before it) holds events later than that event: a seek by time
+/// must not start from it when it seeks to a time before them.
+#[test]
+fn a_keyframe_after_a_late_event_is_not_taken_for_an_earlier_one() {
+    let path = temp_path("late");
+    let cfg = WriterConfig { keyframe_every_events: 3, ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    let times = [100, 200, 300, 150, 400, 500];
+    for (i, &t) in times.iter().enumerate() {
+        w.push(Event::new(t, Source::Launcher, Body::Mark { label: format!("m{i}").into() })).unwrap();
+    }
+    w.finish().unwrap();
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    player.seek_time(160).unwrap();
+    // As a replay from the start: up to the first event after 160.
+    assert_eq!(player.position(), 1);
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn advance_stops_when_the_callback_says_so() {
     let events = session(3_000, 3);

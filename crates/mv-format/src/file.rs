@@ -639,7 +639,7 @@ impl Writer {
         if let Some(every) = self.cfg.snapshots_every {
             self.model.apply_ref(&event);
             if self.last_keyframe.is_none_or(|(t, _)| ts.saturating_sub(t) >= every.as_nanos() as u64) {
-                self.write_keyframe(ts)?;
+                self.write_keyframe(self.model.last_ts_ns())?;
             }
             return Ok(());
         }
@@ -674,7 +674,7 @@ impl Writer {
         };
         if due {
             self.flush_events()?;
-            self.write_keyframe(ts)?;
+            self.write_keyframe(self.model.last_ts_ns())?;
         }
         Ok(())
     }
