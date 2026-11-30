@@ -198,6 +198,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     }
     let state = match (&app.mode, exit_text(app)) {
         (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
+        (Mode::Live, None) if app.stream_ended => {
+            Span::styled("■ COLLECTION ENDED ", Style::new().fg(Color::DarkGray).bold())
+        }
         (Mode::Live, None) => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
         (Mode::Frozen(_), _) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
         (Mode::History { .. }, _) => {

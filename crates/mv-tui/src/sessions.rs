@@ -143,7 +143,10 @@ impl Processes {
                         any = true;
                     }
                     Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => p.ended = true,
+                    Err(TryRecvError::Disconnected) => {
+                        p.ended = true;
+                        p.app.stream_ended = true;
+                    }
                 }
                 if Instant::now() >= deadline {
                     return;

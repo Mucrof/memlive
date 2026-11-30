@@ -374,6 +374,10 @@ pub struct App {
     walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
+    /// Nothing more will arrive: the collectors are gone (`mviewer serve`
+    /// went away) while the program may still run. A live view then says
+    /// so instead of LIVE.
+    pub stream_ended: bool,
     pub timeline: Timeline,
     /// The full-screen timeline, while it is open (`t`).
     pub time_view: Option<TimeView>,
@@ -542,6 +546,7 @@ impl App {
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
+            stream_ended: false,
             timeline: Timeline::default(),
             time_view: None,
             hold_timeline: false,

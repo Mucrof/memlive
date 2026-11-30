@@ -166,6 +166,21 @@ fn without_follow_a_child_is_only_announced() {
     assert!(!s.lines().next().unwrap().contains("processes"), "no process bar for one process");
 }
 
+/// A viewer of `mviewer serve` whose collector went away: nothing more
+/// will come, and the header says so rather than LIVE.
+#[test]
+fn a_live_view_whose_stream_ended_says_so() {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    tx.send(Message::Events(vec![heap(0x5555_0000_0000)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    assert!(screen(&mut procs, 140, 30).lines().next().unwrap().contains("LIVE"));
+    drop(tx);
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    let header = screen(&mut procs, 140, 30).lines().next().unwrap().to_string();
+    assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
+}
+
 #[test]
 fn the_bar_keeps_the_shown_process_when_they_do_not_all_fit() {
     let mut sessions = Vec::new();
