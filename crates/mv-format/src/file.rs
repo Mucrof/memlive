@@ -342,6 +342,11 @@ impl Out {
     }
 
     fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8]) -> Result<()> {
+        // A reader refuses a larger chunk as damaged: fail here, loudly,
+        // rather than write a recording that cannot be read past it.
+        if raw.len() > MAX_CHUNK_BYTES as usize {
+            bail!("a chunk of {} is more than a recording can hold", mv_core::units::format_size(raw.len() as u64));
+        }
         let compressed = codec::compress(raw)?;
         meta.offset = self.pos;
         meta.raw_len = raw.len() as u32;

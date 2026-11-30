@@ -193,6 +193,11 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, value: &T) -> io::Result<()> {
     let body = postcard::to_stdvec(value).map_err(invalid)?;
+    // A viewer refuses a larger frame, and a length past 4 GiB would not
+    // even fit: refuse to send it rather than leave the viewer to fail.
+    if body.len() > MAX_FRAME as usize {
+        return Err(invalid(format!("a frame of {} bytes is more than a viewer takes", body.len())));
+    }
     w.write_all(&(body.len() as u32).to_le_bytes())?;
     w.write_all(&body)?;
     w.flush()
