@@ -79,6 +79,9 @@ enum Command {
         /// rewind.
         #[arg(long)]
         no_dvr: bool,
+        /// How large the rewind buffer may grow (as for `attach`).
+        #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with = "no_dvr")]
+        rewind_limit: Option<u64>,
     },
     /// Replay a recording made with --record (or recovered from a crash).
     Replay {
@@ -249,6 +252,11 @@ struct PollArgs {
     /// a live session.
     #[arg(long, conflicts_with = "record")]
     no_dvr: bool,
+    /// How large the rewind buffer may grow, e.g. 256M or 4G: by default
+    /// half the free space where it is kept, at most 1 GiB, and never more
+    /// than that half. Once full, it keeps the latest part of the session.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
+    rewind_limit: Option<u64>,
     /// Do not walk the heap when attaching. A walk reads glibc's records of
     /// the heap while the program's threads are stopped for a few
     /// milliseconds, and finds the blocks allocated before tracing started,
@@ -449,11 +457,13 @@ fn remove_stale_rewind_files() {
 }
 
 /// How large the temporary rewind recording may grow: half of what can
-/// still be written where it is kept, at most 1 GiB. That is the free space
-/// of the file system, or less when `owner`, who will own the file, has a
-/// quota there that leaves less. It lives in RAM on most systems, and a
-/// program allocating millions of times a second fills that quickly.
-fn rewind_limit(path: &Path, owner: u32) -> u64 {
+/// still be written where it is kept, and by default at most 1 GiB, or
+/// what the user `asked` for if that is less than the half. What can be
+/// written is the free space of the file system, or less when `owner`, who
+/// will own the file, has a quota there that leaves less. It lives in RAM
+/// on most systems, and a program allocating millions of times a second
+/// fills that quickly.
+fn rewind_limit(path: &Path, owner: u32, asked: Option<u64>) -> u64 {
     let dir = path.parent().unwrap_or(Path::new("/"));
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 256 << 20 };
     // SAFETY: a valid path and an out-parameter of the right type.
@@ -464,7 +474,7 @@ fn rewind_limit(path: &Path, owner: u32) -> u64 {
         256 << 20
     };
     let room = quota_left(dir, owner).map_or(free, |left| left.min(free));
-    (room / 2).min(1 << 30)
+    asked.unwrap_or(1 << 30).min(room / 2)
 }
 
 /// Bytes `uid` may still write on the file system that holds `dir`, if a
@@ -750,7 +760,8 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)));
-    let (rx, recorder) = start_recording(&target, record_path.as_ref(), collected, &mut app, c.sender())?;
+    let (rx, recorder) =
+        start_recording(&target, record_path.as_ref(), poll.rewind_limit, collected, &mut app, c.sender())?;
     if let Some(w) = &c.walker {
         app = app.with_heap_walker(w.requester());
     }
@@ -769,6 +780,7 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
 fn start_recording(
     target: &TargetSummary,
     record: Option<&(PathBuf, bool)>,
+    rewind_size: Option<u64>,
     collected: mpsc::Receiver<Message>,
     app: &mut App,
     marks: mpsc::SyncSender<Message>,
@@ -787,7 +799,7 @@ fn start_recording(
     let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
-    let limit = (!*kept).then(|| rewind_limit(path, uid));
+    let limit = (!*kept).then(|| rewind_limit(path, uid, rewind_size));
     let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
@@ -948,7 +960,7 @@ fn main() -> Result<()> {
             let info = target::inspect(pid)?;
             remote::serve(pid, &poll, summary(&info, false), socket)
         }
-        Command::View { socket, no_dvr } => remote::view(&socket, no_dvr),
+        Command::View { socket, no_dvr, rewind_limit } => remote::view(&socket, no_dvr, rewind_limit),
         Command::Replay { file } => replay(&file),
         Command::Export { file, format, at, output } => export(&file, format, at, output),
         Command::Doctor { pid } => {

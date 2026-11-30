@@ -254,7 +254,7 @@ impl PointerScanner for RemotePointers {
 }
 
 /// `mviewer view`: shows what a collector serves on `socket`.
-pub fn view(socket: &Path, no_dvr: bool) -> Result<()> {
+pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
     let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
     let mut reader = stream.try_clone()?;
     let hello = match wire::read_frame::<ToViewer>(&mut reader).context("reading the collector's greeting")? {
@@ -349,7 +349,7 @@ pub fn view(socket: &Path, no_dvr: bool) -> Result<()> {
         app = app.with_memory(Box::new(RemoteMemory(client.clone())));
     }
     let record = (!no_dvr).then(|| (rewind_path(hello.pid), false));
-    let (rx, recorder) = start_recording(&target, record.as_ref(), collected, &mut app, marks_tx)?;
+    let (rx, recorder) = start_recording(&target, record.as_ref(), rewind_limit, collected, &mut app, marks_tx)?;
     if hello.walker {
         let (walk_tx, walk_rx) = mpsc::sync_channel::<()>(1);
         let client = client.clone();
