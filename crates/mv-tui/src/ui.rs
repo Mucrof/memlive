@@ -19,7 +19,8 @@ use crate::app::{
     App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows,
 };
 use crate::heapview::{
-    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, cell_blocks, short_name, site_name, sites_lines,
+    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, short_name, site_name,
+    sites_lines,
 };
 use crate::history::Mode;
 use crate::legend;
@@ -842,7 +843,9 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
             lines.extend(look_lines(app, look));
         }
         lines.extend(page_lines(app, cursor, cell_end));
-        lines.extend(block_lines(app, cursor, cell_end, inner.width as usize));
+        let blocks = block_lines(app, cursor, cell_end, inner.width as usize);
+        let no_blocks = blocks.is_empty();
+        lines.extend(blocks);
         lines.push(Line::raw(""));
         let at_start = app.view().vma_at(cursor);
         let shown = at_start.or_else(|| app.view().overlapping(cursor, cell_end).next());
@@ -858,6 +861,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
                 lines.push(kv("range", format!("{:#x}", v.start)));
                 lines.push(kv("", format!("…{:#x}", v.end)));
                 lines.push(kv("size", format!("{}  {}  {}", format_size(v.len()), v.perms, v.kind.label())));
+                lines.extend(origin_lines(app, cursor, cell_end, no_blocks, inner.width as usize));
                 lines.extend(stack_lines(app, cursor, v));
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
@@ -1097,6 +1101,47 @@ fn call_stack_lines(heap: &mv_core::heap::Heap, b: &CellBlock, of: usize, width:
     lines
 }
 
+/// Most frames of the call stack that made a mapping the inspector shows.
+const ORIGIN_FRAMES: usize = 8;
+
+/// Who made the memory under the cursor: the traced call, the function that
+/// made it, its thread and time; and the call stack, innermost first, the C
+/// library's and the allocator's frames dimmed and the call site bold, unless
+/// the cell holds blocks whose own stacks the inspector shows.
+fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize) -> Vec<Line<'static>> {
+    let view = app.view();
+    let Some(o) = view.origin_at(start).or_else(|| view.origins_in(start, end).next()) else { return Vec::new() };
+    let mut lines = vec![
+        kv(
+            "made by",
+            clip(&format!("{} in {}", o.call.name(), call_site_name(view, o.stack)), width.saturating_sub(8)),
+        ),
+        kv(
+            "",
+            clip(
+                &format!("thread {}, +{:.1}s", thread_label(app, o.tid), app.timeline.rel(o.ts_ns)),
+                width.saturating_sub(8),
+            ),
+        ),
+    ];
+    let Some(st) = view.heap().stack(o.stack).filter(|st| with_stack && !st.frames.is_empty()) else { return lines };
+    let site = view.call_site(o.stack);
+    for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
+        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let style = match site {
+            Some(s) if i == s => Style::new().bold(),
+            Some(s) if i < s => dim(),
+            None => dim(),
+            _ => Style::new(),
+        };
+        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+    }
+    if st.frames.len() > ORIGIN_FRAMES {
+        lines.push(Line::styled(format!("  … {} more frames", st.frames.len() - ORIGIN_FRAMES), dim()));
+    }
+    lines
+}
+
 /// Where a free chunk is kept, in words.
 fn free_chunk_place(app: &App, state: ChunkState) -> String {
     match state {
@@ -1227,6 +1272,9 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     app.grid.rows_visible = rows_visible.max(1);
     let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
     let total = app.view().vma_count();
+    // Who made each mapping, where a tracer saw it and there is room
+    // beside the names.
+    let made = area.width >= MADE_BY_FROM && app.view().origins_in(0, u64::MAX).next().is_some();
     let rows: Vec<Row> = app
         .sorted_mappings()
         .into_iter()
@@ -1235,7 +1283,7 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
             let num =
                 |f: fn(&mv_core::VmaUsage) -> u64| u.map(|u| format_size_short(f(u))).unwrap_or_else(|| "-".into());
             let color = to_color(kind_rgb(v.kind), app.truecolor);
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(format!("{:0aw$x}", v.start)),
                 Cell::from(format!("{:0aw$x}", v.end)),
                 Cell::from(format_size_short(v.len())),
@@ -1244,12 +1292,16 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
                 Cell::from(num(|u| u.rss)),
                 Cell::from(num(|u| u.pss)),
                 Cell::from(num(|u| u.swap)),
-                Cell::from(v.display_name().to_string()),
-            ])
+            ];
+            if made {
+                cells.push(Cell::from(made_by(app, v.start)));
+            }
+            cells.push(Cell::from(v.display_name().to_string()));
+            Row::new(cells)
         })
         .collect();
     let aw16 = aw as u16;
-    let widths = [
+    let mut widths = vec![
         Constraint::Length(aw16),
         Constraint::Length(aw16),
         Constraint::Length(7),
@@ -1258,9 +1310,15 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(7),
         Constraint::Length(7),
         Constraint::Length(7),
-        Constraint::Min(10),
     ];
-    let header = Row::new(["start", "end", "size", "perm", "kind", "RSS", "PSS", "swap", "name"]).style(dim().bold());
+    let mut names = vec!["start", "end", "size", "perm", "kind", "RSS", "PSS", "swap"];
+    if made {
+        widths.push(Constraint::Length(MADE_BY_WIDTH as u16));
+        names.push("made by");
+    }
+    widths.push(Constraint::Min(10));
+    names.push("name");
+    let header = Row::new(names).style(dim().bold());
     let title =
         format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings_sort.label());
     let mut state = TableState::default().with_selected(Some(app.mappings_selected.min(total.saturating_sub(1))));
@@ -1270,6 +1328,20 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         .block(table_block(title))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     f.render_stateful_widget(table, area, &mut state);
+}
+
+/// Width of the Mappings tab's "made by" column, and the narrowest tab
+/// that has it.
+const MADE_BY_WIDTH: usize = 26;
+const MADE_BY_FROM: u16 = 140;
+
+/// The function that made the memory at `addr` and its call, for the Mappings
+/// tab: empty where no traced call did.
+fn made_by(app: &App, addr: u64) -> String {
+    let view = app.view();
+    view.origin_at(addr)
+        .map(|o| clip(&format!("{} {}", o.call.name(), call_site_name(view, o.stack)), MADE_BY_WIDTH - 1))
+        .unwrap_or_default()
 }
 
 fn rel_secs(app: &App, ts: u64) -> f64 {
@@ -1752,10 +1824,15 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
     // While tracing, a change found only by comparing with /proc is either
     // something events cannot see (a file name, the main stack growing) or
     // a missed event: mark it as such.
-    let text = if e.src == mv_core::Source::Reconcile && app.view().is_traced() {
+    let text = if e.src == mv_core::Source::Reconcile && (app.view().is_traced() || app.view().calls_traced()) {
         format!("{text}  (from /proc)")
     } else {
         text
+    };
+    // A traced change of the address space says which code made it.
+    let text = match e.body.call_stack() {
+        Some(stack) => format!("{text}  ← {}", call_site_name(app.view(), stack)),
+        None => text,
     };
     // Traced events know which thread made the change.
     let tid = if e.tid != 0 { format!("{:>7} ", e.tid) } else { "        ".to_string() };
@@ -1786,7 +1863,9 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, aw)).collect();
     let follow = if app.events_scroll == 0 { "following" } else { "scrolled (End to follow)" };
     let source = if app.view().is_traced() {
-        "traced through eBPF: every change, with the thread that made it"
+        "traced through eBPF: every change, with the thread and code that made it"
+    } else if app.view().calls_traced() {
+        "the program's own calls from the agent; the C library's from /proc snapshots"
     } else {
         "from /proc snapshots: changes shorter than one poll are not seen"
     };
@@ -2080,6 +2159,9 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "several: n N go through them. Names are read from the files on disk (symbol tables)"),
         key("c", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
         key("", "sharing / site / thread / arena / block age / block size"),
+        key("", "site: each heap block by the code that allocated it, and memory outside the allocator by the"),
+        key("", "code that mapped it (mmap, mremap, brk), when that call was traced; the inspector's \"made by\""),
+        key("", "and the Mappings tab name it, the Events tab follows each change with it (←)"),
         key("", "block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
         key("", "last second, 10 s, minute, or longer ago; up to 64 B, 1 KiB, 128 KiB, or larger"),
         key("", "recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),

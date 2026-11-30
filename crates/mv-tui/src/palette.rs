@@ -61,8 +61,10 @@ pub enum ColorMode {
     /// (the copy-on-write view): after a fork, the parent's pages with the
     /// child, until one of them writes and copies them.
     Sharing,
-    /// Heap blocks by allocation site (the code that asked for them); other
-    /// memory is gray. Needs allocation tracing.
+    /// Heap blocks by allocation site (the code that asked for them), and
+    /// other memory that a traced call mapped by the code that mapped it; the
+    /// rest is gray. Needs allocation tracing, or a tracer that sees the
+    /// address space's system calls.
     Site,
     /// Heap blocks by the thread that allocated them.
     Thread,
@@ -82,8 +84,10 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// The next mode with `c`. The heap modes come only while allocations
-    /// are traced; the diff mode only through `d`.
-    pub fn next(self, heap: bool) -> ColorMode {
+    /// are traced (`heap`), except the site mode, which also comes when a
+    /// tracer said which code made some memory (`calls`); the diff mode only
+    /// through `d`.
+    pub fn next(self, heap: bool, calls: bool) -> ColorMode {
         match self {
             ColorMode::Kind => ColorMode::Perms,
             ColorMode::Perms => ColorMode::Object,
@@ -91,8 +95,8 @@ impl ColorMode {
             ColorMode::Pages => ColorMode::Writes,
             ColorMode::Writes => ColorMode::Accesses,
             ColorMode::Accesses => ColorMode::Sharing,
-            ColorMode::Sharing if heap => ColorMode::Site,
-            ColorMode::Site => ColorMode::Thread,
+            ColorMode::Sharing if heap || calls => ColorMode::Site,
+            ColorMode::Site if heap => ColorMode::Thread,
             ColorMode::Thread => ColorMode::Arena,
             ColorMode::Arena => ColorMode::Age,
             ColorMode::Age => ColorMode::Size,
@@ -942,9 +946,9 @@ mod tests {
         use SizeClass::*;
         assert_eq!(sizes, [Tiny, Tiny, Small, Small, Medium, Medium, Large]);
         assert_eq!(Large.rgb(), HeatAge::Older.rgb(), "from orange for the smallest to blue for the largest");
-        assert_eq!(ColorMode::Arena.next(true), ColorMode::Age);
-        assert_eq!(ColorMode::Age.next(true), ColorMode::Size);
-        assert_eq!(ColorMode::Size.next(true), ColorMode::Kind);
+        assert_eq!(ColorMode::Arena.next(true, false), ColorMode::Age);
+        assert_eq!(ColorMode::Age.next(true, false), ColorMode::Size);
+        assert_eq!(ColorMode::Size.next(true, false), ColorMode::Kind);
         assert!(ColorMode::Age.is_heap() && ColorMode::Size.is_heap());
     }
 
@@ -957,11 +961,15 @@ mod tests {
         assert_eq!(HeatAge::of(Some(now - 30 * s), now), HeatAge::Minute);
         assert_eq!(HeatAge::of(Some(now - 90 * s), now), HeatAge::Older);
         assert_eq!(HeatAge::of(None, now), HeatAge::Older);
-        assert_eq!(ColorMode::Pages.next(false), ColorMode::Writes);
-        assert_eq!(ColorMode::Writes.next(false), ColorMode::Accesses);
-        assert_eq!(ColorMode::Accesses.next(true), ColorMode::Sharing);
-        assert_eq!(ColorMode::Sharing.next(true), ColorMode::Site);
-        assert_eq!(ColorMode::Sharing.next(false), ColorMode::Kind);
+        assert_eq!(ColorMode::Pages.next(false, false), ColorMode::Writes);
+        assert_eq!(ColorMode::Writes.next(false, false), ColorMode::Accesses);
+        assert_eq!(ColorMode::Accesses.next(true, false), ColorMode::Sharing);
+        assert_eq!(ColorMode::Sharing.next(true, false), ColorMode::Site);
+        assert_eq!(ColorMode::Sharing.next(false, false), ColorMode::Kind);
+        // Mappings whose makers are known, without traced allocations: the
+        // site mode, and none of the other heap modes.
+        assert_eq!(ColorMode::Sharing.next(false, true), ColorMode::Site);
+        assert_eq!(ColorMode::Site.next(false, true), ColorMode::Kind);
     }
 
     #[test]

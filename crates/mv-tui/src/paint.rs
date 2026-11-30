@@ -12,7 +12,7 @@ use mv_core::{Model, Vma};
 use ratatui::style::Color;
 
 use crate::app::App;
-use crate::heapview::{Solo, site_name};
+use crate::heapview::{Solo, call_site_key, site_name};
 use crate::palette::{
     ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, kind_from_key, object_key,
 };
@@ -186,6 +186,9 @@ pub struct Painter<'a> {
     /// Names of the objects seen by [`Painter::class_of`], by class key.
     objects: RefCell<HashMap<u64, Arc<str>>>,
     sites: HashMap<StackId, Arc<str>>,
+    /// The function of the call site of a stack that changed the address
+    /// space, if it has one, computed once per frame.
+    call_sites: HashMap<StackId, Option<Arc<str>>>,
     arenas: HashMap<u64, ArenaId>,
     /// The moment shown, against which write heat is measured.
     now: u64,
@@ -204,6 +207,7 @@ impl<'a> Painter<'a> {
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
             sites: HashMap::new(),
+            call_sites: HashMap::new(),
             arenas: HashMap::new(),
             now: app.playhead(),
             seen: Seen::default(),
@@ -303,6 +307,20 @@ impl<'a> Painter<'a> {
             if cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0 {
                 return Hue::Bloat;
             }
+            // Outside the allocator, memory a traced call mapped is the
+            // code's that mapped it, as a block is the code's that
+            // allocated it.
+            if app.color_mode == ColorMode::Site
+                && !cell.heap_like
+                && let Some(name) = self.mapped_by(addr)
+            {
+                if let Some(Solo::Site(solo)) = &app.solo
+                    && *name != **solo
+                {
+                    return Hue::SoloOther;
+                }
+                return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
+            }
             return Hue::NoBlock;
         }
         if let Some(solo) = &app.solo {
@@ -357,6 +375,22 @@ impl<'a> Painter<'a> {
     fn site(&mut self, stack: StackId) -> Arc<str> {
         let heap = self.view.heap();
         self.sites.entry(stack).or_insert_with(|| site_name(heap, stack).into()).clone()
+    }
+
+    /// The function that mapped the first memory of the cell at `addr`
+    /// that a traced call made, if its call site is known. Only memory the
+    /// program can use counts: not a reservation without access (glibc
+    /// reserves 64 MiB for each arena, and makes it usable as the arena
+    /// grows), nor mviewer's own rings in a launched program.
+    fn mapped_by(&mut self, addr: u64) -> Option<Arc<str>> {
+        let view = self.view;
+        let o = view.origins_in(addr, addr.saturating_add(self.bytes_per_cell)).next()?;
+        let v = view.vma_at(o.start.max(addr))?;
+        let usable = v.perms.read || v.perms.write || v.perms.exec;
+        if !usable || v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:mviewer")) {
+            return None;
+        }
+        self.call_sites.entry(o.stack).or_insert_with(|| call_site_key(view, o.stack).map(Arc::from)).clone()
     }
 
     /// The arena of the mapping starting at `owner`. Blocks outside any

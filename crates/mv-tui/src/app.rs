@@ -2111,7 +2111,8 @@ impl App {
             KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
-                self.color_mode = self.color_mode.next(traced);
+                let calls = self.view().origins_in(0, u64::MAX).next().is_some();
+                self.color_mode = self.color_mode.next(traced, calls);
                 if self.color_mode == ColorMode::Writes && self.focus.is_some() {
                     self.set_status(
                         "color by recent writes: mviewer clears the program's soft-dirty bits every second, \

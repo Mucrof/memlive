@@ -362,3 +362,49 @@ fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
     // ' goes to marks and execs (in a session with a rewind buffer).
     assert_eq!(app.timeline.next_mark(0), Some((2_000_000_000, "exec worker".to_string())));
 }
+
+/// A mapping a traced call made says which code made it, in the inspector, the
+/// Mappings tab and the Events tab, and the site mode colors it by that code.
+#[test]
+fn a_traced_mapping_says_who_made_it() {
+    let mut app = sample_app();
+    let perms = Perms::parse("rw-p").unwrap();
+    let region = Vma {
+        start: 0x7f00_2000_0000,
+        end: 0x7f00_2010_0000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    let traced = |body| Event { ts_ns: 5, tid: 4242, src: Source::Agent, body };
+    app.ingest(Message::Events(vec![
+        traced(Body::Stack { id: 2, frames: vec![0x5555_5555_6100, 0x5555_5555_6200] }),
+        traced(Body::StackNames { id: 2, names: vec!["map_tiles(int)".into(), "main".into()] }),
+        traced(Body::Map { vma: region, stack: 2 }),
+    ]));
+    app.jump_to(0x7f00_2000_0000);
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("made by mmap in map_tiles"), "the inspector names the code");
+    assert!(screen.contains("thread 4242 demo"), "and the thread");
+    app.tab = Tab::Mappings;
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("made by") && screen.contains("mmap map_tiles"), "a column in the Mappings tab");
+    let narrow = render(&mut app, 120, 40);
+    assert!(!narrow.contains("made by"), "only where the names keep their room");
+    app.tab = Tab::Events;
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("← map_tiles"), "the Events tab follows the change with its code");
+    app.tab = Tab::Map;
+    for _ in 0..20 {
+        if app.color_mode == mv_tui::palette::ColorMode::Site {
+            break;
+        }
+        app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('c')));
+    }
+    assert_eq!(app.color_mode, mv_tui::palette::ColorMode::Site, "c offers the site mode");
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("map_tiles"), "the site mode's legend lists the code that mapped memory");
+}

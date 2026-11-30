@@ -29,6 +29,39 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
     }
 }
 
+/// Who made a change of the address space whose call stack is `stack`, in
+/// words: the function of its call site (see [`Model::call_site`]), or what
+/// else is known.
+pub fn call_site_name(model: &Model, stack: StackId) -> String {
+    match model.heap().stack(stack) {
+        None if stack == mv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None => format!("(stack #{stack})"),
+        Some(st) if st.names.is_empty() => format!("(stack #{stack}, naming…)"),
+        Some(_) => match call_site_key(model, stack) {
+            Some(name) => short_name(&name).to_string(),
+            None => "ld.so or libc".into(),
+        },
+    }
+}
+
+/// The function of the call site of `stack` (see [`Model::call_site`]),
+/// named as allocation sites are, so that code that both allocates and
+/// maps memory has one color in the site mode. A function of a stripped
+/// library has no name: its file says more than its address.
+pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
+    let st = model.heap().stack(stack)?;
+    let i = model.call_site(stack)?;
+    let name = &st.names[i];
+    if !name.starts_with("0x") {
+        return Some(name.to_string());
+    }
+    let file = model.vma_at(st.frames[i].saturating_sub(1)).and_then(|v| v.name.as_deref());
+    Some(match file {
+        Some(f) => format!("{} ({name})", f.rsplit('/').next().unwrap_or(f)),
+        None => name.to_string(),
+    })
+}
+
 /// A short form of a C++ or Rust function name for tables: no argument list.
 pub fn short_name(name: &str) -> &str {
     match name.find('(') {
