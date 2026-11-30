@@ -490,8 +490,44 @@ pub fn to_color((r, g, b): (u8, u8, u8), truecolor: bool) -> Color {
 
 /// Whether the terminal advertises 24-bit color, by the `COLORTERM`
 /// convention that most modern terminals follow.
+///
+/// `sudo`, `doas` and `pkexec` start mviewer with a fresh environment that
+/// lacks `COLORTERM`, although the terminal is still the user's, and the
+/// 256 colors are then a poor stand-in: their palette has few dark colors.
+/// Under them, the variable is taken from the nearest parent process that
+/// has it, which is the user's own `sudo` command or shell.
 pub fn detect_truecolor() -> bool {
-    matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
+    let says_so = |v: &str| matches!(v, "truecolor" | "24bit");
+    if let Ok(v) = std::env::var("COLORTERM") {
+        return says_so(&v);
+    }
+    let elevated = ["SUDO_UID", "DOAS_USER", "PKEXEC_UID"].iter().any(|k| std::env::var_os(k).is_some());
+    elevated && inherited_colorterm().is_some_and(|v| says_so(&v))
+}
+
+/// `COLORTERM` of the nearest parent process that has it.
+fn inherited_colorterm() -> Option<String> {
+    let mut pid = std::process::id();
+    for _ in 0..8 {
+        pid = parent_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+        if pid <= 1 {
+            return None;
+        }
+        // Readable for processes of the same user, and for root.
+        let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { continue };
+        if let Some(v) = env.split(|&b| b == 0).find_map(|var| var.strip_prefix(b"COLORTERM=")) {
+            return Some(String::from_utf8_lossy(v).into_owned());
+        }
+    }
+    None
+}
+
+/// The parent's process ID from the contents of `/proc/PID/stat`. The
+/// command name comes in parentheses and may itself contain spaces and
+/// parentheses, so the fields are counted from the last `)`: the state,
+/// then the parent's ID.
+fn parent_of(stat: &str) -> Option<u32> {
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -596,5 +632,13 @@ mod tests {
         assert_eq!(colors.len(), 16);
         assert_eq!(perms_label(perms_key(Perms::parse("r-xp").unwrap())), "r-xp read/exec");
         assert_eq!(perms_label(perms_key(Perms::parse("rw-s").unwrap())), "rw-s read/write, shared");
+    }
+
+    #[test]
+    fn parent_process_from_stat() {
+        assert_eq!(parent_of("4242 (bash) S 4100 4242 4100 34816"), Some(4100));
+        assert_eq!(parent_of("77 (we (ird) name) R 1 77 77 0"), Some(1));
+        assert_eq!(parent_of("garbage"), None);
+        assert!(parent_of(&std::fs::read_to_string("/proc/self/stat").unwrap()).is_some());
     }
 }
