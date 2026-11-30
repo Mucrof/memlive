@@ -201,9 +201,13 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     let ts = monotonic_ns();
     let ev = |body| Event::new(ts, Source::ProcPoll, body);
 
-    // In launch mode the child is ours, so its exit status is available.
+    // In launch mode the child is ours, so its exit status is available
+    // (not while the heap walker holds its threads stopped, see `stop`).
     if let Some(c) = child.as_mut()
-        && let Ok(Some(status)) = c.try_wait()
+        && let Ok(Some(status)) = {
+            let _lock = crate::stop::wait_lock();
+            c.try_wait()
+        }
     {
         return Tick::Exited(Event::new(ts, Source::Launcher, Body::Exit(exit_info(status))));
     }

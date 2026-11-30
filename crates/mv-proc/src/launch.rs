@@ -137,6 +137,8 @@ impl Held {
 /// Stops a launched child: SIGTERM first, so it can clean up, then SIGKILL
 /// if it is still running after a second. The child is always reaped.
 pub fn terminate(child: &mut Child) {
+    // No thread of the child is held stopped while this waits (see `stop`).
+    let _lock = crate::stop::wait_lock();
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }

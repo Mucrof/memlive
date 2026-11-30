@@ -8,6 +8,7 @@
 
 pub mod clock;
 pub mod doctor;
+pub mod heapwalk;
 pub mod launch;
 pub mod memory;
 pub mod pagemap;
@@ -15,6 +16,7 @@ pub mod parse;
 pub mod poller;
 pub mod residency;
 pub mod sequencer;
+pub mod stop;
 pub mod target;
 
 pub use memory::ProcessMemory;
