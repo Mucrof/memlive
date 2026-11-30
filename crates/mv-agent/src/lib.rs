@@ -78,6 +78,9 @@ static PID: AtomicU32 = AtomicU32::new(0);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
 static KEY: AtomicU32 = AtomicU32::new(0);
+/// The thread-specific key whose destructor says that a thread started
+/// through [`pthread_create`] exits (`u32::MAX` until made).
+static EXIT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// `ThreadState::ring` before the thread has a ring.
 const NO_RING_YET: u32 = 0;
@@ -225,6 +228,13 @@ unsafe fn setup() -> bool {
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
 
+    // The key that says when a thread exits is made first: glibc calls the
+    // destructors of a thread's keys in the order of the keys, and a
+    // thread must still own its ring to say that it exits.
+    let mut exit_key: libc::pthread_key_t = 0;
+    if libc::pthread_key_create(&mut exit_key, Some(thread_exiting)) == 0 {
+        EXIT_KEY.store(exit_key, Ordering::Relaxed);
+    }
     let mut key: libc::pthread_key_t = 0;
     if libc::pthread_key_create(&mut key, Some(thread_exit)) != 0 {
         return false;
@@ -278,6 +288,27 @@ fn sleep_us(us: u64) {
 
 extern "C" fn after_fork_in_child() {
     STATE.store(OFF, Ordering::Release);
+}
+
+/// Destructor of the exit key, set for the threads started through
+/// [`pthread_create`]: says that the thread exits. It runs after the program's
+/// thread-local destructors and before the ring's key gives the ring back,
+/// whether the thread returned or called `pthread_exit`.
+extern "C" fn thread_exiting(_: *mut c_void) {
+    if STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    let _ = THREAD.try_with(|t| {
+        let Some(call) = begin(t) else { return };
+        // SAFETY: the agent is active, and this thread is not inside it.
+        unsafe {
+            know_thread(t);
+            let ts = now();
+            let mut rec = new_record(kind::TASK_EXIT, 0, [t.tid.get() as u64, 0, 0]);
+            (rec.h.entry_ns, rec.h.ts_ns, rec.h.len) = (ts, ts, RECORD_HEADER_BYTES as u16);
+            call.finish(&mut rec, ts, ts, 1);
+        }
+    });
 }
 
 /// Destructor of the thread-specific key: the thread is exiting. Its ring
@@ -789,4 +820,102 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         rec.h.len = (RECORD_HEADER_BYTES + at * 8 + n.next_multiple_of(8)) as u16;
         call.finish(&mut rec, ts, ts, 1);
     })
+}
+
+// ----- threads ----------------------------------------------------
+
+/// Threads being started: the start routine and argument the program gave
+/// `pthread_create`, until the new thread reads them. Fixed slots, so that
+/// starting a thread allocates nothing the program did not ask for.
+const STARTS: usize = 256;
+static START_USED: [AtomicU8; STARTS] = [const { AtomicU8::new(0) }; STARTS];
+static START_FN: [AtomicUsize; STARTS] = [const { AtomicUsize::new(0) }; STARTS];
+static START_ARG: [AtomicUsize; STARTS] = [const { AtomicUsize::new(0) }; STARTS];
+
+/// The C library's `pthread_create`, found once.
+static REAL_PTHREAD_CREATE: AtomicUsize = AtomicUsize::new(0);
+
+type StartRoutine = extern "C" fn(*mut c_void) -> *mut c_void;
+type PthreadCreate =
+    unsafe extern "C" fn(*mut libc::pthread_t, *const libc::pthread_attr_t, StartRoutine, *mut c_void) -> c_int;
+
+unsafe fn real_pthread_create() -> Option<PthreadCreate> {
+    let mut f = REAL_PTHREAD_CREATE.load(Ordering::Acquire);
+    if f == 0 {
+        // The next definition after this library's: the C library's.
+        f = libc::dlsym(libc::RTLD_NEXT, c"pthread_create".as_ptr()) as usize;
+        REAL_PTHREAD_CREATE.store(f, Ordering::Release);
+    }
+    // SAFETY: the C library's pthread_create has this signature.
+    (f != 0).then(|| core::mem::transmute::<usize, PthreadCreate>(f))
+}
+
+/// A free slot for a thread being started, if any.
+fn claim_start() -> Option<usize> {
+    (0..STARTS).find(|&i| START_USED[i].compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_ok())
+}
+
+/// The program starts a thread: it starts in [`started`], which says so and
+/// then calls what the program asked for. With no free slot (256 threads
+/// starting at once), the thread starts as asked, unreported: polling /proc
+/// still sees it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pthread_create(
+    thread: *mut libc::pthread_t,
+    attr: *const libc::pthread_attr_t,
+    start: StartRoutine,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(real) = real_pthread_create() else { return libc::EAGAIN };
+    if !active() || EXIT_KEY.load(Ordering::Relaxed) == u32::MAX {
+        return real(thread, attr, start, arg);
+    }
+    let Some(slot) = claim_start() else { return real(thread, attr, start, arg) };
+    START_FN[slot].store(start as usize, Ordering::Relaxed);
+    START_ARG[slot].store(arg as usize, Ordering::Relaxed);
+    // The slot's contents are published to the new thread by the release
+    // store below's pairing with its acquire load, after pthread_create's
+    // own synchronization with the thread it starts.
+    START_USED[slot].store(2, Ordering::Release);
+    let r = real(thread, attr, started, slot as *mut c_void);
+    if r != 0 {
+        START_USED[slot].store(0, Ordering::Release);
+    }
+    r
+}
+
+/// Where the threads the program starts begin: reads the program's start
+/// routine from the slot, says that the thread started (with its name,
+/// inherited from the thread that started it until the program renames
+/// it), has its exit said, and runs the routine.
+extern "C" fn started(slot: *mut c_void) -> *mut c_void {
+    let slot = slot as usize;
+    while START_USED[slot].load(Ordering::Acquire) != 2 {
+        core::hint::spin_loop();
+    }
+    let (start, arg) = (START_FN[slot].load(Ordering::Relaxed), START_ARG[slot].load(Ordering::Relaxed));
+    START_USED[slot].store(0, Ordering::Release);
+    // SAFETY: stored from a StartRoutine by pthread_create above.
+    let start = unsafe { core::mem::transmute::<usize, StartRoutine>(start) };
+    // SAFETY: the agent's own key, with a value that only marks the thread.
+    unsafe { libc::pthread_setspecific(EXIT_KEY.load(Ordering::Relaxed), core::ptr::dangling::<c_void>()) };
+    if active() {
+        let _ = THREAD.try_with(|t| {
+            let Some(call) = begin(t) else { return };
+            // SAFETY: the agent is active and the thread not inside it.
+            unsafe {
+                know_thread(t);
+                let ts = now();
+                let mut rec = new_record(kind::TASK_NEW, 0, [t.tid.get() as u64, 0, 0]);
+                let mut name = [0u8; 16];
+                libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr());
+                let n = name.iter().position(|&c| c == 0).unwrap_or(16);
+                core::ptr::copy_nonoverlapping(name.as_ptr(), rec.frames.as_mut_ptr() as *mut u8, n);
+                (rec.h.entry_ns, rec.h.ts_ns, rec.h.payload) = (ts, ts, n as u32);
+                rec.h.len = (RECORD_HEADER_BYTES + n.next_multiple_of(8)) as u16;
+                call.finish(&mut rec, ts, ts, 1);
+            }
+        });
+    }
+    start(arg as *mut c_void)
 }

@@ -36,6 +36,18 @@ fn main() {
         println!("cargo::rustc-env=MV_POINTERS={}", out.display());
         println!("cargo::rustc-cfg=pointers_program");
     }
+    println!("cargo::rustc-check-cfg=cfg(threads_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("threads");
+    let status = Command::new("gcc")
+        .args(["-O2", "-pthread", "-fno-omit-frame-pointer"])
+        .arg("cpp/threads.c")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_THREADS={}", out.display());
+        println!("cargo::rustc-cfg=threads_program");
+    }
     println!("cargo::rerun-if-changed=../../include");
     println!("cargo::rustc-check-cfg=cfg(pools_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pools");

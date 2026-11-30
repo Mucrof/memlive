@@ -518,6 +518,15 @@ impl Reader {
                 let body = Body::Mark { label: text.into() };
                 batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
             }
+            // Threads the program started with pthread_create.
+            kind::TASK_NEW => {
+                let body = Body::ThreadStart { tid: h.args[0] as u32, name: text.into() };
+                batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
+            }
+            kind::TASK_EXIT => {
+                let body = Body::ThreadExit { tid: h.args[0] as u32 };
+                batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
+            }
             _ => {}
         }
     }
