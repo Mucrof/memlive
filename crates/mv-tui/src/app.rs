@@ -81,6 +81,58 @@ impl Tab {
 pub enum PromptKind {
     Goto,
     Granularity,
+    Search,
+}
+
+/// What `/` looks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// Blocks (and pool blocks) of `lo..=hi` bytes.
+    Size { lo: u64, hi: u64 },
+    /// Blocks a thread allocated, and its stack.
+    Thread(u32),
+    /// Blocks whose site, and pool blocks whose pool, and mappings whose
+    /// name contain this (lowercase).
+    Text(String),
+}
+
+impl Query {
+    /// `size 1K-4K`, `>1M`, `<64`, `tid 1234`, or text.
+    pub fn parse(input: &str) -> Result<Query, String> {
+        let input = input.trim();
+        let size = |s: &str| parse_size(s.trim()).ok_or_else(|| format!("not a size: {s}"));
+        let rest = input.strip_prefix("size").map(str::trim).unwrap_or(input);
+        if let Some(n) = rest.strip_prefix('>') {
+            return Ok(Query::Size { lo: size(n)?.saturating_add(1), hi: u64::MAX });
+        }
+        if let Some(n) = rest.strip_prefix('<') {
+            return Ok(Query::Size { lo: 0, hi: size(n)?.saturating_sub(1) });
+        }
+        if let Some((a, b)) = rest.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (size(a), size(b))
+        {
+            return Ok(Query::Size { lo, hi });
+        }
+        if input.starts_with("size") {
+            return Ok(Query::Size { lo: size(rest)?, hi: size(rest)? });
+        }
+        for p in ["tid ", "thread ", "t "] {
+            if let Some(n) = input.strip_prefix(p) {
+                return n.trim().parse().map(Query::Thread).map_err(|_| format!("not a thread id: {n}"));
+            }
+        }
+        if input.is_empty() {
+            return Err("nothing to look for".into());
+        }
+        Ok(Query::Text(input.to_lowercase()))
+    }
+}
+
+/// The search of `/`, which `n` and `N` move through.
+#[derive(Clone, Debug)]
+pub struct Search {
+    pub query: Query,
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
@@ -263,6 +315,8 @@ pub struct App {
     /// The minimap of the whole address space under the inspector, toggled with
     /// `M`.
     pub minimap: bool,
+    /// The latest search (`/`), which `n` and `N` move through.
+    pub search: Option<Search>,
     /// The address range the map shows, as last drawn.
     pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
@@ -396,6 +450,7 @@ impl App {
             pointers: None,
             findings: None,
             minimap: false,
+            search: None,
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
@@ -444,6 +499,106 @@ impl App {
         self.recording = Some(recording);
         self.marks_tx = Some(marks);
         self
+    }
+
+    /// What the search matches in the model shown, `(address, length,
+    /// what)`, in address order.
+    pub fn matches(&self, query: &Query) -> Vec<(u64, u64, String)> {
+        let view = self.view();
+        let heap = view.heap();
+        let mut out: Vec<(u64, u64, String)> = Vec::new();
+        let mut sites: std::collections::HashMap<mv_core::heap::StackId, String> = Default::default();
+        let mut site = |stack| sites.entry(stack).or_insert_with(|| heapview::site_name(heap, stack)).clone();
+        for (a, al) in heap.allocations() {
+            let hit = match query {
+                Query::Size { lo, hi } => (*lo..=*hi).contains(&al.size),
+                Query::Thread(t) => al.tid == *t,
+                Query::Text(t) => site(al.stack).to_lowercase().contains(t.as_str()),
+            };
+            if hit {
+                out.push((a, al.size.max(1), format!("{} {}", format_size(al.size), site(al.stack))));
+            }
+        }
+        for (a, b) in heap.pool_blocks_in(0, u64::MAX) {
+            let hit = match query {
+                Query::Size { lo, hi } => (*lo..=*hi).contains(&b.size),
+                Query::Thread(t) => b.tid == *t,
+                Query::Text(t) => b.pool.to_lowercase().contains(t.as_str()),
+            };
+            if hit {
+                out.push((a, b.size.max(1), format!("{} of pool {}", format_size(b.size), b.pool)));
+            }
+        }
+        match query {
+            Query::Text(t) => out.extend(
+                view.vmas()
+                    .filter(|v| v.display_name().to_lowercase().contains(t.as_str()))
+                    .map(|v| (v.start, v.len(), format!("mapping {}", v.display_name()))),
+            ),
+            Query::Thread(t) => {
+                if let Some((s, e)) = view.threads().get(t).and_then(|th| th.stack) {
+                    out.push((s, e - s, format!("stack of thread {t}")));
+                }
+            }
+            Query::Size { .. } => {}
+        }
+        out.sort_by_key(|m| m.0);
+        out.dedup_by_key(|m| m.0);
+        out
+    }
+
+    /// `/`: looks for `input` and goes to the first match at or after the
+    /// cursor.
+    fn start_search(&mut self, input: &str) {
+        match Query::parse(input) {
+            Ok(query) => {
+                self.search = Some(Search { query, text: input.trim().to_string() });
+                self.go_to_match(true, true);
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// `n` and `N`: the next or previous match, around the end.
+    fn next_match(&mut self, forward: bool) {
+        if self.search.is_none() {
+            self.set_status("no search yet: / looks for a size (size 1K-4K, >1M), a thread (tid N) or a name");
+            return;
+        }
+        self.go_to_match(forward, false);
+    }
+
+    fn go_to_match(&mut self, forward: bool, here_too: bool) {
+        let Some(search) = self.search.clone() else { return };
+        let hits = self.matches(&search.query);
+        if hits.is_empty() {
+            self.set_status(format!("nothing matches {}", search.text));
+            return;
+        }
+        // From the word under the hex cursor, or the cursor's cell.
+        let (from, step) = match (&self.hex, self.grid.cursor) {
+            (Some(h), _) => (h.cursor, 8),
+            (None, Some(c)) => (c, self.grid.bytes_per_cell),
+            (None, None) => (0, 1),
+        };
+        let i = if forward {
+            let first = if here_too { from } else { from.saturating_add(step) };
+            hits.iter().position(|h| h.0 >= first).unwrap_or(0)
+        } else {
+            hits.iter().rposition(|h| h.0 < from).unwrap_or(hits.len() - 1)
+        };
+        let (addr, _, what) = hits[i].clone();
+        if self.hex.is_some() {
+            self.hex_jump(addr, false);
+        } else {
+            self.jump_to(addr);
+        }
+        self.set_status(format!(
+            "match {} of {} for {}: {addr:#x} {what} (n, N: next, previous)",
+            i + 1,
+            hits.len(),
+            search.text
+        ));
     }
 
     /// `p` and `R` scan the live program for pointers through `scanner`.
@@ -1499,6 +1654,9 @@ impl App {
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
+            KeyCode::Char('/') => self.prompt = Some(Prompt { kind: PromptKind::Search, input: String::new() }),
+            KeyCode::Char('n') => self.next_match(true),
+            KeyCode::Char('N') => self.next_match(false),
             KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
             KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
             KeyCode::Esc => self.status = None,
@@ -1796,6 +1954,7 @@ impl App {
                 match kind {
                     PromptKind::Goto => self.goto(&input),
                     PromptKind::Granularity => self.set_granularity(&input),
+                    PromptKind::Search => self.start_search(&input),
                 }
             }
             _ => {}

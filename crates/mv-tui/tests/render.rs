@@ -235,3 +235,45 @@ fn the_minimap_shows_the_whole_space_in_braille() {
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
     assert!(!render(&mut app, 160, 50).contains("minimap ·"), "M turns it off");
 }
+
+/// `/` finds blocks by size, thread or name, and `n` and `N` go through the
+/// matches in address order.
+#[test]
+fn search_finds_blocks_and_n_goes_through_them() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let arena = 0x7f00_0000_0000u64;
+    let at = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let mut events = vec![
+        at(Body::HeapTraced { from_start: true }),
+        at(Body::StackNames { id: 1, names: vec!["Cache::grow()".into()] }),
+        at(Body::StackNames { id: 2, names: vec!["Parser::token()".into()] }),
+    ];
+    for (k, (size, stack)) in [(64, 2), (4096, 1), (32, 2), (8192, 1)].into_iter().enumerate() {
+        events.push(at(Body::Alloc { addr: arena + 0x4000 * k as u64, size, stack }));
+    }
+    app.ingest(Message::Events(events));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(0x5555_5555_4000);
+    let type_text = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+    };
+    type_text(&mut app, "/size >1K");
+    assert_eq!(app.grid.cursor, Some(arena + 0x4000), "the first block over 1 KiB");
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("match 1 of 2 for size >1K"), "the status says which");
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.grid.cursor, Some(arena + 0xc000));
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.grid.cursor, Some(arena + 0x4000), "around the end");
+    type_text(&mut app, "/parser");
+    assert_eq!(app.grid.cursor, Some(arena + 0x8000), "by site name, from the cursor on");
+    app.handle_key(KeyEvent::from(KeyCode::Char('N')));
+    assert_eq!(app.grid.cursor, Some(arena));
+    assert_eq!(mv_tui::app::Query::parse("tid 77"), Ok(mv_tui::app::Query::Thread(77)));
+    assert_eq!(mv_tui::app::Query::parse("1K-2K"), Ok(mv_tui::app::Query::Size { lo: 1024, hi: 2048 }));
+}

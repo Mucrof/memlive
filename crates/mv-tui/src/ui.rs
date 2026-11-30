@@ -1770,6 +1770,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
         ),
         key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+        key(
+            "/  n  N",
+            "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",
+        ),
         key("M", "minimap of the whole address space under the inspector: braille dots lit where pages are in RAM"),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
@@ -1926,6 +1930,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         let label = match p.kind {
             PromptKind::Goto => "go to (hex address or name): ",
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ",
+            PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ",
         };
         Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(p.input.clone()), "█".into()])
     } else if let Some(s) = app.status() {
