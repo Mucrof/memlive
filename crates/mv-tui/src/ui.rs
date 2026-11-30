@@ -933,7 +933,8 @@ fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
             lines.push(kv("", format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)));
         }
     }
-    lines.push(Line::styled("        Z fits it, B, p; v ends it", dim()));
+    lines.push(kv("keys", "Z fit · B its history"));
+    lines.push(kv("", "p who points in · v, Esc end"));
     lines
 }
 
@@ -2078,8 +2079,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
         key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack"),
-        key("v", "select a range: from the cell where v was pressed to the cursor's; with a selection, Z fits"),
-        key("", "it to the screen, B tells its biography, p finds who points into it; v or Esc ends it"),
+        key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
+        key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
+        key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),
+        key("", "pointers into it. v or Esc ends it"),
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
         key(
             "W",
