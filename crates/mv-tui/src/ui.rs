@@ -2378,7 +2378,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             _ if app.time_view.is_some() => {
                 " h l cursor  H L ×8  Home End  + - zoom  0 whole session  ' \" marks  Enter show that moment  a scale  t Esc close"
             }
-            Tab::Map if app.hex.is_some() && app.following() => {
+            Tab::Map if app.hex.is_some() && app.following() && app.capturer.is_some() => {
                 " hjkl move  f follow pointer  Backspace back  g address  X keep in the recording  x close  q quit"
             }
             Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
