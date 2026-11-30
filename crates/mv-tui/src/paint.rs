@@ -185,6 +185,9 @@ pub struct Painter<'a> {
     shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
     objects: RefCell<HashMap<u64, Arc<str>>>,
+    /// Whether each mapping drawn is allocator memory, by its start
+    /// ([`Painter::is_allocator`]).
+    allocator: RefCell<HashMap<u64, bool>>,
     sites: HashMap<StackId, Arc<str>>,
     /// The function of the call site of a stack that changed the address
     /// space, if it has one, computed once per frame.
@@ -208,6 +211,7 @@ impl<'a> Painter<'a> {
             bytes_per_cell: app.grid.bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
+            allocator: RefCell::new(HashMap::new()),
             sites: HashMap::new(),
             call_sites: HashMap::new(),
             pool_names: HashMap::new(),
@@ -226,6 +230,13 @@ impl<'a> Painter<'a> {
             self.objects.borrow_mut().entry(key).or_insert_with(|| name.clone());
         }
         key
+    }
+
+    /// Whether `vma` is allocator memory, for `mv_core::cells::summarize_row`:
+    /// asked once per mapping in a frame, since finding out can mean looking
+    /// for a live block in all of a large mapping.
+    pub fn is_allocator(&self, vma: &Vma) -> bool {
+        *self.allocator.borrow_mut().entry(vma.start).or_insert_with(|| self.view.arena_of(vma).is_some())
     }
 
     /// The look of the cell at `addr`, or `None` if nothing is mapped there.

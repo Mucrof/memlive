@@ -404,7 +404,7 @@ fn line_cells(
     sub: u64,
 ) -> Vec<(u64, CellSummary)> {
     if cache.base != Some(base) {
-        summarize_row(app.view(), base, geom, |v| painter.class_of(v), &mut cache.cells);
+        summarize_row(app.view(), base, geom, |v| painter.class_of(v), |v| painter.is_allocator(v), &mut cache.cells);
         cache.base = Some(base);
     }
     (0..geom.columns)

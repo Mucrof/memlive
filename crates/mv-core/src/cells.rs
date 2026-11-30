@@ -61,7 +61,10 @@ impl CellSummary {
 ///
 /// `class_of` assigns each mapping to a color class (its kind, its
 /// permissions, its backing file, ...). When several mappings share a cell
-/// at coarse zoom, the class covering the most bytes wins.
+/// at coarse zoom, the class covering the most bytes wins. `allocator`
+/// tells whether a mapping is allocator memory ([`Model::arena_of`]):
+/// finding out can mean looking for a block in a whole mapping, so a
+/// caller drawing many rows answers it once per mapping.
 ///
 /// Cost is O(cells + mappings in the row), independent of mapping sizes.
 pub fn summarize_row(
@@ -69,6 +72,7 @@ pub fn summarize_row(
     base: u64,
     geom: Geometry,
     class_of: impl Fn(&Vma) -> u64,
+    allocator: impl Fn(&Vma) -> bool,
     out: &mut Vec<CellSummary>,
 ) {
     out.clear();
@@ -80,8 +84,7 @@ pub fn summarize_row(
     // Which mappings of the row are allocator memory that can hold blocks,
     // once per mapping rather than once per cell. The inaccessible rest of
     // an arena holds none: it is reserved address space, not free memory.
-    let allocator: Vec<bool> =
-        vmas.iter().map(|v| traced && !v.perms.is_none() && model.arena_of(v).is_some()).collect();
+    let allocator: Vec<bool> = vmas.iter().map(|v| traced && !v.perms.is_none() && allocator(v)).collect();
     let mut first = 0;
     let mut tally: Vec<(u64, u64)> = Vec::new();
     for c in 0..geom.cells_per_row() {
@@ -165,7 +168,7 @@ mod tests {
         add(&mut m, 0x9000, 0xa000, "---p");
         let mut out = Vec::new();
         // Cells of 16 KiB, 4 per row.
-        summarize_row(&m, 0, Geometry::new(0x4000, 4), |v| v.kind as u64, &mut out);
+        summarize_row(&m, 0, Geometry::new(0x4000, 4), |v| v.kind as u64, |v| m.arena_of(v).is_some(), &mut out);
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].mapped, 0x4000);
         assert_eq!(out[0].mappings, 2);
@@ -185,7 +188,7 @@ mod tests {
         let mut m = Model::default();
         add(&mut m, 0x1000, 0x7000, "r-xp");
         let mut out = Vec::new();
-        summarize_row(&m, 0, Geometry::new(0x1000, 8), |v| v.kind as u64, &mut out);
+        summarize_row(&m, 0, Geometry::new(0x1000, 8), |v| v.kind as u64, |v| m.arena_of(v).is_some(), &mut out);
         let mapped: Vec<u64> = out.iter().map(|c| c.mapped).collect();
         assert_eq!(mapped, vec![0, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000, 0]);
     }
