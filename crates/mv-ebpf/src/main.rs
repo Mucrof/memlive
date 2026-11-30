@@ -11,6 +11,14 @@
 //! written to the `EVENTS` ring buffer. The user side stamps removals with
 //! the entry time and creations with the exit time (the effect-timestamp
 //! rule). A failed call produces nothing, so no cancellation is ever needed.
+//!
+//! The uprobe programs (allocations) keep their stack under 64 bytes: from
+//! that size the kernel runs a program on a per-CPU private stack, which a
+//! uprobe program, preemptible and not guarded against a second run on the
+//! same CPU, shares with any other thread that enters it there. That crashed
+//! the kernel once. So they write their records in place in the ring buffer and
+//! fill map values in place rather than building them on the stack, and a test
+//! in mv-trace (`bpf_stack`) checks the compiled programs.
 #![no_std]
 #![no_main]
 
@@ -92,14 +100,28 @@ const BPF_RB_NO_WAKEUP: u64 = 1;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
 const BPF_RB_AVAIL_DATA: u64 = 0;
 
+/// Whether submitting a record should wake the reader.
+#[inline(always)]
+fn wake_flags() -> u64 {
+    if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_NO_WAKEUP }
+}
+
+/// Counts a record that could not be stored.
+#[inline(always)]
+fn count_lost() {
+    if let Some(n) = LOST.get_ptr_mut(0) {
+        // SAFETY: a per-CPU slot. Only a uprobe program preempted between
+        // reading and writing it, while another run on the same CPU counts
+        // a loss too, can lose one count. The BPF target has no 64-bit
+        // atomics in Rust without unstable features.
+        unsafe { *n += 1 };
+    }
+}
+
 #[inline(always)]
 fn emit(r: &Record) {
-    let flags = if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_NO_WAKEUP };
-    if EVENTS.output(r, flags).is_err()
-        && let Some(n) = LOST.get_ptr_mut(0)
-    {
-        // SAFETY: a per-CPU slot, so nothing else writes it concurrently.
-        unsafe { *n += 1 };
+    if EVENTS.output(r, wake_flags()).is_err() {
+        count_lost();
     }
 }
 
@@ -261,6 +283,7 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
         let _ = TARGETS.remove(&tgid);
     }
     let _ = LAST_SP.remove(&tid);
+    let _ = LIVE_SCRATCH.remove(&tid);
     emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]));
     0
 }
@@ -370,6 +393,24 @@ static ALLOC_STATE: LruHashMap<u32, AllocState> = LruHashMap::with_max_entries(1
 #[map]
 static LIVE: HashMap<u64, LiveBlock> = HashMap::with_max_entries(1 << 20, 1);
 
+/// State mode: each thread's new live block, built here and then copied
+/// whole into `LIVE`, which the user side reads at any moment. A map update
+/// links a complete copy, so readers never see a block half written, as
+/// they could if it were filled in place in `LIVE`; and built on the stack
+/// it would take the program over the private-stack limit. Only the thread
+/// itself uses its entry, removed when it exits. Not preallocated (flag 1),
+/// so it costs nothing in event mode.
+#[map]
+static LIVE_SCRATCH: HashMap<u32, LiveBlock> = HashMap::with_max_entries(16384, 1);
+
+/// Zeroed values, never written: the uprobe programs insert a copy of one
+/// into `ALLOC_STATE` or `LIVE_SCRATCH` and fill it in place, rather than
+/// build the value on their stack.
+#[map]
+static ZERO_STATE: Array<AllocState> = Array::with_max_entries(1, 0);
+#[map]
+static ZERO_BLOCK: Array<LiveBlock> = Array::with_max_entries(1, 0);
+
 const BPF_F_USER_STACK: u64 = 1 << 8;
 
 /// [`FLAG_IN_ALLOCATOR`] if the thread is inside an allocation function.
@@ -385,18 +426,36 @@ fn in_allocator(tid: u32) -> u32 {
 #[inline(always)]
 fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
     let Some((tid, _, _)) = tracked() else { return };
-    if let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) {
-        // SAFETY: this thread's own entry; nothing else writes it.
-        unsafe {
-            if (*st).depth > 0 {
-                (*st).depth += 1;
+    let st = match ALLOC_STATE.get_ptr_mut(&tid) {
+        Some(st) => {
+            // SAFETY: this thread's own entry; nothing else writes it.
+            unsafe {
+                if (*st).depth > 0 {
+                    (*st).depth += 1;
+                    return;
+                }
+            }
+            st
+        }
+        None => {
+            let Some(zero) = ZERO_STATE.get(0) else { return };
+            if ALLOC_STATE.insert(&tid, zero, 0).is_err() {
                 return;
             }
+            let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return };
+            st
         }
-    }
+    };
     let arg = |i: usize| if i < nargs { ctx.arg::<u64>(i).unwrap_or(0) } else { 0 };
-    let st = AllocState { depth: 1, func: f, entry_ns: unsafe { bpf_ktime_get_ns() }, args: [arg(0), arg(1), arg(2)] };
-    let _ = ALLOC_STATE.insert(&tid, &st, 0);
+    // SAFETY: as above.
+    unsafe {
+        (*st).depth = 1;
+        (*st).func = f;
+        (*st).entry_ns = bpf_ktime_get_ns();
+        (*st).args[0] = arg(0);
+        (*st).args[1] = arg(1);
+        (*st).args[2] = arg(2);
+    }
 }
 
 macro_rules! alloc_entry {
@@ -419,31 +478,34 @@ alloc_entry!(posix_memalign_enter, func::POSIX_MEMALIGN, 3);
 alloc_entry!(valloc_enter, func::VALLOC, 1);
 alloc_entry!(pvalloc_enter, func::PVALLOC, 1);
 
-/// Requested size and the block's address, from the arguments and result.
+/// Requested size and the block's address, from the call's state and its
+/// result. Reads the state's fields where needed: a copy would sit on the
+/// stack.
 #[inline(always)]
-fn size_and_addr(st: &AllocState, ret: u64) -> (u64, u64) {
-    let a = st.args;
-    match st.func {
-        func::CALLOC => (a[0].wrapping_mul(a[1]), ret),
-        func::REALLOC => (a[1], ret),
-        func::REALLOCARRAY => (a[1].wrapping_mul(a[2]), ret),
-        func::ALIGNED_ALLOC | func::MEMALIGN => (a[1], ret),
+fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
+    // SAFETY: the calling thread's own `ALLOC_STATE` entry.
+    let a = |i: usize| unsafe { (*st).args[i] };
+    match unsafe { (*st).func } {
+        func::CALLOC => (a(0).wrapping_mul(a(1)), ret),
+        func::REALLOC => (a(1), ret),
+        func::REALLOCARRAY => (a(1).wrapping_mul(a(2)), ret),
+        func::ALIGNED_ALLOC | func::MEMALIGN => (a(1), ret),
         func::POSIX_MEMALIGN => {
             // Returns 0 on success and stores the block through `a[0]`.
-            let addr = if ret == 0 { unsafe { bpf_probe_read_user(a[0] as *const u64).unwrap_or(0) } } else { 0 };
-            (a[2], addr)
+            let addr = if ret == 0 { unsafe { bpf_probe_read_user(a(0) as *const u64).unwrap_or(0) } } else { 0 };
+            (a(2), addr)
         }
-        _ => (a[0], ret),
+        _ => (a(0), ret),
     }
 }
 
 /// Attached to the return of every allocation function.
 #[uretprobe]
 pub fn alloc_return(ctx: RetProbeContext) -> u32 {
-    let Some((tid, tgid, _)) = tracked() else { return 0 };
+    let Some((tid, _, _)) = tracked() else { return 0 };
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
-    // SAFETY: this thread's own entry.
-    let st = unsafe {
+    // SAFETY: this thread's own entry; nothing else writes it.
+    unsafe {
         if (*st).depth == 0 {
             return 0;
         }
@@ -451,11 +513,10 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         if (*st).depth > 0 {
             return 0;
         }
-        *st
-    };
-    let ret: u64 = ctx.ret();
-    let (size, addr) = size_and_addr(&st, ret);
-    let realloc = matches!(st.func, func::REALLOC | func::REALLOCARRAY);
+    }
+    let (size, addr) = size_and_addr(st, ctx.ret());
+    // SAFETY: as above.
+    let realloc = matches!(unsafe { (*st).func }, func::REALLOC | func::REALLOCARRAY);
     if addr == 0 && !(realloc && size == 0) {
         // Failed (realloc(p, 0) returning NULL is a free, not a failure).
         return 0;
@@ -464,40 +525,28 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
     if !realloc && size < cfg.min_alloc {
         return 0;
     }
-    let now = unsafe { bpf_ktime_get_ns() };
     if cfg.alloc_state_mode != 0 {
-        if realloc && st.args[0] != 0 {
-            let _ = LIVE.remove(&st.args[0]);
-        }
-        if addr != 0 {
-            let mut b = LiveBlock { size, ts_ns: now, tid, nframes: 0, frames: [0; LIVE_FRAMES] };
-            // SAFETY: the helper writes at most the given number of bytes.
-            let n = unsafe {
-                bpf_get_stack(ctx.as_ptr(), b.frames.as_mut_ptr().cast(), (8 * LIVE_FRAMES) as u32, BPF_F_USER_STACK)
-            };
-            b.nframes = if n > 0 { (n / 8) as u32 } else { 0 };
-            let _ = LIVE.insert(&addr, &b, 0);
-        }
+        live_update(&ctx, tid, st, addr, size, realloc);
         return 0;
     }
-    let flags = if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_NO_WAKEUP };
     let Some(mut entry) = EVENTS.reserve::<AllocRecord>(0) else {
-        if let Some(n) = LOST.get_ptr_mut(0) {
-            // SAFETY: a per-CPU slot.
-            unsafe { *n += 1 };
-        }
+        count_lost();
         return 0;
     };
     let r = entry.as_mut_ptr();
-    // SAFETY: `r` points to a reserved, writable record in the ring.
+    // SAFETY: `r` points to a reserved, writable record in the ring, and
+    // `st` to this thread's own entry.
     unsafe {
+        let id = bpf_get_current_pid_tgid();
         (*r).kind = kind::ALLOC;
-        (*r).tid = tid;
-        (*r).tgid = tgid;
-        (*r).func = st.func;
-        (*r).entry_ns = st.entry_ns;
-        (*r).ts_ns = now;
-        (*r).args = st.args;
+        (*r).tid = id as u32;
+        (*r).tgid = (id >> 32) as u32;
+        (*r).func = (*st).func;
+        (*r).entry_ns = (*st).entry_ns;
+        (*r).ts_ns = bpf_ktime_get_ns();
+        (*r).args[0] = (*st).args[0];
+        (*r).args[1] = (*st).args[1];
+        (*r).args[2] = (*st).args[2];
         (*r).ret = addr;
         (*r)._pad = 0;
         // At the return the frame pointer chain starts in the caller, so the
@@ -506,13 +555,54 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
         (*r).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
     }
-    entry.submit(flags);
+    entry.submit(wake_flags());
     0
+}
+
+/// State mode: forgets the block a realloc replaced and records the new
+/// one in `LIVE`. A block that cannot be recorded counts as lost.
+#[inline(always)]
+fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
+    if realloc {
+        // SAFETY: the calling thread's own `ALLOC_STATE` entry.
+        let old = unsafe { (*st).args[0] };
+        if old != 0 {
+            let _ = LIVE.remove(&old);
+        }
+    }
+    if addr == 0 {
+        return;
+    }
+    let b = match LIVE_SCRATCH.get_ptr_mut(&tid) {
+        Some(b) => b,
+        None => {
+            let Some(zero) = ZERO_BLOCK.get(0) else { return };
+            let _ = LIVE_SCRATCH.insert(&tid, zero, 0);
+            let Some(b) = LIVE_SCRATCH.get_ptr_mut(&tid) else {
+                count_lost();
+                return;
+            };
+            b
+        }
+    };
+    // SAFETY: this thread's own scratch entry; the helper writes at most
+    // the given number of bytes.
+    unsafe {
+        (*b).size = size;
+        (*b).ts_ns = bpf_ktime_get_ns();
+        (*b).tid = tid;
+        let n =
+            bpf_get_stack(ctx.as_ptr(), (*b).frames.as_mut_ptr().cast(), (8 * LIVE_FRAMES) as u32, BPF_F_USER_STACK);
+        (*b).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
+        if LIVE.insert(&addr, &*b, 0).is_err() {
+            count_lost();
+        }
+    }
 }
 
 #[inline(always)]
 fn free_enter(ptr: u64, given: u64) {
-    let Some((tid, tgid, _)) = tracked() else { return };
+    let Some((tid, _, _)) = tracked() else { return };
     if ptr == 0 || in_allocator(tid) != 0 {
         return;
     }
@@ -528,11 +618,30 @@ fn free_enter(ptr: u64, given: u64) {
     if cfg.min_alloc > 0 && (header & !7) < cfg.min_alloc {
         return;
     }
+    let Some(mut entry) = EVENTS.reserve::<Record>(0) else {
+        count_lost();
+        return;
+    };
+    let r = entry.as_mut_ptr();
+    let id = bpf_get_current_pid_tgid();
     let now = unsafe { bpf_ktime_get_ns() };
-    let mut r = simple(kind::FREE, tid, tgid, [ptr, header, given, 0, 0, 0]);
-    r.entry_ns = now;
-    r.ts_ns = now;
-    emit(&r);
+    // SAFETY: `r` points to a reserved, writable record in the ring.
+    unsafe {
+        (*r).kind = kind::FREE;
+        (*r).tid = id as u32;
+        (*r).tgid = (id >> 32) as u32;
+        (*r).flags = 0;
+        (*r).entry_ns = now;
+        (*r).ts_ns = now;
+        (*r).args[0] = ptr;
+        (*r).args[1] = header;
+        (*r).args[2] = given;
+        (*r).args[3] = 0;
+        (*r).args[4] = 0;
+        (*r).args[5] = 0;
+        (*r).ret = 0;
+    }
+    entry.submit(wake_flags());
 }
 
 #[uprobe]
