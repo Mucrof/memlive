@@ -27,8 +27,8 @@ use mv_format::wire::{self, Hello, Reply, ToServer, ToViewer};
 use mv_tui::{App, TargetSummary};
 
 use super::{
-    Collectors, PollArgs, ProcessMemory, finish_recording, invoking_user, monotonic_ns, rewind_dir, rewind_path,
-    start_recording,
+    Collectors, PollArgs, ProcessMemory, RewindSize, finish_recording, invoking_user, monotonic_ns, rewind_dir,
+    rewind_path, start_recording,
 };
 
 /// Where `serve` listens unless told otherwise: the runtime directory of
@@ -71,7 +71,7 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
     drop(listener);
     let _ = std::fs::remove_file(&path);
 
-    let mut c = Collectors::start(pid, poll, &mut target, None)?;
+    let mut c = Collectors::start(pid, poll, &mut target, None, false)?;
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
     let hello = Hello {
         version: wire::VERSION,
@@ -276,6 +276,7 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
         launched: hello.launched,
         residency: hello.residency.clone(),
         events: format!("{} · served", hello.events),
+        parent: None,
     };
     let client = Arc::new(Client {
         writer: Arc::new(Mutex::new(stream.try_clone()?)),
@@ -356,7 +357,8 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
         app = app.with_memory(Box::new(RemoteMemory(client.clone())));
     }
     let record = (!no_dvr).then(|| (rewind_path(hello.pid), false));
-    let (rx, recorder) = start_recording(&target, record.as_ref(), rewind_limit, collected, &mut app, marks_tx)?;
+    let size = RewindSize { asked: rewind_limit, reserved: 0 };
+    let (rx, recorder, _) = start_recording(&target, record.as_ref(), size, collected, &mut app, marks_tx)?;
     if hello.walker {
         let (walk_tx, walk_rx) = mpsc::sync_channel::<()>(1);
         let client = client.clone();
@@ -375,7 +377,9 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
     // Closing the connection ends the reader, and with it the stream the
     // recorder reads: it finishes the file.
     let _ = stream.shutdown(std::net::Shutdown::Both);
-    finish_recording(recorder, record);
+    if let Some(kept) = finish_recording(recorder, record) {
+        eprintln!("{}", kept.report);
+    }
     result
 }
 

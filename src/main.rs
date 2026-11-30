@@ -84,9 +84,12 @@ enum Command {
         rewind_limit: Option<u64>,
     },
     /// Replay a recording made with --record (or recovered from a crash).
+    /// Several recordings are shown as processes side by side (P switches),
+    /// as when their children were followed with -f.
     Replay {
-        /// The .mvr file.
-        file: PathBuf,
+        /// The .mvr files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Export a recording for other tools: the live heap as a pprof profile,
     /// the whole session as a Chrome trace (Perfetto), or the mappings and
@@ -219,7 +222,7 @@ enum Alloc {
     Off,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct PollArgs {
     /// How to follow changes to the address space and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
@@ -257,6 +260,13 @@ struct PollArgs {
     /// than that half. Once full, it keeps the latest part of the session.
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
     rewind_limit: Option<u64>,
+    /// Follow child processes: each process the program forks or spawns gets a
+    /// session of its own, collected like the program's, from when it is first
+    /// seen. P switches between them. At most 16 are shown; the oldest that
+    /// have ended make room for new ones. With --record, a child's recording is
+    /// named after the program's, with the child's pid.
+    #[arg(long, short = 'f')]
+    follow_forks: bool,
     /// Do not walk the heap when attaching. A walk reads glibc's records of
     /// the heap while the program's threads are stopped for a few
     /// milliseconds, and finds the blocks allocated before tracing started,
@@ -295,6 +305,7 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
         launched,
         residency: String::new(),
         events: String::new(),
+        parent: None,
     }
 }
 
@@ -375,6 +386,7 @@ fn recording_header(target: &TargetSummary) -> Header {
         target_cmdline: target.cmdline.clone(),
         launched: target.launched,
         residency: target.residency.clone(),
+        parent_pid: target.parent,
     }
 }
 
@@ -456,14 +468,25 @@ fn remove_stale_rewind_files() {
     }
 }
 
+/// How large a rewind buffer may grow.
+#[derive(Clone, Copy, Debug, Default)]
+struct RewindSize {
+    /// What the user asked for (`--rewind-limit`).
+    asked: Option<u64>,
+    /// What the rewind buffers of the session's other processes may still
+    /// grow by (with `-f`).
+    reserved: u64,
+}
+
 /// How large the temporary rewind recording may grow: half of what can
-/// still be written where it is kept, and by default at most 1 GiB, or
-/// what the user `asked` for if that is less than the half. What can be
+/// still be written where it is kept, once the other buffers of the session
+/// have taken what they may still grow by, and by default at most 1 GiB,
+/// or what the user asked for if that is less than the half. What can be
 /// written is the free space of the file system, or less when `owner`, who
 /// will own the file, has a quota there that leaves less. It lives in RAM
 /// on most systems, and a program allocating millions of times a second
 /// fills that quickly.
-fn rewind_limit(path: &Path, owner: u32, asked: Option<u64>) -> u64 {
+fn rewind_limit(path: &Path, owner: u32, size: RewindSize) -> u64 {
     let dir = path.parent().unwrap_or(Path::new("/"));
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return 256 << 20 };
     // SAFETY: a valid path and an out-parameter of the right type.
@@ -474,7 +497,7 @@ fn rewind_limit(path: &Path, owner: u32, asked: Option<u64>) -> u64 {
         256 << 20
     };
     let room = quota_left(dir, owner).map_or(free, |left| left.min(free));
-    asked.unwrap_or(1 << 30).min(room / 2)
+    size.asked.unwrap_or(1 << 30).min(room.saturating_sub(size.reserved) / 2)
 }
 
 /// Bytes `uid` may still write on the file system that holds `dir`, if a
@@ -625,8 +648,16 @@ struct Collectors {
 impl Collectors {
     /// Starts the collectors for `pid`. With `launch`, the program is held
     /// before it executes: tracing is set up first, then it is released.
-    /// Fills in how events and residency are collected in `target`.
-    fn start(pid: u32, poll: &PollArgs, target: &mut TargetSummary, launch: Option<Launch>) -> Result<Collectors> {
+    /// `descendant` says that mviewer may stop and read the process without
+    /// root, being its ancestor: a child of a launched program. Fills in
+    /// how events and residency are collected in `target`.
+    fn start(
+        pid: u32,
+        poll: &PollArgs,
+        target: &mut TargetSummary,
+        launch: Option<Launch>,
+        descendant: bool,
+    ) -> Result<Collectors> {
         let mut cfg = poll.config()?;
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
@@ -708,11 +739,12 @@ impl Collectors {
         let sharing =
             residency.is_some().then(|| mv_proc::sharing::SharingWatcher::spawn(pid, maps, focus.clone(), tx.clone()));
         // The heap walker and pointer scans stop the program's threads with
-        // ptrace, which needs root or a program mviewer started. When
-        // attaching while allocations are traced, the walker walks once
-        // right away, so that the blocks from before tracing are known.
+        // ptrace, which needs root or a program mviewer started (or one of
+        // its descendants). When attaching while allocations are traced,
+        // the walker walks once right away, so that the blocks from before
+        // tracing are known.
         // SAFETY: geteuid has no preconditions.
-        let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some();
+        let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant;
         let walker = can_stop.then(|| {
             let traced = tracer.as_ref().is_some_and(|t| t.allocator.is_ok()) && poll.alloc != Alloc::Off;
             let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
@@ -742,12 +774,11 @@ impl Collectors {
         self.tx.clone().expect("present until stopped")
     }
 
-    /// Stops every collector, which drops the last senders: the sequencer
-    /// releases what it holds and stops, which in turn lets a recorder
-    /// write its index and footer.
-    fn stop(mut self) {
-        self.tx.take();
-        drop(self.walker.take());
+    /// Stops what collects from the program: tracing, scans and polling,
+    /// which hold kernel resources (an eBPF tracer about a hundred file
+    /// descriptors). What the interface can still ask for, heap walks and
+    /// marks, stays until [`Collectors::stop`].
+    fn release_target(&mut self) {
         drop(self.access.take());
         drop(self.sharing.take());
         drop(self.residency.take());
@@ -755,6 +786,16 @@ impl Collectors {
         // The program is gone now: the agent's rings are read one last time.
         drop(self.agent_reader.take());
         drop(self.tracer.take());
+    }
+
+    /// Stops every collector, which drops the last senders: the sequencer
+    /// releases what it holds and stops, which in turn lets a recorder
+    /// write its index and footer. The interface must be gone: it holds
+    /// senders of its own, for heap walks and marks.
+    fn stop(mut self) {
+        self.tx.take();
+        drop(self.walker.take());
+        self.release_target();
         let _ = self.sequencer.join();
     }
 }
@@ -763,45 +804,255 @@ impl Collectors {
 /// asked (or into a temporary rewind buffer), and stops everything when the
 /// user quits.
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
-    let mut c = Collectors::start(pid, poll, &mut target, launch)?;
+    let launched = launch.is_some();
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false)?;
     let collected = c.collected.take().expect("not taken yet");
-    let record_path = match (&poll.record, poll.no_dvr) {
-        (Some(path), _) => Some((path.clone(), true)),
-        (None, false) => Some((rewind_path(pid), false)),
-        (None, true) => None,
-    };
+    let record_path = record_path(poll, pid, None);
     let mut app = App::new(target.clone())
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)));
-    let (rx, recorder) =
-        start_recording(&target, record_path.as_ref(), poll.rewind_limit, collected, &mut app, c.sender())?;
+    let size = RewindSize { asked: poll.rewind_limit, reserved: 0 };
+    let (rx, recorder, limit) = start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender())?;
     if let Some(w) = &c.walker {
         app = app.with_heap_walker(w.requester());
     }
     if let Some(p) = &c.pointers {
         app = app.with_pointer_scanner(p.clone());
     }
-    let result = mv_tui::run(app, rx);
+    let mut follower = poll.follow_forks.then(|| {
+        let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
+        Follower::new(poll, launched, buffers)
+    });
+    let result = mv_tui::run_processes(vec![(app, rx)], follower.as_mut().map(|f| f as &mut dyn mv_tui::Follow));
+    // Stopping takes about a second with eBPF (detaching uprobes waits for
+    // the kernel): the children's sessions stop in parallel with this one.
+    let children = follower.map(|f| std::thread::spawn(move || f.finish()));
     c.stop();
-    finish_recording(recorder, record_path);
+    let mut kept = Vec::new();
+    kept.extend(finish_recording(recorder, record_path));
+    if let Some(children) = children {
+        kept.extend(children.join().unwrap_or_default());
+    }
+    for k in &kept {
+        eprintln!("{}", k.report);
+    }
+    if kept.len() > 1 {
+        let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
+        eprintln!("replay them together with: mviewer replay {}", files.join(" "));
+    }
     result
 }
 
+/// Where the session of `pid` is recorded, and whether the file is kept:
+/// the file given with --record (for a child, `parent`, named after it with
+/// the child's pid), else a temporary rewind buffer, unless --no-dvr.
+fn record_path(poll: &PollArgs, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
+    match (&poll.record, poll.no_dvr) {
+        (Some(path), _) if parent.is_none() => Some((path.clone(), true)),
+        (Some(path), _) => {
+            let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
+            let name = match path.extension() {
+                Some(ext) => format!("{stem}-{pid}.{}", ext.to_string_lossy()),
+                None => format!("{stem}-{pid}"),
+            };
+            Some((path.with_file_name(name), true))
+        }
+        (None, false) => Some((rewind_path(pid), false)),
+        (None, true) => None,
+    }
+}
+
+/// Starts sessions for the target's child processes when following them
+/// (`-f`), and stops them once the interface is done. Each child is collected
+/// as `mviewer attach` would collect it, with the same options, as soon as it
+/// is reported.
+struct Follower {
+    poll: PollArgs,
+    /// The children are mviewer's descendants (those of a launched
+    /// program), which it may stop and read without root.
+    descendants: bool,
+    /// The limits of the session's rewind buffers and how much each holds:
+    /// a new buffer leaves room for what the others may still grow by.
+    buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
+    /// Collectors started in threads of their own come back here.
+    started_tx: mpsc::Sender<Started>,
+    started_rx: mpsc::Receiver<Started>,
+    /// Collectors being started.
+    starting: usize,
+    children: Vec<FollowedChild>,
+    /// Children no longer shown, being stopped; each thread returns the
+    /// recording it kept.
+    finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
+}
+
+/// A child's collectors, started for the child, with its target summary.
+type Started = (u32, Result<(Collectors, TargetSummary), String>);
+
+struct FollowedChild {
+    pid: u32,
+    collectors: Option<Collectors>,
+    /// Once the child exited: the thread that stops what collected from it
+    /// and gives the collectors back. That takes about a second with eBPF,
+    /// more with uprobes, which the kernel detaches one after the other.
+    releasing: Option<std::thread::JoinHandle<Collectors>>,
+    recorder: Option<Recorder>,
+    record: Option<(PathBuf, bool)>,
+}
+
+impl FollowedChild {
+    fn new(pid: u32, collectors: Collectors) -> FollowedChild {
+        FollowedChild { pid, collectors: Some(collectors), releasing: None, recorder: None, record: None }
+    }
+
+    /// The child exited: stops what collects from it, in a thread of its
+    /// own. Its session still shows the recording.
+    fn release(&mut self) {
+        if let Some(mut c) = self.collectors.take() {
+            self.releasing = Some(std::thread::spawn(move || {
+                c.release_target();
+                c
+            }));
+        }
+    }
+
+    /// Stops the collectors, once the session is gone, and finishes the
+    /// recording; returns it if kept.
+    fn finish(mut self) -> Option<Kept> {
+        let c = self.collectors.take().or_else(|| self.releasing.take().and_then(|t| t.join().ok()));
+        if let Some(c) = c {
+            c.stop();
+        }
+        finish_recording(self.recorder, self.record)
+    }
+}
+
+impl Follower {
+    fn new(poll: &PollArgs, descendants: bool, buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>) -> Self {
+        let (started_tx, started_rx) = mpsc::channel();
+        Follower {
+            poll: poll.clone(),
+            descendants,
+            buffers,
+            started_tx,
+            started_rx,
+            starting: 0,
+            children: Vec::new(),
+            finishing: Vec::new(),
+        }
+    }
+
+    fn reserved(&self) -> u64 {
+        let held = |s: &mv_format::recorder::RecordingStats| s.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
+    }
+
+    /// Gives a child's started collectors an interface and a recording.
+    fn open(&mut self, child: u32, mut c: Collectors, target: TargetSummary) -> Result<(App, mpsc::Receiver<Message>)> {
+        let collected = c.collected.take().expect("not taken yet");
+        let record = record_path(&self.poll, child, target.parent);
+        let mut app = App::new(target.clone())
+            .with_clock(monotonic_ns)
+            .with_focus(c.focus.clone())
+            .with_memory(Box::new(ProcessMemory::new(child)));
+        let size = RewindSize { asked: self.poll.rewind_limit, reserved: self.reserved() };
+        let (rx, recorder, limit) =
+            match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender()) {
+                Ok(r) => r,
+                Err(e) => {
+                    c.stop();
+                    return Err(e);
+                }
+            };
+        if let (Some(limit), Some(r)) = (limit, &recorder) {
+            self.buffers.push((limit, r.stats()));
+        }
+        if let Some(w) = &c.walker {
+            app = app.with_heap_walker(w.requester());
+        }
+        if let Some(p) = &c.pointers {
+            app = app.with_pointer_scanner(p.clone());
+        }
+        self.children.push(FollowedChild { recorder, record, ..FollowedChild::new(child, c) });
+        Ok((app, rx))
+    }
+
+    /// Stops every child's collectors, in parallel, and finishes their
+    /// recordings; returns the recordings kept.
+    fn finish(mut self) -> Vec<Kept> {
+        // Collectors still starting are stopped as they arrive.
+        for _ in 0..self.starting {
+            if let Ok((pid, Ok((c, _)))) = self.started_rx.recv() {
+                self.children.push(FollowedChild::new(pid, c));
+            }
+        }
+        let stops: Vec<_> = self.children.into_iter().map(|c| std::thread::spawn(move || c.finish())).collect();
+        stops.into_iter().chain(self.finishing).filter_map(|t| t.join().ok().flatten()).collect()
+    }
+}
+
+impl mv_tui::Follow for Follower {
+    fn follow(&mut self, child: u32, parent: u32) {
+        let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
+        let start = move || {
+            let info = target::inspect(child)?;
+            let mut target = summary(&info, false);
+            target.parent = Some(parent);
+            let c = Collectors::start(child, &poll, &mut target, None, descendants)?;
+            anyhow::Ok((c, target))
+        };
+        // Whatever happens, one answer comes back for the child.
+        self.starting += 1;
+        let spawned = std::thread::Builder::new().name("mv-follow".into()).spawn(move || {
+            let _ = tx.send((child, start().map_err(|e| format!("{e:#}"))));
+        });
+        if let Err(e) = spawned {
+            let _ = self.started_tx.send((child, Err(format!("cannot start a thread: {e}"))));
+        }
+    }
+
+    fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {
+        let mut out = Vec::new();
+        while let Ok((child, result)) = self.started_rx.try_recv() {
+            self.starting -= 1;
+            let session = result.and_then(|(c, target)| self.open(child, c, target).map_err(|e| format!("{e:#}")));
+            out.push((child, session));
+        }
+        out
+    }
+
+    fn exited(&mut self, child: u32) {
+        if let Some(c) = self.children.iter_mut().find(|c| c.pid == child) {
+            c.release();
+        }
+    }
+
+    fn unfollow(&mut self, child: u32) {
+        if let Some(i) = self.children.iter().position(|c| c.pid == child) {
+            let c = self.children.remove(i);
+            self.finishing.push(std::thread::spawn(move || c.finish()));
+        }
+    }
+}
+
+/// What the interface reads, the recorder, and the size limit of a rewind
+/// buffer.
+type Recording = (mpsc::Receiver<Message>, Option<Recorder>, Option<u64>);
+
 /// Records the stream `collected` into `record`, `(path, kept)`, if any,
 /// and gives the interface what it needs to move through time and set
-/// marks. Returns what the interface reads, and the recorder.
+/// marks. A temporary rewind buffer is limited in size by `size`.
 fn start_recording(
     target: &TargetSummary,
     record: Option<&(PathBuf, bool)>,
-    rewind_size: Option<u64>,
+    size: RewindSize,
     collected: mpsc::Receiver<Message>,
     app: &mut App,
     marks: mpsc::SyncSender<Message>,
-) -> Result<(mpsc::Receiver<Message>, Option<Recorder>)> {
+) -> Result<Recording> {
     let Some((path, kept)) = record else {
         *app = std::mem::replace(app, App::new(target.clone())).with_marks(marks);
-        return Ok((collected, None));
+        return Ok((collected, None, None));
     };
     let (to_ui, rx) = mv_core::pipeline();
     // The recording belongs to the user mviewer works for. The temporary
@@ -813,59 +1064,75 @@ fn start_recording(
     let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
-    let limit = (!*kept).then(|| rewind_limit(path, uid, rewind_size));
+    let limit = (!*kept).then(|| rewind_limit(path, uid, size));
     let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
     *app = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
-    Ok((rx, Some(recorder)))
+    Ok((rx, Some(recorder), limit))
 }
 
-/// Finishes a recording once the stream has ended: says where a kept one
-/// is, and deletes a temporary rewind buffer.
-fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>) {
-    let (Some(recorder), Some((path, kept))) = (recorder, record) else { return };
+/// A recording that is kept, and what to tell the user about it once the
+/// interface has given the terminal back.
+struct Kept {
+    path: PathBuf,
+    report: String,
+}
+
+/// Finishes a recording once the stream has ended: returns a kept one, or
+/// deletes a temporary rewind buffer.
+fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>) -> Option<Kept> {
+    let (Some(recorder), Some((path, kept))) = (recorder, record) else { return None };
     let stats = recorder.stats();
     let finished = recorder.finish();
-    if kept {
-        let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
-        let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
-        match &finished {
-            Ok(()) => eprintln!(
-                "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
-                mv_core::units::format_size(bytes),
-                path.display(),
-                path.display()
-            ),
-            Err(e) => eprintln!("the recording at {} is incomplete: {e:#}", path.display()),
-        }
-    } else {
+    if !kept {
         let _ = std::fs::remove_file(&path);
+        return None;
     }
+    let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
+    let report = match &finished {
+        Ok(()) => format!(
+            "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
+            mv_core::units::format_size(bytes),
+            path.display(),
+            path.display()
+        ),
+        Err(e) => format!("the recording at {} is incomplete: {e:#}", path.display()),
+    };
+    Some(Kept { path, report })
 }
 
-fn replay(file: &Path) -> Result<()> {
-    let reader = Reader::open(file)?;
-    let recovered = reader.was_recovered();
-    let h = reader.header().clone();
-    let target = TargetSummary {
-        pid: h.target_pid,
-        name: h.target_name.clone(),
-        cmdline: h.target_cmdline.clone(),
-        launched: h.launched,
-        residency: format!("recorded with {}", h.residency),
-        events: "recorded".into(),
-    };
-    let mut app = App::new(target).replaying(Player::new(reader));
-    if recovered {
-        app.set_status(
-            "this recording was not closed properly; everything up to the last complete chunk was recovered",
-        );
+/// Replays recordings, each shown as a process of its own (`P` switches):
+/// a program's and those of the children it was followed with.
+fn replay(files: &[PathBuf]) -> Result<()> {
+    let mut sessions = Vec::new();
+    for file in files {
+        let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let recovered = reader.was_recovered();
+        let h = reader.header().clone();
+        let target = TargetSummary {
+            pid: h.target_pid,
+            name: h.target_name.clone(),
+            cmdline: h.target_cmdline.clone(),
+            launched: h.launched,
+            residency: format!("recorded with {}", h.residency),
+            events: "recorded".into(),
+            parent: h.parent_pid,
+        };
+        let mut app = App::new(target).replaying(Player::new(reader));
+        if recovered {
+            app.set_status(format!(
+                "{} was not closed properly; everything up to the last complete chunk was recovered",
+                file.display()
+            ));
+        }
+        // Nothing is collected while replaying: the channel has no sender.
+        let (_, rx) = mpsc::channel::<Message>();
+        sessions.push((app, rx));
     }
-    // Nothing is collected while replaying: the channel has no sender.
-    let (_, rx) = mpsc::channel::<Message>();
-    mv_tui::run(app, rx)
+    mv_tui::run_processes(sessions, None)
 }
 
 /// The preload agent's part of `mviewer doctor`: whether it is built in, and
@@ -964,6 +1231,7 @@ fn main() -> Result<()> {
                 launched: true,
                 residency: String::new(),
                 events: String::new(),
+                parent: None,
             };
             watch(pid, &poll, target, Some(held))
         }
@@ -972,11 +1240,14 @@ fn main() -> Result<()> {
             if poll.record.is_some() {
                 bail!("--record belongs to `mviewer view`, which records what it shows");
             }
+            if poll.follow_forks {
+                bail!("serve watches one process: follow children with `sudo mviewer attach -f` instead");
+            }
             let info = target::inspect(pid)?;
             remote::serve(pid, &poll, summary(&info, false), socket)
         }
         Command::View { socket, no_dvr, rewind_limit } => remote::view(&socket, no_dvr, rewind_limit),
-        Command::Replay { file } => replay(&file),
+        Command::Replay { files } => replay(&files),
         Command::Export { file, format, at, output } => export(&file, format, at, output),
         Command::Doctor { pid } => {
             let mut report = doctor::run(pid);

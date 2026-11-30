@@ -1,0 +1,379 @@
+//! Several processes in one interface: the target and, when following forks,
+//! its child processes, each in a session of its own (an [`App`] and the stream
+//! of its collectors). One session is shown and `P` switches to the next. The
+//! others go on applying their events, so that their collectors never wait for
+//! the interface and their recordings go on; what costs the program or mviewer
+//! extra work while it is shown (write heat, access heat, the copy-on-write
+//! scan) is collected only for the session shown.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use mv_core::Message;
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::App;
+use crate::history::Mode;
+use crate::ui::{self, dim};
+
+/// A session: its interface and the stream it shows.
+pub type Session = (App, Receiver<Message>);
+
+/// Starts and stops sessions for child processes. The binary implements
+/// it: it owns the collectors.
+pub trait Follow {
+    /// Starts collecting for `child`, a child process of `parent`, in the
+    /// background: starting collectors takes tens of milliseconds with
+    /// eBPF, which the interface does not wait for. The session arrives
+    /// through [`Follow::started`].
+    fn follow(&mut self, child: u32, parent: u32);
+    /// The sessions started since the last call, by child, or why one
+    /// could not be started (the child may be gone already).
+    fn started(&mut self) -> Vec<(u32, Result<Session, String>)>;
+    /// `child` exited: what collects for it can stop, but its session
+    /// stays, and with it the recording it shows.
+    fn exited(&mut self, child: u32);
+    /// Stops collecting for `child`, whose session the interface dropped.
+    fn unfollow(&mut self, child: u32);
+}
+
+/// Most processes shown at once. When a new child would be one more, the
+/// oldest session of a process that has ended makes room, if there is one;
+/// otherwise the child is reported only in its parent's Events tab.
+pub const MAX_PROCESSES: usize = 16;
+
+/// A child being followed whose session has not started yet.
+struct Pending {
+    child: u32,
+    parent: u32,
+    name: String,
+    /// When the child was reported.
+    seen_ns: u64,
+}
+
+/// One process and the stream of its collectors.
+pub struct Process {
+    pub app: App,
+    rx: Receiver<Message>,
+    /// The collectors are gone: the stream has ended.
+    ended: bool,
+    /// How many of the model's children were looked at.
+    children_seen: usize,
+    /// Its exit was passed on to the follower.
+    exit_told: bool,
+}
+
+/// The processes the interface shows, one at a time.
+pub struct Processes {
+    pub list: Vec<Process>,
+    /// The process shown.
+    pub active: usize,
+    pending: Vec<Pending>,
+    /// A child was not followed for lack of room, or `-f` was not given,
+    /// and the user was told: once is enough.
+    told_limit: bool,
+    told_follow: bool,
+}
+
+impl Processes {
+    pub fn new(sessions: Vec<Session>) -> Processes {
+        let list = sessions
+            .into_iter()
+            .map(|(app, rx)| Process { app, rx, ended: false, children_seen: 0, exit_told: false })
+            .collect();
+        let p = Processes { list, active: 0, pending: Vec::new(), told_limit: false, told_follow: false };
+        p.sync_focus();
+        p
+    }
+
+    /// The session shown.
+    pub fn shown(&mut self) -> &mut App {
+        &mut self.list[self.active].app
+    }
+
+    /// Applies the messages that arrived, until `deadline`: one message of
+    /// each process in turn, the one shown first, so that a busy process
+    /// does not keep the others' collectors waiting.
+    pub fn ingest(&mut self, deadline: Instant) {
+        let n = self.list.len();
+        loop {
+            let mut any = false;
+            for k in 0..n {
+                let p = &mut self.list[(self.active + k) % n];
+                if p.ended {
+                    continue;
+                }
+                match p.rx.try_recv() {
+                    Ok(msg) => {
+                        p.app.ingest(msg);
+                        any = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => p.ended = true,
+                }
+                if Instant::now() >= deadline {
+                    return;
+                }
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
+    /// Takes in the sessions of children that started, and asks `follow`
+    /// to start one for each child the processes reported since the last
+    /// call, while there is room. Without `follow`, says once that `-f`
+    /// would follow them.
+    pub fn follow_children(&mut self, mut follow: Option<&mut (dyn Follow + '_)>) {
+        if let Some(f) = follow.as_deref_mut() {
+            for (pid, result) in f.started() {
+                self.take_session(pid, result);
+            }
+            // Children that exited need no collectors any more.
+            for p in self.list.iter_mut().skip(1) {
+                if !p.exit_told && p.app.live().exited().is_some() {
+                    p.exit_told = true;
+                    f.exited(p.app.target.pid);
+                }
+            }
+        }
+        // The children reported since the last call, by every process.
+        let mut new: Vec<Pending> = Vec::new();
+        for p in &mut self.list {
+            let children = p.app.live().children();
+            if children.len() == p.children_seen || p.app.replay {
+                continue;
+            }
+            new.extend(children[p.children_seen..].iter().map(|c| Pending {
+                child: c.pid,
+                parent: p.app.target.pid,
+                name: c.name.to_string(),
+                seen_ns: c.seen_ns,
+            }));
+            p.children_seen = children.len();
+        }
+        for p in new {
+            let Some(follow) = follow.as_deref_mut() else {
+                if !self.told_follow {
+                    self.told_follow = true;
+                    let text = format!(
+                        "process {} started child process {} ({}); start mviewer with -f to follow children",
+                        p.parent, p.child, p.name
+                    );
+                    self.list[self.active].app.set_status(text);
+                }
+                continue;
+            };
+            let known = |pid: u32| {
+                self.list.iter().any(|q| q.app.target.pid == pid) || self.pending.iter().any(|q| q.child == pid)
+            };
+            if known(p.child) {
+                continue;
+            }
+            if self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow) {
+                if !self.told_limit {
+                    self.told_limit = true;
+                    let text = format!(
+                        "not following child process {} ({}), nor later ones while {MAX_PROCESSES} processes are \
+                         running and followed",
+                        p.child, p.name
+                    );
+                    self.list[self.active].app.set_status(text);
+                }
+                continue;
+            }
+            follow.follow(p.child, p.parent);
+            self.pending.push(p);
+        }
+    }
+
+    /// A child's session started, or could not be.
+    fn take_session(&mut self, pid: u32, result: Result<Session, String>) {
+        let Some(k) = self.pending.iter().position(|p| p.child == pid) else { return };
+        let p = self.pending.remove(k);
+        let text = match result {
+            Ok((mut app, rx)) => {
+                let parent = self.list.iter().find(|q| q.app.target.pid == p.parent).map(|q| &q.app);
+                if let Some(parent) = parent {
+                    // A forked child starts with its parent's memory.
+                    app.adopt_view(parent);
+                }
+                // What the child's session misses: it starts once its
+                // collectors run.
+                let late = parent.map_or(0, |a| a.present().saturating_sub(p.seen_ns)) as f64 / 1e9;
+                self.list.push(Process { app, rx, ended: false, children_seen: 0, exit_told: false });
+                self.sync_focus();
+                format!(
+                    "following child process {pid} ({}) from {late:.2} s after it was reported: P switches \
+                     between processes",
+                    p.name
+                )
+            }
+            Err(why) => format!("cannot follow child process {pid} ({}): {why}", p.name),
+        };
+        self.list[self.active].app.set_status(text);
+    }
+
+    /// Drops the oldest session of a child that has ended, unless it is
+    /// shown, to make room for another; true if there was one.
+    fn make_room(&mut self, follow: &mut dyn Follow) -> bool {
+        let gone = |p: &Process| p.ended || p.app.live().exited().is_some();
+        let Some(k) = (1..self.list.len()).find(|&k| k != self.active && gone(&self.list[k])) else { return false };
+        // Its interface goes first: it holds senders its collectors wait
+        // for when they stop.
+        let pid = self.list.remove(k).app.target.pid;
+        if self.active > k {
+            self.active -= 1;
+        }
+        follow.unfollow(pid);
+        true
+    }
+
+    /// Advances every session's clock; true when the one shown needs a
+    /// redraw.
+    pub fn tick(&mut self, elapsed: Duration) -> bool {
+        let mut dirty = false;
+        for (i, p) in self.list.iter_mut().enumerate() {
+            dirty |= p.app.tick(elapsed) && i == self.active;
+        }
+        dirty
+    }
+
+    /// Shows the next process (`by` = 1) or the previous one (-1), the way
+    /// the one shown so far was shown (see [`App::adopt_look`]).
+    pub fn switch(&mut self, by: isize) {
+        let n = self.list.len() as isize;
+        let from = self.active;
+        self.active = (self.active as isize + by).rem_euclid(n) as usize;
+        if from != self.active {
+            let (a, b) = (from.min(self.active), from.max(self.active));
+            let (left, right) = self.list.split_at_mut(b);
+            let (old, new) = if from < self.active { (&left[a], &mut right[0]) } else { (&right[0], &mut left[a]) };
+            new.app.adopt_look(&old.app);
+        }
+        self.sync_focus();
+        let app = &mut self.list[self.active].app;
+        let t = &app.target;
+        let text = format!("process {} ({}), {} of {}", t.pid, t.name, self.active + 1, n);
+        app.set_status(text);
+    }
+
+    /// Tells each session's collectors whether it is shown.
+    fn sync_focus(&self) {
+        for (i, p) in self.list.iter().enumerate() {
+            p.app.sync_focus(i == self.active);
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        let app = &self.list[self.active].app;
+        if key.kind != KeyEventKind::Release && key.code == KeyCode::Char('P') && app.prompt.is_none() {
+            if self.list.len() > 1 {
+                self.switch(1);
+            } else {
+                let text = if app.live().children().is_empty() {
+                    "only one process is shown (with -f, mviewer follows the child processes it starts)"
+                } else {
+                    "its child processes are not followed: start mviewer with -f to follow them"
+                };
+                self.list[self.active].app.set_status(text);
+            }
+            return;
+        }
+        self.list[self.active].app.handle_key(key);
+    }
+
+    pub fn quit(&self) -> bool {
+        self.list.iter().any(|p| p.app.quit)
+    }
+
+    /// Draws the session shown, below a line listing the processes when
+    /// there are several.
+    pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        if self.list.len() < 2 {
+            ui::draw_in(f, area, &mut self.list[self.active].app);
+            return;
+        }
+        let bar = Rect { height: 1, ..area };
+        let rest = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
+        f.render_widget(Paragraph::new(self.bar_line(area.width as usize)), bar);
+        ui::draw_in(f, rest, &mut self.list[self.active].app);
+    }
+
+    /// The process bar: each process with its state, the one shown
+    /// highlighted. When they do not all fit, those nearest to the one
+    /// shown are kept, and the others counted.
+    fn bar_line(&self, width: usize) -> Line<'static> {
+        let entries: Vec<Vec<Span<'static>>> =
+            self.list.iter().enumerate().map(|(i, p)| entry(p, i == self.active)).collect();
+        let len = |e: &[Span]| e.iter().map(|s| s.width()).sum::<usize>();
+        let head = Span::styled(" processes ", dim());
+        let tail = Span::styled("  P next", dim());
+        let mut room = width.saturating_sub(head.width() + tail.width() + 8);
+        // Grow a window around the shown process, alternating sides.
+        let (mut lo, mut hi) = (self.active, self.active + 1);
+        room = room.saturating_sub(len(&entries[self.active]));
+        loop {
+            let mut grew = false;
+            if hi < entries.len() && len(&entries[hi]) <= room {
+                room -= len(&entries[hi]);
+                hi += 1;
+                grew = true;
+            }
+            if lo > 0 && len(&entries[lo - 1]) <= room {
+                room -= len(&entries[lo - 1]);
+                lo -= 1;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        let mut spans = vec![head];
+        if lo > 0 {
+            spans.push(Span::styled(format!("‹{lo} "), dim()));
+        }
+        for e in &entries[lo..hi] {
+            spans.extend(e.iter().cloned());
+        }
+        if hi < entries.len() {
+            spans.push(Span::styled(format!(" {}›", entries.len() - hi), dim()));
+        }
+        spans.push(tail);
+        Line::from(spans)
+    }
+}
+
+/// A process's entry in the bar: its state, pid and name. A live session
+/// says whether the process runs now; a replay, whether it ran at the
+/// moment shown.
+fn entry(p: &Process, shown: bool) -> Vec<Span<'static>> {
+    let app = &p.app;
+    let model = if app.replay { app.view() } else { app.live() };
+    let (glyph, color) = if model.exited().is_some() {
+        ("■", Color::Red)
+    } else if p.ended {
+        ("■", Color::DarkGray)
+    } else {
+        match app.mode {
+            Mode::Live => ("●", Color::Green),
+            Mode::Frozen(_) | Mode::History { .. } => ("❚❚", Color::Yellow),
+        }
+    };
+    let t = &app.target;
+    let name = ui::clip(&t.name, 20);
+    let style =
+        if shown { Style::new().fg(Color::White).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { dim() };
+    vec![
+        Span::raw(" "),
+        Span::styled(glyph, Style::new().fg(color)),
+        Span::styled(format!(" {} {name} ", t.pid), style),
+    ]
+}

@@ -10,9 +10,10 @@ pub mod history;
 pub mod legend;
 pub mod paint;
 pub mod palette;
+pub mod sessions;
 pub mod ui;
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event as TermEvent};
 
 pub use app::{App, TargetSummary};
+pub use sessions::{Follow, Processes};
 
 /// Longest wait for input before checking for new data again. This also
 /// bounds the frame rate at roughly 30 frames per second.
@@ -33,39 +35,42 @@ const IDLE_REDRAW: Duration = Duration::from_millis(250);
 /// Runs the interface, configured by the caller, until the user quits. The terminal is restored even
 /// when drawing fails (and, through ratatui's panic hook, on panics).
 pub fn run(app: App, rx: Receiver<Message>) -> Result<()> {
+    run_processes(vec![(app, rx)], None)
+}
+
+/// Runs the interface on several processes, each with its interface and
+/// stream, the first one shown. With `follow`, the child processes they
+/// report get sessions of their own.
+pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn Follow>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, app, rx);
+    let result = event_loop(&mut terminal, Processes::new(sessions), follow);
     ratatui::restore();
     result
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message>) -> Result<()> {
-    let mut drawn_generation = None;
+fn event_loop(terminal: &mut DefaultTerminal, mut procs: Processes, mut follow: Option<&mut dyn Follow>) -> Result<()> {
+    let mut drawn = None;
     let mut last_draw = Instant::now();
     let mut dirty = true;
-    let mut collector_gone = false;
     let mut last_tick = Instant::now();
     loop {
         // Apply what arrived since the last frame, but no longer than a
         // frame's time: under a flood of events the picture still updates
         // and keys still work, and the stages before wait (the channel is
         // bounded) rather than pile up events.
-        let budget = Instant::now() + APPLY_BUDGET;
-        while !collector_gone && Instant::now() < budget {
-            match rx.try_recv() {
-                Ok(msg) => app.ingest(msg),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => collector_gone = true,
-            }
-        }
+        procs.ingest(Instant::now() + APPLY_BUDGET);
+        let before = procs.list.len();
+        procs.follow_children(follow.as_deref_mut());
+        dirty |= procs.list.len() != before;
         let now = Instant::now();
-        if app.tick(now - last_tick) {
+        if procs.tick(now - last_tick) {
             dirty = true;
         }
         last_tick = now;
-        if dirty || drawn_generation != Some(app.view().generation()) || last_draw.elapsed() >= IDLE_REDRAW {
-            terminal.draw(|f| ui::draw(f, &mut app))?;
-            drawn_generation = Some(app.view().generation());
+        let shown = (procs.active, procs.shown().view().generation());
+        if dirty || drawn != Some(shown) || last_draw.elapsed() >= IDLE_REDRAW {
+            terminal.draw(|f| procs.draw(f))?;
+            drawn = Some((procs.active, procs.shown().view().generation()));
             last_draw = Instant::now();
             dirty = false;
         }
@@ -74,17 +79,17 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message
             // held-down keys do not lag behind.
             loop {
                 match event::read()? {
-                    TermEvent::Key(key) => app.handle_key(key),
+                    TermEvent::Key(key) => procs.handle_key(key),
                     TermEvent::Resize(..) => {}
                     _ => {}
                 }
                 dirty = true;
-                if app.quit || !event::poll(Duration::ZERO)? {
+                if procs.quit() || !event::poll(Duration::ZERO)? {
                     break;
                 }
             }
         }
-        if app.quit {
+        if procs.quit() {
             return Ok(());
         }
     }

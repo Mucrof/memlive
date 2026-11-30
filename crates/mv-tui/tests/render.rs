@@ -28,6 +28,7 @@ fn sample_app() -> App {
         launched: true,
         residency: "PAGEMAP_SCAN".into(),
         events: "polling /proc 10 Hz".into(),
+        parent: None,
     });
     app.truecolor = true;
     app.ingest(Message::Events(vec![

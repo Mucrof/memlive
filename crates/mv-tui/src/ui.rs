@@ -54,6 +54,12 @@ fn faint() -> Style {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    draw_in(f, f.area(), app);
+}
+
+/// Draws `app` into `area` of the frame (all of it but the process bar,
+/// when several processes are shown).
+pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     let [header, tabs, body, timeline, status] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(1),
@@ -61,7 +67,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Constraint::Length(4),
         Constraint::Length(1),
     ])
-    .areas(f.area());
+    .areas(area);
     // The body goes first: drawing the grid re-fits the granularity, which
     // the header then reports.
     match app.tab {
@@ -150,7 +156,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let [line1, line2] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let t = &app.target;
     let what = if t.cmdline.is_empty() { t.name.clone() } else { t.cmdline.clone() };
-    let mode = if t.launched { "run" } else { "attach" };
+    let mode = match t.parent {
+        Some(parent) => format!("child of {parent}"),
+        None if t.launched => "run".into(),
+        None => "attach".into(),
+    };
     let left = Line::from(vec![
         " mviewer".bold(),
         Span::styled(format!(" · pid {} · {mode} · ", t.pid), dim()),
@@ -1817,6 +1827,12 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("j k PgUp PgDn Home End", "move / scroll"),
         key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
         key("Enter (Mappings)", "show the selected mapping on the map"),
+        Line::raw(""),
+        section("Processes (start mviewer with -f to follow the child processes the program starts)"),
+        key("P", "show the next process; the bar above the header lists them (● live, ■ exited)"),
+        key("", "each child is collected as `mviewer attach` would, from when it is first seen, with its own"),
+        key("", "rewind buffer; a forked child opens on its parent's view (the copy-on-write view compares them)"),
+        key("", "`mviewer replay A.mvr B.mvr` shows several recordings the same way"),
         Line::raw(""),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", "switch tabs"),

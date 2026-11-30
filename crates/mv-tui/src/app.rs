@@ -44,6 +44,9 @@ pub struct TargetSummary {
     /// How changes to the address space and threads are followed: eBPF
     /// tracing, or polling /proc (and why not eBPF).
     pub events: String,
+    /// For a child process followed with `-f`: the process that started
+    /// it.
+    pub parent: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1621,13 +1624,46 @@ impl App {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_inner(key);
-        // Write heat costs the program page faults, access heat costs
-        // mviewer time in the kernel: each is collected only while shown.
+        self.sync_focus(true);
+    }
+
+    /// Tells the collectors what to collect for the color mode, while this
+    /// session is `shown`. Write heat costs the program page faults, access
+    /// heat and the copy-on-write scan cost mviewer time in the kernel:
+    /// each is collected only while shown, and not at all for a process
+    /// whose session is not the one shown.
+    pub fn sync_focus(&self, shown: bool) {
         if let Some(focus) = &self.focus {
-            focus.set_heat(self.color_mode == ColorMode::Writes);
-            focus.set_access_heat(self.color_mode == ColorMode::Accesses);
-            focus.set_sharing(self.color_mode == ColorMode::Sharing);
+            focus.set_heat(shown && self.color_mode == ColorMode::Writes);
+            focus.set_access_heat(shown && self.color_mode == ColorMode::Accesses);
+            focus.set_sharing(shown && self.color_mode == ColorMode::Sharing);
         }
+    }
+
+    /// Shows the map the way `other` does: the same tab, color mode and
+    /// display toggles, while where it looks (cursor, granularity) stays
+    /// this session's own. A heap color mode needs allocations traced here
+    /// too, and the diff mode a baseline of its own; otherwise the color
+    /// mode stays as it was.
+    pub fn adopt_look(&mut self, other: &App) {
+        self.tab = other.tab;
+        let mode = other.color_mode;
+        if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {
+            self.color_mode = mode;
+        }
+        let g = &other.grid;
+        (self.grid.hilbert, self.grid.dense, self.grid.borders, self.grid.shading, self.grid.bars) =
+            (g.hilbert, g.dense, g.borders, g.shading, g.bars);
+        self.minimap = other.minimap;
+    }
+
+    /// Starts this session's view as `other`'s: its look, and where it
+    /// looks, cursor and granularity included. A forked child starts with
+    /// its parent's address space, so it opens on the same memory.
+    pub fn adopt_view(&mut self, other: &App) {
+        self.adopt_look(other);
+        self.grid = other.grid.clone();
+        self.keyed = std::cell::RefCell::new(other.keyed.borrow().clone());
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) {

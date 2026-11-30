@@ -349,7 +349,7 @@ pub enum Family {
 /// slot for the whole session, so its color does not change as the view
 /// moves. Hashing keys straight to hues, as earlier versions did, often gave
 /// two of a handful of sites nearly the same color.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct KeyedHues {
     slots: HashMap<(Family, u64), u32>,
     next: HashMap<Family, u32>,
