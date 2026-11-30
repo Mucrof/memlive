@@ -580,7 +580,7 @@ fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
         w.stacks.iter().map(|(id, t)| (*id, t.alloc_count, t.alloc_bytes, t.live_count, t.live_bytes)).collect();
     // The allocation at exactly 10 ms was before the window: it starts after.
     assert_eq!(got, [(1, 1, 20, 0, 0), (2, 3, 95, 2, 65)]);
-    let profile = mv_format::export::pprof_window_profile(player.model().heap(), &w);
+    let profile = mv_format::export::pprof_window_profile(player.model().heap(), &w, w.from_ns);
     let text = String::from_utf8_lossy(&profile);
     assert!(text.contains("alloc_space") && text.contains("inuse_space") && text.contains("make_b"));
     // The same window as JSON lines: the stacks first, then its events.

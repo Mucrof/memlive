@@ -315,6 +315,10 @@ fn export(
         ExportFormat::Jsonl => "jsonl",
     };
     let out = output.unwrap_or_else(|| file.with_extension(ext));
+    // The recording's times count from the machine's boot; pprof wants
+    // the Unix time.
+    let boot = boot_time_ns(player.reader().header());
+    let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
     let no_heap = "this recording has no allocations (traced with eBPF as root, or by `mviewer run`)";
     let bytes = match (format, window) {
         (ExportFormat::Pprof, None) => {
@@ -322,14 +326,14 @@ fn export(
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            mv_format::export::pprof(player.model(), t)?
+            mv_format::export::pprof(player.model(), unix_ns(t))?
         }
         (ExportFormat::Pprof, Some((from, to))) => {
             let w = mv_format::export::window(&mut player, from, to)?;
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            mv_format::export::pprof_window(player.model().heap(), &w)?
+            mv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;

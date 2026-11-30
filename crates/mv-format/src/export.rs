@@ -151,8 +151,10 @@ fn profile(
     out
 }
 
-/// The live heap of `model` as an uncompressed pprof profile.
-pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
+/// The live heap of `model` as an uncompressed pprof profile, taken at
+/// `unix_ns`, in nanoseconds since the Unix epoch as pprof wants it (the
+/// recording's own times count from the machine's boot).
+pub fn pprof_profile(model: &Model, unix_ns: u64) -> Vec<u8> {
     let heap = model.heap();
     let mut stacks: Vec<(StackId, Vec<u64>)> = heap
         .sites()
@@ -161,7 +163,7 @@ pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
         .map(|(id, t)| (*id, vec![t.live_count, t.live_bytes]))
         .collect();
     stacks.sort_by_key(|(id, _)| *id);
-    profile(heap, &[("inuse_objects", "count"), ("inuse_space", "bytes")], &stacks, time_ns, 0)
+    profile(heap, &[("inuse_objects", "count"), ("inuse_space", "bytes")], &stacks, unix_ns, 0)
 }
 
 /// What a call stack allocated in a window of time (see [`window`]).
@@ -218,18 +220,20 @@ pub fn window(player: &mut Player, from: u64, to: u64) -> Result<Window> {
 
 /// A window as an uncompressed pprof profile with four sample types, as Go
 /// heap profiles have them: blocks and bytes allocated in the window, and
-/// those of them still live at its end. Names come from `heap`.
-pub fn pprof_window_profile(heap: &Heap, w: &Window) -> Vec<u8> {
+/// those of them still live at its end. Names come from `heap`. The window
+/// starts at `start_unix_ns`, its start in nanoseconds since the Unix
+/// epoch.
+pub fn pprof_window_profile(heap: &Heap, w: &Window, start_unix_ns: u64) -> Vec<u8> {
     let samples: Vec<(StackId, Vec<u64>)> =
         w.stacks.iter().map(|(id, t)| (*id, vec![t.alloc_count, t.alloc_bytes, t.live_count, t.live_bytes])).collect();
     let types =
         [("alloc_objects", "count"), ("alloc_space", "bytes"), ("inuse_objects", "count"), ("inuse_space", "bytes")];
-    profile(heap, &types, &samples, w.from_ns, w.to_ns - w.from_ns)
+    profile(heap, &types, &samples, start_unix_ns, w.to_ns - w.from_ns)
 }
 
 /// A window as a gzipped pprof profile.
-pub fn pprof_window(heap: &Heap, w: &Window) -> Result<Vec<u8>> {
-    gzip(&pprof_window_profile(heap, w))
+pub fn pprof_window(heap: &Heap, w: &Window, start_unix_ns: u64) -> Result<Vec<u8>> {
+    gzip(&pprof_window_profile(heap, w, start_unix_ns))
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -238,9 +242,10 @@ fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     gz.finish().context("compressing the profile")
 }
 
-/// The live heap as a gzipped pprof profile, as pprof tools expect it.
-pub fn pprof(model: &Model, time_ns: u64) -> Result<Vec<u8>> {
-    gzip(&pprof_profile(model, time_ns))
+/// The live heap as a gzipped pprof profile, as pprof tools expect it,
+/// taken at `unix_ns` (see [`pprof_profile`]).
+pub fn pprof(model: &Model, unix_ns: u64) -> Result<Vec<u8>> {
+    gzip(&pprof_profile(model, unix_ns))
 }
 
 // ----- JSON lines ----------------------------------------------------------------
