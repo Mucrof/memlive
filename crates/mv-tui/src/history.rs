@@ -96,7 +96,7 @@ impl Watch {
 
     /// Whether `event` touches the watched range.
     pub fn touches(&self, event: &Event) -> bool {
-        event.body.range().is_some_and(|(s, e)| s < self.addr + self.len && e > self.addr)
+        event.body.ranges().iter().any(|&(s, e)| s < self.addr + self.len && e > self.addr)
     }
 
     /// Re-reads the cell after `event`; returns true if it changed.

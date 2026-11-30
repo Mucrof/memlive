@@ -13,6 +13,7 @@ pub mod memory;
 pub mod model;
 pub mod pages;
 pub mod reconcile;
+pub mod sequencer;
 pub mod units;
 pub mod vma;
 

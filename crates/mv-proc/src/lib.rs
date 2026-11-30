@@ -14,6 +14,7 @@ pub mod pagemap;
 pub mod parse;
 pub mod poller;
 pub mod residency;
+pub mod sequencer;
 pub mod target;
 
 pub use memory::ProcessMemory;

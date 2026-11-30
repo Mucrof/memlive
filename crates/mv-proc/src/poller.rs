@@ -18,7 +18,7 @@ use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mv_core::reconcile::{diff_threads, diff_vmas};
+use mv_core::reconcile::diff_threads;
 use mv_core::{Body, Counters, Event, ExitInfo, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
@@ -46,6 +46,10 @@ pub struct PollConfig {
     pub smaps_interval: Option<Duration>,
     /// Where to publish each new mapping list for the residency scanner.
     pub publish_maps: Option<Arc<SharedMaps>>,
+    /// Send every snapshot, also when it did not change. While eBPF traces
+    /// the address space, an unchanged snapshot still checks that the
+    /// events did not miss anything.
+    pub always_sync: bool,
 }
 
 impl Default for PollConfig {
@@ -54,6 +58,7 @@ impl Default for PollConfig {
             interval: Duration::from_millis(100),
             smaps_interval: Some(Duration::from_secs(2)),
             publish_maps: None,
+            always_sync: false,
         }
     }
 }
@@ -207,9 +212,16 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     let mut warning = None;
     match target::read_maps(pid) {
         Ok(MapsRead::Live(vmas)) => {
-            events.extend(diff_vmas(&st.vmas, &vmas).into_iter().map(ev));
-            if let Some(shared) = &cfg.publish_maps {
-                shared.publish(&vmas);
+            // The snapshot goes out whole; the reconciler, which knows the
+            // model, turns it into corrections (mv_core::reconcile). It is
+            // stamped when reading finished and says when reading started,
+            // because changes in between may or may not be in it.
+            if cfg.always_sync || vmas != st.vmas {
+                if let Some(shared) = &cfg.publish_maps {
+                    shared.publish(&vmas);
+                }
+                let read = monotonic_ns();
+                events.push(Event::new(read, Source::ProcPoll, Body::VmaSync { vmas: vmas.clone(), started_ns: ts }));
             }
             st.vmas = vmas;
             st.warned = false;

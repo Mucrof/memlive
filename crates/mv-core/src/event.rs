@@ -1,12 +1,19 @@
-//! The event schema shared by every collector, the model and (later) the
-//! recorder. It grows as mviewer learns to collect more.
+//! The event schema shared by every collector, the model and the recorder.
+//! It grows as mviewer learns to collect more.
+//!
+//! Timestamps follow the effect-timestamp rule: an event that removes something
+//! is stamped at the moment just before the removal took effect (the entry of
+//! `munmap`), an event that creates something just after (the return of
+//! `mmap`). Memory can only be reused once it has been released, so the reuse
+//! is always stamped later than the release, whatever threads and CPUs were
+//! involved.
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::pages::PageRun;
-use crate::vma::Vma;
+use crate::vma::{Perms, Vma};
 
 /// One observation about the target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,6 +36,12 @@ pub enum Source {
     PageScan,
     /// The launcher, for process start and exit.
     Launcher,
+    /// Kernel tracepoints through eBPF: system calls that change the address
+    /// space, and thread lifecycle.
+    Ebpf,
+    /// A correction computed by comparing a /proc snapshot with the model
+    /// (see `reconcile`).
+    Reconcile,
 }
 
 /// Process-wide memory counters from `/proc/<pid>/status`.
@@ -110,6 +123,78 @@ pub enum Body {
     Mark {
         label: Arc<str>,
     },
+    /// `mprotect`: the pages of `[start, start + len)` now have these access
+    /// permissions. Only read, write and execute change; whether a mapping
+    /// is shared is fixed when it is created.
+    Protect {
+        start: u64,
+        len: u64,
+        perms: Perms,
+    },
+    /// `mremap`: the mapping at `[old_start, old_start + old_len)` now lies
+    /// at `[new_start, new_start + new_len)`, which may be the same place,
+    /// grown or shrunk. The event is stamped when the call returned (the
+    /// creation of the new range); `begin_ns` is when it was entered, the
+    /// moment the old range started to be released.
+    Remap {
+        old_start: u64,
+        old_len: u64,
+        new_start: u64,
+        new_len: u64,
+        begin_ns: u64,
+    },
+    /// `madvise(MADV_DONTNEED)` and similar: the pages of the range were
+    /// discarded and are no longer in RAM, although the range stays mapped.
+    Discard {
+        start: u64,
+        len: u64,
+    },
+    /// The stack given to a new thread, from `clone3` (exact) or `clone`
+    /// (only the top is known; `start` is then 0). `tls` is the thread
+    /// pointer, which glibc places at the top of the same mapping.
+    ThreadStack {
+        tid: u32,
+        start: u64,
+        end: u64,
+        tls: u64,
+    },
+    /// The user-space stack pointer of a thread, sampled when the thread
+    /// was switched off its CPU.
+    StackPointer {
+        tid: u32,
+        sp: u64,
+    },
+    /// Resident memory of the process by kind, from the kernel's own
+    /// counters (the `rss_stat` tracepoint), in bytes.
+    Rss {
+        file: u64,
+        anon: u64,
+        swap: u64,
+        shmem: u64,
+    },
+    /// A collector lost `count` events (an overflowing buffer). The model
+    /// may be wrong until periodic reconciliation corrects it.
+    Lost {
+        count: u64,
+    },
+    /// A complete `/proc/<pid>/maps` snapshot, read between `started_ns` and
+    /// the event's timestamp. It is not applied as such: it is compared with
+    /// the model and turned into the corrections needed to make the two
+    /// agree (see `reconcile::reconcile`). Recordings contain those
+    /// corrections, never the snapshot.
+    VmaSync {
+        vmas: Vec<Vma>,
+        started_ns: u64,
+    },
+    /// The model was compared with a /proc snapshot and corrected; the
+    /// corrections precede this event. `drift_bytes` counts the bytes whose
+    /// mapping or permissions were wrong while the address space was being
+    /// traced, which should not happen (names filled in later and growth of
+    /// the main stack, which the kernel does without a system call, do not
+    /// count).
+    Synced {
+        drift_bytes: u64,
+    },
 }
 
 impl Body {
@@ -120,8 +205,40 @@ impl Body {
             Body::Map(v) => Some((v.start, v.end)),
             Body::Unmap { start, len } => Some((*start, start.saturating_add(*len))),
             Body::PageRuns { start, end, .. } => Some((*start, *end)),
+            Body::Protect { start, len, .. } | Body::Discard { start, len } => {
+                Some((*start, start.saturating_add(*len)))
+            }
+            Body::Remap { old_start, old_len, new_start, new_len, .. } => Some((
+                (*old_start).min(*new_start),
+                old_start.saturating_add(*old_len).max(new_start.saturating_add(*new_len)),
+            )),
             _ => None,
         }
+    }
+}
+
+impl Body {
+    /// The address ranges this event changes, exactly: unlike
+    /// [`Body::range`], a moved mapping gives its old and its new place, not
+    /// everything in between.
+    pub fn ranges(&self) -> Vec<(u64, u64)> {
+        match self {
+            Body::Remap { old_start, old_len, new_start, new_len, .. } => {
+                vec![(*old_start, old_start.saturating_add(*old_len)), (*new_start, new_start.saturating_add(*new_len))]
+            }
+            other => other.range().into_iter().collect(),
+        }
+    }
+
+    /// Whether this event changes which mappings exist or their permissions.
+    pub fn changes_vmas(&self) -> bool {
+        matches!(self, Body::Map(_) | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. })
+    }
+
+    /// Whether this event removes something. On equal timestamps, removals
+    /// are ordered first.
+    pub fn is_removal(&self) -> bool {
+        matches!(self, Body::Unmap { .. } | Body::Discard { .. } | Body::ThreadExit { .. })
     }
 }
 

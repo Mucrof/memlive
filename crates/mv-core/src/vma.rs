@@ -159,6 +159,11 @@ impl Vma {
         Some(piece)
     }
 
+    /// `Some(self)` unless the range is empty.
+    pub fn into_nonempty(self) -> Option<Vma> {
+        (!self.is_empty()).then_some(self)
+    }
+
     /// Whether two snapshots describe the very same mapping. Used by the
     /// snapshot diff: anything that differs is reported as unmap + map.
     pub fn same_mapping(&self, other: &Vma) -> bool {

@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::event::Body;
+use std::collections::VecDeque;
+
+use crate::event::{Body, Event, Source};
+use crate::model::Model;
 use crate::vma::Vma;
 
 /// Diffs two snapshots of the mapping list, each sorted by start address.
@@ -147,5 +150,276 @@ mod tests {
         assert!(d.contains(&Body::ThreadStart { tid: 3, name: "io".into() }));
         assert!(d.contains(&Body::ThreadRename { tid: 1, name: "game".into() }));
         assert_eq!(d.len(), 3);
+    }
+}
+
+/// What it takes to make a model agree with a /proc snapshot.
+#[derive(Debug, Default)]
+pub struct Reconciliation {
+    /// Removals first, then creations, all meant to be applied at the
+    /// snapshot's time.
+    pub bodies: Vec<Body>,
+    /// See [`Body::Synced`].
+    pub drift_bytes: u64,
+}
+
+fn overlaps(skip: &[(u64, u64)], start: u64, end: u64) -> bool {
+    skip.iter().any(|&(s, e)| s < end && e > start)
+}
+
+/// The parts of `[start, end)` outside every range of `skip`.
+fn outside(skip: &[(u64, u64)], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut cut: Vec<(u64, u64)> = skip.iter().copied().filter(|&(s, e)| s < end && e > start).collect();
+    cut.sort_unstable();
+    let mut out = Vec::new();
+    let mut pos = start;
+    for (s, e) in cut {
+        if s > pos {
+            out.push((pos, s));
+        }
+        pos = pos.max(e);
+    }
+    if pos < end {
+        out.push((pos, end));
+    }
+    out
+}
+
+/// Whether the model has `want` over its whole range, possibly split into
+/// several mappings: same permissions and backing, no hole.
+fn consistent(model: &Model, want: &Vma) -> bool {
+    let mut pos = want.start;
+    for p in model.overlapping(want.start, want.end) {
+        let same = p.perms == want.perms && p.inode == want.inode && p.dev == want.dev && p.name == want.name;
+        if p.start > pos || !same {
+            return false;
+        }
+        pos = p.end;
+    }
+    pos >= want.end
+}
+
+/// Bytes of `want` the model has unmapped or mapped with other permissions.
+fn wrong_bytes(model: &Model, want: &Vma) -> u64 {
+    let right: u64 = model
+        .overlapping(want.start, want.end)
+        .filter(|p| p.perms == want.perms)
+        .map(|p| p.end.min(want.end) - p.start.max(want.start))
+        .sum();
+    want.len() - right
+}
+
+/// Compares the model with a snapshot of the mapping list (sorted by
+/// address) and returns the corrections. Ranges in `skip` changed while the
+/// snapshot was being read, so the snapshot may show them either before or
+/// after the change; they are left alone (only those exact ranges: the rest
+/// of a mapping they belong to is still compared), and the next snapshot
+/// covers them.
+///
+/// A mapping of the snapshot that the model has exactly is left alone, so
+/// reconciling an up-to-date model produces nothing. Anything else is
+/// re-reported as it appears in the snapshot. Applying that does not lose
+/// what is known about the pages when only names or boundaries differ
+/// (the kernel merges adjacent mappings that eBPF reported one by one), see
+/// `Model::apply`.
+pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconciliation {
+    let mut maps = Vec::new();
+    let mut unmaps = Vec::new();
+    let mut drift = 0u64;
+    let count_drift = model.is_traced() && model.syncs() > 0;
+    let counts = |v: &Vma| count_drift && v.name.as_deref() != Some("[stack]");
+    for v in snapshot {
+        if !overlaps(skip, v.start, v.end) {
+            let mut pieces = model.overlapping(v.start, v.end);
+            let exact = match (pieces.next(), pieces.next()) {
+                (Some(p), None) => p.same_mapping(v),
+                _ => false,
+            };
+            if !exact {
+                if counts(v) {
+                    drift += wrong_bytes(model, v);
+                }
+                maps.push(Body::Map(v.clone()));
+            }
+            continue;
+        }
+        // Partly changed during the read: compare the rest, piece by piece.
+        for (s, e) in outside(skip, v.start, v.end) {
+            let Some(part) = v.clipped(s, e) else { continue };
+            if !consistent(model, &part) {
+                if counts(v) {
+                    drift += wrong_bytes(model, &part);
+                }
+                maps.push(Body::Map(part));
+            }
+        }
+    }
+    // Whatever the model has that the snapshot does not.
+    let mut i = 0;
+    for p in model.vmas() {
+        while i < snapshot.len() && snapshot[i].end <= p.start {
+            i += 1;
+        }
+        let mut pos = p.start;
+        let mut j = i;
+        while pos < p.end {
+            let next = snapshot.get(j).filter(|s| s.start < p.end);
+            let gap_end = next.map_or(p.end, |s| s.start.max(pos));
+            for (s, e) in outside(skip, pos, gap_end) {
+                if count_drift && p.name.as_deref() != Some("[stack]") {
+                    drift += e - s;
+                }
+                unmaps.push(Body::Unmap { start: s, len: e - s });
+            }
+            match next {
+                Some(s) => {
+                    pos = pos.max(s.end);
+                    j += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    unmaps.extend(maps);
+    Reconciliation { bodies: unmaps, drift_bytes: drift }
+}
+
+/// How long changes are remembered for [`Reconciler`]'s skip list: longer
+/// than any snapshot takes to read.
+const RECENT_NS: u64 = 5_000_000_000;
+
+/// Turns /proc snapshots into corrections, in the stream of ordered events
+/// (it runs after the sequencer). It keeps its own copy of the address
+/// space, updated with every event that passes, so that it compares each
+/// snapshot with the model exactly as it was when the snapshot was taken.
+pub struct Reconciler {
+    shadow: Model,
+    /// Recent changes: (time, start, end).
+    recent: VecDeque<(u64, u64, u64)>,
+}
+
+impl Default for Reconciler {
+    fn default() -> Self {
+        Reconciler { shadow: Model::address_space_only(), recent: VecDeque::new() }
+    }
+}
+
+impl Reconciler {
+    pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
+        match event.body {
+            Body::VmaSync { vmas, started_ns } => {
+                let skip: Vec<(u64, u64)> =
+                    self.recent.iter().filter(|(t, _, _)| *t >= started_ns).map(|&(_, s, e)| (s, e)).collect();
+                let r = reconcile(&self.shadow, &vmas, &skip);
+                let at = |body| Event { ts_ns: event.ts_ns, tid: 0, src: Source::Reconcile, body };
+                for body in r.bodies {
+                    let e = at(body);
+                    self.shadow.apply(e.clone());
+                    out.push(e);
+                }
+                let done = at(Body::Synced { drift_bytes: r.drift_bytes });
+                self.shadow.apply(done.clone());
+                out.push(done);
+            }
+            ref body => {
+                if body.changes_vmas() {
+                    for (s, e) in body.ranges() {
+                        self.recent.push_back((event.ts_ns, s, e));
+                    }
+                    let horizon = event.ts_ns.saturating_sub(RECENT_NS);
+                    while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
+                        self.recent.pop_front();
+                    }
+                }
+                // The shadow only needs the address space and whether it is
+                // traced; residency and counters would only cost time.
+                let needed = !matches!(
+                    body,
+                    Body::PageRuns { .. }
+                        | Body::Usage(_)
+                        | Body::Counters(_)
+                        | Body::Rss { .. }
+                        | Body::StackPointer { .. }
+                );
+                if needed {
+                    self.shadow.apply(event.clone());
+                }
+                out.push(event);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use crate::pages::{PageFlags, PageRun};
+    use crate::vma::{Perms, classify};
+
+    fn anon(start: u64, end: u64, perms: &str) -> Vma {
+        let perms = Perms::parse(perms).unwrap();
+        Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) }
+    }
+
+    fn traced(ts: u64, body: Body) -> Event {
+        Event::new(ts, Source::Ebpf, body)
+    }
+
+    fn sync(ts: u64, started: u64, vmas: Vec<Vma>) -> Event {
+        Event::new(ts, Source::ProcPoll, Body::VmaSync { vmas, started_ns: started })
+    }
+
+    fn ranges(m: &Model) -> Vec<(u64, u64, String)> {
+        m.vmas().map(|v| (v.start, v.end, v.perms.to_string())).collect()
+    }
+
+    #[test]
+    fn an_up_to_date_model_needs_no_correction() {
+        let mut m = Model::default();
+        m.apply(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        let r = reconcile(&m, &[anon(0x1000, 0x3000, "rw-p")], &[]);
+        assert!(r.bodies.is_empty());
+    }
+
+    #[test]
+    fn merged_mappings_are_joined_without_losing_pages_or_counting_drift() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        rec.pass(sync(5, 4, vec![]), &mut out);
+        // Two adjacent mmaps, which the kernel merges into one mapping.
+        rec.pass(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
+        rec.pass(traced(11, Body::Map(anon(0x3000, 0x5000, "rw-p"))), &mut out);
+        let runs = vec![PageRun { start: 0x1000, end: 0x5000, flags: PageFlags(PageFlags::PRESENT) }];
+        rec.pass(Event::new(12, Source::PageScan, Body::PageRuns { start: 0x1000, end: 0x5000, runs }), &mut out);
+        rec.pass(sync(20, 19, vec![anon(0x1000, 0x5000, "rw-p")]), &mut out);
+        let mut model = Model::default();
+        out.into_iter().for_each(|e| model.apply(e));
+        assert_eq!(ranges(&model), vec![(0x1000, 0x5000, "rw-p".into())]);
+        assert_eq!(model.residency().counts(0x1000, 0x5000).present, 4, "pages kept");
+        assert_eq!((model.syncs(), model.drift_bytes()), (2, 0));
+    }
+
+    #[test]
+    fn missed_changes_are_corrected_and_counted_as_drift() {
+        let mut m = Model::default();
+        m.apply(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        m.apply(sync(11, 10, vec![anon(0x1000, 0x3000, "rw-p")]));
+        // eBPF missed an munmap of the first page and a new mapping.
+        m.apply(sync(20, 19, vec![anon(0x2000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "r--p")]));
+        assert_eq!(ranges(&m), vec![(0x2000, 0x3000, "rw-p".into()), (0x8000, 0x9000, "r--p".into())]);
+        assert_eq!(m.drift_bytes(), 0x2000, "one page wrongly mapped, one page missing");
+    }
+
+    #[test]
+    fn ranges_changed_during_the_read_are_left_for_the_next_snapshot() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        rec.pass(traced(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))), &mut out);
+        // The snapshot was read from 15 to 25; at 20 the mapping was
+        // unmapped, but the snapshot read that part before the change.
+        rec.pass(traced(20, Body::Unmap { start: 0x1000, len: 0x2000 }), &mut out);
+        out.clear();
+        rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
+        assert!(matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0 }, .. }]), "{out:?}");
     }
 }

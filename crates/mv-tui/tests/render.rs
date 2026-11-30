@@ -27,6 +27,7 @@ fn sample_app() -> App {
         cmdline: "./demo --level 3".into(),
         launched: true,
         residency: "PAGEMAP_SCAN".into(),
+        events: "polling /proc 10 Hz".into(),
     });
     app.truecolor = true;
     app.ingest(Message::Events(vec![

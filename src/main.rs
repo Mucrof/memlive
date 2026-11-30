@@ -104,6 +104,7 @@ impl PollArgs {
             interval: Duration::from_millis(1000 / self.hz as u64),
             smaps_interval: (!self.no_smaps).then(|| Duration::from_secs_f64(self.smaps_every)),
             publish_maps: None,
+            always_sync: false,
         })
     }
 }
@@ -115,6 +116,7 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
         cmdline: info.cmdline.clone(),
         launched,
         residency: String::new(),
+        events: String::new(),
     }
 }
 
@@ -159,9 +161,13 @@ fn give_to_sudo_user(path: &Path) {
 /// the user quits. `child` is the launched program in `run` mode.
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std::process::Child>) -> Result<()> {
     let mut cfg = poll.config()?;
-    // Collectors send into `tx`. With a recording, the recorder reads that
-    // channel, writes everything and forwards it to the interface's `rx`.
-    let (tx, collected) = mpsc::channel::<Message>();
+    // Collectors send into `tx`. The sequencer puts their events into one
+    // timestamp order and sends them on, into the recorder if there is one,
+    // which writes everything and forwards it to the interface's `rx`.
+    let (tx, unsorted) = mpsc::channel::<Message>();
+    let (sorted_tx, collected) = mpsc::channel::<Message>();
+    let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+    target.events = format!("polling /proc {} Hz", 1000 / cfg.interval.as_millis().max(1));
     let focus = Arc::new(Focus::default());
     let maps = Arc::new(SharedMaps::default());
     // Residency first: it opens pagemap now, so a permission problem is
@@ -217,6 +223,9 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     // recorder write its index and footer.
     drop(residency);
     drop(poller);
+    // With every collector gone, the sequencer releases what it holds and
+    // stops, which in turn lets the recorder finish.
+    let _ = sequencer.join();
     if let (Some(recorder), Some((path, kept))) = (recorder, record_path) {
         let stats = recorder.stats();
         let finished = recorder.finish();
@@ -249,6 +258,7 @@ fn replay(file: &Path) -> Result<()> {
         cmdline: h.target_cmdline.clone(),
         launched: h.launched,
         residency: format!("recorded with {}", h.residency),
+        events: "recorded".into(),
     };
     let mut app = App::new(target).replaying(Player::new(reader));
     if recovered {

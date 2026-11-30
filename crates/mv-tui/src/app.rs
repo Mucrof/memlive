@@ -37,6 +37,9 @@ pub struct TargetSummary {
     /// How page residency is collected (for example "PAGEMAP_SCAN"), or why
     /// it is not available.
     pub residency: String,
+    /// How changes to the address space and threads are followed: eBPF
+    /// tracing, or polling /proc (and why not eBPF).
+    pub events: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1088,10 +1091,7 @@ impl App {
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
                 Tab::Mappings => self.handle_mappings_key(key),
-                Tab::Threads => {
-                    let n = self.view().threads().len();
-                    self.threads_selected = list_nav(key, self.threads_selected, n, self.grid.rows_visible as usize);
-                }
+                Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
                 Tab::Help => {}
             },
@@ -1163,6 +1163,23 @@ impl App {
                 let n = self.view().vma_count();
                 self.mappings_selected = list_nav(key, self.mappings_selected, n, self.grid.rows_visible as usize);
             }
+        }
+    }
+
+    fn handle_threads_key(&mut self, key: KeyEvent) {
+        if key.code != KeyCode::Enter {
+            let n = self.view().threads().len();
+            self.threads_selected = list_nav(key, self.threads_selected, n, self.grid.rows_visible as usize);
+            return;
+        }
+        let Some(t) = self.view().threads().values().nth(self.threads_selected) else { return };
+        // Where the thread is in its stack right now, else its stack.
+        let main_stack = || self.view().vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| v.end - 1);
+        let stack_top =
+            t.stack.map(|(_, end)| end - 1).or_else(|| (t.tid == self.target.pid).then(main_stack).flatten());
+        match t.sp.or(stack_top) {
+            Some(addr) => self.jump_to(addr),
+            None => self.set_status("this thread's stack is not known (thread creation is traced only with eBPF)"),
         }
     }
 

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Body, Counters, Event, ExitInfo, VmaUsage};
+use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::pages::{PageRun, Residency};
-use crate::vma::Vma;
+use crate::vma::{Perms, Vma, VmaKind, classify};
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
 /// for the Events tab. Older entries are dropped; recording is the durable
@@ -16,6 +16,14 @@ pub const EVENT_LOG_CAPACITY: usize = 10_000;
 
 /// How many log entries a serialized model (a keyframe) keeps.
 pub const KEYFRAME_LOG: usize = 500;
+
+/// How long the model remembers a removal, to recognise a creation that
+/// arrives after it although it happened before it (see [`Model::apply`]).
+/// Events later than this are not expected: the sequencer holds events for
+/// a fraction of a second, and only something stalled for seconds arrives
+/// later than that.
+pub const TOMBSTONE_HORIZON_NS: u64 = 10_000_000_000;
+const MAX_TOMBSTONES: usize = 4096;
 
 mod trimmed_log {
     use std::collections::VecDeque;
@@ -41,6 +49,48 @@ pub struct ThreadInfo {
     pub tid: u32,
     pub name: Arc<str>,
     pub first_seen_ns: u64,
+    /// The thread's stack, `[start, end)`, when its creation was traced.
+    pub stack: Option<(u64, u64)>,
+    /// Latest sampled user-space stack pointer.
+    pub sp: Option<u64>,
+    /// Lowest stack pointer sampled so far: the stack grows down, so this is
+    /// the deepest the thread has been seen to use its stack.
+    pub sp_lowest: Option<u64>,
+}
+
+impl ThreadInfo {
+    fn new(tid: u32, name: Arc<str>, ts_ns: u64) -> ThreadInfo {
+        ThreadInfo { tid, name, first_seen_ns: ts_ns, stack: None, sp: None, sp_lowest: None }
+    }
+}
+
+/// A thread stack, known from the `clone3` call that created the thread.
+/// glibc keeps the stacks of exited threads in a cache and gives them to new
+/// threads, so a stack outlives its thread: the record stays, with no owner,
+/// until the memory is unmapped or another thread receives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStack {
+    pub start: u64,
+    pub end: u64,
+    /// The thread pointer. glibc puts the thread descriptor and the static
+    /// TLS block between the stack and the end of the mapping.
+    pub tls: u64,
+    /// The thread using it, or `None` for a cached stack.
+    pub owner: Option<u32>,
+    /// The thread that used it last.
+    pub last_owner: u32,
+    /// False when the thread existed before tracing started: its stack is
+    /// then taken to be the mapping its stack pointer was seen in, which
+    /// also holds the guard page and the thread descriptor.
+    pub exact: bool,
+}
+
+/// A removal the model applied: `[start, end)` was released at `ts_ns`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Tombstone {
+    start: u64,
+    end: u64,
+    ts_ns: u64,
 }
 
 /// The model serializes completely, so that recordings can store it as a
@@ -52,8 +102,26 @@ pub struct Model {
     vmas: BTreeMap<u64, Vma>,
     usage: HashMap<u64, VmaUsage>,
     /// When each mapping (keyed by start) first appeared. A residency scan
-    /// that started earlier must not be applied to it.
+    /// that started earlier must not be applied to it, and a removal that
+    /// happened earlier must not remove it.
     born: HashMap<u64, u64>,
+    /// Recent removals, oldest first, for guarded apply.
+    tombstones: VecDeque<Tombstone>,
+    /// The latest time among `tombstones`. In timestamp order a creation is
+    /// never older than it, and the tombstones need not be searched.
+    newest_removal_ns: u64,
+    /// Thread stacks by start address.
+    stacks: BTreeMap<u64, ThreadStack>,
+    /// Events lost by collectors so far.
+    lost: u64,
+    /// Whether any event came from eBPF, which makes the address space
+    /// event-driven rather than polled.
+    traced: bool,
+    /// Comparisons with /proc snapshots so far, and what they found wrong.
+    syncs: u64,
+    drift_bytes: u64,
+    /// Only the address space is wanted (see [`Model::address_space_only`]).
+    lean: bool,
     residency: Residency,
     /// Time of the most recent residency scan.
     last_scan_ns: Option<u64>,
@@ -69,21 +137,66 @@ pub struct Model {
 }
 
 impl Model {
+    /// A model that follows only which mappings exist: it keeps no page
+    /// residency and no event log, which makes applying an event about
+    /// twice as fast. The reconciler uses one.
+    pub fn address_space_only() -> Model {
+        Model { lean: true, ..Model::default() }
+    }
+
+    /// Applies one event.
+    ///
+    /// Events arrive in timestamp order, except for the rare one that was
+    /// delivered too late to be sorted in. Applying such an event naively
+    /// could undo something newer: a late `munmap` would delete the mapping
+    /// another thread created at the same address after it. So every
+    /// mapping remembers when it was created, and every removal is
+    /// remembered for a while ("guarded apply"):
+    ///
+    /// - a removal stamped `R` removes only what was created at or before
+    ///   `R`;
+    /// - a creation stamped `C` does not replace what was created after `C`,
+    ///   and does not fill a range that was released after `C`, because the
+    ///   creation is then already undone.
+    ///
+    /// In timestamp order these rules never change anything, so replaying a
+    /// recording gives exactly the state that was shown live.
     pub fn apply(&mut self, event: Event) {
-        self.last_ts_ns = self.last_ts_ns.max(event.ts_ns);
+        let ts = event.ts_ns;
+        self.last_ts_ns = self.last_ts_ns.max(ts);
         self.generation += 1;
         self.applied += 1;
+        if event.src == Source::Ebpf {
+            self.traced = true;
+        }
         let keep_in_log = match &event.body {
             Body::Map(vma) => {
-                self.insert(vma.clone(), event.ts_ns);
+                // A traced mmap creates new memory even where something was
+                // mapped (MAP_FIXED); a snapshot describes memory that exists.
+                self.map(vma.clone(), ts, event.src != Source::Ebpf);
                 true
             }
             Body::Unmap { start, len } => {
-                self.remove_range(*start, start.saturating_add(*len));
+                self.unmap(*start, start.saturating_add(*len), ts);
+                true
+            }
+            Body::Protect { start, len, perms } => {
+                self.protect(*start, start.saturating_add(*len), *perms, ts);
+                true
+            }
+            Body::Remap { old_start, old_len, new_start, new_len, begin_ns } => {
+                self.remap(*old_start, *old_len, *new_start, *new_len, *begin_ns, ts);
+                true
+            }
+            Body::Discard { start, len } => {
+                let end = start.saturating_add(*len);
+                for (s, e) in self.pieces_born_by(*start, end, ts) {
+                    self.residency.apply_scan(s, e, &[]);
+                }
                 true
             }
             Body::PageRuns { start, end, runs } => {
-                self.apply_scan(event.ts_ns, *start, *end, runs);
+                self.apply_scan(ts, *start, *end, runs);
                 false
             }
             Body::Usage(sample) => {
@@ -94,12 +207,31 @@ impl Model {
                 self.counters = *c;
                 false
             }
+            Body::Rss { file, anon, swap, shmem } => {
+                let c = &mut self.counters;
+                (c.rss_file, c.rss_anon, c.swap, c.rss_shmem) = (*file, *anon, *swap, *shmem);
+                c.rss = file + anon + shmem;
+                c.rss_peak = c.rss_peak.max(c.rss);
+                false
+            }
             Body::ThreadStart { tid, name } => {
-                self.threads.insert(*tid, ThreadInfo { tid: *tid, name: name.clone(), first_seen_ns: event.ts_ns });
+                // Several sources report the same thread (eBPF when it is
+                // created, the task list when it is next polled): keep what
+                // is known about it.
+                match self.threads.get_mut(tid) {
+                    Some(t) => t.name = name.clone(),
+                    None => {
+                        self.threads.insert(*tid, ThreadInfo::new(*tid, name.clone(), ts));
+                    }
+                }
                 true
             }
             Body::ThreadExit { tid } => {
-                self.threads.remove(tid);
+                if self.threads.remove(tid).is_some() {
+                    for st in self.stacks.values_mut().filter(|st| st.owner == Some(*tid)) {
+                        st.owner = None;
+                    }
+                }
                 true
             }
             Body::ThreadRename { tid, name } => {
@@ -108,13 +240,45 @@ impl Model {
                 }
                 true
             }
+            Body::ThreadStack { tid, start, end, tls } => {
+                self.thread_stack(*tid, *start, *end, *tls, ts);
+                true
+            }
+            Body::StackPointer { tid, sp } => {
+                let Some(t) = self.threads.get_mut(tid) else { return };
+                t.sp = Some(*sp);
+                t.sp_lowest = Some(t.sp_lowest.map_or(*sp, |l| l.min(*sp)));
+                if t.stack.is_none() {
+                    self.infer_stack(*tid, *sp);
+                }
+                false
+            }
+            Body::Lost { count } => {
+                self.lost += count;
+                true
+            }
+            Body::VmaSync { vmas, .. } => {
+                // Normally converted by the reconciler before it gets here;
+                // a model fed directly by a poller converts it itself.
+                let r = crate::reconcile::reconcile(self, vmas, &[]);
+                for body in r.bodies {
+                    self.apply(Event { ts_ns: ts, tid: 0, src: Source::Reconcile, body });
+                }
+                self.apply(Event::new(ts, Source::Reconcile, Body::Synced { drift_bytes: r.drift_bytes }));
+                false
+            }
+            Body::Synced { drift_bytes } => {
+                self.syncs += 1;
+                self.drift_bytes += drift_bytes;
+                false
+            }
             Body::Exit(info) => {
                 self.exited = Some(*info);
                 true
             }
             Body::Mark { .. } => true,
         };
-        if keep_in_log {
+        if keep_in_log && !self.lean {
             if self.log.len() == EVENT_LOG_CAPACITY {
                 self.log.pop_front();
             }
@@ -122,15 +286,223 @@ impl Model {
         }
     }
 
-    /// Inserts a mapping, replacing whatever overlapped it (MAP_FIXED semantics).
-    fn insert(&mut self, vma: Vma, ts_ns: u64) {
+    fn born_at(&self, start: u64) -> u64 {
+        self.born.get(&start).copied().unwrap_or(0)
+    }
+
+    /// The parts of `[start, end)` covered by mappings created at or before
+    /// `ts`: what a removal stamped `ts` may remove.
+    fn pieces_born_by(&self, start: u64, end: u64, ts: u64) -> Vec<(u64, u64)> {
+        self.overlapping(start, end)
+            .filter(|v| self.born_at(v.start) <= ts)
+            .map(|v| (v.start.max(start), v.end.min(end)))
+            .collect()
+    }
+
+    /// The parts of `[start, end)` a creation stamped `ts` may take: not
+    /// covered by a newer mapping, and not released after `ts`.
+    fn free_for_creation(&self, start: u64, end: u64, ts: u64) -> Vec<(u64, u64)> {
+        let mut blocked: Vec<(u64, u64)> = self
+            .overlapping(start, end)
+            .filter(|v| self.born_at(v.start) > ts)
+            .map(|v| (v.start, v.end))
+            .chain(
+                self.tombstones
+                    .iter()
+                    .take(if self.newest_removal_ns > ts { usize::MAX } else { 0 })
+                    .filter(|t| t.ts_ns > ts)
+                    .map(|t| (t.start, t.end)),
+            )
+            .filter(|&(s, e)| s < end && e > start)
+            .collect();
+        blocked.sort_unstable();
+        let mut free = Vec::new();
+        let mut pos = start;
+        for (s, e) in blocked {
+            if s > pos {
+                free.push((pos, s.min(end)));
+            }
+            pos = pos.max(e);
+            if pos >= end {
+                break;
+            }
+        }
+        if pos < end {
+            free.push((pos, end));
+        }
+        free
+    }
+
+    fn remember_removal(&mut self, start: u64, end: u64, ts_ns: u64) {
+        let horizon = self.last_ts_ns.saturating_sub(TOMBSTONE_HORIZON_NS);
+        while self.tombstones.front().is_some_and(|t| t.ts_ns < horizon) || self.tombstones.len() >= MAX_TOMBSTONES {
+            self.tombstones.pop_front();
+        }
+        self.tombstones.push_back(Tombstone { start, end, ts_ns });
+        self.newest_removal_ns = self.newest_removal_ns.max(ts_ns);
+    }
+
+    /// A mapping appeared at `ts` (guarded, see [`Model::apply`]). With
+    /// `describes_existing`, it may be memory the model already has, under
+    /// another name or split differently.
+    fn map(&mut self, vma: Vma, ts: u64, describes_existing: bool) {
         if vma.is_empty() {
             return;
         }
-        self.remove_range(vma.start, vma.end);
-        self.mapped_bytes += vma.len();
-        self.born.insert(vma.start, ts_ns);
-        self.vmas.insert(vma.start, vma);
+        // The same memory reported again: with more detail (eBPF sees an mmap
+        // of a file descriptor, the next /proc snapshot names the file), or
+        // as one mapping where the model has several adjacent pieces with
+        // the same permissions (the kernel merged them). Nothing moved, so
+        // what is known about the pages stays.
+        if describes_existing && self.free_for_creation(vma.start, vma.end, ts) == [(vma.start, vma.end)] {
+            let pieces: Vec<(u64, u64, Perms, VmaKind)> =
+                self.overlapping(vma.start, vma.end).map(|v| (v.start, v.end, v.perms, v.kind)).collect();
+            let contiguous = pieces.first().is_some_and(|p| p.0 == vma.start)
+                && pieces.last().is_some_and(|p| p.1 == vma.end)
+                && pieces.windows(2).all(|w| w[0].1 == w[1].0);
+            if contiguous && pieces.iter().all(|p| p.2 == vma.perms) {
+                let stack = pieces.iter().any(|p| p.3 == VmaKind::Stack);
+                for &(start, ..) in &pieces {
+                    self.vmas.remove(&start);
+                    self.born.remove(&start);
+                    self.usage.remove(&start);
+                }
+                let kind = if stack && vma.kind == VmaKind::Anon { VmaKind::Stack } else { vma.kind };
+                // The report proves the mapping existed at `ts`, so a removal
+                // stamped earlier that arrives later must leave it alone.
+                self.born.insert(vma.start, ts);
+                self.vmas.insert(vma.start, Vma { kind, ..vma });
+                return;
+            }
+        }
+        for (s, e) in self.free_for_creation(vma.start, vma.end, ts) {
+            let Some(piece) = vma.clipped(s, e) else { continue };
+            self.remove_range(s, e);
+            self.mapped_bytes += piece.len();
+            self.born.insert(piece.start, ts);
+            self.vmas.insert(piece.start, piece);
+        }
+        self.label_stacks(vma.start, vma.end);
+    }
+
+    /// `[start, end)` was unmapped at `ts` (guarded).
+    fn unmap(&mut self, start: u64, end: u64, ts: u64) {
+        if start >= end {
+            return;
+        }
+        for (s, e) in self.pieces_born_by(start, end, ts) {
+            self.remove_range(s, e);
+        }
+        self.remember_removal(start, end, ts);
+        // Stacks whose memory is gone are no longer stacks.
+        self.stacks.retain(|_, st| st.end <= start || st.start >= end);
+    }
+
+    fn protect(&mut self, start: u64, end: u64, perms: Perms, ts: u64) {
+        for (s, e) in self.pieces_born_by(start, end, ts) {
+            let Some(v) = self.vma_at(s).cloned() else { continue };
+            let born = self.born_at(v.start);
+            let Some(mut piece) = v.clipped(s, e) else { continue };
+            piece.perms = Perms { shared: v.perms.shared, ..perms };
+            piece.kind = classify(piece.perms, piece.inode, piece.name.as_deref());
+            if v.kind == VmaKind::Stack && piece.kind == VmaKind::Anon {
+                piece.kind = VmaKind::Stack;
+            }
+            // Splitting keeps the residency of the pages: they did not move.
+            self.split_at(s);
+            self.split_at(e);
+            if let Some(slot) = self.vmas.get_mut(&s) {
+                *slot = piece;
+            }
+            self.born.insert(s, born);
+        }
+    }
+
+    /// Splits the mapping containing `addr` in two at `addr`, keeping its
+    /// pages, birth time and attributes.
+    fn split_at(&mut self, addr: u64) {
+        let Some(v) = self.vma_at(addr).cloned() else { return };
+        if v.start == addr {
+            return;
+        }
+        let born = self.born_at(v.start);
+        let (Some(low), Some(high)) = (v.clipped(v.start, addr), v.clipped(addr, v.end)) else { return };
+        self.usage.remove(&v.start);
+        self.vmas.insert(low.start, low);
+        self.born.insert(high.start, born);
+        self.vmas.insert(high.start, high);
+    }
+
+    fn remap(&mut self, old_start: u64, old_len: u64, new_start: u64, new_len: u64, begin: u64, ts: u64) {
+        let old_end = old_start.saturating_add(old_len);
+        let new_end = new_start.saturating_add(new_len);
+        let template = self.vma_at(old_start).filter(|_| self.born_at(old_start) <= begin).cloned();
+        if new_start == old_start {
+            // Resized in place: the pages that stay keep their state.
+            if new_end < old_end {
+                self.unmap(new_end, old_end, begin);
+            } else if let Some(t) = template
+                && let Some(grown) = (Vma { start: old_end, end: new_end, ..t.clone() }).into_nonempty()
+            {
+                let offset = t.offset + (old_end - t.start);
+                self.map(Vma { offset, ..grown }, ts, false);
+            }
+            return;
+        }
+        // Moved. The pages moved with it, but which ones were resident is
+        // not carried over: the next scan finds out.
+        self.unmap(old_start, old_end, begin);
+        if let Some(t) = template {
+            let offset = t.offset + (old_start - t.start);
+            self.map(Vma { start: new_start, end: new_end, offset, ..t }, ts, false);
+        }
+    }
+
+    fn thread_stack(&mut self, tid: u32, start: u64, end: u64, tls: u64, ts: u64) {
+        // `clone` gives only the top of the stack: the stack is then the
+        // mapping that contains it.
+        let start = if start == 0 { self.vma_at(end.saturating_sub(1)).map_or(end, |v| v.start) } else { start };
+        if start >= end {
+            return;
+        }
+        // A new thread receiving a cached stack replaces the old record.
+        self.stacks.retain(|_, st| st.end <= start || st.start >= end);
+        self.stacks.insert(start, ThreadStack { start, end, tls, owner: Some(tid), last_owner: tid, exact: true });
+        let t = self.threads.entry(tid).or_insert_with(|| ThreadInfo::new(tid, "?".into(), ts));
+        t.stack = Some((start, end));
+        self.label_stacks(start, end);
+    }
+
+    /// A thread created before tracing started: no `clone3` told where its
+    /// stack is, but its stack pointer is in it.
+    fn infer_stack(&mut self, tid: u32, sp: u64) {
+        let Some(v) = self.vma_at(sp) else { return };
+        if v.name.is_some() || v.is_file_backed() || self.stack_at(sp).is_some() {
+            // The main thread's [stack], or not a thread stack at all.
+            return;
+        }
+        let (start, end) = (v.start, v.end);
+        self.stacks.insert(start, ThreadStack { start, end, tls: 0, owner: Some(tid), last_owner: tid, exact: false });
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.stack = Some((start, end));
+        }
+        self.label_stacks(start, end);
+    }
+
+    /// Marks anonymous mappings that hold a thread stack as stacks.
+    fn label_stacks(&mut self, start: u64, end: u64) {
+        let stacks: Vec<(u64, u64)> =
+            self.stacks.range(..end).map(|(_, st)| (st.start, st.end)).filter(|&(s, e)| s < end && e > start).collect();
+        for (s, e) in stacks {
+            let keys: Vec<u64> = self.overlapping(s, e).map(|v| v.start).collect();
+            for k in keys {
+                if let Some(v) = self.vmas.get_mut(&k)
+                    && v.kind == VmaKind::Anon
+                {
+                    v.kind = VmaKind::Stack;
+                }
+            }
+        }
     }
 
     /// Applies a residency scan of `[start, end)` taken at `ts_ns`, but only
@@ -152,7 +524,8 @@ impl Model {
         }
     }
 
-    /// Unmaps `[start, end)`, splitting mappings that straddle the boundaries.
+    /// Unmaps `[start, end)` unconditionally, splitting mappings that
+    /// straddle the boundaries.
     fn remove_range(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
@@ -169,7 +542,9 @@ impl Model {
                 self.vmas.insert(piece.start, piece);
             }
         }
-        self.residency.clear(start, end);
+        if !self.lean {
+            self.residency.clear(start, end);
+        }
     }
 
     /// All mappings in address order.
@@ -230,6 +605,43 @@ impl Model {
 
     pub fn threads(&self) -> &BTreeMap<u32, ThreadInfo> {
         &self.threads
+    }
+
+    /// The thread stack containing `addr`, if it is one.
+    pub fn stack_at(&self, addr: u64) -> Option<&ThreadStack> {
+        self.stacks.range(..=addr).next_back().map(|(_, st)| st).filter(|st| addr < st.end)
+    }
+
+    /// The thread stack that lies in the mapping containing `addr`, also for
+    /// an address in the thread descriptor above the stack itself.
+    pub fn stack_in_mapping_of(&self, addr: u64) -> Option<&ThreadStack> {
+        let v = self.vma_at(addr)?;
+        self.stacks.range(v.start..v.end).next().map(|(_, st)| st)
+    }
+
+    pub fn stacks(&self) -> impl Iterator<Item = &ThreadStack> {
+        self.stacks.values()
+    }
+
+    /// Events lost by collectors so far.
+    pub fn lost_events(&self) -> u64 {
+        self.lost
+    }
+
+    /// Whether the address space is followed through eBPF events.
+    pub fn is_traced(&self) -> bool {
+        self.traced
+    }
+
+    /// How many times the model was compared with a /proc snapshot.
+    pub fn syncs(&self) -> u64 {
+        self.syncs
+    }
+
+    /// Bytes found wrong by those comparisons while tracing (see
+    /// [`Body::Synced`]).
+    pub fn drift_bytes(&self) -> u64 {
+        self.drift_bytes
     }
 
     pub fn counters(&self) -> &Counters {
@@ -372,5 +784,178 @@ mod tests {
         m.apply(ev(Body::Exit(ExitInfo { code: Some(3), signal: None })));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
+    }
+
+    fn anon(start: u64, end: u64, perms: &str) -> Vma {
+        let perms = Perms::parse(perms).unwrap();
+        Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) }
+    }
+
+    fn at(ts: u64, body: Body) -> Event {
+        Event::new(ts, Source::Ebpf, body)
+    }
+
+    fn ranges(m: &Model) -> Vec<(u64, u64, String)> {
+        m.vmas().map(|v| (v.start, v.end, v.perms.to_string())).collect()
+    }
+
+    #[test]
+    fn a_late_unmap_does_not_remove_a_newer_mapping() {
+        // Thread 1 unmaps A at t=20; thread 2 then maps B at the same place
+        // at t=30, but thread 1's event is delivered last.
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
+        m.apply(at(30, Body::Map(anon(0x1000, 0x5000, "r--p"))));
+        m.apply(at(20, Body::Unmap { start: 0x1000, len: 0x4000 }));
+        assert_eq!(ranges(&m), vec![(0x1000, 0x5000, "r--p".into())]);
+    }
+
+    #[test]
+    fn a_late_creation_does_not_resurrect_a_released_range() {
+        // Mapped at 10, unmapped at 20; the map is delivered after the unmap.
+        let mut m = Model::default();
+        m.apply(at(20, Body::Unmap { start: 0x1000, len: 0x4000 }));
+        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
+        assert!(ranges(&m).is_empty());
+        // Partly released: only the rest appears.
+        m.apply(at(30, Body::Unmap { start: 0x8000, len: 0x1000 }));
+        m.apply(at(25, Body::Map(anon(0x6000, 0xa000, "rw-p"))));
+        assert_eq!(ranges(&m), vec![(0x6000, 0x8000, "rw-p".into()), (0x9000, 0xa000, "rw-p".into())]);
+    }
+
+    /// Ordering robustness: the same history delivered in order and shuffled
+    /// within a window converges to the same state.
+    #[test]
+    fn shuffled_delivery_converges_to_the_in_order_state() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..1000 {
+            let mut events = Vec::new();
+            for i in 0..60u64 {
+                let ts = 100 + i * 10;
+                let start = 0x10_0000 + rnd(16) * 0x1000;
+                let len = (1 + rnd(6)) * 0x1000;
+                let body = if rnd(3) == 0 {
+                    Body::Unmap { start, len }
+                } else {
+                    Body::Map(anon(start, start + len, if rnd(2) == 0 { "rw-p" } else { "r--p" }))
+                };
+                events.push(at(ts, body));
+            }
+            let mut in_order = Model::default();
+            events.iter().cloned().for_each(|e| in_order.apply(e));
+            // Swap events within a window of five, and deliver a few very late.
+            let mut shuffled = events.clone();
+            for i in 0..shuffled.len() {
+                let j = (i + rnd(5) as usize).min(shuffled.len() - 1);
+                shuffled.swap(i, j);
+            }
+            for _ in 0..3 {
+                let i = rnd(shuffled.len() as u64) as usize;
+                let late = shuffled.remove(i);
+                shuffled.push(late);
+            }
+            let mut model = Model::default();
+            shuffled.into_iter().for_each(|e| model.apply(e));
+            assert_eq!(ranges(&model), ranges(&in_order), "round {round}");
+            assert_eq!(model.mapped_bytes(), in_order.mapped_bytes());
+        }
+    }
+
+    #[test]
+    fn protect_splits_and_keeps_pages() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        let runs = vec![PageRun { start: 0x1000, end: 0x9000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x9000, runs }));
+        m.apply(at(12, Body::Protect { start: 0x3000, len: 0x2000, perms: Perms::parse("---p").unwrap() }));
+        assert_eq!(
+            ranges(&m),
+            vec![(0x1000, 0x3000, "rw-p".into()), (0x3000, 0x5000, "---p".into()), (0x5000, 0x9000, "rw-p".into())]
+        );
+        assert_eq!(m.vma_at(0x3000).unwrap().kind, VmaKind::Guard);
+        assert_eq!(m.residency().counts(0x1000, 0x9000).present, 8, "protecting moves no pages");
+        assert_eq!(m.mapped_bytes(), 0x8000);
+    }
+
+    #[test]
+    fn remap_moves_grows_and_shrinks() {
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
+        // Grown in place.
+        let grow = Body::Remap { old_start: 0x1000, old_len: 0x2000, new_start: 0x1000, new_len: 0x4000, begin_ns: 19 };
+        m.apply(at(20, grow));
+        assert_eq!(m.mapped_bytes(), 0x4000);
+        assert_eq!(m.overlapping(0x1000, 0x5000).map(|v| v.end).max(), Some(0x5000));
+        // Moved elsewhere.
+        let mv = Body::Remap { old_start: 0x1000, old_len: 0x4000, new_start: 0x20000, new_len: 0x4000, begin_ns: 29 };
+        m.apply(at(30, mv));
+        assert_eq!(ranges(&m), vec![(0x20000, 0x24000, "rw-p".into())]);
+        // Shrunk in place.
+        let shrink =
+            Body::Remap { old_start: 0x20000, old_len: 0x4000, new_start: 0x20000, new_len: 0x1000, begin_ns: 39 };
+        m.apply(at(40, shrink));
+        assert_eq!(ranges(&m), vec![(0x20000, 0x21000, "rw-p".into())]);
+    }
+
+    #[test]
+    fn thread_stacks_follow_their_owners_through_the_cache() {
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x10000, 0x20000, "rw-p"))));
+        m.apply(at(11, Body::ThreadStart { tid: 7, name: "worker".into() }));
+        m.apply(at(12, Body::ThreadStack { tid: 7, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
+        assert_eq!(m.vma_at(0x10000).unwrap().kind, VmaKind::Stack);
+        assert_eq!(m.stack_at(0x12000).and_then(|s| s.owner), Some(7));
+        assert_eq!(m.stack_in_mapping_of(0x1f900).map(|s| s.last_owner), Some(7), "the descriptor above the stack");
+        m.apply(at(13, Body::StackPointer { tid: 7, sp: 0x1e000 }));
+        m.apply(at(14, Body::StackPointer { tid: 7, sp: 0x1d000 }));
+        m.apply(at(15, Body::StackPointer { tid: 7, sp: 0x1e800 }));
+        assert_eq!(m.threads()[&7].sp_lowest, Some(0x1d000));
+        // The thread exits: glibc keeps the stack for the next thread.
+        m.apply(at(20, Body::ThreadExit { tid: 7 }));
+        assert_eq!(m.stack_at(0x12000).map(|s| (s.owner, s.last_owner)), Some((None, 7)));
+        m.apply(at(30, Body::ThreadStart { tid: 9, name: "worker".into() }));
+        m.apply(at(31, Body::ThreadStack { tid: 9, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
+        assert_eq!(m.stack_at(0x12000).and_then(|s| s.owner), Some(9));
+        // A /proc snapshot naming nothing new keeps the label.
+        m.apply(at(35, Body::Map(anon(0x10000, 0x20000, "rw-p"))));
+        assert_eq!(m.vma_at(0x10000).unwrap().kind, VmaKind::Stack);
+        // Unmapped: no longer a stack.
+        m.apply(at(40, Body::Unmap { start: 0x10000, len: 0x10000 }));
+        assert!(m.stack_at(0x12000).is_none());
+    }
+
+    #[test]
+    fn a_refreshed_mapping_keeps_its_pages() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(file_vma(0x1000, 0x3000, 0))));
+        let runs = vec![PageRun { start: 0x1000, end: 0x3000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x3000, runs }));
+        let mut named = file_vma(0x1000, 0x3000, 0);
+        named.name = Some("/lib/y.so".into());
+        m.apply(Event::new(12, Source::ProcPoll, Body::Map(named)));
+        assert_eq!(m.vma_at(0x1000).unwrap().display_name(), "/lib/y.so");
+        assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
+    }
+
+    #[test]
+    fn rss_and_discards_update_counters_and_pages() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x5000, "rw-p"))));
+        let runs = vec![PageRun { start: 0x1000, end: 0x5000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x5000, runs }));
+        m.apply(at(12, Body::Discard { start: 0x2000, len: 0x2000 }));
+        assert_eq!(m.residency().counts(0x1000, 0x5000).present, 2);
+        m.apply(at(13, Body::Rss { file: 3 << 20, anon: 5 << 20, swap: 0, shmem: 1 << 20 }));
+        assert_eq!(m.counters().rss, 9 << 20);
+        assert!(m.is_traced());
     }
 }

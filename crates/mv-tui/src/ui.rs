@@ -153,10 +153,35 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(app.view().threads().len().to_string()),
         Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
         Span::styled(
+            if app.target.events.is_empty() { String::new() } else { format!("  events: {}", app.target.events) },
+            dim(),
+        ),
+        // While tracing, bytes that comparing with /proc found wrong.
+        if app.view().is_traced() && app.view().syncs() > 0 {
+            let drift = app.view().drift_bytes();
+            let style = if drift == 0 { dim() } else { Style::new().fg(Color::Yellow) };
+            Span::styled(format!(" · drift {}", format_size_short(drift)), style)
+        } else {
+            Span::raw("")
+        },
+        Span::styled(
             if app.target.residency.is_empty() { String::new() } else { format!("  pages: {}", app.target.residency) },
             dim(),
         ),
     ]);
+    // Lost events make the map possibly wrong until the next /proc
+    // snapshot corrects it: say so where it is seen.
+    let lost = app.view().lost_events();
+    let line = if lost > 0 {
+        let mut spans = vec![Span::styled(
+            format!(" DEGRADED: {lost} events lost "),
+            Style::new().fg(Color::Black).bg(Color::Red).bold(),
+        )];
+        spans.extend(line.spans);
+        Line::from(spans)
+    } else {
+        line
+    };
     f.render_widget(Paragraph::new(line), line2);
 }
 
@@ -315,6 +340,9 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     let cursor = app.grid.cursor;
     // The watched cell, if it is drawn at the current granularity.
     let watched = app.watch.as_ref().map(|w| geom.cell_base(w.addr));
+    // Cells holding a thread's latest stack pointer.
+    let sp_cells: std::collections::HashSet<u64> =
+        app.view().threads().values().filter_map(|t| t.sp).map(|sp| geom.cell_base(sp)).collect();
     let borders = app.grid.borders;
     let truecolor = app.truecolor;
     let top = app.grid.top_line;
@@ -367,6 +395,12 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                     put(buf, x + 1, sy, "·", faint());
                     continue;
                 };
+                if sp_cells.contains(addr) {
+                    let style = Style::new().fg(Color::White).bg(color).bold();
+                    put(buf, x, sy, "▸", style);
+                    put(buf, x + 1, sy, "◂", style);
+                    continue;
+                }
                 let fill = cell.fill(geom.bytes_per_cell);
                 let (a, b) = if fill >= 1.0 && borders {
                     let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
@@ -545,6 +579,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
                 lines.push(kv("range", format!("{:#x}", v.start)));
                 lines.push(kv("", format!("…{:#x}", v.end)));
                 lines.push(kv("size", format!("{}  {}  {}", format_size(v.len()), v.perms, v.kind.label())));
+                lines.extend(stack_lines(app, cursor, v));
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
                     lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
@@ -613,6 +648,48 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
     f.render_widget(Paragraph::new(legend), bottom);
+}
+
+fn thread_label(app: &App, tid: u32) -> String {
+    match app.view().threads().get(&tid) {
+        Some(t) => format!("{tid} {}", t.name),
+        None => tid.to_string(),
+    }
+}
+
+/// What the inspector says about a thread stack under the cursor: whose it
+/// is, and how deep the thread uses it. A stack grows down from its end.
+fn stack_lines(app: &App, cursor: u64, v: &mv_core::Vma) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let depth = |tid: u32, top: u64| {
+        let t = app.view().threads().get(&tid)?;
+        let now = t.sp.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp))?;
+        let deepest = t.sp_lowest.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp)).unwrap_or_default();
+        Some(kv("depth", format!("{now} now, {deepest} deepest")))
+    };
+    if v.name.as_deref() == Some("[stack]") {
+        lines.push(kv("thread", format!("{} (main)", thread_label(app, app.target.pid))));
+        lines.extend(depth(app.target.pid, v.end));
+        return lines;
+    }
+    let Some(st) = app.view().stack_in_mapping_of(cursor) else { return lines };
+    let who = match st.owner {
+        Some(tid) => thread_label(app, tid),
+        None => format!("none: cached by glibc (last {})", thread_label(app, st.last_owner)),
+    };
+    if cursor >= st.end {
+        lines.push(kv("part", "thread descriptor and static TLS"));
+    } else if st.exact {
+        lines.push(kv("part", format!("thread stack, {}", format_size_short(st.end - st.start))));
+    } else {
+        // Created before tracing started: bounds are the whole mapping.
+        lines.push(kv("part", format!("thread stack, {} mapping", format_size_short(st.end - st.start))));
+    }
+    lines.push(kv("thread", who));
+    if let Some(tid) = st.owner {
+        lines.extend(depth(tid, st.end));
+    }
+    lines
 }
 
 /// Residency of the cursor's cell: one page described exactly, or counts.
@@ -709,6 +786,9 @@ fn legend_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(Line::styled("thin dark line: mapping boundary (b)", dim()));
     }
     lines.push(Line::styled("█ full ▓ ≥¾ ▒ ≥½ ░ part · none", dim()));
+    if app.view().threads().values().any(|t| t.sp.is_some()) {
+        lines.push(Line::styled("▸◂ where a thread's stack pointer is", dim()));
+    }
     lines
 }
 
@@ -776,26 +856,53 @@ fn rel_secs(app: &App, ts: u64) -> f64 {
 fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
-    let now = app.view().last_ts_ns();
-    let rows: Vec<Row> = app
-        .view()
+    let view = app.view();
+    let now = view.last_ts_ns();
+    let main_stack = view.vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| (v.start, v.end));
+    let size = |b: u64| format_size_short(b);
+    let rows: Vec<Row> = view
         .threads()
         .values()
         .map(|t| {
-            let main = if t.tid == app.target.pid { " (main)" } else { "" };
+            let main = t.tid == app.target.pid;
+            let stack = if main { main_stack } else { t.stack };
+            // Depth below the top of the stack, which grows down.
+            let used = |sp: Option<u64>| match (stack, sp) {
+                (Some((s, e)), Some(sp)) if sp >= s && sp <= e => size(e - sp),
+                _ => String::new(),
+            };
             Row::new(vec![
                 Cell::from(t.tid.to_string()),
-                Cell::from(format!("{}{main}", t.name)),
+                Cell::from(format!("{}{}", t.name, if main { " (main)" } else { "" })),
                 Cell::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
+                Cell::from(stack.map(|(s, e)| size(e - s)).unwrap_or_default()),
+                Cell::from(used(t.sp)),
+                Cell::from(used(t.sp_lowest)),
+                Cell::from(stack.map(|(s, _)| format!("{s:#x}")).unwrap_or_default()),
             ])
         })
         .collect();
     let n = rows.len();
-    let header = Row::new(["tid", "name", "seen for"]).style(dim().bold());
-    let title = format!(" threads · {n} · stack, arena and allocation statistics arrive with eBPF tracing ");
+    let header = Row::new(["tid", "name", "seen for", "stack", "sp depth", "deepest", "stack at"]).style(dim().bold());
+    let title = if view.is_traced() {
+        format!(
+            " threads · {n} · traced: stacks from clone3, depth from the stack pointer when switched out · Enter shows the stack "
+        )
+    } else {
+        format!(" threads · {n} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
+    };
     let mut state = TableState::default().with_selected(Some(app.threads_selected.min(n.saturating_sub(1))));
     *state.offset_mut() = app.threads_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
-    let table = Table::new(rows, [Constraint::Length(9), Constraint::Length(24), Constraint::Length(10)])
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(30),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(16),
+    ];
+    let table = Table::new(rows, widths)
         .header(header)
         .block(table_block(title))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
@@ -825,9 +932,55 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
-        Body::Usage(_) | Body::Counters(_) | Body::PageRuns { .. } => ("", Color::Reset, String::new()),
+        Body::Protect { start, len, perms } => (
+            "prot  ",
+            Color::Magenta,
+            format!("{start:0aw$x}-{:0aw$x} {perms} {:>7}", start + len, format_size_short(*len)),
+        ),
+        Body::Remap { old_start, old_len, new_start, new_len, .. } => (
+            "remap ",
+            Color::Green,
+            format!(
+                "{old_start:0aw$x}+{} -> {new_start:0aw$x}+{}",
+                format_size_short(*old_len),
+                format_size_short(*new_len)
+            ),
+        ),
+        Body::Discard { start, len } => (
+            "discrd",
+            Color::Blue,
+            format!("{start:0aw$x}-{:0aw$x}      {:>7} pages dropped", start + len, format_size_short(*len)),
+        ),
+        Body::ThreadStack { tid, start, end, .. } => (
+            "stack ",
+            Color::Cyan,
+            format!("{start:0aw$x}-{end:0aw$x} {:>12} for thread {tid}", format_size_short(end - start)),
+        ),
+        Body::Lost { count } => ("LOST  ", Color::Red, format!("{count} events lost by the eBPF ring buffer")),
+        Body::Usage(_)
+        | Body::Counters(_)
+        | Body::PageRuns { .. }
+        | Body::Rss { .. }
+        | Body::StackPointer { .. }
+        | Body::VmaSync { .. }
+        | Body::Synced { .. } => ("", Color::Reset, String::new()),
     };
-    Line::from(vec![t, Span::styled(format!("{tag} "), Style::new().fg(color)), Span::raw(text)])
+    // While tracing, a change found only by comparing with /proc is either
+    // something events cannot see (a file name, the main stack growing) or
+    // a missed event: mark it as such.
+    let text = if e.src == mv_core::Source::Reconcile && app.view().is_traced() {
+        format!("{text}  (from /proc)")
+    } else {
+        text
+    };
+    // Traced events know which thread made the change.
+    let tid = if e.tid != 0 { format!("{:>7} ", e.tid) } else { "        ".to_string() };
+    Line::from(vec![
+        t,
+        Span::styled(tid, dim()),
+        Span::styled(format!("{tag} "), Style::new().fg(color)),
+        Span::raw(text),
+    ])
 }
 
 fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
@@ -839,10 +992,12 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let start = end.saturating_sub(height);
     let lines: Vec<Line> = log.range(start..end).map(|e| event_line(app, e, aw)).collect();
     let follow = if app.events_scroll == 0 { "following" } else { "scrolled (End to follow)" };
-    let title = format!(
-        " events · {} kept · {follow} · from /proc snapshots: changes shorter than one poll are not seen ",
-        log.len()
-    );
+    let source = if app.view().is_traced() {
+        "traced through eBPF: every change, with the thread that made it"
+    } else {
+        "from /proc snapshots: changes shorter than one poll are not seen"
+    };
+    let title = format!(" events · {} kept · {follow} · {source} ", log.len());
     f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
 }
 
