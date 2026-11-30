@@ -15,7 +15,9 @@ use mv_core::units::{format_size, parse_addr, parse_size};
 use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
 use mv_format::biography::{self, Biography};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
@@ -298,6 +300,22 @@ pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> Ve
     out
 }
 
+/// Where the map drew its cells, for the mouse: the screen position of the
+/// first cell of the first row, the width of a cell, and the layout line each
+/// screen row shows (in dense mode, the upper of its two).
+#[derive(Clone, Debug)]
+pub struct GridHits {
+    pub x: u16,
+    pub y: u16,
+    /// The first column right of the cells.
+    pub right: u16,
+    pub cell_w: u16,
+    pub geom: Geometry,
+    /// Per screen row from `y`: the base address of the row it shows and
+    /// which of the row's lines, or None for a fold.
+    pub rows: Vec<Option<(u64, u64)>>,
+}
+
 /// Number of layout lines visible from `top` (more than fit when the layout
 /// ends early, so that "does everything fit" questions answer yes).
 fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 {
@@ -368,6 +386,11 @@ pub struct App {
     /// Where a range selection (`v`) started: it reaches from this cell to
     /// the cursor's, both included.
     pub selection: Option<u64>,
+    /// Where the map drew its cells, for the mouse.
+    pub grid_hits: Option<GridHits>,
+    /// The cell a press of the left button went to, while it is held: a
+    /// drag from there selects.
+    drag_from: Option<u64>,
     /// The address range the map shows, as last drawn.
     pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
@@ -547,6 +570,8 @@ impl App {
             minimap: false,
             search: None,
             selection: None,
+            grid_hits: None,
+            drag_from: None,
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
@@ -2339,6 +2364,67 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_inner(key);
         self.sync_focus(true);
+    }
+
+    /// The map's cell at screen position `(x, y)`, as last drawn.
+    pub fn cell_at(&self, x: u16, y: u16) -> Option<u64> {
+        let h = self.grid_hits.as_ref()?;
+        if x < h.x || x >= h.right || y < h.y {
+            return None;
+        }
+        let (base, sub) = (*h.rows.get((y - h.y) as usize)?)?;
+        let col = ((x - h.x) / h.cell_w) as u64;
+        (col < h.geom.columns).then(|| base + h.geom.index_at(col, sub) * h.geom.bytes_per_cell)
+    }
+
+    /// The mouse: on the map, a click moves the cursor, a drag selects a range
+    /// as `v` does, and the wheel zooms in or out at the cell under the
+    /// pointer; elsewhere the wheel scrolls as `k` and `j` do, and zooms in
+    /// time in the full-screen timeline. Returns whether anything changed.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
+        if self.prompt.is_some() {
+            return false;
+        }
+        let on_map = self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none();
+        let cell = if on_map { self.cell_at(ev.column, ev.row) } else { None };
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(addr) = cell else { return false };
+                (self.selection, self.grid.cursor, self.grid.aim) = (None, Some(addr), None);
+                self.drag_from = Some(addr);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let (Some(from), Some(addr)) = (self.drag_from, cell) else { return false };
+                if addr != from && self.selection.is_none() {
+                    self.selection = Some(from);
+                    self.set_status("selecting: Z fits it, B tells its biography, p who points into it; Esc ends it");
+                }
+                self.grid.cursor = Some(addr);
+            }
+            MouseEventKind::Up(_) => {
+                self.drag_from = None;
+                return false;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = ev.kind == MouseEventKind::ScrollUp;
+                if on_map {
+                    let Some(addr) = cell else { return false };
+                    (self.grid.cursor, self.grid.aim) = (Some(addr), None);
+                    if up { self.zoom_in() } else { self.zoom_out() }
+                } else {
+                    let key = match (self.time_view.is_some(), up) {
+                        (true, true) => '+',
+                        (true, false) => '-',
+                        (false, true) => 'k',
+                        (false, false) => 'j',
+                    };
+                    self.handle_key(KeyEvent::from(KeyCode::Char(key)));
+                }
+            }
+            _ => return false,
+        }
+        self.sync_focus(true);
+        true
     }
 
     /// Tells the collectors what to collect for the color mode, while this

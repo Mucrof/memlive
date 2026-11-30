@@ -408,3 +408,50 @@ fn a_traced_mapping_says_who_made_it() {
     let screen = render(&mut app, 160, 40);
     assert!(screen.contains("map_tiles"), "the site mode's legend lists the code that mapped memory");
 }
+
+fn mouse(
+    kind: ratatui::crossterm::event::MouseEventKind,
+    column: u16,
+    row: u16,
+) -> ratatui::crossterm::event::MouseEvent {
+    ratatui::crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+    }
+}
+
+/// The mouse on the map: a click puts the cursor on the cell drawn under the
+/// pointer, a drag selects from where it began, and the wheel zooms in at the
+/// cell under the pointer.
+#[test]
+fn the_mouse_moves_selects_and_zooms() {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = sample_app();
+    render(&mut app, 120, 30);
+    let h = app.grid_hits.clone().expect("the map says where it drew its cells");
+    // The third cell of the first row that shows memory.
+    let row = h.rows.iter().position(|r| r.is_some()).unwrap() as u16;
+    let (x, y) = (h.x + 2 * h.cell_w, h.y + row);
+    let addr = app.cell_at(x, y).unwrap();
+    assert_eq!(addr % app.grid.bytes_per_cell, 0, "a cell's start");
+    assert!(app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y)));
+    assert_eq!(app.grid.cursor, Some(addr));
+    let screen = render(&mut app, 120, 30);
+    let line: String = screen.lines().nth(y as usize).unwrap().chars().skip(x as usize).take(2).collect();
+    assert_eq!(line, "[]", "the cursor is drawn where the click was");
+    // Dragging two cells right selects the three.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 2 * h.cell_w, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 2 * h.cell_w, y));
+    let b = app.grid.bytes_per_cell;
+    assert_eq!(app.selected_range(), Some((addr, addr + 3 * b)));
+    // A click elsewhere ends the selection; the wheel zooms in there.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert_eq!(app.selection, None);
+    assert!(app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y)));
+    assert!(app.grid.bytes_per_cell < b, "zoomed in");
+    assert_eq!(app.geometry().cell_base(app.grid.cursor.unwrap()), app.geometry().cell_base(addr));
+    // Outside the cells, nothing happens.
+    assert!(!app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)));
+}

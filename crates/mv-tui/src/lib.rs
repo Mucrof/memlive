@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use mv_core::Message;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event as TermEvent};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, MouseEventKind};
 
 pub use app::{App, TargetSummary};
 pub use sessions::{Follow, Processes};
@@ -47,10 +47,19 @@ pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn F
     run_with(Processes::new(sessions), follow)
 }
 
-/// Runs the interface on processes set up by the caller.
+/// Runs the interface on processes set up by the caller. The mouse is the
+/// interface's unless `MVIEWER_NO_MOUSE` is set: most terminals then select
+/// text with Shift held.
 pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
     let mut terminal = ratatui::init();
+    let mouse = std::env::var_os("MVIEWER_NO_MOUSE").is_none();
+    if mouse {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    }
     let result = event_loop(&mut terminal, procs, follow);
+    if mouse {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     result
 }
@@ -86,11 +95,14 @@ fn event_loop(terminal: &mut DefaultTerminal, mut procs: Processes, mut follow: 
             // held-down keys do not lag behind.
             loop {
                 match event::read()? {
-                    TermEvent::Key(key) => procs.handle_key(key),
-                    TermEvent::Resize(..) => {}
-                    _ => {}
+                    TermEvent::Key(key) => {
+                        procs.handle_key(key);
+                        dirty = true;
+                    }
+                    // A pointer that only moves changes nothing.
+                    TermEvent::Mouse(m) if m.kind != MouseEventKind::Moved => dirty |= procs.handle_mouse(m),
+                    _ => dirty = true,
                 }
-                dirty = true;
                 if procs.quit() || !event::poll(Duration::ZERO)? {
                     break;
                 }

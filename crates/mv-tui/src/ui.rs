@@ -427,8 +427,23 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let avail = inner.width.saturating_sub(gutter) / cell_w;
     let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
     let layout = app.prepare_grid(cells_per_row_for(avail as u64), term_rows as u64);
-    let app: &App = app;
     let geom = layout.geometry();
+    let rows = screen_rows(&layout, app.grid.top_line, term_rows as u64, dense);
+    app.grid_hits = Some(crate::app::GridHits {
+        x: inner.x + gutter,
+        y: inner.y + 1,
+        right: inner.right(),
+        cell_w,
+        geom,
+        rows: rows
+            .iter()
+            .map(|r| match layout.line(r.first) {
+                Some(GridLine::Row { base, sub }) => Some((base, sub)),
+                _ => None,
+            })
+            .collect(),
+    });
+    let app: &App = app;
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
 
     let title = format!(
@@ -485,7 +500,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
     let selection = app.selected_range();
     let hilbert = app.grid.hilbert;
-    for (y, srow) in screen_rows(&layout, top, term_rows as u64, dense).into_iter().enumerate() {
+    for (y, srow) in rows.into_iter().enumerate() {
         let sy = inner.y + 1 + y as u16;
         let (base, sub) = match layout.line(srow.first) {
             Some(GridLine::Row { base, sub }) => (base, sub),
@@ -2314,6 +2329,12 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "and pausing, moving in time or playing moves every process with the one shown"),
         key("", "each child has its own rewind buffer; a forked child opens on its parent's view (the"),
         key("", "copy-on-write view compares them); `mviewer replay A.mvr B.mvr` shows recordings the same way"),
+        Line::raw(""),
+        section("Mouse"),
+        key("click, drag", "on the map: move the cursor there; select from where the drag began (as v)"),
+        key("wheel", "on the map: zoom in or out at the cell under the pointer; in lists: scroll; in the"),
+        key("", "full-screen timeline: zoom in time. Shift selects text in most terminals; with"),
+        key("", "MVIEWER_NO_MOUSE=1 the mouse stays the terminal's (in tmux, mouse events need `mouse on`)"),
         Line::raw(""),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", "switch tabs"),

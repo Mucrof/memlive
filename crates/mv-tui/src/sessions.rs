@@ -405,6 +405,11 @@ impl Processes {
         self.list[self.active].app.handle_key(key);
     }
 
+    /// The mouse acts on the session shown.
+    pub fn handle_mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) -> bool {
+        self.list[self.active].app.handle_mouse(ev)
+    }
+
     pub fn quit(&self) -> bool {
         self.list.iter().any(|p| p.app.quit)
     }
