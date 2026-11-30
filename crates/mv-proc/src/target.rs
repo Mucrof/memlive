@@ -105,6 +105,34 @@ pub fn read_threads(pid: u32) -> Result<BTreeMap<u32, Arc<str>>> {
     Ok(threads)
 }
 
+/// Most threads whose children one call of [`read_children`] reads.
+pub const MAX_CHILD_LISTS: usize = 512;
+
+/// The child processes of `pid` that are still there (zombies included),
+/// with their names. The kernel lists a child under the thread that
+/// created it, in `/proc/<pid>/task/<tid>/children`, so the lists of all
+/// `threads` are read: a few microseconds each, and at most
+/// [`MAX_CHILD_LISTS`] of them, the main thread's first. A child whose
+/// creating thread exited is listed under another thread of the process.
+pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u32, Arc<str>)> {
+    let mut tids: Vec<u32> = threads.into_iter().filter(|&t| t != pid).take(MAX_CHILD_LISTS - 1).collect();
+    tids.insert(0, pid);
+    let mut children: Vec<u32> = Vec::new();
+    for tid in tids {
+        let Ok(text) = fs::read_to_string(format!("/proc/{pid}/task/{tid}/children")) else { continue };
+        children.extend(text.split_ascii_whitespace().filter_map(|s| s.parse::<u32>().ok()));
+    }
+    children.sort_unstable();
+    children.dedup();
+    children
+        .into_iter()
+        .map(|c| {
+            let comm = fs::read_to_string(proc_path(c, "comm")).unwrap_or_default();
+            (c, Arc::from(comm.trim_end()))
+        })
+        .collect()
+}
+
 /// Whether the process still exists as something other than a zombie.
 pub fn is_alive(pid: u32) -> bool {
     match read_status(pid) {
@@ -130,4 +158,21 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
     // is only interpreted by the kernel in the target's address space.
     let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
     if n == 1 { Ok(()) } else { Err(io::Error::last_os_error().into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn children_are_found_under_the_thread_that_started_them() {
+        let mut child = std::process::Command::new("sleep").arg("10").spawn().expect("starting sleep");
+        let me = std::process::id();
+        // This test runs in a thread of its own, which is the child's parent.
+        let threads = read_threads(me).expect("reading our threads");
+        let found = read_children(me, threads.keys().copied());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found.iter().any(|(pid, name)| *pid == child.id() && &**name == "sleep"), "{found:?}");
+    }
 }

@@ -293,6 +293,16 @@ pub enum Body {
         end: u64,
         runs: Vec<(u64, u64, u8)>,
     },
+    /// The target has a new child process with an address space of its
+    /// own: a fork, which starts as a copy of the target's, or a program it
+    /// spawned (`vfork`, `posix_spawn`), once that program executes. eBPF
+    /// stamps it when it happens; /proc snapshots when the child is first seen,
+    /// and they also report the children that existed before mviewer attached.
+    /// `name` is the child's name when it was seen.
+    Fork {
+        child: u32,
+        name: Arc<str>,
+    },
 }
 
 impl Body {

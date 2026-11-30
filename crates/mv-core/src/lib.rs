@@ -22,5 +22,5 @@ pub mod vma;
 pub mod walk;
 
 pub use event::{Body, Counters, Event, ExitInfo, MAX_BATCH, Message, PIPELINE_DEPTH, Source, VmaUsage, pipeline};
-pub use model::Model;
+pub use model::{ChildProcess, Model};
 pub use vma::{Perms, Vma, VmaKind};

@@ -26,7 +26,8 @@ pub mod kind {
     /// `clone`: args are flags, new stack pointer, tls; `ret` is the child's tid.
     pub const CLONE: u32 = 8;
     /// A task was created (`task:task_newtask`): args are tid, clone flags,
-    /// and the name in args 2 and 3 (16 bytes).
+    /// and the name in args 2 and 3 (16 bytes). Without `CLONE_THREAD`
+    /// and `CLONE_VM`, it is a forked child process.
     pub const TASK_NEW: u32 = 9;
     /// A task exited (`sched:sched_process_exit`): args are tid, and 1 if
     /// it was the last thread of its process.
@@ -35,8 +36,9 @@ pub mod kind {
     /// name in args 1 and 2.
     pub const TASK_RENAME: u32 = 11;
     /// A task executed a new program (`sched:sched_process_exec`): args are
-    /// the tid, and 1 if the task was a process sharing the target's memory
-    /// (it now has its own).
+    /// the tid, 1 if the task was a process sharing the target's memory
+    /// (it now has its own: a child process), and the name of the program
+    /// in args 2 and 3 (16 bytes).
     pub const EXEC: u32 = 12;
     /// A thread was switched off its CPU: arg 0 is its user stack pointer.
     pub const STACK_POINTER: u32 = 13;

@@ -10,7 +10,7 @@
 //! own duty cycle (see [`MAX_DUTY_CYCLE`]) and polls less often than
 //! requested when snapshots are that expensive, telling the user once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +96,8 @@ impl Drop for Poller {
 struct State {
     vmas: Vec<Vma>,
     threads: BTreeMap<u32, Arc<str>>,
+    /// The child processes listed at the last tick, all reported.
+    children: BTreeSet<u32>,
     counters: Counters,
     last_smaps: Option<Instant>,
     warned: bool,
@@ -116,6 +118,7 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     let mut st = State {
         vmas: Vec::new(),
         threads: BTreeMap::new(),
+        children: BTreeSet::new(),
         counters: Counters::default(),
         last_smaps: None,
         warned: false,
@@ -254,6 +257,15 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     if let Ok(threads) = target::read_threads(pid) {
         events.extend(diff_threads(&st.threads, &threads).into_iter().map(ev));
         st.threads = threads;
+        // Child processes, reported when first listed. A pid that leaves the
+        // list and comes back belongs to a new child.
+        let children = target::read_children(pid, st.threads.keys().copied());
+        for (child, name) in &children {
+            if !st.children.contains(child) {
+                events.push(ev(Body::Fork { child: *child, name: name.clone() }));
+            }
+        }
+        st.children = children.into_iter().map(|(c, _)| c).collect();
     }
 
     if let Ok(status) = target::read_status(pid)

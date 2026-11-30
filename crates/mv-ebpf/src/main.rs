@@ -25,7 +25,7 @@
 use aya_ebpf::EbpfContext;
 use aya_ebpf::helpers::generated::{bpf_get_current_task_btf, bpf_get_stack, bpf_task_pt_regs};
 use aya_ebpf::helpers::{
-    bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
+    bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
@@ -264,11 +264,9 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let child: i32 = field(&ctx, cfg.newtask_pid);
     let flags: u64 = field(&ctx, cfg.newtask_flags);
-    if flags & CLONE_THREAD == 0 {
-        if flags & CLONE_VM == 0 {
-            // A forked process has an address space of its own.
-            return 0;
-        }
+    // A forked process (neither flag) has an address space of its own: it
+    // is reported, as a child, but not watched.
+    if flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0 {
         // Not a thread, but it shares the target's memory: its mmaps land
         // in our address space until it executes a program or exits.
         let _ = TARGETS.insert(&(child as u32), &role::SHARES_MEMORY, 0);
@@ -300,7 +298,11 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
         // It has its own, new address space now.
         let _ = TARGETS.remove(&tgid);
     }
-    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, 0, 0, 0, 0]));
+    // The name of the program it now runs.
+    let name = bpf_get_current_comm().unwrap_or_default();
+    let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
+    let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
+    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]));
     0
 }
 

@@ -44,8 +44,8 @@ pub struct Hello {
 }
 
 /// Version 2 tells access heat apart from write heat; version 3 adds the
-/// copy-on-write view.
-pub const VERSION: u32 = 3;
+/// copy-on-write view; version 4, the target's child processes.
+pub const VERSION: u32 = 4;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

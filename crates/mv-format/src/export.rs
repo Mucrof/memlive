@@ -245,6 +245,12 @@ pub fn chrome_trace(player: &mut Player, step_ns: u64) -> Result<String> {
                     json_str(label),
                     us(e.ts_ns)
                 )),
+                Body::Fork { child, name } => events.push(format!(
+                    r#"{{"name":{},"ph":"i","s":"p","pid":{pid},"tid":{},"ts":{:.3}}}"#,
+                    json_str(&format!("child process {child} ({name})")),
+                    e.tid,
+                    us(e.ts_ns)
+                )),
                 _ => {}
             }
         }

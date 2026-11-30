@@ -309,6 +309,11 @@ impl Translator {
             kind::TASK_NEW => {
                 let (child, flags) = (a[0] as u32, a[1]);
                 let mut n = name([a[2], a[3]]);
+                if flags & (CLONE_THREAD | CLONE_VM) == 0 {
+                    // A forked child process, with an address space of its own.
+                    push(r.ts_ns, Body::Fork { child, name: n });
+                    return;
+                }
                 if flags & CLONE_THREAD == 0 {
                     // A process sharing the address space (vfork, posix_spawn).
                     n = format!("{n} (shares memory)").into();
@@ -319,8 +324,11 @@ impl Translator {
             kind::TASK_RENAME => push(r.ts_ns, Body::ThreadRename { tid: a[0] as u32, name: name([a[1], a[2]]) }),
             kind::EXEC => {
                 if a[1] != 0 {
-                    // A process that shared the address space now has its own.
-                    push(r.ts_ns, Body::ThreadExit { tid: a[0] as u32 });
+                    // A process that shared the address space now has its
+                    // own, with the program it executed: a child process.
+                    let child = a[0] as u32;
+                    push(r.ts_ns, Body::ThreadExit { tid: child });
+                    push(r.ts_ns, Body::Fork { child, name: name([a[2], a[3]]) });
                 } else {
                     // The target executed a new program: its whole address
                     // space was replaced. The kernel maps the new program
@@ -442,5 +450,19 @@ mod tests {
         assert_eq!(st[0].body, Body::ThreadStack { tid: 12, start: 0x7000_0000, end: 0x7080_0000, tls: 0x7080_0640 });
         let vfork = run(&mut t, rec(kind::TASK_NEW, 0, 7, [13, CLONE_VM, comm, 0, 0, 0], 0));
         assert_eq!(vfork[0].body, Body::ThreadStart { tid: 13, name: "worker (shares memory)".into() });
+    }
+
+    #[test]
+    fn forks_and_spawned_programs_are_child_processes() {
+        let mut t = Translator::new(None, |_, _| None);
+        let comm = |s: &[u8; 8]| u64::from_le_bytes(*s);
+        // fork(): neither CLONE_VM nor CLONE_THREAD.
+        let fork = run(&mut t, rec(kind::TASK_NEW, 0, 5, [20, 0x11, comm(b"server\0\0"), 0, 0, 0], 0));
+        assert_eq!(fork.len(), 1);
+        assert_eq!(fork[0].body, Body::Fork { child: 20, name: "server".into() });
+        // posix_spawn: a process sharing the memory until it executes ls.
+        let exec = run(&mut t, rec(kind::EXEC, 0, 9, [21, 1, comm(b"ls\0\0\0\0\0\0"), 0, 0, 0], 0));
+        let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
+        assert_eq!(bodies, vec![Body::ThreadExit { tid: 21 }, Body::Fork { child: 21, name: "ls".into() }]);
     }
 }

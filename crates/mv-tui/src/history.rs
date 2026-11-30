@@ -139,6 +139,7 @@ pub fn describe(e: &Event) -> String {
         Body::Unmap { start, len } => format!("unmapped {:#x}-{:#x}", start, start + len),
         Body::PageRuns { .. } => "page residency changed".to_string(),
         Body::Mark { label } => format!("mark {label}"),
+        Body::Fork { child, name } => format!("started child process {child} ({name})"),
         Body::Alloc { addr, size, .. } => format!("thread {} allocated {size} bytes at {addr:#x}", e.tid),
         Body::Free { addr, .. } => format!("thread {} freed the block at {addr:#x}", e.tid),
         Body::Realloc { old, new, size, .. } => {

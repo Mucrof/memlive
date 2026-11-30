@@ -65,6 +65,15 @@ impl ThreadInfo {
     }
 }
 
+/// A child process of the target (see [`Body::Fork`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildProcess {
+    pub pid: u32,
+    pub name: Arc<str>,
+    /// When it was created, or first seen.
+    pub seen_ns: u64,
+}
+
 /// A thread stack, known from the `clone3` call that created the thread.
 /// glibc keeps the stacks of exited threads in a cache and gives them to new
 /// threads, so a stack outlives its thread: the record stays, with no owner,
@@ -129,6 +138,8 @@ pub struct Model {
     /// Time of the most recent residency scan.
     last_scan_ns: Option<u64>,
     threads: BTreeMap<u32, ThreadInfo>,
+    /// The target's child processes, in the order they were reported.
+    children: Vec<ChildProcess>,
     counters: Counters,
     mapped_bytes: u64,
     exited: Option<ExitInfo>,
@@ -401,6 +412,18 @@ impl Model {
                 true
             }
             Body::Mark { .. } => true,
+            Body::Fork { child, name } => {
+                // eBPF reports a fork when it happens, and the next /proc
+                // snapshot finds the same child: keep the first report. A
+                // pid is reused only after its process is gone, which takes
+                // far longer than a session on systems with 4 million pids.
+                if self.children.iter().any(|c| c.pid == *child) {
+                    false
+                } else {
+                    self.children.push(ChildProcess { pid: *child, name: name.clone(), seen_ns: ts });
+                    true
+                }
+            }
         };
         if keep_in_log && !self.lean {
             if self.log.len() == EVENT_LOG_CAPACITY {
@@ -860,6 +883,11 @@ impl Model {
         self.exited
     }
 
+    /// The target's child processes reported so far, oldest first.
+    pub fn children(&self) -> &[ChildProcess] {
+        &self.children
+    }
+
     pub fn event_log(&self) -> &VecDeque<Event> {
         &self.log
     }
@@ -986,6 +1014,18 @@ mod tests {
         m.apply(ev(Body::Exit(ExitInfo { code: Some(3), signal: None })));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
+    }
+
+    #[test]
+    fn a_child_reported_twice_is_listed_once() {
+        let mut m = Model::default();
+        // eBPF sees the fork, then a /proc snapshot finds the child again.
+        m.apply(at(5, Body::Fork { child: 77, name: "server".into() }));
+        m.apply(Event::new(9, Source::ProcPoll, Body::Fork { child: 77, name: "worker".into() }));
+        m.apply(Event::new(9, Source::ProcPoll, Body::Fork { child: 78, name: "ls".into() }));
+        let got: Vec<_> = m.children().iter().map(|c| (c.pid, &*c.name, c.seen_ns)).collect();
+        assert_eq!(got, vec![(77, "server", 5), (78, "ls", 9)]);
+        assert_eq!(m.event_log().len(), 2, "the repeated report is not logged");
     }
 
     fn anon(start: u64, end: u64, perms: &str) -> Vma {

@@ -188,6 +188,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(app.view().vma_count().to_string()),
         Span::styled("  threads ", dim()),
         Span::raw(app.view().threads().len().to_string()),
+        // Child processes, once there are any: all those started so far, since
+        // an exit is seen only by a child's own session.
+        match app.view().children().len() {
+            0 => Span::raw(""),
+            n => Span::styled(format!("  children started {n}"), dim()),
+        },
         Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
         Span::styled(
             if app.target.events.is_empty() { String::new() } else { format!("  events: {}", app.target.events) },
@@ -1411,6 +1417,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::ThreadStart { tid, name } => ("thread", Color::Cyan, format!("{tid} started ({name})")),
         Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
         Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
+        Body::Fork { child, name } => ("child ", Color::Cyan, format!("process {child} started ({name})")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
         Body::Protect { start, len, perms } => (
