@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
 use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
+use crate::history::Mode;
 use crate::palette::{ColorMode, PageState, kind_rgb, mix, perms_legend, shade, to_color};
 
 const INSPECTOR_WIDTH: u16 = 40;
@@ -39,9 +40,14 @@ fn faint() -> Style {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [header, tabs, body, status] =
-        Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
-            .areas(f.area());
+    let [header, tabs, body, timeline, status] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(4),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
     // The body goes first: drawing the grid re-fits the granularity, which
     // the header then reports.
     match app.tab {
@@ -62,6 +68,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
+    draw_timeline(f, timeline, app);
     draw_status(f, status, app);
 }
 
@@ -93,7 +100,7 @@ fn signal_name(sig: i32) -> &'static str {
 }
 
 fn exit_text(app: &App) -> Option<String> {
-    let info = app.model.exited()?;
+    let info = app.view().exited()?;
     Some(match (info.code, info.signal) {
         (Some(code), _) => format!("exited with code {code}"),
         (None, Some(sig)) => format!("killed by {} ({sig})", signal_name(sig)),
@@ -112,12 +119,13 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(format!(" · pid {} · {mode} · ", t.pid), dim()),
         Span::raw(what),
     ]);
-    let state = if let Some(text) = exit_text(app) {
-        Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold())
-    } else if app.paused {
-        Span::styled(format!("❚❚ PAUSED ({} pending) ", app.pending_events()), Style::new().fg(Color::Yellow).bold())
-    } else {
-        Span::styled("● LIVE ", Style::new().fg(Color::Green).bold())
+    let state = match (&app.mode, exit_text(app)) {
+        (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
+        (Mode::Live, None) => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
+        (Mode::Frozen(_), _) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
+        (Mode::History { .. }, _) => {
+            Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold())
+        }
     };
     let zoom = format!("cell {}{} ", format_size(app.grid.bytes_per_cell), if app.grid.fit { " (fit)" } else { "" });
     let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
@@ -127,7 +135,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 
-    let c = app.model.counters();
+    let c = app.view().counters();
     let sz = |b: u64| format_size_short(b);
     let line = Line::from(vec![
         Span::styled(" RSS ", dim()),
@@ -138,11 +146,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::styled("  swap ", dim()),
         Span::raw(sz(c.swap)),
         Span::styled("  VSZ ", dim()),
-        Span::raw(sz(app.model.mapped_bytes())),
+        Span::raw(sz(app.view().mapped_bytes())),
         Span::styled("  mappings ", dim()),
-        Span::raw(app.model.vma_count().to_string()),
+        Span::raw(app.view().vma_count().to_string()),
         Span::styled("  threads ", dim()),
-        Span::raw(app.model.threads().len().to_string()),
+        Span::raw(app.view().threads().len().to_string()),
         Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
         Span::styled(
             if app.target.residency.is_empty() { String::new() } else { format!("  pages: {}", app.target.residency) },
@@ -259,7 +267,7 @@ fn draw_gap(buf: &mut Buffer, inner: Rect, sy: u16, start: u64, end: u64) {
 
 fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = Block::bordered().inner(area);
-    let max_addr = app.model.vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
+    let max_addr = app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
     let aw = addr_width(max_addr) as u16;
     let gutter = aw + 1;
     let dense = app.grid.dense;
@@ -281,7 +289,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     let buf = f.buffer_mut();
 
     if layout.is_empty() {
-        let msg = if app.model.exited().is_some() {
+        let msg = if app.view().exited().is_some() {
             "the process exited before any mapping was read"
         } else {
             "waiting for the first snapshot…"
@@ -305,6 +313,8 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let cursor = app.grid.cursor;
+    // The watched cell, if it is drawn at the current granularity.
+    let watched = app.watch.as_ref().map(|w| geom.cell_base(w.addr));
     let borders = app.grid.borders;
     let truecolor = app.truecolor;
     let top = app.grid.top_line;
@@ -344,6 +354,12 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                     let style = cursor_style(truecolor);
                     put(buf, x, sy, "[", style);
                     put(buf, x + 1, sy, "]", style);
+                    continue;
+                }
+                if watched == Some(*addr) {
+                    let style = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+                    put(buf, x, sy, "<", style);
+                    put(buf, x + 1, sy, ">", style);
                     continue;
                 }
                 let Some(color) = color else {
@@ -422,11 +438,11 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
         let page = addr - addr % PAGE_SIZE;
         buf.set_string(inner.x, sy, format!("{addr:016x}"), dim());
         let x0 = inner.x + 18;
-        if app.model.vma_at(addr).is_none() {
+        if app.view().vma_at(addr).is_none() {
             buf.set_string(x0, sy, "unmapped", faint());
             continue;
         }
-        let data = pages.entry(page).or_insert_with(|| read_resident(&app.model, memory, page, PAGE_SIZE as usize));
+        let data = pages.entry(page).or_insert_with(|| read_resident(app.view(), memory, page, PAGE_SIZE as usize));
         match data {
             Ok(bytes) => {
                 let off = (addr - page) as usize;
@@ -437,7 +453,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
                     let value = u64::from_le_bytes(w.try_into().expect("8 bytes"));
                     // A value that points into a mapping is probably a pointer:
                     // color it like its target and underline it.
-                    let mut style = match app.model.vma_at(value) {
+                    let mut style = match app.view().vma_at(value) {
                         Some(t) if value != 0 => {
                             Style::new().fg(to_color(kind_rgb(t.kind), truecolor)).add_modifier(Modifier::UNDERLINED)
                         }
@@ -515,8 +531,8 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
         lines.push(kv("", format!("…{cell_end:#x})")));
         lines.extend(page_lines(app, cursor, cell_end));
         lines.push(Line::raw(""));
-        let at_start = app.model.vma_at(cursor);
-        let shown = at_start.or_else(|| app.model.overlapping(cursor, cell_end).next());
+        let at_start = app.view().vma_at(cursor);
+        let shown = at_start.or_else(|| app.view().overlapping(cursor, cell_end).next());
         match shown {
             Some(v) => {
                 if at_start.is_none() {
@@ -533,7 +549,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
                     lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
                 }
-                let in_ram = app.model.residency().counts(v.start, v.end);
+                let in_ram = app.view().residency().counts(v.start, v.end);
                 if in_ram.known > 0 {
                     lines.push(kv(
                         "in RAM",
@@ -544,7 +560,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
                         ),
                     ));
                 }
-                match app.model.usage(v) {
+                match app.view().usage(v) {
                     Some(u) => {
                         lines
                             .push(kv("RSS", format!("{}  PSS {}", format_size_short(u.rss), format_size_short(u.pss))));
@@ -560,23 +576,23 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
                             lines.push(kv("THP", format_size_short(u.anon_huge)));
                         }
                     }
-                    None if app.model.has_usage() => lines.push(kv("RSS", "changed since last smaps sample")),
+                    None if app.view().has_usage() => lines.push(kv("RSS", "changed since last smaps sample")),
                     None => lines.push(kv("RSS", "no smaps sample (disabled or pending)")),
                 }
             }
             None => {
                 lines.push(Line::styled("nothing mapped in this cell", dim()));
-                if let Some(p) = app.model.prev_vma(cursor) {
+                if let Some(p) = app.view().prev_vma(cursor) {
                     lines.push(kv("before", format!("{} ends", p.display_name())));
                     lines.push(kv("", format!("{} below", format_size(cursor.saturating_sub(p.end)))));
                 }
-                if let Some(n) = app.model.next_vma(cursor) {
+                if let Some(n) = app.view().next_vma(cursor) {
                     lines.push(kv("after", format!("{} starts", n.display_name())));
                     lines.push(kv("", format!("{} above", format_size(n.start - cursor))));
                 }
             }
         }
-        let touching: Vec<_> = app.model.overlapping(cursor, cell_end).collect();
+        let touching: Vec<_> = app.view().overlapping(cursor, cell_end).collect();
         if touching.len() > 1 {
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!("{} mappings share this cell:", touching.len()), dim()));
@@ -604,13 +620,13 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let page_start = start - start % PAGE_SIZE;
     let page_end = end.next_multiple_of(PAGE_SIZE);
     let mapped: u64 =
-        app.model.overlapping(page_start, page_end).map(|v| v.end.min(page_end) - v.start.max(page_start)).sum();
+        app.view().overlapping(page_start, page_end).map(|v| v.end.min(page_end) - v.start.max(page_start)).sum();
     let mapped_pages = mapped / PAGE_SIZE;
     if mapped_pages == 0 {
         return Vec::new();
     }
     if mapped_pages == 1 {
-        let text = match app.model.residency().page(page_start) {
+        let text = match app.view().residency().page(page_start) {
             None => "not scanned yet".to_string(),
             Some(f) => {
                 let mut parts = Vec::new();
@@ -635,7 +651,7 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
         };
         return vec![kv("page", text)];
     }
-    let c = app.model.residency().counts(page_start, page_end);
+    let c = app.view().residency().counts(page_start, page_end);
     if c.known == 0 {
         return vec![kv("pages", format!("{mapped_pages} mapped, not scanned yet"))];
     }
@@ -705,13 +721,13 @@ fn table_block(title: String) -> Block<'static> {
 fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
-    let aw = addr_width(app.model.vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
-    let total = app.model.vma_count();
+    let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let total = app.view().vma_count();
     let rows: Vec<Row> = app
         .sorted_mappings()
         .into_iter()
         .map(|v| {
-            let u = app.model.usage(v);
+            let u = app.view().usage(v);
             let num =
                 |f: fn(&mv_core::VmaUsage) -> u64| u.map(|u| format_size_short(f(u))).unwrap_or_else(|| "-".into());
             let color = to_color(kind_rgb(v.kind), app.truecolor);
@@ -753,14 +769,14 @@ fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 fn rel_secs(app: &App, ts: u64) -> f64 {
-    let start = app.model.event_log().front().map(|e| e.ts_ns).unwrap_or(ts);
+    let start = app.view().event_log().front().map(|e| e.ts_ns).unwrap_or(ts);
     ts.saturating_sub(start) as f64 / 1e9
 }
 
 fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
-    let now = app.model.last_ts_ns();
+    let now = app.view().last_ts_ns();
     let rows: Vec<Row> = app
         .model
         .threads()
@@ -817,8 +833,8 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
 fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let height = area.height.saturating_sub(2) as usize;
     app.grid.rows_visible = height.max(1) as u64;
-    let log = app.model.event_log();
-    let aw = addr_width(app.model.vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let log = app.view().event_log();
+    let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
     let end = log.len().saturating_sub(app.events_scroll);
     let start = end.saturating_sub(height);
     let lines: Vec<Line> = log.range(start..end).map(|e| event_line(app, e, aw)).collect();
@@ -855,6 +871,15 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
         Line::raw(""),
+        section("Time (live sessions record a rewind buffer; `mviewer replay FILE` plays recordings)"),
+        key("space", "pause (look at the past) / play / pause"),
+        key(",  .", "step one event back / forward"),
+        key("<  >", "one second back / forward"),
+        key("(  )", "playback speed ÷2 / ×2"),
+        key("^  $", "start of the recording / end (back to live)"),
+        key("m  '", "set a mark / jump to the next mark"),
+        key("w", "watch the cell under the cursor: playback stops when it changes"),
+        Line::raw(""),
         section("Hex view"),
         key("h j k l / arrows", "move by 8-byte word / line"),
         key("f  Enter", "follow the pointer under the cursor (underlined values point into mappings)"),
@@ -881,6 +906,97 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  view, because reading any other page would make the kernel fault it in."),
     ]);
     f.render_widget(Paragraph::new(text).block(table_block(" help ".into())), area);
+}
+
+// ----- timeline ----------------------------------------------------------
+
+/// "▶ ×2 +12.3s" and friends: where the view stands in time.
+fn time_state(app: &App) -> String {
+    let at = app.timeline.rel(app.playhead());
+    match &app.mode {
+        Mode::History { playing, speed } => {
+            let icon = if *playing { "▶" } else { "❚❚" };
+            let speed = if *playing { format!(" ×{speed}") } else { String::new() };
+            if app.replay {
+                format!("{icon} REPLAY{speed} +{at:.1}s")
+            } else {
+                let behind = app.timeline.rel(app.model.last_ts_ns()) - at;
+                format!("{icon} PAST{speed} −{behind:.1}s")
+            }
+        }
+        Mode::Frozen(_) => format!("❚❚ PAUSED +{at:.1}s"),
+        Mode::Live => format!("● LIVE +{at:.1}s"),
+    }
+}
+
+/// RSS over the whole session as a one-line chart, with the marks and the
+/// playhead underneath.
+fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
+    let tl = &app.timeline;
+    let rec = match &app.recording {
+        Some(r) => {
+            let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let what = if r.kept { format!("REC {name}") } else { "rewind buffer".to_string() };
+            format!(" · {what} {}", format_size_short(bytes))
+        }
+        None if app.replay => {
+            app.player.as_ref().map(|p| format!(" · event {}/{}", p.position(), p.total_events())).unwrap_or_default()
+        }
+        None => " · no recording (rewind off)".to_string(),
+    };
+    let watch =
+        app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
+    let title = format!(
+        " timeline · {} · session {:.1}s{rec}{watch} · space ,. <> () ^$ m ' w ",
+        time_state(app),
+        tl.rel(tl.end)
+    );
+    let block = Block::bordered().title(title).border_style(faint());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let (Some(start), w) = (tl.start, inner.width as u64) else { return };
+    if w < 2 || inner.height < 2 {
+        return;
+    }
+    let span = tl.end.saturating_sub(start).max(1);
+    let x_of = |t: u64| ((t.saturating_sub(start) as u128 * (w - 1) as u128) / span as u128) as u64;
+    // Highest RSS in each column. Counters are only reported when they
+    // change, so a column without a sample carries the previous value on.
+    let mut cols: Vec<Option<u64>> = vec![None; w as usize];
+    for &(t, rss) in &tl.samples {
+        let x = x_of(t) as usize;
+        cols[x] = Some(cols[x].map_or(rss, |v| v.max(rss)));
+    }
+    let last_x = x_of(tl.end) as usize;
+    let mut carried = 0;
+    let cols: Vec<u64> = cols
+        .iter()
+        .enumerate()
+        .map(|(x, c)| {
+            if let Some(v) = c {
+                carried = *v;
+            }
+            if x <= last_x { carried } else { 0 }
+        })
+        .collect();
+    let peak = cols.iter().copied().max().unwrap_or(0).max(1);
+    const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    let buf = f.buffer_mut();
+    let playhead = x_of(app.playhead().clamp(start, tl.end));
+    for (x, &v) in cols.iter().enumerate() {
+        let level = ((v as u128 * 8).div_ceil(peak as u128)) as usize;
+        let style = if (x as u64) <= playhead { Style::new().fg(Color::Cyan) } else { faint() };
+        put(buf, inner.x + x as u16, inner.y, LEVELS[level.min(8)], style);
+    }
+    let marks_y = inner.y + 1;
+    for (t, _) in &tl.marks {
+        put(buf, inner.x + x_of(*t) as u16, marks_y, "◆", Style::new().fg(Color::Yellow));
+    }
+    put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());
+    let peak_label = format!(" peak RSS {} ", format_size_short(peak));
+    let x = inner.right().saturating_sub(peak_label.len() as u16);
+    buf.set_string(x, marks_y, peak_label, faint());
 }
 
 // ----- status line ---------------------------------------------------------

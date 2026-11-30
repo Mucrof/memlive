@@ -1,6 +1,7 @@
 //! Application state and input handling, independent of drawing.
 
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use mv_core::focus::Focus;
@@ -8,9 +9,11 @@ use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_
 use mv_core::memory::MemoryReader;
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{format_size, parse_addr, parse_size};
-use mv_core::{Event, Message, Model, Vma};
+use mv_core::{Body, Event, Message, Model, Vma};
+use mv_format::Player;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
 use crate::palette::{ColorMode, detect_truecolor};
 
 /// Zoom steps multiply or divide the granularity by this factor.
@@ -211,9 +214,18 @@ pub struct App {
     pub grid: GridState,
     pub color_mode: ColorMode,
     pub truecolor: bool,
-    pub paused: bool,
-    /// Events received while paused, applied on resume.
-    pending: Vec<Event>,
+    /// What is shown: the present, a frozen copy, or a moment of the recording.
+    pub mode: Mode,
+    /// Reads the recording (live rewind, or a replayed file).
+    pub player: Option<Player>,
+    /// The recording being written, if any.
+    pub recording: Option<RecordingInfo>,
+    /// Where marks set by the user go, so that they are recorded too.
+    pub marks_tx: Option<Sender<Message>>,
+    /// True when replaying a file: there is no present to return to.
+    pub replay: bool,
+    pub timeline: Timeline,
+    pub watch: Option<Watch>,
     pub prompt: Option<Prompt>,
     status: Option<(String, Instant)>,
     pub last_warning: Option<String>,
@@ -240,8 +252,13 @@ impl App {
             grid: GridState::default(),
             color_mode: ColorMode::Kind,
             truecolor: detect_truecolor(),
-            paused: false,
-            pending: Vec::new(),
+            mode: Mode::Live,
+            player: None,
+            recording: None,
+            marks_tx: None,
+            replay: false,
+            timeline: Timeline::default(),
+            watch: None,
             prompt: None,
             status: None,
             last_warning: None,
@@ -266,12 +283,79 @@ impl App {
         self
     }
 
+    /// Live rewind: `player` reads the recording that `recording` describes.
+    pub fn with_recording(mut self, player: Player, recording: RecordingInfo, marks: Sender<Message>) -> App {
+        self.player = Some(player);
+        self.recording = Some(recording);
+        self.marks_tx = Some(marks);
+        self
+    }
+
+    /// Without a recording, marks still go into the event stream.
+    pub fn with_marks(mut self, marks: Sender<Message>) -> App {
+        self.marks_tx = Some(marks);
+        self
+    }
+
+    /// Replays a recorded file. The timeline is built from all of its
+    /// events, and the view starts at the end, showing the final state.
+    pub fn replaying(mut self, mut player: Player) -> App {
+        let mut timeline = Timeline::default();
+        if let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
+            self.set_status(format!("reading the recording: {e:#}"));
+        }
+        let end = player.total_events();
+        if let Err(e) = player.seek_index(end) {
+            self.set_status(format!("reading the recording: {e:#}"));
+        }
+        self.timeline = timeline;
+        self.player = Some(player);
+        self.replay = true;
+        self.mode = Mode::History { playing: false, speed: 1.0 };
+        self
+    }
+
+    /// The model being shown.
+    pub fn view(&self) -> &Model {
+        match &self.mode {
+            Mode::Live => &self.model,
+            Mode::Frozen(m) => m,
+            Mode::History { .. } => self.player.as_ref().map_or(&self.model, |p| p.model()),
+        }
+    }
+
+    pub fn following(&self) -> bool {
+        matches!(self.mode, Mode::Live)
+    }
+
+    /// Time the view stands at.
+    pub fn playhead(&self) -> u64 {
+        match &self.mode {
+            Mode::History { .. } => self.player.as_ref().map_or(0, |p| p.playhead()),
+            _ => self.view().last_ts_ns(),
+        }
+    }
+
     // ----- incoming data -------------------------------------------------
 
     pub fn ingest(&mut self, msg: Message) {
         match msg {
-            Message::Events(events) if self.paused => self.pending.extend(events),
-            Message::Events(events) => events.into_iter().for_each(|e| self.model.apply(e)),
+            Message::Events(events) => {
+                for e in events {
+                    self.timeline.observe(&e);
+                    self.model.apply(e.clone());
+                    // While following the present, a change to the watched
+                    // cell is announced; playback of the past stops on it
+                    // instead (see `tick`).
+                    if self.following()
+                        && let Some(w) = self.watch.as_mut()
+                        && w.check(&self.model, &e)
+                    {
+                        let msg = format!("watched cell changed: {}", describe(&e));
+                        self.set_status(msg);
+                    }
+                }
+            }
             Message::Warning(w) => {
                 self.set_status(format!("warning: {w}"));
                 self.last_warning = Some(w);
@@ -279,17 +363,186 @@ impl App {
         }
     }
 
-    pub fn pending_events(&self) -> usize {
-        self.pending.len()
+    // ----- time ----------------------------------------------------------
+
+    /// Leaves the present for the latest recorded moment, paused.
+    fn enter_history(&mut self) -> bool {
+        if !matches!(self.mode, Mode::Live) {
+            return true;
+        }
+        let Some(player) = self.player.as_mut() else {
+            self.set_status("no recording in this session: start without --no-dvr to move through time");
+            return false;
+        };
+        player.refresh();
+        let end = player.total_events();
+        if let Err(e) = player.seek_index(end) {
+            self.set_status(format!("reading the recording: {e:#}"));
+            return false;
+        }
+        // The hex view reads the live process, which no longer matches.
+        self.hex = None;
+        self.mode = Mode::History { playing: false, speed: 1.0 };
+        true
+    }
+
+    fn go_live(&mut self) {
+        if self.replay {
+            self.seek(|p| {
+                let end = p.total_events();
+                p.seek_index(end)
+            });
+            self.set_status("end of the recording");
+        } else {
+            self.mode = Mode::Live;
+            self.set_status("following the present again");
+        }
+    }
+
+    fn go_start(&mut self) {
+        if self.enter_history() {
+            self.seek(|p| p.seek_index(0));
+        }
+    }
+
+    /// Runs a player operation and reports errors.
+    fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) {
+        if let Some(p) = self.player.as_mut()
+            && let Err(e) = f(p)
+        {
+            self.set_status(format!("reading the recording: {e:#}"));
+        }
     }
 
     fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        if !self.paused {
-            for e in self.pending.drain(..) {
-                self.model.apply(e);
+        match &mut self.mode {
+            Mode::Live if self.player.is_some() => {
+                self.enter_history();
+                self.set_status("paused: collection and recording continue; space plays, $ returns to live");
+            }
+            Mode::Live => {
+                self.mode = Mode::Frozen(Box::new(self.model.clone()));
+                self.set_status("paused: display frozen, data still collected (no recording, so no rewind)");
+            }
+            Mode::Frozen(_) => self.mode = Mode::Live,
+            Mode::History { playing, speed } => {
+                *playing = !*playing;
+                let text = if *playing { format!("playing at ×{speed}") } else { "paused".to_string() };
+                self.set_status(text);
             }
         }
+    }
+
+    fn step(&mut self, forward: bool) {
+        if !self.enter_history() {
+            return;
+        }
+        if let Mode::History { playing, .. } = &mut self.mode {
+            *playing = false;
+        }
+        self.seek(|p| if forward { p.step_forward().map(|_| ()) } else { p.step_back().map(|_| ()) });
+        let pos = self.player.as_ref().map_or(0, |p| p.position());
+        let last = self.view().event_log().back().map(describe).unwrap_or_default();
+        self.set_status(format!("event {pos}: {last}"));
+    }
+
+    fn scrub(&mut self, seconds: f64) {
+        if !self.enter_history() {
+            return;
+        }
+        let t = self.playhead().saturating_add_signed((seconds * 1e9) as i64);
+        self.seek(|p| p.seek_time(t));
+    }
+
+    fn change_speed(&mut self, factor: f64) {
+        if let Mode::History { speed, .. } = &mut self.mode {
+            *speed = (*speed * factor).clamp(0.125, 64.0);
+            let text = format!("playback speed ×{speed}");
+            self.set_status(text);
+        } else {
+            self.set_status("speed applies to playback: pause first (space)");
+        }
+    }
+
+    fn set_mark(&mut self) {
+        let n = self.timeline.marks.len() + 1;
+        let label: Arc<str> = format!("mark {n}").into();
+        if self.following()
+            && let Some(tx) = &self.marks_tx
+        {
+            // The mark travels through the event stream, so it is recorded.
+            let ev =
+                Event::new(self.model.last_ts_ns(), mv_core::Source::Launcher, Body::Mark { label: label.clone() });
+            let _ = tx.send(Message::Events(vec![ev]));
+            self.set_status(format!("{label} set"));
+        } else {
+            let t = self.playhead();
+            self.timeline.marks.push((t, label.clone()));
+            self.set_status(format!("{label} set at +{:.1}s (kept for this session only)", self.timeline.rel(t)));
+        }
+    }
+
+    fn jump_to_next_mark(&mut self) {
+        let Some(t) = self.timeline.next_mark(self.playhead()) else {
+            self.set_status("no marks yet: m sets one");
+            return;
+        };
+        if self.enter_history() {
+            self.seek(|p| p.seek_time(t));
+            self.set_status(format!("mark at +{:.1}s", self.timeline.rel(t)));
+        }
+    }
+
+    fn toggle_watch(&mut self) {
+        if self.watch.take().is_some() {
+            self.set_status("watch removed");
+            return;
+        }
+        let Some(cursor) = self.grid.cursor else { return };
+        let len = self.grid.bytes_per_cell;
+        self.watch = Some(Watch::new(self.view(), cursor, len));
+        self.set_status(format!("watching {cursor:#x} ({}): playback stops when it changes", format_size(len)));
+    }
+
+    /// Advances playback by `elapsed` wall time. Returns true if the view
+    /// changed and needs drawing.
+    pub fn tick(&mut self, elapsed: Duration) -> bool {
+        let Mode::History { playing: true, speed } = self.mode else { return false };
+        let Some(player) = self.player.as_mut() else { return false };
+        player.refresh();
+        let target = player.playhead().saturating_add((elapsed.as_secs_f64() * speed * 1e9) as u64);
+        let mut watch = self.watch.take();
+        let mut hit = None;
+        let result = player.advance_to(target, |model, e| {
+            if let Some(w) = watch.as_mut()
+                && w.check(model, e)
+            {
+                hit = Some(describe(e));
+                return true;
+            }
+            false
+        });
+        self.watch = watch;
+        let at_end = player.position() >= player.total_events();
+        match result {
+            Err(e) => self.set_status(format!("reading the recording: {e:#}")),
+            Ok(_) if hit.is_some() => {
+                self.mode = Mode::History { playing: false, speed };
+                let t = self.timeline.rel(self.playhead());
+                self.set_status(format!("watched cell changed at +{t:.3}s: {}", hit.unwrap_or_default()));
+            }
+            Ok(_) if at_end && !self.replay => {
+                // Caught up with the present.
+                self.mode = Mode::Live;
+                self.set_status("caught up: following the present again");
+            }
+            Ok(_) if at_end => {
+                self.mode = Mode::History { playing: false, speed };
+                self.set_status("end of the recording");
+            }
+            Ok(_) => {}
+        }
+        true
     }
 
     // ----- status line ---------------------------------------------------
@@ -314,7 +567,7 @@ impl App {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::build(self.model.vmas().map(|v| (v.start, v.end)), self.geometry())
+        Layout::build(self.view().vmas().map(|v| (v.start, v.end)), self.geometry())
     }
 
     /// Whether the whole layout fits on screen.
@@ -343,11 +596,11 @@ impl App {
         self.grid.columns = columns.max(1);
         self.grid.term_rows = term_rows.max(1);
         if self.grid.fit {
-            let ranges: Vec<(u64, u64)> = self.model.vmas().map(|v| (v.start, v.end)).collect();
+            let ranges: Vec<(u64, u64)> = self.view().vmas().map(|v| (v.start, v.end)).collect();
             self.grid.bytes_per_cell = self.fit_granularity(&ranges);
         }
         if self.grid.cursor.is_none() {
-            self.grid.cursor = self.model.first_vma().map(|v| v.start);
+            self.grid.cursor = self.view().first_vma().map(|v| v.start);
         }
         if let Some(c) = self.grid.cursor {
             self.grid.cursor = Some(self.geometry().cell_base(c));
@@ -525,7 +778,7 @@ impl App {
 
     /// Zooms so that the mapping under the cursor fills the grid.
     fn fit_vma(&mut self) {
-        let Some(vma) = self.grid.cursor.and_then(|c| self.model.vma_at(c)).cloned() else {
+        let Some(vma) = self.grid.cursor.and_then(|c| self.view().vma_at(c)).cloned() else {
             self.set_status("no mapping under the cursor");
             return;
         };
@@ -545,9 +798,9 @@ impl App {
         let Some(cursor) = self.grid.cursor else { return };
         let b = self.grid.bytes_per_cell;
         let target = if forward {
-            self.model.next_vma(cursor.saturating_add(b - 1)).map(|v| v.start)
+            self.view().next_vma(cursor.saturating_add(b - 1)).map(|v| v.start)
         } else {
-            self.model.prev_vma(cursor).map(|v| v.start)
+            self.view().prev_vma(cursor).map(|v| v.start)
         };
         match target {
             Some(addr) => self.jump_to(addr),
@@ -575,7 +828,7 @@ impl App {
                 self.hex_jump(addr, true);
                 return;
             }
-            if self.model.vma_at(addr).is_none() {
+            if self.view().vma_at(addr).is_none() {
                 self.set_status(format!("{addr:#x} is not mapped; showing the nearest row"));
             }
             self.jump_to(addr);
@@ -589,7 +842,7 @@ impl App {
             .vmas()
             .filter(|v| v.start > after)
             .find(matches)
-            .or_else(|| self.model.vmas().find(matches))
+            .or_else(|| self.view().vmas().find(matches))
             .map(|v| (v.start, v.display_name().to_string()));
         match hit {
             Some((start, name)) => {
@@ -626,11 +879,17 @@ impl App {
     /// Opens the hex view at the cursor's cell.
     fn open_hex(&mut self) {
         let Some(cursor) = self.grid.cursor else { return };
+        if !self.following() {
+            self.set_status(
+                "memory contents are not recorded: the hex view shows the present only ($ returns to live)",
+            );
+            return;
+        }
         if self.memory.is_none() {
             self.set_status("this session has no access to memory contents");
             return;
         }
-        let addr = self.model.vma_at(cursor).map_or(cursor, |v| v.start.max(cursor));
+        let addr = self.view().vma_at(cursor).map_or(cursor, |v| v.start.max(cursor));
         self.hex = Some(HexState { cursor: addr & !7, top: addr & !(HEX_ROW_BYTES - 1), rows: 16, back: Vec::new() });
         self.publish_hex_focus();
     }
@@ -685,16 +944,16 @@ impl App {
     /// very thing we are observing.
     pub fn hex_word(&self) -> Result<u64, String> {
         let hex = self.hex.as_ref().ok_or("hex view is closed")?;
-        read_resident(&self.model, self.memory.as_deref(), hex.cursor, 8)
+        read_resident(self.view(), self.memory.as_deref(), hex.cursor, 8)
             .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
     }
 
     /// Follows the pointer under the hex cursor, if it points into a mapping.
     fn follow_pointer(&mut self) {
         match self.hex_word() {
-            Ok(v) if self.model.vma_at(v).is_some() => {
+            Ok(v) if self.view().vma_at(v).is_some() => {
                 self.hex_jump(v, true);
-                let name = self.model.vma_at(v).map(|m| m.display_name().to_string()).unwrap_or_default();
+                let name = self.view().vma_at(v).map(|m| m.display_name().to_string()).unwrap_or_default();
                 self.set_status(format!("followed {v:#x} into {name} (Backspace returns)"));
             }
             Ok(v) => self.set_status(format!("{v:#x} does not point into any mapping")),
@@ -733,8 +992,8 @@ impl App {
 
     /// Mappings in the table's current sort order.
     pub fn sorted_mappings(&self) -> Vec<&Vma> {
-        let mut v: Vec<&Vma> = self.model.vmas().collect();
-        let usage = |x: &Vma, f: fn(&mv_core::VmaUsage) -> u64| self.model.usage(x).map(f).unwrap_or(0);
+        let mut v: Vec<&Vma> = self.view().vmas().collect();
+        let usage = |x: &Vma, f: fn(&mv_core::VmaUsage) -> u64| self.view().usage(x).map(f).unwrap_or(0);
         match self.mappings_sort {
             SortKey::Address => {}
             SortKey::Size => v.sort_by_key(|x| std::cmp::Reverse(x.len())),
@@ -765,10 +1024,18 @@ impl App {
             KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()],
             KeyCode::Char(d @ '1'..='5') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
             KeyCode::Char('?') => self.tab = Tab::Help,
-            KeyCode::Char(' ') => {
-                self.toggle_pause();
-                self.set_status(if self.paused { "paused: display frozen, data still collected" } else { "resumed" });
-            }
+            KeyCode::Char(' ') => self.toggle_pause(),
+            KeyCode::Char(',') => self.step(false),
+            KeyCode::Char('.') => self.step(true),
+            KeyCode::Char('<') => self.scrub(-1.0),
+            KeyCode::Char('>') => self.scrub(1.0),
+            KeyCode::Char('(') => self.change_speed(0.5),
+            KeyCode::Char(')') => self.change_speed(2.0),
+            KeyCode::Char('^') => self.go_start(),
+            KeyCode::Char('$') => self.go_live(),
+            KeyCode::Char('m') => self.set_mark(),
+            KeyCode::Char('\'') => self.jump_to_next_mark(),
+            KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('c') => {
                 self.color_mode = self.color_mode.next();
                 self.set_status(format!("color by {}", self.color_mode.label()));
@@ -780,7 +1047,7 @@ impl App {
                 Tab::Map => self.handle_map_key(key),
                 Tab::Mappings => self.handle_mappings_key(key),
                 Tab::Threads => {
-                    let n = self.model.threads().len();
+                    let n = self.view().threads().len();
                     self.threads_selected = list_nav(key, self.threads_selected, n, self.grid.rows_visible as usize);
                 }
                 Tab::Events => self.handle_events_key(key),
@@ -851,14 +1118,14 @@ impl App {
                 }
             }
             _ => {
-                let n = self.model.vma_count();
+                let n = self.view().vma_count();
                 self.mappings_selected = list_nav(key, self.mappings_selected, n, self.grid.rows_visible as usize);
             }
         }
     }
 
     fn handle_events_key(&mut self, key: KeyEvent) {
-        let n = self.model.event_log().len();
+        let n = self.view().event_log().len();
         let page = self.grid.rows_visible as usize;
         self.events_scroll = match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.events_scroll + 1,
@@ -1150,7 +1417,7 @@ mod tests {
     }
 
     #[test]
-    fn pause_buffers_events_until_resumed() {
+    fn pause_without_a_recording_freezes_the_view() {
         let mut app = app_with(&[]);
         app.handle_key(key(KeyCode::Char(' ')));
         let perms = Perms::parse("rw-p").unwrap();
@@ -1165,9 +1432,9 @@ mod tests {
             kind: classify(perms, 0, None),
         };
         app.ingest(Message::Events(vec![Event::new(0, Source::ProcPoll, Body::Map(vma))]));
-        assert_eq!(app.model.vma_count(), 0);
-        assert_eq!(app.pending_events(), 1);
+        assert_eq!(app.view().vma_count(), 0, "the frozen view does not change");
+        assert_eq!(app.model.vma_count(), 1, "but the live model does");
         app.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(app.model.vma_count(), 1);
+        assert_eq!(app.view().vma_count(), 1);
     }
 }

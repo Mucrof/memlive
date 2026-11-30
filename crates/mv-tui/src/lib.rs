@@ -5,6 +5,7 @@
 //! the same way.
 
 pub mod app;
+pub mod history;
 pub mod palette;
 pub mod ui;
 
@@ -38,6 +39,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message
     let mut last_draw = Instant::now();
     let mut dirty = true;
     let mut collector_gone = false;
+    let mut last_tick = Instant::now();
     loop {
         // Apply everything that arrived since the last frame.
         while !collector_gone {
@@ -47,9 +49,14 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message
                 Err(TryRecvError::Disconnected) => collector_gone = true,
             }
         }
-        if dirty || drawn_generation != Some(app.model.generation()) || last_draw.elapsed() >= IDLE_REDRAW {
+        let now = Instant::now();
+        if app.tick(now - last_tick) {
+            dirty = true;
+        }
+        last_tick = now;
+        if dirty || drawn_generation != Some(app.view().generation()) || last_draw.elapsed() >= IDLE_REDRAW {
             terminal.draw(|f| ui::draw(f, &mut app))?;
-            drawn_generation = Some(app.model.generation());
+            drawn_generation = Some(app.view().generation());
             last_draw = Instant::now();
             dirty = false;
         }

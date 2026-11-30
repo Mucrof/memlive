@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 mv-core.workspace = true
+mv-format.workspace = true
 anyhow.workspace = true
 ratatui.workspace = true

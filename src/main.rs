@@ -5,7 +5,7 @@
 //! interface from `mv-tui`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -13,9 +13,11 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use mv_core::Message;
 use mv_core::focus::Focus;
+use mv_format::{Header, Player, Reader, Recorder};
 use mv_proc::{
     PollConfig, Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, doctor, launch, target,
 };
+use mv_tui::history::RecordingInfo;
 use mv_tui::{App, TargetSummary};
 
 #[derive(Parser)]
@@ -52,6 +54,11 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
+    /// Replay a recording made with --record (or recovered from a crash).
+    Replay {
+        /// The .mvr file.
+        file: PathBuf,
+    },
     /// Report which kernel features and privileges are available, and
     /// optionally whether a given process can be observed.
     Doctor {
@@ -76,6 +83,13 @@ struct PollArgs {
     /// Do not scan page tables (no residency shading or page states).
     #[arg(long)]
     no_pages: bool,
+    /// Record the session to this file (replay it with `mviewer replay`).
+    #[arg(long, value_name = "FILE")]
+    record: Option<PathBuf>,
+    /// Do not keep the temporary recording that lets you pause and rewind
+    /// a live session.
+    #[arg(long, conflicts_with = "record")]
+    no_dvr: bool,
 }
 
 impl PollArgs {
@@ -104,11 +118,50 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
     }
 }
 
-/// Starts the collectors for `pid`, runs the interface and stops everything
-/// when the user quits. `child` is the launched program in `run` mode.
+fn monotonic_ns() -> u64 {
+    mv_proc::clock::monotonic_ns()
+}
+
+fn recording_header(target: &TargetSummary) -> Header {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    Header {
+        version: mv_format::file::VERSION,
+        tool: format!("mviewer {}", env!("CARGO_PKG_VERSION")),
+        created_unix_ms: now.as_millis() as u64,
+        monotonic_at_creation_ns: monotonic_ns(),
+        host: format!("Linux {} {}", release.trim(), std::env::consts::ARCH),
+        target_pid: target.pid,
+        target_name: target.name.clone(),
+        target_cmdline: target.cmdline.clone(),
+        launched: target.launched,
+        residency: target.residency.clone(),
+    }
+}
+
+/// Where the temporary rewind recording goes: the per-user runtime
+/// directory (a RAM-backed tmpfs on most systems), else the temp directory.
+fn rewind_path(pid: u32) -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    dir.join(format!("mviewer-rewind-{pid}-{}.mvr", std::process::id()))
+}
+
+/// Under sudo, hands a recording to the user who ran sudo, so that it is
+/// not left owned by root in their directory.
+fn give_to_sudo_user(path: &Path) {
+    let (Ok(uid), Ok(gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) else { return };
+    let (Ok(uid), Ok(gid)) = (uid.parse(), gid.parse()) else { return };
+    let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+}
+
+/// Starts the collectors for `pid`, records the session if asked (or into
+/// a temporary rewind buffer), runs the interface and stops everything when
+/// the user quits. `child` is the launched program in `run` mode.
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std::process::Child>) -> Result<()> {
     let mut cfg = poll.config()?;
-    let (tx, rx) = mpsc::channel::<Message>();
+    // Collectors send into `tx`. With a recording, the recorder reads that
+    // channel, writes everything and forwards it to the interface's `rx`.
+    let (tx, collected) = mpsc::channel::<Message>();
     let focus = Arc::new(Focus::default());
     let maps = Arc::new(SharedMaps::default());
     // Residency first: it opens pagemap now, so a permission problem is
@@ -129,14 +182,80 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
             }
         }
     };
+
+    let record_path = match (&poll.record, poll.no_dvr) {
+        (Some(path), _) => Some((path.clone(), true)),
+        (None, false) => Some((rewind_path(pid), false)),
+        (None, true) => None,
+    };
+    let mut app = App::new(target.clone()).with_focus(focus).with_memory(Box::new(ProcessMemory::new(pid)));
+    let (rx, recorder) = match &record_path {
+        Some((path, kept)) => {
+            let (to_ui, rx) = mpsc::channel::<Message>();
+            let recorder = Recorder::spawn(path, &recording_header(&target), collected, to_ui)
+                .with_context(|| format!("starting the recording at {}", path.display()))?;
+            give_to_sudo_user(path);
+            let player = Player::new(Reader::open_live(path, recorder.index())?);
+            let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
+            app = app.with_recording(player, info, tx.clone());
+            (rx, Some(recorder))
+        }
+        None => {
+            app = app.with_marks(tx.clone());
+            (collected, None)
+        }
+    };
+
     // The poller owns a launched child: it collects the exit status and
     // terminates the program when dropped.
     let poller = Poller::spawn(pid, cfg, child, tx);
-    let app = App::new(target).with_focus(focus).with_memory(Box::new(ProcessMemory::new(pid)));
     let result = mv_tui::run(app, rx);
+    // Stopping the collectors drops the last senders, which lets the
+    // recorder write its index and footer.
     drop(residency);
     drop(poller);
+    if let (Some(recorder), Some((path, kept))) = (recorder, record_path) {
+        let stats = recorder.stats();
+        let finished = recorder.finish();
+        if kept {
+            let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
+            match &finished {
+                Ok(()) => eprintln!(
+                    "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
+                    mv_core::units::format_size(bytes),
+                    path.display(),
+                    path.display()
+                ),
+                Err(e) => eprintln!("the recording at {} is incomplete: {e:#}", path.display()),
+            }
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
     result
+}
+
+fn replay(file: &Path) -> Result<()> {
+    let reader = Reader::open(file)?;
+    let recovered = reader.was_recovered();
+    let h = reader.header().clone();
+    let target = TargetSummary {
+        pid: h.target_pid,
+        name: h.target_name.clone(),
+        cmdline: h.target_cmdline.clone(),
+        launched: h.launched,
+        residency: format!("recorded with {}", h.residency),
+    };
+    let mut app = App::new(target).replaying(Player::new(reader));
+    if recovered {
+        app.set_status(
+            "this recording was not closed properly; everything up to the last complete chunk was recovered",
+        );
+    }
+    // Nothing is collected while replaying: the channel has no sender.
+    let (_, rx) = mpsc::channel::<Message>();
+    mv_tui::run(app, rx)
 }
 
 fn main() -> Result<()> {
@@ -168,6 +287,7 @@ fn main() -> Result<()> {
             target.cmdline = command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
             watch(pid, &poll, target, Some(child))
         }
+        Command::Replay { file } => replay(&file),
         Command::Doctor { pid } => {
             print!("{}", doctor::run(pid));
             Ok(())
