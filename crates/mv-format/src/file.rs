@@ -428,7 +428,8 @@ impl Out {
     /// See [`Writer::forget_oldest`].
     fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
         let at_least = self.pos.saturating_sub(keep);
-        let cut = {
+        // The chunks before the cut, in write order, so by offset.
+        let (cut, taken) = {
             let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
             let Some(k) = index.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied() else {
                 return Ok(None);
@@ -436,11 +437,17 @@ impl Out {
             if k.offset <= self.kept_from {
                 return Ok(None);
             }
-            index.retain(|c| c.offset >= k.offset);
-            k
+            let first = index.partition_point(|c| c.offset < k.offset);
+            (k, index.drain(..first).collect::<Vec<_>>())
         };
         let len = cut.offset - self.kept_from;
-        punch_hole(self.out.get_ref(), self.kept_from, len).context("giving back the oldest part of the recording")?;
+        if let Err(e) = punch_hole(self.out.get_ref(), self.kept_from, len) {
+            // Their bytes are still there: readers may go back to them.
+            if let Ok(mut index) = self.index.lock() {
+                index.splice(0..0, taken);
+            }
+            return Err(e).context("giving back the oldest part of the recording");
+        }
         self.forgotten += len;
         self.state.forgotten.store(self.forgotten, Ordering::Release);
         self.kept_from = cut.offset;
