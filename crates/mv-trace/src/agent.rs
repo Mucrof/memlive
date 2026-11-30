@@ -29,9 +29,9 @@ use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
-    RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset,
-    total_bytes,
+    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, MAGIC,
+    MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION,
+    ring_offset, total_bytes,
 };
 use mv_ebpf_common::{Record, kind};
 
@@ -62,6 +62,9 @@ pub struct AgentConfig {
     /// When a ring is full, drop records (counted) instead of making the
     /// thread wait.
     pub drop_when_full: bool,
+    /// Walk stacks with the C runtime's unwinder, for programs built
+    /// without frame pointers (see [`FLAG_UNWIND`]).
+    pub unwind: bool,
 }
 
 impl Default for AgentConfig {
@@ -73,6 +76,7 @@ impl Default for AgentConfig {
             max_frames: 16,
             sample_every: 64,
             drop_when_full: false,
+            unwind: false,
         }
     }
 }
@@ -139,6 +143,7 @@ pub struct Agent {
     rings: OwnedFd,
     library: OwnedFd,
     shared: Arc<Shared>,
+    unwind: bool,
 }
 
 impl Agent {
@@ -181,12 +186,13 @@ impl Agent {
             h.slots = cfg.slots;
             h.ring_bytes = cfg.ring_bytes;
             h.fallback_bytes = cfg.fallback_bytes;
-            h.flags = if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 };
+            h.flags =
+                if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 } | if cfg.unwind { FLAG_UNWIND } else { 0 };
             h.max_frames = cfg.max_frames.min(MAX_FRAMES as u32);
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
-        Ok(Agent { rings, library, shared: Arc::new(shared) })
+        Ok(Agent { rings, library, shared: Arc::new(shared), unwind: cfg.unwind })
     }
 
     /// Environment variables for the program: the library in LD_PRELOAD
@@ -202,6 +208,12 @@ impl Agent {
             Ok(path) if !path.is_empty() => path,
             _ => format!("/proc/self/fd/{}", self.library.as_raw_fd()),
         };
+        // The unwinder lives in libgcc_s, which C++ and Rust programs load
+        // anyway; preloaded for the others, so that the agent finds it when
+        // it is loaded, without loading anything itself.
+        if self.unwind {
+            preload = format!("{preload}:libgcc_s.so.1");
+        }
         if let Ok(user) = std::env::var("LD_PRELOAD")
             && !user.trim().is_empty()
         {

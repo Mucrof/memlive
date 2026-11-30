@@ -38,7 +38,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
-    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
+    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
     RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION,
     ring_offset, total_bytes,
 };
@@ -159,8 +159,29 @@ fn active() -> bool {
 /// it through [`active`] instead.
 extern "C" fn on_load() {
     // SAFETY: runs once, when the library is loaded.
-    unsafe { find_real_functions() };
+    unsafe {
+        find_real_functions();
+        find_unwinder();
+    }
     active();
+}
+
+/// `_Unwind_Backtrace` and `_Unwind_GetIP` of the C runtime (libgcc_s),
+/// if the program has it: C++ and Rust programs do, and mviewer preloads it
+/// for others when asked to unwind (FLAG_UNWIND). Looked up when the
+/// library is loaded, where `dlsym` may allocate.
+static UNWIND_BACKTRACE: AtomicUsize = AtomicUsize::new(0);
+static UNWIND_GET_IP: AtomicUsize = AtomicUsize::new(0);
+/// Whether stacks are unwound with them (FLAG_UNWIND, and both found).
+static UNWIND: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn find_unwinder() {
+    let backtrace = libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_Backtrace".as_ptr());
+    let get_ip = libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_GetIP".as_ptr());
+    if !backtrace.is_null() && !get_ip.is_null() {
+        UNWIND_GET_IP.store(get_ip as usize, Ordering::Relaxed);
+        UNWIND_BACKTRACE.store(backtrace as usize, Ordering::Release);
+    }
 }
 
 #[used]
@@ -245,6 +266,8 @@ unsafe fn setup() -> bool {
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
     TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
+    let unwinder = UNWIND_BACKTRACE.load(Ordering::Acquire) != 0;
+    UNWIND.store((flags & FLAG_UNWIND != 0 && unwinder) as u32, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
 
     // The key that says when a thread exits is made first: glibc calls the
@@ -676,6 +699,68 @@ unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usiz
     n as u32
 }
 
+/// What the unwinder's callback fills: return addresses from the hook's
+/// call site on, which it recognizes by the frame-pointer walk's first
+/// address (the agent is built with frame pointers).
+struct Unwinding<'a> {
+    out: &'a mut [u64; MAX_FRAMES],
+    max: usize,
+    n: usize,
+    /// Still skipping the agent's own frames, up to `first`.
+    first: u64,
+    started: bool,
+}
+
+type UnwindFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+
+unsafe extern "C" fn unwind_frame(ctx: *mut c_void, arg: *mut c_void) -> c_int {
+    // _URC_NO_REASON to go on, _URC_END_OF_STACK to stop.
+    const GO_ON: c_int = 0;
+    const STOP: c_int = 5;
+    let u = &mut *(arg as *mut Unwinding);
+    let get_ip: unsafe extern "C" fn(*mut c_void) -> usize =
+        core::mem::transmute(UNWIND_GET_IP.load(Ordering::Relaxed));
+    let ip = get_ip(ctx) as u64;
+    if !u.started {
+        if ip != u.first {
+            return GO_ON;
+        }
+        u.started = true;
+    }
+    if ip == 0 || u.n >= u.max {
+        return STOP;
+    }
+    u.out[u.n] = ip;
+    u.n += 1;
+    GO_ON
+}
+
+/// The stack of the hook whose frame is at `fp`: by frame pointers, or with
+/// the C runtime's unwinder when asked to (FLAG_UNWIND), which also finds
+/// the frames of code built without frame pointers. Falls back to the
+/// frame pointers' first frame if the unwinder does not reach the call
+/// site.
+#[inline(always)]
+unsafe fn stack(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
+    if max == 0 {
+        return 0;
+    }
+    let n = walk(fp, top, out, max);
+    if UNWIND.load(Ordering::Relaxed) == 0 || max < 2 {
+        return n;
+    }
+    let mut u = Unwinding { first: out[0], out, max, n: 0, started: false };
+    let backtrace: unsafe extern "C" fn(UnwindFn, *mut c_void) -> c_int =
+        core::mem::transmute(UNWIND_BACKTRACE.load(Ordering::Relaxed));
+    backtrace(unwind_frame, &mut u as *mut Unwinding as *mut c_void);
+    if u.n == 0 {
+        // Never reached the call site: what the frame pointers gave, which
+        // the unwinder left as it was.
+        return n;
+    }
+    u.n as u32
+}
+
 // ----- recording ---------------------------------------------------------------
 
 /// One call being recorded.
@@ -803,7 +888,7 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         rec.h.ret = ret as u64;
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 };
+        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
         ret
@@ -970,7 +1055,7 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         rec.h.entry_ns = ts;
         rec.h.ts_ns = ts;
         let max = (MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize).min(MAX_FRAMES - MAX_TEXT / 8);
-        rec.h.nframes = if stack && max > 0 { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 } else { 0 };
+        rec.h.nframes = if stack { self::stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16 } else { 0 };
         let mut n = 0;
         if !text.is_null() {
             while n < MAX_TEXT && *text.add(n) != 0 {
@@ -1151,7 +1236,7 @@ unsafe fn mapping_call(fp: usize, k: u32, func_: u8, args: [u64; 3], ret: u64, e
         };
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 };
+        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, ts, ts, 2);
     });

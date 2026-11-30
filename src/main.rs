@@ -259,6 +259,20 @@ struct LaunchArgs {
     /// When the agent's ring of a thread is full: wait or drop.
     #[arg(long, value_enum, default_value_t = OnFull::Block)]
     on_full: OnFull,
+    /// How the agent walks call stacks: by frame pointers (fast), or with
+    /// the unwind tables (`dwarf`), which also see through code built
+    /// without frame pointers (plain `gcc -O2`, Rust by default), for about
+    /// a microsecond more per call.
+    #[arg(long, value_enum, default_value_t = Unwind::Fp)]
+    unwind: Unwind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Unwind {
+    /// Frame pointers.
+    Fp,
+    /// The program's unwind tables (.eh_frame), through libgcc's unwinder.
+    Dwarf,
 }
 
 /// What `mviewer record` keeps.
@@ -1038,7 +1052,11 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     }
     let agent = if use_agent {
-        let cfg = mv_trace::agent::AgentConfig { drop_when_full: args.on_full == OnFull::Drop, ..Default::default() };
+        let cfg = mv_trace::agent::AgentConfig {
+            drop_when_full: args.on_full == OnFull::Drop,
+            unwind: args.unwind == Unwind::Dwarf,
+            ..Default::default()
+        };
         Some(mv_trace::agent::Agent::create(&cfg)?)
     } else {
         None

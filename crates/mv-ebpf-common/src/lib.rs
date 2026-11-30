@@ -331,7 +331,7 @@ pub mod agent {
     /// Version 2 adds the calls that change the address space; version 3
     /// the process of each ring and record, for children followed from
     /// their fork.
-    pub const VERSION: u32 = 3;
+    pub const VERSION: u32 = 4;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -351,6 +351,12 @@ pub mod agent {
     /// that starts a program with the agent records too; otherwise only the
     /// target records.
     pub const FLAG_FOLLOW_FORKS: u32 = 4;
+
+    /// Bit in [`Header::flags`]: walk stacks with the unwinder of the C
+    /// runtime (`_Unwind_Backtrace`, which reads the program's `.eh_frame`)
+    /// instead of frame pointers, for programs built without them. Costs about
+    /// a microsecond more per call.
+    pub const FLAG_UNWIND: u32 = 8;
 
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
