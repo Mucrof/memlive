@@ -440,19 +440,7 @@ impl Out {
             k
         };
         let len = cut.offset - self.kept_from;
-        let fd = std::os::fd::AsRawFd::as_raw_fd(self.out.get_ref());
-        // SAFETY: fallocate on our own open file, within what was written.
-        let status = unsafe {
-            libc::fallocate(
-                fd,
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                self.kept_from as libc::off_t,
-                len as libc::off_t,
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::last_os_error()).context("giving back the oldest part of the recording");
-        }
+        punch_hole(self.out.get_ref(), self.kept_from, len).context("giving back the oldest part of the recording")?;
         self.forgotten += len;
         self.state.forgotten.store(self.forgotten, Ordering::Release);
         self.kept_from = cut.offset;
@@ -939,4 +927,41 @@ impl Reader {
         let raw = self.read_payload(meta)?;
         codec::decode_capture(&raw)
     }
+}
+
+/// Frees the disk space of `[offset, offset + len)` of `file`, keeping its
+/// size and the offsets of what follows.
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    // SAFETY: fallocate on our own open file, within what was written.
+    let status = unsafe {
+        libc::fallocate(
+            fd,
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset as libc::off_t,
+            len as libc::off_t,
+        )
+    };
+    if status == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Frees the disk space of `[offset, offset + len)` of `file` (APFS).
+#[cfg(target_os = "macos")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: offset as libc::off_t,
+        fp_length: len as libc::off_t,
+    };
+    // SAFETY: fcntl on our own open file with a valid argument.
+    let status = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &hole) };
+    if status == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn punch_hole(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Err(std::io::Error::other("this system cannot free part of a file"))
 }
