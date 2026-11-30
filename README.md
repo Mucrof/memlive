@@ -37,7 +37,9 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
 - **Child processes** (`-f`): each child the program forks or spawns gets a
   session of its own; `P` switches between them. A child of a program
   started with `mviewer run`, or of one attached as root, is traced from
-  its fork, and starts with its parent's memory and heap blocks.
+  its fork, and starts with its parent's memory and heap blocks. All the
+  processes share one clock: pausing, moving in time or playing moves every
+  one of them, and `P` shows the next at the same moment.
 
 The Help tab (`?`) explains every color and key.
 
@@ -55,8 +57,12 @@ The Help tab (`?`) explains every color and key.
 as yourself, with your terminal and files. `mviewer serve -- cmd args`
 starts a program without root that keeps this terminal, for interactive
 programs (a shell, Python's prompt), watched with `mviewer view` from
-another. `mviewer doctor [PID]` reports what this machine allows and what
-tracing costs on it.
+another. Serve takes `-f` too, and any number of viewers, one after the
+other or at once: a viewer that connects later starts from the state the
+program is in. Serve ends with its last viewer, unless `--stay` keeps it
+collecting for a viewer to come back; `mviewer view --record FILE` records
+what it shows. `mviewer doctor [PID]` reports what this machine allows and
+what tracing costs on it.
 
 ## Recording
 
@@ -74,8 +80,9 @@ mviewer replay out.mvr [child.mvr ...]
 mviewer export out.mvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
-The snapshots level keeps a model of the program every so often instead of
-every event, for programs watched for hours. Recordings survive a crash up
+The recordings of a program and its children (`-f`) replay together on one
+clock, as they ran. The snapshots level keeps a model of the program every
+so often instead of every event, for programs watched for hours. Recordings survive a crash up
 to their last complete chunk. A pprof export with `--range` gives, per call
 stack, what was allocated in the window and what of it is still live at its
 end; `jsonl` writes the events, one JSON object per line, for scripts.
