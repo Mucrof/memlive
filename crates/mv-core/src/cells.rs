@@ -4,7 +4,7 @@ use crate::heap::HeapSummary;
 use crate::layout::Geometry;
 use crate::model::Model;
 use crate::pages::PageCounts;
-use crate::vma::{Vma, VmaKind};
+use crate::vma::Vma;
 
 /// What the grid needs to draw one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,8 +24,9 @@ pub struct CellSummary {
     pub pages: PageCounts,
     /// The allocator's view of the cell, while allocations are traced.
     pub heap: HeapSummary,
-    /// The cell belongs to the allocator: the brk heap, an arena, or memory
-    /// holding traced blocks.
+    /// The cell belongs to the allocator: the brk heap, an arena, a mapping
+    /// the allocator made, or memory holding traced blocks (see
+    /// [`Model::arena_of`]).
     pub heap_like: bool,
     /// Part of a heap that existed before allocation tracing started, about
     /// which nothing is known yet: no traced block, nothing known free.
@@ -62,6 +63,13 @@ pub fn summarize_row(
     let b = geom.bytes_per_cell;
     let row_end = base.saturating_add(geom.row_bytes());
     let vmas: Vec<&Vma> = model.overlapping(base, row_end).collect();
+    let heap = model.heap();
+    let traced = heap.since_ns.is_some();
+    // Which mappings of the row are allocator memory that can hold blocks,
+    // once per mapping rather than once per cell. The inaccessible rest of
+    // an arena holds none: it is reserved address space, not free memory.
+    let allocator: Vec<bool> =
+        vmas.iter().map(|v| traced && !v.perms.is_none() && model.arena_of(v).is_some()).collect();
     let mut first = 0;
     let mut tally: Vec<(u64, u64)> = Vec::new();
     for c in 0..geom.cells_per_row() {
@@ -70,7 +78,8 @@ pub fn summarize_row(
         tally.clear();
         let mut summary = CellSummary::default();
         let mut owner_bytes = 0;
-        for v in &vmas[first..] {
+        let mut owner_index = 0;
+        for (i, v) in vmas.iter().enumerate().skip(first) {
             if v.start >= ce {
                 break;
             }
@@ -83,6 +92,7 @@ pub fn summarize_row(
             if overlap > owner_bytes {
                 owner_bytes = overlap;
                 summary.owner = Some(v.start);
+                owner_index = i;
             }
             let class = class_of(v);
             match tally.iter_mut().find(|(k, _)| *k == class) {
@@ -103,16 +113,15 @@ pub fn summarize_row(
         summary.dominant = best.map(|(k, _)| k);
         if summary.mapped > 0 {
             summary.pages = model.residency().counts(cs, ce);
-            let heap = model.heap();
-            if heap.since_ns.is_some() {
+            if traced {
                 summary.heap = heap.summary(cs, ce);
-                let owner = summary.owner.and_then(|o| model.vma_at(o));
-                let allocator = owner.is_some_and(|v| matches!(v.kind, VmaKind::Heap | VmaKind::Malloc));
+                let owner = vmas[owner_index];
+                let allocator = allocator[owner_index];
                 summary.heap_like = allocator || summary.heap.allocated > 0;
                 summary.unknown = allocator
                     && summary.heap.allocated == 0
                     && summary.heap.known_free == 0
-                    && !heap.is_fresh(cs.max(owner.map_or(cs, |v| v.start)), ce.min(owner.map_or(ce, |v| v.end)));
+                    && !heap.is_fresh(cs.max(owner.start), ce.min(owner.end));
             }
         }
         out.push(summary);

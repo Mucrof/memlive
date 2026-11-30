@@ -5,6 +5,7 @@
 //! model and the replay of recordings work on any platform. Everything
 //! Linux-specific lives in `mv-proc`.
 
+pub mod arena;
 pub mod cells;
 pub mod event;
 pub mod focus;

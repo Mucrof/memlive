@@ -1225,15 +1225,15 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|r| {
             Row::new(vec![
-                Cell::from(format!("{}{}", r.name, if r.partly_unknown { " *" } else { "" })),
+                Cell::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
                 Cell::from(size(r.usable)),
                 Cell::from(size(r.resident)),
                 Cell::from(size(r.live)),
                 Cell::from(r.blocks.to_string()),
                 Cell::from(size(r.free())),
                 Cell::from(size(r.bloat())),
-                Cell::from(if r.standalone { "-".into() } else { size(r.largest_free) }),
-                Cell::from(if r.standalone { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
+                Cell::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
+                Cell::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
             ])
         })
         .collect();

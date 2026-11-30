@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
+use mv_core::Model;
+use mv_core::arena::ArenaId;
 use mv_core::heap::{Heap, StackId};
 use mv_core::pages::PAGE_SIZE;
-use mv_core::{Model, VmaKind};
 
 /// What solo mode keeps: everything else is dimmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,9 +121,9 @@ pub struct Baseline {
 }
 
 /// One allocator arena, for the Stats tab.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ArenaRow {
-    pub name: String,
+    pub id: ArenaId,
     pub start: u64,
     pub end: u64,
     /// Bytes mapped with access (the reserved, inaccessible part of an arena
@@ -136,11 +137,32 @@ pub struct ArenaRow {
     /// Whether the arena existed before tracing: its live figures miss the
     /// blocks allocated before.
     pub partly_unknown: bool,
-    /// The row of blocks mapped on their own: fragmentation does not apply.
-    pub standalone: bool,
 }
 
 impl ArenaRow {
+    fn new(id: ArenaId) -> ArenaRow {
+        ArenaRow {
+            id,
+            start: u64::MAX,
+            end: 0,
+            usable: 0,
+            resident: 0,
+            live: 0,
+            blocks: 0,
+            largest_free: 0,
+            partly_unknown: false,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.id.label()
+    }
+
+    /// The row of blocks mapped on their own: fragmentation does not apply.
+    pub fn standalone(&self) -> bool {
+        self.id == ArenaId::OnTheirOwn
+    }
+
     pub fn free(&self) -> u64 {
         self.usable.saturating_sub(self.live)
     }
@@ -154,69 +176,37 @@ impl ArenaRow {
     /// free extent (0% when all free memory is in one piece).
     pub fn fragmentation(&self) -> f64 {
         let free = self.free();
-        if free == 0 || self.standalone { 0.0 } else { 1.0 - self.largest_free.min(free) as f64 / free as f64 }
+        if free == 0 || self.standalone() { 0.0 } else { 1.0 - self.largest_free.min(free) as f64 / free as f64 }
     }
 }
 
-/// glibc's per-thread arenas are 64 MiB-aligned regions (HEAP_MAX_SIZE on
-/// 64-bit systems), so everything in one such block belongs to one arena.
-const ARENA_ALIGN: u64 = 64 << 20;
-
-/// Arenas of the allocator: the brk heap, each 64 MiB-aligned arena, and all
-/// blocks mapped on their own, together.
+/// Arenas of the allocator: the brk heap, each per-thread arena, and all
+/// blocks mapped on their own, together, as [`Model::arena_of`] tells them
+/// apart (the map's arena colors use the same).
 pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     let heap = model.heap();
     let mut rows: Vec<ArenaRow> = Vec::new();
-    let mut large = ArenaRow { name: "blocks mapped on their own".into(), standalone: true, ..Default::default() };
+    let mut large = ArenaRow::new(ArenaId::OnTheirOwn);
     for v in model.vmas() {
-        let allocator = matches!(v.kind, VmaKind::Heap | VmaKind::Malloc);
-        let has_blocks = heap.overlapping(v.start, v.end).next().is_some();
-        if !allocator && !has_blocks {
-            continue;
-        }
-        let usable = if v.perms.is_none() { 0 } else { v.len() };
-        let counts = model.residency().counts(v.start, v.end);
-        let live = heap.allocated_in(v.start, v.end);
-        let blocks = heap.overlapping(v.start, v.end).count() as u64;
-        let partly_unknown = !heap.is_fresh(v.start, v.end);
-        let key = v.start & !(ARENA_ALIGN - 1);
-        let name = if v.name.as_deref() == Some("[heap]") {
-            "main arena (brk heap)".to_string()
-        } else if v.start % ARENA_ALIGN == 0
-            || rows.last().is_some_and(|r| r.start == key && r.name != "main arena (brk heap)")
-        {
-            format!("arena at {key:#x}")
+        let Some(id) = model.arena_of(v) else { continue };
+        let row = if id == ArenaId::OnTheirOwn {
+            &mut large
         } else {
-            // A large block mapped by itself.
-            large.usable += usable;
-            large.resident += counts.present * PAGE_SIZE;
-            large.live += live;
-            large.blocks += blocks;
-            large.partly_unknown |= partly_unknown;
-            continue;
-        };
-        match rows.last_mut() {
-            Some(r) if r.name == name => {
-                r.end = v.end;
-                r.usable += usable;
-                r.resident += counts.present * PAGE_SIZE;
-                r.live += live;
-                r.blocks += blocks;
-                r.partly_unknown |= partly_unknown;
+            match rows.iter().position(|r| r.id == id) {
+                Some(i) => &mut rows[i],
+                None => {
+                    rows.push(ArenaRow::new(id));
+                    rows.last_mut().expect("just pushed")
+                }
             }
-            _ => rows.push(ArenaRow {
-                name,
-                start: v.start,
-                end: v.end,
-                usable,
-                resident: counts.present * PAGE_SIZE,
-                live,
-                blocks,
-                largest_free: 0,
-                partly_unknown,
-                standalone: false,
-            }),
-        }
+        };
+        row.start = row.start.min(v.start);
+        row.end = row.end.max(v.end);
+        row.usable += if v.perms.is_none() { 0 } else { v.len() };
+        row.resident += model.residency().counts(v.start, v.end).present * PAGE_SIZE;
+        row.live += heap.allocated_in(v.start, v.end);
+        row.blocks += heap.overlapping(v.start, v.end).count() as u64;
+        row.partly_unknown |= !heap.is_fresh(v.start, v.end);
     }
     // Largest free extent: the longest stretch of an arena's usable memory
     // between live blocks.
@@ -233,7 +223,6 @@ pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
         r.largest_free = largest;
     }
     if large.blocks > 0 {
-        large.largest_free = 0;
         rows.push(large);
     }
     rows

@@ -1,0 +1,132 @@
+//! Which allocator arena a mapping belongs to.
+//!
+//! glibc serves allocations from arenas. The main arena grows the brk heap
+//! (`[heap]`). Every other arena lives in what glibc's source calls a heap:
+//! a region of `HEAP_MAX_SIZE` bytes (64 MiB on 64-bit systems), aligned to
+//! that size, mapped inaccessible and made accessible from its start as the
+//! arena grows. Blocks too large for an arena (128 KiB and up by default)
+//! are mapped one by one.
+//!
+//! Tracing system calls tells which mappings the allocator made: they are
+//! labelled [`VmaKind::Malloc`]. Arenas created before tracing started, and
+//! every arena of a program traced by the preload agent (which sees no
+//! system calls), are plain anonymous memory in `/proc/<pid>/maps`, so arenas
+//! are also recognized by their shape.
+
+use crate::model::Model;
+use crate::vma::{Vma, VmaKind};
+
+/// Size and alignment of glibc's per-thread arena regions on 64-bit systems.
+pub const ARENA_SIZE: u64 = 64 << 20;
+
+/// An allocator arena, or the blocks the allocator maps on their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ArenaId {
+    /// glibc's main arena: the brk heap.
+    Main,
+    /// A per-thread arena: the region of [`ARENA_SIZE`] bytes starting here.
+    At(u64),
+    /// Blocks mapped one by one, outside any arena.
+    OnTheirOwn,
+}
+
+impl ArenaId {
+    pub fn label(self) -> String {
+        match self {
+            ArenaId::Main => "main arena (brk heap)".to_string(),
+            ArenaId::At(base) => format!("arena at {base:#x}"),
+            ArenaId::OnTheirOwn => "blocks mapped on their own".to_string(),
+        }
+    }
+}
+
+/// Private anonymous memory without execute permission: what arenas and
+/// large blocks are made of.
+fn plain_anonymous(v: &Vma) -> bool {
+    matches!(v.kind, VmaKind::Anon | VmaKind::Guard | VmaKind::Malloc)
+}
+
+impl Model {
+    /// The arena `vma` belongs to, or `None` if it is not allocator memory
+    /// as far as can be told: neither the brk heap, nor an arena region,
+    /// nor labelled as made by the allocator, nor holding a traced block.
+    pub fn arena_of(&self, vma: &Vma) -> Option<ArenaId> {
+        if vma.name.as_deref() == Some("[heap]") {
+            return Some(ArenaId::Main);
+        }
+        if !plain_anonymous(vma) {
+            return None;
+        }
+        let base = vma.start & !(ARENA_SIZE - 1);
+        if self.is_arena_region(base) {
+            return Some(ArenaId::At(base));
+        }
+        let blocks = self.heap().overlapping(vma.start, vma.end).next().is_some();
+        (vma.kind == VmaKind::Malloc || blocks).then_some(ArenaId::OnTheirOwn)
+    }
+
+    /// Whether the region of [`ARENA_SIZE`] bytes at `base` has the shape of
+    /// a glibc arena: a mapping starts exactly at `base`, and private
+    /// anonymous mappings fill the region without a hole and without
+    /// reaching past either end of it (the allocator mapped it in one piece).
+    /// Merged thread stacks or a large block that happen to start at such an
+    /// address almost never end exactly at the end of the region.
+    fn is_arena_region(&self, base: u64) -> bool {
+        let end = base + ARENA_SIZE;
+        if !self.vma_at(base).is_some_and(|v| v.start == base) {
+            return false;
+        }
+        let mut pos = base;
+        for v in self.overlapping(base, end) {
+            if v.start != pos || v.end > end || !plain_anonymous(v) {
+                return false;
+            }
+            pos = v.end;
+        }
+        pos == end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Body, Event, Source};
+    use crate::vma::{Perms, classify};
+
+    fn map(m: &mut Model, start: u64, end: u64, perms: &str, name: Option<&str>) {
+        let perms = Perms::parse(perms).unwrap();
+        let kind = classify(perms, 0, name);
+        let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: name.map(Into::into), kind };
+        m.apply(Event::new(0, Source::ProcPoll, Body::Map(vma)));
+    }
+
+    #[test]
+    fn arenas_are_recognized_by_their_shape() {
+        let mut m = Model::default();
+        let base = 0x7f00_0000_0000u64;
+        map(&mut m, 0x5555_0000_0000, 0x5555_0002_1000, "rw-p", Some("[heap]"));
+        // An arena: accessible start, inaccessible rest, 64 MiB in all.
+        map(&mut m, base, base + 0x21000, "rw-p", None);
+        map(&mut m, base + 0x21000, base + ARENA_SIZE, "---p", None);
+        // Anonymous memory right after it, and a region that is not full.
+        map(&mut m, base + ARENA_SIZE, base + ARENA_SIZE + 0x10_0000, "rw-p", None);
+        let at = |m: &Model, addr: u64| m.arena_of(m.vma_at(addr).unwrap());
+        assert_eq!(at(&m, 0x5555_0000_1000), Some(ArenaId::Main));
+        assert_eq!(at(&m, base + 0x1000), Some(ArenaId::At(base)));
+        assert_eq!(at(&m, base + 0x30_0000), Some(ArenaId::At(base)), "the reserved rest belongs to it too");
+        assert_eq!(at(&m, base + ARENA_SIZE), None, "plain anonymous memory without blocks");
+    }
+
+    #[test]
+    fn mappings_crossing_the_region_or_files_are_not_arenas() {
+        let mut m = Model::default();
+        let base = 0x7f00_0000_0000u64;
+        // One mapping reaching past the region: merged thread stacks, say.
+        map(&mut m, base, base + ARENA_SIZE + 0x1000, "rw-p", None);
+        assert_eq!(m.arena_of(m.vma_at(base).unwrap()), None);
+        let mut m = Model::default();
+        map(&mut m, base, base + 0x1000, "rw-p", None);
+        map(&mut m, base + 0x1000, base + ARENA_SIZE, "r--p", Some("/usr/lib/data.bin"));
+        assert_eq!(m.arena_of(m.vma_at(base).unwrap()), None);
+    }
+}
