@@ -326,7 +326,12 @@ impl Translator {
             }
             kind::BRK => {
                 let new = r.ret as u64;
-                if let Some(old) = self.brk.replace(new) {
+                // The kernel side sees every call, so the previous one says
+                // where the break was. The preload agent sees only the
+                // program's own calls, not the allocator's, and says it
+                // itself (in the second argument).
+                let previous = self.brk.replace(new);
+                if let Some(old) = if a[1] != 0 { Some(a[1]) } else { previous } {
                     let (old_end, new_end) = (page_up(old), page_up(new));
                     if new_end > old_end {
                         let perms = Perms { read: true, write: true, exec: false, shared: false };
@@ -595,12 +600,14 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_numbers_its_stacks_apart() {
+    fn the_agent_numbers_its_stacks_apart_and_says_where_the_break_was() {
         let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent);
         let mut out = Vec::new();
-        let r = rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000);
+        // sbrk(0x2000) at a break the allocator had moved to 0x55_0001_0000.
+        let r = rec(kind::BRK, 1, 2, [0x55_0001_2000, 0x55_0001_0000, 0, 0, 0, 0], 0x55_0001_2000);
         t.translate_with_stack(&r, &[0x5510], &mut out);
-        let Body::Map { stack, .. } = &out[1].body else { panic!("{out:?}") };
-        assert_eq!((*stack, out[1].src), (2, Source::Agent), "even ids for the agent");
+        let Body::Map { vma, stack } = &out[1].body else { panic!("{out:?}") };
+        assert_eq!((vma.start, vma.end, vma.display_name(), *stack), (0x55_0001_0000, 0x55_0001_2000, "[heap]", 2));
+        assert_eq!(out[1].src, Source::Agent);
     }
 }

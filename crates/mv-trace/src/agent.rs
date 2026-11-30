@@ -7,8 +7,10 @@
 //! `mv_ebpf_common::agent`). The program inherits both descriptors.
 //!
 //! A reader thread here empties the rings every millisecond or so and turns
-//! the records into the same allocation events the eBPF probes produce, so
-//! that everything downstream (model, recording, interface) is shared. It
+//! the records into the same events the eBPF programs produce (allocations,
+//! and, when eBPF does not trace them, the program's calls that change its
+//! address space), so that everything downstream (model, recording,
+//! interface) is shared. It
 //! also hands rings of exited threads back to the pool, answers the agent's
 //! request to reset everything when the program executes another one, and
 //! reports what the agent costs the program.
@@ -25,10 +27,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE,
-    RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES,
+    RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
 };
-use mv_ebpf_common::kind;
+use mv_ebpf_common::{Record, kind};
 
 use crate::symbols::Symbols;
 use crate::translate::{Translator, glibc_usable_size};
@@ -211,6 +213,20 @@ impl Agent {
         vec![self.rings.as_raw_fd(), self.library.as_raw_fd()]
     }
 
+    /// Has the agent report the program's calls that change its address
+    /// space: for when eBPF does not trace them. Must be called before the
+    /// program is released.
+    pub fn report_mappings(&self) {
+        // SAFETY: as for `set_target`.
+        unsafe { (*(self.shared.ptr as *mut Header)).flags |= FLAG_TRACE_MAPPINGS };
+    }
+
+    /// Whether the agent reports the program's calls that change its
+    /// address space.
+    pub fn reports_mappings(&self) -> bool {
+        self.shared.header().flags & FLAG_TRACE_MAPPINGS != 0
+    }
+
     /// Only this process records (its children inherit the environment).
     /// Must be called before the program is released.
     pub fn set_target(&self, pid: u32) {
@@ -224,7 +240,7 @@ impl Agent {
     pub fn start(self, pid: u32, tx: SyncSender<Message>, clock: fn() -> u64) -> Result<AgentReader> {
         let symbols = Symbols::spawn(pid, tx.clone(), clock, Source::Agent);
         let translator =
-            Translator::new(None, |_, _| None).with_source(Source::Agent).with_symbolizer(symbols.sender());
+            Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
         // From here on every allocation is seen: the program has not run.
         let _ =
             tx.send(Message::Events(vec![Event::new(clock(), Source::Agent, Body::HeapTraced { from_start: true })]));
@@ -526,6 +542,26 @@ impl Reader {
             kind::TASK_EXIT => {
                 let body = Body::ThreadExit { tid: h.args[0] as u32 };
                 batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
+            }
+            // Changes of the address space, unpacked into the kernel side's
+            // arguments.
+            kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE => {
+                let a = h.args;
+                let args = match h.kind as u32 {
+                    kind::MMAP => [h.ret, a[0], h.func as u64, a[1] & 0xffff_ffff, a[1] >> 32, a[2]],
+                    _ => [a[0], a[1], a[2], 0, 0, 0],
+                };
+                let r = Record {
+                    kind: h.kind as u32,
+                    tid: h.tid,
+                    tgid: self.pid,
+                    flags: 0,
+                    entry_ns: h.entry_ns,
+                    ts_ns: h.ts_ns,
+                    args,
+                    ret: h.ret as i64,
+                };
+                self.translator.translate_with_stack(&r, frames, batch);
             }
             _ => {}
         }

@@ -18,6 +18,8 @@ pub mod kind {
     /// `mprotect` or `pkey_mprotect`: args are addr, len, prot.
     pub const MPROTECT: u32 = 4;
     /// `brk`: arg is the requested break; `ret` is the resulting break.
+    /// From the preload agent, which sees only the program's own calls (the
+    /// allocator moves the break too), arg 1 is the break before the call.
     pub const BRK: u32 = 5;
     /// `madvise` with an advice that discards pages: args are addr, len, advice.
     pub const MADVISE: u32 = 6;
@@ -306,7 +308,8 @@ pub mod agent {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"mvagent\0");
     /// Changes whenever the layout below changes: an agent of another
     /// mviewer build stays inactive rather than misreading the memory.
-    pub const VERSION: u32 = 1;
+    /// Version 2 adds the calls that change the address space.
+    pub const VERSION: u32 = 2;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -314,6 +317,12 @@ pub mod agent {
     /// Bit in [`Header::flags`]: when a ring is full, drop the record (and
     /// count it) instead of waiting for mviewer to make room.
     pub const FLAG_DROP_WHEN_FULL: u32 = 1;
+
+    /// Bit in [`Header::flags`]: report the program's calls that change its
+    /// address space (`mmap`, `munmap`, `mprotect`, `mremap`, `madvise`,
+    /// `brk`, `sbrk`). Set when eBPF does not trace the system calls, which it
+    /// does for every caller.
+    pub const FLAG_TRACE_MAPPINGS: u32 = 2;
 
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
@@ -402,8 +411,15 @@ pub mod agent {
     pub const HEADER_BYTES: usize = 128;
     pub const RING_HEADER_BYTES: usize = core::mem::size_of::<RingHeader>();
 
-    /// One allocator call. `kind` is [`super::kind::ALLOC`] (with `func`
-    /// from [`super::func`]) or [`super::kind::FREE`].
+    /// One call. `kind` is [`super::kind::ALLOC`] (with `func` from
+    /// [`super::func`]), [`super::kind::FREE`], one of the annotations, a
+    /// thread's start or exit, or a call that changed the address space.
+    /// Those take the eBPF records' arguments, packed into three: `mmap`
+    /// has its length, its flags in the low and its descriptor in the high
+    /// 32 bits of the second, and its offset, with the protection in `func`
+    /// and the address in `ret`; `mremap` its old address, old length and
+    /// new length, with the new address in `ret`; `brk` the requested and
+    /// the previous break, with the new one in `ret`; the others as eBPF.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
     pub struct RecordHeader {

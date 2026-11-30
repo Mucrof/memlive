@@ -372,7 +372,7 @@ fn status_counters(pid: u32) -> Vec<(u32, u64)> {
         .collect()
 }
 
-fn resolve_fd(tgid: u32, fd: i32) -> Option<FileInfo> {
+pub(crate) fn resolve_fd(tgid: u32, fd: i32) -> Option<FileInfo> {
     use std::os::unix::fs::MetadataExt;
     let link = format!("/proc/{tgid}/fd/{fd}");
     let path = std::fs::read_link(&link).ok()?;

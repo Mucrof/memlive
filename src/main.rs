@@ -942,8 +942,14 @@ impl Collectors {
         let mut child = ChildGuard(match launch {
             Some(mut l) => {
                 if let Some(agent) = l.agent.take() {
+                    // Without eBPF, the agent also sees the program's own
+                    // calls that change its address space.
+                    if tracer.is_none() {
+                        agent.report_mappings();
+                    }
+                    let what = if agent.reports_mappings() { "agent (malloc, mmap)" } else { "agent (malloc)" };
                     agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
-                    sources.push("agent (malloc)".to_string());
+                    sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
                     let _ = tx.send(Message::Warning(note));

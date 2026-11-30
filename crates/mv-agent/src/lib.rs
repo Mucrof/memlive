@@ -1,5 +1,6 @@
 //! The preload agent: reports every allocation and free of a program that
-//! mviewer launched.
+//! mviewer launched, its threads, and, when eBPF does not trace them, its calls
+//! that change its address space.
 //!
 //! `mviewer run` starts the program with this library in LD_PRELOAD. The
 //! dynamic loader then resolves the program's calls to malloc, free and
@@ -37,8 +38,8 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
-    FLAG_DROP_WHEN_FULL, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES,
-    RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    FLAG_DROP_WHEN_FULL, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE,
+    RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
 
@@ -50,6 +51,8 @@ unsafe extern "C" {
     fn __libc_memalign(alignment: usize, size: usize) -> *mut c_void;
     fn __libc_valloc(size: usize) -> *mut c_void;
     fn __libc_pvalloc(size: usize) -> *mut c_void;
+    /// sbrk under its second name, which the C library exports.
+    fn __sbrk(increment: libc::intptr_t) -> *mut c_void;
     /// The stack pointer when the program started: the top of the main
     /// thread's stack, as far as its frames go. Defined by the dynamic loader.
     static __libc_stack_end: *mut c_void;
@@ -74,6 +77,7 @@ static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
 static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
 static DROP_WHEN_FULL: AtomicU32 = AtomicU32::new(0);
+static TRACE_MAPPINGS: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
@@ -143,6 +147,8 @@ fn active() -> bool {
 /// library's start-up, after the loader switches to the real malloc) start
 /// it through [`active`] instead.
 extern "C" fn on_load() {
+    // SAFETY: runs once, when the library is loaded.
+    unsafe { find_real_functions() };
     active();
 }
 
@@ -191,7 +197,7 @@ unsafe fn setup() -> bool {
     let Some(fd) = env_fd() else { return false };
     // Look at the header read-only first: the descriptor may not be ours in
     // a process that merely inherited the environment.
-    let peek = libc::mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+    let peek = sys_mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
     if peek == libc::MAP_FAILED {
         return false;
     }
@@ -199,7 +205,7 @@ unsafe fn setup() -> bool {
     let (magic, version, slots, ring_bytes, fallback_bytes, target) =
         (h.magic, h.version, h.slots, h.ring_bytes, h.fallback_bytes, h.target_pid);
     let (flags, frames, sample_every) = (h.flags, h.max_frames, h.sample_every);
-    libc::munmap(peek, HEADER_BYTES);
+    sys_munmap(peek, HEADER_BYTES);
     if magic != MAGIC || version != VERSION {
         return false;
     }
@@ -215,7 +221,7 @@ unsafe fn setup() -> bool {
         return false;
     }
     let len = total_bytes(slots, ring_bytes, fallback_bytes);
-    let base = libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+    let base = sys_mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
     if base == libc::MAP_FAILED {
         return false;
     }
@@ -226,6 +232,7 @@ unsafe fn setup() -> bool {
     MAX_FRAMES_NOW.store(frames.min(MAX_FRAMES as u32), Ordering::Relaxed);
     SAMPLE_EVERY.store(sample_every.max(1), Ordering::Relaxed);
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
+    TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
 
     // The key that says when a thread exits is made first: glibc calls the
@@ -375,7 +382,9 @@ struct Local {
 /// with the others: the reader cannot see a record that waits for room,
 /// and would otherwise send newer events of other threads before it. Only
 /// a reallocated block's release keeps its time, the call's entry: it
-/// happened inside the call, before the record could be written.
+/// happened inside the call, before the record could be written; and so do
+/// changes of the address space, which are all written after their system
+/// call (a late one is then put in order by the model's guarded apply).
 unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
     let r = ring_header(index);
     let len = rec.h.len as u64;
@@ -413,9 +422,14 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
     let waited = if waited_since != 0 {
         let t = now();
         let realloc = rec.h.kind == kind::ALLOC as u8 && rec.h.func == func::REALLOC as u8;
-        rec.h.ts_ns = t;
-        if !realloc {
-            rec.h.entry_ns = t;
+        // A change of the address space is written after the system call:
+        // memory it released may already be another thread's, so it keeps
+        // the times it happened at.
+        if !changes_mappings(rec.h.kind as u32) {
+            rec.h.ts_ns = t;
+            if !realloc {
+                rec.h.entry_ns = t;
+            }
         }
         t - waited_since
     } else {
@@ -918,4 +932,295 @@ extern "C" fn started(slot: *mut c_void) -> *mut c_void {
         });
     }
     start(arg as *mut c_void)
+}
+
+// ----- the address space ----------------------------------------
+
+/// Whether `k` is one of the calls that change the address space.
+fn changes_mappings(k: u32) -> bool {
+    matches!(k, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE)
+}
+
+/// The functions wrapped below as the next library defines them (the C
+/// library's, unless another preloaded library wraps them too), found when
+/// the agent is loaded, in this order. Calls that arrive before then (from
+/// libraries started earlier) make the system call directly, which is all
+/// the C library's versions do on x86-64; `brk` goes through `__sbrk`,
+/// which keeps the C library's record of the break up to date.
+const REAL_NAMES: [&core::ffi::CStr; 7] =
+    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk"];
+const MMAP: usize = 0;
+const MUNMAP: usize = 1;
+const MPROTECT: usize = 2;
+const PKEY_MPROTECT: usize = 3;
+const MREMAP: usize = 4;
+const MADVISE: usize = 5;
+const BRK: usize = 6;
+static REAL: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+
+unsafe fn find_real_functions() {
+    for (i, name) in REAL_NAMES.iter().enumerate() {
+        REAL[i].store(libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) as usize, Ordering::Release);
+    }
+}
+
+fn real(i: usize) -> Option<usize> {
+    Some(REAL[i].load(Ordering::Acquire)).filter(|&f| f != 0)
+}
+
+/// A system call with up to six arguments, each passed as a whole register
+/// (the kernel reads 64 bits of each; a 32-bit value would leave the upper
+/// half undefined).
+unsafe fn sys(nr: libc::c_long, a: [u64; 6]) -> libc::c_long {
+    libc::syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5])
+}
+
+/// mmap, without passing through the wrapper below (the agent's own).
+unsafe fn sys_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void {
+    let a = [addr as u64, len as u64, prot as u64, flags as u64, fd as i64 as u64, off as u64];
+    sys(libc::SYS_mmap, a) as *mut c_void
+}
+
+unsafe fn sys_munmap(addr: *mut c_void, len: usize) -> c_int {
+    sys(libc::SYS_munmap, [addr as u64, len as u64, 0, 0, 0, 0]) as c_int
+}
+
+/// Whether the program's changes of its address space are reported now.
+#[inline(always)]
+fn mappings_traced() -> bool {
+    active() && TRACE_MAPPINGS.load(Ordering::Relaxed) != 0
+}
+
+/// Records a change of the address space that succeeded, made by the
+/// wrapper whose frame is `fp`: entered at `entry_ns`, with `func` and
+/// `args` packed as `RecordHeader` describes.
+#[inline(always)]
+unsafe fn mapping_call(fp: usize, k: u32, func_: u8, args: [u64; 3], ret: u64, entry_ns: u64) {
+    let _ = THREAD.try_with(|t| {
+        let ts = now();
+        let mut rec = new_record(k, func_ as u32, args);
+        (rec.h.entry_ns, rec.h.ts_ns, rec.h.ret) = (entry_ns, ts, ret);
+        let Some(call) = begin(t) else {
+            record_nested(rec);
+            return;
+        };
+        know_thread(t);
+        let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
+        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) };
+        rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
+        call.finish(&mut rec, ts, ts, 2);
+    });
+}
+
+type MmapFn = unsafe extern "C" fn(*mut c_void, usize, c_int, c_int, c_int, libc::off_t) -> *mut c_void;
+type RangeFn = unsafe extern "C" fn(*mut c_void, usize) -> c_int;
+type ProtectFn = unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int;
+type PkeyProtectFn = unsafe extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int;
+type MremapFn = unsafe extern "C" fn(*mut c_void, usize, usize, c_int, ...) -> *mut c_void;
+type BrkFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+#[inline(always)]
+unsafe fn mmap_impl(
+    fp: usize,
+    addr: *mut c_void,
+    len: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: libc::off_t,
+) -> *mut c_void {
+    let call = || match real(MMAP) {
+        // SAFETY: the C library's mmap has this signature.
+        Some(f) => core::mem::transmute::<usize, MmapFn>(f)(addr, len, prot, flags, fd, offset),
+        None => sys_mmap(addr, len, prot, flags, fd, offset),
+    };
+    if !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let p = call();
+    if p != libc::MAP_FAILED {
+        let packed = flags as u32 as u64 | (fd as u32 as u64) << 32;
+        mapping_call(fp, kind::MMAP, prot as u8, [len as u64, packed, offset as u64], p as u64, entry);
+    }
+    p
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mmap(
+    addr: *mut c_void,
+    len: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: libc::off_t,
+) -> *mut c_void {
+    let fp = frame_pointer();
+    mmap_impl(fp, addr, len, prot, flags, fd, offset)
+}
+
+/// The same function under its other name, for programs built with
+/// 64-bit file offsets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mmap64(
+    addr: *mut c_void,
+    len: usize,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: libc::off_t,
+) -> *mut c_void {
+    let fp = frame_pointer();
+    mmap_impl(fp, addr, len, prot, flags, fd, offset)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    let fp = frame_pointer();
+    let call = || match real(MUNMAP) {
+        // SAFETY: the C library's munmap has this signature.
+        Some(f) => core::mem::transmute::<usize, RangeFn>(f)(addr, len),
+        None => sys_munmap(addr, len),
+    };
+    if !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let r = call();
+    if r == 0 {
+        mapping_call(fp, kind::MUNMAP, 0, [addr as u64, len as u64, 0], 0, entry);
+    }
+    r
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
+    let fp = frame_pointer();
+    let call = || match real(MPROTECT) {
+        // SAFETY: the C library's mprotect has this signature.
+        Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, prot),
+        None => sys(libc::SYS_mprotect, [addr as u64, len as u64, prot as u64, 0, 0, 0]) as c_int,
+    };
+    if !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let r = call();
+    if r == 0 {
+        mapping_call(fp, kind::MPROTECT, 0, [addr as u64, len as u64, prot as u64], 0, entry);
+    }
+    r
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pkey_mprotect(addr: *mut c_void, len: usize, prot: c_int, pkey: c_int) -> c_int {
+    let fp = frame_pointer();
+    let call = || match real(PKEY_MPROTECT) {
+        // SAFETY: the C library's pkey_mprotect has this signature.
+        Some(f) => core::mem::transmute::<usize, PkeyProtectFn>(f)(addr, len, prot, pkey),
+        None => sys(libc::SYS_pkey_mprotect, [addr as u64, len as u64, prot as u64, pkey as u64, 0, 0]) as c_int,
+    };
+    if !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let r = call();
+    if r == 0 {
+        mapping_call(fp, kind::MPROTECT, 0, [addr as u64, len as u64, prot as u64], 0, entry);
+    }
+    r
+}
+
+/// mremap takes a fifth argument, the new address, only with
+/// `MREMAP_FIXED` or `MREMAP_DONTUNMAP` in its flags; it is declared with
+/// `...` for that. On x86-64 a variable argument travels in the same
+/// register as a fixed one, so the wrapper takes it as fixed, and passes
+/// it on only when the flags say it was given.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mremap(
+    old: *mut c_void,
+    old_len: usize,
+    new_len: usize,
+    flags: c_int,
+    new_addr: *mut c_void,
+) -> *mut c_void {
+    let fp = frame_pointer();
+    let new_addr =
+        if flags & (libc::MREMAP_FIXED | libc::MREMAP_DONTUNMAP) != 0 { new_addr } else { core::ptr::null_mut() };
+    let call = || match real(MREMAP) {
+        // SAFETY: the C library's mremap has this signature.
+        Some(f) => core::mem::transmute::<usize, MremapFn>(f)(old, old_len, new_len, flags, new_addr),
+        None => {
+            let a = [old as u64, old_len as u64, new_len as u64, flags as u64, new_addr as u64, 0];
+            sys(libc::SYS_mremap, a) as *mut c_void
+        }
+    };
+    if !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let p = call();
+    if p != libc::MAP_FAILED {
+        mapping_call(fp, kind::MREMAP, 0, [old as u64, old_len as u64, new_len as u64], p as u64, entry);
+    }
+    p
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    let fp = frame_pointer();
+    let call = || match real(MADVISE) {
+        // SAFETY: the C library's madvise has this signature.
+        Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, advice),
+        None => sys(libc::SYS_madvise, [addr as u64, len as u64, advice as u64, 0, 0, 0]) as c_int,
+    };
+    // Only advice that throws pages away changes what mviewer shows:
+    // MADV_DONTNEED, MADV_REMOVE, MADV_DONTNEED_LOCKED (as in eBPF).
+    if !matches!(advice, 4 | 9 | 24) || !mappings_traced() {
+        return call();
+    }
+    let entry = now();
+    let r = call();
+    if r == 0 {
+        mapping_call(fp, kind::MADVISE, 0, [addr as u64, len as u64, advice as u64], 0, entry);
+    }
+    r
+}
+
+/// The program sets its break itself (the allocator moves it too, through
+/// the C library's own `__sbrk`, which is not wrapped): the record says
+/// where it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn brk(addr: *mut c_void) -> c_int {
+    let fp = frame_pointer();
+    let traced = mappings_traced();
+    let before = if traced { __sbrk(0) as u64 } else { 0 };
+    let entry = if traced { now() } else { 0 };
+    let r = match real(BRK) {
+        // SAFETY: the C library's brk has this signature.
+        Some(f) => core::mem::transmute::<usize, BrkFn>(f)(addr),
+        None => {
+            let now = __sbrk(0) as isize;
+            if __sbrk((addr as isize).wrapping_sub(now)) as isize == -1 { -1 } else { 0 }
+        }
+    };
+    if traced && r == 0 {
+        mapping_call(fp, kind::BRK, 0, [addr as u64, before, 0], addr as u64, entry);
+    }
+    r
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
+    let fp = frame_pointer();
+    if increment == 0 || !mappings_traced() {
+        return __sbrk(increment);
+    }
+    let entry = now();
+    let old = __sbrk(increment);
+    if old as isize != -1 {
+        let new = (old as u64).wrapping_add(increment as u64);
+        mapping_call(fp, kind::BRK, 0, [new, old as u64, 0], new, entry);
+    }
+    old
 }

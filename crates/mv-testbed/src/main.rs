@@ -7,8 +7,9 @@
 //! go (which makes glibc reuse cached thread stacks). The kernel hands out
 //! the addresses one thread released to the next thread that asks, so the
 //! races between threads happen constantly. Then everything stops, the program
-//! prints `quiet` on stdout and sleeps until it is killed, leaving its mappings
-//! in place for comparison with /proc/<pid>/maps.
+//! prints how many of each call succeeded (`calls mmap N munmap N mprotect N
+//! mremap N madvise N`), then `quiet`, on stdout, and sleeps until it is
+//! killed, leaving its mappings in place for comparison with /proc/<pid>/maps.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -38,6 +39,18 @@ struct Region {
     len: usize,
 }
 
+/// Calls that succeeded, by kind: mmap, munmap, mprotect, mremap, madvise.
+#[derive(Default)]
+struct Calls([AtomicU64; 5]);
+
+impl Calls {
+    fn count(&self, kind: usize, ok: bool) {
+        if ok {
+            self.0[kind].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn mmap(len: usize, prot: i32) -> Option<Region> {
     // SAFETY: an anonymous private mapping; no existing memory is touched.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
@@ -45,7 +58,7 @@ fn mmap(len: usize, prot: i32) -> Option<Region> {
 }
 
 /// One thread's work: keeps up to 32 regions of its own and changes them.
-fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
+fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, calls: &Calls, allowed: &[u64]) {
     let mut rng = Rng(seed | 1);
     let mut regions: Vec<Region> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -63,7 +76,9 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
                     1 => libc::PROT_READ,
                     _ => libc::PROT_READ | libc::PROT_WRITE,
                 };
-                if let Some(r) = mmap(len, prot) {
+                let region = mmap(len, prot);
+                calls.count(0, region.is_some());
+                if let Some(r) = region {
                     if prot & libc::PROT_WRITE != 0 {
                         unsafe { std::ptr::write_volatile(r.addr as *mut u8, 1) };
                     }
@@ -72,7 +87,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
             }
             3 if !regions.is_empty() => {
                 let r = regions.swap_remove(rng.below(regions.len() as u64) as usize);
-                unsafe { libc::munmap(r.addr as *mut _, r.len) };
+                calls.count(1, unsafe { libc::munmap(r.addr as *mut _, r.len) } == 0);
             }
             4 if !regions.is_empty() => {
                 // Unmap a page in the middle: the mapping splits in two.
@@ -81,7 +96,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
                 if pages >= 3 {
                     let r = regions.swap_remove(i);
                     let cut = 1 + rng.below(pages as u64 - 2) as usize;
-                    unsafe { libc::munmap((r.addr + cut * PAGE) as *mut _, PAGE) };
+                    calls.count(1, unsafe { libc::munmap((r.addr + cut * PAGE) as *mut _, PAGE) } == 0);
                     regions.push(Region { addr: r.addr, len: cut * PAGE });
                     regions.push(Region { addr: r.addr + (cut + 1) * PAGE, len: r.len - (cut + 1) * PAGE });
                 }
@@ -93,7 +108,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
                 let n = 1 + rng.below((pages - first) as u64) as usize;
                 let prot =
                     [libc::PROT_NONE, libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE][rng.below(3) as usize];
-                unsafe { libc::mprotect((r.addr + first * PAGE) as *mut _, n * PAGE, prot) };
+                calls.count(2, unsafe { libc::mprotect((r.addr + first * PAGE) as *mut _, n * PAGE, prot) } == 0);
             }
             6 if !regions.is_empty() => {
                 // Resize, allowing the kernel to move the mapping.
@@ -101,6 +116,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
                 let new_len = (1 + rng.below(96) as usize) * PAGE;
                 let r = &mut regions[i];
                 let p = unsafe { libc::mremap(r.addr as *mut _, r.len, new_len, libc::MREMAP_MAYMOVE) };
+                calls.count(3, p != libc::MAP_FAILED);
                 if p != libc::MAP_FAILED {
                     r.addr = p as usize;
                     r.len = new_len;
@@ -108,7 +124,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, allowed: &[u64]) {
             }
             7 if !regions.is_empty() => {
                 let r = &regions[rng.below(regions.len() as u64) as usize];
-                unsafe { libc::madvise(r.addr as *mut _, r.len, libc::MADV_DONTNEED) };
+                calls.count(4, unsafe { libc::madvise(r.addr as *mut _, r.len, libc::MADV_DONTNEED) } == 0);
             }
             _ => {}
         }
@@ -127,12 +143,13 @@ fn mmap_storm(threads: usize, seconds: f64) {
     });
     let stop = Arc::new(AtomicBool::new(false));
     let ops = Arc::new(AtomicU64::new(0));
+    let calls = Arc::new(Calls::default());
     let workers: Vec<_> = (0..threads)
         .map(|i| {
-            let (stop, ops, allowed) = (stop.clone(), ops.clone(), allowed.clone());
+            let (stop, ops, calls, allowed) = (stop.clone(), ops.clone(), calls.clone(), allowed.clone());
             thread::Builder::new()
                 .name(format!("storm-{i}"))
-                .spawn(move || storm(0x9e37_79b9 * (i as u64 + 1), &stop, &ops, &allowed))
+                .spawn(move || storm(0x9e37_79b9 * (i as u64 + 1), &stop, &ops, &calls, &allowed))
                 .expect("spawning a worker")
         })
         .collect();
@@ -154,6 +171,8 @@ fn mmap_storm(threads: usize, seconds: f64) {
         let _ = w.join();
     }
     eprintln!("{} operations, {churned} short-lived threads", ops.load(Ordering::Relaxed));
+    let n = |i: usize| calls.0[i].load(Ordering::Relaxed);
+    println!("calls mmap {} munmap {} mprotect {} mremap {} madvise {}", n(0), n(1), n(2), n(3), n(4));
     println!("quiet");
     let _ = std::io::stdout().flush();
     loop {
