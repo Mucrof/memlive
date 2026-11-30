@@ -491,11 +491,13 @@ pub struct Watch {
     pub signature: u64,
     /// Times the cell changed while being watched.
     pub hits: u32,
+    /// When it last changed: in live mode the map flashes it for a second.
+    pub changed_ns: Option<u64>,
 }
 
 impl Watch {
     pub fn new(model: &Model, addr: u64, len: u64) -> Watch {
-        Watch { addr, len, signature: cell_signature(model, addr, len), hits: 0 }
+        Watch { addr, len, signature: cell_signature(model, addr, len), hits: 0, changed_ns: None }
     }
 
     /// Whether `event` touches the watched range.
@@ -514,6 +516,7 @@ impl Watch {
         }
         self.signature = sig;
         self.hits += 1;
+        self.changed_ns = Some(event.ts_ns);
         true
     }
 }

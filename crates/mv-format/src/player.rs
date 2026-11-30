@@ -228,6 +228,7 @@ impl Player {
     fn run(
         &mut self,
         limit: impl Fn(&Event, u64) -> bool,
+        mut before: impl FnMut(&Model, &Event),
         mut on_event: impl FnMut(&Model, &Event) -> bool,
     ) -> Result<Stop> {
         loop {
@@ -248,6 +249,7 @@ impl Player {
                 return Ok(Stop::Target);
             }
             self.playhead = self.playhead.max(ev.ts_ns);
+            before(&self.model, &ev);
             self.model.apply(ev.clone());
             if on_event(&self.model, &ev) {
                 return Ok(Stop::Callback);
@@ -261,7 +263,7 @@ impl Player {
         let keyframe =
             self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.first_index <= index).copied();
         self.restart_from(keyframe, index < self.position())?;
-        self.run(|_, pos| pos >= index, |_, _| false)?;
+        self.run(|_, pos| pos >= index, |_, _| {}, |_, _| false)?;
         Ok(())
     }
 
@@ -271,7 +273,7 @@ impl Player {
         let keyframe = self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= t).copied();
         let going_back = t < self.playhead;
         self.restart_from(keyframe, going_back)?;
-        self.run(|ev, _| ev.ts_ns > t, |_, _| false)?;
+        self.run(|ev, _| ev.ts_ns > t, |_, _| {}, |_, _| false)?;
         self.playhead = t;
         Ok(())
     }
@@ -279,7 +281,19 @@ impl Player {
     /// Plays forward up to time `t`, calling `on_event` after each event;
     /// stops early if it returns true.
     pub fn advance_to(&mut self, t: u64, on_event: impl FnMut(&Model, &Event) -> bool) -> Result<Stop> {
-        let stop = self.run(|ev, _| ev.ts_ns > t, on_event)?;
+        self.advance_to_with(t, |_, _| {}, on_event)
+    }
+
+    /// [`Player::advance_to`], with `before` shown each event and the model
+    /// it is about to be applied to (the map's flashes need the size of a
+    /// block that is freed).
+    pub fn advance_to_with(
+        &mut self,
+        t: u64,
+        before: impl FnMut(&Model, &Event),
+        on_event: impl FnMut(&Model, &Event) -> bool,
+    ) -> Result<Stop> {
+        let stop = self.run(|ev, _| ev.ts_ns > t, before, on_event)?;
         if stop == Stop::Target {
             self.playhead = self.playhead.max(t);
         }
@@ -300,7 +314,7 @@ impl Player {
         if target > self.total_events() {
             return Ok(false);
         }
-        self.run(|_, pos| pos >= target, |_, _| false)?;
+        self.run(|_, pos| pos >= target, |_, _| {}, |_, _| false)?;
         Ok(true)
     }
 

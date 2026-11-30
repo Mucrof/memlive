@@ -407,6 +407,27 @@ fn size() {
     check(ColorMode::Size, "size");
 }
 
+/// Flashes and ghosts (`F`): in the brk heap, a block allocated now flashes
+/// white, one allocated 0.7 s ago has almost faded, two freed blocks leave
+/// ghosts where their cells are now empty, one fresh and one nearly gone; the
+/// legend explains both.
+#[test]
+fn flashes_and_ghosts() {
+    let mut app = process();
+    app.handle_key(KeyEvent::from(KeyCode::Char('F')));
+    let block = |k: u64| HEAP + 0x8000 + k * 0x800;
+    app.ingest(Message::Events(vec![
+        by(30 * S + S / 5, 4242, Body::Alloc { addr: block(24), size: 0x200, stack: 1 }),
+        by(30 * S + S / 5, 4243, Body::Free { addr: block(1), size: None }),
+        by(30 * S + 9 * S / 10, 4243, Body::Free { addr: block(4), size: None }),
+        by(30 * S + 9 * S / 10, 4242, Body::Alloc { addr: block(25), size: 0x200, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1024;
+    app.jump_to(HEAP);
+    insta::assert_snapshot!("flashes_heap", snapshot(&mut app));
+}
+
 /// Call stacks with callers for two of the sites, and a cell that holds
 /// blocks of two call paths of the same site, for the inspector and the
 /// Sites tab.

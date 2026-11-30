@@ -24,7 +24,7 @@ use crate::app::App;
 use crate::heapview::{Solo, short_name};
 use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
 use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label};
-use crate::ui::{clip, dim, thread_label};
+use crate::ui::{GHOST, clip, dim, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
 /// stays where it is. The C++ testbed's phases each free and allocate
@@ -317,6 +317,14 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
     }
     if seen.watched {
         footer.push(note("<> the watched cell (w)"));
+    }
+    if app.grid.flashes {
+        if dense {
+            footer.push(note("brighter: changed in last second (F)"));
+        } else {
+            footer.push(note("brighter: changed in the last second"));
+            footer.push(note(&format!("{}{} freed lately, nothing there now (F)", GHOST.0, GHOST.1)));
+        }
     }
     footer
 }

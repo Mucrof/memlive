@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::eventfilter::EventFilter;
+use crate::flashes::Flashes;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
 use crate::history::{Mark, Mode, Moment, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
@@ -226,6 +227,10 @@ pub struct GridState {
     pub bars: bool,
     /// Unmapped stretches drawn at their size instead of folded (`u`).
     pub true_scale: bool,
+    /// Cells changed in the last second drawn brighter, and the outline of
+    /// freed memory where nothing lives now (`F`). Off by default: a channel of
+    /// its own over the confirmed colors.
+    pub flashes: bool,
 }
 
 impl Default for GridState {
@@ -246,6 +251,7 @@ impl Default for GridState {
             shading: true,
             bars: true,
             true_scale: false,
+            flashes: false,
         }
     }
 }
@@ -422,6 +428,8 @@ pub struct App {
     /// thread of their own (see [`crate::history::sample_recording`]).
     samples: Option<Receiver<Sample>>,
     pub watch: Option<Watch>,
+    /// What changed lately in the model shown, while `grid.flashes` is on.
+    pub flashes: Flashes,
     pub prompt: Option<Prompt>,
     status: Option<(String, Instant)>,
     pub last_warning: Option<String>,
@@ -586,6 +594,7 @@ impl App {
             shared_end: 0,
             samples: None,
             watch: None,
+            flashes: Flashes::default(),
             prompt: None,
             status: None,
             last_warning: None,
@@ -999,6 +1008,9 @@ impl App {
                         }
                         _ => None,
                     };
+                    if self.grid.flashes && self.following() {
+                        self.flashes.observe(&self.live, &e);
+                    }
                     self.live.apply_ref(&e);
                     if let Some(child) = fork {
                         self.forks.push((child, self.live.inherit(child, e.tid, e.ts_ns)));
@@ -1244,6 +1256,8 @@ impl App {
     /// so that the operation went on from the earliest moment it holds.
     fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
         let Some(p) = self.player.as_mut() else { return false };
+        // The moment shown jumps: what changed before it is not known.
+        self.flashes.clear();
         p.refresh();
         let forgotten = p.position() < p.earliest_index();
         if let Err(e) = f(p) {
@@ -1684,7 +1698,13 @@ impl App {
         let target = player.playhead().saturating_add((elapsed.as_secs_f64() * speed * 1e9) as u64);
         let mut watch = self.watch.take();
         let mut hit = None;
-        let result = player.advance_to(target, |model, e| {
+        let mut flashes = self.grid.flashes.then_some(&mut self.flashes);
+        let before = |model: &Model, e: &Event| {
+            if let Some(f) = flashes.as_mut() {
+                f.observe(model, e);
+            }
+        };
+        let result = player.advance_to_with(target, before, |model, e| {
             if let Some(w) = watch.as_mut()
                 && w.check(model, e)
             {
@@ -2616,6 +2636,16 @@ impl App {
             KeyCode::Char('i') => self.pick_block(1),
             KeyCode::Char('I') => self.pick_block(-1),
             KeyCode::Char('x') => self.open_hex(),
+            KeyCode::Char('F') => {
+                self.grid.flashes = !self.grid.flashes;
+                self.flashes.clear();
+                self.set_status(if self.grid.flashes {
+                    "flashes on: cells changed in the last second are brighter; ▏▕ outlines freed memory where \
+                     nothing lives now"
+                } else {
+                    "flashes off"
+                });
+            }
             KeyCode::Char('b') => {
                 self.grid.borders = !self.grid.borders;
                 self.set_status(if self.grid.borders { "contours between mappings on" } else { "contours off" });

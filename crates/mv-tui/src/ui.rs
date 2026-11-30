@@ -18,6 +18,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use crate::app::{
     App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, HexSource, PromptKind, Tab, screen_rows,
 };
+use crate::flashes::{Change, Recent};
 use crate::heapview::{
     BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, short_name, site_name,
     sites_lines,
@@ -25,7 +26,7 @@ use crate::heapview::{
 use crate::history::Mode;
 use crate::legend;
 use crate::paint::{FillOf, Look, Painter, Seen};
-use crate::palette::{Hue, kind_rgb, to_color};
+use crate::palette::{Hue, kind_rgb, mix, to_color};
 use crate::timeview;
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
@@ -47,6 +48,8 @@ const TALL_TIMELINE_FROM: u16 = 40;
 /// palettes avoid saturated red so that it stands out; in the per-object
 /// mode, whose hues come from hashes, the white brackets still tell it apart.
 pub(crate) const CURSOR_RGB: (u8, u8, u8) = (255, 30, 30);
+/// The watched cell's yellow, from which it flashes white when it changes.
+const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);
 
 fn cursor_style(truecolor: bool) -> Style {
     Style::new().fg(Color::White).bg(to_color(CURSOR_RGB, truecolor)).bold()
@@ -353,6 +356,44 @@ struct RowCache {
     cells: Vec<CellSummary>,
 }
 
+/// The ghost of freed memory where nothing lives now (`F`): the cell's outline,
+/// its two sides.
+pub const GHOST: (&str, &str) = ("▏", "▕");
+const WHITE: (u8, u8, u8) = (255, 255, 255);
+/// The ghost's color where nothing is mapped any more.
+const GHOST_GRAY: (u8, u8, u8) = (140, 140, 140);
+/// How far towards white a flash starts: far enough to stand out, not so
+/// far that a cell changing all the time loses its color.
+const FLASH_LIGHT: f64 = 0.5;
+
+/// A cell's color as it flashes, `strength` (1 to 0) after a change.
+pub fn flash_rgb(rgb: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
+    mix(rgb, WHITE, FLASH_LIGHT * strength)
+}
+
+/// The ghost's color: lighter than the cell's own until it goes.
+pub fn ghost_rgb(rgb: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
+    mix(rgb, WHITE, 0.2 + 0.5 * strength)
+}
+
+/// The latest change of each cell of one screen line, while flashes are on.
+fn line_flashes(app: &App, cache: &mut FlashCache, geom: Geometry, base: u64, sub: u64) -> Vec<Option<Recent>> {
+    if !app.grid.flashes {
+        return Vec::new();
+    }
+    if cache.base != Some(base) {
+        app.flashes.row(base, geom, app.playhead(), &mut cache.cells);
+        cache.base = Some(base);
+    }
+    (0..geom.columns).map(|col| cache.cells.get(geom.index_at(col, sub) as usize).copied().flatten()).collect()
+}
+
+#[derive(Default)]
+struct FlashCache {
+    base: Option<u64>,
+    cells: Vec<Option<Recent>>,
+}
+
 /// The cells of one screen line, as `(address, summary)` per column.
 fn line_cells(
     painter: &Painter,
@@ -501,6 +542,13 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
     let selection = app.selected_range();
     let hilbert = app.grid.hilbert;
+    let now = app.playhead();
+    let mut flash_cache = FlashCache::default();
+    // The watched cell flashes for a second when it changes live.
+    let watch_flash = match &app.watch {
+        Some(w) if app.following() => w.changed_ns.map_or(0.0, |ts| Recent { ts, change: Change::Made }.strength(now)),
+        _ => 0.0,
+    };
     for (y, srow) in rows.into_iter().enumerate() {
         let sy = inner.y + 1 + y as u16;
         let (base, sub) = match layout.line(srow.first) {
@@ -518,6 +566,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             buf.set_string(inner.x, sy, format!("{base:0w$x}", w = aw as usize), addr_style);
         }
         let first = line_cells(&painter, app, &mut cache, geom, base, sub);
+        let first_flashes = line_flashes(app, &mut flash_cache, geom, base, sub);
         if !dense {
             for (col, (addr, cell)) in first.iter().enumerate() {
                 let x = inner.x + gutter + col as u16 * 2;
@@ -533,14 +582,29 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 }
                 if watched == Some(*addr) {
                     painter.seen.watched = true;
-                    let style = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+                    let bg = if watch_flash > 0.0 {
+                        to_color(mix(WATCH_YELLOW, WHITE, watch_flash), truecolor)
+                    } else {
+                        Color::Yellow
+                    };
+                    let style = Style::new().fg(Color::Black).bg(bg).bold();
                     put(buf, x, sy, "<", style);
                     put(buf, x + 1, sy, ">", style);
                     continue;
                 }
+                let recent = first_flashes.get(col).copied().flatten().filter(|r| r.strength(now) > 0.0);
                 let Some(look) = look else {
-                    put(buf, x, sy, "·", faint());
-                    put(buf, x + 1, sy, "·", faint());
+                    match recent {
+                        Some(r) if r.change == Change::Freed => {
+                            let style = Style::new().fg(to_color(ghost_rgb(GHOST_GRAY, r.strength(now)), truecolor));
+                            put(buf, x, sy, GHOST.0, style);
+                            put(buf, x + 1, sy, GHOST.1, style);
+                        }
+                        _ => {
+                            put(buf, x, sy, "·", faint());
+                            put(buf, x + 1, sy, "·", faint());
+                        }
+                    }
                     continue;
                 };
                 if sp_cells.contains(addr) {
@@ -550,7 +614,19 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     put(buf, x + 1, sy, "◂", style);
                     continue;
                 }
-                let (style, glyph) = cell_style(&look, truecolor);
+                let (mut style, glyph) = cell_style(&look, truecolor);
+                if let Some(r) = recent {
+                    let k = r.strength(now);
+                    let rgb = if look.unscanned() && !look.unknown { look.base } else { look.rgb };
+                    // Heap memory freed where no block lives now: its ghost.
+                    if r.change == Change::Freed && cell.heap_like && cell.heap.count == 0 {
+                        let style = Style::new().fg(to_color(ghost_rgb(rgb, k), truecolor));
+                        put(buf, x, sy, GHOST.0, style);
+                        put(buf, x + 1, sy, GHOST.1, style);
+                        continue;
+                    }
+                    style = style.fg(to_color(flash_rgb(rgb, k), truecolor));
+                }
                 if look.unknown {
                     // Allocator memory that predates tracing: contents not
                     // known yet.
@@ -575,28 +651,36 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             above = owners(&first);
         } else {
             let second = srow.second.and_then(|l| match layout.line(l) {
-                Some(GridLine::Row { base, sub }) => Some(line_cells(&painter, app, &mut cache, geom, base, sub)),
+                Some(GridLine::Row { base, sub }) => Some((
+                    line_cells(&painter, app, &mut cache, geom, base, sub),
+                    line_flashes(app, &mut flash_cache, geom, base, sub),
+                )),
                 _ => None,
             });
             // In dense mode a cell is only a color, its shade residency as
             // everywhere. A character has no room for a contour, and
             // drawing boundary cells lighter or darker would read as more
             // or less in RAM: mapping boundaries are not drawn.
-            let mut dense_color = |cells: &[(u64, CellSummary)], col: usize| {
+            let mut dense_color = |cells: &[(u64, CellSummary)], flashes: &[Option<Recent>], col: usize| {
                 let (addr, cell) = &cells[col];
                 let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
                     return Some(to_color(CURSOR_RGB, truecolor));
                 }
-                Some(look?.color)
+                let look = look?;
+                // No room for a ghost here: freed memory only flashes.
+                match flashes.get(col).copied().flatten().map(|r| r.strength(now)) {
+                    Some(k) if k > 0.0 => Some(to_color(flash_rgb(look.rgb, k), truecolor)),
+                    _ => Some(look.color),
+                }
             };
             for col in 0..first.len() {
                 let x = inner.x + gutter + col as u16;
                 if x >= inner.right() {
                     break;
                 }
-                let upper = dense_color(&first, col);
-                let lower = second.as_ref().and_then(|s| dense_color(s, col));
+                let upper = dense_color(&first, &first_flashes, col);
+                let lower = second.as_ref().and_then(|(s, f)| dense_color(s, f, col));
                 // An empty half shows the terminal's background. The
                 // foreground's default is the text color instead, so an
                 // empty upper half above a mapped lower one is drawn with
@@ -608,7 +692,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 };
                 put(buf, x, sy, glyph, style);
             }
-            above = owners(second.as_ref().unwrap_or(&first));
+            above = owners(second.as_ref().map_or(&first, |(s, _)| s));
         }
         // The selection (`v`): a bar in the gutter beside each row it
         // covers, and brackets at its two ends, in the cursor's color. Its
@@ -2244,6 +2328,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
         key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
         key("b", "contours between mappings on/off"),
+        key("F", "flashes on/off: cells changed in the last second, ghosts ▏▕ of freed memory"),
         key("D", "dense mode: half blocks, four times as many cells, color only"),
         key("u", "true scale: unmapped memory drawn at its size instead of folded into one line"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),

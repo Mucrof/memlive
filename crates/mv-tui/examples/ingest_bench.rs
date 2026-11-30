@@ -7,7 +7,9 @@
 use std::time::Instant;
 
 use mv_core::{Body, Event, Message, Model, Source};
-use mv_tui::{App, TargetSummary};
+use mv_tui::{App, TargetSummary, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 fn churn(pairs: u64) -> Vec<Event> {
     let threads = 4u64;
@@ -57,9 +59,42 @@ fn main() {
             kept += std::hint::black_box(batch.to_vec()).len();
         }
         let copy = start.elapsed().as_secs_f64() * 1e9 / n as f64;
+        // With the map's flashes on (`F`), which note every change.
+        let mut app = App::new(TargetSummary::default());
+        app.grid.flashes = true;
+        let start = Instant::now();
+        for batch in events.chunks(8192) {
+            app.ingest(Message::Events(batch.to_vec()));
+        }
+        let flashing = start.elapsed().as_secs_f64() * 1e9 / n as f64;
         println!(
             "round {round}: {n} events ({kept}); model alone {model:.0} ns per event, ingest {total:.0} ns \
-             ({copy:.0} of which copying the batches)"
+             ({copy:.0} of which copying the batches), {flashing:.0} ns with flashes ({} ranges kept)",
+            app.flashes.len()
         );
+        // Drawing the whole heap on one screen, with and without them.
+        let perms = mv_core::Perms::parse("rw-p").unwrap();
+        let (start, end) = (0x5555_0000_0000u64, 0x5555_0000_0000u64 + (2_000_000 << 8) + (1 << 20));
+        let vma = mv_core::Vma {
+            start,
+            end,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: mv_core::VmaKind::Anon,
+        };
+        app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::map(vma))]));
+        let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        for on in [false, true] {
+            app.grid.flashes = on;
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+            let start = Instant::now();
+            for _ in 0..10 {
+                term.draw(|f| ui::draw(f, &mut app)).unwrap();
+            }
+            println!("  a frame of the heap, flashes {}: {:?}", if on { "on" } else { "off" }, start.elapsed() / 10);
+        }
     }
 }

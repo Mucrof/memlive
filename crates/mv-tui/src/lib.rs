@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod eventfilter;
+pub mod flashes;
 pub mod heapview;
 pub mod history;
 pub mod legend;
