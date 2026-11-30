@@ -6,13 +6,17 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use mv_proc::{PollConfig, Poller, doctor, launch, target};
-use mv_tui::TargetSummary;
+use mv_core::Message;
+use mv_core::focus::Focus;
+use mv_proc::{
+    PollConfig, Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, doctor, launch, target,
+};
+use mv_tui::{App, TargetSummary};
 
 #[derive(Parser)]
 #[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
@@ -69,6 +73,9 @@ struct PollArgs {
     /// Never read smaps (no per-mapping RSS).
     #[arg(long)]
     no_smaps: bool,
+    /// Do not scan page tables (no residency shading or page states).
+    #[arg(long)]
+    no_pages: bool,
 }
 
 impl PollArgs {
@@ -88,23 +95,60 @@ impl PollArgs {
 }
 
 fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
-    TargetSummary { pid: info.pid, name: info.name.clone(), cmdline: info.cmdline.clone(), launched }
+    TargetSummary {
+        pid: info.pid,
+        name: info.name.clone(),
+        cmdline: info.cmdline.clone(),
+        launched,
+        residency: String::new(),
+    }
+}
+
+/// Starts the collectors for `pid`, runs the interface and stops everything
+/// when the user quits. `child` is the launched program in `run` mode.
+fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std::process::Child>) -> Result<()> {
+    let mut cfg = poll.config()?;
+    let (tx, rx) = mpsc::channel::<Message>();
+    let focus = Arc::new(Focus::default());
+    let maps = Arc::new(SharedMaps::default());
+    // Residency first: it opens pagemap now, so a permission problem is
+    // reported in the header rather than failing silently later.
+    let residency = if poll.no_pages {
+        target.residency = "off (--no-pages)".into();
+        None
+    } else {
+        match ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps.clone(), focus.clone(), tx.clone()) {
+            Ok(w) => {
+                target.residency = w.method().label().into();
+                cfg.publish_maps = Some(maps);
+                Some(w)
+            }
+            Err(e) => {
+                target.residency = format!("unavailable ({e:#})");
+                None
+            }
+        }
+    };
+    // The poller owns a launched child: it collects the exit status and
+    // terminates the program when dropped.
+    let poller = Poller::spawn(pid, cfg, child, tx);
+    let app = App::new(target).with_focus(focus).with_memory(Box::new(ProcessMemory::new(pid)));
+    let result = mv_tui::run(app, rx);
+    drop(residency);
+    drop(poller);
+    result
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Attach { pid, poll } => {
-            let cfg = poll.config()?;
+            poll.config()?;
             let info = target::inspect(pid)?;
-            let (tx, rx) = mpsc::channel();
-            let poller = Poller::spawn(pid, cfg, None, tx);
-            let result = mv_tui::run(summary(&info, false), rx);
-            drop(poller);
-            result
+            watch(pid, &poll, summary(&info, false), None)
         }
         Command::Run { output, poll, command } => {
-            let cfg = poll.config()?;
+            poll.config()?;
             let (program, args) = command.split_first().context("no program given")?;
             let child = launch::launch(program, args, output.as_deref())?;
             let pid = child.id();
@@ -118,13 +162,11 @@ fn main() -> Result<()> {
                     exe: None,
                 },
             };
-            let (tx, rx) = mpsc::channel();
-            // The poller owns the child: it collects the exit status and
-            // terminates the program when dropped.
-            let poller = Poller::spawn(pid, cfg, Some(child), tx);
-            let result = mv_tui::run(summary(&info, true), rx);
-            drop(poller);
-            result
+            // We know exactly what we started; /proc/<pid>/cmdline can still
+            // show the pre-exec state for a moment after the launch.
+            let mut target = summary(&info, true);
+            target.cmdline = command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            watch(pid, &poll, target, Some(child))
         }
         Command::Doctor { pid } => {
             print!("{}", doctor::run(pid));

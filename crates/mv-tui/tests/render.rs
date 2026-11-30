@@ -21,8 +21,13 @@ fn vma(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Eve
 /// A small process: an executable, a heap, a glibc-style arena with a guard
 /// reservation, libc and a stack.
 fn sample_app() -> App {
-    let mut app =
-        App::new(TargetSummary { pid: 4242, name: "demo".into(), cmdline: "./demo --level 3".into(), launched: true });
+    let mut app = App::new(TargetSummary {
+        pid: 4242,
+        name: "demo".into(),
+        cmdline: "./demo --level 3".into(),
+        launched: true,
+        residency: "PAGEMAP_SCAN".into(),
+    });
     app.truecolor = true;
     app.ingest(Message::Events(vec![
         vma(0x5555_5555_4000, 0x5555_5555_6000, "r--p", 11, Some("/usr/bin/demo")),

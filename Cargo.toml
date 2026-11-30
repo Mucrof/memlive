@@ -24,6 +24,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mv-core.workspace = true
 mv-proc.workspace = true
 mv-tui.workspace = true
 anyhow.workspace = true

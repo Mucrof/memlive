@@ -2,7 +2,8 @@
 //! the grid's size and scroll position, through `App::prepare_grid`.
 
 use mv_core::cells::{CellSummary, summarize_row};
-use mv_core::layout::{Line as GridLine, cells_per_row_for};
+use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
+use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
 use mv_core::{Body, Event, VmaKind};
 use ratatui::Frame;
@@ -12,8 +13,8 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
-use crate::app::{App, PromptKind, Tab};
-use crate::palette::{ColorMode, kind_rgb, perms_legend, to_color};
+use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
+use crate::palette::{ColorMode, PageState, kind_rgb, mix, perms_legend, shade, to_color};
 
 const INSPECTOR_WIDTH: u16 = 40;
 const KERNEL_HALF: u64 = 1 << 63;
@@ -39,10 +40,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if body.width >= MIN_WIDTH_FOR_INSPECTOR {
                 let [grid, side] =
                     Layout::horizontal([Constraint::Min(20), Constraint::Length(INSPECTOR_WIDTH)]).areas(body);
-                draw_grid(f, grid, app);
+                draw_map_body(f, grid, app);
                 draw_inspector(f, side, app);
             } else {
-                draw_grid(f, body, app);
+                draw_map_body(f, body, app);
             }
         }
         Tab::Mappings => draw_mappings(f, body, app),
@@ -53,6 +54,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
     draw_status(f, status, app);
+}
+
+fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) {
+    if app.hex.is_some() { draw_hex(f, area, app) } else { draw_grid(f, area, app) }
 }
 
 // ----- header ------------------------------------------------------------
@@ -130,6 +135,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::styled("  threads ", dim()),
         Span::raw(app.model.threads().len().to_string()),
         Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
+        Span::styled(
+            if app.target.residency.is_empty() { String::new() } else { format!("  pages: {}", app.target.residency) },
+            dim(),
+        ),
     ]);
     f.render_widget(Paragraph::new(line), line2);
 }
@@ -169,24 +178,97 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     }
 }
 
+/// Color of a cell after residency shading, or `None` if nothing is mapped.
+fn cell_rgb(app: &App, cell: &CellSummary) -> Option<(u8, u8, u8)> {
+    let class = cell.dominant?;
+    let mapped_pages = cell.mapped_pages();
+    let base = app.color_mode.cell_rgb(class, &cell.pages, mapped_pages);
+    Some(if app.grid.shading && app.color_mode != ColorMode::Pages {
+        shade(base, &cell.pages, mapped_pages)
+    } else {
+        base
+    })
+}
+
+/// Summarizing a row once serves all of its screen lines (a Hilbert band
+/// spans several).
+#[derive(Default)]
+struct RowCache {
+    base: Option<u64>,
+    cells: Vec<CellSummary>,
+}
+
+/// The cells of one screen line, as `(address, summary)` per column.
+fn line_cells(app: &App, cache: &mut RowCache, geom: Geometry, base: u64, sub: u64) -> Vec<(u64, CellSummary)> {
+    if cache.base != Some(base) {
+        summarize_row(&app.model, base, geom, |v| app.color_mode.class_of(v), &mut cache.cells);
+        cache.base = Some(base);
+    }
+    (0..geom.columns)
+        .map(|col| {
+            let idx = geom.index_at(col, sub);
+            (base + idx * geom.bytes_per_cell, cache.cells.get(idx as usize).copied().unwrap_or_default())
+        })
+        .collect()
+}
+
+fn owners(cells: &[(u64, CellSummary)]) -> Vec<Option<u64>> {
+    cells.iter().map(|(_, c)| c.owner).collect()
+}
+
+/// The two characters of a full block-mode cell, with a contour along its
+/// top edge and/or its right edge. The contour is the sliver of the
+/// character left empty, so it shows the terminal background: a thin dark
+/// line, about two pixels in common fonts, exactly on the boundary between
+/// two mappings. "▇" leaves the top eighth of a character empty and "▊" the
+/// right quarter; characters are about twice as tall as wide, so both lines
+/// come out equally thin. A character cannot leave both slivers empty, so a
+/// cell with both edges keeps the vertical line in its second character.
+fn contour_glyphs(right: bool, top: bool) -> (&'static str, &'static str) {
+    match (right, top) {
+        (false, false) => ("█", "█"),
+        (false, true) => ("▇", "▇"),
+        (true, false) => ("█", "▊"),
+        (true, true) => ("▇", "▊"),
+    }
+}
+
+fn draw_gap(buf: &mut Buffer, inner: Rect, sy: u16, start: u64, end: u64) {
+    let width = inner.width.saturating_sub(1) as usize;
+    // Address 2^63 is non-canonical with both 4- and 5-level paging, so a
+    // gap containing it runs from the end of user space through the hole
+    // into the kernel's half.
+    let label = if start < KERNEL_HALF && end > KERNEL_HALF {
+        format!(" {} unmapped (end of user space; hole and kernel half) ", format_size(end - start))
+    } else {
+        format!(" {} unmapped ", format_size(end - start))
+    };
+    let side = width.saturating_sub(label.chars().count()) / 2;
+    let text = format!("{}{label}{}", "┄".repeat(side), "┄".repeat(width.saturating_sub(side + label.chars().count())));
+    buf.set_stringn(inner.x + 1, sy, text, width, faint());
+}
+
 fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
-    let block_inner = Block::bordered().inner(area);
+    let inner = Block::bordered().inner(area);
     let max_addr = app.model.vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
     let aw = addr_width(max_addr) as u16;
     let gutter = aw + 1;
-    let avail_cells = block_inner.width.saturating_sub(gutter) / 2;
-    let rows_visible = block_inner.height.saturating_sub(1); // first line is the ruler
-    let layout = app.prepare_grid(cells_per_row_for(avail_cells as u64), rows_visible as u64);
+    let dense = app.grid.dense;
+    let cell_w: u16 = if dense { 1 } else { 2 };
+    let avail = inner.width.saturating_sub(gutter) / cell_w;
+    let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
+    let layout = app.prepare_grid(cells_per_row_for(avail as u64), term_rows as u64);
     let geom = layout.geometry();
+    let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
 
     let title = format!(
-        " map · {} per cell · {} cells per row = {} ",
+        " map · {} per cell · {} per row{}{} ",
         format_size(geom.bytes_per_cell),
-        geom.cells_per_row,
-        format_size(geom.row_bytes())
+        format_size(geom.row_bytes()),
+        if hilbert { " · Hilbert 8×8 tiles" } else { "" },
+        if dense { " · dense" } else { "" },
     );
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
-    let inner = block_inner;
     let buf = f.buffer_mut();
 
     if layout.is_empty() {
@@ -199,75 +281,201 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
 
-    // Ruler: byte offset within the row every 8 cells.
-    for col in (0..geom.cells_per_row).step_by(8) {
-        let x = inner.x + gutter + (col as u16) * 2;
+    // Ruler: byte offset of every few columns (of every tile for Hilbert).
+    let step = match geom.curve {
+        Curve::Linear => 16 / cell_w as u64,
+        Curve::Hilbert { side } => side * if dense { 2 } else { 1 },
+    };
+    for col in (0..geom.columns).step_by(step as usize) {
+        let x = inner.x + gutter + (col as u16) * cell_w;
         if x < inner.right() {
-            let offset = col * geom.bytes_per_cell;
+            let offset = geom.index_at(col, 0) * geom.bytes_per_cell;
             let label = if offset == 0 { "+0".to_string() } else { format!("+{}", format_size_short(offset)) };
             buf.set_stringn(x, inner.y, label, (inner.right() - x) as usize, faint());
         }
     }
 
     let cursor = app.grid.cursor;
-    let mode = app.color_mode;
+    let borders = app.grid.borders;
     let truecolor = app.truecolor;
-    let mut cells: Vec<CellSummary> = Vec::with_capacity(geom.cells_per_row as usize);
-    for y in 0..rows_visible {
-        let line_idx = app.grid.top_line + y as u64;
-        let sy = inner.y + 1 + y;
-        let Some(line) = layout.line(line_idx) else { break };
-        match line {
-            GridLine::Row { base } => {
-                let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
-                let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
-                buf.set_string(inner.x, sy, format!("{base:0w$x}", w = aw as usize), addr_style);
-                summarize_row(&app.model, base, geom, |v| mode.class_of(v), &mut cells);
-                for (i, cell) in cells.iter().enumerate() {
-                    let x = inner.x + gutter + (i as u16) * 2;
-                    if x + 1 >= inner.right() {
-                        break;
-                    }
-                    let addr = base + i as u64 * geom.bytes_per_cell;
-                    let color = cell.dominant.map(|k| mode.color(k, truecolor));
-                    if cursor == Some(addr) {
-                        let style = Style::new()
-                            .fg(Color::Black)
-                            .bg(color.unwrap_or(Color::Indexed(244)))
-                            .add_modifier(Modifier::BOLD);
-                        put(buf, x, sy, "[", style);
-                        put(buf, x + 1, sy, "]", style);
-                        continue;
-                    }
-                    let glyph = fill_glyph(cell.fill(geom.bytes_per_cell));
-                    let style = match color {
-                        Some(c) => Style::new().fg(c),
-                        None => faint(),
-                    };
-                    put(buf, x, sy, glyph, style);
-                    put(buf, x + 1, sy, glyph, style);
-                }
+    let top = app.grid.top_line;
+    let mut cache = RowCache::default();
+    // Owners of the line just above the first one drawn, so that contours
+    // do not depend on where the screen happens to start.
+    let mut above: Vec<Option<u64>> = match top.checked_sub(1).and_then(|l| layout.line(l)) {
+        Some(GridLine::Row { base, sub }) => owners(&line_cells(app, &mut cache, geom, base, sub)),
+        _ => vec![None; geom.columns as usize],
+    };
+
+    for (y, srow) in screen_rows(&layout, top, term_rows as u64, dense).into_iter().enumerate() {
+        let sy = inner.y + 1 + y as u16;
+        let (base, sub) = match layout.line(srow.first) {
+            Some(GridLine::Row { base, sub }) => (base, sub),
+            Some(GridLine::Gap { start, end }) => {
+                draw_gap(buf, inner, sy, start, end);
+                above = vec![None; geom.columns as usize];
+                continue;
             }
-            GridLine::Gap { start, end } => {
-                let width = inner.width.saturating_sub(1) as usize;
-                // Address 2^63 is non-canonical with both 4- and 5-level
-                // paging, so a gap containing it runs from the end of user
-                // space through the hole into the kernel's half.
-                let label = if start < KERNEL_HALF && end > KERNEL_HALF {
-                    format!(" {} unmapped (end of user space; hole and kernel half) ", format_size(end - start))
-                } else {
-                    format!(" {} unmapped ", format_size(end - start))
+            None => break,
+        };
+        if sub == 0 {
+            let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
+            let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
+            buf.set_string(inner.x, sy, format!("{base:0w$x}", w = aw as usize), addr_style);
+        }
+        let first = line_cells(app, &mut cache, geom, base, sub);
+        if !dense {
+            for (col, (addr, cell)) in first.iter().enumerate() {
+                let x = inner.x + gutter + col as u16 * 2;
+                if x + 1 >= inner.right() {
+                    break;
+                }
+                let color = cell_rgb(app, cell).map(|rgb| to_color(rgb, truecolor));
+                if cursor == Some(*addr) {
+                    let style = Style::new().fg(Color::Black).bg(color.unwrap_or(Color::Indexed(244))).bold();
+                    put(buf, x, sy, "[", style);
+                    put(buf, x + 1, sy, "]", style);
+                    continue;
+                }
+                let Some(color) = color else {
+                    put(buf, x, sy, "·", faint());
+                    put(buf, x + 1, sy, "·", faint());
+                    continue;
                 };
-                let side = width.saturating_sub(label.chars().count()) / 2;
-                let text = format!(
-                    "{}{label}{}",
-                    "┄".repeat(side),
-                    "┄".repeat(width.saturating_sub(side + label.chars().count()))
-                );
-                buf.set_stringn(inner.x + 1, sy, text, width, faint());
+                let fill = cell.fill(geom.bytes_per_cell);
+                let (a, b) = if fill >= 1.0 && borders {
+                    let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
+                    let top_edge = above[col] != cell.owner;
+                    contour_glyphs(right, top_edge)
+                } else {
+                    let g = fill_glyph(fill);
+                    (g, g)
+                };
+                put(buf, x, sy, a, Style::new().fg(color));
+                put(buf, x + 1, sy, b, Style::new().fg(color));
+            }
+            above = owners(&first);
+        } else {
+            let second = srow.second.and_then(|l| match layout.line(l) {
+                Some(GridLine::Row { base, sub }) => Some(line_cells(app, &mut cache, geom, base, sub)),
+                _ => None,
+            });
+            // In dense mode there is no room inside a character for a
+            // contour, so cells on a boundary are drawn darker instead.
+            let dense_rgb = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
+                let (addr, cell) = &cells[col];
+                if cursor == Some(*addr) {
+                    return Some((255, 255, 255));
+                }
+                let rgb = cell_rgb(app, cell)?;
+                let rgb = mix(rgb, (0, 0, 0), (1.0 - cell.fill(geom.bytes_per_cell)) * 0.6);
+                let boundary = (col > 0 && cells[col - 1].1.owner != cell.owner) || above_owner != cell.owner;
+                Some(if borders && boundary { mix(rgb, (0, 0, 0), 0.5) } else { rgb })
+            };
+            for col in 0..first.len() {
+                let x = inner.x + gutter + col as u16;
+                if x >= inner.right() {
+                    break;
+                }
+                let upper = dense_rgb(&first, col, above[col]);
+                let lower = second.as_ref().and_then(|s| dense_rgb(s, col, first[col].1.owner));
+                let mut style = Style::new();
+                style = style.fg(upper.map_or(Color::Reset, |c| to_color(c, truecolor)));
+                style = style.bg(lower.map_or(Color::Reset, |c| to_color(c, truecolor)));
+                let glyph = if upper.is_none() && lower.is_none() { " " } else { "▀" };
+                put(buf, x, sy, glyph, style);
+            }
+            above = owners(second.as_ref().unwrap_or(&first));
+        }
+    }
+}
+
+// ----- hex view ----------------------------------------------------------
+
+fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
+    let block = Block::bordered()
+        .title(" memory · hjkl move · f follow pointer · Backspace back · g address · x close ")
+        .border_style(faint());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let rows = inner.height.saturating_sub(2) as u64;
+    app.hex_set_rows(rows.max(1));
+    let Some(hex) = app.hex.clone() else { return };
+    let truecolor = app.truecolor;
+    let memory = app.memory.as_deref();
+    let buf = f.buffer_mut();
+    // One read per visible page per frame, of resident pages only.
+    let mut pages: std::collections::HashMap<u64, Result<Vec<u8>, String>> = std::collections::HashMap::new();
+    let mut last_note_page = None;
+    for i in 0..rows {
+        let addr = hex.top + i * HEX_ROW_BYTES;
+        let sy = inner.y + i as u16;
+        let page = addr - addr % PAGE_SIZE;
+        buf.set_string(inner.x, sy, format!("{addr:016x}"), dim());
+        let x0 = inner.x + 18;
+        if app.model.vma_at(addr).is_none() {
+            buf.set_string(x0, sy, "unmapped", faint());
+            continue;
+        }
+        let data = pages.entry(page).or_insert_with(|| read_resident(&app.model, memory, page, PAGE_SIZE as usize));
+        match data {
+            Ok(bytes) => {
+                let off = (addr - page) as usize;
+                let line = &bytes[off..off + HEX_ROW_BYTES as usize];
+                for word in 0..2 {
+                    let w_addr = addr + word * 8;
+                    let w = &line[word as usize * 8..word as usize * 8 + 8];
+                    let value = u64::from_le_bytes(w.try_into().expect("8 bytes"));
+                    // A value that points into a mapping is probably a pointer:
+                    // color it like its target and underline it.
+                    let mut style = match app.model.vma_at(value) {
+                        Some(t) if value != 0 => {
+                            Style::new().fg(to_color(kind_rgb(t.kind), truecolor)).add_modifier(Modifier::UNDERLINED)
+                        }
+                        _ if value == 0 => faint(),
+                        _ => Style::new(),
+                    };
+                    if w_addr == hex.cursor {
+                        style = style.add_modifier(Modifier::REVERSED);
+                    }
+                    let text = w.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                    buf.set_string(x0 + word as u16 * 25, sy, text, style);
+                }
+                let ascii: String =
+                    line.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
+                buf.set_string(x0 + 51, sy, format!("|{ascii}|"), dim());
+            }
+            Err(msg) => {
+                buf.set_string(x0, sy, "·· ".repeat(8).trim_end(), faint());
+                buf.set_string(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
+                if last_note_page != Some(page) {
+                    buf.set_stringn(x0 + 51, sy, msg.as_str(), inner.right().saturating_sub(x0 + 51) as usize, dim());
+                    last_note_page = Some(page);
+                }
+                if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {
+                    buf.set_string(x0 + ((hex.cursor - addr) / 8) as u16 * 25, sy, "▒▒", Style::new().fg(Color::White));
+                }
             }
         }
     }
+    let footer = match app.hex_word() {
+        Ok(v) => {
+            let target = app
+                .model
+                .vma_at(v)
+                .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
+                .unwrap_or_default();
+            format!("{:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", hex.cursor, v as i64, f64::from_bits(v))
+        }
+        Err(e) => format!("{:#x}: {e}", hex.cursor),
+    };
+    buf.set_stringn(
+        inner.x,
+        inner.bottom().saturating_sub(1),
+        footer,
+        inner.width as usize,
+        Style::new().fg(Color::Yellow),
+    );
 }
 
 // ----- inspector ---------------------------------------------------------
@@ -286,11 +494,17 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
 
     let mut lines: Vec<Line> = Vec::new();
     let geom = app.geometry();
-    if let Some(cursor) = app.grid.cursor {
-        let cell_end = cursor.saturating_add(geom.bytes_per_cell);
+    // With the hex view open, describe the word under the hex cursor.
+    let (cursor, cell_bytes) = match &app.hex {
+        Some(h) => (Some(h.cursor), 8),
+        None => (app.grid.cursor, geom.bytes_per_cell),
+    };
+    if let Some(cursor) = cursor {
+        let cell_end = cursor.saturating_add(cell_bytes);
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
-        lines.push(kv("cell", format!("{} [{:#x} …", format_size(geom.bytes_per_cell), cursor)));
+        lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
         lines.push(kv("", format!("…{cell_end:#x})")));
+        lines.extend(page_lines(app, cursor, cell_end));
         lines.push(Line::raw(""));
         let at_start = app.model.vma_at(cursor);
         let shown = at_start.or_else(|| app.model.overlapping(cursor, cell_end).next());
@@ -309,6 +523,17 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
                     lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
+                }
+                let in_ram = app.model.residency().counts(v.start, v.end);
+                if in_ram.known > 0 {
+                    lines.push(kv(
+                        "in RAM",
+                        format!(
+                            "{} of {}",
+                            format_size_short(in_ram.resident() * PAGE_SIZE),
+                            format_size_short(v.len())
+                        ),
+                    ));
                 }
                 match app.model.usage(v) {
                     Some(u) => {
@@ -365,6 +590,62 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(legend), bottom);
 }
 
+/// Residency of the cursor's cell: one page described exactly, or counts.
+fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    let page_start = start - start % PAGE_SIZE;
+    let page_end = end.next_multiple_of(PAGE_SIZE);
+    let mapped: u64 =
+        app.model.overlapping(page_start, page_end).map(|v| v.end.min(page_end) - v.start.max(page_start)).sum();
+    let mapped_pages = mapped / PAGE_SIZE;
+    if mapped_pages == 0 {
+        return Vec::new();
+    }
+    if mapped_pages == 1 {
+        let text = match app.model.residency().page(page_start) {
+            None => "not scanned yet".to_string(),
+            Some(f) => {
+                let mut parts = Vec::new();
+                if f.has(PageFlags::PRESENT) {
+                    parts.push(if f.has(PageFlags::ZERO) { "zero page" } else { "in RAM" });
+                } else if f.has(PageFlags::SWAPPED) {
+                    parts.push("swapped out");
+                } else {
+                    parts.push("not resident");
+                }
+                if f.has(PageFlags::FILE) {
+                    parts.push("file/shared");
+                }
+                if f.has(PageFlags::HUGE) {
+                    parts.push("huge page");
+                }
+                if f.has(PageFlags::GUARD) {
+                    parts.push("guard");
+                }
+                parts.join(", ")
+            }
+        };
+        return vec![kv("page", text)];
+    }
+    let c = app.model.residency().counts(page_start, page_end);
+    if c.known == 0 {
+        return vec![kv("pages", format!("{mapped_pages} mapped, not scanned yet"))];
+    }
+    let mut out = vec![kv("pages", format!("{}/{} in RAM", c.resident(), mapped_pages))];
+    let mut extra = Vec::new();
+    for (n, label) in [(c.swapped, "swapped"), (c.zero, "zero"), (c.huge, "THP"), (c.file, "file")] {
+        if n > 0 {
+            extra.push(format!("{n} {label}"));
+        }
+    }
+    if c.known < mapped_pages {
+        extra.push(format!("{} unscanned", mapped_pages - c.known));
+    }
+    if !extra.is_empty() {
+        out.push(kv("", extra.join(", ")));
+    }
+    out
+}
+
 fn legend_lines(app: &App) -> Vec<Line<'static>> {
     // Two entries per line keep the legend from crowding out the inspector.
     let pairs = |entries: Vec<(Color, String)>| -> Vec<Line<'static>> {
@@ -392,6 +673,15 @@ fn legend_lines(app: &App) -> Vec<Line<'static>> {
                 .collect(),
         )),
         ColorMode::Object => lines.push(Line::styled("one color per backing file", dim())),
+        ColorMode::Pages => lines.extend(pairs(
+            PageState::ALL.iter().map(|p| (to_color(p.rgb(), app.truecolor), p.label().to_string())).collect(),
+        )),
+    }
+    if app.grid.shading && app.color_mode != ColorMode::Pages {
+        lines.push(Line::styled("bright in RAM · dark not · blue swapped (o)", dim()));
+    }
+    if app.grid.borders {
+        lines.push(Line::styled("thin dark line: mapping boundary (b)", dim()));
     }
     lines.push(Line::styled("█ full ▓ ≥¾ ▒ ≥½ ░ part · none", dim()));
     lines
@@ -548,7 +838,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("= <size>", "set the granularity, e.g. 4K, 16K, 2M (powers of two)"),
         key("[  ]", "previous / next mapping"),
         key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
-        key("c", "color by kind / permissions / backing object"),
+        key("c", "color by kind / permissions / backing object / page state"),
+        key("o", "residency shading on/off (dark = not in RAM, blue = swapped)"),
+        key("b", "contours between mappings on/off"),
+        key("D", "dense mode: half blocks, four times as many cells"),
+        key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
+        key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
+        Line::raw(""),
+        section("Hex view"),
+        key("h j k l / arrows", "move by 8-byte word / line"),
+        key("f  Enter", "follow the pointer under the cursor (underlined values point into mappings)"),
+        key("Backspace", "return from a followed pointer"),
+        key("g <addr>", "go to an address"),
+        key("x  Esc", "close the hex view"),
         Line::raw(""),
         section("Everywhere"),
         key("1-5, Tab, Shift+Tab", "switch tabs"),
@@ -565,7 +867,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
         Line::raw("  column × cell size. Glyphs show how much of a cell is mapped (█ full … · none)."),
         Line::raw("  Long unmapped stretches fold into one ┄ line; short ones stay as empty rows."),
-        Line::raw("  This milestone polls /proc: residency, allocations and byte contents come later."),
+        Line::raw("  Brightness shows how much of a cell is in RAM; only resident pages are read in the hex"),
+        Line::raw("  view, because reading any other page would make the kernel fault it in."),
     ]);
     f.render_widget(Paragraph::new(text).block(table_block(" help ".into())), area);
 }
@@ -583,8 +886,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow))
     } else {
         let hints = match app.tab {
+            Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
             Tab::Map => {
-                " hjkl move  +/- zoom  0 fit  Z fit mapping  [ ] prev/next  g goto  = size  c color  space pause  ? help  q quit"
+                " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  b contour  D dense  C hilbert  x hex  ? help"
             }
             Tab::Mappings => " j/k select  Enter show on map  s sort  Tab next tab  q quit",
             _ => " j/k scroll  Tab next tab  ? help  q quit",

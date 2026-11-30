@@ -1,9 +1,20 @@
 //! Mapping addresses to grid lines.
 //!
-//! The grid shows `cells_per_row` cells of `bytes_per_cell` bytes on each
-//! line. Both are powers of two, so every row starts at an address that is a
-//! multiple of the row size and any cell's address can be read exactly as
-//! `row base + column × bytes_per_cell`.
+//! The grid shows cells of `bytes_per_cell` bytes. Consecutive cells are
+//! grouped into *rows* of `cells_per_row()` cells; every row starts at an
+//! address that is a multiple of the row size, so a cell's address follows
+//! exactly from its row and its position in the row.
+//!
+//! How a row's cells are placed on screen depends on the [`Curve`]:
+//!
+//! - **Linear** (the default): one screen line per row, cells left to right,
+//!   so `address = row base + column × bytes_per_cell`.
+//! - **Hilbert**: a row is a band of `side` screen lines made of square
+//!   tiles of `side × side` cells. Inside a tile, cells follow a Hilbert
+//!   curve, which keeps addresses that are close in memory close on screen
+//!   in both directions. Clusters and fragmentation patterns stand out in
+//!   overviews, at the price of offsets no longer being readable from the
+//!   column.
 //!
 //! The 47-bit user address space is mostly empty, so runs of rows that
 //! contain no mapping are folded into a single "gap" line. The layout is
@@ -12,7 +23,8 @@
 //! of rows at fine granularity.
 
 /// Smallest and largest granularity the grid offers. Below a page there is
-/// nothing to show until the allocator layer exists.
+/// nothing to show until the allocator layer exists; the hex view covers
+/// byte-level contents in the meantime.
 pub const MIN_BYTES_PER_CELL: u64 = 4096;
 pub const MAX_BYTES_PER_CELL: u64 = 1 << 36;
 
@@ -21,36 +33,154 @@ pub const MAX_BYTES_PER_CELL: u64 = 1 << 36;
 /// and the empty rows show the true distance.
 pub const MAX_UNFOLDED_GAP_ROWS: u64 = 2;
 
+/// How the cells of a row are arranged on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curve {
+    Linear,
+    /// Square tiles of `side × side` cells (`side` a power of two).
+    Hilbert {
+        side: u64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     pub bytes_per_cell: u64,
-    pub cells_per_row: u64,
+    /// Cells per screen line.
+    pub columns: u64,
+    pub curve: Curve,
 }
 
 impl Geometry {
+    /// A linear geometry.
+    ///
     /// # Panics
     /// If either value is not a power of two.
-    pub fn new(bytes_per_cell: u64, cells_per_row: u64) -> Geometry {
+    pub fn new(bytes_per_cell: u64, columns: u64) -> Geometry {
         assert!(bytes_per_cell.is_power_of_two(), "bytes_per_cell must be a power of two");
-        assert!(cells_per_row.is_power_of_two(), "cells_per_row must be a power of two");
-        Geometry { bytes_per_cell, cells_per_row }
+        assert!(columns.is_power_of_two(), "columns must be a power of two");
+        Geometry { bytes_per_cell, columns, curve: Curve::Linear }
+    }
+
+    /// A Hilbert geometry with tiles of `side × side` cells.
+    ///
+    /// # Panics
+    /// If a value is not a power of two or `columns` is smaller than `side`.
+    pub fn hilbert(bytes_per_cell: u64, columns: u64, side: u64) -> Geometry {
+        let mut g = Geometry::new(bytes_per_cell, columns);
+        assert!(side.is_power_of_two() && side <= columns, "side must be a power of two not above columns");
+        g.curve = Curve::Hilbert { side };
+        g
+    }
+
+    /// The same arrangement with a different granularity.
+    pub fn with_bytes_per_cell(self, bytes_per_cell: u64) -> Geometry {
+        assert!(bytes_per_cell.is_power_of_two(), "bytes_per_cell must be a power of two");
+        Geometry { bytes_per_cell, ..self }
+    }
+
+    /// Screen lines per row: 1 for linear, the tile side for Hilbert.
+    pub fn lines_per_row(&self) -> u64 {
+        match self.curve {
+            Curve::Linear => 1,
+            Curve::Hilbert { side } => side,
+        }
+    }
+
+    pub fn cells_per_row(&self) -> u64 {
+        self.columns * self.lines_per_row()
     }
 
     pub fn row_bytes(&self) -> u64 {
-        self.bytes_per_cell.saturating_mul(self.cells_per_row)
+        self.bytes_per_cell.saturating_mul(self.cells_per_row())
     }
 
     pub fn row_base(&self, addr: u64) -> u64 {
         addr - addr % self.row_bytes()
     }
 
-    pub fn column_of(&self, addr: u64) -> u64 {
-        (addr % self.row_bytes()) / self.bytes_per_cell
-    }
-
     pub fn cell_base(&self, addr: u64) -> u64 {
         addr - addr % self.bytes_per_cell
     }
+
+    /// Index of a cell within its row, in address order.
+    pub fn index_in_row(&self, addr: u64) -> u64 {
+        (addr % self.row_bytes()) / self.bytes_per_cell
+    }
+
+    /// Screen position `(column, line within the row)` of the cell with
+    /// address-order index `index`.
+    pub fn position_of(&self, index: u64) -> (u64, u64) {
+        match self.curve {
+            Curve::Linear => (index, 0),
+            Curve::Hilbert { side } => {
+                let per_tile = side * side;
+                let (x, y) = hilbert_d2xy(side, index % per_tile);
+                ((index / per_tile) * side + x, y)
+            }
+        }
+    }
+
+    /// Address-order index of the cell at screen position `(column, sub)`.
+    pub fn index_at(&self, column: u64, sub: u64) -> u64 {
+        match self.curve {
+            Curve::Linear => column,
+            Curve::Hilbert { side } => (column / side) * side * side + hilbert_xy2d(side, column % side, sub),
+        }
+    }
+
+    /// Screen position of the cell containing `addr`.
+    pub fn position(&self, addr: u64) -> (u64, u64) {
+        self.position_of(self.index_in_row(addr))
+    }
+
+    /// Address of the cell at `(column, sub)` of the row starting at `base`.
+    pub fn cell_at(&self, base: u64, column: u64, sub: u64) -> u64 {
+        base + self.index_at(column, sub) * self.bytes_per_cell
+    }
+}
+
+/// Rotates/flips a quadrant, as the Hilbert curve requires.
+fn hilbert_rot(n: u64, x: &mut u64, y: &mut u64, rx: u64, ry: u64) {
+    if ry == 0 {
+        if rx == 1 {
+            *x = n - 1 - *x;
+            *y = n - 1 - *y;
+        }
+        std::mem::swap(x, y);
+    }
+}
+
+/// Position of step `d` along the Hilbert curve that fills an `n × n` square.
+pub fn hilbert_d2xy(n: u64, d: u64) -> (u64, u64) {
+    let (mut x, mut y) = (0, 0);
+    let mut t = d;
+    let mut s = 1;
+    while s < n {
+        let rx = 1 & (t / 2);
+        let ry = 1 & (t ^ rx);
+        hilbert_rot(s, &mut x, &mut y, rx, ry);
+        x += s * rx;
+        y += s * ry;
+        t /= 4;
+        s *= 2;
+    }
+    (x, y)
+}
+
+/// Inverse of [`hilbert_d2xy`].
+pub fn hilbert_xy2d(n: u64, x: u64, y: u64) -> u64 {
+    let (mut x, mut y) = (x, y);
+    let mut d = 0;
+    let mut s = n / 2;
+    while s > 0 {
+        let rx = ((x & s) > 0) as u64;
+        let ry = ((y & s) > 0) as u64;
+        d += s * s * ((3 * rx) ^ ry);
+        hilbert_rot(n, &mut x, &mut y, rx, ry);
+        s /= 2;
+    }
+    d
 }
 
 /// Largest power of two not above `available`, at least 1.
@@ -61,8 +191,15 @@ pub fn cells_per_row_for(available: u64) -> u64 {
 /// One line of the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Line {
-    Row { base: u64 },
-    Gap { start: u64, end: u64 },
+    /// Line `sub` (0 for linear layouts) of the row starting at `base`.
+    Row {
+        base: u64,
+        sub: u64,
+    },
+    Gap {
+        start: u64,
+        end: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +224,7 @@ impl Layout {
     /// non-overlapping order.
     pub fn build(ranges: impl IntoIterator<Item = (u64, u64)>, geom: Geometry) -> Layout {
         let rb = geom.row_bytes();
+        let lpr = geom.lines_per_row();
         // Inclusive (first_row, last_row) spans of rows containing mappings.
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (start, end) in ranges {
@@ -113,7 +251,8 @@ impl Layout {
                 let start = (spans[i - 1].1 + 1) * rb;
                 layout.push(Segment::Gap { start, end: first * rb }, 1, start);
             }
-            layout.push(Segment::Rows { first_row: first, count: last - first + 1 }, last - first + 1, first * rb);
+            let count = last - first + 1;
+            layout.push(Segment::Rows { first_row: first, count }, count * lpr, first * rb);
         }
         layout
     }
@@ -144,20 +283,24 @@ impl Layout {
         let seg_idx = self.line_starts.partition_point(|&s| s <= index) - 1;
         Some(match self.segments[seg_idx] {
             Segment::Rows { first_row, .. } => {
-                Line::Row { base: (first_row + index - self.line_starts[seg_idx]) * self.geom.row_bytes() }
+                let offset = index - self.line_starts[seg_idx];
+                let lpr = self.geom.lines_per_row();
+                Line::Row { base: (first_row + offset / lpr) * self.geom.row_bytes(), sub: offset % lpr }
             }
             Segment::Gap { start, end } => Line::Gap { start, end },
         })
     }
 
-    /// Line of the row that contains `addr`, or `None` if `addr` lies in a
-    /// folded gap or outside every segment.
+    /// Line showing the cell that contains `addr`, or `None` if `addr` lies
+    /// in a folded gap or outside every segment.
     pub fn line_of_addr(&self, addr: u64) -> Option<u64> {
         let idx = self.addr_starts.partition_point(|&a| a <= addr).checked_sub(1)?;
         match self.segments[idx] {
             Segment::Rows { first_row, count } => {
                 let row = addr / self.geom.row_bytes();
-                (row < first_row + count).then(|| self.line_starts[idx] + row - first_row)
+                let (_, sub) = self.geom.position(addr);
+                (row < first_row + count)
+                    .then(|| self.line_starts[idx] + (row - first_row) * self.geom.lines_per_row() + sub)
             }
             Segment::Gap { .. } => None,
         }
@@ -185,12 +328,13 @@ impl Layout {
     }
 }
 
-/// Smallest power-of-two granularity in `[min, max]` whose layout fits in
-/// `max_lines`, used for the "fit everything on screen" overview.
-pub fn fit_bytes_per_cell(ranges: &[(u64, u64)], cells_per_row: u64, max_lines: u64, min: u64, max: u64) -> u64 {
+/// Smallest power-of-two granularity in `[min, max]` at which the layout of
+/// `ranges` with the arrangement of `template` fits in `max_lines`, used for
+/// the "fit everything on screen" overview.
+pub fn fit_bytes_per_cell(ranges: &[(u64, u64)], template: Geometry, max_lines: u64, min: u64, max: u64) -> u64 {
     let mut b = min;
     while b < max {
-        let layout = Layout::build(ranges.iter().copied(), Geometry::new(b, cells_per_row));
+        let layout = Layout::build(ranges.iter().copied(), template.with_bytes_per_cell(b));
         if layout.total_lines() <= max_lines {
             return b;
         }
@@ -215,10 +359,10 @@ mod tests {
         let ranges = [(0x10000, 0x30000), (0x7f00_0000_0000, 0x7f00_0001_0000)];
         let l = Layout::build(ranges, geom());
         assert_eq!(l.total_lines(), 4);
-        assert_eq!(l.line(0), Some(Line::Row { base: 0x10000 }));
-        assert_eq!(l.line(1), Some(Line::Row { base: 0x20000 }));
+        assert_eq!(l.line(0), Some(Line::Row { base: 0x10000, sub: 0 }));
+        assert_eq!(l.line(1), Some(Line::Row { base: 0x20000, sub: 0 }));
         assert_eq!(l.line(2), Some(Line::Gap { start: 0x30000, end: 0x7f00_0000_0000 }));
-        assert_eq!(l.line(3), Some(Line::Row { base: 0x7f00_0000_0000 }));
+        assert_eq!(l.line(3), Some(Line::Row { base: 0x7f00_0000_0000, sub: 0 }));
         assert_eq!(l.line(4), None);
     }
 
@@ -238,7 +382,7 @@ mod tests {
     fn unaligned_mapping_occupies_every_row_it_touches() {
         let l = Layout::build([(0x1f000, 0x21000)], geom());
         assert_eq!(l.total_lines(), 2);
-        assert_eq!(l.line(0), Some(Line::Row { base: 0x10000 }));
+        assert_eq!(l.line(0), Some(Line::Row { base: 0x10000, sub: 0 }));
     }
 
     #[test]
@@ -258,7 +402,7 @@ mod tests {
         // A 16 TiB reservation at 4 KiB granularity: 256M lines, two segments.
         let l = Layout::build([(0x1000_0000_0000, 0x2000_0000_0000)], geom());
         assert_eq!(l.total_lines(), (1u64 << 44) / 0x10000);
-        assert_eq!(l.line(l.total_lines() - 1), Some(Line::Row { base: 0x2000_0000_0000 - 0x10000 }));
+        assert_eq!(l.line(l.total_lines() - 1), Some(Line::Row { base: 0x2000_0000_0000 - 0x10000, sub: 0 }));
     }
 
     #[test]
@@ -274,8 +418,45 @@ mod tests {
     fn fit_picks_the_finest_granularity_that_fits() {
         let ranges = [(0, 0x100_0000)]; // 16 MiB
         // At 64 KiB per row this needs 256 lines; at 1 MiB per row only 16.
-        let b = fit_bytes_per_cell(&ranges, 16, 16, K4, MAX_BYTES_PER_CELL);
+        let b = fit_bytes_per_cell(&ranges, Geometry::new(K4, 16), 16, K4, MAX_BYTES_PER_CELL);
         assert_eq!(b, 0x10000);
+    }
+
+    #[test]
+    fn hilbert_curve_is_a_bijection_with_unit_steps() {
+        for n in [2u64, 4, 8, 16] {
+            let mut seen = std::collections::HashSet::new();
+            let mut prev: Option<(u64, u64)> = None;
+            for d in 0..n * n {
+                let (x, y) = hilbert_d2xy(n, d);
+                assert!(x < n && y < n);
+                assert!(seen.insert((x, y)), "visited twice");
+                assert_eq!(hilbert_xy2d(n, x, y), d, "round trip");
+                if let Some((px, py)) = prev {
+                    assert_eq!(px.abs_diff(x) + py.abs_diff(y), 1, "consecutive cells are neighbours");
+                }
+                prev = Some((x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn hilbert_rows_are_bands_of_tiles() {
+        // 4 KiB cells, 16 columns, 4x4 tiles: a row is 64 cells (256 KiB)
+        // drawn on 4 lines.
+        let g = Geometry::hilbert(K4, 16, 4);
+        assert_eq!((g.cells_per_row(), g.lines_per_row(), g.row_bytes()), (64, 4, 64 * K4));
+        let l = Layout::build([(0, 2 * 64 * K4)], g);
+        assert_eq!(l.total_lines(), 8);
+        assert_eq!(l.line(5), Some(Line::Row { base: 64 * K4, sub: 1 }));
+        for idx in 0..64 {
+            let addr = idx * K4;
+            let (col, sub) = g.position(addr);
+            assert_eq!(g.cell_at(0, col, sub), addr);
+            assert_eq!(l.line_of_addr(addr), Some(sub));
+        }
+        // The second tile starts in column 4.
+        assert_eq!(g.position(16 * K4).0 / 4, 1);
     }
 
     #[test]

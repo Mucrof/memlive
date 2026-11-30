@@ -16,8 +16,15 @@ fn sleeper() -> std::process::Child {
 fn reads_a_live_child() {
     let mut child = sleeper();
     let pid = child.id();
-    let info = target::inspect(pid).unwrap();
-    assert!(info.cmdline.contains("30"));
+    // Right after the launch /proc/<pid>/cmdline can briefly lag behind the
+    // exec under load, so wait for it to settle.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut info = target::inspect(pid).unwrap();
+    while !info.cmdline.contains("30") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        info = target::inspect(pid).unwrap();
+    }
+    assert!(info.cmdline.contains("30"), "cmdline is {:?}", info.cmdline);
     let MapsRead::Live(vmas) = target::read_maps(pid).unwrap() else { panic!("child is gone") };
     assert!(vmas.iter().any(|v| v.name.as_deref() == Some("[stack]")));
     // Our own child: memory contents are readable even with ptrace_scope=1.

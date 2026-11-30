@@ -55,7 +55,7 @@ pub fn summarize_row(
     let vmas: Vec<&Vma> = model.overlapping(base, row_end).collect();
     let mut first = 0;
     let mut tally: Vec<(u64, u64)> = Vec::new();
-    for c in 0..geom.cells_per_row {
+    for c in 0..geom.cells_per_row() {
         let cs = base + c * b;
         let ce = cs.saturating_add(b);
         tally.clear();

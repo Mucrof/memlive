@@ -2,6 +2,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use mv_core::pages::PageCounts;
 use mv_core::{Perms, Vma, VmaKind};
 use ratatui::style::Color;
 
@@ -15,6 +16,9 @@ pub enum ColorMode {
     /// Which file (or pseudo-name) backs the mapping: every library gets its
     /// own color, so the boundaries between objects stand out.
     Object,
+    /// The state of the pages: resident anonymous memory, page cache, huge
+    /// pages, the zero page, swapped, untouched or not yet scanned.
+    Pages,
 }
 
 impl ColorMode {
@@ -22,7 +26,8 @@ impl ColorMode {
         match self {
             ColorMode::Kind => ColorMode::Perms,
             ColorMode::Perms => ColorMode::Object,
-            ColorMode::Object => ColorMode::Kind,
+            ColorMode::Object => ColorMode::Pages,
+            ColorMode::Pages => ColorMode::Kind,
         }
     }
 
@@ -31,12 +36,15 @@ impl ColorMode {
             ColorMode::Kind => "kind",
             ColorMode::Perms => "permissions",
             ColorMode::Object => "backing object",
+            ColorMode::Pages => "page state",
         }
     }
 
     /// The class key that `mv_core::cells::summarize_row` aggregates by.
+    /// The page-state mode colors by page counts instead and ignores it.
     pub fn class_of(self, vma: &Vma) -> u64 {
         match self {
+            ColorMode::Pages => 0,
             ColorMode::Kind => vma.kind as u64,
             ColorMode::Perms => perms_key(vma.perms),
             // 0 is reserved for unnamed anonymous memory; every named object
@@ -57,9 +65,110 @@ impl ColorMode {
             ColorMode::Kind => kind_rgb(kind_from_key(class)),
             ColorMode::Perms => perms_rgb(class),
             ColorMode::Object => object_rgb(class),
+            ColorMode::Pages => PageState::ALL.get(class as usize).copied().unwrap_or(PageState::Unknown).rgb(),
         };
         to_color(rgb, truecolor)
     }
+
+    /// Base color of a cell before residency shading.
+    pub fn cell_rgb(self, class: u64, pages: &PageCounts, mapped_pages: u64) -> (u8, u8, u8) {
+        match self {
+            ColorMode::Kind => kind_rgb(kind_from_key(class)),
+            ColorMode::Perms => perms_rgb(class),
+            ColorMode::Object => object_rgb(class),
+            ColorMode::Pages => PageState::dominant(pages, mapped_pages).rgb(),
+        }
+    }
+}
+
+/// What the pages of a cell mostly are, for the page-state color mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageState {
+    /// Not scanned yet.
+    Unknown,
+    /// Mapped but not backed by anything: never touched, or released.
+    Absent,
+    /// Private anonymous memory in RAM.
+    Anon,
+    /// File-backed or shared memory in RAM (page cache).
+    File,
+    /// Mapped to the shared zero page: read but never written.
+    Zero,
+    /// Part of a huge page.
+    Huge,
+    Swapped,
+}
+
+impl PageState {
+    pub const ALL: [PageState; 7] = [
+        PageState::Unknown,
+        PageState::Absent,
+        PageState::Anon,
+        PageState::File,
+        PageState::Zero,
+        PageState::Huge,
+        PageState::Swapped,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PageState::Unknown => "not scanned",
+            PageState::Absent => "not resident",
+            PageState::Anon => "anon in RAM",
+            PageState::File => "file in RAM",
+            PageState::Zero => "zero page",
+            PageState::Huge => "huge page",
+            PageState::Swapped => "swapped",
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            PageState::Unknown => (55, 55, 55),
+            PageState::Absent => (85, 85, 95),
+            PageState::Anon => (110, 205, 90),
+            PageState::File => (80, 180, 215),
+            PageState::Zero => (215, 205, 150),
+            PageState::Huge => (225, 90, 225),
+            PageState::Swapped => (70, 95, 235),
+        }
+    }
+
+    /// The state covering the most pages of a cell.
+    pub fn dominant(c: &PageCounts, mapped_pages: u64) -> PageState {
+        let present_other = c.present.saturating_sub(c.zero + c.file + c.huge);
+        let candidates = [
+            (PageState::Unknown, mapped_pages.saturating_sub(c.known)),
+            (PageState::Absent, c.known.min(mapped_pages).saturating_sub(c.present + c.swapped)),
+            (PageState::Anon, present_other),
+            (PageState::File, c.file),
+            (PageState::Zero, c.zero),
+            (PageState::Huge, c.huge),
+            (PageState::Swapped, c.swapped),
+        ];
+        candidates.iter().max_by_key(|(_, n)| *n).map_or(PageState::Unknown, |(s, _)| *s)
+    }
+}
+
+/// Color of swapped-out memory in the residency shading.
+pub const SWAP_TINT: (u8, u8, u8) = (70, 95, 235);
+
+/// Applies residency shading: full brightness when every mapped page of the
+/// cell uses RAM, darker the fewer do, tinted blue for swapped pages. Pages
+/// mapped to the zero page count as not resident, since they use no RAM of
+/// their own. Cells that were not scanned yet are drawn half-dark, between the
+/// two extremes.
+pub fn shade(base: (u8, u8, u8), pages: &PageCounts, mapped_pages: u64) -> (u8, u8, u8) {
+    if mapped_pages == 0 {
+        return base;
+    }
+    if pages.known == 0 {
+        return mix(base, (0, 0, 0), 0.45);
+    }
+    let resident = pages.resident() as f64 / mapped_pages as f64;
+    let swapped = pages.swapped as f64 / mapped_pages as f64;
+    let shaded = mix(base, (0, 0, 0), 0.75 * (1.0 - resident - swapped).clamp(0.0, 1.0));
+    if swapped > 0.0 { mix(shaded, SWAP_TINT, 0.7 * swapped.min(1.0)) } else { shaded }
 }
 
 fn kind_from_key(key: u64) -> VmaKind {
@@ -177,6 +286,26 @@ mod tests {
         assert_eq!(to_color((0, 0, 0), false), Color::Indexed(16));
         assert_eq!(to_color((255, 255, 255), false), Color::Indexed(231));
         assert_eq!(to_color((255, 0, 0), false), Color::Indexed(196));
+    }
+
+    #[test]
+    fn shading_dims_untouched_memory() {
+        let base = (200, 100, 50);
+        let full = PageCounts { known: 4, present: 4, ..Default::default() };
+        let none = PageCounts { known: 4, ..Default::default() };
+        assert_eq!(shade(base, &full, 4), base);
+        assert_eq!(shade(base, &none, 4), mix(base, (0, 0, 0), 0.75));
+        let zero = PageCounts { known: 4, present: 4, zero: 4, ..Default::default() };
+        assert_eq!(shade(base, &zero, 4), shade(base, &none, 4), "the zero page uses no RAM");
+    }
+
+    #[test]
+    fn dominant_page_state() {
+        let c = PageCounts { known: 10, present: 6, zero: 4, ..Default::default() };
+        assert_eq!(PageState::dominant(&c, 10), PageState::Zero);
+        assert_eq!(PageState::dominant(&PageCounts::default(), 10), PageState::Unknown);
+        let thp = PageCounts { known: 512, present: 512, huge: 512, ..Default::default() };
+        assert_eq!(PageState::dominant(&thp, 512), PageState::Huge);
     }
 
     #[test]

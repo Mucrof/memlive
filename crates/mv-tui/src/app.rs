@@ -1,8 +1,12 @@
 //! Application state and input handling, independent of drawing.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL, fit_bytes_per_cell};
+use mv_core::focus::Focus;
+use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
+use mv_core::memory::MemoryReader;
+use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{format_size, parse_addr, parse_size};
 use mv_core::{Event, Message, Model, Vma};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -14,6 +18,10 @@ pub const ZOOM_FACTOR: u64 = 4;
 /// Shift + arrow moves this many cells or rows at once.
 pub const BIG_STEP: i64 = 8;
 const STATUS_TTL: Duration = Duration::from_secs(4);
+/// Tile side of the Hilbert layout: 8 × 8 cells per tile.
+pub const HILBERT_SIDE: u64 = 8;
+/// Bytes per line of the hex view.
+pub const HEX_ROW_BYTES: u64 = 16;
 
 /// Who we are looking at, for the header.
 #[derive(Clone, Debug, Default)]
@@ -23,6 +31,9 @@ pub struct TargetSummary {
     pub cmdline: String,
     /// True when mviewer started the process (`mviewer run`).
     pub launched: bool,
+    /// How page residency is collected (for example "PAGEMAP_SCAN"), or why
+    /// it is not available.
+    pub residency: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,13 +113,25 @@ pub struct GridState {
     pub fit: bool,
     /// Cell-aligned address under the cursor; `None` until data arrives.
     pub cursor: Option<u64>,
-    /// First grid line shown.
+    /// First layout line shown.
     pub top_line: u64,
     /// Granularities to return to with Backspace.
     pub history: Vec<u64>,
-    /// Set by the renderer from the space available.
-    pub cells_per_row: u64,
+    /// Cells per screen line, set by the renderer from the space available.
+    pub columns: u64,
+    /// Terminal rows available to the grid, set by the renderer.
+    pub term_rows: u64,
+    /// Layout lines that fit on screen from `top_line` (twice the terminal
+    /// rows in dense mode, minus folded gaps).
     pub rows_visible: u64,
+    /// Arrange cells along a Hilbert curve instead of left to right.
+    pub hilbert: bool,
+    /// Half-block mode: two cells per character, stacked vertically.
+    pub dense: bool,
+    /// Draw a dark contour where one mapping ends and the next begins.
+    pub borders: bool,
+    /// Dim cells by how little of them is resident in RAM.
+    pub shading: bool,
 }
 
 impl Default for GridState {
@@ -119,10 +142,66 @@ impl Default for GridState {
             cursor: None,
             top_line: 0,
             history: Vec::new(),
-            cells_per_row: 64,
+            columns: 64,
+            term_rows: 20,
             rows_visible: 20,
+            hilbert: false,
+            dense: false,
+            borders: true,
+            shading: true,
         }
     }
+}
+
+/// State of the hex view of memory contents.
+#[derive(Clone, Debug)]
+pub struct HexState {
+    /// Address of the 8-byte word under the hex cursor (8-aligned).
+    pub cursor: u64,
+    /// Address of the first line shown (16-aligned).
+    pub top: u64,
+    /// Lines that fit on screen, set by the renderer.
+    pub rows: u64,
+    /// Addresses to return to after following pointers.
+    pub back: Vec<u64>,
+}
+
+/// One terminal row of the grid: one layout line, or in dense mode up to two
+/// row lines stacked with half blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenRow {
+    pub first: u64,
+    pub second: Option<u64>,
+}
+
+/// Which layout lines go on which terminal row, starting at line `top`.
+/// In dense mode two consecutive row lines share a terminal row; a folded
+/// gap always gets a terminal row of its own, so its label stays readable.
+pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> Vec<ScreenRow> {
+    let mut out = Vec::with_capacity(term_rows as usize);
+    let mut line = top;
+    while (out.len() as u64) < term_rows && line < layout.total_lines() {
+        let is_row = |l: u64| matches!(layout.line(l), Some(Line::Row { .. }));
+        if dense && is_row(line) && is_row(line + 1) {
+            out.push(ScreenRow { first: line, second: Some(line + 1) });
+            line += 2;
+        } else {
+            out.push(ScreenRow { first: line, second: None });
+            line += 1;
+        }
+    }
+    out
+}
+
+/// Number of layout lines visible from `top` (more than fit when the layout
+/// ends early, so that "does everything fit" questions answer yes).
+fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 {
+    if !dense {
+        return term_rows;
+    }
+    let rows = screen_rows(layout, top, term_rows, true);
+    let shown = rows.last().map_or(0, |r| r.second.unwrap_or(r.first) + 1 - top);
+    if top + shown >= layout.total_lines() { shown + 2 * (term_rows - rows.len() as u64) } else { shown }
 }
 
 pub struct App {
@@ -143,6 +222,12 @@ pub struct App {
     pub threads_selected: usize,
     /// Lines scrolled up from the newest event; 0 follows new events.
     pub events_scroll: usize,
+    /// The hex view, when open (it replaces the grid on the Map tab).
+    pub hex: Option<HexState>,
+    /// Access to memory contents, if this session has any.
+    pub memory: Option<Box<dyn MemoryReader>>,
+    /// Where to tell the residency scanner what is on screen.
+    pub focus: Option<Arc<Focus>>,
     pub quit: bool,
 }
 
@@ -164,8 +249,21 @@ impl App {
             mappings_sort: SortKey::Address,
             threads_selected: 0,
             events_scroll: 0,
+            hex: None,
+            memory: None,
+            focus: None,
             quit: false,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Box<dyn MemoryReader>) -> App {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_focus(mut self, focus: Arc<Focus>) -> App {
+        self.focus = Some(focus);
+        self
     }
 
     // ----- incoming data -------------------------------------------------
@@ -207,28 +305,46 @@ impl App {
     // ----- grid geometry ---------------------------------------------------
 
     pub fn geometry(&self) -> Geometry {
-        Geometry::new(self.grid.bytes_per_cell, self.grid.cells_per_row)
+        let g = &self.grid;
+        if g.hilbert && g.columns >= HILBERT_SIDE {
+            Geometry::hilbert(g.bytes_per_cell, g.columns, HILBERT_SIDE)
+        } else {
+            Geometry::new(g.bytes_per_cell, g.columns)
+        }
     }
 
     pub fn layout(&self) -> Layout {
         Layout::build(self.model.vmas().map(|v| (v.start, v.end)), self.geometry())
     }
 
+    /// Whether the whole layout fits on screen.
+    fn fits(&self, layout: &Layout) -> bool {
+        lines_fitting(layout, 0, self.grid.term_rows, self.grid.dense) >= layout.total_lines()
+    }
+
+    /// Finest granularity at which all of `ranges` fits on screen.
+    fn fit_granularity(&self, ranges: &[(u64, u64)]) -> u64 {
+        let template = self.geometry();
+        let mut b = MIN_BYTES_PER_CELL;
+        while b < MAX_BYTES_PER_CELL {
+            if self.fits(&Layout::build(ranges.iter().copied(), template.with_bytes_per_cell(b))) {
+                return b;
+            }
+            b *= 2;
+        }
+        MAX_BYTES_PER_CELL
+    }
+
     /// Called by the renderer with the space it has, before drawing the grid.
-    /// Re-fits the overview if needed, places the cursor once data exists and
-    /// scrolls so that the cursor stays visible. Returns the layout to draw.
-    pub fn prepare_grid(&mut self, cells_per_row: u64, rows_visible: u64) -> Layout {
-        self.grid.cells_per_row = cells_per_row.max(1);
-        self.grid.rows_visible = rows_visible.max(1);
+    /// Re-fits the overview if needed, places the cursor once data exists,
+    /// scrolls so that the cursor stays visible and tells the residency
+    /// scanner what is on screen. Returns the layout to draw.
+    pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Layout {
+        self.grid.columns = columns.max(1);
+        self.grid.term_rows = term_rows.max(1);
         if self.grid.fit {
             let ranges: Vec<(u64, u64)> = self.model.vmas().map(|v| (v.start, v.end)).collect();
-            self.grid.bytes_per_cell = fit_bytes_per_cell(
-                &ranges,
-                self.grid.cells_per_row,
-                self.grid.rows_visible,
-                MIN_BYTES_PER_CELL,
-                MAX_BYTES_PER_CELL,
-            );
+            self.grid.bytes_per_cell = self.fit_granularity(&ranges);
         }
         if self.grid.cursor.is_none() {
             self.grid.cursor = self.model.first_vma().map(|v| v.start);
@@ -238,24 +354,54 @@ impl App {
         }
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
+        if self.hex.is_none() {
+            self.publish_focus(&layout);
+        }
         layout
+    }
+
+    /// Tells the residency scanner which address range is on screen.
+    fn publish_focus(&self, layout: &Layout) {
+        let Some(focus) = &self.focus else { return };
+        let rb = layout.geometry().row_bytes();
+        let (mut first, mut last) = (None, None);
+        for line in self.grid.top_line..self.grid.top_line + self.grid.rows_visible {
+            if let Some(Line::Row { base, .. }) = layout.line(line) {
+                first = first.or(Some(base));
+                last = Some(base.saturating_add(rb));
+            }
+        }
+        if let (Some(s), Some(e)) = (first, last) {
+            focus.set(s, e);
+        }
     }
 
     fn cursor_line(&self, layout: &Layout) -> Option<u64> {
         layout.nearest_row_line(self.grid.cursor?)
     }
 
+    fn fitting(&self, layout: &Layout, top: u64) -> u64 {
+        lines_fitting(layout, top, self.grid.term_rows, self.grid.dense)
+    }
+
     fn scroll_to_cursor(&mut self, layout: &Layout) {
-        let rows = self.grid.rows_visible;
-        let max_top = layout.total_lines().saturating_sub(rows);
+        let capacity = if self.grid.dense { 2 * self.grid.term_rows } else { self.grid.term_rows };
+        let max_top = layout.total_lines().saturating_sub(capacity);
+        let mut top = self.grid.top_line.min(max_top);
         if let Some(line) = self.cursor_line(layout) {
-            if line < self.grid.top_line {
-                self.grid.top_line = line;
-            } else if line >= self.grid.top_line + rows {
-                self.grid.top_line = line + 1 - rows;
+            if line < top {
+                top = line;
+            } else if line >= top + self.fitting(layout, top) {
+                top = line.saturating_sub(capacity.saturating_sub(1));
+            }
+            // In dense mode folded gaps take a whole terminal row, so the
+            // exact number of visible lines depends on where we start.
+            while line >= top + self.fitting(layout, top) {
+                top += 1;
             }
         }
-        self.grid.top_line = self.grid.top_line.min(max_top);
+        self.grid.top_line = top;
+        self.grid.rows_visible = self.fitting(layout, top).min(layout.total_lines().saturating_sub(top)).max(1);
     }
 
     /// Next row line from `line` in direction `dir` (±1), skipping gap lines.
@@ -276,8 +422,8 @@ impl App {
         let layout = self.layout();
         let geom = layout.geometry();
         let (Some(cursor), Some(mut line)) = (self.grid.cursor, self.cursor_line(&layout)) else { return };
-        let w = geom.cells_per_row as i64;
-        let mut col = if layout.line_of_addr(cursor).is_some() { geom.column_of(cursor) as i64 } else { 0 };
+        let w = geom.columns as i64;
+        let mut col = if layout.line_of_addr(cursor).is_some() { geom.position(cursor).0 as i64 } else { 0 };
         for _ in 0..dy.unsigned_abs() {
             match Self::step_row(&layout, line, dy.signum()) {
                 Some(l) => line = l,
@@ -303,8 +449,8 @@ impl App {
                 None => col = 0,
             }
         }
-        if let Some(Line::Row { base }) = layout.line(line) {
-            self.grid.cursor = Some(base + col as u64 * geom.bytes_per_cell);
+        if let Some(Line::Row { base, sub }) = layout.line(line) {
+            self.grid.cursor = Some(geom.cell_at(base, col as u64, sub));
         }
         self.scroll_to_cursor(&layout);
     }
@@ -319,8 +465,8 @@ impl App {
             Some(Line::Row { .. }) => line,
             _ => return,
         };
-        if let Some(Line::Row { base }) = layout.line(line) {
-            self.grid.cursor = Some(base);
+        if let Some(Line::Row { base, sub }) = layout.line(line) {
+            self.grid.cursor = Some(layout.geometry().cell_at(base, 0, sub));
         }
         self.scroll_to_cursor(&layout);
     }
@@ -383,13 +529,7 @@ impl App {
             self.set_status("no mapping under the cursor");
             return;
         };
-        let b = fit_bytes_per_cell(
-            &[(vma.start, vma.end)],
-            self.grid.cells_per_row,
-            self.grid.rows_visible,
-            MIN_BYTES_PER_CELL,
-            MAX_BYTES_PER_CELL,
-        );
+        let b = self.fit_granularity(&[(vma.start, vma.end)]);
         self.grid.cursor = Some(vma.start);
         self.set_bytes_per_cell(b, true);
         let layout = self.layout();
@@ -431,6 +571,10 @@ impl App {
             return;
         }
         if let Some(addr) = parse_addr(input) {
+            if self.hex.is_some() {
+                self.hex_jump(addr, true);
+                return;
+            }
             if self.model.vma_at(addr).is_none() {
                 self.set_status(format!("{addr:#x} is not mapped; showing the nearest row"));
             }
@@ -477,6 +621,114 @@ impl App {
         }
     }
 
+    // ----- hex view ------------------------------------------------------
+
+    /// Opens the hex view at the cursor's cell.
+    fn open_hex(&mut self) {
+        let Some(cursor) = self.grid.cursor else { return };
+        if self.memory.is_none() {
+            self.set_status("this session has no access to memory contents");
+            return;
+        }
+        let addr = self.model.vma_at(cursor).map_or(cursor, |v| v.start.max(cursor));
+        self.hex = Some(HexState { cursor: addr & !7, top: addr & !(HEX_ROW_BYTES - 1), rows: 16, back: Vec::new() });
+        self.publish_hex_focus();
+    }
+
+    /// Closes the hex view, leaving the grid cursor on the hex cursor's cell.
+    fn close_hex(&mut self) {
+        if let Some(hex) = self.hex.take() {
+            self.jump_to(hex.cursor);
+        }
+    }
+
+    /// Called by the renderer with the number of lines the hex view has.
+    pub fn hex_set_rows(&mut self, rows: u64) {
+        if let Some(hex) = self.hex.as_mut() {
+            hex.rows = rows;
+        }
+        self.hex_scroll();
+    }
+
+    fn publish_hex_focus(&self) {
+        if let (Some(focus), Some(hex)) = (&self.focus, &self.hex) {
+            let start = hex.top - hex.top % PAGE_SIZE;
+            let end = (hex.top + hex.rows * HEX_ROW_BYTES).next_multiple_of(PAGE_SIZE);
+            focus.set(start, end);
+        }
+    }
+
+    /// Moves the hex cursor to `addr` (8-aligned), scrolling as needed.
+    fn hex_jump(&mut self, addr: u64, remember: bool) {
+        let Some(hex) = self.hex.as_mut() else { return };
+        if remember {
+            hex.back.push(hex.cursor);
+        }
+        hex.cursor = addr & !7;
+        self.hex_scroll();
+    }
+
+    fn hex_scroll(&mut self) {
+        let Some(hex) = self.hex.as_mut() else { return };
+        let line = hex.cursor & !(HEX_ROW_BYTES - 1);
+        let rows = hex.rows.max(1);
+        if line < hex.top {
+            hex.top = line;
+        } else if line >= hex.top + rows * HEX_ROW_BYTES {
+            hex.top = line - (rows - 1) * HEX_ROW_BYTES;
+        }
+        self.publish_hex_focus();
+    }
+
+    /// The 8-byte value under the hex cursor, read only if its page is
+    /// resident: reading a non-resident page would fault it in, changing the
+    /// very thing we are observing.
+    pub fn hex_word(&self) -> Result<u64, String> {
+        let hex = self.hex.as_ref().ok_or("hex view is closed")?;
+        read_resident(&self.model, self.memory.as_deref(), hex.cursor, 8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    /// Follows the pointer under the hex cursor, if it points into a mapping.
+    fn follow_pointer(&mut self) {
+        match self.hex_word() {
+            Ok(v) if self.model.vma_at(v).is_some() => {
+                self.hex_jump(v, true);
+                let name = self.model.vma_at(v).map(|m| m.display_name().to_string()).unwrap_or_default();
+                self.set_status(format!("followed {v:#x} into {name} (Backspace returns)"));
+            }
+            Ok(v) => self.set_status(format!("{v:#x} does not point into any mapping")),
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// Keys of the hex view. Returns false for keys it does not handle.
+    fn handle_hex_key(&mut self, key: KeyEvent) -> bool {
+        let Some(hex) = self.hex.as_ref() else { return false };
+        let page = hex.rows.saturating_sub(1).max(1) * HEX_ROW_BYTES;
+        let cursor = hex.cursor;
+        let step = |delta: i64| cursor.saturating_add_signed(delta);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('x') => self.close_hex(),
+            KeyCode::Left | KeyCode::Char('h') => self.hex_jump(step(-8), false),
+            KeyCode::Right | KeyCode::Char('l') => self.hex_jump(step(8), false),
+            KeyCode::Up | KeyCode::Char('k') => self.hex_jump(step(-(HEX_ROW_BYTES as i64)), false),
+            KeyCode::Down | KeyCode::Char('j') => self.hex_jump(step(HEX_ROW_BYTES as i64), false),
+            KeyCode::PageUp => self.hex_jump(step(-(page as i64)), false),
+            KeyCode::PageDown => self.hex_jump(step(page as i64), false),
+            KeyCode::Char('f') | KeyCode::Enter => self.follow_pointer(),
+            KeyCode::Backspace => {
+                let back = self.hex.as_mut().and_then(|h| h.back.pop());
+                match back {
+                    Some(addr) => self.hex_jump(addr, false),
+                    None => self.set_status("no earlier position"),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     // ----- mappings table ------------------------------------------------
 
     /// Mappings in the table's current sort order.
@@ -500,6 +752,9 @@ impl App {
         }
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
+            return;
+        }
+        if self.tab == Tab::Map && self.hex.is_some() && self.handle_hex_key(key) {
             return;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -558,6 +813,27 @@ impl App {
             KeyCode::Char('Z') => self.fit_vma(),
             KeyCode::Char(']') => self.jump_vma(true),
             KeyCode::Char('[') => self.jump_vma(false),
+            KeyCode::Char('x') => self.open_hex(),
+            KeyCode::Char('b') => {
+                self.grid.borders = !self.grid.borders;
+                self.set_status(if self.grid.borders { "contours between mappings on" } else { "contours off" });
+            }
+            KeyCode::Char('o') => {
+                self.grid.shading = !self.grid.shading;
+                self.set_status(if self.grid.shading { "residency shading on" } else { "residency shading off" });
+            }
+            KeyCode::Char('D') => {
+                self.grid.dense = !self.grid.dense;
+                self.set_status(if self.grid.dense { "dense mode: two cells per character" } else { "block mode" });
+            }
+            KeyCode::Char('C') => {
+                self.grid.hilbert = !self.grid.hilbert;
+                self.set_status(if self.grid.hilbert {
+                    "Hilbert layout: 8×8 tiles keep nearby addresses together"
+                } else {
+                    "linear layout"
+                });
+            }
             _ => {}
         }
     }
@@ -614,6 +890,35 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Reads `len` bytes at `addr` (within one page) if the page is known to be
+/// resident. Pages that are not resident are not read, because reading
+/// would make the kernel fault them in (or swap them in).
+pub fn read_resident(
+    model: &Model,
+    memory: Option<&dyn MemoryReader>,
+    addr: u64,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    let memory = memory.ok_or("no access to memory contents in this session")?;
+    match model.residency().page(addr) {
+        None => return Err("page not scanned yet".into()),
+        Some(f) if !f.has(PageFlags::PRESENT) => {
+            return Err(if f.has(PageFlags::SWAPPED) {
+                "page is swapped out (not read, to avoid swapping it in)".into()
+            } else {
+                "page is not resident (never touched)".into()
+            });
+        }
+        Some(_) => {}
+    }
+    let mut buf = vec![0; len];
+    let n = memory.read(addr, &mut buf)?;
+    if n < len {
+        return Err("address not readable".into());
+    }
+    Ok(buf)
 }
 
 enum LineTarget {
@@ -762,6 +1067,86 @@ mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.grid.bytes_per_cell, 16 * 1024);
         assert!(app.status().unwrap().contains("power of two"));
+    }
+
+    #[test]
+    fn hilbert_cursor_moves_spatially_and_round_trips() {
+        let mut app = app_with(&[(0x0, 0x100000, "")]);
+        app.grid.hilbert = true;
+        fixed_grid(&mut app);
+        // 16 columns, 8x8 tiles: two tiles per band. The first cell is the
+        // top-left corner; one step down stays in the first column.
+        assert_eq!(app.grid.cursor, Some(0));
+        app.handle_key(key(KeyCode::Down));
+        let geom = app.geometry();
+        assert_eq!(geom.position(app.grid.cursor.unwrap()), (0, 1));
+        // Walk across the band and back.
+        for _ in 0..15 {
+            app.handle_key(key(KeyCode::Right));
+        }
+        assert_eq!(geom.position(app.grid.cursor.unwrap()), (15, 1));
+        for _ in 0..15 {
+            app.handle_key(key(KeyCode::Left));
+        }
+        assert_eq!(geom.position(app.grid.cursor.unwrap()), (0, 1));
+    }
+
+    #[test]
+    fn dense_mode_pairs_rows_but_not_gaps() {
+        let mut app = app_with(&[(0x10000, 0x30000, ""), (0x7f00_0000_0000, 0x7f00_0003_0000, "")]);
+        app.grid.dense = true;
+        let layout = {
+            fixed_grid(&mut app);
+            app.layout()
+        };
+        // Lines: row, row, gap, row, row, row.
+        let rows = screen_rows(&layout, 0, 10, true);
+        assert_eq!(rows[0], ScreenRow { first: 0, second: Some(1) });
+        assert_eq!(rows[1], ScreenRow { first: 2, second: None }, "the gap stands alone");
+        assert_eq!(rows[2], ScreenRow { first: 3, second: Some(4) });
+        assert_eq!(rows[3], ScreenRow { first: 5, second: None });
+    }
+
+    struct FakeMemory(std::collections::HashMap<u64, u64>);
+
+    impl MemoryReader for FakeMemory {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+            let v = self.0.get(&addr).copied().unwrap_or(0);
+            buf.copy_from_slice(&v.to_le_bytes()[..buf.len()]);
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn hex_view_follows_pointers_only_on_resident_pages() {
+        use mv_core::pages::PageRun;
+        let mut app = app_with(&[(0x10000, 0x12000, ""), (0x50000, 0x51000, "")]);
+        app.memory = Some(Box::new(FakeMemory([(0x10008, 0x50010)].into())));
+        fixed_grid(&mut app);
+        let present = PageFlags(PageFlags::PRESENT);
+        let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: present }];
+        app.model.apply(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10000);
+        app.handle_key(key(KeyCode::Right));
+        app.handle_key(key(KeyCode::Char('f')));
+        assert_eq!(app.hex.as_ref().unwrap().cursor, 0x50010, "followed the pointer");
+        // The target page was never scanned as resident: it is not read.
+        assert!(app.hex_word().is_err());
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10008);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.hex.is_none());
+        assert_eq!(app.grid.cursor, Some(0x10000));
+    }
+
+    #[test]
+    fn focus_follows_the_visible_rows() {
+        let mut app = app_with(&[(0x10000, 0x30000, "")]);
+        let focus = Arc::new(Focus::default());
+        app.focus = Some(focus.clone());
+        fixed_grid(&mut app);
+        assert_eq!(focus.get(), Some((0x10000, 0x30000)));
     }
 
     #[test]

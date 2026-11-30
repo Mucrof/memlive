@@ -24,11 +24,11 @@ const INPUT_POLL: Duration = Duration::from_millis(33);
 /// Redraw at least this often, so that transient messages expire on time.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
 
-/// Runs the interface until the user quits. The terminal is restored even
+/// Runs the interface, configured by the caller, until the user quits. The terminal is restored even
 /// when drawing fails (and, through ratatui's panic hook, on panics).
-pub fn run(target: TargetSummary, rx: Receiver<Message>) -> Result<()> {
+pub fn run(app: App, rx: Receiver<Message>) -> Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(target), rx);
+    let result = event_loop(&mut terminal, app, rx);
     ratatui::restore();
     result
 }
