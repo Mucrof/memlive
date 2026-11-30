@@ -624,13 +624,24 @@ impl Serialize for PageMap {
 }
 
 impl<'de> Deserialize<'de> for PageMap {
+    /// Reads the map of records straight into the groups, without an
+    /// ordered map in between (a sparse heap has a record per block).
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PageMap, D::Error> {
-        let pages = BTreeMap::<u64, Page>::deserialize(d)?;
-        let mut map = PageMap::default();
-        for (p, page) in pages {
-            *map.get_or_insert_with(p, Page::default) = Page { slot: (p % 64) as u8, ..page };
+        struct Pages;
+        impl<'de> serde::de::Visitor<'de> for Pages {
+            type Value = PageMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("page records by page number")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<PageMap, A::Error> {
+                let mut map = PageMap::default();
+                while let Some((p, page)) = access.next_entry::<u64, Page>()? {
+                    *map.get_or_insert_with(p, Page::default) = Page { slot: (p % 64) as u8, ..page };
+                }
+                Ok(map)
+            }
         }
-        Ok(map)
+        d.deserialize_map(Pages)
     }
 }
 
