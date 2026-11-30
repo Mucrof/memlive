@@ -80,14 +80,25 @@ enum Command {
         /// Append a started program's stdout and stderr to this file.
         #[arg(long, value_name = "FILE")]
         program_output: Option<PathBuf>,
-        /// What to keep: every event, or only a snapshot of the program's
-        /// memory every --every, for programs watched for hours or days (a
-        /// replay then steps from one snapshot to the next).
+        /// What to keep: every event; only the heap blocks --thread, --site
+        /// and --min-alloc select, with everything else; or only a snapshot
+        /// of the program's memory every --every, for programs watched for
+        /// hours or days (a replay then steps from one snapshot to the next).
         #[arg(long, value_enum, default_value_t = Level::Full)]
         level: Level,
         /// How often the snapshots level takes one.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, default_value = "10s")]
         every: Duration,
+        /// At the filtered level, keep the blocks this thread allocates
+        /// (repeat it for several threads); their frees are kept whoever
+        /// frees them.
+        #[arg(long = "thread", value_name = "TID")]
+        threads: Vec<u32>,
+        /// At the filtered level, keep the blocks allocated through this
+        /// function: its name as `g` takes one (exactly, or the end of a
+        /// qualified name, else part of a name); repeat it for several.
+        #[arg(long = "site", value_name = "FUNCTION")]
+        sites: Vec<String>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -244,6 +255,9 @@ struct LaunchArgs {
 enum Level {
     /// Every event.
     Full,
+    /// Every event but the heap blocks --thread, --site and --min-alloc
+    /// leave out, their frees, and heap walks.
+    Filtered,
     /// A snapshot of the model every --every, and one at the end.
     Snapshots,
 }
@@ -366,7 +380,9 @@ struct PollArgs {
     #[arg(long, value_enum, default_value_t = Alloc::Events)]
     alloc: Alloc,
     /// Do not trace allocations smaller than this (for example 4K), which
-    /// lowers the cost for programs that make many small ones (eBPF only).
+    /// lowers the cost for programs that make many small ones (eBPF only;
+    /// `mviewer record --level filtered` also leaves them out of what the
+    /// preload agent reports).
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     min_alloc: Option<u64>,
     /// Snapshots of the mapping list per second (1-100).
@@ -471,6 +487,8 @@ struct RecordArgs<'a> {
     duration: Option<Duration>,
     /// At the snapshots level, how often.
     snapshots: Option<Duration>,
+    /// At the filtered level, which blocks to keep.
+    filter: Option<mv_core::filter::Filter>,
 }
 
 fn record(
@@ -480,7 +498,7 @@ fn record(
     launch: Option<Launch>,
     args: RecordArgs,
 ) -> Result<()> {
-    let RecordArgs { path, duration, snapshots } = args;
+    let RecordArgs { path, duration, snapshots, filter } = args;
     if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
         bail!("`mviewer record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
     }
@@ -495,16 +513,46 @@ fn record(
     }
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let collected = c.collected.take().expect("not taken yet");
+    // At the filtered level, a thread between the sequencer and the
+    // recorder leaves out the blocks not asked for.
+    let mut header = recording_header(&target);
+    let (collected, filtering) = match filter {
+        Some(filter) => {
+            header.filter = Some(filter.describe());
+            let finder = Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid));
+            let mut filtering = mv_core::filter::Filtering::new(filter, Some(finder));
+            let (tx, rx) = mv_core::pipeline();
+            let thread = std::thread::Builder::new().name("mv-filter".into()).spawn(move || {
+                for msg in collected {
+                    let msg = match msg {
+                        Message::Events(events) => Message::Events(filtering.apply(events)),
+                        other => other,
+                    };
+                    if tx.send(msg).is_err() {
+                        return filtering;
+                    }
+                }
+                let _ = tx.send(Message::Events(filtering.finish()));
+                filtering
+            })?;
+            (rx, Some(thread))
+        }
+        None => (collected, None),
+    };
     // What the recorder forwards, which the interface would show: read
     // here only to see the program exit.
     let (forward, rx) = mv_core::pipeline();
     let cfg = WriterConfig { owner: invoking_user(), snapshots_every: snapshots, ..WriterConfig::default() };
-    let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, forward, None, None)
+    let recorder = Recorder::spawn(path, &header, cfg, collected, forward, None, None)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
     let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
     eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events);
-    let level = snapshots.map_or(String::new(), |every| format!(", a snapshot every {every:.0?}"));
+    let level = match (snapshots, &header.filter) {
+        (Some(every), _) => format!(", a snapshot every {every:.0?}"),
+        (None, Some(kept)) => format!(", keeping heap {kept}"),
+        (None, None) => String::new(),
+    };
     eprintln!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
     let started = std::time::Instant::now();
     let mut last_report = started;
@@ -559,6 +607,27 @@ fn record(
         ),
         (Some(k), None) => eprintln!("{}", k.report),
         (None, _) => {}
+    }
+    if let Some(f) = filtering.and_then(|t| t.join().ok()) {
+        let d = f.dropped;
+        eprintln!(
+            "filtered: kept {} allocations; left out {} allocations, {} frees of blocks not kept or allocated before \
+             recording, and {} heap walks",
+            f.kept_allocs, d.allocs, d.frees, d.walks
+        );
+        if f.unannounced > 0 {
+            eprintln!(
+                "warning: {} allocations were left out because their call stack was not announced within a second",
+                f.unannounced
+            );
+        }
+        let missing = f.sites_not_found();
+        if !missing.is_empty() {
+            eprintln!(
+                "warning: no function named {} was found in the files the program mapped: nothing was kept through it",
+                missing.join(" or ")
+            );
+        }
     }
     Ok(())
 }
@@ -666,6 +735,7 @@ fn recording_header(target: &TargetSummary) -> Header {
         launched: target.launched,
         residency: target.residency.clone(),
         parent_pid: target.parent,
+        filter: None,
     }
 }
 
@@ -899,7 +969,11 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
         }
         if poll.min_alloc.is_some() {
-            notes.push("--min-alloc applies to eBPF only; the agent reports every call".into());
+            notes.push(
+                "the agent reports every call: --min-alloc applies to eBPF, and to what `mviewer record --level \
+                 filtered` keeps"
+                    .into(),
+            );
         }
     } else if poll.alloc != Alloc::Off && !root {
         let why = agent_blocker.unwrap_or("--alloc-via uprobes was asked for");
@@ -1589,7 +1663,10 @@ fn replay(files: &[PathBuf]) -> Result<()> {
             cmdline: h.target_cmdline.clone(),
             launched: h.launched,
             residency: format!("recorded with {}", h.residency),
-            events: "recorded".into(),
+            events: match &h.filter {
+                Some(kept) => format!("recorded, filtered: heap {kept} only"),
+                None => "recorded".into(),
+            },
             parent: h.parent_pid,
         };
         // The program's files are read where the recording says they were.
@@ -1741,10 +1818,33 @@ fn main() -> Result<()> {
             let pid = held.held.pid();
             watch(pid, &poll, launched_summary(pid, &command), Some(held))
         }
-        Command::Record { pid, output, duration, program_output, level, every, poll, launch, command } => {
+        Command::Record {
+            pid,
+            output,
+            duration,
+            program_output,
+            level,
+            every,
+            threads,
+            sites,
+            poll,
+            launch,
+            command,
+        } => {
             poll.config()?;
             let snapshots = (level == Level::Snapshots).then_some(every);
-            let args = RecordArgs { path: &output, duration, snapshots };
+            let filter = mv_core::filter::Filter { threads, sites, min_size: poll.min_alloc.unwrap_or(0) };
+            let filter = match level {
+                Level::Filtered if filter.keeps_all() => {
+                    bail!("--level filtered keeps the blocks that --thread, --site or --min-alloc select: give one")
+                }
+                Level::Filtered => Some(filter),
+                _ if !filter.threads.is_empty() || !filter.sites.is_empty() => {
+                    bail!("--thread and --site select what --level filtered keeps: add --level filtered")
+                }
+                _ => None,
+            };
+            let args = RecordArgs { path: &output, duration, snapshots, filter };
             match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;

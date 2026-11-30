@@ -47,9 +47,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// version 13, the programs the target executed; version 14, the call stacks of
 /// changes to the address space, and which call made each part of it; version
 /// 15, memory contents captured at marks, their bytes in chunks of their own
-/// and their descriptions in the stream and the model. Older files cannot be
-/// read: neither their keyframes nor their events decode with the newer model.
-pub const VERSION: u32 = 15;
+/// and their descriptions in the stream and the model; version 16, what a
+/// filtered recording kept, in its header. Older files cannot be read: neither
+/// their keyframes nor their events decode with the newer model.
+pub const VERSION: u32 = 16;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -77,6 +78,9 @@ pub struct Header {
     /// For a child process followed with `-f`: the process that started
     /// it.
     pub parent_pid: Option<u32>,
+    /// At the filtered level, which heap blocks the recording kept, in words;
+    /// `None` when it kept every event.
+    pub filter: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

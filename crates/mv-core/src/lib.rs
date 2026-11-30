@@ -9,6 +9,7 @@ pub mod arena;
 pub mod cells;
 pub mod contents;
 pub mod event;
+pub mod filter;
 pub mod focus;
 pub mod heap;
 pub mod layout;

@@ -79,13 +79,17 @@ record without the interface:
 ```
 mviewer record -o out.mvr --duration 10m -- cmd args
 mviewer record -p PID -o out.mvr --level snapshots --every 30s
+mviewer record -o out.mvr --level filtered --site make_buffer --thread TID --min-alloc 4K -- cmd
 mviewer replay out.mvr [child.mvr ...]
 mviewer export out.mvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
 The recordings of a program and its children (`-f`) replay together on one
 clock, as they ran. The snapshots level keeps a model of the program every
-so often instead of every event, for programs watched for hours. Recordings survive a crash up
+so often instead of every event, for programs watched for hours. The
+filtered level keeps only the heap blocks allocated through a function
+(`--site`), by a thread (`--thread`) or of a size (`--min-alloc`), with
+their frees and everything else the program did. Recordings survive a crash up
 to their last complete chunk. A pprof export with `--range` gives, per call
 stack, what was allocated in the window and what of it is still live at its
 end; `jsonl` writes the events, one JSON object per line, for scripts.
