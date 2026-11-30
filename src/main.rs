@@ -129,10 +129,11 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Export a recording for other tools (pprof, Perfetto, CSV).
+    /// Export a recording for other tools (pprof, Perfetto, CSV, JSON lines).
     ///
-    /// The live heap as a pprof profile, the whole session as a Chrome trace
-    /// (Perfetto), or the mappings and live blocks as CSV.
+    /// The live heap as a pprof profile, or with --range what a window of
+    /// time allocated; the whole session as a Chrome trace (Perfetto); the
+    /// mappings and live blocks as CSV; or the events as JSON lines.
     Export {
         /// The .mvr file.
         file: PathBuf,
@@ -140,8 +141,14 @@ enum Command {
         format: ExportFormat,
         /// The moment to export for pprof and CSV, in seconds from the start
         /// of the recording (default: its end).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "range")]
         at: Option<f64>,
+        /// A window of time for pprof and JSON lines, in seconds from the
+        /// start: `T1..T2`, `..T2` or `T1..`. pprof then gives, per call
+        /// stack, the blocks and bytes allocated after T1 up to T2, and those
+        /// of them still live at T2; JSON lines the events of the window.
+        #[arg(long, value_parser = parse_range)]
+        range: Option<(Option<f64>, Option<f64>)>,
         /// Where to write (default: the recording's name with the format's
         /// extension).
         #[arg(long, short)]
@@ -222,37 +229,87 @@ enum ExportFormat {
     Chrome,
     /// Mappings and live blocks (.csv).
     Csv,
+    /// The events, one JSON object per line, after the call stacks known at
+    /// the start (.jsonl).
+    Jsonl,
 }
 
-fn export(file: &Path, format: ExportFormat, at: Option<f64>, output: Option<PathBuf>) -> Result<()> {
+/// `T1..T2` in seconds, either end left out.
+fn parse_range(s: &str) -> Result<(Option<f64>, Option<f64>), String> {
+    let (a, b) = s.split_once("..").ok_or("a range is T1..T2 (seconds), ..T2 or T1..")?;
+    let side = |x: &str| -> Result<Option<f64>, String> {
+        let x = x.trim().trim_end_matches('s');
+        if x.is_empty() { Ok(None) } else { x.parse().map(Some).map_err(|_| format!("not a number of seconds: {x}")) }
+    };
+    let (a, b) = (side(a)?, side(b)?);
+    if let (Some(a), Some(b)) = (a, b)
+        && a >= b
+    {
+        return Err(format!("the range ends ({b}) before it starts ({a})"));
+    }
+    Ok((a, b))
+}
+
+fn export(
+    file: &Path,
+    format: ExportFormat,
+    at: Option<f64>,
+    range: Option<(Option<f64>, Option<f64>)>,
+    output: Option<PathBuf>,
+) -> Result<()> {
     let mut player = Player::new(Reader::open(file)?);
     let (first, last) = player.time_range().context("the recording is empty")?;
-    let t = at.map_or(last, |s| first + (s.max(0.0) * 1e9) as u64).min(last);
+    let moment = |s: f64| (first + (s.max(0.0) * 1e9) as u64).min(last);
+    let t = at.map_or(last, moment);
+    // A window is (from, to]: from the first event on when it starts at the
+    // start of the recording.
+    let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
+    if window.is_some() && matches!(format, ExportFormat::Chrome | ExportFormat::Csv) {
+        bail!("--range applies to pprof and jsonl: chrome exports the whole session, csv one moment (--at)");
+    }
     let ext = match format {
         ExportFormat::Pprof => "pb.gz",
         ExportFormat::Chrome => "json",
         ExportFormat::Csv => "csv",
+        ExportFormat::Jsonl => "jsonl",
     };
     let out = output.unwrap_or_else(|| file.with_extension(ext));
-    let bytes = match format {
-        ExportFormat::Pprof => {
+    let no_heap = "this recording has no allocations (traced with eBPF as root, or by `mviewer run`)";
+    let bytes = match (format, window) {
+        (ExportFormat::Pprof, None) => {
             player.seek_time(t)?;
             if player.model().heap().since_ns.is_none() {
-                bail!("this recording has no allocations (they are traced with eBPF, as root)");
+                bail!(no_heap);
             }
             mv_format::export::pprof(player.model(), t)?
         }
-        ExportFormat::Csv => {
+        (ExportFormat::Pprof, Some((from, to))) => {
+            let w = mv_format::export::window(&mut player, from, to)?;
+            if player.model().heap().since_ns.is_none() {
+                bail!(no_heap);
+            }
+            mv_format::export::pprof_window(player.model().heap(), &w)?
+        }
+        (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
             mv_format::export::csv(player.model()).into_bytes()
         }
-        ExportFormat::Chrome => mv_format::export::chrome_trace(&mut player, 100_000_000)?.into_bytes(),
+        (ExportFormat::Chrome, _) => mv_format::export::chrome_trace(&mut player, 100_000_000)?.into_bytes(),
+        (ExportFormat::Jsonl, w) => {
+            let (from, to) = w.unwrap_or((first.saturating_sub(1), last));
+            let mut buf = Vec::new();
+            mv_format::export::jsonl(&mut player, from, to, &mut buf)?;
+            buf
+        }
     };
     std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
     give_to_invoking_user(&out);
-    let when = match format {
-        ExportFormat::Chrome => String::new(),
-        _ => format!(" at +{:.1}s", (t - first) as f64 / 1e9),
+    let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
+    let when = match (format, window) {
+        (ExportFormat::Chrome, _) => String::new(),
+        (_, Some((from, to))) => format!(" for the window after +{:.3}s up to +{:.3}s", rel(from), rel(to)),
+        (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
+        _ => format!(" at +{:.1}s", rel(t)),
     };
     eprintln!("wrote {} ({}){when}", out.display(), mv_core::units::format_size(bytes.len() as u64));
     Ok(())
@@ -1481,7 +1538,7 @@ fn main() -> Result<()> {
         }
         Command::View { socket, no_dvr, rewind_limit } => remote::view(&socket, no_dvr, rewind_limit),
         Command::Replay { files } => replay(&files),
-        Command::Export { file, format, at, output } => export(&file, format, at, output),
+        Command::Export { file, format, at, range, output } => export(&file, format, at, range, output),
         Command::Doctor { pid } => {
             let mut report = doctor::run(pid);
             // After "Kernel features", before the target's own section.

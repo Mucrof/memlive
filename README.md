@@ -58,12 +58,14 @@ record without the interface:
 mviewer record -o out.mvr --duration 10m -- cmd args
 mviewer record -p PID -o out.mvr --level snapshots --every 30s
 mviewer replay out.mvr [child.mvr ...]
-mviewer export out.mvr --format pprof|chrome|csv [--at SECONDS]
+mviewer export out.mvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
 The snapshots level keeps a model of the program every so often instead of
 every event, for programs watched for hours. Recordings survive a crash up
-to their last complete chunk.
+to their last complete chunk. A pprof export with `--range` gives, per call
+stack, what was allocated in the window and what of it is still live at its
+end; `jsonl` writes the events, one JSON object per line, for scripts.
 
 ## Programs can describe themselves
 

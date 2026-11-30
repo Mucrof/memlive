@@ -2,9 +2,12 @@
 //!
 //! - pprof: the live heap at a moment, as a profile with two sample types
 //!   (live blocks and live bytes) per call stack, for `go tool pprof`,
-//!   speedscope or any other pprof viewer. The format is a gzipped protocol
-//!   buffer (github.com/google/pprof, proto/profile.proto); the handful of
-//!   fields needed are written by hand below.
+//!   speedscope or any other pprof viewer; or a window of time, with four
+//!   (blocks and bytes allocated in it, and those of them still live at its
+//!   end). The format is a gzipped protocol buffer (github.com/google/pprof,
+//!   proto/profile.proto); the handful of fields needed are written by hand
+//!   below.
+//! - JSON lines: the events, one object per line, for scripts.
 //! - Chrome trace JSON: RSS and live heap as counters over time, one track
 //!   per thread and the marks, for the Perfetto UI or chrome://tracing.
 //! - CSV: the mappings and the live blocks at a moment, one per line.
@@ -14,8 +17,8 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use anyhow::{Context, Result};
-use mv_core::heap::StackId;
-use mv_core::{Body, Model};
+use mv_core::heap::{Heap, StackId, TCACHE_STRUCT, WALKED};
+use mv_core::{Body, Event, Model};
 
 use crate::player::Player;
 
@@ -79,13 +82,19 @@ impl Strings {
     }
 }
 
-/// The live heap of `model` as an uncompressed pprof profile.
-pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
-    let heap = model.heap();
+/// A profile with the given sample types (name, unit) and, per call stack,
+/// one value of each; names of frames from `heap`.
+fn profile(
+    heap: &Heap,
+    types: &[(&str, &str)],
+    samples: &[(StackId, Vec<u64>)],
+    time_ns: u64,
+    duration_ns: u64,
+) -> Vec<u8> {
     let mut strings = Strings::new();
     let mut out = Vec::new();
-    // sample_type = 1: (inuse_objects, count), (inuse_space, bytes)
-    for (ty, unit) in [("inuse_objects", "count"), ("inuse_space", "bytes")] {
+    // sample_type = 1
+    for (ty, unit) in types {
         let mut vt = Vec::new();
         int_field(&mut vt, 1, strings.get(ty));
         int_field(&mut vt, 2, strings.get(unit));
@@ -95,11 +104,7 @@ pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
     let mut locations: BTreeMap<u64, u64> = BTreeMap::new();
     let mut functions: HashMap<String, u64> = HashMap::new();
     let mut loc_function: Vec<(u64, u64, u64)> = Vec::new(); // (id, address, function id)
-    let mut samples = Vec::new();
-    let mut stacks: Vec<(&StackId, &mv_core::heap::Tally)> =
-        heap.sites().iter().filter(|(_, t)| t.live_count > 0).collect();
-    stacks.sort_by_key(|(id, _)| **id);
-    for (id, tally) in stacks {
+    for (id, values) in samples {
         let mut loc_ids = Vec::new();
         if let Some(st) = heap.stack(*id) {
             for (i, &addr) in st.frames.iter().enumerate() {
@@ -116,11 +121,8 @@ pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
         }
         let mut sample = Vec::new();
         packed_field(&mut sample, 1, &loc_ids);
-        packed_field(&mut sample, 2, &[tally.live_count, tally.live_bytes]);
-        samples.push(sample);
-    }
-    for s in samples {
-        bytes_field(&mut out, 2, &s);
+        packed_field(&mut sample, 2, values);
+        bytes_field(&mut out, 2, &sample);
     }
     for (id, addr, f) in loc_function {
         let mut loc = Vec::new();
@@ -145,14 +147,175 @@ pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
         bytes_field(&mut out, 6, s.as_bytes());
     }
     int_field(&mut out, 9, time_ns);
+    int_field(&mut out, 10, duration_ns);
     out
+}
+
+/// The live heap of `model` as an uncompressed pprof profile.
+pub fn pprof_profile(model: &Model, time_ns: u64) -> Vec<u8> {
+    let heap = model.heap();
+    let mut stacks: Vec<(StackId, Vec<u64>)> = heap
+        .sites()
+        .iter()
+        .filter(|(_, t)| t.live_count > 0)
+        .map(|(id, t)| (*id, vec![t.live_count, t.live_bytes]))
+        .collect();
+    stacks.sort_by_key(|(id, _)| *id);
+    profile(heap, &[("inuse_objects", "count"), ("inuse_space", "bytes")], &stacks, time_ns, 0)
+}
+
+/// What a call stack allocated in a window of time (see [`window`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowTally {
+    /// Successful allocation calls in the window (malloc, calloc, realloc,
+    /// operator new and the like): a realloc allocates its new block.
+    pub alloc_count: u64,
+    pub alloc_bytes: u64,
+    /// Blocks allocated in the window and still live at its end.
+    pub live_count: u64,
+    pub live_bytes: u64,
+}
+
+/// A window of time `(from, to]` of a recording, per call stack.
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub from_ns: u64,
+    pub to_ns: u64,
+    pub stacks: BTreeMap<StackId, WindowTally>,
+}
+
+/// Replays the recording from `from` to `to` and tallies, per call stack,
+/// what was allocated after `from` up to `to` included, and what of it is
+/// still live at `to`. The player is left at `to`, whose model has the
+/// names of the stacks.
+pub fn window(player: &mut Player, from: u64, to: u64) -> Result<Window> {
+    player.seek_time(from)?;
+    let mut stacks: BTreeMap<StackId, WindowTally> = BTreeMap::new();
+    let mut allocated = |stack: StackId, size: u64| {
+        let t = stacks.entry(stack).or_default();
+        t.alloc_count += 1;
+        t.alloc_bytes += size;
+    };
+    player.advance_to(to, |_, e| {
+        match &e.body {
+            Body::Alloc { addr, size, stack } if *addr != 0 => allocated(*stack, *size),
+            Body::Realloc { new, size, stack, .. } if *new != 0 => allocated(*stack, *size),
+            _ => {}
+        }
+        false
+    })?;
+    // Blocks found by a heap walk were allocated before tracing, whenever
+    // the walk found them.
+    for (_, al) in player.model().heap().allocations() {
+        if al.born_ns > from && al.born_ns <= to && al.stack != WALKED && al.stack != TCACHE_STRUCT {
+            let t = stacks.entry(al.stack).or_default();
+            t.live_count += 1;
+            t.live_bytes += al.size;
+        }
+    }
+    Ok(Window { from_ns: from, to_ns: to, stacks })
+}
+
+/// A window as an uncompressed pprof profile with four sample types, as Go
+/// heap profiles have them: blocks and bytes allocated in the window, and
+/// those of them still live at its end. Names come from `heap`.
+pub fn pprof_window_profile(heap: &Heap, w: &Window) -> Vec<u8> {
+    let samples: Vec<(StackId, Vec<u64>)> =
+        w.stacks.iter().map(|(id, t)| (*id, vec![t.alloc_count, t.alloc_bytes, t.live_count, t.live_bytes])).collect();
+    let types =
+        [("alloc_objects", "count"), ("alloc_space", "bytes"), ("inuse_objects", "count"), ("inuse_space", "bytes")];
+    profile(heap, &types, &samples, w.from_ns, w.to_ns - w.from_ns)
+}
+
+/// A window as a gzipped pprof profile.
+pub fn pprof_window(heap: &Heap, w: &Window) -> Result<Vec<u8>> {
+    gzip(&pprof_window_profile(heap, w))
+}
+
+fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(bytes)?;
+    gz.finish().context("compressing the profile")
 }
 
 /// The live heap as a gzipped pprof profile, as pprof tools expect it.
 pub fn pprof(model: &Model, time_ns: u64) -> Result<Vec<u8>> {
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&pprof_profile(model, time_ns))?;
-    gz.finish().context("compressing the profile")
+    gzip(&pprof_profile(model, time_ns))
+}
+
+// ----- JSON lines ----------------------------------------------------------------
+
+/// One event as a JSON object on one line: `t` (seconds from `first`),
+/// `ts_ns`, `tid`, `src`, `kind` (the event's name, as `Alloc` or `Map`) and
+/// the event's own fields, by the names of mv-core's `Body`.
+pub fn json_line(e: &Event, first: u64) -> Result<String> {
+    use serde_json::{Map, Value};
+    let mut obj = Map::new();
+    obj.insert("t".into(), Value::from(e.ts_ns.saturating_sub(first) as f64 / 1e9));
+    obj.insert("ts_ns".into(), Value::from(e.ts_ns));
+    obj.insert("tid".into(), Value::from(e.tid));
+    obj.insert("src".into(), serde_json::to_value(e.src)?);
+    // Serde writes an enum as {"Variant": fields}, or "Variant" alone.
+    match serde_json::to_value(&e.body)? {
+        Value::String(kind) => {
+            obj.insert("kind".into(), Value::String(kind));
+        }
+        Value::Object(outer) => {
+            for (kind, fields) in outer {
+                obj.insert("kind".into(), Value::String(kind));
+                match fields {
+                    Value::Object(fields) => obj.extend(fields),
+                    other => {
+                        obj.insert("value".into(), other);
+                    }
+                }
+            }
+        }
+        other => {
+            obj.insert("value".into(), other);
+        }
+    }
+    Ok(Value::Object(obj).to_string())
+}
+
+/// The events of `(from, to]` as JSON lines, after the call stacks known at
+/// `from` (as `Stack` and `StackNames` lines), so that every stack the
+/// window's allocations name is in the output. Residency scans and other
+/// observations are events too, and come along.
+pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> Result<u64> {
+    let (first, _) = player.time_range().context("the recording is empty")?;
+    player.seek_time(from)?;
+    let mut n = 0u64;
+    let mut stacks: Vec<_> = player.model().heap().stacks().iter().map(|(id, st)| (*id, st.clone())).collect();
+    stacks.sort_by_key(|(id, _)| *id);
+    for (id, st) in stacks {
+        let at =
+            Event { ts_ns: from, tid: 0, src: mv_core::Source::Launcher, body: Body::Stack { id, frames: st.frames } };
+        writeln!(out, "{}", json_line(&at, first)?)?;
+        if !st.names.is_empty() {
+            let names = Event { body: Body::StackNames { id, names: st.names }, ..at };
+            writeln!(out, "{}", json_line(&names, first)?)?;
+        }
+    }
+    let mut failed = None;
+    player.advance_to(to, |_, e| match json_line(e, first).map(|l| writeln!(out, "{l}")) {
+        Ok(Ok(())) => {
+            n += 1;
+            false
+        }
+        Ok(Err(err)) => {
+            failed = Some(anyhow::Error::from(err));
+            true
+        }
+        Err(err) => {
+            failed = Some(err);
+            true
+        }
+    })?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(n),
+    }
 }
 
 // ----- CSV ---------------------------------------------------------------------

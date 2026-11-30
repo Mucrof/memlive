@@ -356,3 +356,57 @@ fn a_recording_of_snapshots_moves_from_one_to_the_next() {
     assert_eq!(fingerprint(player.model()), reference(&events, n));
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
+    let at = |ts: u64, body| Event { ts_ns: ts * 1_000_000, tid: 7, src: Source::Agent, body };
+    let alloc = |ts, addr, size, stack| at(ts, Body::Alloc { addr, size, stack });
+    let free = |ts, addr| at(ts, Body::Free { addr, size: None });
+    let events = vec![
+        at(1, Body::HeapTraced { from_start: true }),
+        at(1, Body::Stack { id: 1, frames: vec![0x10] }),
+        at(1, Body::StackNames { id: 1, names: vec!["make_a".into()] }),
+        at(1, Body::Stack { id: 2, frames: vec![0x20] }),
+        at(1, Body::StackNames { id: 2, names: vec!["make_b".into()] }),
+        // Before the window: not counted, even when freed in it.
+        alloc(2, 0x1000, 100, 1),
+        // In the window (10 ms, 20 ms]: four allocations, one freed, one
+        // moved by realloc (its old block is gone, its new one is live).
+        alloc(10, 0x2000, 10, 1),
+        alloc(11, 0x3000, 20, 1),
+        alloc(12, 0x4000, 30, 2),
+        free(13, 0x3000),
+        free(14, 0x1000),
+        at(15, Body::Realloc { old: 0x4000, new: 0x5000, size: 60, begin_ns: 15_000_000, stack: 2 }),
+        alloc(20, 0x6000, 5, 2),
+        // After it.
+        alloc(21, 0x7000, 1000, 1),
+    ];
+    let path = temp_path("window");
+    write(&path, &events);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    let w = mv_format::export::window(&mut player, 10_000_000, 20_000_000).unwrap();
+    let got: Vec<_> =
+        w.stacks.iter().map(|(id, t)| (*id, t.alloc_count, t.alloc_bytes, t.live_count, t.live_bytes)).collect();
+    // The allocation at exactly 10 ms was before the window: it starts after.
+    assert_eq!(got, [(1, 1, 20, 0, 0), (2, 3, 95, 2, 65)]);
+    let profile = mv_format::export::pprof_window_profile(player.model().heap(), &w);
+    let text = String::from_utf8_lossy(&profile);
+    assert!(text.contains("alloc_space") && text.contains("inuse_space") && text.contains("make_b"));
+    // The same window as JSON lines: the stacks first, then its events.
+    let mut out = Vec::new();
+    let n = mv_format::export::jsonl(&mut player, 10_000_000, 20_000_000, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(n, 6, "the events after 10 ms up to 20 ms: {text}");
+    assert_eq!(lines.len(), 4 + 6);
+    assert!(lines[1].contains(r#""kind":"StackNames""#) && lines[1].contains("make_a"), "{}", lines[1]);
+    assert!(
+        lines[4].contains(r#""kind":"Alloc""#)
+            && lines[4].contains(r#""addr":12288"#)
+            && lines[4].contains(r#""t":0.01"#),
+        "{}",
+        lines[4]
+    );
+    let _ = std::fs::remove_file(&path);
+}
