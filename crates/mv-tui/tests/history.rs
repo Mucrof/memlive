@@ -152,47 +152,125 @@ fn screen(app: &mut App) -> String {
         .collect()
 }
 
-/// Regression test: while paused, nothing on screen may change, however
-/// much the present changes underneath. (The grid used to draw the contents
-/// of its cells from the live model, and the timeline kept growing.)
-#[test]
-fn a_paused_screen_does_not_change_while_the_present_does() {
-    use mv_core::pages::{PageFlags, PageRun};
-    let path = temp("frozen");
+/// The screen split into what tells the time (the header line, which
+/// repeats where the view stands, and the timeline panel) and everything
+/// else.
+fn split_screen(screen: &str) -> (String, String) {
+    let lines: Vec<&str> = screen.lines().collect();
+    let top = lines.iter().position(|l| l.contains(" timeline · ")).expect("a timeline panel");
+    // The panel is its title line, two lines of chart and its bottom border.
+    let time = [&lines[..1], &lines[top..top + 4]].concat().join("\n");
+    let rest = [&lines[1..top], &lines[top + 4..]].concat().join("\n");
+    (time, rest)
+}
+
+/// Column of the playhead triangle in the timeline panel.
+fn playhead_column(panel: &str) -> Option<usize> {
+    panel.lines().find_map(|l| l.chars().position(|c| c == '▲'))
+}
+
+/// A live session fed with the ten-second session, through a live recording.
+fn live_app() -> (App, Writer, std::path::PathBuf) {
+    let path = temp(&format!("live-app-{:?}", std::thread::current().id()));
     let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
-    let mut writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
     let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
     let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false };
     let (tx, _rx) = mpsc::channel();
-    let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
-    let mut feed = |app: &mut App, e: Event| {
-        writer.push(e.clone()).unwrap();
-        writer.tick().unwrap();
-        app.ingest(Message::Events(vec![e]));
-    };
+    let app = App::new(TargetSummary::default()).with_recording(player, info, tx);
+    (app, writer, path)
+}
+
+fn feed(app: &mut App, writer: &mut Writer, e: Event) {
+    writer.push(e.clone()).unwrap();
+    writer.tick().unwrap();
+    app.ingest(Message::Events(vec![e]));
+}
+
+/// Regression test: while paused, the map and everything outside the
+/// timeline stay exactly as they were, however much the present changes
+/// underneath (the grid used to draw the contents of its cells from the live
+/// model). The timeline, on the contrary, keeps growing towards the present,
+/// and says how far behind it the view is.
+#[test]
+fn a_paused_screen_does_not_change_while_the_present_does() {
+    use mv_core::pages::{PageFlags, PageRun};
+    let (mut app, mut writer, path) = live_app();
     for e in session() {
-        feed(&mut app, e);
+        feed(&mut app, &mut writer, e);
     }
     app.handle_key(key(' '));
     assert_eq!(app.view().vma_count(), 9, "paused on the latest recorded state");
-    let before = screen(&mut app);
+    let (panel_before, before) = split_screen(&screen(&mut app));
+    assert!(panel_before.contains("PAST −0.0s behind live"), "{panel_before}");
     // The present moves on: the mappings grow, pages become resident,
     // RSS rises, and time passes.
     for i in 0..10u64 {
         let ts = 12 * SEC + i * SEC;
         let start = 0x10000 * (i + 1);
-        feed(&mut app, Event::new(ts, Source::ProcPoll, Body::Map(vma(start, start + 0x10000))));
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Map(vma(start, start + 0x10000))));
         let runs = vec![PageRun { start, end: start + 0x10000, flags: PageFlags(PageFlags::PRESENT) }];
-        feed(&mut app, Event::new(ts, Source::PageScan, Body::PageRuns { start, end: start + 0x10000, runs }));
         feed(
             &mut app,
-            Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss: 50 << 20, ..Default::default() })),
+            &mut writer,
+            Event::new(ts, Source::PageScan, Body::PageRuns { start, end: start + 0x10000, runs }),
         );
+        let rss = Counters { rss: 50 << 20, ..Default::default() };
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(rss)));
     }
-    let after = screen(&mut app);
-    assert_eq!(before, after, "the paused screen changed");
+    let (panel_after, after) = split_screen(&screen(&mut app));
+    assert_eq!(before, after, "the paused map changed");
+    // The session started at second 1 and the present is now second 21;
+    // the view still stands at second 10.
+    assert!(panel_after.contains("PAST −11.0s behind live"), "{panel_after}");
+    assert!(panel_after.contains("session 20.0s"), "{panel_after}");
+    // The playhead stays at second 10, which is now about halfway along.
+    let (b, a) = (playhead_column(&panel_before).unwrap(), playhead_column(&panel_after).unwrap());
+    assert!(a < b * 3 / 4, "the playhead moves left as the timeline grows: {b} -> {a}");
     // Back in the present, the new state is shown.
     app.handle_key(key('$'));
-    assert_ne!(screen(&mut app), after);
+    assert_ne!(split_screen(&screen(&mut app)).1, after);
+    writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The playhead is visible from the start, at the right end of the timeline
+/// while following the present. (A label used to be drawn over it.)
+#[test]
+fn the_playhead_is_visible_while_following_the_present() {
+    let (mut app, mut writer, path) = live_app();
+    for e in session() {
+        feed(&mut app, &mut writer, e);
+    }
+    let (panel, _) = split_screen(&screen(&mut app));
+    let width = panel.lines().next().unwrap().chars().count();
+    let col = playhead_column(&panel).expect("the playhead is drawn");
+    assert!(col + 3 >= width, "at the right end: column {col} of {width}\n{panel}");
+    assert!(panel.contains("peak RSS"), "{panel}");
+    writer.finish().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Session time follows the clock, not only the events: a quiet target sends
+/// no events for a while, and the time shown must not stop meanwhile.
+#[test]
+fn session_time_keeps_running_while_no_events_arrive() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let now = Rc::new(Cell::new(0u64));
+    let clock = now.clone();
+    let mut app = App::new(TargetSummary::default()).with_clock(move || clock.get());
+    now.set(SEC);
+    app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::Map(vma(0x10000, 0x18000)))]));
+    let (panel, _) = split_screen(&screen(&mut app));
+    assert!(panel.contains("LIVE +0.0s") && panel.contains("session 0.0s"), "{panel}");
+    now.set(8 * SEC + SEC / 2);
+    let (panel, _) = split_screen(&screen(&mut app));
+    assert!(panel.contains("LIVE +7.5s") && panel.contains("session 7.5s"), "{panel}");
+    // Once the target has exited, the session ends with its last event.
+    let exit = mv_core::ExitInfo { code: Some(0), signal: None };
+    app.ingest(Message::Events(vec![Event::new(9 * SEC, Source::ProcPoll, Body::Exit(exit))]));
+    now.set(30 * SEC);
+    let (panel, _) = split_screen(&screen(&mut app));
+    assert!(panel.contains("session 8.0s"), "{panel}");
 }

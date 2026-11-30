@@ -212,10 +212,10 @@ pub struct App {
     /// Private, so that drawing code cannot read it by accident: what is
     /// drawn must always come from `view()`.
     live: Model,
-    /// End of the timeline while not following the present: the moment the
-    /// user paused (extended if playback goes past it). The timeline does
-    /// not grow while paused, although recording continues underneath.
-    frozen_end: Option<u64>,
+    /// Reads the clock events are stamped with, so that the present keeps
+    /// moving while the target is quiet and sends no events. Replays and
+    /// tests have none: their present is the last event.
+    clock: Option<Box<dyn Fn() -> u64>>,
     pub target: TargetSummary,
     pub tab: Tab,
     pub grid: GridState,
@@ -254,7 +254,7 @@ impl App {
     pub fn new(target: TargetSummary) -> App {
         App {
             live: Model::default(),
-            frozen_end: None,
+            clock: None,
             target,
             tab: Tab::Map,
             grid: GridState::default(),
@@ -288,6 +288,12 @@ impl App {
 
     pub fn with_focus(mut self, focus: Arc<Focus>) -> App {
         self.focus = Some(focus);
+        self
+    }
+
+    /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
+        self.clock = Some(Box::new(clock));
         self
     }
 
@@ -334,10 +340,12 @@ impl App {
         self.live.apply(event);
     }
 
-    /// End of the part of the session the timeline shows.
-    pub fn timeline_end(&self) -> u64 {
-        match self.frozen_end {
-            Some(end) if !self.following() => end.max(self.playhead()),
+    /// The present moment, where the timeline ends. It follows the clock
+    /// while the target runs, even when no events arrive, and stops at the
+    /// last event once the target has exited (or in a replay).
+    pub fn present(&self) -> u64 {
+        match &self.clock {
+            Some(now) if self.live.exited().is_none() && self.timeline.start.is_some() => now().max(self.timeline.end),
             _ => self.timeline.end,
         }
     }
@@ -359,7 +367,8 @@ impl App {
     pub fn playhead(&self) -> u64 {
         match &self.mode {
             Mode::History { .. } => self.player.as_ref().map_or(0, |p| p.playhead()),
-            _ => self.view().last_ts_ns(),
+            Mode::Live => self.present(),
+            Mode::Frozen(m) => m.last_ts_ns(),
         }
     }
 
@@ -403,13 +412,19 @@ impl App {
         };
         player.refresh();
         let end = player.total_events();
-        if let Err(e) = player.seek_index(end) {
+        // Every recorded event, then the moment of pausing itself: a quiet
+        // target may have sent nothing for seconds, and the view is then
+        // still exactly the present, not seconds behind it.
+        let now = match &self.clock {
+            Some(now) if self.live.exited().is_none() => now(),
+            _ => 0,
+        };
+        if let Err(e) = player.seek_index(end).and_then(|_| player.seek_time(now.max(player.playhead()))) {
             self.set_status(format!("reading the recording: {e:#}"));
             return false;
         }
         // The hex view reads the live process, which no longer matches.
         self.hex = None;
-        self.frozen_end = Some(self.timeline.end);
         self.mode = Mode::History { playing: false, speed: 1.0 };
         true
     }
@@ -449,7 +464,6 @@ impl App {
                 self.set_status("paused: collection and recording continue; space plays, $ returns to live");
             }
             Mode::Live => {
-                self.frozen_end = Some(self.timeline.end);
                 self.mode = Mode::Frozen(Box::new(self.live.clone()));
                 self.set_status("paused: display frozen, data still collected (no recording, so no rewind)");
             }

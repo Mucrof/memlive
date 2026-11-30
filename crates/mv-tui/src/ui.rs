@@ -913,6 +913,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
 /// "▶ ×2 +12.3s" and friends: where the view stands in time.
 fn time_state(app: &App) -> String {
     let at = app.timeline.rel(app.playhead());
+    // How far the view is behind the present. The present keeps moving while
+    // the view is paused, so this keeps growing, as it should.
+    let behind = (app.timeline.rel(app.present()) - at).max(0.0);
     match &app.mode {
         Mode::History { playing, speed } => {
             let icon = if *playing { "▶" } else { "❚❚" };
@@ -920,13 +923,10 @@ fn time_state(app: &App) -> String {
             if app.replay {
                 format!("{icon} REPLAY{speed} +{at:.1}s")
             } else {
-                // Measured from the moment of pausing, so that it stays put
-                // while the present moves on.
-                let behind = app.timeline.rel(app.timeline_end()) - at;
-                format!("{icon} PAST{speed} −{behind:.1}s")
+                format!("{icon} PAST{speed} −{behind:.1}s behind live")
             }
         }
-        Mode::Frozen(_) => format!("❚❚ PAUSED +{at:.1}s"),
+        Mode::Frozen(_) => format!("❚❚ PAUSED −{behind:.1}s behind live"),
         Mode::Live => format!("● LIVE +{at:.1}s"),
     }
 }
@@ -936,13 +936,6 @@ fn time_state(app: &App) -> String {
 fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
     let rec = match &app.recording {
-        // While paused the recording keeps growing; its size is not shown,
-        // so that nothing on screen moves.
-        Some(r) if !r.kept && !app.following() => " · recording continues".to_string(),
-        Some(r) if !app.following() => {
-            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            format!(" · REC {name} (continues)")
-        }
         Some(r) => {
             let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -959,7 +952,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     let title = format!(
         " timeline · {} · session {:.1}s{rec}{watch} · space ,. <> () ^$ m ' w ",
         time_state(app),
-        tl.rel(app.timeline_end())
+        tl.rel(app.present())
     );
     let block = Block::bordered().title(title).border_style(faint());
     let inner = block.inner(area);
@@ -968,7 +961,10 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
     if w < 2 || inner.height < 2 {
         return;
     }
-    let end = app.timeline_end();
+    // The timeline always reaches the present, also while the view is
+    // paused in the past: what was recorded since then piles up, dimmed, to
+    // the right of the playhead.
+    let end = app.present();
     let span = end.saturating_sub(start).max(1);
     let x_of = |t: u64| ((t.saturating_sub(start) as u128 * (w - 1) as u128) / span as u128) as u64;
     // Highest RSS in each column. Counters are only reported when they
@@ -1000,13 +996,18 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
         put(buf, inner.x + x as u16, inner.y, LEVELS[level.min(8)], style);
     }
     let marks_y = inner.y + 1;
+    // The peak goes on the left of the marks line, out of the way of the
+    // playhead, which sits at the right end while following the present
+    // (drawn there, the label used to hide it). Marks and the playhead are
+    // drawn after it, so that they are never covered.
+    let peak_label = format!("peak RSS {}", format_size_short(peak));
+    if (peak_label.len() as u64) < w / 2 {
+        buf.set_string(inner.x, marks_y, peak_label, faint());
+    }
     for (t, _) in tl.marks.iter().filter(|(t, _)| *t <= end) {
         put(buf, inner.x + x_of(*t) as u16, marks_y, "◆", Style::new().fg(Color::Yellow));
     }
     put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());
-    let peak_label = format!(" peak RSS {} ", format_size_short(peak));
-    let x = inner.right().saturating_sub(peak_label.len() as u16);
-    buf.set_string(x, marks_y, peak_label, faint());
 }
 
 // ----- status line ---------------------------------------------------------

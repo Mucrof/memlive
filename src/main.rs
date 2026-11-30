@@ -188,7 +188,10 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
         (None, false) => Some((rewind_path(pid), false)),
         (None, true) => None,
     };
-    let mut app = App::new(target.clone()).with_focus(focus).with_memory(Box::new(ProcessMemory::new(pid)));
+    let mut app = App::new(target.clone())
+        .with_clock(monotonic_ns)
+        .with_focus(focus)
+        .with_memory(Box::new(ProcessMemory::new(pid)));
     let (rx, recorder) = match &record_path {
         Some((path, kept)) => {
             let (to_ui, rx) = mpsc::channel::<Message>();
