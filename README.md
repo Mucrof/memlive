@@ -32,7 +32,9 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
 - **Contents**: a hex view (`x`) with pointer following, who points at a
   block (`p`), and a conservative leak scan (`R`).
 - **Child processes** (`-f`): each child the program forks or spawns gets a
-  session of its own; `P` switches between them.
+  session of its own; `P` switches between them. A child of a program
+  started with `mviewer run`, or of one attached as root, is traced from
+  its fork, and starts with its parent's memory and heap blocks.
 
 The Help tab (`?`) explains every color and key.
 
