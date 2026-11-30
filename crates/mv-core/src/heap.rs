@@ -199,15 +199,46 @@ pub struct ThreadHeap {
 /// (call stacks, threads), which are looked up for every event.
 pub type FastMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
 
-/// The live blocks of one page that lie wholly in it, in address order.
-/// One block is kept in place: a list of its own cost a sparse heap (a block
-/// every page or two) 48 bytes a page.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// A block's bytes in its page, for the page's summary.
+fn page_bytes(al: &Allocation) -> u32 {
+    al.size.clamp(1, PAGE_SIZE) as u32
+}
+
+/// The live blocks of one page that lie wholly in it, in address order,
+/// with the page's summary. One block is kept in place and is its own
+/// summary; several are kept in a box with theirs, so that the record of
+/// a page with one block (a sparse heap: one every page or two) stays
+/// small.
+#[derive(Clone, Debug, Default)]
 enum Blocks {
     #[default]
     None,
     One((u64, Allocation)),
-    Many(Vec<(u64, Allocation)>),
+    Many(Box<ManyBlocks>),
+}
+
+#[derive(Clone, Debug)]
+struct ManyBlocks {
+    list: Vec<(u64, Allocation)>,
+    /// Bytes of the blocks.
+    bytes: u32,
+    /// The block with the most bytes, which gives the page its color when
+    /// coloring by site or thread: its stack, thread and bytes.
+    top: (StackId, u32, u32),
+}
+
+impl ManyBlocks {
+    /// Finds the block with the most bytes again (the first of equals).
+    fn find_top(&mut self) {
+        let mut top = (NO_STACK, 0, 0u32);
+        for (_, al) in &self.list {
+            let b = page_bytes(al);
+            if b > top.2 {
+                top = (al.stack, al.tid, b);
+            }
+        }
+        self.top = top;
+    }
 }
 
 impl Blocks {
@@ -215,7 +246,7 @@ impl Blocks {
         match self {
             Blocks::None => &[],
             Blocks::One(b) => std::slice::from_ref(b),
-            Blocks::Many(v) => v,
+            Blocks::Many(m) => &m.list,
         }
     }
 
@@ -227,32 +258,114 @@ impl Blocks {
         self.as_slice().is_empty()
     }
 
+    /// Bytes of the page's own live blocks.
+    fn bytes(&self) -> u32 {
+        match self {
+            Blocks::None => 0,
+            Blocks::One((_, al)) => page_bytes(al),
+            Blocks::Many(m) => m.bytes,
+        }
+    }
+
+    /// The stack, thread and bytes of the block with the most bytes.
+    fn top(&self) -> (StackId, u32, u32) {
+        match self {
+            Blocks::None => (NO_STACK, 0, 0),
+            Blocks::One((_, al)) => (al.stack, al.tid, page_bytes(al)),
+            Blocks::Many(m) => m.top,
+        }
+    }
+
+    /// Inserts `b` at position `i`. The block with the most bytes stays
+    /// the summary's unless the new one has more.
     fn insert(&mut self, i: usize, b: (u64, Allocation)) {
         *self = match std::mem::take(self) {
             Blocks::None => Blocks::One(b),
-            Blocks::One(o) if i == 0 => Blocks::Many(vec![b, o]),
-            Blocks::One(o) => Blocks::Many(vec![o, b]),
-            Blocks::Many(mut v) => {
-                v.insert(i, b);
-                Blocks::Many(v)
+            Blocks::One(o) => {
+                let list = if i == 0 { vec![b, o] } else { vec![o, b] };
+                let (bo, bb) = (page_bytes(&o.1), page_bytes(&b.1));
+                let top = if bb > bo { (b.1.stack, b.1.tid, bb) } else { (o.1.stack, o.1.tid, bo) };
+                Blocks::Many(Box::new(ManyBlocks { list, bytes: bo + bb, top }))
+            }
+            Blocks::Many(mut m) => {
+                let bb = page_bytes(&b.1);
+                m.bytes += bb;
+                if bb > m.top.2 {
+                    m.top = (b.1.stack, b.1.tid, bb);
+                }
+                m.list.insert(i, b);
+                Blocks::Many(m)
             }
         };
     }
 
+    /// Takes out the block at position `i`. When it was the one with the
+    /// most bytes, the next is found among the others.
     fn remove(&mut self, i: usize) -> (u64, Allocation) {
         match std::mem::take(self) {
             Blocks::None => panic!("no block {i} to remove"),
             Blocks::One(o) => o,
-            Blocks::Many(mut v) => {
-                let b = v.remove(i);
-                *self = match v.len() {
-                    0 => Blocks::None,
-                    1 => Blocks::One(v[0]),
-                    _ => Blocks::Many(v),
-                };
+            Blocks::Many(mut m) => {
+                let b = m.list.remove(i);
+                if m.list.len() == 1 {
+                    *self = Blocks::One(m.list[0]);
+                } else {
+                    let bb = page_bytes(&b.1);
+                    m.bytes -= bb;
+                    if m.top == (b.1.stack, b.1.tid, bb) {
+                        m.find_top();
+                    }
+                    *self = Blocks::Many(m);
+                }
                 b
             }
         }
+    }
+}
+
+/// Byte ranges of a page known to be free, as offsets in the page: sorted,
+/// disjoint and not touching. Most pages have none, so they take a pointer
+/// that is null then, rather than an empty list's three words.
+#[derive(Clone, Debug, Default)]
+#[allow(clippy::box_collection, reason = "a pointer of one word where a list takes three")]
+struct Free(Option<Box<Vec<(u16, u16)>>>);
+
+impl Free {
+    /// The list, to change it; made if there was none. Call `tidy` after.
+    fn vec(&mut self) -> &mut Vec<(u16, u16)> {
+        self.0.get_or_insert_with(Default::default)
+    }
+
+    /// Drops an emptied list.
+    fn tidy(&mut self) {
+        if self.0.as_ref().is_some_and(|v| v.is_empty()) {
+            self.0 = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl std::ops::Deref for Free {
+    type Target = [(u16, u16)];
+    fn deref(&self) -> &[(u16, u16)] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
+impl std::ops::DerefMut for Free {
+    fn deref_mut(&mut self) -> &mut [(u16, u16)] {
+        self.0.as_deref_mut().map_or(&mut [], Vec::as_mut_slice)
+    }
+}
+
+impl FromIterator<(u16, u16)> for Free {
+    fn from_iter<I: IntoIterator<Item = (u16, u16)>>(iter: I) -> Free {
+        let mut f = Free(Some(Box::new(iter.into_iter().collect())));
+        f.tidy();
+        f
     }
 }
 
@@ -262,28 +375,98 @@ impl Blocks {
 /// apart ([`Heap::large`]), and so are pages known to be free from end to
 /// end ([`Heap::free_pages`]): a record per page they cover cost about a
 /// hundred bytes a page, 26 KB for a block of 1 MiB.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+///
+/// Recordings store it as it was before it was made smaller (see
+/// [`PageRecord`]), so that their format did not change.
+#[derive(Clone, Debug, Default)]
 struct Page {
     blocks: Blocks,
-    /// Byte ranges of the page known to be free in the allocator, as
-    /// offsets in the page (the end may be the page size): sorted, disjoint
-    /// and not touching. They are kept apart from the blocks, as they were
-    /// learned apart: a heap walk can report a free chunk where a block
-    /// allocated after it still lives. Empty when the whole page is known
-    /// to be free (`whole_free`).
-    free: Vec<(u16, u16)>,
-    /// Bytes of the page's own live blocks.
-    bytes: u32,
-    /// The page's own live block with the most bytes, which gives the page
-    /// its color when coloring by site or thread.
-    top_stack: StackId,
-    top_tid: u32,
-    top_bytes: u32,
+    /// Byte ranges of the page known to be free in the allocator. They are
+    /// kept apart from the blocks, as they were learned apart: a heap walk
+    /// can report a free chunk where a block allocated after it still
+    /// lives. Empty when the whole page is known to be free (`whole_free`).
+    free: Free,
     /// Blocks of [`Heap::large`] that reach into the page: a block
     /// allocated in the page looks for them there only if there are any.
     large: u8,
     /// [`Heap::free_pages`] holds the whole page.
     whole_free: bool,
+}
+
+/// A page as recordings store it: its blocks as a list, its free ranges,
+/// and its summary in fields of its own.
+#[derive(Serialize)]
+struct PageRecord<'a> {
+    blocks: BlocksRecord<'a>,
+    free: &'a [(u16, u16)],
+    bytes: u32,
+    top_stack: StackId,
+    top_tid: u32,
+    top_bytes: u32,
+    large: u8,
+    whole_free: bool,
+}
+
+#[derive(Serialize)]
+enum BlocksRecord<'a> {
+    None,
+    One(&'a (u64, Allocation)),
+    Many(&'a [(u64, Allocation)]),
+}
+
+#[derive(Deserialize)]
+struct PageRead {
+    blocks: BlocksRead,
+    free: Vec<(u16, u16)>,
+    bytes: u32,
+    top_stack: StackId,
+    top_tid: u32,
+    top_bytes: u32,
+    large: u8,
+    whole_free: bool,
+}
+
+#[derive(Deserialize)]
+enum BlocksRead {
+    None,
+    One((u64, Allocation)),
+    Many(Vec<(u64, Allocation)>),
+}
+
+impl Serialize for Page {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (top_stack, top_tid, top_bytes) = self.blocks.top();
+        PageRecord {
+            blocks: match &self.blocks {
+                Blocks::None => BlocksRecord::None,
+                Blocks::One(b) => BlocksRecord::One(b),
+                Blocks::Many(m) => BlocksRecord::Many(&m.list),
+            },
+            free: &self.free,
+            bytes: self.blocks.bytes(),
+            top_stack,
+            top_tid,
+            top_bytes,
+            large: self.large,
+            whole_free: self.whole_free,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Page, D::Error> {
+        let r = PageRead::deserialize(d)?;
+        let blocks = match r.blocks {
+            BlocksRead::None => Blocks::None,
+            BlocksRead::One(b) => Blocks::One(b),
+            BlocksRead::Many(list) if list.len() == 1 => Blocks::One(list[0]),
+            BlocksRead::Many(list) => {
+                Blocks::Many(Box::new(ManyBlocks { list, bytes: r.bytes, top: (r.top_stack, r.top_tid, r.top_bytes) }))
+            }
+        };
+        Ok(Page { blocks, free: r.free.into_iter().collect(), large: r.large, whole_free: r.whole_free })
+    }
 }
 
 impl Page {
@@ -303,41 +486,6 @@ impl Page {
         self.blocks.is_empty() && self.free.is_empty()
     }
 
-    fn insert_block(&mut self, i: usize, addr: u64, al: Allocation) {
-        self.blocks.insert(i, (addr, al));
-    }
-
-    /// Adds `bytes` of a block of `stack` and `tid` to the summary.
-    fn add_bytes(&mut self, bytes: u32, stack: StackId, tid: u32) {
-        self.bytes += bytes;
-        if bytes > self.top_bytes {
-            (self.top_stack, self.top_tid, self.top_bytes) = (stack, tid, bytes);
-        }
-    }
-
-    /// Takes `bytes` of a block of `stack` and `tid` out of the summary,
-    /// whose blocks no longer hold it. When it was the page's largest
-    /// block, the next largest is found among the remaining ones.
-    fn remove_bytes(&mut self, base: u64, bytes: u32, stack: StackId, tid: u32) {
-        self.bytes = self.bytes.saturating_sub(bytes);
-        if self.bytes == 0 {
-            (self.top_stack, self.top_tid, self.top_bytes) = (NO_STACK, 0, 0);
-            return;
-        }
-        if (self.top_stack, self.top_tid, self.top_bytes) != (stack, tid, bytes) {
-            return;
-        }
-        let end = base + PAGE_SIZE;
-        let mut top = (NO_STACK, 0, 0u32);
-        for (a, al) in self.blocks.as_slice() {
-            let b = ((a + al.size.max(1)).min(end) - a) as u32;
-            if b > top.2 {
-                top = (al.stack, al.tid, b);
-            }
-        }
-        (self.top_stack, self.top_tid, self.top_bytes) = top;
-    }
-
     /// Marks `[lo, hi)` of the page known to be free.
     fn insert_free(&mut self, mut lo: u16, mut hi: u16) {
         if lo >= hi {
@@ -353,7 +501,7 @@ impl Page {
         if last == first + 1 {
             self.free[first] = (lo, hi);
         } else {
-            self.free.splice(first..last, [(lo, hi)]);
+            self.free.vec().splice(first..last, [(lo, hi)]);
         }
     }
 
@@ -368,12 +516,14 @@ impl Page {
             return;
         }
         let (s, e) = (self.free[first].0, self.free[last - 1].1);
+        let free = self.free.vec();
         match (s < lo, e > hi) {
-            (false, false) => drop(self.free.drain(first..last)),
-            (true, false) => drop(self.free.splice(first..last, [(s, lo)])),
-            (false, true) => drop(self.free.splice(first..last, [(hi, e)])),
-            (true, true) => drop(self.free.splice(first..last, [(s, lo), (hi, e)])),
+            (false, false) => drop(free.drain(first..last)),
+            (true, false) => drop(free.splice(first..last, [(s, lo)])),
+            (false, true) => drop(free.splice(first..last, [(hi, e)])),
+            (true, true) => drop(free.splice(first..last, [(s, lo), (hi, e)])),
         }
+        self.free.tidy();
     }
 
     /// Bytes of `[lo, hi)` of the page known to be free.
@@ -735,11 +885,12 @@ impl Heap {
         let mut top = 0u64;
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             for (_, p) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
-                s.allocated += p.bytes as u64;
+                s.allocated += p.blocks.bytes() as u64;
                 s.count += p.blocks.len() as u64;
-                if p.top_bytes as u64 > top {
-                    top = p.top_bytes as u64;
-                    (s.top_stack, s.top_tid) = (p.top_stack, p.top_tid);
+                let (top_stack, top_tid, top_bytes) = p.blocks.top();
+                if top_bytes as u64 > top {
+                    top = top_bytes as u64;
+                    (s.top_stack, s.top_tid) = (top_stack, top_tid);
                 }
             }
             // Blocks across pages, by their part in the range.
@@ -782,7 +933,7 @@ impl Heap {
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             let mut best: Option<(u64, &Page)> = None;
             for (&p, page) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
-                if page.top_bytes > best.map_or(0, |(_, b)| b.top_bytes) {
+                if page.blocks.top().2 > best.map_or(0, |(_, b)| b.blocks.top().2) {
                     best = Some((p, page));
                 }
             }
@@ -791,8 +942,8 @@ impl Heap {
             let mut top = 0;
             let mut found = best.and_then(|(p, page)| {
                 let page_end = (p + 1) * PAGE_SIZE;
-                let want = (page.top_stack, page.top_tid, page.top_bytes);
-                top = page.top_bytes as u64;
+                let want = page.blocks.top();
+                top = want.2 as u64;
                 page.blocks
                     .as_slice()
                     .iter()
@@ -951,8 +1102,7 @@ impl Heap {
         if first == last {
             let page = self.pages.entry(first).or_insert_with(|| Page::fresh(&self.large, &self.free_pages, first));
             let i = page.blocks.as_slice().partition_point(|(a, _)| *a < addr);
-            page.insert_block(i, addr, al);
-            page.add_bytes((end - addr) as u32, al.stack, al.tid);
+            page.blocks.insert(i, (addr, al));
         } else {
             self.large.insert(addr, al);
             for (_, page) in self.pages.range_mut(first..=last) {
@@ -969,7 +1119,6 @@ impl Heap {
             && let Ok(i) = page.blocks.as_slice().binary_search_by_key(&addr, |(a, _)| *a)
         {
             let (_, al) = page.blocks.remove(i);
-            page.remove_bytes(p * PAGE_SIZE, al.size.clamp(1, PAGE_SIZE) as u32, al.stack, al.tid);
             if page.is_empty() {
                 self.pages.remove(&p);
             }
@@ -1068,8 +1217,7 @@ impl Heap {
             }
             return false;
         }
-        page.insert_block(i, addr, al);
-        page.add_bytes((end - addr) as u32, al.stack, al.tid);
+        page.blocks.insert(i, (addr, al));
         let (lo, hi) = ((addr - base) as u16, (end - base) as u16);
         if page.whole_free {
             // The page is no longer free from end to end: what is left of
@@ -1158,7 +1306,6 @@ impl Heap {
             return None;
         }
         page.blocks.remove(i);
-        page.remove_bytes(base, (end - addr) as u32, al.stack, al.tid);
         if !page.whole_free {
             page.insert_free((addr - base) as u16, (end - base) as u16);
         }
