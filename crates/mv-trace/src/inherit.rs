@@ -26,7 +26,9 @@
 //! The tracefs events are named after mviewer's process and removed when
 //! the probes are dropped, after the perf events (the kernel keeps an event
 //! while a perf event uses it, and frees the inherited ones with the
-//! event they came from).
+//! event they came from). An mviewer that was killed leaves its events
+//! behind; they cost nothing without perf events, and the next one to
+//! define probes removes them.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -103,7 +105,9 @@ pub struct InheritedProbes {
 impl InheritedProbes {
     pub fn new() -> Result<InheritedProbes> {
         let group = format!("mviewer_{}_{}", std::process::id(), GROUPS.fetch_add(1, Ordering::Relaxed));
-        Ok(InheritedProbes { root: root()?, group, events: Vec::new(), fds: Vec::new() })
+        let root = root()?;
+        remove_stale(root);
+        Ok(InheritedProbes { root, group, events: Vec::new(), fds: Vec::new() })
     }
 
     fn define(&self, line: &str) -> std::io::Result<()> {
@@ -211,6 +215,25 @@ impl Drop for InheritedProbes {
                     _ => break,
                 }
             }
+        }
+    }
+}
+
+/// Removes the events of mviewer processes that no longer run.
+fn remove_stale(root: &str) {
+    let Ok(text) = std::fs::read_to_string(format!("{root}/uprobe_events")) else { return };
+    for line in text.lines() {
+        // `p:mviewer_PID_N/pK PATH:OFFSET`
+        let Some((_, event)) = line.split_whitespace().next().and_then(|e| e.split_once(':')) else { continue };
+        let Some(pid) = event.strip_prefix("mviewer_").and_then(|r| r.split('_').next()?.parse::<u32>().ok()) else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if pid == std::process::id() || comm.trim() == "mviewer" {
+            continue;
+        }
+        if let Ok(mut f) = OpenOptions::new().append(true).open(format!("{root}/uprobe_events")) {
+            let _ = f.write_all(format!("-:{event}\n").as_bytes());
         }
     }
 }
