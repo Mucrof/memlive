@@ -602,12 +602,16 @@ impl App {
     }
 
     /// Starts the present from `model`: a forked child's, which starts with
-    /// its parent's memory (see `Model::inherit`). The timeline starts at
-    /// the fork.
+    /// its parent's memory (see `Model::inherit`), or the state a process
+    /// was in when a viewer connected to `mviewer serve`. The timeline
+    /// starts there, with the memory curves where the model stands.
     pub fn with_model(mut self, model: Model) -> App {
         let ts = model.last_ts_ns();
         self.timeline.start = Some(ts);
         self.timeline.end = ts;
+        if model.counters().rss > 0 {
+            self.timeline.rss_at(ts, model.counters().rss);
+        }
         if model.heap().since_ns.is_some() {
             self.timeline.heap_at(ts, model.heap().total().live_bytes);
         }

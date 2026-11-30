@@ -12,9 +12,9 @@
 
 use std::io::{self, Read, Write};
 
-use mv_core::Event;
 use mv_core::contents::CaptureRequest;
 use mv_core::pointers::{PointerHit, Reachability};
+use mv_core::{Event, Model};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -27,39 +27,81 @@ const MAX_FRAME: u32 = 256 << 20;
 pub struct Hello {
     /// The protocol's version: both ends must agree.
     pub version: u32,
+    /// The collector's CLOCK_MONOTONIC when it sent this: on another
+    /// machine the viewer's clock differs, and the present must be the
+    /// collector's.
+    pub monotonic_ns: u64,
+    /// It follows the target's child processes (`serve -f`): the viewer
+    /// may ask it to follow one ([`ToServer::Follow`]).
+    pub follows: bool,
+    /// How many processes it serves now: a [`Process`] frame for each
+    /// comes next, the target first.
+    pub processes: u32,
+}
+
+/// A process the collector serves: the target, or a child it follows.
+/// Its stream comes in [`ToViewer::Events`] and [`ToViewer::Warning`]
+/// frames that carry its pid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
     pub pid: u32,
+    /// For a child process: the process that started it.
+    pub parent: Option<u32>,
     pub name: String,
     pub cmdline: String,
     pub launched: bool,
     /// How residency and events are collected, for the header.
     pub residency: String,
     pub events: String,
-    /// The collector's CLOCK_MONOTONIC when it sent this: on another
-    /// machine the viewer's clock differs, and the present must be the
-    /// collector's.
-    pub monotonic_ns: u64,
     /// What the collector can do for the viewer.
     pub memory: bool,
     pub walker: bool,
     pub pointers: bool,
     /// It can keep memory contents at marks (it may stop the program).
     pub capture: bool,
+    /// The model so far, compressed ([`encode_model`]): what a viewer that
+    /// connects after collection began starts from, or for a child
+    /// followed from its fork, its parent's model at the fork and what it
+    /// did since. Empty when nothing was collected yet.
+    pub model: Vec<u8>,
+    /// A child collected from its fork, which started as a copy of its
+    /// parent.
+    pub from_fork: bool,
 }
 
 /// Version 2 tells access heat apart from write heat; version 3 adds the
 /// copy-on-write view; version 4, the target's child processes; version 5,
 /// the programs the target executes; version 6, the call stacks of changes
 /// to the address space; version 7, memory contents kept at marks, asked
-/// for by the viewer and sent in the stream with their bytes.
-pub const VERSION: u32 = 7;
+/// for by the viewer and sent in the stream with their bytes; version 8,
+/// several processes on one connection (`serve -f`) and viewers that
+/// connect after collection began, which start from the collector's model.
+pub const VERSION: u32 = 8;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToViewer {
     Hello(Hello),
-    Events(Vec<Event>),
-    Warning(String),
-    Reply { id: u64, reply: Reply },
+    /// A process served from now on: one of those [`Hello`] counted, or a
+    /// child the viewer asked to follow.
+    Process(Process),
+    /// A child the viewer asked to follow cannot be, and why.
+    NotFollowed {
+        pid: u32,
+        why: String,
+    },
+    Events {
+        pid: u32,
+        events: Vec<Event>,
+    },
+    Warning {
+        pid: u32,
+        text: String,
+    },
+    Reply {
+        id: u64,
+        reply: Reply,
+    },
 }
 
 /// The answer to a request that has one.
@@ -73,6 +115,21 @@ pub enum Reply {
 /// From the viewer to the collector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ToServer {
+    /// A request about one of the processes served.
+    For { pid: u32, request: Request },
+    /// Follow `child`, a child process of `parent` the viewer saw in its
+    /// parent's stream, and serve it ([`ToViewer::Process`]), or say why
+    /// not ([`ToViewer::NotFollowed`]).
+    Follow { child: u32, parent: u32 },
+    /// `child` is not followed: the viewer has no room for it.
+    Decline(u32),
+    /// The viewer no longer shows `child`, which ended: its stream can go.
+    Unfollow(u32),
+}
+
+/// What the viewer asks of the collector of one process.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Request {
     /// The range on screen, scanned for residency most often.
     Focus {
         start: u64,
@@ -112,6 +169,22 @@ pub enum ToServer {
     },
 }
 
+/// A model for a [`Process`] frame: postcard, compressed with zstd, as
+/// keyframes are in recordings but without their chunk.
+pub fn encode_model(model: &Model) -> io::Result<Vec<u8>> {
+    let raw = crate::codec::encode_model(model).map_err(invalid)?;
+    zstd::bulk::compress(&raw, 1)
+}
+
+pub fn decode_model(bytes: &[u8]) -> io::Result<Model> {
+    // The size limit only bounds what a corrupt frame could make it
+    // allocate: a frame is at most [`MAX_FRAME`], and a model compresses
+    // well over ten times.
+    let mut raw = Vec::new();
+    zstd::stream::read::Decoder::new(bytes)?.take(16 * MAX_FRAME as u64).read_to_end(&mut raw)?;
+    crate::codec::decode_model(&raw).map_err(invalid)
+}
+
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
@@ -144,11 +217,21 @@ mod tests {
     fn frames_round_trip_through_a_socket() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
         let events = vec![Event::new(5, Source::Agent, Body::Alloc { addr: 0x1000, size: 32, stack: 3 })];
-        write_frame(&mut a, &ToViewer::Events(events.clone())).unwrap();
-        write_frame(&mut a, &ToServer::Read { id: 7, addr: 0x2000, len: 64 }).unwrap();
-        assert_eq!(read_frame::<ToViewer>(&mut b).unwrap(), ToViewer::Events(events));
-        assert_eq!(read_frame::<ToServer>(&mut b).unwrap(), ToServer::Read { id: 7, addr: 0x2000, len: 64 });
+        write_frame(&mut a, &ToViewer::Events { pid: 4, events: events.clone() }).unwrap();
+        let read = ToServer::For { pid: 4, request: Request::Read { id: 7, addr: 0x2000, len: 64 } };
+        write_frame(&mut a, &read).unwrap();
+        assert_eq!(read_frame::<ToViewer>(&mut b).unwrap(), ToViewer::Events { pid: 4, events });
+        assert_eq!(read_frame::<ToServer>(&mut b).unwrap(), read);
         drop(a);
         assert!(read_frame::<ToViewer>(&mut b).is_err(), "the other end closed");
+    }
+
+    #[test]
+    fn a_model_survives_its_trip() {
+        let mut m = Model::default();
+        m.apply(Event::new(5, Source::Agent, Body::Alloc { addr: 0x1000, size: 32, stack: 3 }));
+        let back = decode_model(&encode_model(&m).unwrap()).unwrap();
+        assert_eq!(back.heap().total().live_bytes, 32);
+        assert_eq!(back.events_applied(), 1);
     }
 }

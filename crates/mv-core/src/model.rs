@@ -322,6 +322,14 @@ impl Model {
         m
     }
 
+    /// Counts no event as applied from here on, keeping the state: a
+    /// recording that starts from this model numbers its events from here,
+    /// as one of a forked child does (see [`Model::inherit`]). A viewer that
+    /// connects to `mviewer serve` after collection began starts so.
+    pub fn restart_count(&mut self) {
+        self.applied = 0;
+    }
+
     /// Applies one event.
     ///
     /// Events arrive in timestamp order, except for the rare one that was

@@ -103,8 +103,13 @@ enum Command {
     /// the interface then has your terminal and environment, and keeps its
     /// files as you. Or start a program after `--`, without root as with
     /// `run`: it keeps this terminal, which suits interactive programs (a
-    /// shell, Python), and starts once the viewer connects. Quitting the
-    /// viewer stops the program, as quitting `run` does.
+    /// shell, Python), and starts once the first viewer connects. Several
+    /// viewers can connect, one after the other or at once: one that
+    /// connects later starts from the state the program is in. Serve ends
+    /// when the last viewer quits, and stops a program it started, as
+    /// quitting `run` does, unless --stay keeps it collecting for a viewer
+    /// to come back. With -f, the viewers follow the program's children
+    /// through serve.
     Serve {
         /// Process id to watch, instead of starting a program.
         #[arg(required_unless_present = "command")]
@@ -112,6 +117,10 @@ enum Command {
         /// Where to listen (default: your runtime directory, /run/user/UID).
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
+        /// Keep collecting when the last viewer quits, until Ctrl-C, so
+        /// that a viewer can connect again and go on from the present.
+        #[arg(long)]
+        stay: bool,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -124,6 +133,11 @@ enum Command {
     View {
         /// The socket `mviewer serve` printed.
         socket: PathBuf,
+        /// Record what is shown to this file (replay it with `mviewer
+        /// replay`). With `serve -f`, a child's recording is named after
+        /// it, with the child's pid.
+        #[arg(long, value_name = "FILE", conflicts_with = "no_dvr")]
+        record: Option<PathBuf>,
         /// Do not keep the temporary recording that lets you pause and
         /// rewind.
         #[arg(long)]
@@ -1237,7 +1251,12 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
 /// the file given with --record (for a child, `parent`, named after it with
 /// the child's pid), else a temporary rewind buffer, unless --no-dvr.
 fn record_path(poll: &PollArgs, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
-    match (&poll.record, poll.no_dvr) {
+    record_path_for(poll.record.as_ref(), poll.no_dvr, pid, parent)
+}
+
+/// [`record_path`] for `record` and `no_dvr` given apart (`mviewer view`).
+fn record_path_for(record: Option<&PathBuf>, no_dvr: bool, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
+    match (record, no_dvr) {
         (Some(path), _) if parent.is_none() => Some((path.clone(), true)),
         (Some(path), _) => {
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -1748,23 +1767,20 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Serve { pid, socket, poll, launch, command } => {
+        Command::Serve { pid, socket, stay, poll, launch, command } => {
             poll.config()?;
             if poll.record.is_some() {
                 bail!("--record belongs to `mviewer view`, which records what it shows");
             }
-            if poll.follow_forks {
-                bail!("serve watches one process: follow children with `mviewer run -f` or `sudo mviewer attach -f`");
-            }
             match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;
-                    remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, socket)
+                    remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, socket, stay)
                 }
-                None => remote::serve(remote::Served::Started(&command, &launch), &poll, socket),
+                None => remote::serve(remote::Served::Started(&command, &launch), &poll, socket, stay),
             }
         }
-        Command::View { socket, no_dvr, rewind_limit } => remote::view(&socket, no_dvr, rewind_limit),
+        Command::View { socket, record, no_dvr, rewind_limit } => remote::view(&socket, record, no_dvr, rewind_limit),
         Command::Replay { files } => replay(&files),
         Command::Export { file, format, at, range, output } => export(&file, format, at, range, output),
         Command::Doctor { pid } => {
