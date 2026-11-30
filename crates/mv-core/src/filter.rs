@@ -195,6 +195,7 @@ impl Filtering {
                 self.synced = false;
             }
             Body::Synced { .. } => self.synced = true,
+            &Body::Unmap { start, len, .. } => self.unmapped(start, start.saturating_add(len)),
             Body::Stack { id, frames } => {
                 let through = self.through_site(frames);
                 self.stacks.insert(*id, (frames.clone(), through));
@@ -311,6 +312,25 @@ impl Filtering {
             let i = self.functions.partition_point(|&(start, _)| start <= pc);
             i > 0 && pc < self.functions[i - 1].1
         })
+    }
+
+    /// Forgets the files mapped in `[start, end)`, and the sites' functions
+    /// in their code: a program that maps and unmaps files all the time
+    /// would grow the list without end, and another file mapped there later
+    /// must not be taken for a site. A file unmapped everywhere is looked
+    /// up again when it is mapped again.
+    fn unmapped(&mut self, start: u64, end: u64) {
+        if self.files.is_empty() || start >= end {
+            return;
+        }
+        let before = self.files.len();
+        self.files.retain(|f| f.end <= start || f.start >= end);
+        if self.files.len() == before {
+            return;
+        }
+        self.functions.retain(|&(s, e)| e <= start || s >= end);
+        let files = &self.files;
+        self.searched.retain(|(path, inode)| files.iter().any(|f| f.path == *path && f.inode == *inode));
     }
 
     /// Notes a mapping; when it maps a file's code, looks the sites up in
@@ -553,6 +573,26 @@ mod tests {
         ]);
         assert_eq!(kinds(&out), ["realloc from nothing", "realloc", "free"]);
         assert_eq!(f.dropped, Dropped { allocs: 2, frees: 2, walks: 0 });
+    }
+
+    #[test]
+    fn unmapped_files_and_their_functions_are_forgotten() {
+        let filter = Filter { sites: vec!["make_buffer".into()], ..Filter::default() };
+        let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
+        f.apply(vec![code(), synced()]);
+        assert_eq!((f.files.len(), f.functions.len()), (1, 1));
+        f.apply(vec![ev(1, Body::unmap(0x1000, 0x1000))]);
+        assert!(f.files.is_empty() && f.functions.is_empty() && f.searched.is_empty());
+        // Another file there is not taken for the site; the stack is judged
+        // when it is announced, after the unmap.
+        let out = f.apply(vec![
+            ev(1, Body::Stack { id: 1, frames: vec![0x1180] }),
+            ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
+        ]);
+        assert_eq!(kinds(&out), ["other"]);
+        // Mapped again, it is looked up again.
+        f.apply(vec![code()]);
+        assert_eq!(f.functions.len(), 1);
     }
 
     #[test]
