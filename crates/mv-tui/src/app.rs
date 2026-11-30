@@ -796,16 +796,38 @@ impl App {
     fn go_start(&mut self) {
         if self.enter_history() {
             self.seek(|p| p.seek_index(0));
+            self.say_if_forgotten(0);
         }
     }
 
-    /// Runs a player operation and reports errors.
-    fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) {
-        if let Some(p) = self.player.as_mut()
-            && let Err(e) = f(p)
-        {
+    /// After a seek towards `t`: if the rewind buffer no longer goes back
+    /// that far, says so (it keeps its latest part once it reached its
+    /// size limit).
+    fn say_if_forgotten(&mut self, t: u64) {
+        let Some(from) = self.player.as_ref().filter(|p| p.earliest_index() > 0).and_then(|p| p.time_range()) else {
+            return;
+        };
+        if t < from.0 {
+            let text = format!(
+                "the rewind buffer keeps its latest part only: +{:.1}s is the earliest moment it holds",
+                self.timeline.rel(from.0)
+            );
+            self.set_status(text);
+        }
+    }
+
+    /// Runs a player operation, on the recording as it is now, and reports
+    /// errors. Returns whether the moment shown was no longer in it (the
+    /// rewind buffer keeps its latest part once it reached its size limit),
+    /// so that the operation went on from the earliest moment it holds.
+    fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
+        let Some(p) = self.player.as_mut() else { return false };
+        p.refresh();
+        let forgotten = p.position() < p.earliest_index();
+        if let Err(e) = f(p) {
             self.set_status(format!("reading the recording: {e:#}"));
         }
+        forgotten
     }
 
     fn toggle_pause(&mut self) {
@@ -834,10 +856,15 @@ impl App {
         if let Mode::History { playing, .. } = &mut self.mode {
             *playing = false;
         }
-        self.seek(|p| if forward { p.step_forward().map(|_| ()) } else { p.step_back().map(|_| ()) });
+        let jumped = self.seek(|p| if forward { p.step_forward().map(|_| ()) } else { p.step_back().map(|_| ()) });
         let pos = self.player.as_ref().map_or(0, |p| p.position());
         let last = self.view().event_log().back().map(describe).unwrap_or_default();
-        self.set_status(format!("event {pos}: {last}"));
+        let note = if jumped {
+            " (the moment shown was no longer in the rewind buffer, which keeps its latest part: this is its earliest)"
+        } else {
+            ""
+        };
+        self.set_status(format!("event {pos}: {last}{note}"));
     }
 
     fn scrub(&mut self, seconds: f64) {
@@ -846,6 +873,7 @@ impl App {
         }
         let t = self.playhead().saturating_add_signed((seconds * 1e9) as i64);
         self.seek(|p| p.seek_time(t));
+        self.say_if_forgotten(t);
     }
 
     fn change_speed(&mut self, factor: f64) {

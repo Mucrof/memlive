@@ -65,7 +65,13 @@ pub fn scan(reader: &mut Reader, start: u64, end: u64, mut progress: impl FnMut(
     let mut bio = Biography { start, end, ..Biography::default() };
     let mut kept = std::collections::VecDeque::new();
     for (i, meta) in chunks.iter().enumerate() {
-        for (k, e) in reader.read_events(meta)?.into_iter().enumerate() {
+        let events = match reader.read_events(meta) {
+            Ok(events) => events,
+            // Given back by a live recording since the list was taken.
+            Err(_) if !reader.chunks().iter().any(|c| c.offset == meta.offset) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for (k, e) in events.into_iter().enumerate() {
             if touches(&e, start, end) {
                 bio.total += 1;
                 if kept.len() == MAX_EVENTS {

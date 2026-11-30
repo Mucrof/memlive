@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mv-core.workspace = true
 anyhow.workspace = true
+libc.workspace = true
 serde.workspace = true
 postcard = { version = "1", features = ["use-std"] }
 zstd = "0.13"

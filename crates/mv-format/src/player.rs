@@ -7,6 +7,10 @@
 //! applies the events from there. That makes every seek cost at most a few
 //! seconds' worth of events, and the result is exactly the model the live
 //! session had, because it is built by the same code from the same events.
+//!
+//! A live recording with a size limit gives back its oldest part (see
+//! `Writer::forget_oldest`): it then starts with a keyframe, and the player
+//! goes no further back than that.
 
 use anyhow::{Result, bail};
 use mv_core::{Event, Model};
@@ -17,8 +21,8 @@ pub struct Player {
     reader: Reader,
     chunks: Vec<ChunkMeta>,
     model: Model,
-    /// Decoded events of the chunk read last: (chunk index in `chunks`, events).
-    cached: Option<(usize, Vec<Event>)>,
+    /// Decoded events of the chunk read last: (its offset, events).
+    cached: Option<(u64, Vec<Event>)>,
     /// Time the view stands at: the last applied event, or a seek target
     /// between two events.
     playhead: u64,
@@ -72,9 +76,23 @@ impl Player {
         self.event_chunks().last().map_or(0, |(_, c)| c.first_index + c.count as u64)
     }
 
-    /// Time of the first and of the last recorded event.
+    /// The keyframe a recording starts with once it gave back its oldest
+    /// part (a recording starts with events otherwise).
+    fn earliest(&self) -> Option<ChunkMeta> {
+        self.chunks.first().filter(|c| c.kind == ChunkKind::Keyframe).copied()
+    }
+
+    /// The first position the recording can still show.
+    pub fn earliest_index(&self) -> u64 {
+        self.earliest().map_or(0, |k| k.first_index)
+    }
+
+    /// Time of the first and of the last moment the recording holds.
     pub fn time_range(&self) -> Option<(u64, u64)> {
-        let first = self.event_chunks().next().map(|(_, c)| c.t_first)?;
+        let first = match self.earliest() {
+            Some(k) => k.t_last,
+            None => self.event_chunks().next().map(|(_, c)| c.t_first)?,
+        };
         let last = self.event_chunks().map(|(_, c)| c.t_last).max()?;
         Some((first, last))
     }
@@ -82,13 +100,24 @@ impl Player {
     /// The event at recording index `index`, if it exists.
     fn event_at(&mut self, index: u64) -> Result<Option<Event>> {
         let found = self.event_chunks().find(|(_, c)| index >= c.first_index && index < c.first_index + c.count as u64);
-        let Some((ci, meta)) = found.map(|(i, c)| (i, *c)) else { return Ok(None) };
-        if self.cached.as_ref().is_none_or(|(i, _)| *i != ci) {
-            let events = self.reader.read_events(&meta)?;
+        let Some(meta) = found.map(|(_, c)| *c) else { return Ok(None) };
+        if self.cached.as_ref().is_none_or(|(at, _)| *at != meta.offset) {
+            let events = match self.reader.read_events(&meta) {
+                Ok(events) => events,
+                // A live recording may have given the chunk back since the
+                // list was taken: it is gone, not damaged.
+                Err(e) => {
+                    self.refresh();
+                    if self.chunks.iter().any(|c| c.offset == meta.offset) {
+                        return Err(e);
+                    }
+                    return Ok(None);
+                }
+            };
             if events.len() != meta.count as usize {
                 bail!("chunk at {} holds {} events instead of {}", meta.offset, events.len(), meta.count);
             }
-            self.cached = Some((ci, events));
+            self.cached = Some((meta.offset, events));
         }
         let (_, events) = self.cached.as_ref().expect("just cached");
         Ok(events.get((index - meta.first_index) as usize).cloned())
@@ -103,10 +132,16 @@ impl Player {
                 self.model = self.reader.read_keyframe(&k)?;
                 self.playhead = k.t_last;
             }
-            None if going_back => {
-                self.model = Model::default();
-                self.playhead = self.time_range().map_or(0, |(t, _)| t);
-            }
+            None if going_back => match self.earliest() {
+                Some(k) => {
+                    self.model = self.reader.read_keyframe(&k)?;
+                    self.playhead = k.t_last;
+                }
+                None => {
+                    self.model = Model::default();
+                    self.playhead = self.time_range().map_or(0, |(t, _)| t);
+                }
+            },
             _ => {}
         }
         Ok(())
@@ -120,8 +155,18 @@ impl Player {
         mut on_event: impl FnMut(&Model, &Event) -> bool,
     ) -> Result<Stop> {
         loop {
+            // What the model shows was given back meanwhile: go on from the
+            // earliest moment the recording still holds.
+            if self.position() < self.earliest_index() {
+                self.restart_from(self.earliest(), true)?;
+            }
             let pos = self.position();
-            let Some(ev) = self.event_at(pos)? else { return Ok(Stop::End) };
+            let Some(ev) = self.event_at(pos)? else {
+                if self.position() < self.earliest_index() {
+                    continue;
+                }
+                return Ok(Stop::End);
+            };
             if limit(&ev, pos) {
                 return Ok(Stop::Target);
             }
@@ -135,7 +180,7 @@ impl Player {
 
     /// Moves to position `index` (the first `index` events applied).
     pub fn seek_index(&mut self, index: u64) -> Result<()> {
-        let index = index.min(self.total_events());
+        let index = index.min(self.total_events()).max(self.earliest_index());
         let keyframe =
             self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.first_index <= index).copied();
         self.restart_from(keyframe, index < self.position())?;
@@ -145,6 +190,7 @@ impl Player {
 
     /// Moves to time `t`: every event at or before `t` applied, none after.
     pub fn seek_time(&mut self, t: u64) -> Result<()> {
+        let t = t.max(self.earliest().map_or(0, |k| k.t_last));
         let keyframe = self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= t).copied();
         let going_back = t < self.playhead;
         self.restart_from(keyframe, going_back)?;
@@ -175,6 +221,9 @@ impl Player {
 
     /// Undoes the last applied event (by replaying up to the one before).
     pub fn step_back(&mut self) -> Result<bool> {
+        if self.position() <= self.earliest_index() {
+            return Ok(false);
+        }
         let Some(target) = self.position().checked_sub(1) else { return Ok(false) };
         self.seek_index(target)?;
         self.playhead = match target.checked_sub(1) {
@@ -189,8 +238,11 @@ impl Player {
     pub fn for_each_event(&mut self, mut f: impl FnMut(&Event)) -> Result<()> {
         let metas: Vec<ChunkMeta> = self.event_chunks().map(|(_, c)| *c).collect();
         for meta in metas {
-            for e in self.reader.read_events(&meta)? {
-                f(&e);
+            match self.reader.read_events(&meta) {
+                Ok(events) => events.iter().for_each(&mut f),
+                // Given back by a live recording since the list was taken.
+                Err(_) if !self.reader.chunks().iter().any(|c| c.offset == meta.offset) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(())

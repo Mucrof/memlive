@@ -213,6 +213,64 @@ fn a_recording_can_be_read_while_it_is_written() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A rewind buffer that reaches its size limit gives back its oldest part
+/// and keeps the latest: readers then start at a keyframe and see every
+/// later moment exactly, and the file holds less on disk.
+#[test]
+fn a_recording_that_gives_back_its_oldest_part_still_replays_the_rest() {
+    use std::os::unix::fs::MetadataExt;
+    let events = session(20_000, 11);
+    let path = temp_path("forget");
+    let cfg = WriterConfig { flush_every: Duration::ZERO, keyframe_every_events: 2_000, ..Default::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    let mut player = Player::new(Reader::open_live(&path, w.index()).unwrap());
+    for e in &events[..12_000] {
+        w.push(e.clone()).unwrap();
+    }
+    w.tick().unwrap();
+    // A viewer paused early in the recording.
+    player.refresh();
+    player.seek_index(1_000).unwrap();
+    let blocks = std::fs::metadata(&path).unwrap().blocks();
+    let kept = w.bytes_kept();
+    let from = w.forget_oldest(kept / 2).unwrap().expect("something to give back");
+    assert!(w.bytes_kept() <= kept / 2 + kept / 4, "kept {} of {kept}", w.bytes_kept());
+    assert!(std::fs::metadata(&path).unwrap().blocks() < blocks, "the space was given back");
+    assert_eq!(w.forget_oldest(kept).unwrap(), None, "nothing more to give back");
+
+    player.refresh();
+    let earliest = player.earliest_index();
+    assert!(earliest > 1_000 && earliest < 12_000, "starts at a keyframe ({earliest})");
+    assert_eq!(player.time_range().unwrap().0, from);
+    // The paused viewer's moment is gone: playing on goes to the earliest
+    // moment kept, and on from there.
+    assert!(player.step_forward().unwrap());
+    assert_eq!(player.position(), earliest);
+    assert_eq!(fingerprint(player.model()), reference(&events, earliest as usize));
+    assert!(player.step_forward().unwrap());
+    assert_eq!(fingerprint(player.model()), reference(&events, earliest as usize + 1));
+    // Seeks before it stop there, and the rest is exact.
+    player.seek_index(0).unwrap();
+    assert_eq!(player.position(), earliest);
+    assert!(!player.step_back().unwrap());
+    player.seek_time(0).unwrap();
+    assert_eq!(player.position(), earliest);
+    for e in &events[12_000..] {
+        w.push(e.clone()).unwrap();
+    }
+    w.tick().unwrap();
+    player.refresh();
+    for target in [earliest + 7, 15_000, 20_000, earliest + 3] {
+        player.seek_index(target).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, target as usize), "at {target}");
+    }
+    let mut seen = 0;
+    player.for_each_event(|_| seen += 1).unwrap();
+    assert_eq!(seen, 20_000 - earliest, "every event kept");
+    w.finish().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn the_recorder_forwards_everything_it_records() {
     let events = session(2_000, 13);

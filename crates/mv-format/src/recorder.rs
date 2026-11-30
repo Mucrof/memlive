@@ -22,9 +22,13 @@ use crate::file::{Header, SharedIndex, Writer, WriterConfig};
 /// Size counters the interface can show while recording.
 #[derive(Debug, Default)]
 pub struct RecordingStats {
+    /// Bytes the file holds.
     pub bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub events: AtomicU64,
+    /// Once a size limit made the recording give back its oldest part:
+    /// the time of the earliest moment it still holds (0 before that).
+    pub kept_from_ns: AtomicU64,
 }
 
 pub struct Recorder {
@@ -37,9 +41,12 @@ pub struct Recorder {
 impl Recorder {
     /// Creates the file and starts recording everything received on `input`,
     /// forwarding it to `output`. The thread ends, and finishes the file,
-    /// when every sender of `input` is gone. With `limit`, recording stops
-    /// (and the user is told) once the file reaches that many bytes; the
-    /// file stays valid up to there. `cfg` says how the file is created.
+    /// when every sender of `input` is gone. With `limit`, the file keeps
+    /// at most about that many bytes: once it reaches them, it gives back
+    /// the space of its oldest part, a quarter of the limit at a time,
+    /// and keeps the latest part (see [`Writer::forget_oldest`]). Where the
+    /// file system cannot do that, recording stops there instead. The user
+    /// is told either way. `cfg` says how the file is created.
     pub fn spawn(
         path: &Path,
         header: &Header,
@@ -90,6 +97,7 @@ fn run(
 ) -> Result<()> {
     let mut failed = false;
     let mut full = false;
+    let mut said_rolling = false;
     let mut viewer_gone = false;
     loop {
         let msg = match input.recv_timeout(Duration::from_millis(100)) {
@@ -110,19 +118,38 @@ fn run(
             if result.is_ok() {
                 result = writer.tick();
             }
-            stats.bytes.store(writer.bytes_written(), Ordering::Relaxed);
-            stats.raw_bytes.store(writer.bytes_raw(), Ordering::Relaxed);
-            stats.events.store(writer.events_written(), Ordering::Relaxed);
             if let Some(limit) = limit
-                && writer.bytes_written() >= limit
+                && writer.bytes_kept() >= limit
                 && result.is_ok()
             {
-                full = true;
-                let _ = output.send(Message::Warning(format!(
-                    "the recording reached its size limit ({}): later events are shown but not kept",
-                    mv_core::units::format_size(limit)
-                )));
+                let size = mv_core::units::format_size(limit);
+                match writer.forget_oldest(limit - limit / 4) {
+                    Ok(Some(from)) => {
+                        stats.kept_from_ns.store(from, Ordering::Relaxed);
+                        if !said_rolling {
+                            said_rolling = true;
+                            let _ = output.send(Message::Warning(format!(
+                                "the rewind buffer reached its size limit ({size}): it keeps the latest part from now on"
+                            )));
+                        }
+                    }
+                    // No keyframe to start from yet: try again later.
+                    Ok(None) if writer.bytes_kept() < limit + limit / 4 => {}
+                    outcome => {
+                        full = true;
+                        let why = match outcome {
+                            Err(e) => format!(" ({e:#})"),
+                            _ => String::new(),
+                        };
+                        let _ = output.send(Message::Warning(format!(
+                            "the recording reached its size limit ({size}): later events are shown but not kept{why}"
+                        )));
+                    }
+                }
             }
+            stats.bytes.store(writer.bytes_kept(), Ordering::Relaxed);
+            stats.raw_bytes.store(writer.bytes_raw(), Ordering::Relaxed);
+            stats.events.store(writer.events_written(), Ordering::Relaxed);
         }
         if let Err(e) = result {
             failed = true;

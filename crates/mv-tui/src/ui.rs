@@ -1792,6 +1792,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("^  $", "start of the recording / end (back to live)"),
         key("m  '", "set a mark / jump to the next mark"),
         key("w", "watch the cell under the cursor: playback stops when it changes"),
+        key("", "the rewind buffer takes half the free space where it is kept, 1 GiB at most; once full,"),
+        key("", "it keeps the latest part (the timeline title says from when)"),
         Line::raw(""),
         section("Hex view"),
         key("h j k l / arrows", "move by 8-byte word / line"),
@@ -1858,7 +1860,11 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
             let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let what = if r.kept { format!("REC {name}") } else { "rewind buffer".to_string() };
-            format!(" · {what} {}", format_size_short(bytes))
+            // Once the buffer reached its size limit, it keeps the latest
+            // part: say how far back it goes.
+            let from = r.stats.kept_from_ns.load(std::sync::atomic::Ordering::Relaxed);
+            let back = if from == 0 { String::new() } else { format!(" from +{:.1}s", tl.rel(from)) };
+            format!(" · {what} {}{back}", format_size_short(bytes))
         }
         None if app.replay => {
             app.player.as_ref().map(|p| format!(" · event {}/{}", p.position(), p.total_events())).unwrap_or_default()

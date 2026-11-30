@@ -201,6 +201,11 @@ pub struct Writer {
     last_keyframe_bytes: u64,
     event_bytes_since_keyframe: u64,
     bytes_raw: u64,
+    /// Where the chunks still kept start, after [`Writer::forget_oldest`]
+    /// gave back the space of those before.
+    kept_from: u64,
+    /// Bytes of chunks given back so far.
+    forgotten: u64,
 }
 
 impl Writer {
@@ -247,6 +252,8 @@ impl Writer {
             last_keyframe_bytes: 0,
             event_bytes_since_keyframe: 0,
             bytes_raw: 0,
+            kept_from: pos,
+            forgotten: 0,
         })
     }
 
@@ -257,6 +264,55 @@ impl Writer {
     /// Bytes written to the file so far.
     pub fn bytes_written(&self) -> u64 {
         self.pos
+    }
+
+    /// Bytes the file holds: those written, less the chunks given back.
+    pub fn bytes_kept(&self) -> u64 {
+        self.pos - self.forgotten
+    }
+
+    /// Gives back the space of the oldest chunks, so that the recording
+    /// holds at most about `keep` bytes, and returns the time of the
+    /// earliest moment it still holds, or `None` if there was nothing to
+    /// give back. The chunks kept start with a keyframe, from which a
+    /// reader rebuilds the model. They are taken out of the shared index
+    /// first, so that readers no longer go there, and then their bytes are
+    /// punched out of the file: their offsets, and those of the chunks
+    /// after, stay where they are, but the file system frees the space.
+    /// Fails where the file system cannot punch holes into a file.
+    ///
+    /// This turns a recording that would stop at its size limit into one
+    /// that keeps its latest part, as a rewind buffer should.
+    pub fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
+        let at_least = self.pos.saturating_sub(keep);
+        let cut = {
+            let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
+            let Some(k) = index.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied() else {
+                return Ok(None);
+            };
+            if k.offset <= self.kept_from {
+                return Ok(None);
+            }
+            index.retain(|c| c.offset >= k.offset);
+            k
+        };
+        let len = cut.offset - self.kept_from;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(self.out.get_ref());
+        // SAFETY: fallocate on our own open file, within what was written.
+        let status = unsafe {
+            libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                self.kept_from as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error()).context("giving back the oldest part of the recording");
+        }
+        self.forgotten += len;
+        self.kept_from = cut.offset;
+        Ok(Some(cut.t_last))
     }
 
     /// Bytes of payload before compression, for reporting the ratio.
