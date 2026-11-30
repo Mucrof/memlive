@@ -50,6 +50,8 @@ enum Command {
         output: Option<PathBuf>,
         #[command(flatten)]
         poll: PollArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
         /// The program and its arguments (put them after `--`).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
@@ -97,6 +99,40 @@ enum Via {
     Poll,
 }
 
+/// Where a launched program's allocations come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AllocVia {
+    /// The preload agent when the program is dynamically linked, else
+    /// uprobes when running as root.
+    Auto,
+    /// The preload agent (LD_PRELOAD): no root needed, about 50 ns per call.
+    Agent,
+    /// eBPF uprobes, as when attaching: needs root, a few microseconds per
+    /// call, but works for statically linked programs too.
+    Uprobes,
+}
+
+/// What a thread of the program does when its ring to mviewer is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OnFull {
+    /// Wait until mviewer has read it: nothing is lost, but a program that
+    /// allocates faster than mviewer reads is slowed down to that pace.
+    Block,
+    /// Drop the call (counted and shown): the program runs freely, the heap
+    /// view may be wrong.
+    Drop,
+}
+
+#[derive(Args)]
+struct LaunchArgs {
+    /// How to trace the program's allocations.
+    #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
+    alloc_via: AllocVia,
+    /// When the agent's ring of a thread is full: wait or drop.
+    #[arg(long, value_enum, default_value_t = OnFull::Block)]
+    on_full: OnFull,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum ExportFormat {
     /// The live heap per call stack, gzipped protocol buffers (.pb.gz).
@@ -141,14 +177,16 @@ fn export(file: &Path, format: ExportFormat, at: Option<f64>, output: Option<Pat
     Ok(())
 }
 
-/// How allocations are traced (needs eBPF).
+/// How allocations are traced: by eBPF when attaching (needs root), by the
+/// preload agent or eBPF when launching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Alloc {
-    /// Every malloc, free and realloc, with its stack and thread. Costs the
-    /// target a few microseconds per call.
+    /// Every malloc, free and realloc, with its stack and thread. With eBPF
+    /// this costs the target a few microseconds per call.
     Events,
-    /// Only the set of live blocks, read once per second: for programs that
-    /// allocate millions of times per second. No history between reads.
+    /// Only the set of live blocks, read once per second (eBPF only): for
+    /// programs that allocate millions of times per second. No history
+    /// between reads.
     State,
     /// No allocation tracing.
     Off,
@@ -159,11 +197,11 @@ struct PollArgs {
     /// How to follow changes to the address space and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
-    /// How to trace allocations (malloc and free) when eBPF is used.
+    /// How to trace allocations (malloc and free).
     #[arg(long, value_enum, default_value_t = Alloc::Events)]
     alloc: Alloc,
     /// Do not trace allocations smaller than this (for example 4K), which
-    /// lowers the cost for programs that make many small ones.
+    /// lowers the cost for programs that make many small ones (eBPF only).
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     min_alloc: Option<u64>,
     /// Snapshots of the mapping list per second (1-100).
@@ -228,8 +266,15 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
-/// tracer, or why it is not used (for the header).
-fn start_tracer(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
+/// tracer, or why it is not used (for the header). For a launched program,
+/// which has not started yet, allocations are left to the agent if it is
+/// used, and the allocator of a static executable is probed in the file.
+fn start_tracer(
+    pid: u32,
+    poll: &PollArgs,
+    launch: Option<&Launch>,
+    tx: &mpsc::SyncSender<Message>,
+) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
     match via {
@@ -238,19 +283,24 @@ fn start_tracer(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Re
         Via::Auto if !mv_trace::built_in() => return Ok((None, "built without eBPF".into())),
         _ => {}
     }
+    let agent = launch.is_some_and(|l| l.agent.is_some());
     let cfg = mv_trace::TraceConfig {
         alloc: match poll.alloc {
+            _ if agent => mv_trace::AllocMode::Off,
             Alloc::Events => mv_trace::AllocMode::Events,
             Alloc::State => mv_trace::AllocMode::State,
             Alloc::Off => mv_trace::AllocMode::Off,
         },
         min_alloc: poll.min_alloc.unwrap_or(0),
+        allocator_object: launch.and_then(|l| l.allocator_object.clone()),
+        from_start: launch.is_some(),
         ..Default::default()
     };
     match mv_trace::Tracer::start(pid, cfg, tx.clone()) {
         Ok(t) => {
             if let Err(why) = &t.allocator
                 && poll.alloc != Alloc::Off
+                && !agent
             {
                 let _ = tx.send(Message::Warning(format!("allocations are not traced: {why}")));
             }
@@ -296,6 +346,18 @@ fn rewind_path(pid: u32) -> PathBuf {
     dir.join(format!("mviewer-rewind-{pid}-{}.mvr", std::process::id()))
 }
 
+/// A launched program, terminated if mviewer fails before the poller (which
+/// then owns it) starts.
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            launch::terminate(child);
+        }
+    }
+}
+
 /// Under sudo, hands a recording to the user who ran sudo, so that it is
 /// not left owned by root in their directory.
 fn give_to_sudo_user(path: &Path) {
@@ -304,10 +366,87 @@ fn give_to_sudo_user(path: &Path) {
     let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
 }
 
+/// A program started by `mviewer run`, held before it executes, with what
+/// will trace it.
+struct Launch {
+    held: launch::Held,
+    /// The preload agent, when it traces the allocations.
+    agent: Option<mv_trace::agent::Agent>,
+    /// For uprobes on a statically linked program: the executable, whose
+    /// own allocator is probed.
+    allocator_object: Option<String>,
+    /// Things the user should know about how the program is traced.
+    notes: Vec<String>,
+}
+
+/// Prepares `mviewer run`: decides how the allocations will be traced,
+/// then forks the program and holds it before it executes.
+fn prepare_launch(command: &[OsString], output: Option<&Path>, poll: &PollArgs, args: &LaunchArgs) -> Result<Launch> {
+    let (program, rest) = command.split_first().context("no program given")?;
+    let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
+    let file = launch::inspect_program(&path).ok();
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    let mut notes = Vec::new();
+    // Why the agent cannot work for this program, if it cannot.
+    let agent_blocker = match &file {
+        _ if !mv_trace::agent::built_in() => Some("this mviewer was built without the preload agent"),
+        None => None,
+        Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply"),
+        Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD"),
+        Some(_) => None,
+    };
+    let use_agent = poll.alloc != Alloc::Off
+        && match args.alloc_via {
+            AllocVia::Agent => match agent_blocker {
+                Some(why) => bail!("cannot use the preload agent: {why}"),
+                None => true,
+            },
+            AllocVia::Uprobes => false,
+            // State mode exists only in eBPF.
+            AllocVia::Auto => agent_blocker.is_none() && !(poll.alloc == Alloc::State && root),
+        };
+    if use_agent {
+        if poll.alloc == Alloc::State {
+            notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
+        }
+        if poll.min_alloc.is_some() {
+            notes.push("--min-alloc applies to eBPF only; the agent reports every call".into());
+        }
+    } else if poll.alloc != Alloc::Off && !root {
+        let why = agent_blocker.unwrap_or("--alloc-via uprobes was asked for");
+        notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
+    }
+    let agent = if use_agent {
+        let cfg = mv_trace::agent::AgentConfig { drop_when_full: args.on_full == OnFull::Drop, ..Default::default() };
+        Some(mv_trace::agent::Agent::create(&cfg)?)
+    } else {
+        None
+    };
+    let allocator_object = match &file {
+        Some(f) if !use_agent && !f.dynamic => Some(path.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let mut cmd = launch::command(program, rest, output)?;
+    let mut inherit = Vec::new();
+    if let Some(a) = &agent {
+        for (k, v) in a.env() {
+            cmd.env(k, v);
+        }
+        inherit = a.fds();
+    }
+    let held = launch::spawn_held(cmd, inherit).with_context(|| format!("starting {}", program.to_string_lossy()))?;
+    if let Some(a) = &agent {
+        a.set_target(held.pid());
+    }
+    Ok(Launch { held, agent, allocator_object, notes })
+}
+
 /// Starts the collectors for `pid`, records the session if asked (or into
 /// a temporary rewind buffer), runs the interface and stops everything when
-/// the user quits. `child` is the launched program in `run` mode.
-fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std::process::Child>) -> Result<()> {
+/// the user quits. With `launch`, the program is held before it executes:
+/// tracing is set up first, then it is released.
+fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
     let mut cfg = poll.config()?;
     // Collectors send into `tx`. The sequencer puts their events into one
     // timestamp order and sends them on, into the recorder if there is one,
@@ -317,19 +456,42 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
     // eBPF first, so that nothing the target does from the first /proc
     // snapshot on is missed.
-    let (tracer, why_not) = start_tracer(pid, poll, &tx)?;
-    target.events = if let Some(t) = &tracer {
+    let (tracer, why_not) = start_tracer(pid, poll, launch.as_ref(), &tx)?;
+    let mut sources = Vec::new();
+    if let Some(t) = &tracer {
         cfg.interval = RECONCILE_INTERVAL;
         cfg.always_sync = true;
-        let heap = match (&t.allocator, poll.alloc) {
-            (Ok(_), Alloc::State) => " + live blocks each 1s",
-            (Ok(_), _) => " + malloc",
-            (Err(_), _) => "",
-        };
-        format!("eBPF{heap} + /proc each 1s")
-    } else {
-        let hz = 1000 / cfg.interval.as_millis().max(1);
-        if why_not.is_empty() { format!("polling /proc {hz} Hz") } else { format!("polling /proc {hz} Hz ({why_not})") }
+        sources.push(match (&t.allocator, poll.alloc) {
+            (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
+            (Ok(_), _) => "eBPF + malloc",
+            (Err(_), _) => "eBPF",
+        });
+    }
+    // Then the agent, and only then is a launched program let go.
+    let mut agent_reader = None;
+    let mut child = ChildGuard(match launch {
+        Some(mut l) => {
+            if let Some(agent) = l.agent.take() {
+                agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
+                sources.push("agent (malloc)");
+            }
+            for note in l.notes.drain(..) {
+                let _ = tx.send(Message::Warning(note));
+            }
+            Some(l.held.release()?)
+        }
+        None => None,
+    });
+    let hz = 1000 / cfg.interval.as_millis().max(1);
+    target.events = match (&tracer, why_not.is_empty()) {
+        (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
+        (None, true) => {
+            format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
+        }
+        (None, false) => format!(
+            "{}polling /proc {hz} Hz ({why_not})",
+            sources.iter().map(|s| format!("{s} + ")).collect::<String>()
+        ),
     };
     let focus = Arc::new(Focus::default());
     let maps = Arc::new(SharedMaps::default());
@@ -380,12 +542,14 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
 
     // The poller owns a launched child: it collects the exit status and
     // terminates the program when dropped.
-    let poller = Poller::spawn(pid, cfg, child, tx);
+    let poller = Poller::spawn(pid, cfg, child.0.take(), tx);
     let result = mv_tui::run(app, rx);
     // Stopping the collectors drops the last senders, which lets the
     // recorder write its index and footer.
     drop(residency);
     drop(poller);
+    // The program is gone now: the agent's rings are read one last time.
+    drop(agent_reader);
     drop(tracer);
     // With every collector gone, the sequencer releases what it holds and
     // stops, which in turn lets the recorder finish.
@@ -433,6 +597,22 @@ fn replay(file: &Path) -> Result<()> {
     // Nothing is collected while replaying: the channel has no sender.
     let (_, rx) = mpsc::channel::<Message>();
     mv_tui::run(app, rx)
+}
+
+/// The preload agent's part of `mviewer doctor`: whether it is built in, and
+/// whether it starts inside a program.
+fn agent_checks() -> (String, Vec<doctor::Check>) {
+    use doctor::{Check, Status};
+    let title = "Preload agent for `mviewer run`".to_string();
+    if !mv_trace::agent::built_in() {
+        let detail = "built without it (its build failed; see the build warnings)".into();
+        return (title, vec![Check { label: "agent built in".into(), status: Status::No, detail }]);
+    }
+    let check = match mv_trace::agent::self_test() {
+        Ok(detail) => Check { label: "agent starts".into(), status: Status::Yes, detail },
+        Err(e) => Check { label: "agent starts".into(), status: Status::No, detail: format!("{e:#}") },
+    };
+    (title, vec![check])
 }
 
 /// The eBPF part of `mviewer doctor`: as root, it loads every program, so that
@@ -499,26 +679,22 @@ fn main() -> Result<()> {
             let info = target::inspect(pid)?;
             watch(pid, &poll, summary(&info, false), None)
         }
-        Command::Run { output, poll, command } => {
+        Command::Run { output, poll, launch, command } => {
             poll.config()?;
-            let (program, args) = command.split_first().context("no program given")?;
-            let child = launch::launch(program, args, output.as_deref())?;
-            let pid = child.id();
-            let info = match target::inspect(pid) {
-                Ok(info) => info,
-                // The program may already have exited (for example `true`).
-                Err(_) => target::TargetInfo {
-                    pid,
-                    name: program.to_string_lossy().into_owned(),
-                    cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
-                    exe: None,
-                },
+            let held = prepare_launch(&command, output.as_deref(), &poll, &launch)?;
+            let pid = held.held.pid();
+            // The program has not executed yet, so /proc still shows a copy
+            // of mviewer: describe it from the command line.
+            let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
+            let target = TargetSummary {
+                pid,
+                name,
+                cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                launched: true,
+                residency: String::new(),
+                events: String::new(),
             };
-            // We know exactly what we started; /proc/<pid>/cmdline can still
-            // show the pre-exec state for a moment after the launch.
-            let mut target = summary(&info, true);
-            target.cmdline = command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
-            watch(pid, &poll, target, Some(child))
+            watch(pid, &poll, target, Some(held))
         }
         Command::Replay { file } => replay(&file),
         Command::Export { file, format, at, output } => export(&file, format, at, output),
@@ -527,6 +703,7 @@ fn main() -> Result<()> {
             // After "Kernel features", before the target's own section.
             let at = report.sections.len().min(3);
             report.sections.insert(at, ebpf_checks());
+            report.sections.insert(at, agent_checks());
             print!("{report}");
             Ok(())
         }

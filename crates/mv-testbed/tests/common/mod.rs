@@ -62,6 +62,15 @@ impl Pipeline {
     /// memory counters keep arriving even when the target is quiet), then
     /// releases everything the sequencer holds. Panics on a tracer warning.
     pub fn settle(&mut self, rx: &Receiver<Message>, time: Duration) {
+        self.pump(rx, time);
+        self.feed(Vec::new(), true);
+    }
+
+    /// Processes what arrives during `time`, keeping in the sequencer what
+    /// is younger than its window, as mviewer does while the target runs.
+    /// Sources with several rings (the agent has one per thread) deliver
+    /// events out of order across rings; only the window sorts them.
+    pub fn pump(&mut self, rx: &Receiver<Message>, time: Duration) {
         let end = std::time::Instant::now() + time;
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
             match rx.recv_timeout(left) {
@@ -70,6 +79,6 @@ impl Pipeline {
                 Err(_) => break,
             }
         }
-        self.feed(Vec::new(), true);
+        self.feed(Vec::new(), false);
     }
 }

@@ -171,7 +171,15 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 String::new()
             };
-            Span::styled(format!("  heap {} in {} blocks{rate}", format_size_short(t.live_bytes), t.live_count), dim())
+            Span::styled(
+                format!(
+                    "  heap {} in {} blocks{rate}{}",
+                    format_size_short(t.live_bytes),
+                    t.live_count,
+                    cost_text(app)
+                ),
+                dim(),
+            )
         } else {
             Span::raw("")
         },
@@ -202,6 +210,25 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         line
     };
     f.render_widget(Paragraph::new(line), line2);
+}
+
+/// What tracing allocations costs the program, as measured by the agent:
+/// time per call, the share of a core that adds up to, and the time threads
+/// waited for mviewer to make room in their rings.
+fn cost_text(app: &App) -> String {
+    let Some(c) = app.view().tracer_cost() else { return String::new() };
+    if c.calls_per_s < 1.0 {
+        return format!(" · tracing {:.0} ns/call", c.ns_per_call);
+    }
+    let pct = |cores: f64| {
+        let p = cores * 100.0;
+        if p < 10.0 { format!("{p:.1}%") } else { format!("{p:.0}%") }
+    };
+    let mut text = format!(" · tracing {:.0} ns/call = {} of a core", c.ns_per_call, pct(c.cores - c.blocked_cores));
+    if c.blocked_cores >= 0.001 {
+        text.push_str(&format!(" + {} waiting for mviewer", pct(c.blocked_cores)));
+    }
+    text
 }
 
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
