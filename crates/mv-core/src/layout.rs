@@ -143,9 +143,9 @@ impl Layout {
         }
         let seg_idx = self.line_starts.partition_point(|&s| s <= index) - 1;
         Some(match self.segments[seg_idx] {
-            Segment::Rows { first_row, .. } => Line::Row {
-                base: (first_row + index - self.line_starts[seg_idx]) * self.geom.row_bytes(),
-            },
+            Segment::Rows { first_row, .. } => {
+                Line::Row { base: (first_row + index - self.line_starts[seg_idx]) * self.geom.row_bytes() }
+            }
             Segment::Gap { start, end } => Line::Gap { start, end },
         })
     }

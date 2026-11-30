@@ -20,12 +20,7 @@ impl Perms {
         if b.len() != 4 {
             return None;
         }
-        Some(Perms {
-            read: b[0] == b'r',
-            write: b[1] == b'w',
-            exec: b[2] == b'x',
-            shared: b[3] == b's',
-        })
+        Some(Perms { read: b[0] == b'r', write: b[1] == b'w', exec: b[2] == b'x', shared: b[3] == b's' })
     }
 
     pub fn is_none(&self) -> bool {

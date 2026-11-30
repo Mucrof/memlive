@@ -87,9 +87,7 @@ pub fn parse_smaps(text: &str) -> Vec<VmaUsage> {
         }
         let Some((key, value)) = line.split_once(':') else { continue };
         let Some(cur) = out.last_mut() else { continue };
-        let kb = || -> u64 {
-            value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024
-        };
+        let kb = || -> u64 { value.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024 };
         match key.trim() {
             "Rss" => cur.rss = kb(),
             "Pss" => cur.pss = kb(),

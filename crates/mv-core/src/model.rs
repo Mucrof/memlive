@@ -53,10 +53,7 @@ impl Model {
                 false
             }
             Body::ThreadStart { tid, name } => {
-                self.threads.insert(
-                    *tid,
-                    ThreadInfo { tid: *tid, name: name.clone(), first_seen_ns: event.ts_ns },
-                );
+                self.threads.insert(*tid, ThreadInfo { tid: *tid, name: name.clone(), first_seen_ns: event.ts_ns });
                 true
             }
             Body::ThreadExit { tid } => {
@@ -122,12 +119,7 @@ impl Model {
     pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &Vma> {
         // Mappings never overlap each other, so at most one mapping that
         // starts before `start` can reach into the range: the last one.
-        let before = self
-            .vmas
-            .range(..start)
-            .next_back()
-            .map(|(_, v)| v)
-            .filter(|v| v.end > start);
+        let before = self.vmas.range(..start).next_back().map(|(_, v)| v).filter(|v| v.end > start);
         let inside = self.vmas.range(start..end.max(start)).map(|(_, v)| v);
         before.into_iter().chain(inside)
     }

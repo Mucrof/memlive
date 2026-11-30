@@ -71,14 +71,25 @@ pub enum Body {
     Map(Vma),
     /// `[start, start + len)` is no longer mapped. Partially covered mappings
     /// are split, exactly as `munmap` does.
-    Unmap { start: u64, len: u64 },
+    Unmap {
+        start: u64,
+        len: u64,
+    },
     /// A complete smaps sample. It replaces the previous sample; mappings
     /// that changed since are simply missing until the next one.
     Usage(Vec<VmaUsage>),
     Counters(Counters),
-    ThreadStart { tid: u32, name: Arc<str> },
-    ThreadExit { tid: u32 },
-    ThreadRename { tid: u32, name: Arc<str> },
+    ThreadStart {
+        tid: u32,
+        name: Arc<str>,
+    },
+    ThreadExit {
+        tid: u32,
+    },
+    ThreadRename {
+        tid: u32,
+        name: Arc<str>,
+    },
     /// The target is gone. The model keeps its last state for inspection.
     Exit(ExitInfo),
 }

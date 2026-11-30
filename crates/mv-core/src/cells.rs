@@ -86,16 +86,8 @@ mod tests {
 
     fn add(model: &mut Model, start: u64, end: u64, perms: &str) {
         let perms = Perms::parse(perms).unwrap();
-        let vma = Vma {
-            start,
-            end,
-            perms,
-            offset: 0,
-            dev: (0, 0),
-            inode: 0,
-            name: None,
-            kind: classify(perms, 0, None),
-        };
+        let vma =
+            Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) };
         model.apply(Event::new(0, Source::ProcPoll, Body::Map(vma)));
     }
 

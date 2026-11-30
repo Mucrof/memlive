@@ -120,12 +120,28 @@ pub fn run(pid: Option<u32>) -> Report {
     report.sections.push((
         "Kernel features".into(),
         vec![
-            check("BTF (/sys/kernel/btf/vmlinux)", yes_no(Path::new("/sys/kernel/btf/vmlinux").exists()), "eBPF type information"),
+            check(
+                "BTF (/sys/kernel/btf/vmlinux)",
+                yes_no(Path::new("/sys/kernel/btf/vmlinux").exists()),
+                "eBPF type information",
+            ),
             check("uprobes", by_config("UPROBES"), "malloc tracing on attach"),
-            check("PAGEMAP_SCAN ioctl", by_version(at_least(6, 7)), "fast page residency scans; judged by kernel version"),
-            check("PROCMAP_QUERY ioctl", by_version(at_least(6, 11)), "VMA lookups and build-IDs; judged by kernel version"),
+            check(
+                "PAGEMAP_SCAN ioctl",
+                by_version(at_least(6, 7)),
+                "fast page residency scans; judged by kernel version",
+            ),
+            check(
+                "PROCMAP_QUERY ioctl",
+                by_version(at_least(6, 11)),
+                "VMA lookups and build-IDs; judged by kernel version",
+            ),
             check("soft-dirty bits", by_config("MEM_SOFT_DIRTY"), "write-heat overlay"),
-            check("idle page tracking", yes_no(Path::new("/sys/kernel/mm/page_idle").exists()), "access-heat overlay (root)"),
+            check(
+                "idle page tracking",
+                yes_no(Path::new("/sys/kernel/mm/page_idle").exists()),
+                "access-heat overlay (root)",
+            ),
             check("DAMON", yes_no(Path::new("/sys/kernel/mm/damon").exists()), "alternative access-heat engine"),
         ],
     ));

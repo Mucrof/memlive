@@ -74,9 +74,7 @@ pub fn diff_threads(old: &BTreeMap<u32, Arc<str>>, new: &BTreeMap<u32, Arc<str>>
     for (tid, name) in new {
         match old.get(tid) {
             None => out.push(Body::ThreadStart { tid: *tid, name: name.clone() }),
-            Some(old_name) if old_name != name => {
-                out.push(Body::ThreadRename { tid: *tid, name: name.clone() })
-            }
+            Some(old_name) if old_name != name => out.push(Body::ThreadRename { tid: *tid, name: name.clone() }),
             Some(_) => {}
         }
     }
@@ -86,9 +84,9 @@ pub fn diff_threads(old: &BTreeMap<u32, Arc<str>>, new: &BTreeMap<u32, Arc<str>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{Event, Source};
     use crate::model::Model;
     use crate::vma::{Perms, VmaKind};
-    use crate::event::{Event, Source};
 
     fn vma(start: u64, end: u64, perms: &str) -> Vma {
         let perms = Perms::parse(perms).unwrap();
