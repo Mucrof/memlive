@@ -320,10 +320,14 @@ fn wake_reader() {
     unsafe { libc::syscall(libc::SYS_futex, wake.as_ptr(), libc::FUTEX_WAKE, 1) };
 }
 
+/// Sleeps through the system call itself: glibc's nanosleep is a
+/// cancellation point, and a thread cancelled while it waits for room would
+/// die inside malloc or free, with the block leaked or recorded as freed
+/// and not freed.
 fn sleep_us(us: u64) {
     let ts = libc::timespec { tv_sec: 0, tv_nsec: (us * 1000) as libc::c_long };
     // SAFETY: valid timespec; an early wake-up (signal) is harmless.
-    unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+    unsafe { libc::syscall(libc::SYS_nanosleep, &ts, core::ptr::null_mut::<libc::timespec>()) };
 }
 
 /// Before a fork: remembers when, for the child's first record.
@@ -545,17 +549,33 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
 /// Writes into the shared fallback ring. `wait_for_lock` is false for calls
 /// from a signal handler, which must not wait for a lock that the
 /// interrupted code may hold.
+///
+/// The lock holds the id of the thread that has it. Processes that follow
+/// forks share the rings, so its holder can die with it held: when another
+/// thread executes a program (which ends every other thread of the
+/// process), or when a child is killed. A thread that has waited a while
+/// checks whether the holder still exists, and takes the lock over if not.
 unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
     let lock = &header().fallback_lock;
     let slots = SLOTS.load(Ordering::Relaxed);
+    let me = rec.h.tid.max(1);
     let mut spins = 0u32;
-    while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    while let Err(holder) = lock.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed) {
         if !wait_for_lock {
             ring_header(slots).lost.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
-        spins += 1;
+        spins = spins.wrapping_add(1);
         if spins > 100 {
+            if spins.is_multiple_of(1024)
+                && holder != 0
+                && holder != me
+                && libc::syscall(libc::SYS_tkill, holder as libc::c_long, 0) == -1
+                && *libc::__errno_location() == libc::ESRCH
+                && lock.compare_exchange(holder, me, Ordering::Acquire, Ordering::Relaxed).is_ok()
+            {
+                break;
+            }
             libc::sched_yield();
         } else {
             core::hint::spin_loop();
