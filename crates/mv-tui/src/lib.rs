@@ -12,6 +12,7 @@ pub mod legend;
 pub mod paint;
 pub mod palette;
 pub mod sessions;
+pub mod timeview;
 pub mod ui;
 
 use std::sync::mpsc::Receiver;

@@ -292,19 +292,27 @@ fn draw(app: &mut App, truecolor: bool) -> Drawn {
 
 /// The snapshot of one view in both color depths.
 fn snapshot(app: &mut App) -> String {
+    snapshot_rows(app, 0..usize::MAX)
+}
+
+/// The snapshot of some rows of one view, with the styles they use.
+fn snapshot_rows(app: &mut App, keep: std::ops::Range<usize>) -> String {
     let Drawn { rows, runs: deep, names: deep_names } = draw(app, true);
     let Drawn { rows: rows_256, runs: shallow, names: shallow_names } = draw(app, false);
     assert_eq!(rows, rows_256, "the same text in both color depths");
+    let used = |runs: &[Vec<(String, usize)>], n: &String| {
+        runs.iter().enumerate().any(|(y, line)| keep.contains(&y) && line.iter().any(|(m, _)| m == n))
+    };
     let mut out = String::from("styles, 24-bit:\n");
-    for (n, s) in &deep_names {
+    for (n, s) in deep_names.iter().filter(|(n, _)| used(&deep, n)) {
         out.push_str(&format!("  {n} {s}\n"));
     }
     out.push_str("styles, 256 colors:\n");
-    for (n, s) in &shallow_names {
+    for (n, s) in shallow_names.iter().filter(|(n, _)| used(&shallow, n)) {
         out.push_str(&format!("  {n} {s}\n"));
     }
     let runs = |line: &[(String, usize)]| line.iter().map(|(n, c)| format!("{n}×{c}")).collect::<Vec<_>>().join(" ");
-    for (y, row) in rows.iter().enumerate() {
+    for (y, row) in rows.iter().enumerate().filter(|(y, _)| keep.contains(y)) {
         out.push_str(&format!("{y:02}|{row}\n"));
         out.push_str(&format!("  24  {}\n", runs(&deep[y])));
         out.push_str(&format!("  256 {}\n", runs(&shallow[y])));
@@ -452,4 +460,25 @@ fn a_selection_is_marked_beside_its_rows_and_at_its_ends() {
     insta::assert_snapshot!("selection", snapshot(&mut app));
     app.handle_key(KeyEvent::from(KeyCode::Esc));
     assert_eq!(app.selected_range(), None, "Esc ends a selection");
+}
+
+/// A program in a steady state after the first 30 seconds, marking the end
+/// of each of its phases four times a second for 25 seconds, and a mark of
+/// the user's among them.
+fn with_marks(app: &mut App) {
+    let mut events: Vec<Event> = (0..100u64)
+        .map(|k| at(31 * S + k * S / 4, Source::Agent, Body::Mark { label: format!("phase {k} done").into() }))
+        .collect();
+    events.push(at(43 * S + S / 8, Source::Launcher, Body::Mark { label: "mark 1".into() }));
+    events.push(at(56 * S, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, ..Default::default() })));
+    events.sort_by_key(|e| e.ts_ns);
+    app.ingest(Message::Events(events));
+}
+
+#[test]
+fn the_programs_marks_stay_quiet_on_the_timeline_panel() {
+    let mut app = process();
+    with_marks(&mut app);
+    // The panel: its title, three curves, the marks, its bottom line.
+    insta::assert_snapshot!("timeline_panel_marks", snapshot_rows(&mut app, 37..43));
 }

@@ -17,7 +17,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
-use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
+use crate::history::{Mark, Mode, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 
@@ -667,11 +667,17 @@ impl App {
                 (timeline.start, timeline.end) = (Some(first), last);
             }
             let mut taken = Vec::new();
-            if let Err(e) = player.for_each_keyframe(512, |t, m| taken.push((t, m.counters().rss, Sample::of(m, t)))) {
+            if let Err(e) = player.for_each_keyframe(512, |t, m| {
+                let heap = m.heap().since_ns.map(|_| m.heap().total().live_bytes);
+                taken.push((t, m.counters().rss, heap, Sample::of(m, t)))
+            }) {
                 self.set_status(format!("reading the recording: {e:#}"));
             }
-            for (t, rss, sample) in taken {
-                timeline.samples.push((t, rss));
+            for (t, rss, heap, sample) in taken {
+                timeline.rss_at(t, rss);
+                if let Some(bytes) = heap {
+                    timeline.heap_at(t, bytes);
+                }
                 timeline.add(sample);
             }
             self.set_status("a recording of snapshots: , and . step from one snapshot to the next");
@@ -680,9 +686,10 @@ impl App {
             // time: another player reads them meanwhile.
             let (tx, rx) = std::sync::mpsc::channel();
             let player = Player::new(reader);
+            let start = timeline.start.unwrap_or(0);
             let spawned = std::thread::Builder::new()
                 .name("mv-samples".into())
-                .spawn(move || crate::history::sample_recording(player, tx));
+                .spawn(move || crate::history::sample_recording(player, start, tx));
             if spawned.is_ok() {
                 self.samples = Some(rx);
             }
@@ -749,6 +756,10 @@ impl App {
                 for e in events {
                     self.timeline.observe(&e);
                     self.live.apply_ref(&e);
+                    let heap = self.live.heap();
+                    if heap.since_ns.is_some() {
+                        self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
+                    }
                     if e.ts_ns >= self.timeline.next_sample_ns {
                         self.timeline.add(Sample::of(&self.live, e.ts_ns));
                     }
@@ -951,7 +962,9 @@ impl App {
     }
 
     fn set_mark(&mut self) {
-        let n = self.timeline.marks.len() + 1;
+        // Numbered among the user's own marks: the program's (MV_MARK) can
+        // be many.
+        let n = self.timeline.own_marks() + 1;
         let label: Arc<str> = format!("mark {n}").into();
         if self.following()
             && let Some(tx) = &self.marks_tx
@@ -967,7 +980,7 @@ impl App {
             }
         } else {
             let t = self.playhead();
-            self.timeline.marks.push((t, label.clone()));
+            self.timeline.marks.push(Mark { t, label: label.clone(), own: true });
             self.set_status(format!("{label} set at +{:.1}s (kept for this session only)", self.timeline.rel(t)));
         }
     }

@@ -25,6 +25,7 @@ use crate::history::Mode;
 use crate::legend;
 use crate::paint::{FillOf, Look, Painter, Seen};
 use crate::palette::{Hue, kind_rgb, to_color};
+use crate::timeview;
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -44,7 +45,7 @@ const TALL_TIMELINE_FROM: u16 = 40;
 /// The cursor is bright red in every view. The kind, permission and page-state
 /// palettes avoid saturated red so that it stands out; in the per-object
 /// mode, whose hues come from hashes, the white brackets still tell it apart.
-const CURSOR_RGB: (u8, u8, u8) = (255, 30, 30);
+pub(crate) const CURSOR_RGB: (u8, u8, u8) = (255, 30, 30);
 
 fn cursor_style(truecolor: bool) -> Style {
     Style::new().fg(Color::White).bg(to_color(CURSOR_RGB, truecolor)).bold()
@@ -54,7 +55,7 @@ pub(crate) fn dim() -> Style {
     Style::new().fg(Color::Indexed(244))
 }
 
-fn faint() -> Style {
+pub(crate) fn faint() -> Style {
     Style::new().fg(Color::Indexed(238))
 }
 
@@ -99,7 +100,7 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     app.update_rates();
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
-    draw_timeline(f, timeline, app);
+    timeview::draw_panel(f, timeline, app);
     draw_status(f, status, app);
 }
 
@@ -318,7 +319,7 @@ fn keep_bg(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     put(buf, x, y, symbol, style.bg(bg));
 }
 
-fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buf.cell_mut((x, y)) {
         cell.set_symbol(symbol).set_style(style);
     }
@@ -1427,7 +1428,7 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// 1234567 as "1.2M", for rates.
-fn format_count(v: f64) -> String {
+pub(crate) fn format_count(v: f64) -> String {
     match v {
         v if v >= 1e6 => format!("{:.1}M", v / 1e6),
         v if v >= 1e3 => format!("{:.1}k", v / 1e3),
@@ -2113,7 +2114,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("<  >", "one second back / forward"),
         key("(  )", "playback speed ÷2 / ×2"),
         key("^  $", "start of the recording / end (back to live)"),
-        key("m  '", "set a mark / jump to the next mark"),
+        key("m  '", "set a mark / jump to the next mark (yours, the program's, or an exec)"),
         key("w", "watch the cell under the cursor: playback stops when it changes"),
         key("", "the rewind buffer takes half the free space where it is kept, 1 GiB at most; once full,"),
         key("", "it keeps the latest part (the timeline title says from when)"),
@@ -2164,7 +2165,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
 // ----- timeline ----------------------------------------------------------
 
 /// "▶ ×2 +12.3s" and friends: where the view stands in time.
-fn time_state(app: &App) -> String {
+pub(crate) fn time_state(app: &App) -> String {
     let at = app.timeline.rel(app.playhead());
     // How far the view is behind the present. The present keeps moving while
     // the view is paused, so this keeps growing, as it should.
@@ -2182,136 +2183,6 @@ fn time_state(app: &App) -> String {
         Mode::Frozen(_) => format!("❚❚ PAUSED −{behind:.1}s behind live"),
         Mode::Live => format!("● LIVE +{at:.1}s"),
     }
-}
-
-/// RSS over the whole session as a one-line chart, with the marks and the
-/// playhead underneath.
-fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
-    let tl = &app.timeline;
-    let rec = match &app.recording {
-        Some(r) => {
-            let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
-            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let what = if r.kept { format!("REC {name}") } else { "rewind buffer".to_string() };
-            // Once the buffer reached its size limit, it keeps the latest
-            // part: say how far back it goes.
-            let from = r.stats.kept_from_ns.load(std::sync::atomic::Ordering::Relaxed);
-            let back = if from == 0 { String::new() } else { format!(" from +{:.1}s", tl.rel(from)) };
-            format!(" · {what} {}{back}", format_size_short(bytes))
-        }
-        None if app.replay => {
-            app.player.as_ref().map(|p| format!(" · event {}/{}", p.position(), p.total_events())).unwrap_or_default()
-        }
-        None => " · no recording (rewind off)".to_string(),
-    };
-    let watch =
-        app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
-    let title = format!(
-        " timeline · {} · session {:.1}s{rec}{watch} · space ,. <> () ^$ m ' w ",
-        time_state(app),
-        tl.rel(app.present())
-    );
-    let (Some(start), w) = (tl.start, area.width.saturating_sub(2) as u64) else {
-        f.render_widget(Block::bordered().title(title).border_style(faint()), area);
-        return;
-    };
-    // The timeline always reaches the present, also while the view is
-    // paused in the past: what was recorded since then piles up, dimmed, to
-    // the right of the playhead.
-    let end = app.present();
-    let span = end.saturating_sub(start).max(1);
-    let x_of = |t: u64| ((t.saturating_sub(start) as u128 * w.saturating_sub(1) as u128) / span as u128) as u64;
-    let last_x = x_of(end) as usize;
-    // Highest value in each column. Samples come when something changed,
-    // so a column without one carries the previous value on.
-    let columns = |samples: &[(u64, u64)]| -> Vec<f64> {
-        let mut cols: Vec<Option<u64>> = vec![None; w as usize];
-        for &(t, v) in samples.iter().filter(|(t, _)| *t <= end) {
-            let x = x_of(t) as usize;
-            cols[x] = Some(cols[x].map_or(v, |c| c.max(v)));
-        }
-        let mut carried = 0;
-        cols.iter()
-            .enumerate()
-            .map(|(x, c)| {
-                if let Some(v) = c {
-                    carried = *v;
-                }
-                if x <= last_x { carried as f64 } else { 0.0 }
-            })
-            .collect()
-    };
-    // What fits under the title: RSS, then the heap if allocations are
-    // traced, then the rate of events, each in a color of its own.
-    let rows = area.height.saturating_sub(3) as usize;
-    let mut curves: Vec<(&str, Color, Vec<f64>, String)> = Vec::new();
-    let rss = columns(&tl.samples);
-    let peak = rss.iter().copied().fold(0.0, f64::max);
-    curves.push(("RSS", Color::Cyan, rss, format!("peak {}", format_size_short(peak as u64))));
-    if !tl.heap.is_empty() && curves.len() < rows {
-        let heap = columns(&tl.heap);
-        let peak = heap.iter().copied().fold(0.0, f64::max);
-        curves.push(("heap", Color::Green, heap, format!("peak {}", format_size_short(peak as u64))));
-    }
-    if curves.len() < rows {
-        let mut rates = tl.event_rates(start, end, (last_x + 1).min(w as usize));
-        rates.resize(w as usize, 0.0);
-        let peak = rates.iter().copied().fold(0.0, f64::max);
-        curves.push(("events", Color::Magenta, rates, format!("peak {}/s", format_count(peak))));
-    }
-    let legend: Vec<Span> = curves
-        .iter()
-        .enumerate()
-        .flat_map(|(i, (name, color, _, peak))| {
-            [
-                Span::styled(if i == 0 { " " } else { " · " }, faint()),
-                Span::styled(format!("{name} "), dim()),
-                Span::styled("▇", Style::new().fg(*color)),
-                Span::styled(format!(" {peak}"), dim()),
-            ]
-        })
-        .chain([Span::raw(" ")])
-        .collect();
-    let block = Block::bordered().title(title).title_bottom(Line::from(legend)).border_style(faint());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    if w < 2 || inner.height < 2 {
-        return;
-    }
-    const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-    let buf = f.buffer_mut();
-    let playhead = x_of(app.playhead().clamp(start, end));
-    for (row, (_, color, values, _)) in curves.iter().enumerate() {
-        let peak = values.iter().copied().fold(0.0, f64::max).max(1e-9);
-        for (x, &v) in values.iter().enumerate() {
-            let level = if v <= 0.0 { 0 } else { ((v / peak * 8.0).ceil() as usize).clamp(1, 8) };
-            let style = if (x as u64) <= playhead { Style::new().fg(*color) } else { faint() };
-            put(buf, inner.x + x as u16, inner.y + row as u16, LEVELS[level], style);
-        }
-    }
-    // Marks and epochs on the last line, named where the name fits before
-    // the next one; the playhead is drawn last, so that nothing covers it.
-    let marks_y = inner.y + inner.height - 1;
-    let mut points: Vec<(u64, &str, Style, &str)> = tl
-        .marks
-        .iter()
-        .filter(|(t, _)| *t <= end)
-        .map(|(t, label)| (x_of(*t), "◆", Style::new().fg(Color::Yellow), &**label))
-        .chain(tl.execs.iter().filter(|(t, _)| *t <= end).map(|(t, name)| {
-            // An exec starts a new epoch: the program before it is gone.
-            (x_of(*t), "▼", Style::new().fg(Color::White).bold(), &**name)
-        }))
-        .collect();
-    points.sort_by_key(|p| p.0);
-    for (i, &(x, symbol, style, label)) in points.iter().enumerate() {
-        put(buf, inner.x + x as u16, marks_y, symbol, style);
-        let room = points.get(i + 1).map_or(w, |next| next.0).saturating_sub(x + 2) as usize;
-        if room >= 3 {
-            let text = clip(label, room.min(24));
-            buf.set_string(inner.x + x as u16 + 2, marks_y, text, style.remove_modifier(Modifier::BOLD));
-        }
-    }
-    put(buf, inner.x + playhead as u16, marks_y, "▲", Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold());
 }
 
 // ----- status line ---------------------------------------------------------

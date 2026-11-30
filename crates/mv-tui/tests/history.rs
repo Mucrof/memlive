@@ -56,7 +56,8 @@ fn replay_starts_at_the_end_and_moves_through_time() {
     record(&path, &session());
     let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
     assert_eq!(app.view().vma_count(), 9, "final state: ten mapped, one unmapped");
-    assert_eq!(app.timeline.samples.len(), 10, "the timeline is built from the whole file");
+    let rss_read = app.timeline.rss.iter().filter(|e| !e.is_empty()).count();
+    assert_eq!(rss_read, 10, "the timeline is built from the whole file");
     app.handle_key(key('^'));
     assert_eq!(app.view().vma_count(), 0, "start of the recording");
     // The start is the first event (second 1). Four seconds of playback at
@@ -248,7 +249,7 @@ fn the_playhead_is_visible_while_following_the_present() {
     let width = panel.lines().next().unwrap().chars().count();
     let col = playhead_column(&panel).expect("the playhead is drawn");
     assert!(col + 3 >= width, "at the right end: column {col} of {width}\n{panel}");
-    assert!(panel.contains("RSS ▇ peak"), "{panel}");
+    assert!(panel.contains("peak RSS "), "{panel}");
     writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
 }

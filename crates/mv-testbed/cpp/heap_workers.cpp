@@ -29,7 +29,8 @@
 // that mviewer can attach after them; phase 1 frees them, which a tracer
 // that attached in between only sees as frees of unknown blocks.
 //
-// Each quiet point is also a mark on mviewer's timeline (include/mviewer.h).
+// Each quiet point is also a mark on mviewer's timeline (include/mviewer.h),
+// "phase <n> done".
 //
 // With MV_HEAP_LOOP=1 in the environment it never waits: phases follow each
 // other every half second forever, which makes a lively target to watch.
@@ -211,10 +212,10 @@ static void print_block(const void *p) {
 }
 
 static void report(int phase, const long *tids, const std::vector<Block> *kept) {
-    // Marks the quiet point on mviewer's timeline: the window between two
-    // marks holds one phase.
+    // Marks the quiet point on mviewer's timeline, named for what it is:
+    // the window between two marks holds one phase.
     char label[32];
-    snprintf(label, sizeof label, "quiet %d", phase);
+    snprintf(label, sizeof label, "phase %d done", phase);
     MV_MARK(label);
     if (getenv("MV_HEAP_BLOCKS") != nullptr) {
         for (int w = 0; w < WORKERS; w++) {
