@@ -321,6 +321,9 @@ const IDLE_SLEEP: Duration = Duration::from_millis(10);
 impl Reader {
     fn run(mut self, stop: &AtomicBool) {
         let mut batch = Vec::new();
+        // Events read but not sent yet: newer than a record still unread
+        // in some ring (see `horizon`).
+        let mut held: Vec<Event> = Vec::new();
         let mut last_report = Instant::now();
         loop {
             let stopping = stop.load(Ordering::Relaxed);
@@ -333,6 +336,14 @@ impl Reader {
             if stopping || last_report.elapsed() >= Duration::from_secs(1) {
                 last_report = Instant::now();
                 self.report(&mut batch);
+            }
+            held.append(&mut batch);
+            match self.horizon() {
+                Some(h) if !stopping => {
+                    let (now, later): (Vec<Event>, Vec<Event>) = held.drain(..).partition(|e| e.ts_ns < h);
+                    (batch, held) = (now, later);
+                }
+                _ => batch = std::mem::take(&mut held),
             }
             if !self.send(&mut batch) {
                 return;
@@ -391,6 +402,39 @@ impl Reader {
         }
         let fallback = self.shared.header().fallback_bytes as u64;
         records + self.drain_ring(self.shared.slots, fallback, batch, mv_core::MAX_BATCH)
+    }
+
+    /// The time of the oldest record that is still unread in some ring, or
+    /// `None` if every ring was read to its end.
+    ///
+    /// Each ring holds one thread's calls in their order, but the rings are
+    /// read in turns, a share of each per round, when there is more than
+    /// one batch can take. A thread whose ring filled up while the pipeline
+    /// was slow is then read behind the others, by as much as its ring
+    /// holds, which can be far longer than the sequencer's window: a block
+    /// another thread freed would be freed before its allocation arrived.
+    /// So events newer than the oldest unread record wait here until its
+    /// ring has been read up to them.
+    fn horizon(&self) -> Option<u64> {
+        let used = self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots);
+        let fallback = (self.shared.slots, self.shared.header().fallback_bytes as u64);
+        let rings = (0..used).map(|i| (i, self.shared.ring_bytes as u64)).chain(std::iter::once(fallback));
+        rings.filter_map(|(i, size)| self.next_record_ns(i, size)).min()
+    }
+
+    /// The time of the first unread record of ring `i`: its events are
+    /// stamped no earlier than that.
+    fn next_record_ns(&self, i: u32, size: u64) -> Option<u64> {
+        let r = self.shared.ring(i);
+        let tail = r.tail.load(Ordering::Relaxed);
+        if tail >= r.head.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut raw = [0u8; RECORD_HEADER_BYTES];
+        self.shared.read(i, size, tail, &mut raw);
+        // SAFETY: RecordHeader is plain integers; any bytes are valid.
+        let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+        [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min()
     }
 
     /// Gives a ring whose thread is gone back to the pool.

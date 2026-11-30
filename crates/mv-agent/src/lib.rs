@@ -335,7 +335,17 @@ struct Local {
 
 /// Copies `rec` into ring `index` (size `size`), waiting for room or
 /// dropping it according to the policy. Returns how long it waited.
-unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
+///
+/// A record that waited is stamped again when it is written. What it
+/// reports reaches other threads only when the call returns: a block
+/// allocated is handed on, a block freed is given out again, only after
+/// that (frees are recorded before the block is released). So the later
+/// time is as true as the earlier, and it keeps each ring in time order
+/// with the others: the reader cannot see a record that waits for room,
+/// and would otherwise send newer events of other threads before it. Only
+/// a reallocated block's release keeps its time, the call's entry: it
+/// happened inside the call, before the record could be written.
+unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
     let r = ring_header(index);
     let len = rec.h.len as u64;
     let size = size as u64;
@@ -369,7 +379,17 @@ unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
         }
         sleep_us(50);
     }
-    let waited = if waited_since != 0 { now() - waited_since } else { 0 };
+    let waited = if waited_since != 0 {
+        let t = now();
+        let realloc = rec.h.kind == kind::ALLOC as u8 && rec.h.func == func::REALLOC as u8;
+        rec.h.ts_ns = t;
+        if !realloc {
+            rec.h.entry_ns = t;
+        }
+        t - waited_since
+    } else {
+        0
+    };
     if waited != 0 {
         r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
     }
@@ -388,7 +408,7 @@ unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
 /// Writes into the shared fallback ring. `wait_for_lock` is false for calls
 /// from a signal handler, which must not wait for a lock that the
 /// interrupted code may hold.
-unsafe fn write_fallback(rec: &Local, wait_for_lock: bool) -> u64 {
+unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
     let lock = &header().fallback_lock;
     let slots = SLOTS.load(Ordering::Relaxed);
     let mut spins = 0u32;
@@ -553,7 +573,7 @@ unsafe fn record_nested(mut rec: Local) {
     rec.h.tid = libc::syscall(libc::SYS_gettid) as u32;
     rec.h.nframes = 0;
     rec.h.len = RECORD_HEADER_BYTES as u16;
-    write_fallback(&rec, false);
+    write_fallback(&mut rec, false);
 }
 
 fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
@@ -689,23 +709,25 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
         // The chunk header before the block holds its size; it must be read
         // before the block is released.
         let chunk = *(ptr as *const u64).sub(1);
+        // The free is recorded before the block is released: until then
+        // no other thread can be given its address, so the free is in its
+        // ring before that thread's allocation is in another.
         let Some(call) = begin(t) else {
             let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
             rec.h.entry_ns = now();
             rec.h.ts_ns = rec.h.entry_ns;
-            __libc_free(ptr);
             record_nested(rec);
+            __libc_free(ptr);
             return;
         };
         know_thread(t);
         let at = now();
-        __libc_free(ptr);
-        let after = if call.sample_start != 0 { now() } else { at };
         let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
         rec.h.entry_ns = at;
         rec.h.ts_ns = at;
         rec.h.len = RECORD_HEADER_BYTES as u16;
-        call.finish(&mut rec, at, after, 1);
+        call.finish(&mut rec, at, at, 1);
+        __libc_free(ptr);
     })
 }
 
