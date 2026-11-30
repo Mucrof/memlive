@@ -10,18 +10,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mv_core::reconcile::Reconciler;
-use mv_core::sequencer::Sequencer;
-use mv_core::{Body, Event, Message, Model, Source};
-use mv_proc::clock::monotonic_ns;
-use mv_proc::target::{MapsRead, read_maps};
-use mv_trace::{TraceConfig, Tracer};
+mod common;
 
-fn snapshot(pid: u32) -> Event {
-    let started = monotonic_ns();
-    let MapsRead::Live(vmas) = read_maps(pid).expect("reading maps") else { panic!("target gone") };
-    Event::new(monotonic_ns(), Source::ProcPoll, Body::VmaSync { vmas, started_ns: started })
-}
+use common::{Pipeline, snapshot};
+use mv_core::{Message, Model};
+use mv_proc::target::{MapsRead, read_maps};
+use mv_trace::{AllocMode, TraceConfig, Tracer};
 
 /// Which permissions each mapped page has, as sorted (start, end, perms)
 /// runs with adjacent equal runs merged: the substance of an address space,
@@ -45,7 +39,7 @@ fn coverage<'a>(vmas: impl Iterator<Item = &'a mv_core::Vma>) -> Vec<(u64, u64, 
 
 #[test]
 fn a_traced_model_does_not_drift_under_an_mmap_storm() {
-    if unsafe { libc::geteuid() } != 0 {
+    if !common::is_root() {
         eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
         return;
     }
@@ -56,28 +50,15 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         .expect("starting the testbed");
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
-    let tracer = Tracer::start(pid, TraceConfig::default(), tx).expect("starting eBPF tracing");
+    // Only the address space is checked here, not allocation tracing.
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx).expect("starting eBPF tracing");
     assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
 
     // The same pipeline as mviewer: sequencer, then reconciler, then model.
-    let mut seq = Sequencer::new(mv_core::sequencer::DEFAULT_WINDOW_NS);
-    let mut rec = Reconciler::default();
-    let mut model = Model::default();
-    let mut history: Vec<Event> = Vec::new();
-    let mut feed = |events: Vec<Event>, flush: bool, model: &mut Model| {
-        let mut released: Vec<Event> = events.into_iter().filter_map(|e| seq.push(e)).collect();
-        if flush {
-            seq.flush(&mut released);
-        } else {
-            seq.release(monotonic_ns(), &mut released);
-        }
-        let mut out = Vec::new();
-        released.into_iter().for_each(|e| rec.pass(e, &mut out));
-        history.extend(out.iter().filter(|e| e.body.changes_vmas() || matches!(e.body, Body::Synced { .. })).cloned());
-        out.into_iter().for_each(|e| model.apply(e));
-    };
+    let mut p = Pipeline::new();
     // The starting point: one snapshot, then only events.
-    feed(vec![snapshot(pid)], false, &mut model);
+    p.feed(vec![snapshot(pid)], false);
 
     let (quiet_tx, quiet_rx) = mpsc::channel();
     let stdout = child.stdout.take().unwrap();
@@ -89,31 +70,28 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(120);
-    let mut events = 0usize;
     let mut quiet = false;
     loop {
         assert!(Instant::now() < deadline, "the testbed never went quiet");
         quiet = quiet || quiet_rx.try_recv().is_ok();
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Message::Events(batch)) => {
-                events += batch.len();
-                feed(batch, false, &mut model);
-            }
+            Ok(Message::Events(batch)) => p.feed(batch, false),
             Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
             // Quiet, and nothing more for a while: every record has been
             // read from the ring and processed. (Processing can lag far
             // behind the storm in a debug build.)
             Err(_) if quiet => break,
-            Err(_) => feed(Vec::new(), false, &mut model),
+            Err(_) => p.feed(Vec::new(), false),
         }
     }
     let stats = tracer.stats();
     let lost = stats.lost.load(std::sync::atomic::Ordering::Relaxed);
     // Release what the sequencer still holds, then look at the model.
-    feed(Vec::new(), true, &mut model);
-    let before = coverage(model.vmas());
+    p.feed(Vec::new(), true);
+    let before = coverage(p.model.vmas());
     // Now compare with reality.
-    feed(vec![snapshot(pid)], true, &mut model);
+    p.feed(vec![snapshot(pid)], true);
+    let (model, history, events) = (&p.model, &p.history, p.events);
     let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!() };
     let _ = child.kill();
     let _ = child.wait();
@@ -134,6 +112,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         // Replay and find the event after which `s` stopped being mapped
         // although /proc says it is.
         let mut replay = Model::default();
+        let _: &Model = model;
         let mut prev: Option<String> = None;
         for (i, ev) in history.iter().enumerate() {
             replay.apply(ev.clone());

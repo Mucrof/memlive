@@ -1,0 +1,26 @@
+//! Compiles the C++ testbed programs with the system's g++, with frame
+//! pointers and without tail calls, so that their stacks can be walked.
+//! Without g++ the C++ tests are skipped.
+
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    println!("cargo::rerun-if-changed=cpp");
+    println!("cargo::rustc-check-cfg=cfg(heap_workers)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("heap-workers");
+    let status = Command::new("g++")
+        .args(["-O2", "-g", "-std=c++17", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
+        .arg("cpp/heap_workers.cpp")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            println!("cargo::rustc-env=MV_HEAP_WORKERS={}", out.display());
+            println!("cargo::rustc-cfg=heap_workers");
+        }
+        _ => println!("cargo::warning=g++ not available: the C++ heap tests will be skipped"),
+    }
+}
