@@ -30,7 +30,10 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   glibc's heap. Sites, threads and arenas get tabs and statistics (bloat,
   fragmentation), and diffs between two moments.
 - **Contents**: a hex view (`x`) with pointer following, who points at a
-  block (`p`), and a conservative leak scan (`R`).
+  block (`p`), and a conservative leak scan (`R`). Contents are never
+  recorded unless asked for: `X` keeps those of a range in the recording at
+  a new mark, copied while the program's threads stand still, and the hex
+  view shows them when the session is paused or replayed.
 - **Child processes** (`-f`): each child the program forks or spawns gets a
   session of its own; `P` switches between them. A child of a program
   started with `mviewer run`, or of one attached as root, is traced from
