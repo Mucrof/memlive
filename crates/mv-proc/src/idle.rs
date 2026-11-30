@@ -24,10 +24,19 @@
 //! - Pages that another process maps too (shared libraries, shared memory,
 //!   memory shared with a child since fork): its accesses would count as
 //!   well, and every mark would walk all its mappings.
-//! - A page whose frame changed between two rounds: it moved (migration,
-//!   compaction) or was released and faulted in again, which this cannot
-//!   tell apart. A page that came into RAM since the round before, on the
-//!   other hand, was used: that is how pages come in.
+//! - A frame that reads as not idle while the kernel has it off its LRU
+//!   lists: it was being migrated at that moment, or freed after a
+//!   migration, and reads as not idle without having been used. Such a
+//!   frame is read once more; if it still reads as not idle and is still
+//!   off the lists, its page is left out of the round.
+//!
+//! A page whose frame changed between two rounds is told about through its
+//! new frame. Either the kernel moved it (migration, compaction), which
+//! carries the idle flag over to the new frame and keeps the page's
+//! accessed bit, or it was released and faulted in again, or swapped out
+//! and in, which is a use and gives a frame that is not idle. A page that
+//! came into RAM since the round before was used too: that is how pages
+//! come in.
 //!
 //! Everything needs root: the bitmap is root's, and pagemap shows frame
 //! numbers only to CAP_SYS_ADMIN.
@@ -258,6 +267,7 @@ impl IdlePages {
     fn judge(&mut self, now: &[Page], round: &mut Round) -> io::Result<()> {
         // Each page now, with what the last round knew of it.
         let mut asks = Vec::new(); // (index in now, frame to read)
+        let mut moved = Vec::new(); // index in now of a watched page whose frame changed
         let mut verdicts: Vec<(u64, bool)> = Vec::new(); // (page, used)
         let mut before = self.pages.iter().peekable();
         for (i, p) in now.iter().enumerate() {
@@ -266,9 +276,8 @@ impl IdlePages {
                 Some(b) if b.addr == p.addr => {
                     if let Some(t) = b.track
                         && p.pfn != 0
-                        && b.pfn == p.pfn
                     {
-                        asks.push((i, t));
+                        if b.pfn == p.pfn { asks.push((i, t)) } else { moved.push(i) }
                     }
                 }
                 // In RAM now, not at the last round, which looked here.
@@ -276,13 +285,24 @@ impl IdlePages {
                 _ => {}
             }
         }
+        // A watched page that moved is told about by its new frame (see the
+        // module's notes), unless that is the tail of a huge page, which
+        // the bitmap cannot tell about.
+        for i in moved {
+            let mut flags = [0u64];
+            if self.frames.page_flags(now[i].pfn, &mut flags)? == 1 && flags[0] & KPF_COMPOUND_TAIL == 0 {
+                asks.push((i, now[i].pfn));
+            }
+        }
         let mut frames: Vec<u64> = asks.iter().map(|a| a.1).collect();
         frames.sort_unstable();
         frames.dedup();
         let idle = self.read_idle(&frames)?;
+        let used = self.confirm(&frames, &idle)?;
         for (i, t) in asks {
-            let still_idle = idle[frames.binary_search(&t).expect("asked for")];
-            verdicts.push((now[i].addr, !still_idle));
+            if let Some(used) = used[frames.binary_search(&t).expect("asked for")] {
+                verdicts.push((now[i].addr, used));
+            }
         }
         verdicts.sort_unstable();
         for (addr, used) in verdicts {
@@ -292,6 +312,45 @@ impl IdlePages {
             }
         }
         Ok(())
+    }
+
+    /// Whether each of `frames` (sorted, without repeats), read as `idle`,
+    /// was used since it was marked, or `None` if that cannot be told. A
+    /// frame reads as not idle when its page was used, but also when the
+    /// kernel has it off its LRU lists at that moment: being migrated, or
+    /// freed after a migration. So a frame that is not idle is read once
+    /// more, which tells the truth if it is back on the lists (a use the
+    /// first read found stays found: that read cleared the idle flag). If
+    /// it is still not idle, `/proc/kpageflags` says whether it is on the
+    /// lists, where not idle means used; off them, it cannot be told.
+    fn confirm(&mut self, frames: &[u64], idle: &[bool]) -> io::Result<Vec<Option<bool>>> {
+        let mut used: Vec<Option<bool>> = idle.iter().map(|&i| i.then_some(false)).collect();
+        let doubtful: Vec<usize> = (0..frames.len()).filter(|&k| !idle[k]).collect();
+        let again = self.read_idle(&doubtful.iter().map(|&k| frames[k]).collect::<Vec<_>>())?;
+        let mut still: Vec<usize> = Vec::new();
+        for (&k, idle_now) in doubtful.iter().zip(again) {
+            if idle_now {
+                used[k] = Some(false);
+            } else {
+                still.push(k);
+            }
+        }
+        // Their flags, read for runs of consecutive frames at once: a page
+        // read in a tight loop is not idle at every round.
+        let mut i = 0;
+        while i < still.len() {
+            let mut j = i + 1;
+            while j < still.len() && frames[still[j]] == frames[still[j - 1]] + 1 {
+                j += 1;
+            }
+            let mut flags = vec![0u64; j - i];
+            let got = self.frames.page_flags(frames[still[i]], &mut flags)?;
+            for (n, &k) in still[i..j].iter().enumerate() {
+                used[k] = (n < got && flags[n] & KPF_LRU != 0).then_some(true);
+            }
+            i = j;
+        }
+        Ok(used)
     }
 
     /// Marks the frames of the pages in RAM now idle, and keeps those that
@@ -579,6 +638,9 @@ mod tests {
         /// Frames used all the time, even between a mark and the read
         /// right after it.
         hot: HashSet<u64>,
+        /// Frames off the LRU lists for the next read only (being
+        /// migrated, say): they read as not idle, once.
+        isolated_once: HashSet<u64>,
     }
 
     impl Machine {
@@ -589,6 +651,20 @@ mod tests {
         fn touch(&mut self, addr: u64) {
             let f = self.folio(self.tables[&(addr / PAGE_SIZE)].0);
             self.accessed.insert(f);
+        }
+
+        /// The kernel moves the page at `addr` to frame `to`: the idle
+        /// flag goes with it, and so does the page's accessed bit.
+        fn migrate(&mut self, addr: u64, to: u64) {
+            let page = addr / PAGE_SIZE;
+            let (from, alone) = self.tables[&page];
+            self.tables.insert(page, (to, alone));
+            if self.idle.remove(&from) {
+                self.idle.insert(to);
+            }
+            if self.accessed.remove(&from) {
+                self.accessed.insert(to);
+            }
         }
     }
 
@@ -612,8 +688,9 @@ mod tests {
                 *o = 0;
                 for bit in 0..64 {
                     let pfn = (word + i as u64) * 64 + bit;
-                    // Tail frames read as not idle, as in the kernel.
-                    if m.heads.contains_key(&pfn) || m.untracked.contains(&pfn) {
+                    // Tail frames read as not idle, as in the kernel, and
+                    // so do frames off the LRU lists.
+                    if m.heads.contains_key(&pfn) || m.untracked.contains(&pfn) || m.isolated_once.remove(&pfn) {
                         continue;
                     }
                     if m.accessed.remove(&pfn) || m.hot.contains(&pfn) {
@@ -695,15 +772,15 @@ mod tests {
             let mut m = machine.lock().unwrap();
             m.touch(page(2));
             m.touch(page(18)); // a tail: the whole huge page was used
-            // Page 5 is released and faulted in again elsewhere; page 9
-            // comes into RAM.
+            // Page 5 is released and faulted in again elsewhere, which is a
+            // use; page 9 comes into RAM.
             m.tables.insert(page(5) / PAGE_SIZE, (9000, true));
             m.tables.insert(page(9) / PAGE_SIZE, (9100, true));
         }
         let second = idle.round(&range, 1 << 20).unwrap();
         let p = |i: u64, n: u64| (page(i), page(i + n));
-        assert_eq!(second.tracked, vec![p(0, 5), p(6, 2), p(9, 1), p(16, 4)]);
-        assert_eq!(second.accessed, vec![p(2, 1), p(9, 1), p(16, 4)]);
+        assert_eq!(second.tracked, vec![p(0, 8), p(9, 1), p(16, 4)]);
+        assert_eq!(second.accessed, vec![p(2, 1), p(5, 1), p(9, 1), p(16, 4)]);
 
         // Nothing used: everything watched is still idle.
         let third = idle.round(&range, 1 << 20).unwrap();
@@ -737,6 +814,48 @@ mod tests {
             assert_eq!(r.accessed, vec![(page(4), page(5))], "the hot page, every round");
             assert_eq!(r.tracked, vec![(page(0), page(8)), (page(16), page(20))]);
         }
+    }
+
+    /// Compaction moves pages to other frames all the time. A page that
+    /// moved is still told about, through its new frame, which the kernel
+    /// gives the old one's idle flag and accessed bit.
+    #[test]
+    fn a_page_the_kernel_moved_is_told_about_by_its_new_frame() {
+        let machine = Arc::new(Mutex::new(Machine::default()));
+        setup(&mut machine.lock().unwrap());
+        let mut idle = IdlePages::with(Box::new(Sim(machine.clone())));
+        let range = [(BASE, page(32))];
+        idle.round(&range, 1 << 20).unwrap();
+        {
+            let mut m = machine.lock().unwrap();
+            m.migrate(page(3), 7000);
+            m.touch(page(6));
+            m.migrate(page(6), 7001);
+        }
+        let r = idle.round(&range, 1 << 20).unwrap();
+        assert_eq!(r.tracked, vec![(page(0), page(8)), (page(16), page(20))], "nothing left out");
+        assert_eq!(r.accessed, vec![(page(6), page(7))], "only the page that was used before it moved");
+    }
+
+    /// A frame the kernel has off its LRU lists when it is read (being
+    /// migrated) reads as not idle without having been used: read again
+    /// once it is back on the lists, it says it was not used; still off
+    /// them, its page is left out of the round.
+    #[test]
+    fn a_frame_off_the_lists_when_read_is_not_taken_for_used() {
+        let machine = Arc::new(Mutex::new(Machine::default()));
+        setup(&mut machine.lock().unwrap());
+        let mut idle = IdlePages::with(Box::new(Sim(machine.clone())));
+        let range = [(BASE, page(32))];
+        idle.round(&range, 1 << 20).unwrap();
+        machine.lock().unwrap().isolated_once.insert(1000 + 7 * 4);
+        let r = idle.round(&range, 1 << 20).unwrap();
+        assert_eq!(r.accessed, vec![], "off the lists for a moment");
+        assert_eq!(r.tracked, vec![(page(0), page(8)), (page(16), page(20))]);
+        machine.lock().unwrap().untracked.insert(1000 + 7 * 4);
+        let r = idle.round(&range, 1 << 20).unwrap();
+        assert_eq!(r.accessed, vec![], "off the lists for good");
+        assert_eq!(r.tracked, vec![(page(0), page(4)), (page(5), page(8)), (page(16), page(20))]);
     }
 
     #[test]
