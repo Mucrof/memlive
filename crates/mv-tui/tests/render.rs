@@ -455,3 +455,27 @@ fn the_mouse_moves_selects_and_zooms() {
     // Outside the cells, nothing happens.
     assert!(!app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)));
 }
+
+/// Pools the program names (include/mviewer.h) have a color of their own
+/// in the site mode, and the legend names them; the block from malloc that
+/// holds them keeps its site where no pool block is.
+#[test]
+fn pools_get_a_color_of_their_own() {
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: true }),
+        agent(Body::Stack { id: 2, frames: vec![0x5555_5555_7000] }),
+        agent(Body::StackNames { id: 2, names: vec!["Frames::reserve".into()] }),
+        agent(Body::Alloc { addr: arena, size: 0x20000, stack: 2 }),
+        agent(Body::PoolAlloc { pool: "frames".into(), addr: arena, size: 0x3000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.color_mode = mv_tui::palette::ColorMode::Site;
+    app.jump_to(arena);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("pool frames"), "the legend names the pool");
+    assert!(screen.contains("Frames::reserve"), "and the block that holds it, where no pool block is");
+}

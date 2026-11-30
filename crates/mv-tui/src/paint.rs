@@ -189,6 +189,8 @@ pub struct Painter<'a> {
     /// The function of the call site of a stack that changed the address
     /// space, if it has one, computed once per frame.
     call_sites: HashMap<StackId, Option<Arc<str>>>,
+    /// Each pool's name as the legend shows it.
+    pool_names: HashMap<Arc<str>, Arc<str>>,
     arenas: HashMap<u64, ArenaId>,
     /// The moment shown, against which write heat is measured.
     now: u64,
@@ -208,6 +210,7 @@ impl<'a> Painter<'a> {
             objects: RefCell::new(HashMap::new()),
             sites: HashMap::new(),
             call_sites: HashMap::new(),
+            pool_names: HashMap::new(),
             arenas: HashMap::new(),
             now: app.playhead(),
             seen: Seen::default(),
@@ -288,6 +291,19 @@ impl<'a> Painter<'a> {
     fn heap_hue(&mut self, addr: u64, cell: &CellSummary) -> Hue {
         let app = self.app;
         let h = &cell.heap;
+        // A pool the program names (include/mviewer.h) is what its blocks
+        // are: it wins over the block from malloc or the mapping that
+        // holds it, and gets a color of its own.
+        if app.color_mode == ColorMode::Site
+            && let Some(name) = self.pool_in(addr)
+        {
+            if let Some(Solo::Site(solo)) = &app.solo
+                && *name != **solo
+            {
+                return Hue::SoloOther;
+            }
+            return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
+        }
         if app.color_mode == ColorMode::Diff {
             let Some(baseline) = app.diff.as_ref() else { return Hue::NoBlock };
             let then = baseline.heap.summary(addr, addr.saturating_add(app.grid.bytes_per_cell)).allocated;
@@ -364,6 +380,26 @@ impl<'a> Painter<'a> {
                 Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }
             }
         }
+    }
+
+    /// The pool holding most of the cell at `addr`, by its name as the
+    /// legend shows it ("pool frames"), if the program names pools.
+    fn pool_in(&mut self, addr: u64) -> Option<Arc<str>> {
+        let heap = self.view.heap();
+        if heap.pools().is_empty() {
+            return None;
+        }
+        let end = addr.saturating_add(self.bytes_per_cell);
+        let mut bytes: Vec<(&Arc<str>, u64)> = Vec::new();
+        for (a, b) in heap.pool_blocks_in(addr, end) {
+            let inside = (a + b.size.max(1)).min(end).saturating_sub(a.max(addr));
+            match bytes.iter_mut().find(|(p, _)| **p == b.pool) {
+                Some((_, n)) => *n += inside,
+                None => bytes.push((&b.pool, inside)),
+            }
+        }
+        let (pool, _) = bytes.into_iter().max_by_key(|(_, n)| *n)?;
+        Some(self.pool_names.entry(pool.clone()).or_insert_with(|| format!("pool {pool}").into()).clone())
     }
 
     /// The color slot of a key: the first keys drawn get the colors
