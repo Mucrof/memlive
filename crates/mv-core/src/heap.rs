@@ -436,6 +436,71 @@ pub struct HeapSummary {
 /// How long frees are remembered for guarded apply.
 const FREE_TOMBSTONES: usize = 4096;
 
+/// Blocks taken out of the heap before their own free arrived, each with
+/// when it was taken, oldest first and at most [`FREE_TOMBSTONES`]: when
+/// the free comes, it is paired with its block instead of being counted as
+/// the free of a block never seen. Frees of blocks allocated before tracing
+/// started find none, and are many after attaching: an index by address
+/// spares them a search of the whole queue. It is not stored (a recording
+/// keeps the queue as it was before the index existed) and is rebuilt when
+/// first needed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct Parked {
+    queue: VecDeque<(u64, Allocation, u64)>,
+    /// How many blocks of the queue lie at each address.
+    #[serde(skip)]
+    index: Option<FastMap<u64, u32>>,
+}
+
+impl Parked {
+    fn push(&mut self, addr: u64, al: Allocation, at: u64) {
+        self.queue.push_back((addr, al, at));
+        if let Some(index) = &mut self.index {
+            *index.entry(addr).or_default() += 1;
+        }
+        if self.queue.len() > FREE_TOMBSTONES
+            && let Some((a, _, _)) = self.queue.pop_front()
+        {
+            self.unindex(a);
+        }
+    }
+
+    fn unindex(&mut self, addr: u64) {
+        if let Some(index) = &mut self.index
+            && let Some(n) = index.get_mut(&addr)
+        {
+            *n -= 1;
+            if *n == 0 {
+                index.remove(&addr);
+            }
+        }
+    }
+
+    /// Takes out the block at `addr` that a free at `ts` frees: one
+    /// allocated by then, and taken out of the heap at or after it.
+    fn take(&mut self, addr: u64, ts: u64) -> Option<Allocation> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let queue = &self.queue;
+        let index = self.index.get_or_insert_with(|| {
+            let mut index = FastMap::default();
+            for (a, _, _) in queue {
+                *index.entry(*a).or_default() += 1;
+            }
+            index
+        });
+        if !index.contains_key(&addr) {
+            return None;
+        }
+        let i = self.queue.iter().position(|(a, al, at)| *a == addr && al.born_ns <= ts && ts <= *at)?;
+        let (_, al, _) = self.queue.remove(i)?;
+        self.unindex(addr);
+        Some(al)
+    }
+}
+
 /// A free seen lately, so that an allocation that happened before it but
 /// is delivered after it is known to be gone already (see [`Heap::alloc`]).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -469,11 +534,16 @@ pub struct Heap {
     /// Recent frees, oldest first.
     recent_frees: VecDeque<RecentFree>,
     /// Blocks evicted by a newer allocation that overlapped them, with the
-    /// time of that allocation, oldest first: their own free may still
-    /// arrive. A realloc releases its old block when it is entered but is
-    /// reported when it returns, so another thread can be given the same
-    /// address in between and be reported first.
-    evictions: VecDeque<(u64, Allocation, u64)>,
+    /// time of that allocation: their own free may still arrive. A realloc
+    /// releases its old block when it is entered but is reported when it
+    /// returns, so another thread can be given the same address in between
+    /// and be reported first.
+    evictions: Parked,
+    /// Blocks whose memory was unmapped, with the time of the unmap: their
+    /// own free may still arrive. glibc reallocates a block mapped on its
+    /// own with mremap, which is reported when it returns, inside the
+    /// realloc, which is reported later.
+    unmapped: Parked,
     newest_free_ns: u64,
     total: Tally,
     /// When allocation tracing started; mappings older than this may hold
@@ -1028,10 +1098,7 @@ impl Heap {
                 continue;
             }
             self.inferred_frees += 1;
-            self.evictions.push_back((a, old, ts));
-            if self.evictions.len() > FREE_TOMBSTONES {
-                self.evictions.pop_front();
-            }
+            self.evictions.push(a, old, ts);
         }
     }
 
@@ -1057,9 +1124,9 @@ impl Heap {
                     self.count_free(al, tid);
                 }
                 // This free belongs to an older block, which a newer one
-                // evicted before the free arrived: pair them, nothing was
-                // lost.
-                _ if self.pair_eviction(addr, tid, ts) => {}
+                // evicted, or an unmap took, before the free arrived: pair
+                // them, nothing was lost.
+                _ if self.pair_late_free(addr, tid, ts) => {}
                 // A newer block: this free belongs to an older one, already
                 // gone.
                 Some(_) => {}
@@ -1111,14 +1178,18 @@ impl Heap {
         self.threads.entry(tid).or_default().frees_done += 1;
     }
 
-    /// Pairs a late free of `addr` at `ts` with the eviction of the block
-    /// it frees, if there was one.
-    fn pair_eviction(&mut self, addr: u64, tid: u32, ts: u64) -> bool {
-        let Some(i) = self.evictions.iter().position(|(a, al, at)| *a == addr && al.born_ns <= ts && ts <= *at) else {
+    /// Pairs a late free of `addr` at `ts` with the block it frees, if an
+    /// eviction or an unmap took it out of the heap before. Its bytes were
+    /// counted as freed then; what is left is who freed it.
+    fn pair_late_free(&mut self, addr: u64, tid: u32, ts: u64) -> bool {
+        let al = if let Some(al) = self.evictions.take(addr, ts) {
+            self.inferred_frees -= 1;
+            al
+        } else if let Some(al) = self.unmapped.take(addr, ts) {
+            al
+        } else {
             return false;
         };
-        let (_, al, _) = self.evictions.remove(i).expect("found above");
-        self.inferred_frees -= 1;
         if al.tid != tid {
             self.threads.entry(al.tid).or_default().freed_by_others += 1;
         }
@@ -1126,15 +1197,17 @@ impl Heap {
         true
     }
 
-    /// Forgets every allocation inside `[start, end)`, which is no longer
-    /// mapped.
-    pub fn forget_range(&mut self, start: u64, end: u64) {
+    /// Forgets every allocation inside `[start, end)`, which was unmapped
+    /// at `ts`.
+    pub fn forget_range(&mut self, start: u64, end: u64, ts: u64) {
         if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
             return;
         }
         let inside: Vec<u64> = self.overlapping(start, end).map(|(a, _)| a).collect();
         for a in inside {
-            self.take(a);
+            if let Some(al) = self.take(a) {
+                self.unmapped.push(a, al, ts);
+            }
         }
         self.remove_free(start, end);
         self.fresh.remove(start, end);
@@ -1291,10 +1364,7 @@ impl Heap {
         for &(a, old) in &stale {
             self.take(a);
             self.inferred_frees += 1;
-            self.evictions.push_back((a, old, ts));
-            if self.evictions.len() > FREE_TOMBSTONES {
-                self.evictions.pop_front();
-            }
+            self.evictions.push(a, old, ts);
         }
         stale.len() as u64
     }
@@ -1494,7 +1564,7 @@ mod tests {
                     let a = h.next_after(addr).map_or(addr, |(a, _)| a);
                     h.free(a, None, 1, t);
                 }
-                17 => h.forget_range(addr, addr + next(4 * PAGE_SIZE)),
+                17 => h.forget_range(addr, addr + next(4 * PAGE_SIZE), ts),
                 18 => {
                     use crate::walk::Chunk;
                     let size = 32 + 16 * next(300);
@@ -1557,7 +1627,7 @@ mod tests {
         h.free(middle + 0x100, None, 3, 14);
         assert_eq!(h.known_free_in(middle, middle + PAGE_SIZE), PAGE_SIZE);
         // Unmapped, nothing is left.
-        h.forget_range(base, base + (2 << 20));
+        h.forget_range(base, base + (2 << 20), 0);
         assert_eq!((h.pages.len(), h.large.len(), h.free_pages.is_empty()), (0, 0, true));
     }
 

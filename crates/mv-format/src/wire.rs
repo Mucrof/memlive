@@ -75,8 +75,10 @@ pub struct Process {
 /// to the address space; version 7, memory contents kept at marks, asked
 /// for by the viewer and sent in the stream with their bytes; version 8,
 /// several processes on one connection (`serve -f`) and viewers that
-/// connect after collection began, which start from the collector's model.
-pub const VERSION: u32 = 8;
+/// connect after collection began, which start from the collector's model;
+/// version 9, the model's heap keeps the blocks an unmap took whose free has
+/// not arrived yet.
+pub const VERSION: u32 = 9;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

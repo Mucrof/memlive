@@ -735,7 +735,7 @@ impl Model {
                 continue;
             }
             self.remember_displaced(s, e, ts);
-            self.remove_range(s, e);
+            self.remove_range(s, e, ts);
             self.mapped_bytes += piece.len();
             self.born.insert(piece.start, ts);
             if let Some(o) = made.filter(|_| !self.lean) {
@@ -796,7 +796,7 @@ impl Model {
             return;
         }
         for (s, e) in self.pieces_born_by(start, end, ts) {
-            self.remove_range(s, e);
+            self.remove_range(s, e, ts);
         }
         self.remember_removal(start, end, ts);
         // Stacks whose memory is gone are no longer stacks.
@@ -963,9 +963,9 @@ impl Model {
         }
     }
 
-    /// Unmaps `[start, end)` unconditionally, splitting mappings that
-    /// straddle the boundaries.
-    fn remove_range(&mut self, start: u64, end: u64) {
+    /// Unmaps `[start, end)` unconditionally at `ts`, splitting mappings
+    /// that straddle the boundaries.
+    fn remove_range(&mut self, start: u64, end: u64, ts: u64) {
         if start >= end {
             return;
         }
@@ -983,7 +983,7 @@ impl Model {
         }
         if !self.lean {
             self.residency.clear(start, end);
-            self.heap.forget_range(start, end);
+            self.heap.forget_range(start, end, ts);
             self.forget_origins(start, end);
         }
     }
@@ -1591,6 +1591,31 @@ mod tests {
         // Unmapped: no longer a stack.
         m.apply(at(40, Body::unmap(0x10000, 0x10000)));
         assert!(m.stack_at(0x12000).is_none());
+    }
+
+    #[test]
+    fn a_realloc_by_mremap_frees_its_block_once() {
+        // glibc grows a block mapped on its own with mremap, reported when
+        // it returns, inside the realloc, reported later.
+        let mut m = Model::default();
+        m.apply(at(10, Body::map(anon(0x6000_0000, 0x6003_2000, "rw-p"))));
+        m.apply(Event { tid: 1, ..at(11, Body::Alloc { addr: 0x6000_0010, size: 200 << 10, stack: 3 }) });
+        let remap = Body::Remap {
+            old_start: 0x6000_0000,
+            old_len: 0x32000,
+            new_start: 0x7000_0000,
+            new_len: 0x40000,
+            begin_ns: 20,
+            stack: NO_STACK,
+        };
+        m.apply(Event { tid: 1, ..at(21, remap) });
+        let realloc = Body::Realloc { old: 0x6000_0010, new: 0x7000_0010, size: 250 << 10, begin_ns: 19, stack: 3 };
+        m.apply(Event { tid: 1, ..at(22, realloc) });
+        let h = m.heap();
+        assert_eq!(h.frees_of_unknown, 0, "the free was paired with the block the mremap took");
+        assert_eq!(h.threads()[&1].frees_done, 1);
+        assert_eq!((h.total().frees, h.len()), (1, 1));
+        assert_eq!(h.at(0x7000_0010).map(|(_, b)| b.size), Some(250 << 10));
     }
 
     #[test]

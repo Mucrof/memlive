@@ -49,10 +49,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// 15, memory contents captured at marks, their bytes in chunks of their own
 /// and their descriptions in the stream and the model; version 16, what a
 /// filtered recording kept, in its header; version 17, blocks across pages and
-/// whole free pages kept apart from the heap's page records. Older files cannot
-/// be read: neither their keyframes nor their events decode with the newer
-/// model.
-pub const VERSION: u32 = 17;
+/// whole free pages kept apart from the heap's page records; version 18, the
+/// blocks an unmap took whose free has not arrived yet. Older files cannot be
+/// read: neither their keyframes nor their events decode with the newer model.
+pub const VERSION: u32 = 18;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
