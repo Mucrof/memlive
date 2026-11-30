@@ -21,6 +21,15 @@ const KERNEL_HALF: u64 = 1 << 63;
 /// Below this width the inspector would squeeze the grid too much.
 const MIN_WIDTH_FOR_INSPECTOR: u16 = 90;
 
+/// The cursor is bright red in every view. The kind, permission and page-state
+/// palettes avoid saturated red so that it stands out; in the per-object
+/// mode, whose hues come from hashes, the white brackets still tell it apart.
+const CURSOR_RGB: (u8, u8, u8) = (255, 30, 30);
+
+fn cursor_style(truecolor: bool) -> Style {
+    Style::new().fg(Color::White).bg(to_color(CURSOR_RGB, truecolor)).bold()
+}
+
 fn dim() -> Style {
     Style::new().fg(Color::Indexed(244))
 }
@@ -332,7 +341,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                 }
                 let color = cell_rgb(app, cell).map(|rgb| to_color(rgb, truecolor));
                 if cursor == Some(*addr) {
-                    let style = Style::new().fg(Color::Black).bg(color.unwrap_or(Color::Indexed(244))).bold();
+                    let style = cursor_style(truecolor);
                     put(buf, x, sy, "[", style);
                     put(buf, x + 1, sy, "]", style);
                     continue;
@@ -365,7 +374,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
             let dense_rgb = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
                 let (addr, cell) = &cells[col];
                 if cursor == Some(*addr) {
-                    return Some((255, 255, 255));
+                    return Some(CURSOR_RGB);
                 }
                 let rgb = cell_rgb(app, cell)?;
                 let rgb = mix(rgb, (0, 0, 0), (1.0 - cell.fill(geom.bytes_per_cell)) * 0.6);
@@ -436,7 +445,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
                         _ => Style::new(),
                     };
                     if w_addr == hex.cursor {
-                        style = style.add_modifier(Modifier::REVERSED);
+                        style = cursor_style(truecolor);
                     }
                     let text = w.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     buf.set_string(x0 + word as u16 * 25, sy, text, style);

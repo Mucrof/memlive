@@ -184,7 +184,8 @@ pub fn kind_rgb(kind: VmaKind) -> (u8, u8, u8) {
         VmaKind::Stack => (200, 120, 230),
         VmaKind::Anon => (115, 195, 95),
         VmaKind::Shared => (235, 95, 150),
-        VmaKind::Jit => (255, 70, 70),
+        // Not red: red is reserved for the cursor.
+        VmaKind::Jit => (235, 235, 235),
         VmaKind::Guard => (105, 105, 105),
         VmaKind::Kernel => (170, 150, 115),
     }
@@ -213,7 +214,7 @@ fn perms_rgb(key: u64) -> (u8, u8, u8) {
         (false, false, false) => (105, 105, 105),
         (true, false, false) => (95, 175, 95),
         (true, true, false) => (85, 145, 225),
-        (true, false, true) => (225, 95, 85),
+        (true, false, true) => (240, 145, 45),
         (_, true, true) => (235, 70, 215),
         _ => (220, 200, 80),
     };
