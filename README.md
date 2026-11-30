@@ -14,7 +14,8 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
 ## What it shows
 
 - **Mappings**: every mapping of the address space, folded so that the
-  unmapped gaps of a 128 TiB space take one line each. Color says what the
+  unmapped gaps of a 128 TiB space take one line each (`u` draws them at
+  their size). Color says what the
   memory is (code, heap, stack, file, shared, anonymous); other color modes
   (`c`) show permissions, objects, page states, recent writes, recent
   accesses, copy-on-write sharing, and for the heap the allocation site,
@@ -41,7 +42,9 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   processes share one clock: pausing, moving in time or playing moves every
   one of them, and `P` shows the next at the same moment.
 
-The Help tab (`?`) explains every color and key.
+The Help tab (`?`) explains every color and key. The mouse works too: a
+click moves the cursor, a drag selects, the wheel zooms
+(`MVIEWER_NO_MOUSE=1` leaves the mouse to the terminal).
 
 ## Privileges
 
