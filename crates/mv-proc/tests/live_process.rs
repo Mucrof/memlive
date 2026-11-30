@@ -4,9 +4,9 @@ use std::ffi::OsString;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mv_core::{Body, Model};
+use mv_core::{Body, Message, Model};
 use mv_proc::target::{self, MapsRead};
-use mv_proc::{PollConfig, PollMessage, Poller, launch};
+use mv_proc::{PollConfig, Poller, launch};
 
 fn sleeper() -> std::process::Child {
     launch::launch(&OsString::from("sleep"), &[OsString::from("30")], None).expect("starting sleep")
@@ -44,7 +44,7 @@ fn poller_builds_the_model_and_reports_exit() {
         MapsRead::Gone => panic!("child is gone"),
     };
     while (ranges(&model) != truth() || !model.has_usage()) && Instant::now() < deadline {
-        if let Ok(PollMessage::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
             evs.into_iter().for_each(|e| model.apply(e));
         }
     }
@@ -56,7 +56,7 @@ fn poller_builds_the_model_and_reports_exit() {
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     let mut exit = None;
     while exit.is_none() && Instant::now() < deadline + Duration::from_secs(5) {
-        if let Ok(PollMessage::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
             exit = evs.into_iter().find_map(|e| match e.body {
                 Body::Exit(info) => Some(info),
                 _ => None,

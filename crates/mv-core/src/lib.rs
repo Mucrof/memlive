@@ -13,6 +13,6 @@ pub mod reconcile;
 pub mod units;
 pub mod vma;
 
-pub use event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
+pub use event::{Body, Counters, Event, ExitInfo, Message, Source, VmaUsage};
 pub use model::Model;
 pub use vma::{Perms, Vma, VmaKind};

@@ -4,6 +4,11 @@
 //! status counters, diffs them against the previous tick and sends only what
 //! changed. `smaps`, which is much more expensive for the kernel to produce
 //! because it walks the target's page tables, is read on a slower schedule.
+//!
+//! Reading `/proc` is not free: for a process with 20 000 mappings the kernel
+//! needs about 20 ms just to format `maps`. The poller therefore limits its
+//! own duty cycle (see [`MAX_DUTY_CYCLE`]) and polls less often than
+//! requested when snapshots are that expensive, telling the user once.
 
 use std::collections::BTreeMap;
 use std::process::Child;
@@ -14,11 +19,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mv_core::reconcile::{diff_threads, diff_vmas};
-use mv_core::{Body, Counters, Event, ExitInfo, Source, Vma};
+use mv_core::{Body, Counters, Event, ExitInfo, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
 use crate::launch::terminate;
 use crate::target::{self, MapsRead};
+
+/// Largest fraction of one CPU core the poller may keep busy. After a tick
+/// that took `t`, it sleeps at least `t × (1 / MAX_DUTY_CYCLE − 1)`.
+pub const MAX_DUTY_CYCLE: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PollConfig {
@@ -34,15 +43,6 @@ impl Default for PollConfig {
     }
 }
 
-/// What the poller sends to the UI.
-#[derive(Debug)]
-pub enum PollMessage {
-    Events(Vec<Event>),
-    /// Something went wrong but polling continues (for example, a transient
-    /// permission error after the target executed a setuid program).
-    Warning(String),
-}
-
 /// Owns the polling thread. Dropping it stops the thread and, in launch
 /// mode, terminates the child.
 pub struct Poller {
@@ -53,7 +53,7 @@ pub struct Poller {
 impl Poller {
     /// Starts polling `pid`. When `child` is given (launch mode), its exit
     /// status is collected and it is terminated when the poller stops.
-    pub fn spawn(pid: u32, cfg: PollConfig, child: Option<Child>, tx: Sender<PollMessage>) -> Poller {
+    pub fn spawn(pid: u32, cfg: PollConfig, child: Option<Child>, tx: Sender<Message>) -> Poller {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
@@ -79,6 +79,7 @@ struct State {
     counters: Counters,
     last_smaps: Option<Instant>,
     warned: bool,
+    warned_throttle: bool,
 }
 
 fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
@@ -86,39 +87,62 @@ fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
     ExitInfo { code: status.code(), signal: status.signal() }
 }
 
-fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: Sender<PollMessage>, stop: &AtomicBool) {
+fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: Sender<Message>, stop: &AtomicBool) {
     let mut st = State {
         vmas: Vec::new(),
         threads: BTreeMap::new(),
         counters: Counters::default(),
         last_smaps: None,
         warned: false,
+        warned_throttle: false,
     };
     let finished = loop {
         if stop.load(Ordering::Relaxed) {
             break false;
         }
+        let started = Instant::now();
         match tick(pid, &cfg, &mut child, &mut st) {
             Tick::Continue(events, warning) => {
                 if let Some(w) = warning
-                    && tx.send(PollMessage::Warning(w)).is_err()
+                    && tx.send(Message::Warning(w)).is_err()
                 {
                     break false;
                 }
-                if !events.is_empty() && tx.send(PollMessage::Events(events)).is_err() {
+                if !events.is_empty() && tx.send(Message::Events(events)).is_err() {
                     break false;
                 }
             }
             Tick::Exited(event) => {
-                let _ = tx.send(PollMessage::Events(vec![event]));
+                let _ = tx.send(Message::Events(vec![event]));
                 break true;
             }
         }
-        sleep_unless_stopped(cfg.interval, stop);
+        let (pause, throttled) = next_pause(cfg.interval, started.elapsed());
+        if throttled && !st.warned_throttle {
+            st.warned_throttle = true;
+            let busy = started.elapsed().as_secs_f64() * 1000.0;
+            let hz = 1.0 / (busy / 1000.0 + pause.as_secs_f64());
+            let msg = format!(
+                "reading /proc took {busy:.0} ms; polling slowed to about {hz:.1} Hz to stay below {:.0}% of a core",
+                MAX_DUTY_CYCLE * 100.0
+            );
+            if tx.send(Message::Warning(msg)).is_err() {
+                break false;
+            }
+        }
+        sleep_unless_stopped(pause, stop);
     };
     if !finished && let Some(c) = child.as_mut() {
         terminate(c);
     }
+}
+
+/// How long to sleep after a tick that took `busy`, and whether that is
+/// longer than the configured interval would ask for.
+fn next_pause(interval: Duration, busy: Duration) -> (Duration, bool) {
+    let wanted = interval.saturating_sub(busy);
+    let minimum = busy.mul_f64(1.0 / MAX_DUTY_CYCLE - 1.0);
+    if minimum > wanted { (minimum, true) } else { (wanted, false) }
 }
 
 fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
@@ -199,4 +223,23 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         }
     }
     Tick::Continue(events, warning)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cheap_ticks_keep_the_configured_rate() {
+        let (pause, throttled) = next_pause(Duration::from_millis(100), Duration::from_millis(2));
+        assert_eq!(pause, Duration::from_millis(98));
+        assert!(!throttled);
+    }
+
+    #[test]
+    fn expensive_ticks_are_throttled_to_the_duty_cycle() {
+        let (pause, throttled) = next_pause(Duration::from_millis(100), Duration::from_millis(40));
+        assert_eq!(pause, Duration::from_millis(120));
+        assert!(throttled);
+    }
 }

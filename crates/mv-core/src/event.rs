@@ -99,3 +99,13 @@ impl Event {
         Event { ts_ns, tid: 0, src, body }
     }
 }
+
+/// What a collector sends to the viewer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Message {
+    Events(Vec<Event>),
+    /// Something went wrong but collection continues (for example, a
+    /// transient permission error after the target executed a setuid
+    /// program). Shown to the user, never silently dropped.
+    Warning(String),
+}

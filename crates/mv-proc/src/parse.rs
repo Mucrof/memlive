@@ -9,15 +9,15 @@ use anyhow::{Context, Result, bail};
 use mv_core::vma::{Perms, Vma, classify};
 use mv_core::{Counters, VmaUsage};
 
-/// Splits off the next whitespace-separated field.
+/// Splits off the next space-separated field. The kernel pads maps fields
+/// with ASCII spaces only, so this scans bytes rather than Unicode
+/// whitespace, which made parsing several times faster on large maps files.
 fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    let s = rest.trim_start();
-    if s.is_empty() {
-        return None;
-    }
-    let end = s.find(char::is_whitespace).unwrap_or(s.len());
-    let (field, tail) = s.split_at(end);
-    *rest = tail;
+    let bytes = rest.as_bytes();
+    let start = bytes.iter().position(|&b| b != b' ' && b != b'\t')?;
+    let len = bytes[start..].iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(bytes.len() - start);
+    let field = &rest[start..start + len];
+    *rest = &rest[start + len..];
     Some(field)
 }
 
@@ -50,7 +50,7 @@ pub fn parse_maps_line(line: &str) -> Result<Vma> {
         .with_context(|| format!("bad device {dev_f:?}"))?;
     let inode_f = take(&mut rest).context("missing inode")?;
     let inode: u64 = inode_f.parse().with_context(|| format!("bad inode {inode_f:?}"))?;
-    let name = rest.trim_start().trim_end_matches(['\n', '\r']);
+    let name = rest.trim_start_matches([' ', '\t']).trim_end_matches(['\n', '\r']);
     let name: Option<Arc<str>> = (!name.is_empty()).then(|| Arc::from(name));
     if start >= end {
         bail!("empty mapping {range}");

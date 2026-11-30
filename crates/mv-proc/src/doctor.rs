@@ -150,7 +150,11 @@ pub fn run(pid: Option<u32>) -> Report {
         let mut checks = Vec::new();
         match target::inspect(pid) {
             Ok(info) => {
-                checks.push(check("process", Status::Info, format!("{} ({})", info.name, info.cmdline)));
+                let mut cmdline = info.cmdline.clone();
+                if cmdline.chars().count() > 100 {
+                    cmdline = cmdline.chars().take(100).collect::<String>() + "…";
+                }
+                checks.push(check("process", Status::Info, format!("{} ({cmdline})", info.name)));
                 checks.push(check("maps / threads readable", Status::Yes, "the address-space map works"));
                 match target::can_read_memory(pid) {
                     Ok(()) => checks.push(check("memory contents readable", Status::Yes, "hex view works")),

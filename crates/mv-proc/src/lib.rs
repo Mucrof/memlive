@@ -12,5 +12,5 @@ pub mod parse;
 pub mod poller;
 pub mod target;
 
-pub use poller::{PollConfig, PollMessage, Poller};
+pub use poller::{PollConfig, Poller};
 pub use target::TargetInfo;
