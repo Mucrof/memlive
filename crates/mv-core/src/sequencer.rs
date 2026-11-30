@@ -24,6 +24,7 @@
 //! counted, so that a window that is too short shows up.
 
 use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, VecDeque};
 
 use crate::event::Event;
@@ -135,12 +136,20 @@ impl Sequencer {
 
     /// Releases the first event of the run with the first key.
     fn pop_into(&mut self, out: &mut Vec<Event>) {
-        let Some(Reverse((_, r))) = self.heads.pop() else { return };
-        let Some(h) = self.runs[r].pop_front() else { return };
+        // The run's next key replaces its head in place: one sift down,
+        // where popping and pushing took two (and nothing at all moves
+        // while one run holds the earliest events, the usual case).
+        let Some(mut top) = self.heads.peek_mut() else { return };
+        let r = top.0.1;
+        let Some(h) = self.runs[r].pop_front() else {
+            PeekMut::pop(top);
+            return;
+        };
         self.held -= 1;
         match self.runs[r].front() {
-            Some(next) => self.heads.push(Reverse((next.key, r))),
+            Some(next) => top.0 = (next.key, r),
             None => {
+                PeekMut::pop(top);
                 self.free_runs.push(r);
                 if self.open == Some(r) {
                     self.open = None;
