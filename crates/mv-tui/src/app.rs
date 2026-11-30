@@ -1241,7 +1241,9 @@ impl App {
                 self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
             }
             _ => {
-                let n = self.view().heap().sites().len();
+                // The table has one row per site, and several call stacks
+                // can share one: count the rows, not the stacks.
+                let n = heapview::site_rows(self.view().heap(), self.diff.as_ref(), self.sites_sort).len();
                 self.sites_selected = list_nav(key, self.sites_selected, n, self.grid.rows_visible as usize);
             }
         }
