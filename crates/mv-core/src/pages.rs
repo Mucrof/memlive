@@ -22,6 +22,14 @@ pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_PAGES: usize = 512;
 pub const CHUNK_BYTES: u64 = PAGE_SIZE * CHUNK_PAGES as u64;
 
+/// Where the part of `[.., end)` in chunk `k` ends: the chunk's end, or
+/// `end` if that comes first. The last chunk of the address space ends at
+/// 2^64, which does not fit in an address, so `end` (at most `u64::MAX`)
+/// always comes first there.
+fn chunk_end(k: u64, end: u64) -> u64 {
+    (k + 1).checked_mul(CHUNK_BYTES).map_or(end, |e| e.min(end))
+}
+
 /// `addr` rounded up to a page boundary, or the last page boundary if that
 /// would overflow (the interface's view of the address space ends at
 /// `u64::MAX`).
@@ -313,7 +321,7 @@ impl Heat {
         let mut page = start;
         while page < end {
             let k = chunk_of(page);
-            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
+            let chunk_end = chunk_end(k, end);
             let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
             if ts == 0 {
                 if let Some(w) = self.0.get_mut(&k) {
@@ -406,7 +414,7 @@ impl Residency {
             let mut page = s - s % PAGE_SIZE;
             while page < e {
                 let chunk_idx = chunk_of(page);
-                let chunk_end = ((chunk_idx + 1) * CHUNK_BYTES).min(e);
+                let chunk_end = chunk_end(chunk_idx, e);
                 let chunk = self.chunks.entry(chunk_idx).or_insert_with(Chunk::new);
                 let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
                 chunk.flags[from..to].fill(run.flags.0);
@@ -457,7 +465,7 @@ impl Residency {
         let mut page = start;
         while page < end {
             let k = chunk_of(page);
-            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
+            let chunk_end = chunk_end(k, end);
             let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
             if code == 0 {
                 if let Some(c) = self.sharing.get_mut(&k) {
@@ -616,6 +624,17 @@ mod tests {
     fn page_ceil_does_not_wrap_at_the_top_of_the_address_space() {
         assert_eq!((page_ceil(0), page_ceil(1), page_ceil(4096)), (0, 4096, 4096));
         assert_eq!(page_ceil(u64::MAX), u64::MAX - 4095);
+    }
+
+    #[test]
+    fn the_last_chunk_of_the_address_space_ends_the_loops() {
+        // Its end, 2^64, does not fit in an address: the loops over chunks
+        // once started again at 0 and made a chunk for every 2 MiB.
+        let top = u64::MAX - 2 * P + 1;
+        let mut r = Residency::default();
+        r.apply_scan(top, u64::MAX - P + 1, &[PageRun { start: top, end: u64::MAX - P + 1, flags: PRESENT }]);
+        assert_eq!(r.chunks.len(), 1);
+        assert_eq!(r.counts(top, u64::MAX).present, 1);
     }
 
     #[test]
