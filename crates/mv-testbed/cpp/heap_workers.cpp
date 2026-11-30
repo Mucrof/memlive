@@ -30,7 +30,8 @@
 // that attached in between only sees as frees of unknown blocks.
 //
 // Each quiet point is also a mark on mviewer's timeline (include/mviewer.h),
-// "phase <n> done".
+// "phase <n> done", except when looping: a mark every half second would
+// only crowd the timeline of the demo.
 //
 // With MV_HEAP_LOOP=1 in the environment it never waits: phases follow each
 // other every half second forever, which makes a lively target to watch.
@@ -211,12 +212,14 @@ static void print_block(const void *p) {
     printf("block %p %zu\n", p, malloc_usable_size(const_cast<void *>(p)));
 }
 
-static void report(int phase, const long *tids, const std::vector<Block> *kept) {
+static void report(int phase, const long *tids, const std::vector<Block> *kept, bool mark) {
     // Marks the quiet point on mviewer's timeline, named for what it is:
     // the window between two marks holds one phase.
-    char label[32];
-    snprintf(label, sizeof label, "phase %d done", phase);
-    MV_MARK(label);
+    if (mark) {
+        char label[32];
+        snprintf(label, sizeof label, "phase %d done", phase);
+        MV_MARK(label);
+    }
     if (getenv("MV_HEAP_BLOCKS") != nullptr) {
         for (int w = 0; w < WORKERS; w++) {
             for (const Block &b : kept[w]) {
@@ -317,7 +320,7 @@ int main() {
             for (auto &m : mailbox[w]) release(m);
             mailbox[w].clear();
         }
-        report(p, tids, kept);
+        report(p, tids, kept, !loop);
         if (loop) {
             usleep(500000);
         } else if (!std::getline(std::cin, line)) {
