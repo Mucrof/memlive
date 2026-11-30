@@ -24,7 +24,7 @@
 //! counted, so that a window that is too short shows up.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 
 use crate::event::Event;
 
@@ -34,35 +34,35 @@ use crate::event::Event;
 /// while staying below what a person notices.
 pub const DEFAULT_WINDOW_NS: u64 = 60_000_000;
 
-/// Heap entry: ordered by time, then removals first, then arrival.
+/// Release order: by time, then removals first, then arrival.
+type Key = (u64, bool, u64);
+
 struct Held {
-    key: (u64, bool, u64),
+    key: Key,
     /// When it may go: a window after it arrived, or after its timestamp
     /// if that is later.
     due_ns: u64,
     event: Event,
 }
 
-impl PartialEq for Held {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-impl Eq for Held {}
-impl PartialOrd for Held {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Held {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key.cmp(&other.key)
-    }
-}
-
+/// Events are held in runs, each sorted by key, and released by merging
+/// the runs. Each collector delivers its events almost in order, so
+/// consecutive arrivals nearly always extend the latest run, and a few
+/// dozen runs hold what a window of millions of events per second brings:
+/// merging them costs a heap of a few dozen run heads per event, where a
+/// heap of every event held (over a hundred thousand) cost a quarter of a
+/// microsecond.
 pub struct Sequencer {
     window_ns: u64,
-    held: BinaryHeap<Reverse<Held>>,
+    /// The runs, by index; empty ones are reused.
+    runs: Vec<VecDeque<Held>>,
+    free_runs: Vec<usize>,
+    /// The key of each non-empty run's first event, with the run.
+    heads: BinaryHeap<Reverse<(Key, usize)>>,
+    /// The run the latest arrival went to: the next one extends it if it
+    /// sorts after it.
+    open: Option<usize>,
+    held: usize,
     arrivals: u64,
     /// Timestamp of the latest released event.
     released_up_to: u64,
@@ -71,7 +71,17 @@ pub struct Sequencer {
 
 impl Sequencer {
     pub fn new(window_ns: u64) -> Sequencer {
-        Sequencer { window_ns, held: BinaryHeap::new(), arrivals: 0, released_up_to: 0, stragglers: 0 }
+        Sequencer {
+            window_ns,
+            runs: Vec::new(),
+            free_runs: Vec::new(),
+            heads: BinaryHeap::new(),
+            open: None,
+            held: 0,
+            arrivals: 0,
+            released_up_to: 0,
+            stragglers: 0,
+        }
     }
 
     /// Takes an event that arrives at `now_ns`. A straggler is returned at
@@ -84,33 +94,65 @@ impl Sequencer {
         self.arrivals += 1;
         let key = (event.ts_ns, !event.body.is_removal(), self.arrivals);
         let due_ns = now_ns.max(event.ts_ns).saturating_add(self.window_ns);
-        self.held.push(Reverse(Held { key, due_ns, event }));
+        let held = Held { key, due_ns, event };
+        self.held += 1;
+        if let Some(r) = self.open
+            && self.runs[r].back().is_some_and(|last| last.key < key)
+        {
+            self.runs[r].push_back(held);
+            return None;
+        }
+        let r = match self.free_runs.pop() {
+            Some(r) => r,
+            None => {
+                self.runs.push(VecDeque::new());
+                self.runs.len() - 1
+            }
+        };
+        self.runs[r].push_back(held);
+        self.heads.push(Reverse((key, r)));
+        self.open = Some(r);
         None
     }
 
     /// Releases, in order, every event that has been held for its window by
     /// `now_ns`, up to the first that has not.
     pub fn release(&mut self, now_ns: u64, out: &mut Vec<Event>) {
-        while self.held.peek().is_some_and(|Reverse(h)| h.due_ns <= now_ns) {
+        while let Some(&Reverse((_, r))) = self.heads.peek() {
+            if self.runs[r].front().is_none_or(|h| h.due_ns > now_ns) {
+                return;
+            }
             self.pop_into(out);
         }
     }
 
     /// Releases everything (the collectors have stopped).
     pub fn flush(&mut self, out: &mut Vec<Event>) {
-        while !self.held.is_empty() {
+        while !self.heads.is_empty() {
             self.pop_into(out);
         }
     }
 
+    /// Releases the first event of the run with the first key.
     fn pop_into(&mut self, out: &mut Vec<Event>) {
-        let Some(Reverse(h)) = self.held.pop() else { return };
+        let Some(Reverse((_, r))) = self.heads.pop() else { return };
+        let Some(h) = self.runs[r].pop_front() else { return };
+        self.held -= 1;
+        match self.runs[r].front() {
+            Some(next) => self.heads.push(Reverse((next.key, r))),
+            None => {
+                self.free_runs.push(r);
+                if self.open == Some(r) {
+                    self.open = None;
+                }
+            }
+        }
         self.released_up_to = self.released_up_to.max(h.event.ts_ns);
         out.push(h.event);
     }
 
     pub fn held(&self) -> usize {
-        self.held.len()
+        self.held
     }
 
     /// Events that arrived after later ones had already been released.
@@ -178,5 +220,56 @@ mod tests {
         s.release(1090, &mut out);
         assert_eq!(times(&out), vec![90, 100]);
         assert_eq!(s.stragglers(), 0);
+    }
+
+    /// Batches from several collectors, each in order or nearly, arriving
+    /// interleaved and released now and then: what comes out is what a
+    /// sort of everything by time, removals first, then arrival, gives,
+    /// as long as nothing is a straggler.
+    #[test]
+    fn merged_runs_release_what_a_sort_would() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let window = 1_000;
+        let mut s = Sequencer::new(window);
+        let mut sent: Vec<(u64, bool, u64, u64)> = Vec::new();
+        let mut out = Vec::new();
+        let mut clocks = [0u64; 4];
+        for step in 0..20_000u64 {
+            let now = step * 10;
+            // One collector's batch: its own clock, now and then a step back.
+            let c = next(4) as usize;
+            for _ in 0..next(8) {
+                clocks[c] += next(20);
+                let back = if next(10) == 0 { next(30) } else { 0 };
+                let ts = (now.saturating_sub(200) + clocks[c] % 200).saturating_sub(back).max(s.released_up_to + 1);
+                let e = if next(3) == 0 {
+                    Event::new(ts, Source::Ebpf, Body::Unmap { start: step, len: 1 })
+                } else {
+                    Event::new(ts, Source::Ebpf, Body::Mark { label: step.to_string().into() })
+                };
+                let removal = e.body.is_removal();
+                assert!(s.push(e, now).is_none());
+                sent.push((ts, !removal, s.arrivals, now));
+            }
+            if next(5) == 0 {
+                s.release(now, &mut out);
+            }
+        }
+        s.flush(&mut out);
+        assert_eq!(s.stragglers(), 0);
+        assert_eq!(s.held(), 0);
+        sent.sort_by_key(|&(ts, not_removal, arrival, _)| (ts, not_removal, arrival));
+        let got: Vec<u64> = out.iter().map(|e| e.ts_ns).collect();
+        let want: Vec<u64> = sent.iter().map(|&(ts, ..)| ts).collect();
+        assert_eq!(got, want);
+        let got_removals: Vec<bool> = out.iter().map(|e| e.body.is_removal()).collect();
+        let want_removals: Vec<bool> = sent.iter().map(|&(_, not_removal, ..)| !not_removal).collect();
+        assert_eq!(got_removals, want_removals);
     }
 }
