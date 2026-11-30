@@ -176,8 +176,15 @@ pub struct Model {
     newest_removal_ns: u64,
     /// Mappings that creations replaced lately, oldest first.
     displaced: VecDeque<Displaced>,
-    /// Thread stacks by start address.
+    /// Thread stacks by start address. They may overlap (a guess made
+    /// before tracing and an exact record, see [`Model::infer_stack`]).
     stacks: BTreeMap<u64, ThreadStack>,
+    /// At least the length of the longest of `stacks`, so that the stacks
+    /// overlapping a range are found without going through all of them:
+    /// every map and unmap asks, and a program can have thousands of
+    /// threads. Not stored; worked out again when first needed.
+    #[serde(skip)]
+    longest_stack: Option<u64>,
     /// Where the memory comes from, where a tracer saw the call that made
     /// it, by start address (see [`Origin`]). The ranges never overlap.
     origins: BTreeMap<u64, Origin>,
@@ -269,6 +276,7 @@ impl Model {
             newest_removal_ns: self.newest_removal_ns,
             displaced: self.displaced.clone(),
             stacks: self.stacks.clone(),
+            longest_stack: self.longest_stack,
             traced: self.traced,
             calls_traced: self.calls_traced,
             syncs: self.syncs,
@@ -800,7 +808,9 @@ impl Model {
         }
         self.remember_removal(start, end, ts);
         // Stacks whose memory is gone are no longer stacks.
-        self.stacks.retain(|_, st| st.end <= start || st.start >= end);
+        for k in self.stacks_overlapping(start, end) {
+            self.stacks.remove(&k);
+        }
     }
 
     fn protect(&mut self, start: u64, end: u64, perms: Perms, ts: u64) {
@@ -880,8 +890,10 @@ impl Model {
             return;
         }
         // A new thread receiving a cached stack replaces the old record.
-        self.stacks.retain(|_, st| st.end <= start || st.start >= end);
-        self.stacks.insert(start, ThreadStack { start, end, tls, owner: Some(tid), last_owner: tid, exact: true });
+        for k in self.stacks_overlapping(start, end) {
+            self.stacks.remove(&k);
+        }
+        self.insert_stack(ThreadStack { start, end, tls, owner: Some(tid), last_owner: tid, exact: true });
         let t = self.threads.entry(tid).or_insert_with(|| ThreadInfo::new(tid, "?".into(), ts));
         t.stack = Some((start, end));
         self.label_stacks(start, end);
@@ -915,8 +927,12 @@ impl Model {
         if self.stack_at(sp).is_some_and(|st| st.exact) {
             return;
         }
-        self.stacks.retain(|_, st| st.exact || st.end <= start || st.start >= end);
-        self.stacks.insert(start, ThreadStack { start, end, tls: 0, owner: Some(tid), last_owner: tid, exact: false });
+        for k in self.stacks_overlapping(start, end) {
+            if !self.stacks[&k].exact {
+                self.stacks.remove(&k);
+            }
+        }
+        self.insert_stack(ThreadStack { start, end, tls: 0, owner: Some(tid), last_owner: tid, exact: false });
         if let Some(t) = self.threads.get_mut(&tid) {
             t.stack = Some((start, end));
         }
@@ -924,9 +940,34 @@ impl Model {
     }
 
     /// Marks anonymous mappings that hold a thread stack as stacks.
+    /// The start addresses of the thread stacks overlapping `[start, end)`.
+    fn stacks_overlapping(&mut self, start: u64, end: u64) -> Vec<u64> {
+        if self.stacks.is_empty() || start >= end {
+            return Vec::new();
+        }
+        let stacks = &self.stacks;
+        let longest =
+            *self.longest_stack.get_or_insert_with(|| stacks.values().map(|st| st.end - st.start).max().unwrap_or(0));
+        self.stacks
+            .range(start.saturating_sub(longest)..end)
+            .filter(|(_, st)| st.end > start)
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    fn insert_stack(&mut self, st: ThreadStack) {
+        if let Some(longest) = &mut self.longest_stack {
+            *longest = (*longest).max(st.end - st.start);
+        }
+        self.stacks.insert(st.start, st);
+    }
+
     fn label_stacks(&mut self, start: u64, end: u64) {
-        let stacks: Vec<(u64, u64)> =
-            self.stacks.range(..end).map(|(_, st)| (st.start, st.end)).filter(|&(s, e)| s < end && e > start).collect();
+        let stacks: Vec<(u64, u64)> = self
+            .stacks_overlapping(start, end)
+            .into_iter()
+            .map(|k| (self.stacks[&k].start, self.stacks[&k].end))
+            .collect();
         for (s, e) in stacks {
             let keys: Vec<u64> = self.overlapping(s, e).map(|v| v.start).collect();
             for k in keys {
