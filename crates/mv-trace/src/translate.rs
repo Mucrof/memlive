@@ -80,6 +80,14 @@ pub struct Translator {
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
     /// Who the events come from.
     source: Source,
+    /// Per thread, the free it reported last, `(address, chunk header)`,
+    /// while nothing else of that thread came after it. This kernel's
+    /// uprobes report a thread's first free twice when return probes are
+    /// in use in the process: the repeat is the same free with nothing in
+    /// between, and is dropped.
+    last_free: HashMap<u32, (u64, u64)>,
+    /// Frees reported twice, whose repeat was dropped.
+    pub repeated_frees: u64,
 }
 
 /// The usable size of a glibc chunk from its header: the chunk size is in
@@ -114,6 +122,8 @@ impl Translator {
             next_stack: 1,
             symbolize: None,
             source: Source::Ebpf,
+            last_free: HashMap::new(),
+            repeated_frees: 0,
         }
     }
 
@@ -158,6 +168,7 @@ impl Translator {
     /// An annotation from the program's USDT probes: the same events the
     /// preload agent makes of the same calls.
     pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
+        self.last_free.remove(&r.tid);
         let end = r.text.iter().position(|&c| c == 0).unwrap_or(r.text.len());
         let text: Arc<str> = String::from_utf8_lossy(&r.text[..end]).into();
         let body = match r.kind {
@@ -190,6 +201,7 @@ impl Translator {
         frames: &[u64],
         out: &mut Vec<Event>,
     ) {
+        self.last_free.remove(&tid);
         let stack = self.intern(frames, ts_ns, out);
         let size = match func {
             func::CALLOC => a[0].wrapping_mul(a[1]),
@@ -210,6 +222,18 @@ impl Translator {
 
     pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
         let a = r.args;
+        // A free of the same block by the same thread, with nothing of
+        // that thread between the two: the probe fired twice for one call.
+        // (Freeing a block twice in a row is a double free, which glibc
+        // stops the program for.)
+        if r.kind == kind::FREE {
+            if self.last_free.insert(r.tid, (a[0], a[1])) == Some((a[0], a[1])) {
+                self.repeated_frees += 1;
+                return;
+            }
+        } else {
+            self.last_free.remove(&r.tid);
+        }
         let src = self.source;
         let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src, body });
         match r.kind {
@@ -436,6 +460,39 @@ mod tests {
 
     fn rec_free(ptr: u64, header: u64) -> Record {
         rec(kind::FREE, 9, 9, [ptr, header, 0, 0, 0, 0], 0)
+    }
+
+    #[test]
+    fn a_free_the_probe_reported_twice_is_taken_once() {
+        let mut t = Translator::new(None, |_, _| None);
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty(), "the same free, nothing in between");
+        assert_eq!(t.repeated_frees, 1);
+        // Allocated again and freed again: two frees.
+        let mut out = Vec::new();
+        let alloc = AllocRecord {
+            kind: kind::ALLOC,
+            tid: 11,
+            tgid: 10,
+            func: func::MALLOC,
+            entry_ns: 9,
+            ts_ns: 9,
+            args: [48, 0, 0],
+            ret: 0x7000,
+            nframes: 0,
+            _pad: 0,
+            frames: [0; mv_ebpf_common::ALLOC_FRAMES],
+        };
+        t.translate_alloc(&alloc, &mut out);
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
+        // Another thread's free of the same block is its own.
+        let mut other = rec_free(0x7000, 0x41);
+        other.tid = 12;
+        assert_eq!(run(&mut t, other).len(), 1);
+        // Anything of the thread in between makes it a second free.
+        run(&mut t, rec(kind::MADVISE, 1, 1, [0x9000, 4096, 4, 0, 0, 0], 0));
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
+        assert_eq!(t.repeated_frees, 1);
     }
 
     #[test]
