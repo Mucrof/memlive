@@ -637,15 +637,22 @@ impl Collectors {
         // eBPF first, so that nothing the target does from the first /proc
         // snapshot on is missed.
         let (tracer, why_not) = start_tracer(pid, poll, launch.as_ref(), &tx)?;
-        let mut sources = Vec::new();
+        let mut sources: Vec<String> = Vec::new();
         if let Some(t) = &tracer {
             cfg.interval = RECONCILE_INTERVAL;
             cfg.always_sync = true;
-            sources.push(match (&t.allocator, poll.alloc) {
-                (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
-                (Ok(_), _) => "eBPF + malloc",
-                (Err(_), _) => "eBPF",
-            });
+            sources.push(
+                match (&t.allocator, poll.alloc) {
+                    (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
+                    (Ok(_), _) => "eBPF + malloc",
+                    (Err(_), _) => "eBPF",
+                }
+                .to_string(),
+            );
+            // The program's own annotations, through its USDT probes.
+            if t.annotations > 0 {
+                sources.push(format!("{} annotation probes", t.annotations));
+            }
         }
         // Then the agent, and only then is a launched program let go.
         let mut agent_reader = None;
@@ -653,7 +660,7 @@ impl Collectors {
             Some(mut l) => {
                 if let Some(agent) = l.agent.take() {
                     agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
-                    sources.push("agent (malloc)");
+                    sources.push("agent (malloc)".to_string());
                 }
                 for note in l.notes.drain(..) {
                     let _ = tx.send(Message::Warning(note));

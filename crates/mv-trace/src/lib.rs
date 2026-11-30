@@ -15,6 +15,7 @@ pub mod bpf_stack;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
+pub mod usdt;
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -26,13 +27,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap as StdHashMap;
 use std::num::NonZeroU32;
+use std::path::Path;
 
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
 use mv_core::{Body, Event, Message, Source};
-use mv_ebpf_common::{AllocRecord, Config, LiveBlock, Record, kind, role, rss};
+use mv_ebpf_common::{AllocRecord, Config, LiveBlock, NoteRecord, Record, kind, role, rss};
 
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
@@ -159,6 +161,9 @@ pub struct Tracer {
     pub missing: Vec<String>,
     /// Which C library's allocator is traced, or why none is.
     pub allocator: Result<String, String>,
+    /// Annotation probe sites (USDT, from `include/mviewer.h`) attached in
+    /// the program's files.
+    pub annotations: usize,
     /// Stops after the reader, which holds its sender.
     _symbols: Option<Symbols>,
 }
@@ -172,6 +177,50 @@ fn libc_of(pid: u32) -> Option<String> {
         file.starts_with("libc.so") || file.starts_with("libc-")
     })?;
     Some(format!("/proc/{pid}/root{path}"))
+}
+
+/// The probes of `include/mviewer.h` (provider "mviewer"), with the eBPF
+/// program that receives each.
+const USDT_PROBES: &[(&str, &str)] =
+    &[("pool_alloc", "usdt_pool_alloc"), ("pool_free", "usdt_pool_free"), ("mark", "usdt_mark")];
+
+/// Most probe sites attached in one process.
+const MAX_PROBE_SITES: usize = 4096;
+
+/// Puts uprobes on the annotation probes of every executable file the
+/// target has mapped, and returns how many it put. Files mapped later
+/// (dlopen) are not looked at.
+fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
+    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { return 0 };
+    let mut files: Vec<&str> = maps
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let perms = f.nth(1)?;
+            let path = f.nth(3)?;
+            (perms.contains('x') && path.starts_with('/')).then_some(path)
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let Some(scope) = NonZeroU32::new(pid).map(UProbeScope::OneProcess) else { return 0 };
+    let mut attached = 0;
+    for file in files {
+        // Through the target's root, which is where its paths lead.
+        let path = format!("/proc/{pid}/root{file}");
+        let Ok(probes) = usdt::probes(Path::new(&path)) else { continue };
+        for probe in probes.iter().filter(|p| p.provider == "mviewer") {
+            let Some(&(_, prog)) = USDT_PROBES.iter().find(|(name, _)| *name == probe.name) else { continue };
+            let Some(Ok(p)) = ebpf.program_mut(prog).map(<&mut UProbe>::try_from) else { continue };
+            if p.fd().is_err() && p.load().is_err() {
+                continue;
+            }
+            if attached < MAX_PROBE_SITES && p.attach([probe.offset], &path, scope).is_ok() {
+                attached += 1;
+            }
+        }
+    }
+    attached
 }
 
 fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<String, String> {
@@ -348,6 +397,10 @@ impl Tracer {
             AllocMode::Off => Err("off".to_string()),
             _ => attach_allocator(&mut ebpf, pid, cfg.allocator_object.as_deref()),
         };
+        // The program's own annotations, where they are USDT probes in the
+        // files it has mapped. A launched program has not mapped its own yet:
+        // it gets the preload agent instead.
+        let annotations = if allocator.is_ok() && !cfg.from_start { attach_annotations(&mut ebpf, pid) } else { 0 };
 
         // The kernel side only sees counters change from now on, so start
         // from their current values.
@@ -398,7 +451,7 @@ impl Tracer {
             .name("mv-ebpf".into())
             .spawn(move || reader.run(&flag))
             .context("spawning the eBPF reader thread")?;
-        Ok(Tracer { stop, thread: Some(thread), stats, missing, allocator, _symbols: symbols })
+        Ok(Tracer { stop, thread: Some(thread), stats, missing, allocator, annotations, _symbols: symbols })
     }
 
     pub fn stats(&self) -> Arc<TraceStats> {
@@ -459,6 +512,11 @@ impl Reader {
                 if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     self.translator.translate_alloc(&r, &mut batch);
+                } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
+                    && item.len() >= size_of::<NoteRecord>()
+                {
+                    let r: NoteRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    self.translator.translate_note(&r, &mut batch);
                 } else if item.len() >= size_of::<Record>() {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     self.translator.translate(&r, &mut batch);
@@ -573,8 +631,8 @@ mod tests {
         }
         assert!(programs.iter().filter(|p| p.subprogram()).all(|p| !p.private_stack()), "subprograms are small");
         let uprobes: Vec<_> = programs.iter().filter(|p| p.preemptible()).collect();
-        let expected = ALLOC_FUNCTIONS.len() + FREE_FUNCTIONS.len() + 1;
-        assert_eq!(uprobes.len(), expected, "every allocation probe and alloc_return");
+        let expected = ALLOC_FUNCTIONS.len() + FREE_FUNCTIONS.len() + 1 + USDT_PROBES.len();
+        assert_eq!(uprobes.len(), expected, "every allocation probe, alloc_return and the annotation probes");
         assert_eq!(bpf_stack::private_stack_risk(OBJECT), None);
         // The analysis does see large stacks: the tracepoint programs, which
         // the kernel never runs twice at once on a CPU, have them.

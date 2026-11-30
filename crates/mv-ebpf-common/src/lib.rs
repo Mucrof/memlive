@@ -113,6 +113,30 @@ pub struct AllocRecord {
     pub frames: [u64; ALLOC_FRAMES],
 }
 
+/// Bytes of a pool's name or a mark's label kept in a [`NoteRecord`].
+pub const NOTE_TEXT: usize = 64;
+
+/// An annotation a program made through its USDT probes (`include/mviewer.h`):
+/// a block of its own pool allocated ([`kind::POOL_ALLOC`]) or freed
+/// ([`kind::POOL_FREE`]), or a mark ([`kind::MARK`]). Written by the probes'
+/// uprobes when mviewer attaches, where the preload agent is not there to
+/// receive the same calls.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NoteRecord {
+    pub kind: u32,
+    pub tid: u32,
+    pub tgid: u32,
+    pub _pad: u32,
+    pub ts_ns: u64,
+    /// The block, for pool records.
+    pub ptr: u64,
+    /// The block's size, for allocations.
+    pub size: u64,
+    /// The pool's name or the mark's label, ending with a zero byte.
+    pub text: [u8; NOTE_TEXT],
+}
+
 /// A live block in state mode (`LIVE` map, keyed by address).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

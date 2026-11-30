@@ -74,6 +74,70 @@ fn a_programs_own_pool_and_marks_are_reported() {
     drop(reader);
 }
 
+/// The header puts a USDT probe at each annotation: notes that mviewer
+/// finds in the program, each pointing at a nop.
+#[cfg(pools_program)]
+#[test]
+fn the_annotations_are_usdt_probes_in_the_program() {
+    use std::os::unix::fs::FileExt;
+    let path = std::path::Path::new(env!("MV_POOLS"));
+    let probes = mv_trace::usdt::probes(path).expect("reading the program");
+    let mut names: Vec<&str> = probes.iter().filter(|p| p.provider == "mviewer").map(|p| p.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names, vec!["mark", "pool_alloc", "pool_free"], "{probes:?}");
+    let file = std::fs::File::open(path).unwrap();
+    for p in &probes {
+        assert_eq!(p.args, "8@%rdi 8@%rsi 8@%rdx");
+        let mut byte = [0u8];
+        file.read_exact_at(&mut byte, p.offset).unwrap();
+        assert_eq!(byte[0], 0x90, "{} at {:#x} is a nop", p.name, p.offset);
+    }
+}
+
+/// Attached to with eBPF (root), where the preload agent is not there, the
+/// program's annotations arrive through its USDT probes.
+#[cfg(pools_program)]
+#[test]
+fn annotations_arrive_through_usdt_probes_when_attaching() {
+    use mv_trace::{TraceConfig, Tracer};
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let mut child =
+        Reap(Command::new(env!("MV_POOLS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting"));
+    let pid = child.0.id();
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).unwrap();
+    let a = hex(line.split_whitespace().nth(1).unwrap());
+    let (tx, rx) = mv_core::pipeline();
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx).expect("starting eBPF tracing");
+    assert!(tracer.annotations >= 3, "{} probe sites attached", tracer.annotations);
+    writeln!(child.0.stdin.as_mut().unwrap(), "again").unwrap();
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    let d = hex(&line);
+    let mut seen = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while seen.len() < 3 && std::time::Instant::now() < deadline {
+        let Ok(mv_core::Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+        for e in batch {
+            match e.body {
+                Body::PoolAlloc { pool, addr, size, .. } => seen.push(format!("alloc {pool} {addr:#x} {size}")),
+                Body::PoolFree { pool, addr } => seen.push(format!("free {pool} {addr:#x}")),
+                Body::Mark { label } => seen.push(format!("mark {label}")),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(seen, vec![format!("alloc bump {d:#x} 50"), format!("free bump {a:#x}"), "mark again".to_string()]);
+    writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
+    drop(tracer);
+}
+
 #[cfg(not(pools_program))]
 #[test]
 fn a_programs_own_pool_and_marks_are_reported() {

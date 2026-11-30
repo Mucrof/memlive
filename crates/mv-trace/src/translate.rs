@@ -13,7 +13,7 @@ use std::sync::mpsc::Sender;
 use mv_core::heap::StackId;
 use mv_core::vma::classify;
 use mv_core::{Body, Event, Perms, Source, Vma, VmaKind};
-use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, Record, func, kind};
+use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind};
 
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
@@ -153,6 +153,22 @@ impl Translator {
             let _ = tx.send((id, frames.to_vec()));
         }
         id
+    }
+
+    /// An annotation from the program's USDT probes: the same events the
+    /// preload agent makes of the same calls.
+    pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
+        let end = r.text.iter().position(|&c| c == 0).unwrap_or(r.text.len());
+        let text: Arc<str> = String::from_utf8_lossy(&r.text[..end]).into();
+        let body = match r.kind {
+            kind::POOL_ALLOC => {
+                let stack = self.intern(&[], r.ts_ns, out);
+                Body::PoolAlloc { pool: text, addr: r.ptr, size: r.size, stack }
+            }
+            kind::POOL_FREE => Body::PoolFree { pool: text, addr: r.ptr },
+            _ => Body::Mark { label: text },
+        };
+        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: Source::Ebpf, body });
     }
 
     pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {

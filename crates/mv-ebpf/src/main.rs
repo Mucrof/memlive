@@ -24,12 +24,16 @@
 
 use aya_ebpf::EbpfContext;
 use aya_ebpf::helpers::generated::{bpf_get_current_task_btf, bpf_get_stack, bpf_task_pt_regs};
-use aya_ebpf::helpers::{bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user};
+use aya_ebpf::helpers::{
+    bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
+    bpf_probe_read_user_str_bytes,
+};
 use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use mv_ebpf_common::{
-    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, LIVE_FRAMES, LiveBlock, Record, func, kind, role, rss,
+    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, LIVE_FRAMES, LiveBlock, NoteRecord, Record, func, kind, role,
+    rss,
 };
 
 /// Thread group ids being watched, with their [`role`].
@@ -659,6 +663,55 @@ pub fn free_sized_entry(ctx: ProbeContext) -> u32 {
 #[uprobe]
 pub fn free_aligned_sized_entry(ctx: ProbeContext) -> u32 {
     free_enter(ctx.arg::<u64>(0).unwrap_or(0), ctx.arg::<u64>(2).unwrap_or(0));
+    0
+}
+
+// ----- the annotation API's USDT probes ------------------------
+
+/// Writes an annotation: the probe site in `include/mviewer.h` puts the
+/// text's address, the block and its size in the first three argument
+/// registers. The text is copied straight into the ring, so the program
+/// keeps nothing on its stack (see `bpf_stack` in mv-trace).
+#[inline(always)]
+fn note(ctx: &ProbeContext, k: u32) {
+    let Some((tid, tgid, _)) = tracked() else { return };
+    let Some(mut entry) = EVENTS.reserve::<NoteRecord>(0) else {
+        count_lost();
+        return;
+    };
+    let r = entry.as_mut_ptr();
+    let text: u64 = ctx.arg(0).unwrap_or(0);
+    // SAFETY: `r` points to a reserved, writable record in the ring; the
+    // text is read through the helper, which fails safely.
+    unsafe {
+        (*r).kind = k;
+        (*r).tid = tid;
+        (*r).tgid = tgid;
+        (*r)._pad = 0;
+        (*r).ts_ns = bpf_ktime_get_ns();
+        (*r).ptr = ctx.arg(1).unwrap_or(0);
+        (*r).size = ctx.arg(2).unwrap_or(0);
+        (*r).text[0] = 0;
+        let _ = bpf_probe_read_user_str_bytes(text as *const u8, &mut (*r).text);
+    }
+    entry.submit(wake_flags());
+}
+
+#[uprobe]
+pub fn usdt_pool_alloc(ctx: ProbeContext) -> u32 {
+    note(&ctx, kind::POOL_ALLOC);
+    0
+}
+
+#[uprobe]
+pub fn usdt_pool_free(ctx: ProbeContext) -> u32 {
+    note(&ctx, kind::POOL_FREE);
+    0
+}
+
+#[uprobe]
+pub fn usdt_mark(ctx: ProbeContext) -> u32 {
+    note(&ctx, kind::MARK);
     0
 }
 
