@@ -11,3 +11,4 @@ mv-ebpf-common = { path = "../mv-ebpf-common", features = ["user"] }
 anyhow.workspace = true
 libc.workspace = true
 aya = "0.16"
+blazesym = "0.2"

@@ -10,6 +10,7 @@
 //! not available, [`Tracer::start`] fails with an explanation, and mviewer
 //! keeps polling /proc instead.
 
+pub mod symbols;
 pub mod tracefs;
 pub mod translate;
 
@@ -21,12 +22,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap as StdHashMap;
+use std::num::NonZeroU32;
+
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
-use aya::programs::TracePoint;
+use aya::programs::uprobe::UProbeScope;
+use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
 use mv_core::{Body, Event, Message, Source};
-use mv_ebpf_common::{Config, Record, role, rss};
+use mv_ebpf_common::{AllocRecord, Config, LiveBlock, Record, kind, role, rss};
 
+use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
 
 /// The compiled programs (empty when built without eBPF support).
@@ -66,6 +72,36 @@ const ATTACH: &[(&str, &str, &str, bool)] = &[
     ("rss_stat", "kmem", "rss_stat", false),
 ];
 
+/// How allocations are traced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocMode {
+    /// Not at all: no uprobes, no cost to malloc.
+    Off,
+    /// Every allocation and free, with its stack and thread.
+    Events,
+    /// Only the set of live blocks, kept in the kernel and read once per
+    /// second: no history and frees timed to the second, but far less
+    /// traffic for programs that allocate millions of times per second.
+    State,
+}
+
+/// The allocation functions and their entry programs. The return of each is
+/// handled by `alloc_return`.
+const ALLOC_FUNCTIONS: &[(&str, &str)] = &[
+    ("malloc", "malloc_enter"),
+    ("calloc", "calloc_enter"),
+    ("realloc", "realloc_enter"),
+    ("reallocarray", "reallocarray_enter"),
+    ("aligned_alloc", "aligned_alloc_enter"),
+    ("memalign", "memalign_enter"),
+    ("posix_memalign", "posix_memalign_enter"),
+    ("valloc", "valloc_enter"),
+    ("pvalloc", "pvalloc_enter"),
+];
+
+const FREE_FUNCTIONS: &[(&str, &str)] =
+    &[("free", "free_entry"), ("free_sized", "free_sized_entry"), ("free_aligned_sized", "free_aligned_sized_entry")];
+
 #[derive(Clone, Debug)]
 pub struct TraceConfig {
     /// Size of the ring buffer between kernel and user side, in bytes (a
@@ -75,6 +111,11 @@ pub struct TraceConfig {
     pub sp_interval: Duration,
     /// How often the memory counters are read from the kernel side.
     pub rss_interval: Duration,
+    pub alloc: AllocMode,
+    /// Allocations smaller than this are not traced.
+    pub min_alloc: u64,
+    /// Most live blocks state mode can hold.
+    pub live_capacity: u32,
 }
 
 impl Default for TraceConfig {
@@ -83,6 +124,9 @@ impl Default for TraceConfig {
             ring_bytes: 16 << 20,
             sp_interval: Duration::from_millis(50),
             rss_interval: Duration::from_millis(50),
+            alloc: AllocMode::Events,
+            min_alloc: 0,
+            live_capacity: 1 << 20,
         }
     }
 }
@@ -102,6 +146,57 @@ pub struct Tracer {
     /// Programs that could not be attached, with the reason; tracing works
     /// without them, with less detail.
     pub missing: Vec<String>,
+    /// Which C library's allocator is traced, or why none is.
+    pub allocator: Result<String, String>,
+    /// Stops after the reader, which holds its sender.
+    _symbols: Option<Symbols>,
+}
+
+/// The C library `pid` uses, as a path that reaches it from our mount
+/// namespace too (through /proc/<pid>/root).
+fn libc_of(pid: u32) -> Option<String> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let path = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).find(|p| {
+        let file = p.rsplit('/').next().unwrap_or("");
+        file.starts_with("libc.so") || file.starts_with("libc-")
+    })?;
+    Some(format!("/proc/{pid}/root{path}"))
+}
+
+fn attach_allocator(ebpf: &mut Ebpf, pid: u32) -> Result<String, String> {
+    let libc = libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?;
+    let scope = UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?);
+    let mut attach = |prog: &str, symbol: &str| -> Result<(), String> {
+        let p: &mut UProbe = ebpf
+            .program_mut(prog)
+            .ok_or_else(|| format!("{prog} missing from the object"))?
+            .try_into()
+            .map_err(|e| format!("{e}"))?;
+        if p.fd().is_err() {
+            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+        }
+        p.attach([symbol], &libc, scope).map(|_| ()).map_err(|e| format!("{symbol}: {e}"))
+    };
+    for &(symbol, prog) in ALLOC_FUNCTIONS {
+        // reallocarray, aligned_alloc and the rest exist in every glibc of
+        // the last ten years, but other C libraries may lack some.
+        if attach(prog, symbol).is_ok() {
+            attach("alloc_return", symbol)?;
+        } else if symbol == "malloc" {
+            return Err(format!("cannot probe malloc in {libc}"));
+        }
+    }
+    let mut frees = 0;
+    for &(symbol, prog) in FREE_FUNCTIONS {
+        // free_sized and free_aligned_sized are new in glibc 2.43.
+        if attach(prog, symbol).is_ok() {
+            frees += 1;
+        }
+    }
+    if frees == 0 {
+        return Err(format!("cannot probe free in {libc}"));
+    }
+    Ok(libc.split("/root").nth(1).unwrap_or(&libc).to_string())
 }
 
 /// The tracepoint layouts this kernel uses.
@@ -165,10 +260,14 @@ fn load(cfg: &TraceConfig) -> Result<Ebpf> {
     if !built_in() {
         bail!("this mviewer was built without eBPF support (see crates/mv-ebpf/README.md)");
     }
-    let ebpf = EbpfLoader::new().map_max_entries("EVENTS", cfg.ring_bytes).load(OBJECT).map_err(|e| {
-        let hint = if unsafe { libc::geteuid() } != 0 { " (eBPF needs root: run mviewer with sudo)" } else { "" };
-        anyhow::anyhow!("loading the eBPF programs: {e}{hint}")
-    })?;
+    let ebpf = EbpfLoader::new()
+        .map_max_entries("EVENTS", cfg.ring_bytes)
+        .map_max_entries("LIVE", cfg.live_capacity)
+        .load(OBJECT)
+        .map_err(|e| {
+            let hint = if unsafe { libc::geteuid() } != 0 { " (eBPF needs root: run mviewer with sudo)" } else { "" };
+            anyhow::anyhow!("loading the eBPF programs: {e}{hint}")
+        })?;
     Ok(ebpf)
 }
 
@@ -188,6 +287,15 @@ pub fn probe() -> Result<Vec<(String, Result<(), String>)>> {
         };
         out.push((prog.to_string(), result));
     }
+    // The allocation probes (uprobes on the C library).
+    let uprobes = ALLOC_FUNCTIONS.iter().chain(FREE_FUNCTIONS).map(|&(_, prog)| prog).chain(["alloc_return"]);
+    for prog in uprobes {
+        let result = match ebpf.program_mut(prog).map(<&mut UProbe>::try_from) {
+            Some(Ok(p)) => p.load().map_err(|e| format!("{e}")),
+            _ => Err("missing from the object".to_string()),
+        };
+        out.push((prog.to_string(), result));
+    }
     Ok(out)
 }
 
@@ -197,6 +305,8 @@ impl Tracer {
         let mut ebpf = load(&cfg)?;
         let mut layout = layout();
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
+        layout.min_alloc = cfg.min_alloc;
+        layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
         Array::<_, Config>::try_from(ebpf.map_mut("CONFIG").context("CONFIG map")?)?.set(0, &layout, 0)?;
 
         let mut missing = Vec::new();
@@ -213,6 +323,11 @@ impl Tracer {
                 Err(e) => missing.push(format!("{prog}: {e:#}")),
             }
         }
+
+        let allocator = match cfg.alloc {
+            AllocMode::Off => Err("off".to_string()),
+            _ => attach_allocator(&mut ebpf, pid),
+        };
 
         // The kernel side only sees counters change from now on, so start
         // from their current values.
@@ -231,17 +346,38 @@ impl Tracer {
         let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map")?)?;
         let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
         let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
-        let translator = Translator::new(current_brk(pid), resolve_fd);
+        let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
+        let symbols = allocator.is_ok().then(|| Symbols::spawn(pid, tx.clone(), mv_core_clock));
+        let mut translator = Translator::new(current_brk(pid), resolve_fd);
+        if let Some(s) = &symbols {
+            translator = translator.with_symbolizer(s.sender());
+        }
+        if allocator.is_ok() {
+            // From here on every allocation is seen; older blocks are unknown.
+            let _ = tx.send(Message::Events(vec![Event::new(mv_core_clock(), Source::Ebpf, Body::HeapTraced)]));
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TraceStats::default());
-        let reader = Reader { ebpf, ring, rss, lost, translator, tx, cfg, stats: stats.clone() };
+        let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
+        let reader = Reader {
+            ebpf,
+            ring,
+            rss,
+            lost,
+            live: state_mode.then_some(live),
+            known: StdHashMap::new(),
+            translator,
+            tx,
+            cfg,
+            stats: stats.clone(),
+        };
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-ebpf".into())
             .spawn(move || reader.run(&flag))
             .context("spawning the eBPF reader thread")?;
-        Ok(Tracer { stop, thread: Some(thread), stats, missing })
+        Ok(Tracer { stop, thread: Some(thread), stats, missing, allocator, _symbols: symbols })
     }
 
     pub fn stats(&self) -> Arc<TraceStats> {
@@ -265,6 +401,10 @@ struct Reader {
     ring: RingBuf<MapData>,
     rss: Array<MapData, u64>,
     lost: PerCpuArray<MapData, u64>,
+    /// State mode: the kernel's live blocks, and what the last scan found
+    /// (address → size, time).
+    live: Option<HashMap<MapData, u64, LiveBlock>>,
+    known: StdHashMap<u64, (u64, u64)>,
     translator: Translator,
     tx: Sender<Message>,
     cfg: TraceConfig,
@@ -279,6 +419,7 @@ const POLL_MS: i32 = 10;
 impl Reader {
     fn run(mut self, stop: &AtomicBool) {
         let mut last_counters = Instant::now();
+        let mut last_scan = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = 0u64;
         let mut batch = Vec::new();
@@ -287,13 +428,25 @@ impl Reader {
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
             while let Some(item) = self.ring.next() {
-                if item.len() >= size_of::<Record>() {
-                    // SAFETY: the kernel side writes whole `Record`s; the
-                    // ring gives no alignment guarantee, hence unaligned.
+                if item.len() < 4 {
+                    continue;
+                }
+                let kind = u32::from_ne_bytes(item[..4].try_into().expect("4 bytes"));
+                // SAFETY (both reads): the kernel side writes whole records of
+                // the type its kind says; the ring gives no alignment
+                // guarantee, hence unaligned reads.
+                if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
+                    let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    self.translator.translate_alloc(&r, &mut batch);
+                } else if item.len() >= size_of::<Record>() {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     self.translator.translate(&r, &mut batch);
-                    self.stats.records.fetch_add(1, Ordering::Relaxed);
                 }
+                self.stats.records.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.live.is_some() && last_scan.elapsed() >= Duration::from_secs(1) {
+                last_scan = Instant::now();
+                self.scan_live(&mut batch);
             }
             if last_counters.elapsed() >= self.cfg.rss_interval {
                 last_counters = Instant::now();
@@ -303,6 +456,46 @@ impl Reader {
                 return;
             }
         }
+    }
+
+    /// State mode: compares the kernel's live blocks with the last scan.
+    /// New blocks are reported with their allocation time; blocks that are
+    /// gone are reported freed at the scan, the latest time they can have
+    /// been freed.
+    fn scan_live(&mut self, batch: &mut Vec<Event>) {
+        let Some(live) = &self.live else { return };
+        let now = mv_core_clock();
+        let mut seen = StdHashMap::with_capacity(self.known.len());
+        let mut fresh = Vec::new();
+        for (addr, b) in live.iter().filter_map(Result::ok) {
+            if self.known.get(&addr) != Some(&(b.size, b.ts_ns)) {
+                fresh.push((addr, b));
+            }
+            seen.insert(addr, (b.size, b.ts_ns));
+        }
+        for (&addr, &(size, ts)) in &self.known {
+            match seen.get(&addr) {
+                Some(&same) if same == (size, ts) => {}
+                // Freed, and the address given to a new block: the free
+                // happened before that block's allocation, which is the
+                // only bound known. Stamping it at the scan instead would
+                // put it after the new block and remove that.
+                Some(&(_, reborn)) => batch.push(Event::new(
+                    reborn.saturating_sub(1),
+                    Source::Ebpf,
+                    Body::Free { addr, size: Some(size) },
+                )),
+                None => batch.push(Event::new(now, Source::Ebpf, Body::Free { addr, size: Some(size) })),
+            }
+        }
+        for (addr, b) in fresh {
+            let frames = &b.frames[..(b.nframes as usize).min(b.frames.len())];
+            let stack = self.translator.intern(frames, b.ts_ns, batch);
+            let mut e = Event::new(b.ts_ns, Source::Ebpf, Body::Alloc { addr, size: b.size, stack });
+            e.tid = b.tid;
+            batch.push(e);
+        }
+        self.known = seen;
     }
 
     fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut u64, batch: &mut Vec<Event>) {

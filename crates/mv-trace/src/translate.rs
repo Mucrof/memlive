@@ -6,9 +6,13 @@
 
 use std::sync::Arc;
 
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+
+use mv_core::heap::StackId;
 use mv_core::vma::classify;
-use mv_core::{Body, Event, Perms, Source, Vma};
-use mv_ebpf_common::{Record, kind};
+use mv_core::{Body, Event, Perms, Source, Vma, VmaKind};
+use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, Record, func, kind};
 
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
@@ -39,6 +43,19 @@ pub struct Translator {
     brk: Option<u64>,
     /// Looks up an open file descriptor of the target: `(tgid, fd)`.
     resolve_fd: Box<dyn FnMut(u32, i32) -> Option<FileInfo> + Send>,
+    /// Interned stacks. Ids start at 1 (0 is "no stack").
+    stacks: HashMap<Vec<u64>, StackId>,
+    /// Where new stacks go to be named.
+    symbolize: Option<Sender<(StackId, Vec<u64>)>>,
+}
+
+/// The usable size of a glibc chunk from its header: the chunk size is in
+/// the upper bits, flags in the lowest three (bit 1: mapped by mmap, which
+/// has a 16-byte overhead instead of 8). Implausible values give `None`.
+pub fn glibc_usable_size(header: u64) -> Option<u64> {
+    let chunk = header & !7;
+    let overhead = if header & 2 != 0 { 16 } else { 8 };
+    (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
 }
 
 fn perms(prot: u64, shared: bool) -> Perms {
@@ -57,7 +74,51 @@ impl Translator {
     /// `brk` is the program break when tracing starts (the end of `[heap]`
     /// in the maps, or the start of the heap area if it is still empty).
     pub fn new(brk: Option<u64>, resolve_fd: impl FnMut(u32, i32) -> Option<FileInfo> + Send + 'static) -> Translator {
-        Translator { brk, resolve_fd: Box::new(resolve_fd) }
+        Translator { brk, resolve_fd: Box::new(resolve_fd), stacks: HashMap::new(), symbolize: None }
+    }
+
+    /// Sends each new stack to the symbolizer.
+    pub fn with_symbolizer(mut self, tx: Sender<(StackId, Vec<u64>)>) -> Translator {
+        self.symbolize = Some(tx);
+        self
+    }
+
+    /// The id of `frames`, announcing a new stack with a `Stack` event.
+    pub fn intern(&mut self, frames: &[u64], ts: u64, out: &mut Vec<Event>) -> StackId {
+        if frames.is_empty() {
+            return mv_core::heap::NO_STACK;
+        }
+        if let Some(&id) = self.stacks.get(frames) {
+            return id;
+        }
+        let id = self.stacks.len() as StackId + 1;
+        self.stacks.insert(frames.to_vec(), id);
+        out.push(Event::new(ts, Source::Ebpf, Body::Stack { id, frames: frames.to_vec() }));
+        if let Some(tx) = &self.symbolize {
+            let _ = tx.send((id, frames.to_vec()));
+        }
+        id
+    }
+
+    pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
+        let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
+        let stack = self.intern(frames, r.ts_ns, out);
+        let a = r.args;
+        let size = match r.func {
+            func::CALLOC => a[0].wrapping_mul(a[1]),
+            func::REALLOC => a[1],
+            func::REALLOCARRAY => a[1].wrapping_mul(a[2]),
+            func::ALIGNED_ALLOC | func::MEMALIGN => a[1],
+            func::POSIX_MEMALIGN => a[2],
+            _ => a[0],
+        };
+        let body = match r.func {
+            func::REALLOC | func::REALLOCARRAY if a[0] != 0 => {
+                Body::Realloc { old: a[0], new: r.ret, size, begin_ns: r.entry_ns, stack }
+            }
+            _ => Body::Alloc { addr: r.ret, size, stack },
+        };
+        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: Source::Ebpf, body });
     }
 
     pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
@@ -95,7 +156,15 @@ impl Translator {
                     }
                     vma.kind = classify(perms, vma.inode.max(1), vma.name.as_deref());
                 }
+                // Made inside malloc: an arena, or a block too large for one.
+                if r.flags & FLAG_IN_ALLOCATOR != 0 && anonymous {
+                    vma.kind = VmaKind::Malloc;
+                }
                 push(r.ts_ns, Body::Map(vma));
+            }
+            kind::FREE => {
+                let size = if a[2] != 0 { Some(a[2]) } else { glibc_usable_size(a[1]) };
+                push(r.entry_ns, Body::Free { addr: a[0], size });
             }
             kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]) }),
             kind::MREMAP => push(
@@ -184,7 +253,7 @@ mod tests {
     use super::*;
 
     fn rec(kind: u32, entry: u64, exit: u64, args: [u64; 6], ret: i64) -> Record {
-        Record { kind, tid: 11, tgid: 10, _pad: 0, entry_ns: entry, ts_ns: exit, args, ret }
+        Record { kind, tid: 11, tgid: 10, flags: 0, entry_ns: entry, ts_ns: exit, args, ret }
     }
 
     fn run(t: &mut Translator, r: Record) -> Vec<Event> {
@@ -228,6 +297,48 @@ mod tests {
         assert_eq!(shrink[0].ts_ns, 30);
         assert_eq!(shrink[0].body, Body::Unmap { start: 0x55_0001_0000, len: 0x12000 });
         assert!(run(&mut t, rec(kind::BRK, 50, 60, [0, 0, 0, 0, 0, 0], 0x55_0001_0000)).is_empty(), "a query");
+    }
+
+    #[test]
+    fn allocations_reallocs_and_frees() {
+        let mut t = Translator::new(None, |_, _| None);
+        let mut frames = [0u64; mv_ebpf_common::ALLOC_FRAMES];
+        frames[..3].copy_from_slice(&[0x401000, 0x402000, 0x403000]);
+        let rec = |f, args, ret| AllocRecord {
+            kind: kind::ALLOC,
+            tid: 11,
+            tgid: 10,
+            func: f,
+            entry_ns: 5,
+            ts_ns: 6,
+            args,
+            ret,
+            nframes: 3,
+            _pad: 0,
+            frames,
+        };
+        let mut out = Vec::new();
+        t.translate_alloc(&rec(func::CALLOC, [4, 16, 0], 0x5000), &mut out);
+        assert!(matches!(out[0].body, Body::Stack { id: 1, .. }), "a new stack is announced first");
+        assert_eq!(out[1].body, Body::Alloc { addr: 0x5000, size: 64, stack: 1 });
+        out.clear();
+        t.translate_alloc(&rec(func::REALLOC, [0x5000, 128, 0], 0x6000), &mut out);
+        assert_eq!(
+            out,
+            vec![Event {
+                ts_ns: 6,
+                tid: 11,
+                src: Source::Ebpf,
+                body: Body::Realloc { old: 0x5000, new: 0x6000, size: 128, begin_ns: 5, stack: 1 }
+            }]
+        );
+        // A free of a block from before tracing: glibc's header gives 0x40 - 8.
+        let f = run(&mut t, rec_free(0x7000, 0x41));
+        assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38) });
+    }
+
+    fn rec_free(ptr: u64, header: u64) -> Record {
+        rec(kind::FREE, 9, 9, [ptr, header, 0, 0, 0, 0], 0)
     }
 
     #[test]

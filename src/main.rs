@@ -80,11 +80,31 @@ enum Via {
     Poll,
 }
 
+/// How allocations are traced (needs eBPF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Alloc {
+    /// Every malloc, free and realloc, with its stack and thread. Costs the
+    /// target a few microseconds per call.
+    Events,
+    /// Only the set of live blocks, read once per second: for programs that
+    /// allocate millions of times per second. No history between reads.
+    State,
+    /// No allocation tracing.
+    Off,
+}
+
 #[derive(Args)]
 struct PollArgs {
     /// How to follow changes to the address space and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
+    /// How to trace allocations (malloc and free) when eBPF is used.
+    #[arg(long, value_enum, default_value_t = Alloc::Events)]
+    alloc: Alloc,
+    /// Do not trace allocations smaller than this (for example 4K), which
+    /// lowers the cost for programs that make many small ones.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
+    min_alloc: Option<u64>,
     /// Snapshots of the mapping list per second (1-100).
     #[arg(long, default_value_t = 10)]
     hz: u32,
@@ -125,6 +145,10 @@ impl PollArgs {
     }
 }
 
+fn parse_size_arg(s: &str) -> Result<u64, String> {
+    mv_core::units::parse_size(s).ok_or_else(|| format!("not a size: {s} (examples: 64, 4K, 2M)"))
+}
+
 fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
     TargetSummary {
         pid: info.pid,
@@ -144,7 +168,8 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
 /// tracer, or why it is not used (for the header).
-fn start_tracer(pid: u32, via: Via, tx: &mpsc::Sender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
+fn start_tracer(pid: u32, poll: &PollArgs, tx: &mpsc::Sender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
+    let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
     match via {
         Via::Poll => return Ok((None, String::new())),
@@ -152,8 +177,22 @@ fn start_tracer(pid: u32, via: Via, tx: &mpsc::Sender<Message>) -> Result<(Optio
         Via::Auto if !mv_trace::built_in() => return Ok((None, "built without eBPF".into())),
         _ => {}
     }
-    match mv_trace::Tracer::start(pid, mv_trace::TraceConfig::default(), tx.clone()) {
+    let cfg = mv_trace::TraceConfig {
+        alloc: match poll.alloc {
+            Alloc::Events => mv_trace::AllocMode::Events,
+            Alloc::State => mv_trace::AllocMode::State,
+            Alloc::Off => mv_trace::AllocMode::Off,
+        },
+        min_alloc: poll.min_alloc.unwrap_or(0),
+        ..Default::default()
+    };
+    match mv_trace::Tracer::start(pid, cfg, tx.clone()) {
         Ok(t) => {
+            if let Err(why) = &t.allocator
+                && poll.alloc != Alloc::Off
+            {
+                let _ = tx.send(Message::Warning(format!("allocations are not traced: {why}")));
+            }
             if !t.missing.is_empty() {
                 let _ =
                     tx.send(Message::Warning(format!("eBPF: some detail is unavailable: {}", t.missing.join("; "))));
@@ -217,11 +256,16 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
     // eBPF first, so that nothing the target does from the first /proc
     // snapshot on is missed.
-    let (tracer, why_not) = start_tracer(pid, poll.via, &tx)?;
-    target.events = if tracer.is_some() {
+    let (tracer, why_not) = start_tracer(pid, poll, &tx)?;
+    target.events = if let Some(t) = &tracer {
         cfg.interval = RECONCILE_INTERVAL;
         cfg.always_sync = true;
-        "eBPF + /proc each 1s".into()
+        let heap = match (&t.allocator, poll.alloc) {
+            (Ok(_), Alloc::State) => " + live blocks each 1s",
+            (Ok(_), _) => " + malloc",
+            (Err(_), _) => "",
+        };
+        format!("eBPF{heap} + /proc each 1s")
     } else {
         let hz = 1000 / cfg.interval.as_millis().max(1);
         if why_not.is_empty() { format!("polling /proc {hz} Hz") } else { format!("polling /proc {hz} Hz ({why_not})") }

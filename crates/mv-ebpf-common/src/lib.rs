@@ -39,7 +39,83 @@ pub mod kind {
     pub const EXEC: u32 = 12;
     /// A thread was switched off its CPU: arg 0 is its user stack pointer.
     pub const STACK_POINTER: u32 = 13;
+    /// An allocation function returned: an [`super::AllocRecord`].
+    pub const ALLOC: u32 = 20;
+    /// free, free_sized or free_aligned_sized was entered: args are the
+    /// pointer, the 8 bytes before it (glibc's chunk header, which holds the
+    /// chunk size), and the size given to free_sized (0 if none).
+    pub const FREE: u32 = 21;
 }
+
+/// Allocation functions, in [`AllocRecord::func`].
+pub mod func {
+    /// malloc(size)
+    pub const MALLOC: u32 = 1;
+    /// calloc(count, size)
+    pub const CALLOC: u32 = 2;
+    /// realloc(ptr, size)
+    pub const REALLOC: u32 = 3;
+    /// reallocarray(ptr, count, size)
+    pub const REALLOCARRAY: u32 = 4;
+    /// aligned_alloc(alignment, size)
+    pub const ALIGNED_ALLOC: u32 = 5;
+    /// memalign(alignment, size)
+    pub const MEMALIGN: u32 = 6;
+    /// posix_memalign(&ptr, alignment, size): the block is returned through
+    /// the first argument.
+    pub const POSIX_MEMALIGN: u32 = 7;
+    /// valloc(size)
+    pub const VALLOC: u32 = 8;
+    /// pvalloc(size)
+    pub const PVALLOC: u32 = 9;
+}
+
+/// Frames of user stack captured per allocation. The site of an allocation
+/// is normally within the first few (malloc's caller, maybe operator new
+/// and a container's growth function, then the code that wanted memory).
+pub const ALLOC_FRAMES: usize = 16;
+
+/// Bit in [`Record::flags`]: the system call was made while the thread was
+/// inside an allocation function, so the mapping belongs to the allocator.
+pub const FLAG_IN_ALLOCATOR: u32 = 1;
+
+/// One allocation, written by the return probe of the outermost allocation
+/// call of a thread.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AllocRecord {
+    pub kind: u32,
+    pub tid: u32,
+    pub tgid: u32,
+    /// Which function ([`func`]).
+    pub func: u32,
+    pub entry_ns: u64,
+    pub ts_ns: u64,
+    /// The function's first three arguments.
+    pub args: [u64; 3],
+    /// The return value: the block's address (or, for posix_memalign, the
+    /// address it stored).
+    pub ret: u64,
+    /// How many of `frames` are valid.
+    pub nframes: u32,
+    pub _pad: u32,
+    /// Return addresses, innermost first, starting in malloc's caller.
+    pub frames: [u64; ALLOC_FRAMES],
+}
+
+/// A live block in state mode (`LIVE` map, keyed by address).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LiveBlock {
+    pub size: u64,
+    pub ts_ns: u64,
+    pub tid: u32,
+    pub nframes: u32,
+    pub frames: [u64; LIVE_FRAMES],
+}
+
+/// Frames kept per live block in state mode, where memory is per block.
+pub const LIVE_FRAMES: usize = 8;
 
 /// One traced operation, written by the kernel side into the ring buffer.
 #[repr(C)]
@@ -50,7 +126,8 @@ pub struct Record {
     pub tid: u32,
     /// Its process (thread group).
     pub tgid: u32,
-    pub _pad: u32,
+    /// See [`FLAG_IN_ALLOCATOR`].
+    pub flags: u32,
     /// CLOCK_MONOTONIC when the system call was entered (0 for tracepoints
     /// that are not system calls).
     pub entry_ns: u64,
@@ -103,6 +180,12 @@ pub struct Config {
     pub pt_regs_sp: u32,
     /// Minimum time between two stack-pointer samples of one thread.
     pub sp_interval_ns: u64,
+    /// Allocations smaller than this are not reported (0: all).
+    pub min_alloc: u64,
+    /// 0: report every allocation and free; 1: state mode, only keep the
+    /// live blocks in the `LIVE` map, which the user side reads.
+    pub alloc_state_mode: u32,
+    pub _pad: u32,
 }
 
 impl Default for Config {
@@ -119,6 +202,9 @@ impl Default for Config {
             rss_size: u32::MAX,
             pt_regs_sp: u32::MAX,
             sp_interval_ns: 50_000_000,
+            min_alloc: 0,
+            alloc_state_mode: 0,
+            _pad: 0,
         }
     }
 }
@@ -130,4 +216,6 @@ mod user {
     // `_pad` field takes the only gap).
     unsafe impl aya::Pod for super::Record {}
     unsafe impl aya::Pod for super::Config {}
+    unsafe impl aya::Pod for super::AllocRecord {}
+    unsafe impl aya::Pod for super::LiveBlock {}
 }
