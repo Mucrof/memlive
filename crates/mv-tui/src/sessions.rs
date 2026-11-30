@@ -96,7 +96,11 @@ pub struct Process {
 
 impl Process {
     fn new(app: App, rx: Receiver<Message>) -> Process {
-        Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None, synced: None }
+        // A session that starts from a model (a viewer that connected to
+        // `mviewer serve` later) leaves the children it lists already to
+        // whoever followed them then.
+        let children_seen = app.live().children().len();
+        Process { app, rx, ended: false, children_seen, exit_told: false, ended_at: None, synced: None }
     }
 }
 

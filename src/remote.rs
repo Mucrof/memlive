@@ -638,6 +638,16 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     // has ended, until Ctrl-C; with --stay, until Ctrl-C only).
     while !INTERRUPTED.load(Ordering::Relaxed) && (stay || server.connected() > 0) {
         std::thread::sleep(Duration::from_millis(100));
+        // With no viewer to follow them, children forked meanwhile are not
+        // followed: their streams would fill, and the readers that fill
+        // them would wait, and the program with them.
+        if let Some(f) = &server.family
+            && server.connected() == 0
+        {
+            for child in f.untaken() {
+                f.close(child);
+            }
+        }
     }
     accepting.store(false, Ordering::Relaxed);
     let _ = acceptor.join();

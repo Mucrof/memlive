@@ -138,6 +138,11 @@ impl Family {
         self.streams().remove(&child);
     }
 
+    /// The children whose streams no session took yet.
+    pub fn untaken(&self) -> Vec<u32> {
+        self.streams().iter().filter(|(_, s)| s.events.is_some()).map(|(&c, _)| c).collect()
+    }
+
     /// Mviewer quits: no new child is followed, and the streams no session
     /// took are closed, so that no reader waits for room in one.
     pub fn close_all(&self) {
