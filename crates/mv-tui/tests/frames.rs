@@ -379,3 +379,60 @@ fn arena() {
 fn diff() {
     check(ColorMode::Diff, "diff");
 }
+
+/// Call stacks with callers for two of the sites, and a cell that holds
+/// blocks of two call paths of the same site, for the inspector and the
+/// Sites tab.
+fn with_call_stacks(app: &mut App) {
+    let stack = |id: u32, names: &[&str]| {
+        let frames = (0..names.len() as u64).map(|i| EXE + 0x2000 + 0x100 * u64::from(id) + 8 * i).collect();
+        [
+            by(32 * S, 4242, Body::Stack { id, frames }),
+            by(32 * S, 4242, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
+        ]
+    };
+    let mut events = Vec::new();
+    events.extend(stack(
+        1,
+        &["operator new(unsigned long)", "Cache::grow()", "Cache::insert(Key const&)", "Loader::run()", "main"],
+    ));
+    events.extend(stack(4, &["malloc", "Cache::grow()", "Cache::warm()", "main"]));
+    for (k, stack) in [4u32, 1, 4].into_iter().enumerate() {
+        let addr = ARENA + 0x1e010 + 0x100 * k as u64;
+        events.push(by(33 * S + k as u64, 4243, Body::Alloc { addr, size: 0x80, stack }));
+    }
+    app.ingest(Message::Events(events));
+}
+
+#[test]
+fn inspector_shows_the_call_stack_of_the_picked_block() {
+    let mut app = process();
+    with_call_stacks(&mut app);
+    app.color_mode = ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1024;
+    app.jump_to(ARENA + 0x1e000);
+    // The second block of the cell, through the second call path.
+    app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    insta::assert_snapshot!("inspector_call_stack", snapshot(&mut app));
+}
+
+#[test]
+fn sites_open_into_their_call_paths() {
+    use mv_tui::heapview::{SitesLine, sites_lines};
+    let mut app = process();
+    with_call_stacks(&mut app);
+    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    let at = sites_lines(app.view().heap(), None, app.sites_sort, None)
+        .iter()
+        .position(|l| matches!(l, SitesLine::Site(r) if r.name == "Cache::grow()"))
+        .unwrap();
+    for _ in 0..at {
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    insta::assert_snapshot!("sites_call_paths", snapshot(&mut app));
+}

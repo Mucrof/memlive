@@ -15,7 +15,7 @@ use mv_format::Player;
 use mv_format::biography::{self, Biography};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::heapview::{self, Baseline, SiteSort, Solo};
+use crate::heapview::{self, Baseline, SiteSort, SitesLine, Solo};
 use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
@@ -336,6 +336,12 @@ pub struct App {
     pub threads_selected: usize,
     pub sites_selected: usize,
     pub sites_sort: SiteSort,
+    /// The site of the Sites tab opened into its call paths (`l`), by name.
+    pub sites_open: Option<String>,
+    /// The block of the cursor's cell whose call stack the inspector shows
+    /// (`i` steps through them): the cell's address and the block's index
+    /// among [`heapview::cell_blocks`].
+    pub picked: Option<(u64, usize)>,
     /// Solo mode: only this site's or thread's blocks are colored.
     pub solo: Option<Solo>,
     /// The baseline of the diff mode.
@@ -467,6 +473,8 @@ impl App {
             threads_selected: 0,
             sites_selected: 0,
             sites_sort: SiteSort::Live,
+            sites_open: None,
+            picked: None,
             solo: None,
             diff: None,
             heap_rate: 0.0,
@@ -1787,6 +1795,8 @@ impl App {
             KeyCode::Char('}') => self.jump_allocation(true),
             KeyCode::Char('{') => self.jump_allocation(false),
             KeyCode::Char('s') => self.toggle_solo(),
+            KeyCode::Char('i') => self.pick_block(1),
+            KeyCode::Char('I') => self.pick_block(-1),
             KeyCode::Char('x') => self.open_hex(),
             KeyCode::Char('b') => {
                 self.grid.borders = !self.grid.borders;
@@ -1850,16 +1860,52 @@ impl App {
                 self.sites_selected = 0;
                 self.set_status(format!("sites sorted by {}", self.sites_sort.label()));
             }
+            KeyCode::Right | KeyCode::Char('l') => {
+                let Some(line) = self.sites_lines().into_iter().nth(self.sites_selected) else { return };
+                match line {
+                    SitesLine::Site(row) if row.stacks == 0 => {
+                        self.set_status("a pool's blocks are counted by pool: no call paths to show")
+                    }
+                    SitesLine::Site(row) => {
+                        self.sites_open = Some(row.name.clone());
+                        // The site opened before closes: stay on this one.
+                        self.sites_selected = self
+                            .sites_lines()
+                            .iter()
+                            .position(|l| matches!(l, SitesLine::Site(r) if r.name == row.name))
+                            .unwrap_or(0);
+                        self.set_status(format!(
+                            "{}: its call paths, callers innermost first (h closes it)",
+                            heapview::short_name(&row.name)
+                        ));
+                    }
+                    SitesLine::Path { .. } => {}
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                // Back to the site's own line, from one of its paths.
+                if let Some(open) = self.sites_open.take() {
+                    let at = heapview::sites_lines(self.view().heap(), self.diff.as_ref(), self.sites_sort, None)
+                        .iter()
+                        .position(|l| matches!(l, SitesLine::Site(r) if r.name == open));
+                    self.sites_selected = at.unwrap_or(0);
+                }
+            }
             KeyCode::Enter => {
-                let rows = heapview::site_rows(self.view().heap(), self.diff.as_ref(), self.sites_sort);
-                let Some(row) = rows.get(self.sites_selected) else { return };
-                let name = row.name.clone();
-                // Show the site on the map: solo it and go to its first block.
-                let first = self
-                    .view()
-                    .heap()
+                let Some(line) = self.sites_lines().into_iter().nth(self.sites_selected) else { return };
+                let (name, stacks) = match line {
+                    SitesLine::Site(row) => (row.name, None),
+                    SitesLine::Path { site, path, .. } => (site, Some(path.stacks)),
+                };
+                // Show the site on the map: solo it and go to its first block
+                // (of the path, on a path's line).
+                let heap = self.view().heap();
+                let first = heap
                     .allocations()
-                    .find(|(_, al)| heapview::site_name(self.view().heap(), al.stack) == name)
+                    .find(|(_, al)| match &stacks {
+                        Some(stacks) => stacks.binary_search(&al.stack).is_ok(),
+                        None => heapview::site_name(heap, al.stack) == name,
+                    })
                     .map(|(a, _)| a);
                 self.solo = Some(Solo::Site(name.clone()));
                 if !self.color_mode.is_heap() {
@@ -1872,11 +1918,44 @@ impl App {
                 self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
             }
             _ => {
-                // The table has one row per site, and several call stacks
-                // can share one: count the rows, not the stacks.
-                let n = heapview::site_rows(self.view().heap(), self.diff.as_ref(), self.sites_sort).len();
+                // The table has one line per site, and several call stacks
+                // can share one: count the lines, not the stacks.
+                let n = self.sites_lines().len();
                 self.sites_selected = list_nav(key, self.sites_selected, n, self.grid.rows_visible as usize);
             }
+        }
+    }
+
+    /// The lines of the Sites tab as they are drawn.
+    pub fn sites_lines(&self) -> Vec<SitesLine> {
+        heapview::sites_lines(self.view().heap(), self.diff.as_ref(), self.sites_sort, self.sites_open.as_deref())
+    }
+
+    /// `i` and `I` on the map: the next or previous block of the cursor's
+    /// cell, whose call stack the inspector shows.
+    fn pick_block(&mut self, step: i64) {
+        let Some(cursor) = self.grid.cursor else { return };
+        let end = cursor.saturating_add(self.grid.bytes_per_cell);
+        if end - cursor > heapview::BLOCK_LIST_MAX_CELL {
+            self.set_status("the inspector lists blocks in cells of 64 KiB or less: zoom in (+) to step through them");
+            return;
+        }
+        let n = heapview::cell_blocks(self.view().heap(), cursor, end).len();
+        if n == 0 {
+            self.set_status("no traced block in this cell");
+            return;
+        }
+        let next = (self.picked_block(cursor) as i64 + step).rem_euclid(n as i64) as usize;
+        self.picked = Some((cursor, next));
+        self.set_status(format!("block {} of {n} in this cell (i next, I previous)", next + 1));
+    }
+
+    /// The index of the block picked in the cell at `cell`: the first one
+    /// until `i` picks another, and again once the cursor moves.
+    pub fn picked_block(&self, cell: u64) -> usize {
+        match self.picked {
+            Some((at, i)) if at == cell => i,
+            _ => 0,
         }
     }
 

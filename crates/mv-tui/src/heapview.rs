@@ -247,3 +247,213 @@ pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     }
     rows
 }
+
+/// The largest cell whose blocks the inspector lists one by one; for a
+/// larger cell it gives totals.
+pub const BLOCK_LIST_MAX_CELL: u64 = 64 * 1024;
+
+/// A block in a range of the map: a traced heap block, or a block of one
+/// of the program's own pools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellBlock {
+    pub addr: u64,
+    pub size: u64,
+    pub tid: u32,
+    pub born_ns: u64,
+    pub stack: StackId,
+    /// The pool, for a block of one of the program's pools.
+    pub pool: Option<std::sync::Arc<str>>,
+}
+
+/// The blocks in `[start, end)`: heap blocks, then pool blocks, each in
+/// address order. The inspector lists them and `i` steps through them.
+pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
+    let mut out: Vec<CellBlock> = heap
+        .overlapping(start, end)
+        .map(|(addr, al)| CellBlock {
+            addr,
+            size: al.size,
+            tid: al.tid,
+            born_ns: al.born_ns,
+            stack: al.stack,
+            pool: None,
+        })
+        .collect();
+    out.extend(heap.pool_blocks_in(start, end).map(|(addr, b)| CellBlock {
+        addr,
+        size: b.size,
+        tid: b.tid,
+        born_ns: b.born_ns,
+        stack: b.stack,
+        pool: Some(b.pool.clone()),
+    }));
+    out
+}
+
+/// The callers of the site in a call stack, innermost first: the frames
+/// after the site's own (a site's call paths). Frames not named yet stand as
+/// their addresses.
+pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
+    let Some(st) = heap.stack(stack) else { return Vec::new() };
+    let from = st.site_frame.map_or(st.frames.len(), |i| i + 1);
+    (from..st.frames.len())
+        .map(|i| st.names.get(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
+        .collect()
+}
+
+/// One call path of a site: the stacks whose site is the same and whose
+/// callers, from the site outward, are the same functions. Stacks that
+/// differ only inside the allocator, or in the line of a caller that
+/// called from two places, are one path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathRow {
+    /// The callers of the site, innermost first.
+    pub callers: Vec<String>,
+    pub live_bytes: u64,
+    pub live_count: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub allocated_bytes: u64,
+    /// Live bytes now minus at the baseline, if there is one.
+    pub growth: Option<i64>,
+    /// The call stacks of this path.
+    pub stacks: Vec<StackId>,
+}
+
+/// The call paths that reach `site`, by the same order as the site rows.
+pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: SiteSort) -> Vec<PathRow> {
+    let mut rows: HashMap<Vec<String>, PathRow> = HashMap::new();
+    for (&stack, t) in heap.sites() {
+        if site_name(heap, stack) != site {
+            continue;
+        }
+        let callers = callers(heap, stack);
+        let row = rows.entry(callers.clone()).or_insert_with(|| PathRow { callers, ..Default::default() });
+        row.live_bytes += t.live_bytes;
+        row.live_count += t.live_count;
+        row.allocs += t.allocs;
+        row.frees += t.frees;
+        row.allocated_bytes += t.allocated_bytes;
+        row.stacks.push(stack);
+    }
+    if let Some(b) = baseline {
+        for row in rows.values_mut() {
+            let before: u64 = row.stacks.iter().filter_map(|s| b.heap.sites().get(s)).map(|t| t.live_bytes).sum();
+            row.growth = Some(row.live_bytes as i64 - before as i64);
+        }
+    }
+    let mut rows: Vec<PathRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
+    for r in rows.iter_mut() {
+        r.stacks.sort_unstable();
+    }
+    rows.sort_by(|a, b| {
+        let key = |r: &PathRow| match sort {
+            SiteSort::Live => r.live_bytes as i64,
+            SiteSort::Count => r.live_count as i64,
+            SiteSort::Churn => r.allocs as i64,
+            SiteSort::Growth => r.growth.unwrap_or(0),
+        };
+        key(b).cmp(&key(a)).then_with(|| a.callers.cmp(&b.callers))
+    });
+    rows
+}
+
+/// A line of the Sites tab: a site, or one of the call paths of the site
+/// that is open.
+#[derive(Clone, Debug)]
+pub enum SitesLine {
+    Site(SiteRow),
+    Path { site: String, path: PathRow, last: bool },
+}
+
+/// The lines of the Sites tab: every site, and under the open one, if it
+/// is still there, its call paths.
+pub fn sites_lines(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort, open: Option<&str>) -> Vec<SitesLine> {
+    let mut out = Vec::new();
+    for row in site_rows(heap, baseline, sort) {
+        let opened = open == Some(row.name.as_str()) && row.stacks > 0;
+        let name = row.name.clone();
+        out.push(SitesLine::Site(row));
+        if opened {
+            let paths = site_paths(heap, baseline, &name, sort);
+            let n = paths.len();
+            out.extend(paths.into_iter().enumerate().map(|(i, path)| SitesLine::Path {
+                site: name.clone(),
+                path,
+                last: i + 1 == n,
+            }));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mv_core::{Body, Event, Source};
+
+    fn traced(events: Vec<(u32, Body)>) -> Model {
+        let mut m = Model::default();
+        m.apply(Event { ts_ns: 1, tid: 1, src: Source::Agent, body: Body::HeapTraced { from_start: true } });
+        for (i, (tid, body)) in events.into_iter().enumerate() {
+            m.apply(Event { ts_ns: 2 + i as u64, tid, src: Source::Agent, body });
+        }
+        m
+    }
+
+    fn stack(id: StackId, names: &[&str]) -> [(u32, Body); 2] {
+        let frames = (0..names.len() as u64).map(|i| 0x1000 * u64::from(id) + i).collect();
+        [
+            (1, Body::Stack { id, frames }),
+            (1, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
+        ]
+    }
+
+    #[test]
+    fn a_site_opens_into_its_call_paths_with_their_bytes() {
+        let mut events = Vec::new();
+        // Two stacks through the same callers that differ inside the
+        // allocator are one path; a third reaches the site from elsewhere.
+        events.extend(stack(1, &["operator new(unsigned long)", "make_buffer(int)", "worker(int)", "main"]));
+        events.extend(stack(2, &["malloc", "make_buffer(int)", "worker(int)", "main"]));
+        events.extend(stack(3, &["make_buffer(int)", "init()", "main"]));
+        events.extend(stack(4, &["make_vector()", "main"]));
+        for (i, (stack, size)) in [(1, 100), (2, 50), (3, 1000), (3, 24), (4, 7)].into_iter().enumerate() {
+            events.push((1, Body::Alloc { addr: 0x10_000 + 0x1000 * i as u64, size, stack }));
+        }
+        events.push((1, Body::Free { addr: 0x11_000, size: None }));
+        let m = traced(events);
+        let heap = m.heap();
+        let paths = site_paths(heap, None, "make_buffer(int)", SiteSort::Live);
+        let got: Vec<_> = paths.iter().map(|p| (p.callers.join(" < "), p.live_bytes, p.live_count, p.allocs)).collect();
+        assert_eq!(got, [("init < main".to_string(), 1024, 2, 2), ("worker < main".to_string(), 100, 1, 2)]);
+        assert_eq!(paths[1].stacks, [1, 2]);
+        // The paths add up to their site.
+        let site = site_rows(heap, None, SiteSort::Live).into_iter().find(|r| r.name == "make_buffer(int)").unwrap();
+        assert_eq!(paths.iter().map(|p| p.live_bytes).sum::<u64>(), site.live_bytes);
+        // Opened, the site is followed by its paths; the others stay closed.
+        let lines = sites_lines(heap, None, SiteSort::Live, Some("make_buffer(int)"));
+        let kinds: Vec<_> = lines
+            .iter()
+            .map(|l| match l {
+                SitesLine::Site(r) => r.name.clone(),
+                SitesLine::Path { path, last, .. } => format!("{} {last}", path.callers.join(" < ")),
+            })
+            .collect();
+        assert_eq!(kinds, ["make_buffer(int)", "init < main false", "worker < main true", "make_vector()"]);
+    }
+
+    #[test]
+    fn the_blocks_of_a_cell_are_listed_heap_first_then_pools() {
+        let mut events = vec![];
+        events.extend(stack(1, &["make_buffer(int)", "main"]));
+        events.push((3, Body::Alloc { addr: 0x2000, size: 64, stack: 1 }));
+        events.push((3, Body::Alloc { addr: 0x1000, size: 32, stack: 1 }));
+        events.push((4, Body::PoolAlloc { pool: "arena".into(), addr: 0x1800, size: 16, stack: 1 }));
+        let m = traced(events);
+        let got: Vec<_> =
+            cell_blocks(m.heap(), 0x1000, 0x3000).iter().map(|b| (b.addr, b.tid, b.pool.is_some())).collect();
+        assert_eq!(got, [(0x1000, 3, false), (0x2000, 3, false), (0x1800, 4, true)]);
+        assert_eq!(callers(m.heap(), 1), ["main"]);
+    }
+}

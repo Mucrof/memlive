@@ -18,7 +18,9 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use crate::app::{
     App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows,
 };
-use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
+use crate::heapview::{
+    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, cell_blocks, short_name, site_name, sites_lines,
+};
 use crate::history::Mode;
 use crate::legend;
 use crate::paint::{FillOf, Look, Painter, Seen};
@@ -780,7 +782,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
             lines.extend(look_lines(app, look));
         }
         lines.extend(page_lines(app, cursor, cell_end));
-        lines.extend(block_lines(app, cursor, cell_end));
+        lines.extend(block_lines(app, cursor, cell_end, inner.width as usize));
         lines.push(Line::raw(""));
         let at_start = app.view().vma_at(cursor);
         let shown = at_start.or_else(|| app.view().overlapping(cursor, cell_end).next());
@@ -898,15 +900,16 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
 }
 
 /// The traced heap blocks in the cursor's cell: for a small cell each block
-/// with its size, age, thread and site; for a large one the totals.
-fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+/// with its size, age, thread and site, and the call stack of the one picked
+/// with `i`; for a large one the totals.
+fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     if heap.since_ns.is_none() {
         return Vec::new();
     }
     let s = heap.summary(start, end);
     let mut lines = Vec::new();
-    if s.allocated == 0 && s.known_free == 0 {
+    if s.allocated == 0 && s.known_free == 0 && heap.pool_blocks_in(start, end).next().is_none() {
         return lines;
     }
     lines.push(kv(
@@ -918,49 +921,52 @@ fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
             format_size_short(s.known_free)
         ),
     ));
-    if end - start > 64 * 1024 {
+    if end - start > BLOCK_LIST_MAX_CELL {
         if s.allocated > 0 {
             lines.push(kv("mostly", short_name(&site_name(heap, s.top_stack)).to_string()));
         }
         return lines;
     }
     let now = app.view().last_ts_ns();
-    let blocks: Vec<_> = heap.overlapping(start, end).collect();
-    for (a, al) in blocks.iter().take(5) {
+    let blocks = cell_blocks(heap, start, end);
+    let picked = app.picked_block(start).min(blocks.len().saturating_sub(1));
+    // Five blocks at a time, the picked one among them.
+    const SHOWN: usize = 5;
+    let first = (picked + 1).saturating_sub(SHOWN);
+    if first > 0 {
+        lines.push(Line::styled(format!("… {first} blocks before"), dim()));
+    }
+    for (i, b) in blocks.iter().enumerate().skip(first).take(SHOWN) {
         // A block a heap walk found has no age, thread or site of its own.
-        let (when, site) = match al.stack {
-            WALKED => (format!("found by the walk +{:.1}s", app.timeline.rel(al.born_ns)), site_name(heap, al.stack)),
-            TCACHE_STRUCT => (
-                format!("found by the walk +{:.1}s", app.timeline.rel(al.born_ns)),
-                format!("glibc's per-thread cache of thread {}", thread_label(app, al.tid)),
+        let (when, site) = match (&b.pool, b.stack) {
+            (Some(pool), _) => (format!("pool {pool} t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string()),
+            (None, WALKED) => {
+                (format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
+            }
+            (None, TCACHE_STRUCT) => (
+                format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)),
+                format!("glibc's per-thread cache of thread {}", thread_label(app, b.tid)),
             ),
-            _ => {
-                let age = now.saturating_sub(al.born_ns) as f64 / 1e9;
-                (format!("{age:.1}s t{}", al.tid), short_name(&site_name(heap, al.stack)).to_string())
+            (None, _) => {
+                let age = now.saturating_sub(b.born_ns) as f64 / 1e9;
+                (format!("{age:.1}s t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string())
             }
         };
+        let mark = if blocks.len() > 1 && i == picked { "▸" } else { "" };
         lines.push(Line::from(vec![
-            Span::styled(format!("{a:#x} "), Style::new().fg(Color::White)),
-            Span::raw(format!("{} ", format_size_short(al.size))),
+            Span::styled(mark, Style::new().fg(Color::Yellow).bold()),
+            Span::styled(format!("{:#x} ", b.addr), Style::new().fg(Color::White)),
+            Span::raw(format!("{} ", format_size_short(b.size))),
             Span::styled(when, dim()),
         ]));
-        lines.push(Line::styled(format!("  {site}"), dim()));
+        lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
     }
-    if blocks.len() > 5 {
-        lines.push(Line::styled(format!("… and {} more blocks", blocks.len() - 5), dim()));
+    let after = blocks.len().saturating_sub(first + SHOWN);
+    if after > 0 {
+        lines.push(Line::styled(format!("… and {after} more blocks"), dim()));
     }
-    // Blocks of the program's own pools (annotation API).
-    let pooled: Vec<_> = heap.pool_blocks_in(start, end).collect();
-    for (a, b) in pooled.iter().take(3) {
-        lines.push(Line::from(vec![
-            Span::styled(format!("{a:#x} "), Style::new().fg(Color::White)),
-            Span::raw(format!("{} ", format_size_short(b.size))),
-            Span::styled(format!("pool {} t{}", b.pool, b.tid), dim()),
-        ]));
-        lines.push(Line::styled(format!("  {}", short_name(&site_name(heap, b.stack))), dim()));
-    }
-    if pooled.len() > 3 {
-        lines.push(Line::styled(format!("… and {} more pool blocks", pooled.len() - 3), dim()));
+    if let Some(b) = blocks.get(picked) {
+        lines.extend(call_stack_lines(heap, b, blocks.len(), width));
     }
     // Where glibc keeps the free memory here, as the latest walk found it.
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
@@ -975,6 +981,32 @@ fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     }
     if free.len() > 2 {
         lines.push(Line::styled(format!("… and {} more free chunks", free.len() - 2), dim()));
+    }
+    lines
+}
+
+/// Most frames of a call stack the inspector shows.
+const INSPECTOR_FRAMES: usize = 12;
+
+/// The call stack of a block, innermost frame first: the frames inside the
+/// allocator dimmed, the site bold, then its callers.
+fn call_stack_lines(heap: &mv_core::heap::Heap, b: &CellBlock, of: usize, width: usize) -> Vec<Line<'static>> {
+    let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
+    let which = if of > 1 { format!("{:#x} (i: next)", b.addr) } else { format!("{:#x}", b.addr) };
+    let mut lines = vec![kv("stack", which)];
+    for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
+        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let style = match st.site_frame {
+            Some(site) if i == site => Style::new().bold(),
+            Some(site) if i < site => dim(),
+            _ => Style::new(),
+        };
+        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+    }
+    if st.frames.len() > INSPECTOR_FRAMES {
+        lines.push(Line::styled(format!("  … {} more frames", st.frames.len() - INSPECTOR_FRAMES), dim()));
+    } else if st.names.is_empty() {
+        lines.push(Line::styled("  (naming the frames…)", dim()));
     }
     lines
 }
@@ -1276,31 +1308,64 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         f.render_widget(Paragraph::new(text).block(table_block(" sites ".into())), area);
         return;
     }
-    let rows = site_rows(heap, app.diff.as_ref(), app.sites_sort);
+    let lines = sites_lines(heap, app.diff.as_ref(), app.sites_sort, app.sites_open.as_deref());
     let total = heap.total();
     let size = |b: u64| format_size_short(b);
-    let table_rows: Vec<Row> = rows
+    let share = |b: u64| if total.live_bytes > 0 { 100.0 * b as f64 / total.live_bytes as f64 } else { 0.0 };
+    let table_rows: Vec<Row> = lines
         .iter()
-        .map(|r| {
-            let share = if total.live_bytes > 0 { 100.0 * r.live_bytes as f64 / total.live_bytes as f64 } else { 0.0 };
-            let style = match &app.solo {
-                Some(Solo::Site(n)) if *n == r.name => Style::new().fg(Color::Yellow),
-                _ => Style::new(),
-            };
-            Row::new(vec![
-                Cell::from(size(r.live_bytes)),
-                Cell::from(format!("{share:.0}%")),
-                Cell::from(r.live_count.to_string()),
-                Cell::from(r.allocs.to_string()),
-                Cell::from(r.frees.to_string()),
-                Cell::from(size(r.allocated_bytes)),
-                Cell::from(r.growth.map(signed_size).unwrap_or_default()),
-                Cell::from(r.name.clone()),
-            ])
-            .style(style)
+        .map(|line| match line {
+            SitesLine::Site(r) => {
+                let style = match &app.solo {
+                    Some(Solo::Site(n)) if *n == r.name => Style::new().fg(Color::Yellow),
+                    _ => Style::new(),
+                };
+                let open = match app.sites_open.as_deref() {
+                    _ if r.stacks == 0 => "  ",
+                    Some(n) if n == r.name => "▾ ",
+                    _ => "▸ ",
+                };
+                Row::new(vec![
+                    Cell::from(size(r.live_bytes)),
+                    Cell::from(format!("{:.0}%", share(r.live_bytes))),
+                    Cell::from(r.live_count.to_string()),
+                    Cell::from(r.allocs.to_string()),
+                    Cell::from(r.frees.to_string()),
+                    Cell::from(size(r.allocated_bytes)),
+                    Cell::from(r.growth.map(signed_size).unwrap_or_default()),
+                    Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])),
+                ])
+                .style(style)
+            }
+            SitesLine::Path { path, last, .. } => {
+                let branch = if *last { "  └ " } else { "  ├ " };
+                let callers = if path.callers.is_empty() {
+                    "(no callers captured)".to_string()
+                } else {
+                    format!("← {}", path.callers.join(" ← "))
+                };
+                let stacks =
+                    if path.stacks.len() > 1 { format!("  ({} stacks)", path.stacks.len()) } else { String::new() };
+                Row::new(vec![
+                    Cell::from(size(path.live_bytes)),
+                    Cell::from(format!("{:.0}%", share(path.live_bytes))),
+                    Cell::from(path.live_count.to_string()),
+                    Cell::from(path.allocs.to_string()),
+                    Cell::from(path.frees.to_string()),
+                    Cell::from(size(path.allocated_bytes)),
+                    Cell::from(path.growth.map(signed_size).unwrap_or_default()),
+                    Cell::from(Line::from(vec![
+                        Span::styled(branch, dim()),
+                        Span::raw(callers),
+                        Span::styled(stacks, dim()),
+                    ])),
+                ])
+                .style(Style::new().fg(Color::Indexed(250)))
+            }
         })
         .collect();
-    let n = table_rows.len();
+    let n = lines.iter().filter(|l| matches!(l, SitesLine::Site(_))).count();
+    let shown = table_rows.len();
     let header = Row::new([
         "live",
         "share",
@@ -1314,15 +1379,15 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     .style(dim().bold());
     let diff = match &app.diff {
         Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
-        None => " · d sets a baseline".into(),
+        None => " · d: baseline".into(),
     };
     let title = format!(
-        " sites · {n} · {} live in {} blocks · sorted by {} (s){diff} · Enter shows a site on the map ",
+        " sites · {n} · {} live in {} blocks · by {} (s){diff} · l: call paths · Enter: on the map ",
         size(total.live_bytes),
         total.live_count,
         app.sites_sort.label()
     );
-    let mut state = TableState::default().with_selected(Some(app.sites_selected.min(n.saturating_sub(1))));
+    let mut state = TableState::default().with_selected(Some(app.sites_selected.min(shown.saturating_sub(1))));
     *state.offset_mut() = app.sites_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let widths = [
         Constraint::Length(9),
@@ -1796,6 +1861,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
+        key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack"),
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
         key(
             "W",
@@ -1817,6 +1883,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("M", "minimap of the whole address space under the inspector: braille dots lit where pages are in RAM"),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
+        key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),
         Line::raw(""),
         section("Time (live sessions record a rewind buffer; `mviewer replay FILE` plays recordings)"),
