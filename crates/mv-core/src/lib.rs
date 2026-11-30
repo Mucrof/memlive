@@ -9,6 +9,7 @@ pub mod cells;
 pub mod event;
 pub mod layout;
 pub mod model;
+pub mod pages;
 pub mod reconcile;
 pub mod units;
 pub mod vma;

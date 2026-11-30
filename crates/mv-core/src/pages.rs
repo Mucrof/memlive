@@ -1,0 +1,404 @@
+//! Page residency: the second layer of the model.
+//!
+//! For every page of the address space we want to know whether it is in RAM,
+//! swapped out, or was never touched. Storing a byte for each of the 2^35
+//! pages of a 47-bit address space is impossible, and storing one per
+//! *mapped* page is wasteful for large reservations that are almost entirely
+//! untouched. So the store has two parts:
+//!
+//! - a set of address ranges whose state is *known* (they have been scanned),
+//! - sparse 2 MiB chunks holding one flag byte per page, which exist only
+//!   where at least one page is present, swapped or a guard page.
+//!
+//! A page inside a known range without a chunk entry is known to be absent:
+//! mapped but never touched (or released). A page outside every known range
+//! has not been scanned yet, and the interface says so instead of guessing.
+
+use std::collections::BTreeMap;
+
+pub const PAGE_SIZE: u64 = 4096;
+pub const CHUNK_PAGES: usize = 512;
+pub const CHUNK_BYTES: u64 = PAGE_SIZE * CHUNK_PAGES as u64;
+
+/// State of one page, as reported by the kernel's pagemap interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PageFlags(pub u8);
+
+impl PageFlags {
+    /// Backed by a page frame right now (in RAM).
+    pub const PRESENT: u8 = 1 << 0;
+    /// Written out to swap.
+    pub const SWAPPED: u8 = 1 << 1;
+    /// File-backed or shared memory (page cache), as opposed to private anonymous.
+    pub const FILE: u8 = 1 << 2;
+    /// Present, but mapped to the kernel's shared zero page: read and never
+    /// written, so it costs no RAM of its own.
+    pub const ZERO: u8 = 1 << 3;
+    /// Part of a huge page (transparent huge page or hugetlb).
+    pub const HUGE: u8 = 1 << 4;
+    /// Written since the soft-dirty bits were last cleared.
+    pub const SOFT_DIRTY: u8 = 1 << 5;
+    /// A guard page installed with MADV_GUARD_INSTALL.
+    pub const GUARD: u8 = 1 << 6;
+
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// A run of consecutive pages `[start, end)` that share the same flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRun {
+    pub start: u64,
+    pub end: u64,
+    pub flags: PageFlags,
+}
+
+/// Page counts for a range, by state. A page can be in several categories
+/// (present and file-backed and huge, for example).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageCounts {
+    /// Pages whose state has been scanned. The rest are unknown.
+    pub known: u64,
+    pub present: u64,
+    pub swapped: u64,
+    pub file: u64,
+    pub zero: u64,
+    pub huge: u64,
+    pub soft_dirty: u64,
+    pub guard: u64,
+}
+
+impl PageCounts {
+    fn add_page(&mut self, f: u8) {
+        let bit = |b: u8| (f & b != 0) as u64;
+        self.present += bit(PageFlags::PRESENT);
+        self.swapped += bit(PageFlags::SWAPPED);
+        self.file += bit(PageFlags::FILE);
+        self.zero += bit(PageFlags::ZERO);
+        self.huge += bit(PageFlags::HUGE);
+        self.soft_dirty += bit(PageFlags::SOFT_DIRTY);
+        self.guard += bit(PageFlags::GUARD);
+    }
+
+    fn add(&mut self, o: &PageCounts) {
+        self.known += o.known;
+        self.present += o.present;
+        self.swapped += o.swapped;
+        self.file += o.file;
+        self.zero += o.zero;
+        self.huge += o.huge;
+        self.soft_dirty += o.soft_dirty;
+        self.guard += o.guard;
+    }
+
+    /// Present pages that use RAM of their own (the zero page does not).
+    pub fn resident(&self) -> u64 {
+        self.present - self.zero.min(self.present)
+    }
+}
+
+/// A set of disjoint, non-adjacent address ranges.
+#[derive(Clone, Debug, Default)]
+pub struct RangeSet {
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl RangeSet {
+    pub fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        // Absorb every range that overlaps or touches [start, end).
+        if let Some((&s, &e)) = self.ranges.range(..=start).next_back()
+            && e >= start
+        {
+            start = s;
+            end = end.max(e);
+        }
+        let touching: Vec<u64> = self.ranges.range(start..=end).map(|(&s, _)| s).collect();
+        for s in touching {
+            let e = self.ranges.remove(&s).expect("key just listed");
+            end = end.max(e);
+        }
+        self.ranges.insert(start, end);
+    }
+
+    pub fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let mut pieces = Vec::new();
+        let first = self.ranges.range(..start).next_back().filter(|&(_, &e)| e > start).map(|(&s, _)| s);
+        let keys: Vec<u64> = first.into_iter().chain(self.ranges.range(start..end).map(|(&s, _)| s)).collect();
+        for s in keys {
+            let e = self.ranges.remove(&s).expect("key just listed");
+            if s < start {
+                pieces.push((s, start));
+            }
+            if e > end {
+                pieces.push((end, e));
+            }
+        }
+        for (s, e) in pieces {
+            self.ranges.insert(s, e);
+        }
+    }
+
+    pub fn contains(&self, addr: u64) -> bool {
+        self.ranges.range(..=addr).next_back().is_some_and(|(_, &e)| e > addr)
+    }
+
+    /// Number of bytes of `[start, end)` covered by the set.
+    pub fn covered(&self, start: u64, end: u64) -> u64 {
+        let first = self.ranges.range(..start).next_back().filter(|&(_, &e)| e > start);
+        first
+            .into_iter()
+            .chain(self.ranges.range(start..end))
+            .map(|(&s, &e)| e.min(end).saturating_sub(s.max(start)))
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Chunk {
+    flags: Box<[u8; CHUNK_PAGES]>,
+    counts: PageCounts,
+}
+
+impl Chunk {
+    fn new() -> Chunk {
+        Chunk { flags: Box::new([0; CHUNK_PAGES]), counts: PageCounts::default() }
+    }
+
+    fn recount(&mut self) {
+        let mut c = PageCounts::default();
+        for &f in self.flags.iter() {
+            if f != 0 {
+                c.add_page(f);
+            }
+        }
+        self.counts = c;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.flags.iter().all(|&f| f == 0)
+    }
+}
+
+/// Residency of the whole address space.
+#[derive(Clone, Debug, Default)]
+pub struct Residency {
+    known: RangeSet,
+    chunks: BTreeMap<u64, Chunk>,
+}
+
+fn chunk_of(addr: u64) -> u64 {
+    addr / CHUNK_BYTES
+}
+
+fn page_in_chunk(addr: u64) -> usize {
+    ((addr % CHUNK_BYTES) / PAGE_SIZE) as usize
+}
+
+impl Residency {
+    /// Records the result of scanning `[start, end)`: pages covered by `runs`
+    /// have the given flags, every other page of the range is absent.
+    /// Addresses are rounded to page boundaries.
+    pub fn apply_scan(&mut self, start: u64, end: u64, runs: &[PageRun]) {
+        let start = start - start % PAGE_SIZE;
+        let end = end.next_multiple_of(PAGE_SIZE);
+        if start >= end {
+            return;
+        }
+        self.known.insert(start, end);
+        self.zero_range(start, end);
+        let mut touched = Vec::new();
+        for run in runs {
+            let s = run.start.max(start);
+            let e = run.end.min(end);
+            if s >= e || run.flags.is_empty() {
+                continue;
+            }
+            let mut page = s - s % PAGE_SIZE;
+            while page < e {
+                let chunk_idx = chunk_of(page);
+                let chunk_end = ((chunk_idx + 1) * CHUNK_BYTES).min(e);
+                let chunk = self.chunks.entry(chunk_idx).or_insert_with(Chunk::new);
+                let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
+                chunk.flags[from..to].fill(run.flags.0);
+                if touched.last() != Some(&chunk_idx) {
+                    touched.push(chunk_idx);
+                }
+                page = chunk_end;
+            }
+        }
+        for idx in touched {
+            if let Some(c) = self.chunks.get_mut(&idx) {
+                c.recount();
+            }
+        }
+    }
+
+    /// Forgets everything about `[start, end)`, for example because it was
+    /// unmapped. Its pages become unknown again.
+    pub fn clear(&mut self, start: u64, end: u64) {
+        let start = start - start % PAGE_SIZE;
+        let end = end.next_multiple_of(PAGE_SIZE);
+        self.known.remove(start, end);
+        self.zero_range(start, end);
+    }
+
+    /// Sets the flag bytes of `[start, end)` to zero, dropping chunks that
+    /// become empty.
+    fn zero_range(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let keys: Vec<u64> = self.chunks.range(chunk_of(start)..=chunk_of(end - 1)).map(|(&k, _)| k).collect();
+        for k in keys {
+            let chunk = self.chunks.get_mut(&k).expect("key just listed");
+            let base = k * CHUNK_BYTES;
+            let s = start.max(base);
+            let e = end.min(base + CHUNK_BYTES);
+            chunk.flags[page_in_chunk(s)..page_in_chunk(e - 1) + 1].fill(0);
+            if chunk.is_empty() {
+                self.chunks.remove(&k);
+            } else {
+                chunk.recount();
+            }
+        }
+    }
+
+    /// Flags of the page containing `addr`, or `None` if it was never scanned.
+    pub fn page(&self, addr: u64) -> Option<PageFlags> {
+        if !self.known.contains(addr) {
+            return None;
+        }
+        let f = self.chunks.get(&chunk_of(addr)).map_or(0, |c| c.flags[page_in_chunk(addr)]);
+        Some(PageFlags(f))
+    }
+
+    /// Page counts for `[start, end)` (page-aligned). Whole chunks use their
+    /// cached counts, so the cost is proportional to the number of populated
+    /// chunks in the range plus the pages of at most two partial chunks.
+    pub fn counts(&self, start: u64, end: u64) -> PageCounts {
+        let mut out = PageCounts { known: self.known.covered(start, end) / PAGE_SIZE, ..Default::default() };
+        if start >= end || self.chunks.is_empty() {
+            return out;
+        }
+        for (&k, chunk) in self.chunks.range(chunk_of(start)..=chunk_of(end - 1)) {
+            let base = k * CHUNK_BYTES;
+            let s = start.max(base);
+            let e = end.min(base + CHUNK_BYTES);
+            if s == base && e == base + CHUNK_BYTES {
+                let mut c = chunk.counts;
+                c.known = 0;
+                out.add(&c);
+            } else {
+                for &f in &chunk.flags[page_in_chunk(s)..page_in_chunk(e - 1) + 1] {
+                    if f != 0 {
+                        out.add_page(f);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
+    /// Number of populated 2 MiB chunks, for memory-use reporting.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P: u64 = PAGE_SIZE;
+    const PRESENT: PageFlags = PageFlags(PageFlags::PRESENT);
+
+    #[test]
+    fn range_set_merges_and_splits() {
+        let mut s = RangeSet::default();
+        s.insert(10, 20);
+        s.insert(30, 40);
+        s.insert(20, 30); // touches both: one range
+        assert_eq!(s.covered(0, 100), 30);
+        s.remove(15, 35);
+        assert_eq!(s.covered(0, 100), 10);
+        assert!(s.contains(14) && !s.contains(15) && s.contains(35));
+        s.insert(0, 100);
+        assert_eq!(s.covered(0, 100), 100);
+    }
+
+    #[test]
+    fn scan_marks_runs_and_absent_pages() {
+        let mut r = Residency::default();
+        assert_eq!(r.page(0x1000), None, "unscanned");
+        r.apply_scan(0, 16 * P, &[PageRun { start: 2 * P, end: 5 * P, flags: PRESENT }]);
+        assert_eq!(r.page(P), Some(PageFlags(0)), "scanned and absent");
+        assert_eq!(r.page(3 * P), Some(PRESENT));
+        let c = r.counts(0, 16 * P);
+        assert_eq!((c.known, c.present), (16, 3));
+    }
+
+    #[test]
+    fn rescanning_replaces_previous_state() {
+        let mut r = Residency::default();
+        r.apply_scan(0, 8 * P, &[PageRun { start: 0, end: 8 * P, flags: PRESENT }]);
+        r.apply_scan(0, 8 * P, &[PageRun { start: 0, end: P, flags: PageFlags(PageFlags::SWAPPED) }]);
+        let c = r.counts(0, 8 * P);
+        assert_eq!((c.present, c.swapped), (0, 1));
+        assert_eq!(r.chunk_count(), 1);
+        r.apply_scan(0, 8 * P, &[]);
+        assert_eq!(r.chunk_count(), 0, "empty chunks are dropped");
+        assert_eq!(r.counts(0, 8 * P).known, 8);
+    }
+
+    #[test]
+    fn huge_ranges_stay_cheap_and_counts_span_chunks() {
+        let mut r = Residency::default();
+        // A 16 TiB scan with two small resident runs far apart.
+        let tib16 = 16u64 << 40;
+        let runs = [
+            PageRun { start: CHUNK_BYTES - P, end: CHUNK_BYTES + P, flags: PRESENT },
+            PageRun { start: tib16 - P, end: tib16, flags: PRESENT },
+        ];
+        r.apply_scan(0, tib16, &runs);
+        assert_eq!(r.chunk_count(), 3);
+        let c = r.counts(0, tib16);
+        assert_eq!((c.known, c.present), (tib16 / P, 3));
+        // A whole populated chunk uses its cached counts.
+        r.apply_scan(0, CHUNK_BYTES, &[PageRun { start: 0, end: CHUNK_BYTES, flags: PRESENT }]);
+        assert_eq!(r.counts(0, 2 * CHUNK_BYTES).present, 512 + 1);
+    }
+
+    #[test]
+    fn clear_forgets_state() {
+        let mut r = Residency::default();
+        r.apply_scan(0, 4 * P, &[PageRun { start: 0, end: 4 * P, flags: PRESENT }]);
+        r.clear(P, 2 * P);
+        assert_eq!(r.page(P), None);
+        assert_eq!(r.counts(0, 4 * P), PageCounts { known: 3, present: 3, ..Default::default() });
+    }
+
+    #[test]
+    fn zero_pages_are_present_but_not_resident() {
+        let c = PageCounts { present: 10, zero: 4, ..Default::default() };
+        assert_eq!(c.resident(), 6);
+    }
+}

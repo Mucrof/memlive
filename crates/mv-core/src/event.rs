@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::pages::PageRun;
 use crate::vma::Vma;
 
 /// One observation about the target.
@@ -22,6 +23,8 @@ pub struct Event {
 pub enum Source {
     /// Diff of two `/proc/<pid>/maps` (or task list) snapshots.
     ProcPoll,
+    /// A page-table scan through /proc/<pid>/pagemap.
+    PageScan,
     /// The launcher, for process start and exit.
     Launcher,
 }
@@ -74,6 +77,14 @@ pub enum Body {
     Unmap {
         start: u64,
         len: u64,
+    },
+    /// Result of a residency scan of `[start, end)`: the pages in `runs`
+    /// have the given flags, all other pages of the range are absent. The
+    /// runs are sorted by address and do not overlap.
+    PageRuns {
+        start: u64,
+        end: u64,
+        runs: Vec<PageRun>,
     },
     /// A complete smaps sample. It replaces the previous sample; mappings
     /// that changed since are simply missing until the next one.

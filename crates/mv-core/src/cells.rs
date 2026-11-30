@@ -2,6 +2,7 @@
 
 use crate::layout::Geometry;
 use crate::model::Model;
+use crate::pages::PageCounts;
 use crate::vma::Vma;
 
 /// What the grid needs to draw one cell.
@@ -13,12 +14,24 @@ pub struct CellSummary {
     pub dominant: Option<u64>,
     /// Number of distinct mappings touching the cell.
     pub mappings: u32,
+    /// Start address of the mapping covering the most bytes of the cell. Two
+    /// neighbouring cells with different owners belong to different
+    /// mappings, which is where the grid draws a contour.
+    pub owner: Option<u64>,
+    /// Residency of the cell's pages (only pages inside mappings can have
+    /// any state, because unmapping forgets residency).
+    pub pages: PageCounts,
 }
 
 impl CellSummary {
     /// Mapped fraction in `[0, 1]`.
     pub fn fill(&self, bytes_per_cell: u64) -> f64 {
         self.mapped as f64 / bytes_per_cell as f64
+    }
+
+    /// Number of mapped pages in the cell.
+    pub fn mapped_pages(&self) -> u64 {
+        self.mapped.div_ceil(crate::pages::PAGE_SIZE)
     }
 }
 
@@ -47,6 +60,7 @@ pub fn summarize_row(
         let ce = cs.saturating_add(b);
         tally.clear();
         let mut summary = CellSummary::default();
+        let mut owner_bytes = 0;
         for v in &vmas[first..] {
             if v.start >= ce {
                 break;
@@ -57,6 +71,10 @@ pub fn summarize_row(
             }
             summary.mapped += overlap;
             summary.mappings += 1;
+            if overlap > owner_bytes {
+                owner_bytes = overlap;
+                summary.owner = Some(v.start);
+            }
             let class = class_of(v);
             match tally.iter_mut().find(|(k, _)| *k == class) {
                 Some(entry) => entry.1 += overlap,
@@ -74,6 +92,9 @@ pub fn summarize_row(
             }
         }
         summary.dominant = best.map(|(k, _)| k);
+        if summary.mapped > 0 {
+            summary.pages = model.residency().counts(cs, ce);
+        }
         out.push(summary);
     }
 }
@@ -109,6 +130,9 @@ mod tests {
         assert_eq!(out[2].mapped, 0x1000);
         assert_eq!(out[2].dominant, Some(VmaKind::Guard as u64));
         assert!((out[2].fill(0x4000) - 0.25).abs() < 1e-9);
+        // The anonymous mapping owns the first cell (12 of its 16 KiB).
+        assert_eq!(out[0].owner, Some(0x0000));
+        assert_eq!(out[2].owner, Some(0x9000));
     }
 
     #[test]

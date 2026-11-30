@@ -509,7 +509,7 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
         Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
-        Body::Usage(_) | Body::Counters(_) => ("", Color::Reset, String::new()),
+        Body::Usage(_) | Body::Counters(_) | Body::PageRuns { .. } => ("", Color::Reset, String::new()),
     };
     Line::from(vec![t, Span::styled(format!("{tag} "), Style::new().fg(color)), Span::raw(text)])
 }

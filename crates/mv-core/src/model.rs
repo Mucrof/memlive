@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::event::{Body, Counters, Event, ExitInfo, VmaUsage};
+use crate::pages::{PageRun, Residency};
 use crate::vma::Vma;
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
@@ -22,6 +23,12 @@ pub struct ThreadInfo {
 pub struct Model {
     vmas: BTreeMap<u64, Vma>,
     usage: HashMap<u64, VmaUsage>,
+    /// When each mapping (keyed by start) first appeared. A residency scan
+    /// that started earlier must not be applied to it.
+    born: HashMap<u64, u64>,
+    residency: Residency,
+    /// Time of the most recent residency scan.
+    last_scan_ns: Option<u64>,
     threads: BTreeMap<u32, ThreadInfo>,
     counters: Counters,
     mapped_bytes: u64,
@@ -37,12 +44,16 @@ impl Model {
         self.generation += 1;
         let keep_in_log = match &event.body {
             Body::Map(vma) => {
-                self.insert(vma.clone());
+                self.insert(vma.clone(), event.ts_ns);
                 true
             }
             Body::Unmap { start, len } => {
                 self.remove_range(*start, start.saturating_add(*len));
                 true
+            }
+            Body::PageRuns { start, end, runs } => {
+                self.apply_scan(event.ts_ns, *start, *end, runs);
+                false
             }
             Body::Usage(sample) => {
                 self.usage = sample.iter().map(|u| (u.start, *u)).collect();
@@ -80,13 +91,33 @@ impl Model {
     }
 
     /// Inserts a mapping, replacing whatever overlapped it (MAP_FIXED semantics).
-    fn insert(&mut self, vma: Vma) {
+    fn insert(&mut self, vma: Vma, ts_ns: u64) {
         if vma.is_empty() {
             return;
         }
         self.remove_range(vma.start, vma.end);
         self.mapped_bytes += vma.len();
+        self.born.insert(vma.start, ts_ns);
         self.vmas.insert(vma.start, vma);
+    }
+
+    /// Applies a residency scan of `[start, end)` taken at `ts_ns`, but only
+    /// to mappings that already existed when the scan started. A mapping
+    /// created later may reuse the addresses of one that was scanned, and
+    /// must not inherit its pages.
+    fn apply_scan(&mut self, ts_ns: u64, start: u64, end: u64, runs: &[PageRun]) {
+        self.last_scan_ns = Some(self.last_scan_ns.map_or(ts_ns, |t| t.max(ts_ns)));
+        let pieces: Vec<(u64, u64)> = self
+            .overlapping(start, end)
+            .filter(|v| self.born.get(&v.start).is_none_or(|&b| b <= ts_ns))
+            .map(|v| (v.start.max(start), v.end.min(end)))
+            .collect();
+        for (s, e) in pieces {
+            // Runs are sorted and disjoint: find the ones inside this piece.
+            let first = runs.partition_point(|r| r.end <= s);
+            let last = first + runs[first..].partition_point(|r| r.start < e);
+            self.residency.apply_scan(s, e, &runs[first..last]);
+        }
     }
 
     /// Unmaps `[start, end)`, splitting mappings that straddle the boundaries.
@@ -98,12 +129,15 @@ impl Model {
         for key in keys {
             let Some(v) = self.vmas.remove(&key) else { continue };
             self.usage.remove(&key);
+            let born = self.born.remove(&key).unwrap_or(0);
             self.mapped_bytes -= v.len();
             for piece in [v.clipped(v.start, start), v.clipped(end, v.end)].into_iter().flatten() {
                 self.mapped_bytes += piece.len();
+                self.born.insert(piece.start, born);
                 self.vmas.insert(piece.start, piece);
             }
         }
+        self.residency.clear(start, end);
     }
 
     /// All mappings in address order.
@@ -150,6 +184,16 @@ impl Model {
 
     pub fn has_usage(&self) -> bool {
         !self.usage.is_empty()
+    }
+
+    /// Page residency of the whole address space.
+    pub fn residency(&self) -> &Residency {
+        &self.residency
+    }
+
+    /// Time of the most recent residency scan, if any has arrived.
+    pub fn last_scan_ns(&self) -> Option<u64> {
+        self.last_scan_ns
     }
 
     pub fn threads(&self) -> &BTreeMap<u32, ThreadInfo> {
@@ -260,6 +304,23 @@ mod tests {
         assert_eq!(m.usage(m.vma_at(0x1000).unwrap()).map(|u| u.rss), Some(4096));
         m.apply(ev(Body::Unmap { start: 0x2000, len: 0x1000 }));
         assert!(m.usage(m.vma_at(0x1000).unwrap()).is_none());
+    }
+
+    #[test]
+    fn scans_apply_only_to_mappings_older_than_the_scan() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(Event::new(10, Source::ProcPoll, Body::Map(file_vma(0x1000, 0x3000, 0))));
+        m.apply(Event::new(30, Source::ProcPoll, Body::Map(file_vma(0x5000, 0x6000, 0))));
+        let runs = vec![PageRun { start: 0x1000, end: 0x6000, flags: PageFlags(PageFlags::PRESENT) }];
+        // Taken at t=20: the second mapping did not exist yet.
+        m.apply(Event::new(20, Source::ProcPoll, Body::PageRuns { start: 0, end: 0x10000, runs }));
+        assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
+        assert_eq!(m.residency().page(0x5000), None);
+        // Unmapping forgets the pages.
+        m.apply(ev(Body::Unmap { start: 0x1000, len: 0x1000 }));
+        assert_eq!(m.residency().page(0x1000), None);
+        assert!(m.residency().page(0x2000).is_some());
     }
 
     #[test]
