@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::event::{Body, Counters, Event, ExitInfo, VmaUsage};
 use crate::pages::{PageRun, Residency};
 use crate::vma::Vma;
@@ -12,14 +14,40 @@ use crate::vma::Vma;
 /// history.
 pub const EVENT_LOG_CAPACITY: usize = 10_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How many log entries a serialized model (a keyframe) keeps.
+pub const KEYFRAME_LOG: usize = 500;
+
+mod trimmed_log {
+    use std::collections::VecDeque;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::KEYFRAME_LOG;
+    use crate::event::Event;
+
+    pub fn serialize<S: Serializer>(log: &VecDeque<Event>, s: S) -> Result<S::Ok, S::Error> {
+        let skip = log.len().saturating_sub(KEYFRAME_LOG);
+        let tail: Vec<&Event> = log.iter().skip(skip).collect();
+        tail.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<VecDeque<Event>, D::Error> {
+        Ok(Vec::<Event>::deserialize(d)?.into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub tid: u32,
     pub name: Arc<str>,
     pub first_seen_ns: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+/// The model serializes completely, so that recordings can store it as a
+/// keyframe and replay can start from there instead of from the beginning.
+/// Only the event log is shortened, to its last [`KEYFRAME_LOG`] entries,
+/// because a keyframe is written every few seconds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Model {
     vmas: BTreeMap<u64, Vma>,
     usage: HashMap<u64, VmaUsage>,
@@ -33,15 +61,18 @@ pub struct Model {
     counters: Counters,
     mapped_bytes: u64,
     exited: Option<ExitInfo>,
+    #[serde(with = "trimmed_log")]
     log: VecDeque<Event>,
     last_ts_ns: u64,
     generation: u64,
+    applied: u64,
 }
 
 impl Model {
     pub fn apply(&mut self, event: Event) {
         self.last_ts_ns = self.last_ts_ns.max(event.ts_ns);
         self.generation += 1;
+        self.applied += 1;
         let keep_in_log = match &event.body {
             Body::Map(vma) => {
                 self.insert(vma.clone(), event.ts_ns);
@@ -81,6 +112,7 @@ impl Model {
                 self.exited = Some(*info);
                 true
             }
+            Body::Mark { .. } => true,
         };
         if keep_in_log {
             if self.log.len() == EVENT_LOG_CAPACITY {
@@ -225,6 +257,12 @@ impl Model {
     /// Increases on every applied event; the UI redraws when it changes.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Number of events applied so far. A recording's position is the number
+    /// of events applied, so this is how replay knows where a model stands.
+    pub fn events_applied(&self) -> u64 {
+        self.applied
     }
 }
 

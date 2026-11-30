@@ -3,8 +3,10 @@
 use std::fmt;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 /// Access permissions of a mapping, as shown in `/proc/<pid>/maps`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Perms {
     pub read: bool,
     pub write: bool,
@@ -47,7 +49,7 @@ impl fmt::Display for Perms {
 /// The classification is a best effort from what `/proc/<pid>/maps` exposes;
 /// later milestones refine it with event attribution (for example, telling a
 /// glibc arena apart from any other anonymous mapping).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VmaKind {
     /// File-backed and executable: program or library text.
     Code,
@@ -102,7 +104,7 @@ impl VmaKind {
 }
 
 /// One mapping of the target's address space, `[start, end)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vma {
     pub start: u64,
     pub end: u64,

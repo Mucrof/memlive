@@ -16,12 +16,14 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_PAGES: usize = 512;
 pub const CHUNK_BYTES: u64 = PAGE_SIZE * CHUNK_PAGES as u64;
 
 /// State of one page, as reported by the kernel's pagemap interface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageFlags(pub u8);
 
 impl PageFlags {
@@ -51,7 +53,7 @@ impl PageFlags {
 }
 
 /// A run of consecutive pages `[start, end)` that share the same flags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageRun {
     pub start: u64,
     pub end: u64,
@@ -60,7 +62,7 @@ pub struct PageRun {
 
 /// Page counts for a range, by state. A page can be in several categories
 /// (present and file-backed and huge, for example).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageCounts {
     /// Pages whose state has been scanned. The rest are unknown.
     pub known: u64,
@@ -103,7 +105,7 @@ impl PageCounts {
 }
 
 /// A set of disjoint, non-adjacent address ranges.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RangeSet {
     ranges: BTreeMap<u64, u64>,
 }
@@ -168,15 +170,18 @@ impl RangeSet {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Chunk {
-    flags: Box<[u8; CHUNK_PAGES]>,
+    /// One flag byte per page; always `CHUNK_PAGES` long. (A boxed slice
+    /// rather than an array, because serde cannot serialize arrays of more
+    /// than 32 elements.)
+    flags: Box<[u8]>,
     counts: PageCounts,
 }
 
 impl Chunk {
     fn new() -> Chunk {
-        Chunk { flags: Box::new([0; CHUNK_PAGES]), counts: PageCounts::default() }
+        Chunk { flags: vec![0; CHUNK_PAGES].into_boxed_slice(), counts: PageCounts::default() }
     }
 
     fn recount(&mut self) {
@@ -195,7 +200,7 @@ impl Chunk {
 }
 
 /// Residency of the whole address space.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Residency {
     known: RangeSet,
     chunks: BTreeMap<u64, Chunk>,

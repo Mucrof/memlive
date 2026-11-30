@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::pages::PageRun;
 use crate::vma::Vma;
 
 /// One observation about the target.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// CLOCK_MONOTONIC nanoseconds at the moment the change took effect, or,
     /// for polled sources, the moment the snapshot was taken.
@@ -19,7 +21,7 @@ pub struct Event {
 }
 
 /// Which collector produced an event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
     /// Diff of two `/proc/<pid>/maps` (or task list) snapshots.
     ProcPoll,
@@ -30,7 +32,7 @@ pub enum Source {
 }
 
 /// Process-wide memory counters from `/proc/<pid>/status`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counters {
     pub rss: u64,
     pub rss_anon: u64,
@@ -43,7 +45,7 @@ pub struct Counters {
 }
 
 /// Per-mapping usage from `/proc/<pid>/smaps`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmaUsage {
     pub start: u64,
     pub end: u64,
@@ -59,7 +61,7 @@ pub struct VmaUsage {
 /// How the target ended. Both fields are `None` when mviewer attached to a
 /// process that is not its child, because only the parent can collect the
 /// exit status.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
     /// Exit code passed to `exit()`, if the process exited normally.
     pub code: Option<i32>,
@@ -67,7 +69,7 @@ pub struct ExitInfo {
     pub signal: Option<i32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Body {
     /// A mapping appeared. Anything already mapped in its range is replaced,
     /// which matches the kernel's `MAP_FIXED` semantics.
@@ -103,6 +105,24 @@ pub enum Body {
     },
     /// The target is gone. The model keeps its last state for inspection.
     Exit(ExitInfo),
+    /// A bookmark set by the user (or later by the target, through the
+    /// annotation API), shown on the timeline.
+    Mark {
+        label: Arc<str>,
+    },
+}
+
+impl Body {
+    /// The address range this event changes, if it changes one. Used to
+    /// notice when something happens to a watched cell.
+    pub fn range(&self) -> Option<(u64, u64)> {
+        match self {
+            Body::Map(v) => Some((v.start, v.end)),
+            Body::Unmap { start, len } => Some((*start, start.saturating_add(*len))),
+            Body::PageRuns { start, end, .. } => Some((*start, *end)),
+            _ => None,
+        }
+    }
 }
 
 impl Event {

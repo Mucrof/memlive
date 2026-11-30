@@ -12,6 +12,7 @@ mv-core = { path = "crates/mv-core" }
 mv-proc = { path = "crates/mv-proc" }
 mv-tui = { path = "crates/mv-tui" }
 anyhow = "1"
+serde = { version = "1", features = ["derive", "rc"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 ratatui = "0.30"
