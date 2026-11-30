@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contents::Capture;
 use crate::heap::{NO_STACK, StackId};
 use crate::pages::PageRun;
 use crate::vma::{Perms, Vma};
@@ -325,6 +326,13 @@ pub enum Body {
     Exec {
         name: Arc<str>,
     },
+    /// The contents of a range of memory, copied at a mark the user set
+    /// with `X` while the program's threads were stopped, stamped when they
+    /// stopped. Shared, because it holds up to
+    /// [`crate::contents::MAX_CAPTURE_BYTES`] and events are cloned on their
+    /// way. In a recording the stream keeps only its description, and the bytes
+    /// lie in a chunk of their own.
+    Contents(Arc<Capture>),
 }
 
 impl Body {

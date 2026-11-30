@@ -25,6 +25,7 @@ pub enum Kind {
     Realloc,
     Pool,
     Walk,
+    Contents,
 }
 
 /// The words that name kinds, alone or in groups.
@@ -60,6 +61,8 @@ const WORDS: &[(&str, &[Kind])] = &[
     ("pool", &[Kind::Pool]),
     ("walk", &[Kind::Walk]),
     ("walks", &[Kind::Walk]),
+    ("contents", &[Kind::Contents]),
+    ("captures", &[Kind::Contents]),
     ("vm", &[Kind::Map, Kind::Unmap, Kind::Protect, Kind::Remap, Kind::Discard]),
     ("heap", &[Kind::Alloc, Kind::Free, Kind::Realloc, Kind::Pool, Kind::Walk, Kind::Tracing]),
 ];
@@ -88,6 +91,7 @@ impl Kind {
             Body::Realloc { .. } => Kind::Realloc,
             Body::PoolAlloc { .. } | Body::PoolFree { .. } => Kind::Pool,
             Body::HeapWalk(_) => Kind::Walk,
+            Body::Contents(_) => Kind::Contents,
             _ => return None,
         })
     }
@@ -118,7 +122,7 @@ pub struct EventFilter {
 
 /// What the filter prompt says it takes.
 pub const SYNTAX: &str = "kinds (map unmap prot remap discard thread stack process mark lost alloc free realloc pool \
-                          walk; vm, heap), t TID, 0xA-0xB or 0xA+16K, cell; empty: everything";
+                          walk contents; vm, heap), t TID, 0xA-0xB or 0xA+16K, cell; empty: everything";
 
 impl EventFilter {
     /// Words separated by spaces or commas: kinds, `t 1234` (or `tid`,

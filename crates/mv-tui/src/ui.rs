@@ -1776,6 +1776,18 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::Exec { name } => ("exec  ", Color::White, format!("executed {name}: a new epoch")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
+        Body::Contents(c) => (
+            "kept  ",
+            Color::Yellow,
+            format!(
+                "{:0aw$x}-{:0aw$x}      {:>7} contents at {}: {} in RAM, copied",
+                c.start,
+                c.end,
+                format_size_short(c.end - c.start),
+                c.label,
+                format_size_short(c.copied())
+            ),
+        ),
         Body::Protect { start, len, perms, .. } => (
             "prot  ",
             Color::Magenta,
@@ -2247,9 +2259,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         section("Mappings / Threads / Events / Help"),
         key("j k PgUp PgDn Home End", "move / scroll"),
         key("f (Events)", "filter the log or the biography shown: kinds (map unmap prot remap discard thread stack"),
-        key("", "process mark lost alloc free realloc pool walk; vm, heap), t TID, a range (0xA-0xB, 0xA+16K),"),
-        key("", "cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to mappings and"),
-        key("", "threads; B then reads the range's whole history, allocations included, from the recording"),
+        key("", "process mark lost alloc free realloc pool walk contents; vm, heap), t TID, a range (0xA-0xB,"),
+        key("", "0xA+16K), cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to"),
+        key("", "mappings and threads; B then reads the range's whole history, allocations included, from the"),
+        key("", "recording"),
         key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
         key("Enter (Mappings)", "show the selected mapping on the map"),
         Line::raw(""),

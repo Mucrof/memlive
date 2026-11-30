@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contents::Capture;
 use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
 use crate::pages::{PageRun, Residency};
@@ -204,6 +205,10 @@ pub struct Model {
     children: Vec<ChildProcess>,
     /// The programs the target executed, with when, oldest first.
     execs: Vec<(u64, Arc<str>)>,
+    /// The descriptions of the memory contents captured so far, with when,
+    /// oldest first: which ranges a recording holds the bytes of, and of which
+    /// moments.
+    captures: Vec<(u64, Arc<Capture>)>,
     counters: Counters,
     mapped_bytes: u64,
     exited: Option<ExitInfo>,
@@ -306,6 +311,8 @@ impl Model {
             }
         }
         m.children.clear();
+        // The child's recording holds no contents of its parent's.
+        m.captures.clear();
         m.exited = None;
         m.log.clear();
         m.cost = [None, None];
@@ -570,6 +577,18 @@ impl Model {
                 true
             }
             Body::Mark { .. } => true,
+            Body::Contents(capture) => {
+                // Only the description: the bytes are the hex view's, and
+                // the log keeps thousands of events.
+                let described =
+                    if capture.bytes.is_empty() { capture.clone() } else { Arc::new(capture.description()) };
+                if !self.lean {
+                    let at = self.captures.partition_point(|(t, _)| *t <= ts);
+                    self.captures.insert(at, (ts, described.clone()));
+                }
+                logged = Some(Event { body: Body::Contents(described), ..event.clone() });
+                true
+            }
             Body::Exec { name } => {
                 // eBPF reports an exec when it happens, and the next /proc
                 // snapshot sees the new program too: keep the first report.
@@ -1161,6 +1180,18 @@ impl Model {
         &self.execs
     }
 
+    /// The descriptions of the memory contents captured up to this
+    /// moment, with when, oldest first. They hold no bytes: a recording's
+    /// player reads those (`Player::capture`).
+    pub fn captures(&self) -> &[(u64, Arc<Capture>)] {
+        &self.captures
+    }
+
+    /// The latest capture whose range covers `addr`.
+    pub fn capture_covering(&self, addr: u64) -> Option<&(u64, Arc<Capture>)> {
+        self.captures.iter().rev().find(|(_, c)| c.covers(addr))
+    }
+
     /// The target's child processes reported so far, oldest first.
     pub fn children(&self) -> &[ChildProcess] {
         &self.children
@@ -1208,6 +1239,33 @@ mod tests {
 
     fn ev(body: Body) -> Event {
         Event::new(10, Source::ProcPoll, body)
+    }
+
+    #[test]
+    fn keeps_what_was_captured_without_the_bytes() {
+        use crate::contents::{Capture, PageCopy};
+        let mut m = Model::default();
+        let capture = |label: &str, start: u64| {
+            let mut c = Capture::new(start, start + 0x2000, label.into());
+            c.push_copied(start, &[7u8; 0x1000]);
+            c.push_missing(start + 0x1000, start + 0x2000, PageCopy::NotInRam);
+            Arc::new(c)
+        };
+        m.apply(Event::new(30, Source::Launcher, Body::Contents(capture("mark 2", 0x10000))));
+        // Delivered late, it still goes before the later one.
+        m.apply(Event::new(20, Source::Launcher, Body::Contents(capture("mark 1", 0x11000))));
+        let kept: Vec<_> = m.captures().iter().map(|(t, c)| (*t, c.label.to_string(), c.bytes.len())).collect();
+        assert_eq!(kept, [(20, "mark 1".to_string(), 0), (30, "mark 2".to_string(), 0)]);
+        assert_eq!(m.captures()[1].1.copied(), 0x1000, "the description says what was copied");
+        assert_eq!(m.capture_covering(0x11800).map(|(t, _)| *t), Some(30), "the latest one covering it");
+        assert_eq!(m.capture_covering(0x12800).map(|(t, _)| *t), Some(20));
+        assert!(m.capture_covering(0x13000).is_none());
+        // The log keeps descriptions too (keyframes are tested in
+        // mv-format, which has the encoding).
+        assert_eq!(m.event_log().len(), 2);
+        assert!(m.event_log().iter().all(|e| matches!(&e.body, Body::Contents(c) if c.bytes.is_empty())));
+        // A forked child's recording holds none of its parent's contents.
+        assert!(m.inherit(99, 1, 40).captures().is_empty());
     }
 
     #[test]
