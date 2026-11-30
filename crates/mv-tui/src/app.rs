@@ -13,6 +13,7 @@ use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::heapview::{self, Baseline, SiteSort, Solo};
 use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
 use crate::palette::{ColorMode, detect_truecolor};
 
@@ -46,20 +47,24 @@ pub struct TargetSummary {
 pub enum Tab {
     Map,
     Mappings,
+    Sites,
     Threads,
     Events,
+    Stats,
     Help,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Map, Tab::Mappings, Tab::Threads, Tab::Events, Tab::Help];
+    pub const ALL: [Tab; 7] = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Help];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Map => "Map",
             Tab::Mappings => "Mappings",
+            Tab::Sites => "Sites",
             Tab::Threads => "Threads",
             Tab::Events => "Events",
+            Tab::Stats => "Stats",
             Tab::Help => "Help",
         }
     }
@@ -242,6 +247,16 @@ pub struct App {
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
     pub threads_selected: usize,
+    pub sites_selected: usize,
+    pub sites_sort: SiteSort,
+    /// Solo mode: only this site's or thread's blocks are colored.
+    pub solo: Option<Solo>,
+    /// The baseline of the diff mode.
+    pub diff: Option<Baseline>,
+    /// Allocation calls per second (allocations plus frees), measured over
+    /// the last second of the present: each costs the target a uprobe.
+    pub heap_rate: f64,
+    rate_sample: Option<(Instant, u64)>,
     /// Lines scrolled up from the newest event; 0 follows new events.
     pub events_scroll: usize,
     /// The hex view, when open (it replaces the grid on the Map tab).
@@ -276,6 +291,12 @@ impl App {
             mappings_selected: 0,
             mappings_sort: SortKey::Address,
             threads_selected: 0,
+            sites_selected: 0,
+            sites_sort: SiteSort::Live,
+            solo: None,
+            diff: None,
+            heap_rate: 0.0,
+            rate_sample: None,
             events_scroll: 0,
             hex: None,
             memory: None,
@@ -588,6 +609,20 @@ impl App {
             Ok(_) => {}
         }
         true
+    }
+
+    /// Updates [`App::heap_rate`] about once per second.
+    pub fn update_rates(&mut self) {
+        let t = self.live.heap().total();
+        let calls = t.allocs + t.frees + self.live.heap().frees_of_unknown;
+        match self.rate_sample {
+            Some((at, before)) if at.elapsed() >= Duration::from_secs(1) => {
+                self.heap_rate = calls.saturating_sub(before) as f64 / at.elapsed().as_secs_f64();
+                self.rate_sample = Some((Instant::now(), calls));
+            }
+            None => self.rate_sample = Some((Instant::now(), calls)),
+            _ => {}
+        }
     }
 
     // ----- status line ---------------------------------------------------
@@ -1067,7 +1102,7 @@ impl App {
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()],
             KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()],
-            KeyCode::Char(d @ '1'..='5') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
+            KeyCode::Char(d @ '1'..='7') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
             KeyCode::Char('?') => self.tab = Tab::Help,
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char(',') => self.step(false),
@@ -1082,18 +1117,21 @@ impl App {
             KeyCode::Char('\'') => self.jump_to_next_mark(),
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('c') => {
-                self.color_mode = self.color_mode.next();
+                let traced = self.view().heap().since_ns.is_some();
+                self.color_mode = self.color_mode.next(traced);
                 self.set_status(format!("color by {}", self.color_mode.label()));
             }
+            KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
             KeyCode::Esc => self.status = None,
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
                 Tab::Mappings => self.handle_mappings_key(key),
+                Tab::Sites => self.handle_sites_key(key),
                 Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
-                Tab::Help => {}
+                Tab::Stats | Tab::Help => {}
             },
         }
     }
@@ -1122,6 +1160,9 @@ impl App {
             KeyCode::Char('Z') => self.fit_vma(),
             KeyCode::Char(']') => self.jump_vma(true),
             KeyCode::Char('[') => self.jump_vma(false),
+            KeyCode::Char('}') => self.jump_allocation(true),
+            KeyCode::Char('{') => self.jump_allocation(false),
+            KeyCode::Char('s') => self.toggle_solo(),
             KeyCode::Char('x') => self.open_hex(),
             KeyCode::Char('b') => {
                 self.grid.borders = !self.grid.borders;
@@ -1163,6 +1204,104 @@ impl App {
                 let n = self.view().vma_count();
                 self.mappings_selected = list_nav(key, self.mappings_selected, n, self.grid.rows_visible as usize);
             }
+        }
+    }
+
+    fn handle_sites_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('s') => {
+                self.sites_sort = self.sites_sort.next();
+                self.sites_selected = 0;
+                self.set_status(format!("sites sorted by {}", self.sites_sort.label()));
+            }
+            KeyCode::Enter => {
+                let rows = heapview::site_rows(self.view().heap(), self.diff.as_ref(), self.sites_sort);
+                let Some(row) = rows.get(self.sites_selected) else { return };
+                let name = row.name.clone();
+                // Show the site on the map: solo it and go to its first block.
+                let first = self
+                    .view()
+                    .heap()
+                    .allocations()
+                    .find(|(_, al)| heapview::site_name(self.view().heap(), al.stack) == name)
+                    .map(|(a, _)| a);
+                self.solo = Some(Solo::Site(name.clone()));
+                if !self.color_mode.is_heap() {
+                    self.color_mode = ColorMode::Site;
+                }
+                match first {
+                    Some(a) => self.jump_to(a),
+                    None => self.tab = Tab::Map,
+                }
+                self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
+            }
+            _ => {
+                let n = self.view().heap().sites().len();
+                self.sites_selected = list_nav(key, self.sites_selected, n, self.grid.rows_visible as usize);
+            }
+        }
+    }
+
+    /// `s` on the map: keep only the site or thread of the block under the
+    /// cursor, or end solo mode.
+    fn toggle_solo(&mut self) {
+        if self.solo.take().is_some() {
+            self.set_status("solo off");
+            return;
+        }
+        let Some(cursor) = self.grid.cursor else { return };
+        let heap = self.view().heap();
+        let s = heap.summary(cursor, cursor.saturating_add(self.grid.bytes_per_cell));
+        if s.allocated == 0 {
+            self.set_status("no traced block under the cursor to solo");
+            return;
+        }
+        let solo = if self.color_mode == ColorMode::Thread {
+            Solo::Thread(s.top_tid)
+        } else {
+            Solo::Site(heapview::site_name(heap, s.top_stack))
+        };
+        if !self.color_mode.is_heap() {
+            self.color_mode = ColorMode::Site;
+        }
+        let label = match &solo {
+            Solo::Site(n) => format!("site {}", heapview::short_name(n)),
+            Solo::Thread(t) => format!("thread {t}"),
+        };
+        self.solo = Some(solo);
+        self.set_status(format!("solo: {label} (s again ends it)"));
+    }
+
+    /// `d`: take the current heap as the baseline to compare with, or drop it.
+    fn toggle_diff(&mut self) {
+        if self.diff.take().is_some() {
+            if self.color_mode == ColorMode::Diff {
+                self.color_mode = ColorMode::Site;
+            }
+            self.set_status("diff off");
+            return;
+        }
+        if self.view().heap().since_ns.is_none() {
+            self.set_status("diff compares heaps: it needs allocation tracing (sudo, --alloc events)");
+            return;
+        }
+        let ts = self.playhead();
+        self.diff = Some(Baseline { heap: self.view().heap().clone(), ts_ns: ts });
+        self.color_mode = ColorMode::Diff;
+        self.set_status(format!(
+            "baseline taken at +{:.1}s: green grew, red shrank since; Sites shows growth; d ends it",
+            self.timeline.rel(ts)
+        ));
+    }
+
+    fn jump_allocation(&mut self, forward: bool) {
+        let Some(cursor) = self.grid.cursor else { return };
+        let heap = self.view().heap();
+        let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
+        let next = if forward { heap.next_after(cell_end.saturating_sub(1)) } else { heap.prev_before(cursor) };
+        match next.map(|(a, _)| a) {
+            Some(a) => self.jump_to(a),
+            None => self.set_status("no more traced blocks in that direction"),
         }
     }
 

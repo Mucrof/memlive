@@ -105,3 +105,38 @@ fn narrow_terminals_drop_the_inspector() {
     let screen = render(&mut app, 60, 20);
     assert!(!screen.contains("inspect"));
 }
+
+/// With allocations traced: the Sites and Stats tabs, the blocks in the
+/// inspector, and the hatching of heap that predates tracing.
+#[test]
+fn traced_heaps_show_sites_blocks_and_unknown_memory() {
+    let mut app = sample_app();
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    let arena = 0x7f00_0000_0000u64;
+    app.ingest(Message::Events(vec![
+        ebpf(Body::HeapTraced),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000, 0x5555_5555_7100] }),
+        ebpf(Body::StackNames {
+            id: 1,
+            names: vec!["operator new(unsigned long)".into(), "Cache::grow(unsigned long)".into()],
+        }),
+        ebpf(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 1 }),
+        ebpf(Body::Alloc { addr: arena + 0x2000, size: 100, stack: 1 }),
+    ]));
+    // The [heap] existed before tracing and holds no traced block: unknown.
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(0x5555_5557_0000);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("╱╱"), "heap from before tracing is hatched");
+    assert!(screen.contains("heap 4.0K"), "the header counts live heap");
+    app.jump_to(arena);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("Cache::grow"), "the inspector lists the block and its site");
+    app.tab = Tab::Sites;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("Cache::grow(unsigned long)") && screen.contains("4.0K"), "the Sites tab");
+    app.tab = Tab::Stats;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
+}

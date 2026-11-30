@@ -19,16 +19,37 @@ pub enum ColorMode {
     /// The state of the pages: resident anonymous memory, page cache, huge
     /// pages, the zero page, swapped, untouched or not yet scanned.
     Pages,
+    /// Heap memory by allocation site (the code that asked for it); the
+    /// rest of the address space is dimmed. Needs allocation tracing.
+    Site,
+    /// Heap memory by the thread that allocated it.
+    Thread,
+    /// Heap memory by allocator arena: the brk heap and each of glibc's
+    /// per-thread arenas.
+    Arena,
+    /// Heap memory compared with a baseline taken with `d`: green grew, red
+    /// shrank, blue unchanged.
+    Diff,
 }
 
 impl ColorMode {
-    pub fn next(self) -> ColorMode {
+    /// The next mode with `c`. The heap modes come only while allocations
+    /// are traced; the diff mode only through `d`.
+    pub fn next(self, heap: bool) -> ColorMode {
         match self {
             ColorMode::Kind => ColorMode::Perms,
             ColorMode::Perms => ColorMode::Object,
             ColorMode::Object => ColorMode::Pages,
-            ColorMode::Pages => ColorMode::Kind,
+            ColorMode::Pages if heap => ColorMode::Site,
+            ColorMode::Site => ColorMode::Thread,
+            ColorMode::Thread => ColorMode::Arena,
+            _ => ColorMode::Kind,
         }
+    }
+
+    /// Whether the mode colors heap blocks rather than mappings.
+    pub fn is_heap(self) -> bool {
+        matches!(self, ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff)
     }
 
     pub fn label(self) -> &'static str {
@@ -37,6 +58,10 @@ impl ColorMode {
             ColorMode::Perms => "permissions",
             ColorMode::Object => "backing object",
             ColorMode::Pages => "page state",
+            ColorMode::Site => "allocation site",
+            ColorMode::Thread => "allocating thread",
+            ColorMode::Arena => "arena",
+            ColorMode::Diff => "diff against baseline",
         }
     }
 
@@ -45,7 +70,9 @@ impl ColorMode {
     pub fn class_of(self, vma: &Vma) -> u64 {
         match self {
             ColorMode::Pages => 0,
-            ColorMode::Kind => vma.kind as u64,
+            ColorMode::Kind | ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => {
+                vma.kind as u64
+            }
             ColorMode::Perms => perms_key(vma.perms),
             // 0 is reserved for unnamed anonymous memory; every named object
             // gets an odd hash, so it can never collide with that.
@@ -63,6 +90,9 @@ impl ColorMode {
     pub fn color(self, class: u64, truecolor: bool) -> Color {
         let rgb = match self {
             ColorMode::Kind => kind_rgb(kind_from_key(class)),
+            ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => {
+                background_rgb(kind_from_key(class))
+            }
             ColorMode::Perms => perms_rgb(class),
             ColorMode::Object => object_rgb(class),
             ColorMode::Pages => PageState::ALL.get(class as usize).copied().unwrap_or(PageState::Unknown).rgb(),
@@ -77,6 +107,9 @@ impl ColorMode {
             ColorMode::Perms => perms_rgb(class),
             ColorMode::Object => object_rgb(class),
             ColorMode::Pages => PageState::dominant(pages, mapped_pages).rgb(),
+            ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => {
+                background_rgb(kind_from_key(class))
+            }
         }
     }
 }
@@ -224,6 +257,31 @@ fn perms_rgb(key: u64) -> (u8, u8, u8) {
 
 /// Spreads hashes around the color wheel at constant saturation and
 /// lightness, so that no object color is much darker or brighter than another.
+/// In the heap modes, everything that is not a heap block keeps the hue of
+/// its kind but recedes, so that the blocks stand out.
+fn background_rgb(kind: VmaKind) -> (u8, u8, u8) {
+    mix(kind_rgb(kind), (40, 40, 40), 0.75)
+}
+
+/// Memory the allocator has free but that is still in RAM: why RSS does not
+/// drop after free.
+pub const BLOAT_RGB: (u8, u8, u8) = (225, 70, 225);
+/// Heap of unknown content: there before allocation tracing started.
+pub const UNKNOWN_RGB: (u8, u8, u8) = (110, 110, 110);
+/// The diff mode's colors.
+pub const GREW_RGB: (u8, u8, u8) = (80, 220, 90);
+pub const SHRANK_RGB: (u8, u8, u8) = (230, 70, 60);
+pub const SAME_RGB: (u8, u8, u8) = (90, 120, 190);
+/// Cells that solo mode leaves out.
+pub const SOLO_OTHER_RGB: (u8, u8, u8) = (55, 55, 55);
+
+/// A distinct, evenly bright color for any key (a site, a thread, an arena).
+/// Consecutive keys (thread ids) get hues far apart.
+pub fn keyed_rgb(key: u64) -> (u8, u8, u8) {
+    let spread = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40;
+    hsl_to_rgb((spread % 360) as f64, 0.70, 0.60)
+}
+
 fn object_rgb(hash: u64) -> (u8, u8, u8) {
     if hash == 0 {
         return (120, 140, 120); // unnamed anonymous memory

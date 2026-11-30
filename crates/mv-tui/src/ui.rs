@@ -14,8 +14,12 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
 use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
+use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
-use crate::palette::{ColorMode, PageState, kind_rgb, mix, perms_legend, shade, to_color};
+use crate::palette::{
+    BLOAT_RGB, ColorMode, GREW_RGB, PageState, SAME_RGB, SHRANK_RGB, SOLO_OTHER_RGB, UNKNOWN_RGB, keyed_rgb, kind_rgb,
+    mix, perms_legend, shade, to_color,
+};
 
 const INSPECTOR_WIDTH: u16 = 40;
 const KERNEL_HALF: u64 = 1 << 63;
@@ -62,10 +66,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         Tab::Mappings => draw_mappings(f, body, app),
+        Tab::Sites => draw_sites(f, body, app),
+        Tab::Stats => draw_stats(f, body, app),
         Tab::Threads => draw_threads(f, body, app),
         Tab::Events => draw_events(f, body, app),
         Tab::Help => draw_help(f, body),
     }
+    app.update_rates();
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
     draw_timeline(f, timeline, app);
@@ -156,6 +163,18 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             if app.target.events.is_empty() { String::new() } else { format!("  events: {}", app.target.events) },
             dim(),
         ),
+        // While allocations are traced: the live heap.
+        if app.view().heap().since_ns.is_some() {
+            let t = app.view().heap().total();
+            let rate = if app.following() && app.heap_rate > 0.0 {
+                format!(" · {}/s calls", format_count(app.heap_rate))
+            } else {
+                String::new()
+            };
+            Span::styled(format!("  heap {} in {} blocks{rate}", format_size_short(t.live_bytes), t.live_count), dim())
+        } else {
+            Span::raw("")
+        },
         // While tracing, bytes that comparing with /proc found wrong.
         if app.view().is_traced() && app.view().syncs() > 0 {
             let drift = app.view().drift_bytes();
@@ -221,15 +240,76 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
 }
 
 /// Color of a cell after residency shading, or `None` if nothing is mapped.
-fn cell_rgb(app: &App, cell: &CellSummary) -> Option<(u8, u8, u8)> {
+fn cell_rgb(app: &App, addr: u64, cell: &CellSummary) -> Option<(u8, u8, u8)> {
     let class = cell.dominant?;
     let mapped_pages = cell.mapped_pages();
-    let base = app.color_mode.cell_rgb(class, &cell.pages, mapped_pages);
+    let mut base = app.color_mode.cell_rgb(class, &cell.pages, mapped_pages);
+    if app.color_mode.is_heap() {
+        base = heap_rgb(app, addr, cell).unwrap_or(base);
+    }
     Some(if app.grid.shading && app.color_mode != ColorMode::Pages {
         shade(base, &cell.pages, mapped_pages)
     } else {
         base
     })
+}
+
+/// In the heap color modes: the color of the blocks in the cell, bloat
+/// (free but resident), or `None` to keep the dimmed mapping color.
+fn heap_rgb(app: &App, addr: u64, cell: &CellSummary) -> Option<(u8, u8, u8)> {
+    let heap = app.view().heap();
+    let h = &cell.heap;
+    if app.color_mode == ColorMode::Diff {
+        let base = app.diff.as_ref()?;
+        let end = addr.saturating_add(app.grid.bytes_per_cell);
+        let then = base.heap.summary(addr, end).allocated;
+        return match h.allocated.cmp(&then) {
+            _ if h.allocated == 0 && then == 0 => None,
+            std::cmp::Ordering::Greater => Some(GREW_RGB),
+            std::cmp::Ordering::Less => Some(SHRANK_RGB),
+            std::cmp::Ordering::Equal => Some(SAME_RGB),
+        };
+    }
+    if h.allocated == 0 {
+        if cell.unknown {
+            return Some(UNKNOWN_RGB);
+        }
+        // Free in the allocator, yet in RAM.
+        let bloat = cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0;
+        return bloat.then_some(BLOAT_RGB);
+    }
+    if let Some(solo) = &app.solo {
+        let keep = match solo {
+            Solo::Site(name) => site_name(heap, h.top_stack) == *name,
+            Solo::Thread(tid) => h.top_tid == *tid,
+        };
+        if !keep {
+            return Some(SOLO_OTHER_RGB);
+        }
+    }
+    Some(match app.color_mode {
+        ColorMode::Thread => keyed_rgb(h.top_tid as u64),
+        ColorMode::Arena => {
+            let in_brk = app.view().vma_at(addr).is_some_and(|v| v.kind == VmaKind::Heap);
+            if in_brk { (235, 130, 60) } else { keyed_rgb((addr >> 26) + 1) }
+        }
+        _ => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&site_name(heap, h.top_stack), &mut hasher);
+            keyed_rgb(std::hash::Hasher::finish(&hasher))
+        }
+    })
+}
+
+/// What the glyph of a cell shows: inside the allocator's memory, while
+/// allocations are traced, how much of it is in live blocks; elsewhere,
+/// how much of it is mapped.
+fn cell_fill(cell: &CellSummary, bytes_per_cell: u64) -> f64 {
+    if cell.heap_like && !cell.unknown {
+        cell.heap.allocated as f64 / bytes_per_cell as f64
+    } else {
+        cell.fill(bytes_per_cell)
+    }
 }
 
 /// Summarizing a row once serves all of its screen lines (a Hilbert band
@@ -377,7 +457,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                 if x + 1 >= inner.right() {
                     break;
                 }
-                let color = cell_rgb(app, cell).map(|rgb| to_color(rgb, truecolor));
+                let color = cell_rgb(app, *addr, cell).map(|rgb| to_color(rgb, truecolor));
                 if cursor == Some(*addr) {
                     let style = cursor_style(truecolor);
                     put(buf, x, sy, "[", style);
@@ -401,7 +481,13 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                     put(buf, x + 1, sy, "◂", style);
                     continue;
                 }
-                let fill = cell.fill(geom.bytes_per_cell);
+                if cell.unknown {
+                    // Heap that predates tracing: contents not known yet.
+                    put(buf, x, sy, "╱", Style::new().fg(color));
+                    put(buf, x + 1, sy, "╱", Style::new().fg(color));
+                    continue;
+                }
+                let fill = cell_fill(cell, geom.bytes_per_cell);
                 let (a, b) = if fill >= 1.0 && borders {
                     let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
                     let top_edge = above[col] != cell.owner;
@@ -426,8 +512,8 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                 if cursor == Some(*addr) {
                     return Some(CURSOR_RGB);
                 }
-                let rgb = cell_rgb(app, cell)?;
-                let rgb = mix(rgb, (0, 0, 0), (1.0 - cell.fill(geom.bytes_per_cell)) * 0.6);
+                let rgb = cell_rgb(app, *addr, cell)?;
+                let rgb = mix(rgb, (0, 0, 0), (1.0 - cell_fill(cell, geom.bytes_per_cell)) * 0.6);
                 let boundary = (col > 0 && cells[col - 1].1.owner != cell.owner) || above_owner != cell.owner;
                 Some(if borders && boundary { mix(rgb, (0, 0, 0), 0.5) } else { rgb })
             };
@@ -564,6 +650,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
         lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
         lines.push(kv("", format!("…{cell_end:#x})")));
         lines.extend(page_lines(app, cursor, cell_end));
+        lines.extend(block_lines(app, cursor, cell_end));
         lines.push(Line::raw(""));
         let at_start = app.view().vma_at(cursor);
         let shown = at_start.or_else(|| app.view().overlapping(cursor, cell_end).next());
@@ -648,6 +735,50 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
     f.render_widget(Paragraph::new(legend), bottom);
+}
+
+/// The traced heap blocks in the cursor's cell: for a small cell each block
+/// with its size, age, thread and site; for a large one the totals.
+fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    let heap = app.view().heap();
+    if heap.since_ns.is_none() {
+        return Vec::new();
+    }
+    let s = heap.summary(start, end);
+    let mut lines = Vec::new();
+    if s.allocated == 0 && s.known_free == 0 {
+        return lines;
+    }
+    lines.push(kv(
+        "heap",
+        format!(
+            "{} in {} blocks, {} known free",
+            format_size_short(s.allocated),
+            s.count,
+            format_size_short(s.known_free)
+        ),
+    ));
+    if end - start > 64 * 1024 {
+        if s.allocated > 0 {
+            lines.push(kv("mostly", short_name(&site_name(heap, s.top_stack)).to_string()));
+        }
+        return lines;
+    }
+    let now = app.view().last_ts_ns();
+    let blocks: Vec<_> = heap.overlapping(start, end).collect();
+    for (a, al) in blocks.iter().take(5) {
+        let age = now.saturating_sub(al.born_ns) as f64 / 1e9;
+        lines.push(Line::from(vec![
+            Span::styled(format!("{a:#x} "), Style::new().fg(Color::White)),
+            Span::raw(format!("{} ", format_size_short(al.size))),
+            Span::styled(format!("{age:.1}s t{}", al.tid), dim()),
+        ]));
+        lines.push(Line::styled(format!("  {}", short_name(&site_name(heap, al.stack))), dim()));
+    }
+    if blocks.len() > 5 {
+        lines.push(Line::styled(format!("… and {} more blocks", blocks.len() - 5), dim()));
+    }
+    lines
 }
 
 fn thread_label(app: &App, tid: u32) -> String {
@@ -775,6 +906,26 @@ fn legend_lines(app: &App) -> Vec<Line<'static>> {
                 .collect(),
         )),
         ColorMode::Object => lines.push(Line::styled("one color per backing file", dim())),
+        ColorMode::Site | ColorMode::Thread | ColorMode::Arena => {
+            let what = match app.color_mode {
+                ColorMode::Site => "one color per allocation site",
+                ColorMode::Thread => "one color per allocating thread",
+                _ => "one color per arena (brk heap orange)",
+            };
+            lines.push(Line::styled(what, dim()));
+            lines.extend(pairs(vec![
+                (to_color(BLOAT_RGB, app.truecolor), "free, in RAM".into()),
+                (to_color(UNKNOWN_RGB, app.truecolor), "╱ unknown".into()),
+            ]));
+            if app.solo.is_some() {
+                lines.push(Line::styled("solo: others dark (s ends it)", dim()));
+            }
+        }
+        ColorMode::Diff => lines.extend(pairs(vec![
+            (to_color(GREW_RGB, app.truecolor), "grew".into()),
+            (to_color(SHRANK_RGB, app.truecolor), "shrank".into()),
+            (to_color(SAME_RGB, app.truecolor), "unchanged".into()),
+        ])),
         ColorMode::Pages => lines.extend(pairs(
             PageState::ALL.iter().map(|p| (to_color(p.rgb(), app.truecolor), p.label().to_string())).collect(),
         )),
@@ -871,10 +1022,22 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
                 (Some((s, e)), Some(sp)) if sp >= s && sp <= e => size(e - sp),
                 _ => String::new(),
             };
+            let h = view.heap().threads().get(&t.tid).copied().unwrap_or_default();
+            // Share of this thread's blocks that another thread freed.
+            let xfree = if h.tally.frees > 0 && h.freed_by_others > 0 {
+                format!("{:.0}%", 100.0 * h.freed_by_others as f64 / h.tally.frees.max(1) as f64)
+            } else {
+                String::new()
+            };
+            let traced = view.heap().since_ns.is_some();
             Row::new(vec![
                 Cell::from(t.tid.to_string()),
                 Cell::from(format!("{}{}", t.name, if main { " (main)" } else { "" })),
                 Cell::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
+                Cell::from(if traced { size(h.tally.live_bytes) } else { String::new() }),
+                Cell::from(if traced { h.tally.allocs.to_string() } else { String::new() }),
+                Cell::from(if traced { h.frees_done.to_string() } else { String::new() }),
+                Cell::from(xfree),
                 Cell::from(stack.map(|(s, e)| size(e - s)).unwrap_or_default()),
                 Cell::from(used(t.sp)),
                 Cell::from(used(t.sp_lowest)),
@@ -883,7 +1046,20 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let n = rows.len();
-    let header = Row::new(["tid", "name", "seen for", "stack", "sp depth", "deepest", "stack at"]).style(dim().bold());
+    let header = Row::new([
+        "tid",
+        "name",
+        "seen for",
+        "live heap",
+        "allocs",
+        "frees",
+        "x-free",
+        "stack",
+        "sp depth",
+        "deepest",
+        "stack at",
+    ])
+    .style(dim().bold());
     let title = if view.is_traced() {
         format!(
             " threads · {n} · traced: stacks from clone3, depth from the stack pointer when switched out · Enter shows the stack "
@@ -895,11 +1071,15 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     *state.offset_mut() = app.threads_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let widths = [
         Constraint::Length(9),
-        Constraint::Length(30),
+        Constraint::Length(26),
+        Constraint::Length(9),
         Constraint::Length(10),
         Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(9),
-        Constraint::Length(9),
+        Constraint::Length(8),
         Constraint::Length(16),
     ];
     let table = Table::new(rows, widths)
@@ -907,6 +1087,162 @@ fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         .block(table_block(title))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     f.render_stateful_widget(table, area, &mut state);
+}
+
+/// 1234567 as "1.2M", for rates.
+fn format_count(v: f64) -> String {
+    match v {
+        v if v >= 1e6 => format!("{:.1}M", v / 1e6),
+        v if v >= 1e3 => format!("{:.1}k", v / 1e3),
+        v => format!("{v:.0}"),
+    }
+}
+
+fn signed_size(v: i64) -> String {
+    if v >= 0 {
+        format!("+{}", format_size_short(v as u64))
+    } else {
+        format!("-{}", format_size_short(v.unsigned_abs()))
+    }
+}
+
+/// Allocation sites by live bytes: every stack whose first frame outside the
+/// allocator is the same function, together.
+fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
+    let rows_visible = area.height.saturating_sub(3) as u64;
+    app.grid.rows_visible = rows_visible.max(1);
+    let heap = app.view().heap();
+    if heap.since_ns.is_none() {
+        let text = vec![
+            Line::raw(""),
+            Line::raw("  Allocations are not traced in this session."),
+            Line::styled("  Run mviewer with sudo (eBPF uprobes on malloc and free); --alloc chooses how.", dim()),
+        ];
+        f.render_widget(Paragraph::new(text).block(table_block(" sites ".into())), area);
+        return;
+    }
+    let rows = site_rows(heap, app.diff.as_ref(), app.sites_sort);
+    let total = heap.total();
+    let size = |b: u64| format_size_short(b);
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            let share = if total.live_bytes > 0 { 100.0 * r.live_bytes as f64 / total.live_bytes as f64 } else { 0.0 };
+            let style = match &app.solo {
+                Some(Solo::Site(n)) if *n == r.name => Style::new().fg(Color::Yellow),
+                _ => Style::new(),
+            };
+            Row::new(vec![
+                Cell::from(size(r.live_bytes)),
+                Cell::from(format!("{share:.0}%")),
+                Cell::from(r.live_count.to_string()),
+                Cell::from(r.allocs.to_string()),
+                Cell::from(r.frees.to_string()),
+                Cell::from(size(r.allocated_bytes)),
+                Cell::from(r.growth.map(signed_size).unwrap_or_default()),
+                Cell::from(r.name.clone()),
+            ])
+            .style(style)
+        })
+        .collect();
+    let n = table_rows.len();
+    let header = Row::new([
+        "live",
+        "share",
+        "blocks",
+        "allocs",
+        "frees",
+        "total",
+        "growth",
+        "site (first frame outside the allocator)",
+    ])
+    .style(dim().bold());
+    let diff = match &app.diff {
+        Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
+        None => " · d sets a baseline".into(),
+    };
+    let title = format!(
+        " sites · {n} · {} live in {} blocks · sorted by {} (s){diff} · Enter shows a site on the map ",
+        size(total.live_bytes),
+        total.live_count,
+        app.sites_sort.label()
+    );
+    let mut state = TableState::default().with_selected(Some(app.sites_selected.min(n.saturating_sub(1))));
+    *state.offset_mut() = app.sites_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
+    let widths = [
+        Constraint::Length(9),
+        Constraint::Length(6),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Min(20),
+    ];
+    let table = Table::new(table_rows, widths)
+        .header(header)
+        .block(table_block(title))
+        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
+    f.render_stateful_widget(table, area, &mut state);
+}
+
+/// Per arena: how much is live, free, resident, and how fragmented the
+/// free memory is. Answers "why does RSS not drop after free": free memory that
+/// stays resident is bloat.
+fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
+    let heap = app.view().heap();
+    let [table_area, notes] = Layout::vertical([Constraint::Min(5), Constraint::Length(7)]).areas(area);
+    let rows = arena_rows(app.view());
+    let size = |b: u64| format_size_short(b);
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            Row::new(vec![
+                Cell::from(format!("{}{}", r.name, if r.partly_unknown { " *" } else { "" })),
+                Cell::from(size(r.usable)),
+                Cell::from(size(r.resident)),
+                Cell::from(size(r.live)),
+                Cell::from(r.blocks.to_string()),
+                Cell::from(size(r.free())),
+                Cell::from(size(r.bloat())),
+                Cell::from(if r.standalone { "-".into() } else { size(r.largest_free) }),
+                Cell::from(if r.standalone { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
+            ])
+        })
+        .collect();
+    let header = Row::new(["arena", "usable", "in RAM", "live", "blocks", "free", "bloat", "largest free", "frag"])
+        .style(dim().bold());
+    let widths = [
+        Constraint::Length(30),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(13),
+        Constraint::Length(6),
+    ];
+    let t = heap.total();
+    let title = format!(
+        " stats · {} live in {} blocks · {} allocations, {} frees · {} frees of blocks from before tracing · {} inferred frees ",
+        size(t.live_bytes),
+        t.live_count,
+        t.allocs,
+        t.frees,
+        heap.frees_of_unknown,
+        heap.inferred_frees
+    );
+    f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
+    let text = vec![
+        Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
+        Line::styled(" free: usable minus live · bloat: in RAM minus live, memory freed but still held", dim()),
+        Line::styled(" largest free: the longest stretch without a live block · frag: share of free memory", dim()),
+        Line::styled("   outside it (0% = all free memory in one piece)", dim()),
+        Line::styled(" * the arena existed before tracing started: blocks allocated before are not counted", dim()),
+        Line::styled("   until they are freed, so live is too low and free too high there", dim()),
+    ];
+    f.render_widget(Paragraph::new(text), notes);
 }
 
 fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
@@ -1025,12 +1361,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("= <size>", "set the granularity, e.g. 4K, 16K, 2M (powers of two)"),
         key("[  ]", "previous / next mapping"),
         key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
-        key("c", "color by kind / permissions / backing object / page state"),
+        key("c", "color by kind / permissions / object / page state / site / thread / arena"),
         key("o", "residency shading on/off (dark = not in RAM, blue = swapped)"),
         key("b", "contours between mappings on/off"),
         key("D", "dense mode: half blocks, four times as many cells"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
+        Line::raw(""),
+        section("Heap (allocations are traced with eBPF uprobes when running as root)"),
+        key("{  }", "previous / next traced block"),
+        key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
+        key("d", "take a baseline and color what grew (green) or shrank (red) since; d again ends it"),
+        key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
+        key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),
         Line::raw(""),
         section("Time (live sessions record a rewind buffer; `mviewer replay FILE` plays recordings)"),
         key("space", "pause (look at the past) / play / pause"),
@@ -1049,7 +1392,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("x  Esc", "close the hex view"),
         Line::raw(""),
         section("Everywhere"),
-        key("1-5, Tab, Shift+Tab", "switch tabs"),
+        key("1-7, Tab, Shift+Tab", "switch tabs"),
         key("space", "pause the display (data keeps being collected)"),
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
@@ -1065,6 +1408,8 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  Long unmapped stretches fold into one ┄ line; short ones stay as empty rows."),
         Line::raw("  Brightness shows how much of a cell is in RAM; only resident pages are read in the hex"),
         Line::raw("  view, because reading any other page would make the kernel fault it in."),
+        Line::raw("  In heaps, while allocations are traced, glyphs show how much is in live blocks instead,"),
+        Line::raw("  and ╱╱ marks heap that existed before tracing started and whose contents are unknown."),
     ]);
     f.render_widget(Paragraph::new(text).block(table_block(" help ".into())), area);
 }
