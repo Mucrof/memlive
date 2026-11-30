@@ -59,6 +59,23 @@ enum Command {
         /// The .mvr file.
         file: PathBuf,
     },
+    /// Export a recording for other tools: the live heap as a pprof profile,
+    /// the whole session as a Chrome trace (Perfetto), or the mappings and
+    /// live blocks as CSV.
+    Export {
+        /// The .mvr file.
+        file: PathBuf,
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        /// The moment to export for pprof and CSV, in seconds from the start
+        /// of the recording (default: its end).
+        #[arg(long)]
+        at: Option<f64>,
+        /// Where to write (default: the recording's name with the format's
+        /// extension).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
     /// Report which kernel features and privileges are available, and
     /// optionally whether a given process can be observed.
     Doctor {
@@ -78,6 +95,50 @@ enum Via {
     Ebpf,
     /// Polling /proc only (works without root; misses short-lived changes).
     Poll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ExportFormat {
+    /// The live heap per call stack, gzipped protocol buffers (.pb.gz).
+    Pprof,
+    /// Counters, threads and marks over time, JSON (.json).
+    Chrome,
+    /// Mappings and live blocks (.csv).
+    Csv,
+}
+
+fn export(file: &Path, format: ExportFormat, at: Option<f64>, output: Option<PathBuf>) -> Result<()> {
+    let mut player = Player::new(Reader::open(file)?);
+    let (first, last) = player.time_range().context("the recording is empty")?;
+    let t = at.map_or(last, |s| first + (s.max(0.0) * 1e9) as u64).min(last);
+    let ext = match format {
+        ExportFormat::Pprof => "pb.gz",
+        ExportFormat::Chrome => "json",
+        ExportFormat::Csv => "csv",
+    };
+    let out = output.unwrap_or_else(|| file.with_extension(ext));
+    let bytes = match format {
+        ExportFormat::Pprof => {
+            player.seek_time(t)?;
+            if player.model().heap().since_ns.is_none() {
+                bail!("this recording has no allocations (they are traced with eBPF, as root)");
+            }
+            mv_format::export::pprof(player.model(), t)?
+        }
+        ExportFormat::Csv => {
+            player.seek_time(t)?;
+            mv_format::export::csv(player.model()).into_bytes()
+        }
+        ExportFormat::Chrome => mv_format::export::chrome_trace(&mut player, 100_000_000)?.into_bytes(),
+    };
+    std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    give_to_sudo_user(&out);
+    let when = match format {
+        ExportFormat::Chrome => String::new(),
+        _ => format!(" at +{:.1}s", (t - first) as f64 / 1e9),
+    };
+    eprintln!("wrote {} ({}){when}", out.display(), mv_core::units::format_size(bytes.len() as u64));
+    Ok(())
 }
 
 /// How allocations are traced (needs eBPF).
@@ -460,6 +521,7 @@ fn main() -> Result<()> {
             watch(pid, &poll, target, Some(child))
         }
         Command::Replay { file } => replay(&file),
+        Command::Export { file, format, at, output } => export(&file, format, at, output),
         Command::Doctor { pid } => {
             let mut report = doctor::run(pid);
             // After "Kernel features", before the target's own section.

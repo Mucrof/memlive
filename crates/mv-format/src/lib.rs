@@ -11,6 +11,7 @@
 //! on Linux can be replayed anywhere.
 
 pub mod codec;
+pub mod export;
 pub mod file;
 pub mod player;
 pub mod recorder;
