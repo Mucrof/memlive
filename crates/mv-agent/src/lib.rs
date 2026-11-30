@@ -350,9 +350,11 @@ unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
             }
             break;
         }
-        wake_reader();
         // Full. Wait while mviewer is reading (it looked in the last
-        // second), unless told to drop.
+        // second), unless told to drop. The reader was woken when the ring
+        // passed half full; it is woken again once per wait, in case it
+        // went back to sleep, but not per dropped record: a system call
+        // per call would cost more than the call.
         let t = now();
         let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
         if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive {
@@ -362,6 +364,7 @@ unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
             return waited;
         }
         if waited_since == 0 {
+            wake_reader();
             waited_since = t;
         }
         sleep_us(50);
