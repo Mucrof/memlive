@@ -336,7 +336,7 @@ mod tests {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 break;
             }
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let stat = crate::target::read_text(format!("/proc/{pid}/stat")).unwrap_or_default();
             if stat.contains(") Z") {
                 break;
             }

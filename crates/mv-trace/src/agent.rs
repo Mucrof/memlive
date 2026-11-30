@@ -373,7 +373,7 @@ impl Proc {
 /// When process `pid` started, in clock ticks since boot (field 22 of its
 /// stat file), and whether it still runs (it is neither a zombie nor gone).
 fn process_state(pid: u32) -> Option<(u64, bool)> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = crate::read_text(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the command name, which is in parentheses and may hold
     // spaces: field 3 (the state) is the first one after ")".
     let rest = stat.rsplit_once(')')?.1;

@@ -126,7 +126,7 @@ fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, cl
     // The target's mappings as last seen, refreshed while it runs.
     let mut maps: Vec<FileMapping> = Vec::new();
     let refresh = |maps: &mut Vec<FileMapping>| {
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+        if let Ok(text) = crate::read_text(format!("/proc/{pid}/maps")) {
             let fresh = file_mappings(&text);
             if !fresh.is_empty() {
                 *maps = fresh;

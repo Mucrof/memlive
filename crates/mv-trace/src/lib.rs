@@ -195,6 +195,29 @@ pub struct Tracer {
 }
 
 /// Whether the file at `path` is a C library, by its name.
+/// Reads a file of `/proc` as text, as `mv_proc::target::read_text` does:
+/// paths and thread names in it need not be UTF-8, and bytes that are not
+/// become U+FFFD rather than the whole file failing to read.
+pub(crate) fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// The fields of a line of `/proc/<pid>/maps` these functions need. The
+/// path is the rest of the line, which may hold spaces.
+struct MapsLine<'a> {
+    perms: &'a str,
+    dev: &'a str,
+    inode: &'a str,
+    path: String,
+}
+
+fn maps_line(line: &str) -> Option<MapsLine<'_>> {
+    let mut f = line.split_whitespace();
+    let (_range, perms, _offset, dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+    Some(MapsLine { perms, dev, inode, path: f.collect::<Vec<_>>().join(" ") })
+}
+
 fn is_libc(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
     file.starts_with("libc.so") || file.starts_with("libc-")
@@ -209,16 +232,14 @@ fn libc_of(pid: u32) -> Option<String> {
 /// The C library `pid` maps, as its maps file names it, with the file's
 /// device and inode.
 fn mapped_libc(pid: u32) -> Option<(String, FileId)> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    maps.lines().find_map(|l| {
-        let mut f = l.split_whitespace();
-        let (dev, inode, path) = (f.nth(3)?, f.next()?, f.next()?);
-        if !is_libc(path) {
+    let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
+    maps.lines().filter_map(maps_line).find_map(|l| {
+        if !is_libc(&l.path) {
             return None;
         }
-        let (major, minor) = dev.split_once(':')?;
+        let (major, minor) = l.dev.split_once(':')?;
         let dev = (u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
-        Some((path.to_string(), FileId { dev, inode: inode.parse().ok()? }))
+        Some((l.path, FileId { dev, inode: l.inode.parse().ok()? }))
     })
 }
 
@@ -267,15 +288,12 @@ const MAX_PROBE_SITES: usize = 4096;
 /// target has mapped, and returns how many it put. Files mapped later
 /// (dlopen) are not looked at.
 fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
-    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { return 0 };
-    let mut files: Vec<&str> = maps
+    let Ok(maps) = crate::read_text(format!("/proc/{pid}/maps")) else { return 0 };
+    let mut files: Vec<String> = maps
         .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let perms = f.nth(1)?;
-            let path = f.nth(3)?;
-            (perms.contains('x') && path.starts_with('/')).then_some(path)
-        })
+        .filter_map(maps_line)
+        .filter(|l| l.perms.contains('x') && l.path.starts_with('/'))
+        .map(|l| l.path)
         .collect();
     files.sort_unstable();
     files.dedup();
@@ -413,13 +431,13 @@ fn layout() -> Config {
 /// The program break of `pid` now: the end of its `[heap]` mapping, or, if
 /// it has none yet, where the heap will start (field 47 of `stat`).
 fn current_brk(pid: u32) -> Option<u64> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
     let heap = maps.lines().find(|l| l.ends_with("[heap]")).and_then(|l| {
         let range = l.split_whitespace().next()?;
         u64::from_str_radix(range.split('-').nth(1)?, 16).ok()
     });
     heap.or_else(|| {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = crate::read_text(format!("/proc/{pid}/stat")).ok()?;
         // Fields after the command name, which is in parentheses and may
         // contain spaces: field 3 is the first one after ")".
         let rest = stat.rsplit_once(')')?.1;
@@ -429,7 +447,7 @@ fn current_brk(pid: u32) -> Option<u64> {
 
 /// The memory counters of `pid` from `/proc/<pid>/status`, as `RSS` slots.
 fn status_counters(pid: u32) -> Vec<(u32, u64)> {
-    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) else { return Vec::new() };
+    let Ok(text) = crate::read_text(format!("/proc/{pid}/status")) else { return Vec::new() };
     let kb = |key: &str| {
         text.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
     };

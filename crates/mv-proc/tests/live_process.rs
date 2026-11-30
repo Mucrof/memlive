@@ -184,3 +184,45 @@ fn rejects_missing_and_kernel_processes() {
         assert!(msg.contains("kernel thread") || msg.contains("permission"), "{msg}");
     }
 }
+
+/// The kernel writes paths and thread names as bytes, which need not be
+/// UTF-8: a file named in Latin-1, a thread that renamed itself.
+#[test]
+fn names_that_are_not_utf8_do_not_stop_reading() {
+    use std::io::BufRead;
+    let dir = std::env::temp_dir().join(format!("mv-latin1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = r#"
+import ctypes, mmap, os, sys, time
+d = sys.argv[1].encode()
+p = d + b"/caf\xe9"
+with open(p, "wb") as f:
+    f.write(b"x" * 4096)
+f = open(p, "rb")
+m = mmap.mmap(f.fileno(), 4096, prot=mmap.PROT_READ)
+ctypes.CDLL(None).prctl(15, b"n\xff", 0, 0, 0)
+print("ready", flush=True)
+time.sleep(30)
+"#;
+    let mut child = std::process::Command::new("python3")
+        .args(["-c", script, dir.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("python3");
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    let pid = child.id();
+    let info = target::inspect(pid);
+    let maps = target::read_maps(pid);
+    let threads = target::read_threads(pid);
+    let alive = target::is_alive(pid);
+    child.kill().ok();
+    child.wait().ok();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(info.is_ok(), "{:?}", info.err());
+    assert!(alive);
+    let Ok(MapsRead::Live(vmas)) = maps else { panic!("maps not read") };
+    assert!(vmas.iter().any(|v| v.name.as_deref().is_some_and(|n| n.ends_with("/caf\u{fffd}"))));
+    assert_eq!(&*threads.unwrap()[&pid], "n\u{fffd}");
+}

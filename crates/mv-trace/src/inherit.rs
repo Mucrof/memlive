@@ -228,7 +228,7 @@ fn remove_stale(root: &str) {
         let Some(pid) = event.strip_prefix("mviewer_").and_then(|r| r.split('_').next()?.parse::<u32>().ok()) else {
             continue;
         };
-        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let comm = crate::read_text(format!("/proc/{pid}/comm")).unwrap_or_default();
         if pid == std::process::id() || comm.trim() == "mviewer" {
             continue;
         }

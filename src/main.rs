@@ -817,7 +817,7 @@ fn remove_stale_rewind_files() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix("mviewer-rewind-").and_then(|r| r.strip_suffix(".mvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
-        let comm = std::fs::read_to_string(format!("/proc/{owner}/comm")).unwrap_or_default();
+        let comm = mv_proc::target::read_text(format!("/proc/{owner}/comm")).unwrap_or_default();
         if owner == std::process::id() || comm.trim() != "mviewer" {
             let _ = std::fs::remove_file(entry.path());
         }

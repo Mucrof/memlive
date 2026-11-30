@@ -262,7 +262,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 // until it executes the program: that exec is its start.
                 let launch = st.image.as_ref().is_some_and(|before| Some(&before.exe) == own_exe());
                 if !launch && st.image.as_ref().is_some_and(|before| before.replaced_by(&now)) {
-                    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                    let name = target::read_text(format!("/proc/{pid}/comm")).unwrap_or_default();
                     events.push(ev(Body::Exec { name: name.trim_end().into() }));
                 }
                 st.image = Some(now);

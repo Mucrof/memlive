@@ -31,6 +31,15 @@ pub enum MapsRead {
     Gone,
 }
 
+/// Reads a file of `/proc` as text. The kernel writes paths and thread
+/// names in them as the bytes they are, which need not be UTF-8 (a file
+/// named in Latin-1, a thread renamed by the program): bytes that are not
+/// become U+FFFD, rather than the whole file failing to read.
+pub fn read_text(path: impl AsRef<std::path::Path>) -> io::Result<String> {
+    let bytes = fs::read(path)?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 fn proc_path(pid: u32, file: &str) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/{file}"))
 }
@@ -49,7 +58,7 @@ fn explain(pid: u32, file: &str, err: io::Error) -> anyhow::Error {
 }
 
 pub fn read_status(pid: u32) -> Result<Status> {
-    let text = fs::read_to_string(proc_path(pid, "status")).map_err(|e| explain(pid, "status", e))?;
+    let text = read_text(proc_path(pid, "status")).map_err(|e| explain(pid, "status", e))?;
     Ok(parse_status(&text))
 }
 
@@ -60,7 +69,7 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
     if status.tgid != 0 && status.tgid != pid {
         bail!("{pid} is a thread of process {}; attach to the process instead", status.tgid);
     }
-    let maps = fs::read_to_string(proc_path(pid, "maps")).map_err(|e| explain(pid, "maps", e))?;
+    let maps = read_text(proc_path(pid, "maps")).map_err(|e| explain(pid, "maps", e))?;
     if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
         bail!("{pid} ({}) is a kernel thread and has no user address space", status.name);
     }
@@ -78,7 +87,7 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
 }
 
 pub fn read_maps(pid: u32) -> Result<MapsRead> {
-    match fs::read_to_string(proc_path(pid, "maps")) {
+    match read_text(proc_path(pid, "maps")) {
         Ok(text) if text.trim().is_empty() => Ok(MapsRead::Gone),
         Ok(text) => parse_maps(&text).map(MapsRead::Live),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) => Ok(MapsRead::Gone),
@@ -87,7 +96,7 @@ pub fn read_maps(pid: u32) -> Result<MapsRead> {
 }
 
 pub fn read_smaps(pid: u32) -> Result<Vec<VmaUsage>> {
-    let text = fs::read_to_string(proc_path(pid, "smaps")).map_err(|e| explain(pid, "smaps", e))?;
+    let text = read_text(proc_path(pid, "smaps")).map_err(|e| explain(pid, "smaps", e))?;
     Ok(parse_smaps(&text))
 }
 
@@ -98,7 +107,7 @@ pub fn read_threads(pid: u32) -> Result<BTreeMap<u32, Arc<str>>> {
     let mut threads = BTreeMap::new();
     for entry in dir.flatten() {
         let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+        if let Ok(comm) = read_text(entry.path().join("comm")) {
             threads.insert(tid, Arc::from(comm.trim_end()));
         }
     }
@@ -119,7 +128,7 @@ pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u
     tids.insert(0, pid);
     let mut children: Vec<u32> = Vec::new();
     for tid in tids {
-        let Ok(text) = fs::read_to_string(format!("/proc/{pid}/task/{tid}/children")) else { continue };
+        let Ok(text) = read_text(format!("/proc/{pid}/task/{tid}/children")) else { continue };
         children.extend(text.split_ascii_whitespace().filter_map(|s| s.parse::<u32>().ok()));
     }
     children.sort_unstable();
@@ -127,7 +136,7 @@ pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u
     children
         .into_iter()
         .map(|c| {
-            let comm = fs::read_to_string(proc_path(c, "comm")).unwrap_or_default();
+            let comm = read_text(proc_path(c, "comm")).unwrap_or_default();
             (c, Arc::from(comm.trim_end()))
         })
         .collect()
