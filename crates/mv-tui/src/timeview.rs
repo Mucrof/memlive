@@ -104,7 +104,10 @@ impl TimeView {
             (self.span, self.end) = (None, None);
             return;
         }
-        let cursor = self.cursor_at(playhead, start, present);
+        // Paused, the window follows the present and can leave the cursor
+        // (on the playhead) behind: the zoom then holds the window's edge
+        // nearest to it.
+        let cursor = self.cursor_at(playhead, start, present).clamp(from, to);
         let left = ((cursor - from) as u128 * new as u128 / span.max(1) as u128) as u64;
         let new_from = cursor.saturating_sub(left).max(start);
         self.span = Some(new);
@@ -696,6 +699,18 @@ mod tests {
             v.zoom(true, 0, 0, 100 * S);
         }
         assert_eq!(v.span, Some(MIN_SPAN_NS));
+    }
+
+    #[test]
+    fn zooming_with_the_playhead_left_behind_holds_the_window_edge() {
+        // Paused at 29 s while the window follows the present: the cursor
+        // (on the playhead) is left of a window 56..58 s of a 58 s session.
+        let mut v = TimeView { span: Some(2 * S), ..TimeView::default() };
+        assert_eq!(v.window(0, 58 * S), (56 * S, 58 * S));
+        v.zoom(true, 29 * S, 0, 58 * S);
+        assert_eq!(v.window(0, 58 * S), (56 * S, 57 * S), "zoomed at the window's left edge, not at the start");
+        v.zoom(false, 29 * S, 0, 58 * S);
+        assert_eq!(v.window(0, 58 * S), (56 * S, 58 * S));
     }
 
     #[test]

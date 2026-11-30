@@ -527,13 +527,16 @@ impl Watch {
 /// the cell changes the bytes it has allocated or known to be free.
 pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
     let mut h = DefaultHasher::new();
-    for v in model.overlapping(addr, addr + len) {
+    // The last cell of the address space ends at 2^64: as far as an
+    // address goes, at u64::MAX.
+    let end = addr.saturating_add(len);
+    for v in model.overlapping(addr, end) {
         (v.start, v.end, v.perms, v.name.as_deref()).hash(&mut h);
     }
-    let c = model.residency().counts(addr, addr + len);
+    let c = model.residency().counts(addr, end);
     (c.known, c.present, c.swapped, c.zero, c.huge, c.file).hash(&mut h);
     if model.heap().since_ns.is_some() {
-        let s = model.heap().summary(addr, addr + len);
+        let s = model.heap().summary(addr, end);
         (s.allocated, s.count, s.known_free).hash(&mut h);
     }
     h.finish()

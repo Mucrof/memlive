@@ -115,6 +115,39 @@ fn help_scrolls_to_its_end() {
 }
 
 #[test]
+fn terminals_a_row_or_two_tall_do_not_panic() {
+    for h in 1..4 {
+        for w in [3, 20, 80] {
+            render(&mut sample_app(), w, h);
+            let mut empty = App::new(TargetSummary {
+                pid: 1,
+                name: "x".into(),
+                cmdline: "x".into(),
+                launched: true,
+                residency: String::new(),
+                events: String::new(),
+                parent: None,
+            });
+            render(&mut empty, w, h);
+        }
+    }
+}
+
+/// The cell holding the last byte of the address space ends at 2^64.
+#[test]
+fn the_last_cell_of_the_address_space_can_be_watched() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    app.ingest(Message::Events(vec![vma(0xffff_ffff_ff60_0000, 0xffff_ffff_ff60_1000, "--xp", 0, Some("[vsyscall]"))]));
+    render(&mut app, 120, 44);
+    for k in [KeyCode::End, KeyCode::Char('-'), KeyCode::Char('L'), KeyCode::Char('w')] {
+        app.handle_key(KeyEvent::from(k));
+        render(&mut app, 120, 44);
+    }
+    assert!(app.watch.is_some());
+}
+
+#[test]
 fn narrow_terminals_drop_the_inspector() {
     let mut app = sample_app();
     let screen = render(&mut app, 60, 20);

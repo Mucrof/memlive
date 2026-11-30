@@ -498,6 +498,11 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
     let buf = f.buffer_mut();
     let mut painter = Painter::new(app);
+    // A terminal one or two rows tall leaves the map no row inside its
+    // border.
+    if inner.height == 0 || inner.width == 0 {
+        return painter.seen;
+    }
 
     if layout.is_empty() {
         let msg = if app.view().exited().is_some() {
@@ -505,7 +510,8 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         } else {
             "waiting for the first snapshot…"
         };
-        buf.set_string(inner.x + 1, inner.y + 1, msg, dim());
+        let y = inner.y + (inner.height > 1) as u16;
+        buf.set_stringn(inner.x + 1, y, msg, inner.width.saturating_sub(1) as usize, dim());
         return painter.seen;
     }
 
@@ -702,7 +708,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         if let Some((sel_start, sel_end)) = selection.filter(|_| !hilbert)
             && let (Some((row_first, _)), Some((row_last, _))) = (first.first(), first.last())
             && *row_first < sel_end
-            && row_last + geom.bytes_per_cell > sel_start
+            && row_last.saturating_add(geom.bytes_per_cell) > sel_start
         {
             let mark = Style::new().fg(to_color(CURSOR_RGB, truecolor)).bold();
             put(buf, inner.x + gutter - 1, sy, "┃", mark);
@@ -715,7 +721,9 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 if *addr == sel_start {
                     keep_bg(buf, x, sy, "[", mark);
                 }
-                if addr + geom.bytes_per_cell == sel_end {
+                // `selected_range` ends the last cell of the address
+                // space at u64::MAX, as this does.
+                if addr.saturating_add(geom.bytes_per_cell) == sel_end {
                     keep_bg(buf, x + 1, sy, "]", mark);
                 }
             }
