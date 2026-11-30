@@ -744,6 +744,9 @@ pub struct Reader {
     header: Header,
     index: IndexSource,
     recovered: bool,
+    /// Bytes at the end of a recovered file that could not be read: a
+    /// chunk cut short by the crash, or a damaged one and all after it.
+    unread_bytes: u64,
 }
 
 fn read_header(file: &mut File) -> Result<(Header, u64)> {
@@ -771,8 +774,14 @@ impl Reader {
     pub fn open(path: &Path) -> Result<Reader> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (header, data_start) = read_header(&mut file)?;
-        let mut reader =
-            Reader { path: path.to_path_buf(), file, header, index: IndexSource::Fixed(Vec::new()), recovered: false };
+        let mut reader = Reader {
+            path: path.to_path_buf(),
+            file,
+            header,
+            index: IndexSource::Fixed(Vec::new()),
+            recovered: false,
+            unread_bytes: 0,
+        };
         let chunks = match reader.read_footer_index() {
             Ok(Some(chunks)) => chunks,
             _ => {
@@ -789,7 +798,14 @@ impl Reader {
     pub fn open_live(path: &Path, index: SharedIndex) -> Result<Reader> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (header, _) = read_header(&mut file)?;
-        Ok(Reader { path: path.to_path_buf(), file, header, index: IndexSource::Live(index), recovered: false })
+        Ok(Reader {
+            path: path.to_path_buf(),
+            file,
+            header,
+            index: IndexSource::Live(index),
+            recovered: false,
+            unread_bytes: 0,
+        })
     }
 
     /// Another reader of the same recording, with a position of its own,
@@ -800,7 +816,14 @@ impl Reader {
             IndexSource::Fixed(c) => IndexSource::Fixed(c.clone()),
             IndexSource::Live(shared) => IndexSource::Live(shared.clone()),
         };
-        Ok(Reader { path: self.path.clone(), file, header: self.header.clone(), index, recovered: self.recovered })
+        Ok(Reader {
+            path: self.path.clone(),
+            file,
+            header: self.header.clone(),
+            index,
+            recovered: self.recovered,
+            unread_bytes: self.unread_bytes,
+        })
     }
 
     pub fn header(&self) -> &Header {
@@ -810,6 +833,14 @@ impl Reader {
     /// True when the file had no valid index and was reconstructed.
     pub fn was_recovered(&self) -> bool {
         self.recovered
+    }
+
+    /// In a recovered file, how many bytes at its end could not be read:
+    /// the chunk the crash cut short, or a damaged chunk and everything
+    /// after it (the events after a lost chunk cannot be applied to a
+    /// model that missed it, so they are not used).
+    pub fn unread_bytes(&self) -> u64 {
+        self.unread_bytes
     }
 
     /// Current chunk list (it grows while a live recording is written).
@@ -850,7 +881,8 @@ impl Reader {
     }
 
     /// Walks the chunks from `start` and returns every complete, intact one
-    /// before the first that is not.
+    /// before the first that is not, noting how many bytes are left after
+    /// them.
     fn scan_chunks(&mut self, start: u64) -> Result<Vec<ChunkMeta>> {
         let len = self.file.metadata()?.len();
         let mut chunks = Vec::new();
@@ -861,11 +893,14 @@ impl Reader {
                 break;
             }
             if meta.kind == ChunkKind::Index {
+                // The index itself, whose footer was lost: nothing after it.
+                offset = len;
                 break;
             }
             chunks.push(meta);
             offset = meta.end();
         }
+        self.unread_bytes = len.saturating_sub(offset);
         Ok(chunks)
     }
 

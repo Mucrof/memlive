@@ -1661,7 +1661,7 @@ fn replay(files: &[PathBuf]) -> Result<()> {
     let mut boots = Vec::new();
     for file in files {
         let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
-        let recovered = reader.was_recovered();
+        let (recovered, unread) = (reader.was_recovered(), reader.unread_bytes());
         let h = reader.header().clone();
         boots.push(boot_time_ns(&h));
         let target = TargetSummary {
@@ -1681,10 +1681,16 @@ fn replay(files: &[PathBuf]) -> Result<()> {
             .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::new(None)))
             .replaying(Player::new(reader));
         if recovered {
-            app.set_status(format!(
-                "{} was not closed properly; everything up to the last complete chunk was recovered",
-                file.display()
-            ));
+            let status = match unread {
+                0 => format!("{} was not closed properly; every chunk was recovered", file.display()),
+                n => format!(
+                    "{} was not closed properly; recovered up to its last {} (a chunk cut short or damaged, and \
+                     what follows it), which could not be read",
+                    file.display(),
+                    mv_core::units::format_size(n)
+                ),
+            };
+            app.set_status(status);
         }
         // Nothing is collected while replaying: the channel has no sender.
         let (_, rx) = mpsc::channel::<Message>();

@@ -232,6 +232,31 @@ fn a_truncated_file_recovers_every_complete_chunk() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A damaged chunk in a file without its index ends what can be recovered,
+/// and what lies after it is counted as unread, not passed over in silence.
+#[test]
+fn a_damaged_chunk_is_counted_with_everything_after_it() {
+    let events = session(20_000, 7);
+    let path = temp_path("damaged");
+    write(&path, &events);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let cut = bytes.len() - 16;
+    bytes.truncate(cut);
+    let middle = cut / 2;
+    bytes[middle] ^= 0x40;
+    std::fs::write(&path, &bytes).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    assert!(reader.was_recovered());
+    let unread = reader.unread_bytes();
+    assert!(unread >= (cut - middle) as u64 && unread < cut as u64, "unread {unread} of {cut}");
+    let mut player = Player::new(reader);
+    let n = player.total_events();
+    assert!(n < events.len() as u64);
+    player.seek_index(n).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, n as usize));
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn a_recording_can_be_read_while_it_is_written() {
     let events = session(10_000, 9);
