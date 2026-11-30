@@ -408,9 +408,13 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
                     ToViewer::Hello(_) => true,
                 };
                 if !sent {
-                    break;
+                    return;
                 }
             }
+            // The collector closed the connection (or this viewer is
+            // quitting, and nobody reads this any more): what is shown is
+            // all there will be, which a live view would not otherwise say.
+            let _ = in_tx.try_send(Message::Warning("mviewer serve went away: nothing more will come".into()));
         })?;
     }
     // What the interface shows, and whether it shows write or access heat,
