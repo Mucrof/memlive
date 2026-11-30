@@ -96,19 +96,29 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
-    /// Collect as root for a viewer that runs as you (`mviewer view`).
+    /// Collect for a viewer in another terminal (`mviewer view`).
     ///
-    /// Run this with sudo (eBPF and stopping threads need root), then
-    /// `mviewer view SOCKET` as yourself. The interface then has your
-    /// terminal and environment, and keeps its files as you.
+    /// To watch a running process as root, run this with sudo (eBPF and
+    /// stopping threads need root), then `mviewer view SOCKET` as yourself:
+    /// the interface then has your terminal and environment, and keeps its
+    /// files as you. Or start a program after `--`, without root as with
+    /// `run`: it keeps this terminal, which suits interactive programs (a
+    /// shell, Python), and starts once the viewer connects. Quitting the
+    /// viewer stops the program, as quitting `run` does.
     Serve {
-        /// Process id to watch.
-        pid: u32,
+        /// Process id to watch, instead of starting a program.
+        #[arg(required_unless_present = "command")]
+        pid: Option<u32>,
         /// Where to listen (default: your runtime directory, /run/user/UID).
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
         #[command(flatten)]
         poll: PollArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
+        /// The program to start and its arguments (after `--`).
+        #[arg(last = true, conflicts_with = "pid")]
+        command: Vec<OsString>,
     },
     /// Show what `mviewer serve` collects.
     View {
@@ -816,9 +826,36 @@ struct Launch {
     notes: Vec<String>,
 }
 
+/// The header's description of a program mviewer started, `pid`. It has
+/// not executed yet, so /proc still shows a copy of mviewer: it is
+/// described from its command line.
+fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
+    let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
+    TargetSummary {
+        pid,
+        name,
+        cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+        launched: true,
+        residency: String::new(),
+        events: String::new(),
+        parent: None,
+    }
+}
+
+/// Where a launched program's input and output go.
+#[derive(Clone, Copy, Debug)]
+enum ProgramIo<'a> {
+    /// Away from the terminal, which the interface owns: input from
+    /// /dev/null, output appended to the file or discarded.
+    Away(Option<&'a Path>),
+    /// The terminal mviewer was started from, which the program keeps:
+    /// `mviewer serve`, whose interface runs elsewhere.
+    Terminal,
+}
+
 /// Prepares `mviewer run`: decides how the allocations will be traced,
 /// then forks the program and holds it before it executes.
-fn prepare_launch(command: &[OsString], output: Option<&Path>, poll: &PollArgs, args: &LaunchArgs) -> Result<Launch> {
+fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &LaunchArgs) -> Result<Launch> {
     let (program, rest) = command.split_first().context("no program given")?;
     let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
     let file = launch::inspect_program(&path).ok();
@@ -872,7 +909,10 @@ fn prepare_launch(command: &[OsString], output: Option<&Path>, poll: &PollArgs, 
         }
         _ => None,
     };
-    let mut cmd = launch::command(program, rest, output)?;
+    let mut cmd = match io {
+        ProgramIo::Away(output) => launch::command(program, rest, output)?,
+        ProgramIo::Terminal => launch::command_on_terminal(program, rest),
+    };
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
         for (k, v) in a.env() {
@@ -1644,21 +1684,9 @@ fn main() -> Result<()> {
         }
         Command::Run { output, poll, launch, command } => {
             poll.config()?;
-            let held = prepare_launch(&command, output.as_deref(), &poll, &launch)?;
+            let held = prepare_launch(&command, ProgramIo::Away(output.as_deref()), &poll, &launch)?;
             let pid = held.held.pid();
-            // The program has not executed yet, so /proc still shows a copy
-            // of mviewer: describe it from the command line.
-            let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
-            let target = TargetSummary {
-                pid,
-                name,
-                cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
-                launched: true,
-                residency: String::new(),
-                events: String::new(),
-                parent: None,
-            };
-            watch(pid, &poll, target, Some(held))
+            watch(pid, &poll, launched_summary(pid, &command), Some(held))
         }
         Command::Record { pid, output, duration, program_output, level, every, poll, launch, command } => {
             poll.config()?;
@@ -1670,7 +1698,7 @@ fn main() -> Result<()> {
                     record(pid, &poll, summary(&info, false), None, args)
                 }
                 None => {
-                    let held = prepare_launch(&command, program_output.as_deref(), &poll, &launch)?;
+                    let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
                     let pid = held.held.pid();
                     let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
                     let target = TargetSummary {
@@ -1686,16 +1714,21 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Serve { pid, socket, poll } => {
+        Command::Serve { pid, socket, poll, launch, command } => {
             poll.config()?;
             if poll.record.is_some() {
                 bail!("--record belongs to `mviewer view`, which records what it shows");
             }
             if poll.follow_forks {
-                bail!("serve watches one process: follow children with `sudo mviewer attach -f` instead");
+                bail!("serve watches one process: follow children with `mviewer run -f` or `sudo mviewer attach -f`");
             }
-            let info = target::inspect(pid)?;
-            remote::serve(pid, &poll, summary(&info, false), socket)
+            match pid {
+                Some(pid) => {
+                    let info = target::inspect(pid)?;
+                    remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, socket)
+                }
+                None => remote::serve(remote::Served::Started(&command, &launch), &poll, socket),
+            }
         }
         Command::View { socket, no_dvr, rewind_limit } => remote::view(&socket, no_dvr, rewind_limit),
         Command::Replay { files } => replay(&files),

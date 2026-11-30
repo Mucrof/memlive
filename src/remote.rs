@@ -5,6 +5,11 @@
 //! terminal settings and environment, and writes its rewind buffer as the user,
 //! in the user's runtime directory.
 //!
+//! `mviewer serve -- PROGRAM` starts a program instead, without root as
+//! `run` does, and the program keeps serve's terminal: an interactive program,
+//! a shell or Python's prompt, is then used in one terminal and watched from
+//! another.
+//!
 //! The protocol is `mv_format::wire`. The viewer asks the collector for
 //! what only the collector can do: scan the range on screen most often,
 //! collect write heat, walk the heap, read memory for the hex view, scan
@@ -12,6 +17,7 @@
 //! contents to keep at a mark.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -28,8 +34,8 @@ use mv_format::wire::{self, Hello, Reply, ToServer, ToViewer};
 use mv_tui::{App, TargetSummary};
 
 use super::{
-    Collectors, PollArgs, ProcessMemory, RewindSize, finish_recording, invoking_user, monotonic_ns, rewind_dir,
-    rewind_path, start_recording,
+    Collectors, LaunchArgs, PollArgs, ProcessMemory, ProgramIo, RewindSize, finish_recording, invoking_user,
+    launched_summary, monotonic_ns, prepare_launch, rewind_dir, rewind_path, start_recording,
 };
 
 /// Where `serve` listens unless told otherwise: the runtime directory of
@@ -49,9 +55,50 @@ fn request(writer: &Writer, frame: &ToServer) -> bool {
     writer.lock().map(|mut w| wire::write_frame(&mut *w, frame).is_ok()).unwrap_or(false)
 }
 
+/// What `serve` collects for its viewer.
+pub enum Served<'a> {
+    /// A process that runs already.
+    Running(u32, TargetSummary),
+    /// A program to start once the viewer connects, on serve's own
+    /// terminal, with how to trace it.
+    Started(&'a [OsString], &'a LaunchArgs),
+}
+
+/// While a program serve started runs on its terminal, Ctrl-C (and Ctrl-\)
+/// are the program's: they reach serve too, being sent to the terminal's
+/// whole foreground process group, and serve goes on. Once the program has
+/// ended, Ctrl-C ends serve.
+static PROGRAM_RUNS: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The settings of the terminal on standard input, if it is one.
+fn saved_terminal() -> Option<libc::termios> {
+    // SAFETY: termios is plain data, which tcgetattr fills on success.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor number and out-parameter.
+    (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } == 0).then_some(t)
+}
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    if !PROGRAM_RUNS.load(Ordering::Relaxed) {
+        INTERRUPTED.store(true, Ordering::Relaxed);
+    }
+}
+
 /// `mviewer serve`: waits for one viewer on `socket`, then collects for it
-/// until it goes away.
-pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Option<PathBuf>) -> Result<()> {
+/// until it goes away. A program to start is held before it executes until
+/// then, so that it is traced from its first instruction; its pid names
+/// the socket.
+pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>) -> Result<()> {
+    let (pid, mut target, launch) = match what {
+        Served::Running(pid, target) => (pid, target, None),
+        Served::Started(command, args) => {
+            let held = prepare_launch(command, ProgramIo::Terminal, poll, args)?;
+            let pid = held.held.pid();
+            (pid, launched_summary(pid, command), Some(held))
+        }
+    };
+    let started = launch.is_some();
     let path = socket.unwrap_or_else(|| default_socket(pid));
     // A socket left by an earlier `serve` is replaced; nothing else is.
     if let Ok(m) = std::fs::symlink_metadata(&path) {
@@ -67,12 +114,35 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
     if let Some((uid, gid)) = invoking_user() {
         std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
     }
-    eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
+    if started {
+        eprintln!(
+            "mviewer serves {}: it starts once a viewer connects, and keeps this terminal. From another one:\n  \
+             mviewer view {}",
+            target.name,
+            path.display()
+        );
+    } else {
+        eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
+    }
     let (stream, _) = listener.accept().context("waiting for a viewer")?;
     drop(listener);
     let _ = std::fs::remove_file(&path);
 
-    let mut c = Collectors::start(pid, poll, &mut target, None, false, None, None)?;
+    if started {
+        PROGRAM_RUNS.store(true, Ordering::Relaxed);
+        // A handler rather than ignoring the signals: the program gets
+        // their default actions back when it executes.
+        // SAFETY: the handler only reads and stores atomics, which is
+        // async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGQUIT, on_interrupt as *const () as libc::sighandler_t);
+        }
+    }
+    // The terminal's settings, to put back once the program is gone: an
+    // interactive one stopped while it reads a line leaves it raw.
+    let terminal = started.then(saved_terminal).flatten();
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let writer: Writer = Arc::new(Mutex::new(stream.try_clone()?));
     let hello = Hello {
         version: wire::VERSION,
@@ -162,11 +232,26 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
             gone.store(true, Ordering::Relaxed);
         })?
     };
-    // The stream, until the viewer goes away.
+    // The stream, until the viewer goes away (or, once a program serve
+    // started has ended, until Ctrl-C).
     let collected = c.collected.take().expect("not taken yet");
-    while !gone.load(Ordering::Relaxed) {
+    while !gone.load(Ordering::Relaxed) && !INTERRUPTED.load(Ordering::Relaxed) {
         let frame = match collected.recv_timeout(Duration::from_millis(200)) {
-            Ok(Message::Events(e)) => ToViewer::Events(e),
+            Ok(Message::Events(e)) => {
+                if let Some(exit) = e.iter().find_map(|e| match &e.body {
+                    mv_core::Body::Exit(info) => Some(*info),
+                    _ => None,
+                }) && PROGRAM_RUNS.swap(false, Ordering::Relaxed)
+                {
+                    let how = match (exit.code, exit.signal) {
+                        (Some(code), _) => format!("exited with status {code}"),
+                        (_, Some(signal)) => format!("was killed by signal {signal}"),
+                        _ => "ended".to_string(),
+                    };
+                    eprintln!("{} {how}; mviewer serve goes on until the viewer quits (or Ctrl-C here)", target.name);
+                }
+                ToViewer::Events(e)
+            }
             Ok(Message::Warning(w)) => ToViewer::Warning(w),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -178,8 +263,19 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = requests.join();
     drop(collected);
+    // A program serve started and still running is stopped with the
+    // collectors, as quitting `run` stops its program.
+    let running = PROGRAM_RUNS.swap(false, Ordering::Relaxed);
     c.stop();
-    eprintln!("the viewer went away; collection stopped");
+    if let Some(settings) = terminal {
+        // SAFETY: settings read from the same descriptor by tcgetattr.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) };
+    }
+    match (INTERRUPTED.load(Ordering::Relaxed), running) {
+        (true, _) => eprintln!("interrupted; collection stopped"),
+        (false, true) => eprintln!("the viewer went away; {} was stopped, and collection with it", target.name),
+        (false, false) => eprintln!("the viewer went away; collection stopped"),
+    }
     Ok(())
 }
 
@@ -423,12 +519,13 @@ mod tests {
         let pid = child.id();
         let socket = std::env::temp_dir().join(format!("mviewer-test-{}.sock", std::process::id()));
         let args = ["mviewer", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
-        let super::super::Command::Serve { pid, socket: path, poll } = super::super::Cli::parse_from(args).command
+        let super::super::Command::Serve { pid, socket: path, poll, .. } = super::super::Cli::parse_from(args).command
         else {
             panic!("parsed as another command");
         };
+        let pid = pid.expect("a pid");
         let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
-        let server = std::thread::spawn(move || serve(pid, &poll, target, path));
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path));
         let stream = (0..100)
             .find_map(|_| {
                 std::thread::sleep(Duration::from_millis(20));
@@ -476,5 +573,65 @@ mod tests {
         server.join().unwrap().unwrap();
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// `serve -- PROGRAM`: the program starts once a viewer connects, traced
+    /// from its first instruction without root; serve may stop it, so it keeps
+    /// memory contents when asked; and it is stopped when the viewer goes away.
+    #[test]
+    fn a_program_serve_starts_waits_for_the_viewer_and_ends_with_it() {
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-started.sock", std::process::id()));
+        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "30"];
+        let cli = super::super::Cli::parse_from(args).command;
+        let super::super::Command::Serve { pid: None, socket: path, poll, launch, command } = cli else {
+            panic!("parsed as another command");
+        };
+        assert_eq!(command, ["sleep", "30"]);
+        let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path));
+        let stream = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                UnixStream::connect(&socket).ok()
+            })
+            .expect("the server listens");
+        let mut reader = stream.try_clone().unwrap();
+        let ToViewer::Hello(hello) = wire::read_frame::<ToViewer>(&mut reader).unwrap() else {
+            panic!("no greeting first");
+        };
+        assert!(hello.launched && hello.capture && hello.walker, "{hello:?}");
+        assert_eq!(hello.name, "sleep");
+        // Traced from its start, and its stack is there to copy.
+        let (mut from_start, mut stack) = (false, None);
+        while !from_start || stack.is_none() {
+            if let ToViewer::Events(events) = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                for e in &events {
+                    match &e.body {
+                        mv_core::Body::HeapTraced { from_start: true } => from_start = true,
+                        mv_core::Body::Map { vma: v, .. } if v.name.as_deref() == Some("[stack]") => {
+                            stack = Some(v.end - 4096)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+        let at = stack.unwrap();
+        let req = mv_core::contents::CaptureRequest { start: at, end: at + 4096, label: "mark 1".into() };
+        assert!(request(&writer, &ToServer::Capture(req)));
+        let capture = (0..10_000)
+            .find_map(|_| match wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                ToViewer::Events(events) => events.into_iter().find_map(|e| match e.body {
+                    mv_core::Body::Contents(c) => Some(c),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("the contents come back in the stream");
+        assert_eq!((&*capture.label, capture.copied()), ("mark 1", 4096), "with their bytes");
+        // The viewer goes away: the program is stopped with the collectors.
+        drop((stream, reader, writer));
+        server.join().unwrap().unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{}", hello.pid)).exists(), "the program was stopped");
     }
 }

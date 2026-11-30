@@ -45,18 +45,8 @@ pub fn raise_open_files_limit() {
 /// (appended) or are discarded when no file is given. Otherwise the child's
 /// output would be painted over the interface.
 pub fn command(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Command> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
-    if let Some(&lim) = STARTING_NOFILE.get() {
-        // SAFETY: setrlimit is async-signal-safe, as code between fork and
-        // exec must be.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
-                Ok(())
-            });
-        }
-    }
+    let mut cmd = command_on_terminal(program, args);
+    cmd.stdin(Stdio::null());
     match output {
         Some(path) => {
             let file = OpenOptions::new()
@@ -71,6 +61,26 @@ pub fn command(program: &OsString, args: &[OsString], output: Option<&Path>) -> 
         }
     }
     Ok(cmd)
+}
+
+/// The command that starts `program` with `args` on mviewer's own
+/// terminal: the program reads and writes it as if the shell had started
+/// it. For `mviewer serve`, whose interface runs in another terminal, so
+/// that an interactive program keeps the one it was started from.
+pub fn command_on_terminal(program: &OsString, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(&lim) = STARTING_NOFILE.get() {
+        // SAFETY: setrlimit is async-signal-safe, as code between fork and
+        // exec must be.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                Ok(())
+            });
+        }
+    }
+    cmd
 }
 
 /// Spawns `program` with `args` (see [`command`]).
