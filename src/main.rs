@@ -58,6 +58,31 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
+    /// Record a process without the interface: as long as it runs, for
+    /// --duration, or until Ctrl-C. Give a process with -p, or a program to
+    /// start after `--`, as `run` does (it is terminated when recording
+    /// stops). Replay the file with `mviewer replay`.
+    Record {
+        /// Process id to record, instead of starting a program.
+        #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
+        pid: Option<u32>,
+        /// The recording to write.
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: PathBuf,
+        /// Stop after this long, e.g. 90s, 10m or 1h.
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
+        duration: Option<Duration>,
+        /// Append a started program's stdout and stderr to this file.
+        #[arg(long, value_name = "FILE")]
+        program_output: Option<PathBuf>,
+        #[command(flatten)]
+        poll: PollArgs,
+        #[command(flatten)]
+        launch: LaunchArgs,
+        /// The program to start and its arguments (put them after `--`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "pid")]
+        command: Vec<OsString>,
+    },
     /// Collect for a viewer that runs as you, in another process: run this
     /// with sudo (eBPF and stopping threads need root), then `mviewer view
     /// SOCKET` as yourself. The interface then has your terminal and
@@ -295,6 +320,125 @@ impl PollArgs {
 
 fn parse_size_arg(s: &str) -> Result<u64, String> {
     mv_core::units::parse_size(s).ok_or_else(|| format!("not a size: {s} (examples: 64, 4K, 2M)"))
+}
+
+/// A duration: a number of seconds, or a number with ms, s, m or h.
+fn parse_duration_arg(s: &str) -> Result<Duration, String> {
+    let bad = || format!("not a duration: {s} (examples: 30, 90s, 10m, 1h, 500ms)");
+    let (number, unit) = match s.find(|c: char| c.is_ascii_alphabetic()) {
+        Some(i) => s.split_at(i),
+        None => (s, "s"),
+    };
+    let n: f64 = number.trim().parse().map_err(|_| bad())?;
+    let secs = match unit.trim() {
+        "ms" => n / 1e3,
+        "s" => n,
+        "m" => n * 60.0,
+        "h" => n * 3600.0,
+        _ => return Err(bad()),
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return Err(bad());
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
+/// Set by SIGINT or SIGTERM while recording without the interface.
+static STOP_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn stop_recording(_: libc::c_int) {
+    STOP_RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records `pid` into `path` without the interface (`mviewer record`), until
+/// the program exits, `duration` is over, or the user interrupts.
+fn record(
+    pid: u32,
+    poll: &PollArgs,
+    mut target: TargetSummary,
+    launch: Option<Launch>,
+    path: &Path,
+    duration: Option<Duration>,
+) -> Result<()> {
+    if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
+        bail!("`mviewer record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
+    }
+    if poll.follow_forks {
+        bail!("`mviewer record` records one process: follow children with `mviewer attach -f --record FILE`");
+    }
+    // SAFETY: the handler only stores into an atomic, which is
+    // async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGINT, stop_recording as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, stop_recording as *const () as libc::sighandler_t);
+    }
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false)?;
+    let collected = c.collected.take().expect("not taken yet");
+    // What the recorder forwards, which the interface would show: read
+    // here only to see the program exit.
+    let (forward, rx) = mv_core::pipeline();
+    let cfg = WriterConfig { owner: invoking_user(), ..WriterConfig::default() };
+    let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, forward, None)
+        .with_context(|| format!("starting the recording at {}", path.display()))?;
+    let stats = recorder.stats();
+    let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
+    eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events);
+    eprintln!("{}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
+    let started = std::time::Instant::now();
+    let mut last_report = started;
+    let mut exit = None;
+    let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Message::Events(events)) => {
+                exit = exit.or(events.iter().find_map(|e| match e.body {
+                    mv_core::Body::Exit(info) => Some(info),
+                    _ => None,
+                }));
+            }
+            Ok(Message::Warning(w)) => eprintln!("warning: {w}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if exit.is_some()
+            || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
+            || duration.is_some_and(|d| started.elapsed() >= d)
+        {
+            break;
+        }
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            last_report = std::time::Instant::now();
+            eprintln!(
+                "  {:.0} s: {} events, {}",
+                started.elapsed().as_secs_f64(),
+                load(&stats.events),
+                mv_core::units::format_size(load(&stats.bytes))
+            );
+        }
+    }
+    // Nobody reads what the recorder forwards any more: it records on
+    // without forwarding, instead of waiting for room while the collectors
+    // stop.
+    drop(rx);
+    c.stop();
+    let kept = finish_recording(Some(recorder), Some((path.to_path_buf(), true)));
+    match exit {
+        Some(info) => eprintln!("the program {}", describe_exit(info)),
+        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
+        None => eprintln!("recorded for {:.0?}", started.elapsed()),
+    }
+    if let Some(k) = kept {
+        eprintln!("{}", k.report);
+    }
+    Ok(())
+}
+
+fn describe_exit(info: mv_core::ExitInfo) -> String {
+    match (info.code, info.signal) {
+        (Some(code), _) => format!("exited with code {code}"),
+        (None, Some(sig)) => format!("was killed by signal {sig}"),
+        (None, None) => "exited".to_string(),
+    }
 }
 
 fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
@@ -1248,6 +1392,30 @@ fn main() -> Result<()> {
             };
             watch(pid, &poll, target, Some(held))
         }
+        Command::Record { pid, output, duration, program_output, poll, launch, command } => {
+            poll.config()?;
+            match pid {
+                Some(pid) => {
+                    let info = target::inspect(pid)?;
+                    record(pid, &poll, summary(&info, false), None, &output, duration)
+                }
+                None => {
+                    let held = prepare_launch(&command, program_output.as_deref(), &poll, &launch)?;
+                    let pid = held.held.pid();
+                    let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
+                    let target = TargetSummary {
+                        pid,
+                        name,
+                        cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                        launched: true,
+                        residency: String::new(),
+                        events: String::new(),
+                        parent: None,
+                    };
+                    record(pid, &poll, target, Some(held), &output, duration)
+                }
+            }
+        }
         Command::Serve { pid, socket, poll } => {
             poll.config()?;
             if poll.record.is_some() {
@@ -1270,6 +1438,25 @@ fn main() -> Result<()> {
             report.sections.insert(at, agent_checks());
             print!("{report}");
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_take_units_and_default_to_seconds() {
+        let secs = |s: &str| parse_duration_arg(s).map(|d| d.as_secs_f64());
+        assert_eq!(secs("30"), Ok(30.0));
+        assert_eq!(secs("90s"), Ok(90.0));
+        assert_eq!(secs("10m"), Ok(600.0));
+        assert_eq!(secs("1h"), Ok(3600.0));
+        assert_eq!(secs("500ms"), Ok(0.5));
+        assert_eq!(secs("1.5m"), Ok(90.0));
+        for bad in ["", "m", "10x", "-3s", "0", "nan"] {
+            assert!(parse_duration_arg(bad).is_err(), "{bad}");
         }
     }
 }
