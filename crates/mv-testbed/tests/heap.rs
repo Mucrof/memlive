@@ -159,7 +159,7 @@ fn live_heap_matches_the_programs_own_accounting() {
     let heap = p.model.heap();
     assert!(heap.frees_of_unknown >= early as u64, "{} frees of unknown blocks", heap.frees_of_unknown);
     let early_bytes: u64 = (0..early as u64).map(|i| 500 + i).sum();
-    let known_free: u64 = heap.known_free().covered(0, u64::MAX);
+    let known_free: u64 = heap.known_free_in(0, u64::MAX);
     assert!(known_free >= early_bytes, "{known_free} bytes known free, the early blocks alone were {early_bytes}");
     drop(stdin);
     let _ = child.0.wait();
