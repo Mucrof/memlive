@@ -8,7 +8,8 @@
 //! The protocol is `mv_format::wire`. The viewer asks the collector for
 //! what only the collector can do: scan the range on screen most often,
 //! collect write heat, walk the heap, read memory for the hex view, scan
-//! for pointers, and put the user's marks into the stream.
+//! for pointers, put the user's marks into the stream, and copy memory
+//! contents to keep at a mark.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -85,6 +86,7 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
         memory: true,
         walker: c.walker.is_some(),
         pointers: c.pointers.is_some(),
+        capture: c.capturer.is_some(),
     };
     if !send(&writer, &ToViewer::Hello(hello)) {
         c.stop();
@@ -94,6 +96,7 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
     let requests = {
         let (writer, gone, focus, tx) = (writer.clone(), gone.clone(), c.focus.clone(), c.sender());
         let walker = c.walker.as_ref().map(|w| w.requester());
+        let capturer = c.capturer.as_ref().map(|k| k.requester());
         let pointers = c.pointers.clone();
         let mut reader = stream.try_clone()?;
         std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
@@ -113,6 +116,16 @@ pub fn serve(pid: u32, poll: &PollArgs, mut target: TargetSummary, socket: Optio
                     }
                     ToServer::Mark(e) => {
                         let _ = tx.try_send(Message::Events(vec![e]));
+                    }
+                    ToServer::Capture(req) => {
+                        let refused = match &capturer {
+                            Some(k) => k.try_send(req.clone()).err().map(|_| "still copying the one asked for before"),
+                            None => Some("this collector cannot stop the program"),
+                        };
+                        if let Some(why) = refused {
+                            let note = format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, req.label);
+                            let _ = tx.try_send(Message::Warning(note));
+                        }
                     }
                     ToServer::Read { id, addr, len } => {
                         let mut buf = vec![0u8; len.min(1 << 20) as usize];
@@ -375,6 +388,16 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
     if hello.pointers {
         app = app.with_pointer_scanner(Arc::new(RemotePointers(client.clone())));
     }
+    if hello.capture {
+        let (capture_tx, capture_rx) = mpsc::sync_channel::<mv_core::contents::CaptureRequest>(4);
+        let client = client.clone();
+        std::thread::spawn(move || {
+            for req in capture_rx {
+                client.send(&ToServer::Capture(req));
+            }
+        });
+        app = app.with_capturer(capture_tx);
+    }
     let result = mv_tui::run(app, rx);
     done.store(true, Ordering::Relaxed);
     // Closing the connection ends the reader, and with it the stream the
@@ -435,6 +458,19 @@ mod tests {
             }
         };
         assert!(matches!(reply, (9, Reply::Memory(Ok(ref bytes))) if bytes.len() == 64), "{reply:?}");
+        // Without root this collector may not stop the program: a copy of
+        // memory contents is refused, and the refusal says so.
+        assert!(!hello.capture);
+        let at = stack.unwrap();
+        let req = mv_core::contents::CaptureRequest { start: at, end: at + 4096, label: "mark 1".into() };
+        assert!(request(&writer, &ToServer::Capture(req)));
+        let refused = (0..1000)
+            .find_map(|_| match wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                ToViewer::Warning(w) if w.starts_with(mv_core::contents::NOT_KEPT) => Some(w),
+                _ => None,
+            })
+            .expect("a refusal");
+        assert!(refused.contains("mark 1") && refused.contains("cannot stop"), "{refused}");
         // The viewer goes away: the server stops collecting and returns.
         drop((stream, reader, writer));
         server.join().unwrap().unwrap();

@@ -4,7 +4,7 @@
 //! the sequencer releases, as a recording would hold it; the viewer sends what
 //! the collector must know or do for it: which range is on screen, whether
 //! write heat is shown, walks of the heap, reads of memory for the hex view,
-//! pointer scans, and marks.
+//! pointer scans, marks, and copies of memory contents to keep at marks.
 //!
 //! Each frame is the length of its body (4 bytes, little-endian), then the
 //! body in postcard, like the payloads of recordings. A connection starts
@@ -13,6 +13,7 @@
 use std::io::{self, Read, Write};
 
 use mv_core::Event;
+use mv_core::contents::CaptureRequest;
 use mv_core::pointers::{PointerHit, Reachability};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -41,13 +42,16 @@ pub struct Hello {
     pub memory: bool,
     pub walker: bool,
     pub pointers: bool,
+    /// It can keep memory contents at marks (it may stop the program).
+    pub capture: bool,
 }
 
 /// Version 2 tells access heat apart from write heat; version 3 adds the
 /// copy-on-write view; version 4, the target's child processes; version 5,
 /// the programs the target executes; version 6, the call stacks of changes
-/// to the address space.
-pub const VERSION: u32 = 6;
+/// to the address space; version 7, memory contents kept at marks, asked
+/// for by the viewer and sent in the stream with their bytes.
+pub const VERSION: u32 = 7;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +91,9 @@ pub enum ToServer {
     Walk,
     /// A mark the user set, to put into the stream.
     Mark(Event),
+    /// Keep the contents of a range at a new mark: the mark and the copy come
+    /// back in the stream.
+    Capture(CaptureRequest),
     /// Read memory for the hex view.
     Read {
         id: u64,
