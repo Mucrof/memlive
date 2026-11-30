@@ -1794,8 +1794,12 @@ fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
 /// One event of a biography: what `event_line` says, and for allocator
 /// events and walks, which it does not show, what they did here.
 fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line<'static> {
-    let heap = app.live().heap();
-    let site = |stack| short_name(&site_name(heap, stack)).to_string();
+    // Names arrive after their stacks, so the present knows the most; a
+    // replay has no present, and the moment it shows knows them.
+    let site = |stack| {
+        let heap = if app.live().heap().stack(stack).is_some() { app.live().heap() } else { app.view().heap() };
+        short_name(&site_name(heap, stack)).to_string()
+    };
     let who = format!("t{}", e.tid);
     let (tag, color, text) = match &e.body {
         Body::Alloc { addr, size, stack } => {
