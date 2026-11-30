@@ -224,6 +224,8 @@ pub struct GridState {
     /// Draw each cell as a bar as high as its mapped share, or in the
     /// allocator's memory its share in live blocks (`f`).
     pub bars: bool,
+    /// Unmapped stretches drawn at their size instead of folded (`u`).
+    pub true_scale: bool,
 }
 
 impl Default for GridState {
@@ -243,6 +245,7 @@ impl Default for GridState {
             borders: true,
             shading: true,
             bars: true,
+            true_scale: false,
         }
     }
 }
@@ -1758,7 +1761,7 @@ impl App {
     }
 
     pub fn layout(&self) -> Layout {
-        Layout::build(self.view().vmas().map(|v| (v.start, v.end)), self.geometry())
+        Layout::build_at_scale(self.view().vmas().map(|v| (v.start, v.end)), self.geometry(), !self.grid.true_scale)
     }
 
     /// Whether the whole layout fits on screen.
@@ -1771,7 +1774,9 @@ impl App {
         let template = self.geometry();
         let mut b = MIN_BYTES_PER_CELL;
         while b < MAX_BYTES_PER_CELL {
-            if self.fits(&Layout::build(ranges.iter().copied(), template.with_bytes_per_cell(b))) {
+            let layout =
+                Layout::build_at_scale(ranges.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
+            if self.fits(&layout) {
                 return b;
             }
             b *= 2;
@@ -2454,6 +2459,7 @@ impl App {
         let g = &other.grid;
         (self.grid.hilbert, self.grid.dense, self.grid.borders, self.grid.shading, self.grid.bars) =
             (g.hilbert, g.dense, g.borders, g.shading, g.bars);
+        self.grid.true_scale = g.true_scale;
         self.minimap = other.minimap;
         // The processes share one clock: the full-screen timeline stays open on
         // the same window of time.
@@ -2628,6 +2634,14 @@ impl App {
                     "bars on: a cell's bar is as high as its mapped share (in heaps: its live blocks)"
                 } else {
                     "bars off: every cell drawn whole"
+                });
+            }
+            KeyCode::Char('u') => {
+                self.grid.true_scale = !self.grid.true_scale;
+                self.set_status(if self.grid.true_scale {
+                    "true scale: unmapped memory is drawn at its size, nothing folded (u folds it again)"
+                } else {
+                    "long unmapped stretches folded into one line each (u: true scale)"
                 });
             }
             KeyCode::Char('D') => {

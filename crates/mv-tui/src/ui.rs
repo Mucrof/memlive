@@ -447,11 +447,12 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
 
     let title = format!(
-        " map · {} per cell · {} per row{}{} ",
+        " map · {} per cell · {} per row{}{}{} ",
         format_size(geom.bytes_per_cell),
         format_size(geom.row_bytes()),
         if hilbert { " · Hilbert 8×8 tiles" } else { "" },
         if dense { " · dense" } else { "" },
+        if app.grid.true_scale { " · true scale (u)" } else { "" },
     );
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
     let buf = f.buffer_mut();
@@ -2244,6 +2245,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
         key("b", "contours between mappings on/off"),
         key("D", "dense mode: half blocks, four times as many cells, color only"),
+        key("u", "true scale: unmapped memory drawn at its size instead of folded into one line"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
         key("X", "keep the memory contents of the selection (v), else of the lines of the hex view, else of the"),

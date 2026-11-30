@@ -221,8 +221,15 @@ pub struct Layout {
 
 impl Layout {
     /// Builds the layout for mapped ranges `[start, end)` given in ascending,
-    /// non-overlapping order.
+    /// non-overlapping order, with long unmapped stretches folded.
     pub fn build(ranges: impl IntoIterator<Item = (u64, u64)>, geom: Geometry) -> Layout {
+        Layout::build_at_scale(ranges, geom, true)
+    }
+
+    /// [`Layout::build`], or with `fold` false at true scale: every row from
+    /// the first mapping to the last, unmapped ones included, so that distances
+    /// on screen are distances in memory.
+    pub fn build_at_scale(ranges: impl IntoIterator<Item = (u64, u64)>, geom: Geometry, fold: bool) -> Layout {
         let rb = geom.row_bytes();
         let lpr = geom.lines_per_row();
         // Inclusive (first_row, last_row) spans of rows containing mappings.
@@ -233,7 +240,7 @@ impl Layout {
             }
             let (first, last) = (start / rb, (end - 1) / rb);
             match spans.last_mut() {
-                Some(span) if first <= span.1.saturating_add(1 + MAX_UNFOLDED_GAP_ROWS) => {
+                Some(span) if !fold || first <= span.1.saturating_add(1 + MAX_UNFOLDED_GAP_ROWS) => {
                     span.1 = span.1.max(last);
                 }
                 _ => spans.push((first, last)),

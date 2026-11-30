@@ -479,3 +479,21 @@ fn pools_get_a_color_of_their_own() {
     assert!(screen.contains("pool frames"), "the legend names the pool");
     assert!(screen.contains("Frames::reserve"), "and the block that holds it, where no pool block is");
 }
+
+/// `u` draws the map at true scale: nothing folded, so the distance between two
+/// mappings on screen is their distance in memory; the overview then needs
+/// coarser cells.
+#[test]
+fn true_scale_draws_unmapped_memory_at_its_size() {
+    let mut app = sample_app();
+    let folded = render(&mut app, 120, 30);
+    assert!(folded.contains("┄ ") && folded.contains(" unmapped ┄"), "folded by default");
+    let coarse = app.grid.bytes_per_cell;
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('u')));
+    let unfolded = render(&mut app, 120, 30);
+    assert!(!unfolded.contains(" unmapped ┄"), "nothing folded");
+    assert!(unfolded.contains("true scale (u)"), "the map's title says so");
+    assert!(app.grid.bytes_per_cell > coarse, "the whole space on one screen needs coarser cells");
+    let layout = app.layout();
+    assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(mv_core::layout::Line::Row { .. }))));
+}
