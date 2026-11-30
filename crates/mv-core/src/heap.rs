@@ -179,6 +179,18 @@ pub struct HeapSummary {
 /// How long frees are remembered for guarded apply.
 const FREE_TOMBSTONES: usize = 4096;
 
+/// A free seen lately, so that an allocation that happened before it but
+/// is delivered after it is known to be gone already (see [`Heap::alloc`]).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct RecentFree {
+    addr: u64,
+    ts: u64,
+    tid: u32,
+    /// No block was known at `addr` when the free came, so it was counted
+    /// in `frees_of_unknown`, until its allocation turns up late.
+    unknown: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Heap {
     allocs: BTreeMap<u64, Allocation>,
@@ -193,8 +205,8 @@ pub struct Heap {
     /// Memory mapped while allocations were traced: everything the allocator
     /// did there is known, so nothing in it is unknown.
     fresh: RangeSet,
-    /// Recent frees (address, time), oldest first.
-    recent_frees: VecDeque<(u64, u64)>,
+    /// Recent frees, oldest first.
+    recent_frees: VecDeque<RecentFree>,
     /// Blocks evicted by a newer allocation that overlapped them, with the
     /// time of that allocation, oldest first: their own free may still
     /// arrive. A realloc releases its old block when it is entered but is
@@ -443,8 +455,30 @@ impl Heap {
         if addr == 0 {
             return;
         }
-        // Freed after this allocation happened: already gone.
-        if self.newest_free_ns > ts && self.recent_frees.iter().any(|&(a, t)| a == addr && t > ts) {
+        // Freed after this allocation happened: already gone. Events of
+        // different threads come in batches, one thread's possibly late
+        // (the preload agent has a ring per thread), so a free by another
+        // thread may come first and find no block. Its allocation was not
+        // missed after all: the pair counts as an allocation and a free.
+        if self.newest_free_ns > ts
+            && let Some(f) = self.recent_frees.iter_mut().filter(|f| f.addr == addr && f.ts > ts).min_by_key(|f| f.ts)
+        {
+            if f.unknown {
+                f.unknown = false;
+                let freer = f.tid;
+                self.frees_of_unknown -= 1;
+                for t in [&mut self.total, self.sites.entry(stack).or_default()] {
+                    t.add(size);
+                    t.remove(size);
+                }
+                let owner = self.threads.entry(tid).or_default();
+                owner.tally.add(size);
+                owner.tally.remove(size);
+                if freer != tid {
+                    owner.freed_by_others += 1;
+                }
+                self.threads.entry(freer).or_default().frees_done += 1;
+            }
             return;
         }
         let end = addr + size.max(1);
@@ -497,11 +531,11 @@ impl Heap {
         if addr == 0 {
             return;
         }
-        self.recent_frees.push_back((addr, ts));
         self.newest_free_ns = self.newest_free_ns.max(ts);
-        if self.recent_frees.len() > FREE_TOMBSTONES {
+        if self.recent_frees.len() >= FREE_TOMBSTONES {
             self.recent_frees.pop_front();
         }
+        let mut unknown = false;
         match self.allocs.get(&addr).map(|al| (al.born_ns, al.tid, al.size)) {
             Some((born, owner, size)) if born <= ts => {
                 self.take(addr);
@@ -517,12 +551,14 @@ impl Heap {
             // A newer block: this free belongs to an older one, already gone.
             Some(_) => {}
             None => {
+                unknown = true;
                 self.frees_of_unknown += 1;
                 if let Some(size) = size_hint {
                     self.known_free.insert(addr, addr + size);
                 }
             }
         }
+        self.recent_frees.push_back(RecentFree { addr, ts, tid, unknown });
     }
 
     /// Pairs a late free of `addr` at `ts` with the eviction of the block
@@ -654,9 +690,9 @@ impl Heap {
             .recent_frees
             .iter()
             .rev()
-            .take_while(|&&(_, t)| t + WALK_IN_PROGRESS_NS >= ts)
-            .filter(|&&(_, t)| t <= ts)
-            .map(|&(a, _)| a)
+            .take_while(|f| f.ts + WALK_IN_PROGRESS_NS >= ts)
+            .filter(|f| f.ts <= ts)
+            .map(|f| f.addr)
             .collect();
         for c in &walk.chunks {
             let (block, end) = (c.block(), c.block() + c.usable());
@@ -759,10 +795,26 @@ mod tests {
         assert_eq!(h.at(0x5000).map(|(_, al)| al.tid), Some(2));
         // The overlap evicted the old block, and the late free explains it.
         assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0), "nothing was lost");
-        // An allocation delivered after its own free is not resurrected.
-        h.free(0x9000, None, 1, 50);
-        h.alloc(0x9000, 64, 1, 1, 40);
+        // An allocation delivered after its own free is not resurrected,
+        // and the free that came first, finding no block, turns out not to
+        // have been of an unknown block: the pair is an allocation and a
+        // free, by the threads that made them.
+        let before = *h.total();
+        h.free(0x9000, None, 3, 50);
+        assert_eq!(h.frees_of_unknown, 1);
+        h.alloc(0x9000, 64, 1, 7, 40);
         assert!(h.at(0x9000).is_none());
+        assert_eq!(h.frees_of_unknown, 0, "its allocation came late");
+        let t = h.total();
+        assert_eq!((t.allocs, t.frees, t.live_count), (before.allocs + 1, before.frees + 1, before.live_count));
+        let site = h.sites()[&7];
+        assert_eq!((site.allocs, site.frees, site.live_bytes, site.allocated_bytes), (1, 1, 0, 64));
+        assert_eq!(h.threads()[&1].freed_by_others, 1);
+        assert_eq!(h.threads()[&3].frees_done, 1);
+        // A free whose block is never seen stays one.
+        h.free(0xa000, None, 3, 60);
+        h.alloc(0xb000, 64, 1, 7, 55);
+        assert_eq!(h.frees_of_unknown, 1);
     }
 
     fn walk(chunks: &[(u64, u64, ChunkState)]) -> HeapWalk {
