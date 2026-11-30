@@ -105,7 +105,9 @@ fn run(
     stats: &RecordingStats,
     limit: Option<u64>,
 ) -> Result<()> {
-    let mut failed = false;
+    // The error that stopped the recording, which `finish` reports: the
+    // file has neither its last events nor its index.
+    let mut failed: Option<anyhow::Error> = None;
     let mut full = false;
     let mut said_rolling = false;
     let mut viewer_gone = false;
@@ -116,7 +118,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut result = Ok(());
-        if !failed && !full {
+        if failed.is_none() && !full {
             if let Some(Message::Events(events)) = &msg {
                 for e in events {
                     result = writer.push(e.clone());
@@ -165,8 +167,8 @@ fn run(
             stats.captured_bytes.store(captured, Ordering::Relaxed);
         }
         if let Err(e) = result {
-            failed = true;
             let _ = output.send(Message::Warning(format!("recording stopped: {e:#}")));
+            failed = Some(e);
         }
         if let Some(msg) = msg
             && !viewer_gone
@@ -176,5 +178,8 @@ fn run(
             viewer_gone = true;
         }
     }
-    if failed { Ok(()) } else { writer.finish() }
+    match failed {
+        Some(e) => Err(e.context("recording stopped")),
+        None => writer.finish(),
+    }
 }
