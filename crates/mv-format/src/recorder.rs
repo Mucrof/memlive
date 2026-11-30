@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ impl Recorder {
     /// Creates the file and starts recording everything received on `input`,
     /// forwarding it to `output`. The thread ends, and finishes the file,
     /// when every sender of `input` is gone.
-    pub fn spawn(path: &Path, header: &Header, input: Receiver<Message>, output: Sender<Message>) -> Result<Recorder> {
+    pub fn spawn(path: &Path, header: &Header, input: Receiver<Message>, output: SyncSender<Message>) -> Result<Recorder> {
         let writer = Writer::create(path, header, WriterConfig::default())?;
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
@@ -72,7 +72,7 @@ impl Recorder {
     }
 }
 
-fn run(mut writer: Writer, input: Receiver<Message>, output: Sender<Message>, stats: &RecordingStats) -> Result<()> {
+fn run(mut writer: Writer, input: Receiver<Message>, output: SyncSender<Message>, stats: &RecordingStats) -> Result<()> {
     let mut failed = false;
     let mut viewer_gone = false;
     loop {

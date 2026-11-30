@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ pub struct SequencerStats {
 /// holds and returns.
 pub fn spawn(
     input: Receiver<Message>,
-    output: Sender<Message>,
+    output: SyncSender<Message>,
     window_ns: u64,
 ) -> (JoinHandle<()>, Arc<SequencerStats>) {
     let stats = Arc::new(SequencerStats::default());
@@ -40,7 +40,7 @@ pub fn spawn(
     (handle, stats)
 }
 
-fn run(input: Receiver<Message>, output: Sender<Message>, window_ns: u64, stats: &SequencerStats) {
+fn run(input: Receiver<Message>, output: SyncSender<Message>, window_ns: u64, stats: &SequencerStats) {
     let mut seq = Sequencer::new(window_ns);
     let mut reconciler = Reconciler::default();
     let mut released = Vec::new();

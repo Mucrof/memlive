@@ -23,6 +23,8 @@ pub use app::{App, TargetSummary};
 /// Longest wait for input before checking for new data again. This also
 /// bounds the frame rate at roughly 30 frames per second.
 const INPUT_POLL: Duration = Duration::from_millis(33);
+/// Longest time spent applying events between two frames.
+const APPLY_BUDGET: Duration = Duration::from_millis(40);
 /// Redraw at least this often, so that transient messages expire on time.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
 
@@ -42,8 +44,12 @@ fn event_loop(terminal: &mut DefaultTerminal, mut app: App, rx: Receiver<Message
     let mut collector_gone = false;
     let mut last_tick = Instant::now();
     loop {
-        // Apply everything that arrived since the last frame.
-        while !collector_gone {
+        // Apply what arrived since the last frame, but no longer than a
+        // frame's time: under a flood of events the picture still updates
+        // and keys still work, and the stages before wait (the channel is
+        // bounded) rather than pile up events.
+        let budget = Instant::now() + APPLY_BUDGET;
+        while !collector_gone && Instant::now() < budget {
             match rx.try_recv() {
                 Ok(msg) => app.ingest(msg),
                 Err(TryRecvError::Empty) => break,

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -97,7 +97,7 @@ impl ResidencyWatcher {
         cfg: ResidencyConfig,
         maps: Arc<SharedMaps>,
         focus: Arc<Focus>,
-        tx: Sender<Message>,
+        tx: SyncSender<Message>,
     ) -> Result<ResidencyWatcher> {
         let scanner = PageScanner::open(pid)?;
         let method = scanner.method();
@@ -150,7 +150,7 @@ fn run(
     cfg: ResidencyConfig,
     maps: &SharedMaps,
     focus: &Focus,
-    tx: &Sender<Message>,
+    tx: &SyncSender<Message>,
     stop: &AtomicBool,
 ) {
     let mut st = State { last_focus: None, background_pos: 0, background_sent: HashMap::new() };
@@ -197,7 +197,7 @@ fn scan_pieces(
     Outcome::Continue
 }
 
-fn send(tx: &Sender<Message>, ts: u64, start: u64, end: u64, runs: Vec<PageRun>) -> Outcome {
+fn send(tx: &SyncSender<Message>, ts: u64, start: u64, end: u64, runs: Vec<PageRun>) -> Outcome {
     let ev = Event::new(ts, Source::PageScan, Body::PageRuns { start, end, runs });
     if tx.send(Message::Events(vec![ev])).is_err() { Outcome::Stop } else { Outcome::Continue }
 }
@@ -206,7 +206,7 @@ fn scan_focus(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
     focus: &Focus,
-    tx: &Sender<Message>,
+    tx: &SyncSender<Message>,
     st: &mut State,
 ) -> Outcome {
     let Some((start, end)) = focus.get() else { return Outcome::Continue };
@@ -227,7 +227,7 @@ fn scan_background(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
     budget: Duration,
-    tx: &Sender<Message>,
+    tx: &SyncSender<Message>,
     st: &mut State,
 ) -> Outcome {
     let deadline = Instant::now() + budget;

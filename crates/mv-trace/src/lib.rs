@@ -17,7 +17,7 @@ pub mod translate;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -313,7 +313,7 @@ pub fn probe() -> Result<Vec<(String, Result<(), String>)>> {
 
 impl Tracer {
     /// Starts tracing `pid`. Events go to `tx` as they are read.
-    pub fn start(pid: u32, cfg: TraceConfig, tx: Sender<Message>) -> Result<Tracer> {
+    pub fn start(pid: u32, cfg: TraceConfig, tx: SyncSender<Message>) -> Result<Tracer> {
         let mut ebpf = load(&cfg)?;
         let mut layout = layout();
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
@@ -419,7 +419,7 @@ struct Reader {
     live: Option<HashMap<MapData, u64, LiveBlock>>,
     known: StdHashMap<u64, (u64, u64)>,
     translator: Translator,
-    tx: Sender<Message>,
+    tx: SyncSender<Message>,
     cfg: TraceConfig,
     stats: Arc<TraceStats>,
 }

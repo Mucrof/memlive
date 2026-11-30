@@ -8,7 +8,7 @@
 //! can be replayed with names on a machine that does not have the binaries.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 use blazesym::Pid;
@@ -23,7 +23,7 @@ pub struct Symbols {
 }
 
 impl Symbols {
-    pub fn spawn(pid: u32, out: Sender<Message>, clock: fn() -> u64) -> Symbols {
+    pub fn spawn(pid: u32, out: SyncSender<Message>, clock: fn() -> u64) -> Symbols {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("mv-symbols".into())
@@ -64,7 +64,7 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Arc<s
     }
 }
 
-fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: Sender<Message>, clock: fn() -> u64) {
+fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, clock: fn() -> u64) {
     let symbolizer = Symbolizer::new();
     let src = Source::Process(Process::new(Pid::from(pid)));
     while let Ok(first) = rx.recv() {

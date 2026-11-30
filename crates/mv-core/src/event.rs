@@ -315,6 +315,23 @@ impl Event {
     }
 }
 
+/// How many messages each stage of the pipeline (collectors, sequencer,
+/// recorder, interface) holds at its input before senders wait. A stage
+/// that falls behind thus slows down the ones before it, back to the
+/// collectors, instead of letting events pile up in memory: the preload
+/// agent's reader then stops emptying the rings, and the program's threads
+/// wait for room. Collectors cap their batches at [`MAX_BATCH`] events (80
+/// bytes each), so each stage holds at most about 10 MiB waiting.
+pub const PIPELINE_DEPTH: usize = 16;
+
+/// Most events a collector puts in one message.
+pub const MAX_BATCH: usize = 8192;
+
+/// A channel between two stages of the pipeline (see [`PIPELINE_DEPTH`]).
+pub fn pipeline() -> (std::sync::mpsc::SyncSender<Message>, std::sync::mpsc::Receiver<Message>) {
+    std::sync::mpsc::sync_channel(PIPELINE_DEPTH)
+}
+
 /// What a collector sends to the viewer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {

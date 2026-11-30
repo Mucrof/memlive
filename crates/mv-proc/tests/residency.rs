@@ -106,7 +106,7 @@ fn watcher_scans_the_focus_range() {
     maps.publish(&vmas);
     let focus = Arc::new(Focus::default());
     focus.set(region.addr, region.addr + region.len);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
     let _watcher = ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps, focus, tx).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

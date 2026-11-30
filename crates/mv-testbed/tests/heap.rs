@@ -85,7 +85,7 @@ fn live_heap_matches_the_programs_own_accounting() {
     let early: usize = next_line().strip_prefix("early ").expect("early line").parse().unwrap();
 
     // Attach after the early blocks were allocated: they are the blind spot.
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
     // MV_HEAP_ALLOC=state checks state mode instead: only the set of live
     // blocks, read once per second, which must also be exact when quiet.
     let state = std::env::var("MV_HEAP_ALLOC").is_ok_and(|v| v == "state");

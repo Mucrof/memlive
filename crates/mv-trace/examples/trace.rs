@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let pid: u32 = args.next().expect("usage: trace <pid> [seconds]").parse()?;
     let secs: u64 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(5);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
     let tracer = Tracer::start(pid, TraceConfig::default(), tx)?;
     for m in &tracer.missing {
         eprintln!("not attached: {m}");

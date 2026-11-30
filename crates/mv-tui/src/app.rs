@@ -1,7 +1,7 @@
 //! Application state and input handling, independent of drawing.
 
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use mv_core::focus::Focus;
@@ -236,7 +236,7 @@ pub struct App {
     /// The recording being written, if any.
     pub recording: Option<RecordingInfo>,
     /// Where marks set by the user go, so that they are recorded too.
-    pub marks_tx: Option<Sender<Message>>,
+    pub marks_tx: Option<SyncSender<Message>>,
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
     pub timeline: Timeline,
@@ -322,7 +322,7 @@ impl App {
     }
 
     /// Live rewind: `player` reads the recording that `recording` describes.
-    pub fn with_recording(mut self, player: Player, recording: RecordingInfo, marks: Sender<Message>) -> App {
+    pub fn with_recording(mut self, player: Player, recording: RecordingInfo, marks: SyncSender<Message>) -> App {
         self.player = Some(player);
         self.recording = Some(recording);
         self.marks_tx = Some(marks);
@@ -330,7 +330,7 @@ impl App {
     }
 
     /// Without a recording, marks still go into the event stream.
-    pub fn with_marks(mut self, marks: Sender<Message>) -> App {
+    pub fn with_marks(mut self, marks: SyncSender<Message>) -> App {
         self.marks_tx = Some(marks);
         self
     }
@@ -539,8 +539,13 @@ impl App {
         {
             // The mark travels through the event stream, so it is recorded.
             let ev = Event::new(self.live.last_ts_ns(), mv_core::Source::Launcher, Body::Mark { label: label.clone() });
-            let _ = tx.send(Message::Events(vec![ev]));
-            self.set_status(format!("{label} set"));
+            // Never wait here: the interface is the last stage of the
+            // pipeline this sends into, so waiting for room could wait for
+            // itself.
+            match tx.try_send(Message::Events(vec![ev])) {
+                Ok(()) => self.set_status(format!("{label} set")),
+                Err(_) => self.set_status("busy catching up with the program: set the mark again in a moment"),
+            }
         } else {
             let t = self.playhead();
             self.timeline.marks.push((t, label.clone()));

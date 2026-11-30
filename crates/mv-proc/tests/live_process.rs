@@ -37,7 +37,7 @@ fn reads_a_live_child() {
 fn poller_builds_the_model_and_reports_exit() {
     let child = sleeper();
     let pid = child.id();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
     let cfg = PollConfig {
         interval: Duration::from_millis(20),
         smaps_interval: Some(Duration::from_millis(20)),

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,7 +73,7 @@ pub struct Poller {
 impl Poller {
     /// Starts polling `pid`. When `child` is given (launch mode), its exit
     /// status is collected and it is terminated when the poller stops.
-    pub fn spawn(pid: u32, cfg: PollConfig, child: Option<Child>, tx: Sender<Message>) -> Poller {
+    pub fn spawn(pid: u32, cfg: PollConfig, child: Option<Child>, tx: SyncSender<Message>) -> Poller {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
@@ -112,7 +112,7 @@ fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
     ExitInfo { code: status.code(), signal: status.signal() }
 }
 
-fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: Sender<Message>, stop: &AtomicBool) {
+fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
     let mut st = State {
         vmas: Vec::new(),
         threads: BTreeMap::new(),

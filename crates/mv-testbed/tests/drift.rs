@@ -49,7 +49,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         .spawn()
         .expect("starting the testbed");
     let pid = child.id();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
     // Only the address space is checked here, not allocation tracing.
     let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
     let tracer = Tracer::start(pid, cfg, tx).expect("starting eBPF tracing");

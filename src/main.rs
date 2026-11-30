@@ -229,7 +229,7 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
 /// tracer, or why it is not used (for the header).
-fn start_tracer(pid: u32, poll: &PollArgs, tx: &mpsc::Sender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
+fn start_tracer(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
     match via {
@@ -312,8 +312,8 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
     // Collectors send into `tx`. The sequencer puts their events into one
     // timestamp order and sends them on, into the recorder if there is one,
     // which writes everything and forwards it to the interface's `rx`.
-    let (tx, unsorted) = mpsc::channel::<Message>();
-    let (sorted_tx, collected) = mpsc::channel::<Message>();
+    let (tx, unsorted) = mv_core::pipeline();
+    let (sorted_tx, collected) = mv_core::pipeline();
     let (sequencer, _seq_stats) = mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
     // eBPF first, so that nothing the target does from the first /proc
     // snapshot on is missed.
@@ -363,7 +363,7 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, child: Option<std
         .with_memory(Box::new(ProcessMemory::new(pid)));
     let (rx, recorder) = match &record_path {
         Some((path, kept)) => {
-            let (to_ui, rx) = mpsc::channel::<Message>();
+            let (to_ui, rx) = mv_core::pipeline();
             let recorder = Recorder::spawn(path, &recording_header(&target), collected, to_ui)
                 .with_context(|| format!("starting the recording at {}", path.display()))?;
             give_to_sudo_user(path);
