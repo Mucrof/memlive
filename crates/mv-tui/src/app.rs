@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::heapview::{self, Baseline, SiteSort, Solo};
 use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
-use crate::palette::{ColorMode, detect_truecolor};
+use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 
 /// Zoom steps multiply or divide the granularity by this factor.
 pub const ZOOM_FACTOR: u64 = 4;
@@ -228,6 +228,8 @@ pub struct App {
     pub tab: Tab,
     pub grid: GridState,
     pub color_mode: ColorMode,
+    /// The colors given so far to files, sites, threads and arenas.
+    pub keyed: std::cell::RefCell<KeyedHues>,
     pub truecolor: bool,
     /// What is shown: the present, a frozen copy, or a moment of the recording.
     pub mode: Mode,
@@ -277,6 +279,7 @@ impl App {
             tab: Tab::Map,
             grid: GridState::default(),
             color_mode: ColorMode::Kind,
+            keyed: Default::default(),
             truecolor: detect_truecolor(),
             mode: Mode::Live,
             player: None,
@@ -1296,7 +1299,7 @@ impl App {
         self.diff = Some(Baseline { heap: self.view().heap().clone(), ts_ns: ts });
         self.color_mode = ColorMode::Diff;
         self.set_status(format!(
-            "baseline taken at +{:.1}s: green grew, red shrank since; Sites shows growth; d ends it",
+            "baseline taken at +{:.1}s: green grew, orange shrank since; Sites shows growth; d ends it",
             self.timeline.rel(ts)
         ));
     }

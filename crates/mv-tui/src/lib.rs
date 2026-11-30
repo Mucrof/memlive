@@ -7,6 +7,7 @@
 pub mod app;
 pub mod heapview;
 pub mod history;
+pub mod paint;
 pub mod palette;
 pub mod ui;
 

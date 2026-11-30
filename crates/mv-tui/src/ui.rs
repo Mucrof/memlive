@@ -5,7 +5,7 @@ use mv_core::cells::{CellSummary, summarize_row};
 use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
-use mv_core::{Body, Event, VmaKind};
+use mv_core::{Body, Event};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -16,12 +16,17 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
-use crate::palette::{
-    BLOAT_RGB, ColorMode, GREW_RGB, PageState, SAME_RGB, SHRANK_RGB, SOLO_OTHER_RGB, UNKNOWN_RGB, keyed_rgb, kind_rgb,
-    mix, perms_legend, shade, to_color,
-};
+use crate::paint::{Painter, Seen, residency_shown};
+use crate::palette::{ColorMode, Hue, InRam, PageState, kind_rgb, mix, perms_label, to_color};
 
+/// Narrowest inspector; it also takes the columns the grid cannot use,
+/// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
+/// legend.
 const INSPECTOR_WIDTH: u16 = 40;
+const INSPECTOR_MAX_WIDTH: u16 = 64;
+/// Lines of the inspector kept for the description of the cursor's cell
+/// when the legend is long.
+const INSPECTOR_MIN_LINES: u16 = 16;
 const KERNEL_HALF: u64 = 1 << 63;
 /// Below this width the inspector would squeeze the grid too much.
 const MIN_WIDTH_FOR_INSPECTOR: u16 = 90;
@@ -57,10 +62,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.tab {
         Tab::Map => {
             if body.width >= MIN_WIDTH_FOR_INSPECTOR {
+                let side_width = inspector_width(app, body.width);
                 let [grid, side] =
-                    Layout::horizontal([Constraint::Min(20), Constraint::Length(INSPECTOR_WIDTH)]).areas(body);
-                draw_map_body(f, grid, app);
-                draw_inspector(f, side, app);
+                    Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
+                let seen = draw_map_body(f, grid, app);
+                draw_inspector(f, side, app, &seen);
             } else {
                 draw_map_body(f, body, app);
             }
@@ -79,8 +85,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, status, app);
 }
 
-fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) {
+/// What the map draws, for the legend.
+fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     if app.hex.is_some() { draw_hex(f, area, app) } else { draw_grid(f, area, app) }
+}
+
+/// Width of the address gutter left of the grid.
+fn gutter_width(app: &App) -> u16 {
+    let max_addr = app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
+    addr_width(max_addr) as u16 + 1
+}
+
+/// The grid uses a power of two of cells per row, so it rarely fills its
+/// area exactly: the inspector takes what is left over, up to
+/// [`INSPECTOR_MAX_WIDTH`].
+fn inspector_width(app: &App, body_width: u16) -> u16 {
+    let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
+    // Borders and gutter.
+    let fixed = 2 + gutter_width(app);
+    let cells = body_width.saturating_sub(INSPECTOR_WIDTH + fixed) / cell_w;
+    let grid = fixed + cells_per_row_for(cells as u64) as u16 * cell_w;
+    body_width.saturating_sub(grid).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH)
 }
 
 // ----- header ------------------------------------------------------------
@@ -266,77 +291,11 @@ fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     }
 }
 
-/// Color of a cell after residency shading, or `None` if nothing is mapped.
-fn cell_rgb(app: &App, addr: u64, cell: &CellSummary) -> Option<(u8, u8, u8)> {
-    let class = cell.dominant?;
-    let mapped_pages = cell.mapped_pages();
-    let mut base = app.color_mode.cell_rgb(class, &cell.pages, mapped_pages);
-    if app.color_mode.is_heap() {
-        base = heap_rgb(app, addr, cell).unwrap_or(base);
-    }
-    Some(if app.grid.shading && app.color_mode != ColorMode::Pages {
-        shade(base, &cell.pages, mapped_pages)
-    } else {
-        base
-    })
-}
-
-/// In the heap color modes: the color of the blocks in the cell, bloat
-/// (free but resident), or `None` to keep the dimmed mapping color.
-fn heap_rgb(app: &App, addr: u64, cell: &CellSummary) -> Option<(u8, u8, u8)> {
-    let heap = app.view().heap();
-    let h = &cell.heap;
-    if app.color_mode == ColorMode::Diff {
-        let base = app.diff.as_ref()?;
-        let end = addr.saturating_add(app.grid.bytes_per_cell);
-        let then = base.heap.summary(addr, end).allocated;
-        return match h.allocated.cmp(&then) {
-            _ if h.allocated == 0 && then == 0 => None,
-            std::cmp::Ordering::Greater => Some(GREW_RGB),
-            std::cmp::Ordering::Less => Some(SHRANK_RGB),
-            std::cmp::Ordering::Equal => Some(SAME_RGB),
-        };
-    }
-    if h.allocated == 0 {
-        if cell.unknown {
-            return Some(UNKNOWN_RGB);
-        }
-        // Free in the allocator, yet in RAM.
-        let bloat = cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0;
-        return bloat.then_some(BLOAT_RGB);
-    }
-    if let Some(solo) = &app.solo {
-        let keep = match solo {
-            Solo::Site(name) => site_name(heap, h.top_stack) == *name,
-            Solo::Thread(tid) => h.top_tid == *tid,
-        };
-        if !keep {
-            return Some(SOLO_OTHER_RGB);
-        }
-    }
-    Some(match app.color_mode {
-        ColorMode::Thread => keyed_rgb(h.top_tid as u64),
-        ColorMode::Arena => {
-            let in_brk = app.view().vma_at(addr).is_some_and(|v| v.kind == VmaKind::Heap);
-            if in_brk { (235, 130, 60) } else { keyed_rgb((addr >> 26) + 1) }
-        }
-        _ => {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&site_name(heap, h.top_stack), &mut hasher);
-            keyed_rgb(std::hash::Hasher::finish(&hasher))
-        }
-    })
-}
-
-/// What the glyph of a cell shows: inside the allocator's memory, while
-/// allocations are traced, how much of it is in live blocks; elsewhere,
-/// how much of it is mapped.
-fn cell_fill(cell: &CellSummary, bytes_per_cell: u64) -> f64 {
-    if cell.heap_like && !cell.unknown {
-        cell.heap.allocated as f64 / bytes_per_cell as f64
-    } else {
-        cell.fill(bytes_per_cell)
-    }
+/// Whether the glyph of a cell shows its share in live blocks rather than
+/// its mapped share: inside the allocator's memory, while allocations are
+/// traced, where that tells more than "all of it is mapped".
+fn shows_heap_fill(cell: &CellSummary) -> bool {
+    cell.heap_like && !cell.unknown
 }
 
 /// Summarizing a row once serves all of its screen lines (a Hilbert band
@@ -348,9 +307,16 @@ struct RowCache {
 }
 
 /// The cells of one screen line, as `(address, summary)` per column.
-fn line_cells(app: &App, cache: &mut RowCache, geom: Geometry, base: u64, sub: u64) -> Vec<(u64, CellSummary)> {
+fn line_cells(
+    painter: &Painter,
+    app: &App,
+    cache: &mut RowCache,
+    geom: Geometry,
+    base: u64,
+    sub: u64,
+) -> Vec<(u64, CellSummary)> {
     if cache.base != Some(base) {
-        summarize_row(app.view(), base, geom, |v| app.color_mode.class_of(v), &mut cache.cells);
+        summarize_row(app.view(), base, geom, |v| painter.class_of(v), &mut cache.cells);
         cache.base = Some(base);
     }
     (0..geom.columns)
@@ -397,16 +363,16 @@ fn draw_gap(buf: &mut Buffer, inner: Rect, sy: u16, start: u64, end: u64) {
     buf.set_stringn(inner.x + 1, sy, text, width, faint());
 }
 
-fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let inner = Block::bordered().inner(area);
-    let max_addr = app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
-    let aw = addr_width(max_addr) as u16;
-    let gutter = aw + 1;
+    let gutter = gutter_width(app);
+    let aw = gutter - 1;
     let dense = app.grid.dense;
     let cell_w: u16 = if dense { 1 } else { 2 };
     let avail = inner.width.saturating_sub(gutter) / cell_w;
     let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
     let layout = app.prepare_grid(cells_per_row_for(avail as u64), term_rows as u64);
+    let app: &App = app;
     let geom = layout.geometry();
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
 
@@ -419,6 +385,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     );
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
     let buf = f.buffer_mut();
+    let mut painter = Painter::new(app);
 
     if layout.is_empty() {
         let msg = if app.view().exited().is_some() {
@@ -427,7 +394,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
             "waiting for the first snapshot…"
         };
         buf.set_string(inner.x + 1, inner.y + 1, msg, dim());
-        return;
+        return painter.seen;
     }
 
     // Ruler: byte offset of every few columns (of every tile for Hilbert).
@@ -457,7 +424,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
     // Owners of the line just above the first one drawn, so that contours
     // do not depend on where the screen happens to start.
     let mut above: Vec<Option<u64>> = match top.checked_sub(1).and_then(|l| layout.line(l)) {
-        Some(GridLine::Row { base, sub }) => owners(&line_cells(app, &mut cache, geom, base, sub)),
+        Some(GridLine::Row { base, sub }) => owners(&line_cells(&painter, app, &mut cache, geom, base, sub)),
         _ => vec![None; geom.columns as usize],
     };
 
@@ -477,14 +444,14 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
             let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
             buf.set_string(inner.x, sy, format!("{base:0w$x}", w = aw as usize), addr_style);
         }
-        let first = line_cells(app, &mut cache, geom, base, sub);
+        let first = line_cells(&painter, app, &mut cache, geom, base, sub);
         if !dense {
             for (col, (addr, cell)) in first.iter().enumerate() {
                 let x = inner.x + gutter + col as u16 * 2;
                 if x + 1 >= inner.right() {
                     break;
                 }
-                let color = cell_rgb(app, *addr, cell).map(|rgb| to_color(rgb, truecolor));
+                let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
                     let style = cursor_style(truecolor);
                     put(buf, x, sy, "[", style);
@@ -492,29 +459,50 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
                     continue;
                 }
                 if watched == Some(*addr) {
+                    painter.seen.watched = true;
                     let style = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
                     put(buf, x, sy, "<", style);
                     put(buf, x + 1, sy, ">", style);
                     continue;
                 }
-                let Some(color) = color else {
+                let Some(look) = look else {
                     put(buf, x, sy, "·", faint());
                     put(buf, x + 1, sy, "·", faint());
                     continue;
                 };
+                let color = to_color(look.rgb, truecolor);
                 if sp_cells.contains(addr) {
+                    painter.seen.stack_pointers = true;
                     let style = Style::new().fg(Color::White).bg(color).bold();
                     put(buf, x, sy, "▸", style);
                     put(buf, x + 1, sy, "◂", style);
                     continue;
                 }
                 if cell.unknown {
-                    // Heap that predates tracing: contents not known yet.
+                    // Allocator memory that predates tracing: contents not
+                    // known yet.
+                    painter.seen.hatched = true;
                     put(buf, x, sy, "╱", Style::new().fg(color));
                     put(buf, x + 1, sy, "╱", Style::new().fg(color));
                     continue;
                 }
-                let fill = cell_fill(cell, geom.bytes_per_cell);
+                if look.unscanned() {
+                    // Whether these pages are in RAM is not known yet: say
+                    // so rather than draw them as if they were not.
+                    painter.seen.unscanned = true;
+                    let style = Style::new().fg(to_color(look.base, truecolor));
+                    put(buf, x, sy, "?", style);
+                    put(buf, x + 1, sy, "?", style);
+                    continue;
+                }
+                // Bloat has no live block by definition, and memory that
+                // shrank since the baseline often has none left: their glyph
+                // shows how much of the cell is mapped, so that they are
+                // solid patches of color rather than dots.
+                let heap_fill = shows_heap_fill(cell) && !matches!(look.hue, Hue::Bloat | Hue::Shrank);
+                painter.seen.heap_glyphs |= heap_fill;
+                let bytes = if heap_fill { cell.heap.allocated } else { cell.mapped };
+                let fill = bytes as f64 / geom.bytes_per_cell as f64;
                 let (a, b) = if fill >= 1.0 && borders {
                     let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
                     let top_edge = above[col] != cell.owner;
@@ -529,20 +517,22 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
             above = owners(&first);
         } else {
             let second = srow.second.and_then(|l| match layout.line(l) {
-                Some(GridLine::Row { base, sub }) => Some(line_cells(app, &mut cache, geom, base, sub)),
+                Some(GridLine::Row { base, sub }) => Some(line_cells(&painter, app, &mut cache, geom, base, sub)),
                 _ => None,
             });
-            // In dense mode there is no room inside a character for a
-            // contour, so cells on a boundary are drawn darker instead.
-            let dense_rgb = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
+            // In dense mode a cell is only a color: brightness is residency
+            // as everywhere, and since a character has no room for a
+            // contour, cells on a mapping boundary are drawn lighter
+            // (darker would read as "not in RAM").
+            let mut dense_rgb = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
                 let (addr, cell) = &cells[col];
+                let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
                     return Some(CURSOR_RGB);
                 }
-                let rgb = cell_rgb(app, *addr, cell)?;
-                let rgb = mix(rgb, (0, 0, 0), (1.0 - cell_fill(cell, geom.bytes_per_cell)) * 0.6);
+                let rgb = look?.rgb;
                 let boundary = (col > 0 && cells[col - 1].1.owner != cell.owner) || above_owner != cell.owner;
-                Some(if borders && boundary { mix(rgb, (0, 0, 0), 0.5) } else { rgb })
+                Some(if borders && boundary { mix(rgb, (255, 255, 255), DENSE_EDGE_LIGHTEN) } else { rgb })
             };
             for col in 0..first.len() {
                 let x = inner.x + gutter + col as u16;
@@ -560,11 +550,16 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) {
             above = owners(second.as_ref().unwrap_or(&first));
         }
     }
+    painter.seen
 }
+
+/// How much lighter dense mode draws a cell on a mapping boundary.
+const DENSE_EDGE_LIGHTEN: f64 = 0.35;
 
 // ----- hex view ----------------------------------------------------------
 
-fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
+    let mut seen = Seen { hex: true, ..Seen::default() };
     let block = Block::bordered()
         .title(" memory · hjkl move · f follow pointer · Backspace back · g address · x close ")
         .border_style(faint());
@@ -572,7 +567,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(block, area);
     let rows = inner.height.saturating_sub(2) as u64;
     app.hex_set_rows(rows.max(1));
-    let Some(hex) = app.hex.clone() else { return };
+    let Some(hex) = app.hex.clone() else { return seen };
     let truecolor = app.truecolor;
     let memory = app.memory.as_deref();
     let buf = f.buffer_mut();
@@ -602,6 +597,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
                     // color it like its target and underline it.
                     let mut style = match app.view().vma_at(value) {
                         Some(t) if value != 0 => {
+                            *seen.hues.entry(Hue::Kind(t.kind)).or_default() += 1;
                             Style::new().fg(to_color(kind_rgb(t.kind), truecolor)).add_modifier(Modifier::UNDERLINED)
                         }
                         _ if value == 0 => faint(),
@@ -648,6 +644,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) {
         inner.width as usize,
         Style::new().fg(Color::Yellow),
     );
+    seen
 }
 
 // ----- inspector ---------------------------------------------------------
@@ -656,11 +653,12 @@ fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(value.into())])
 }
 
-fn draw_inspector(f: &mut Frame, area: Rect, app: &App) {
+fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let block = Block::bordered().title(" inspect ").border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let legend = legend_lines(app);
+    let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
+    let legend = legend_lines(app, seen, inner.width as usize, budget);
     let [top, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(legend.len() as u16 + 1)]).areas(inner);
 
@@ -906,68 +904,180 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     out
 }
 
-fn legend_lines(app: &App) -> Vec<Line<'static>> {
-    // Two entries per line keep the legend from crowding out the inspector.
-    let pairs = |entries: Vec<(Color, String)>| -> Vec<Line<'static>> {
-        entries
-            .chunks(2)
-            .map(|pair| {
-                let mut spans = Vec::new();
-                for (color, label) in pair {
-                    spans.push(Span::styled("██ ", Style::new().fg(*color)));
-                    spans.push(Span::styled(format!("{label:<15}"), dim()));
-                }
-                Line::from(spans)
-            })
-            .collect()
-    };
-    let mut lines = vec![Line::styled(format!("color by {} (c)", app.color_mode.label()), dim())];
-    match app.color_mode {
-        ColorMode::Kind => lines.extend(pairs(
-            VmaKind::ALL.iter().map(|k| (to_color(kind_rgb(*k), app.truecolor), k.label().to_string())).collect(),
-        )),
-        ColorMode::Perms => lines.extend(pairs(
-            perms_legend()
-                .into_iter()
-                .map(|(key, label)| (ColorMode::Perms.color(key, app.truecolor), label.to_string()))
-                .collect(),
-        )),
-        ColorMode::Object => lines.push(Line::styled("one color per backing file", dim())),
-        ColorMode::Site | ColorMode::Thread | ColorMode::Arena => {
-            let what = match app.color_mode {
-                ColorMode::Site => "one color per allocation site",
-                ColorMode::Thread => "one color per allocating thread",
-                _ => "one color per arena (brk heap orange)",
-            };
-            lines.push(Line::styled(what, dim()));
-            lines.extend(pairs(vec![
-                (to_color(BLOAT_RGB, app.truecolor), "free, in RAM".into()),
-                (to_color(UNKNOWN_RGB, app.truecolor), "╱ unknown".into()),
-            ]));
-            if app.solo.is_some() {
-                lines.push(Line::styled("solo: others dark (s ends it)", dim()));
-            }
+/// The neutral color the legend shows the residency steps in.
+const LEGEND_NEUTRAL: (u8, u8, u8) = (215, 215, 215);
+
+/// What a hue stands for, in words.
+fn hue_label(app: &App, hue: &Hue) -> String {
+    match hue {
+        Hue::Kind(k) => k.label().to_string(),
+        Hue::Perms(key) => perms_label(*key),
+        Hue::Anonymous => "anonymous memory".to_string(),
+        Hue::Object { name, .. } if name.starts_with('/') => name.rsplit('/').next().unwrap_or(name).to_string(),
+        Hue::Object { name, .. } => name.to_string(),
+        Hue::Page(p) => p.label().to_string(),
+        Hue::Site { name, .. } => short_name(name).to_string(),
+        Hue::Thread { tid, .. } => {
+            format!("{}{}", thread_label(app, *tid), if *tid == app.target.pid { " (main)" } else { "" })
         }
-        ColorMode::Diff => lines.extend(pairs(vec![
-            (to_color(GREW_RGB, app.truecolor), "grew".into()),
-            (to_color(SHRANK_RGB, app.truecolor), "shrank".into()),
-            (to_color(SAME_RGB, app.truecolor), "unchanged".into()),
-        ])),
-        ColorMode::Pages => lines.extend(pairs(
-            PageState::ALL.iter().map(|p| (to_color(p.rgb(), app.truecolor), p.label().to_string())).collect(),
-        )),
+        Hue::Arena { id, .. } => id.label(),
+        Hue::Bloat => "free but in RAM (bloat)".to_string(),
+        Hue::UnknownHeap => "heap from before tracing".to_string(),
+        Hue::NoBlock => "no live block".to_string(),
+        Hue::SoloOther => "other blocks (solo)".to_string(),
+        Hue::Grew => "grew".to_string(),
+        Hue::Shrank => "shrank".to_string(),
+        Hue::Same => "unchanged".to_string(),
     }
-    if app.grid.shading && app.color_mode != ColorMode::Pages {
-        lines.push(Line::styled("bright in RAM · dark not · blue swapped (o)", dim()));
+}
+
+/// The two characters that stand for a hue in the legend, drawn as the map
+/// draws it. Where brightness shows residency, the first is the color in
+/// RAM and the second the color not in RAM, so that a dark cell can be
+/// matched to its entry as easily as a bright one.
+fn swatch(hue: &Hue, shading: bool, truecolor: bool) -> Vec<Span<'static>> {
+    let base = hue.rgb();
+    let style = |rgb| Style::new().fg(to_color(rgb, truecolor));
+    match hue {
+        Hue::UnknownHeap => vec![Span::styled("╱╱", style(base))],
+        Hue::Page(PageState::Unknown) => vec![Span::styled("??", style(base))],
+        _ if shading && hue.shows_residency() => {
+            vec![Span::styled("█", style(base)), Span::styled("█", style(InRam::None.apply(base)))]
+        }
+        _ => vec![Span::styled("██", style(base))],
     }
-    if app.grid.borders {
-        lines.push(Line::styled("thin dark line: mapping boundary (b)", dim()));
+}
+
+/// The legend: what every color and glyph on screen means. It is built from
+/// what the frame drew, so it neither explains colors that are not there nor
+/// leaves out one that is. At most `budget` lines of `width` characters.
+fn legend_lines(app: &App, seen: &Seen, width: usize, budget: usize) -> Vec<Line<'static>> {
+    let truecolor = app.truecolor;
+    let shading = !seen.hex && residency_shown(app);
+    let dense = app.grid.dense && !seen.hex;
+    let title = if seen.hex {
+        "pointers: colored by the kind they point to".to_string()
+    } else {
+        match (&app.diff, app.color_mode) {
+            (Some(b), ColorMode::Diff) => format!("color: live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
+            _ => format!("color: {} (c)", app.color_mode.label()),
+        }
+    };
+    let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
+
+    // One entry per hue drawn: the many generated colors (files, sites,
+    // threads, arenas) one per line, by how much of the screen they cover;
+    // the fixed palettes in their own order, two per line when they fit.
+    let entry = |hue: &Hue, room: usize| {
+        let mut spans = swatch(hue, shading, truecolor);
+        spans.push(Span::styled(format!(" {}", clip(&hue_label(app, hue), room.saturating_sub(3))), dim()));
+        spans
+    };
+    let mut keyed: Vec<(&Hue, u64)> = seen.hues.iter().filter(|(h, _)| h.is_keyed()).map(|(h, n)| (h, *n)).collect();
+    keyed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut fixed: Vec<&Hue> = seen.hues.keys().filter(|h| !h.is_keyed()).collect();
+    fixed.sort();
+    // Each line with the number of hues it explains.
+    let mut entries: Vec<(Line<'static>, usize)> =
+        keyed.iter().map(|(h, _)| (Line::from(entry(h, width)), 1)).collect();
+    let half = width / 2;
+    if fixed.iter().all(|h| hue_label(app, h).chars().count() + 4 <= half) {
+        for pair in fixed.chunks(2) {
+            let mut spans = Vec::new();
+            for h in pair {
+                let mut e = entry(h, half);
+                let used: usize = e.iter().map(|s| s.width()).sum();
+                e.push(Span::raw(" ".repeat(half.saturating_sub(used))));
+                spans.extend(e);
+            }
+            entries.push((Line::from(spans), pair.len()));
+        }
+    } else {
+        entries.extend(fixed.iter().map(|h| (Line::from(entry(h, width)), 1)));
     }
-    lines.push(Line::styled("█ full ▓ ≥¾ ▒ ≥½ ░ part · none", dim()));
-    if app.view().threads().values().any(|t| t.sp.is_some()) {
-        lines.push(Line::styled("▸◂ where a thread's stack pointer is", dim()));
+
+    let mut footer: Vec<Line<'static>> = Vec::new();
+    let note = |text: &str| Line::styled(clip(text, width), dim());
+    if seen.hex {
+        footer.push(note("underlined: points into a mapping (f follows)"));
+    } else if app.color_mode != ColorMode::Pages {
+        if shading {
+            let mut spans = vec![Span::styled("in RAM ", dim())];
+            for step in InRam::STEPS {
+                spans.push(Span::styled("██", Style::new().fg(to_color(step.apply(LEGEND_NEUTRAL), truecolor))));
+                spans.push(Span::styled(format!(" {} ", step.label()), dim()));
+            }
+            spans.push(Span::styled("(o)", dim()));
+            footer.push(Line::from(spans));
+        } else if !app.grid.shading {
+            footer.push(note("in RAM: not shown (o shows it)"));
+        } else {
+            footer.push(note("in RAM: not known, no page scanned yet"));
+        }
     }
+    if !seen.hex && !dense {
+        footer.push(note("mapped █ all ▓ ¾ ▒ ½ ░ less · none"));
+        if seen.heap_glyphs {
+            footer.push(note("  in heaps: share in live blocks"));
+        }
+        if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {
+            footer.push(note("╱╱ heap from before tracing"));
+        }
+        if seen.unscanned {
+            footer.push(note("?? pages not scanned yet"));
+        }
+    }
+    if dense {
+        footer.push(note("dense: color only, no glyphs (D)"));
+        if seen.steps.contains(&InRam::Unscanned) {
+            footer.push(note("dark also: pages not scanned yet"));
+        }
+    }
+    if app.grid.borders && !seen.hex {
+        footer.push(note(if dense { "lighter: mapping boundary (b)" } else { "thin dark line: mapping boundary (b)" }));
+    }
+    if seen.stack_pointers {
+        footer.push(note("▸◂ where a thread's stack pointer is"));
+    }
+    if seen.watched {
+        footer.push(note("<> the watched cell (w)"));
+    }
+    if let Some(solo) = &app.solo {
+        let who = match solo {
+            Solo::Site(name) => short_name(name).to_string(),
+            Solo::Thread(tid) => format!("thread {tid}"),
+        };
+        footer.push(note(&format!("solo: {who} (s ends it)")));
+    }
+
+    // Too long: keep at least a few entries, dropping the last notes first,
+    // then shorten the list of entries.
+    let min_entries = entries.len().min(3);
+    while header.len() + min_entries + footer.len() > budget && !footer.is_empty() {
+        footer.pop();
+    }
+    let room = budget.saturating_sub(header.len() + footer.len());
+    let mut lines = header;
+    if entries.len() > room {
+        let shown = room.saturating_sub(1);
+        let hidden: usize = entries[shown..].iter().map(|(_, n)| n).sum();
+        lines.extend(entries.into_iter().take(shown).map(|(l, _)| l));
+        lines.push(note(&format!("… and {hidden} more colors on screen")));
+    } else {
+        lines.extend(entries.into_iter().map(|(l, _)| l));
+    }
+    lines.extend(footer);
     lines
+}
+
+/// `text` cut to `width` characters, with an ellipsis if it was longer.
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 // ----- tables ------------------------------------------------------------
@@ -1398,7 +1508,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("[  ]", "previous / next mapping"),
         key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
         key("c", "color by kind / permissions / object / page state / site / thread / arena"),
-        key("o", "residency shading on/off (dark = not in RAM, blue = swapped)"),
+        key("o", "residency shading on/off: bright = all in RAM, darker = some, darkest = none"),
         key("b", "contours between mappings on/off"),
         key("D", "dense mode: half blocks, four times as many cells"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
@@ -1407,7 +1517,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
-        key("d", "take a baseline and color what grew (green) or shrank (red) since; d again ends it"),
+        key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),
         Line::raw(""),
@@ -1438,14 +1548,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
         key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
         key("Enter (Mappings)", "show the selected mapping on the map"),
         Line::raw(""),
-        section("Reading the map"),
+        section("Reading the map (the legend under the inspector lists every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
-        Line::raw("  column × cell size. Glyphs show how much of a cell is mapped (█ full … · none)."),
-        Line::raw("  Long unmapped stretches fold into one ┄ line; short ones stay as empty rows."),
-        Line::raw("  Brightness shows how much of a cell is in RAM; only resident pages are read in the hex"),
-        Line::raw("  view, because reading any other page would make the kernel fault it in."),
-        Line::raw("  In heaps, while allocations are traced, glyphs show how much is in live blocks instead,"),
-        Line::raw("  and ╱╱ marks heap that existed before tracing started and whose contents are unknown."),
+        Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line."),
+        Line::raw("  Color says what the memory is, by the mode c selects. Brightness says how much of a"),
+        Line::raw("  cell is in RAM, in three steps: all of it, some, none (swapped-out pages and the zero"),
+        Line::raw("  page count as not in RAM; the page-state mode tells them apart). ?? marks pages not"),
+        Line::raw("  scanned yet. Each legend entry shows its color in RAM and, beside it, not in RAM."),
+        Line::raw("  Glyphs show how much of a cell is mapped (█ all … · none); in the allocator's memory,"),
+        Line::raw("  while allocations are traced, how much is in live blocks, and ╱╱ marks allocator"),
+        Line::raw("  memory from before tracing started, whose contents are unknown."),
+        Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
+        Line::raw("  gray is memory without a live block. Red is always the cursor."),
+        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in."),
     ]);
     f.render_widget(Paragraph::new(text).block(table_block(" help ".into())), area);
 }
