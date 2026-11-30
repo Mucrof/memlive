@@ -3,14 +3,16 @@
 //! A cell shows three things at once, each through its own channel, so that
 //! none of them can be mistaken for another:
 //!
-//! - **Hue**: what the memory is, as the color mode (`c`) sees it. Every
+//! - **Color**: what the memory is, as the color mode (`c`) sees it. Every
 //!   color drawn stands for one [`Hue`], and the legend lists the hues on
 //!   screen with their meaning.
-//! - **Brightness**: how much of the cell is in RAM ([`InRam`]), in three
-//!   steps: all of it, some of it, none of it. The darkest step keeps the
-//!   hue recognizable, so a dark cell still says what it is. The page-state
-//!   mode shows residency as hues instead, and the grays of the heap modes
-//!   (memory without a live block) do not change.
+//! - **Shade**: how much of the cell is in RAM ([`InRam`]), in three steps
+//!   of the same color: all of it, some of it, none of it. The steps are
+//!   darker versions of the color in OKLCH, a color space whose lightness
+//!   matches what the eye sees, with the color's hue and saturation kept: a
+//!   blue cell not in RAM is navy, not gray. The page-state mode shows
+//!   residency as colors instead, and the grays of the heap modes (memory
+//!   without a live block) have no shades. `o` turns shading off.
 //! - **Glyph**: how much of the cell is mapped, or in the allocator's memory
 //!   while allocations are traced, how much of it is in live blocks.
 //!
@@ -18,8 +20,7 @@
 //! are spread over many keys (files, sites, threads, arenas) avoid both.
 //! Those are handed out in the order the keys are first drawn
 //! ([`KeyedHues`]), as far apart as the remaining hues allow, at one
-//! lightness in OKLCH, a color space where equal lightness looks equally
-//! bright: a darker cell then reads as "less in RAM", never as another key.
+//! lightness in OKLCH, so that no key looks like a darker shade of another.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -257,14 +258,16 @@ impl InRam {
         }
     }
 
-    /// Share of full brightness. The darkest step is chosen so that hues
-    /// stay recognizable: at a quarter, as earlier versions drew memory not
-    /// in RAM, most of them ended up as the same near-black.
-    pub fn brightness(self) -> f64 {
+    /// Share of the color's own OKLCH lightness at this step. Scaling the
+    /// red, green and blue values instead, as earlier versions did, also
+    /// drains the color out of it: their darkest step turned most colors
+    /// into similar dark grays, and the 256-color palette rounded several of
+    /// them to the very same gray.
+    pub fn lightness(self) -> f64 {
         match self {
             InRam::All => 1.0,
-            InRam::Some => 0.66,
-            InRam::None | InRam::Unscanned => 0.40,
+            InRam::Some => 0.80,
+            InRam::None | InRam::Unscanned => 0.60,
         }
     }
 
@@ -277,9 +280,70 @@ impl InRam {
         }
     }
 
-    /// `rgb` at this step's brightness.
+    /// The shade of `rgb` at this step: the same hue, darker. Computing it
+    /// costs about a microsecond; the map goes through [`Shades`] instead.
     pub fn apply(self, rgb: (u8, u8, u8)) -> (u8, u8, u8) {
-        mix(rgb, (0, 0, 0), 1.0 - self.brightness())
+        if self == InRam::All { rgb } else { darken(rgb, self.lightness()) }
+    }
+
+    /// Index of the step in [`InRam::STEPS`] (not scanned counts as none).
+    fn index(self) -> usize {
+        match self {
+            InRam::All => 0,
+            InRam::Some => 1,
+            InRam::None | InRam::Unscanned => 2,
+        }
+    }
+}
+
+/// The three shades of a color: for all, some and no pages in RAM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadeSet {
+    pub rgb: [(u8, u8, u8); 3],
+    /// What the terminal is sent ([`shade_colors`]).
+    pub color: [Color; 3],
+}
+
+impl ShadeSet {
+    pub fn new(rgb: (u8, u8, u8), truecolor: bool) -> ShadeSet {
+        ShadeSet { rgb: InRam::STEPS.map(|s| s.apply(rgb)), color: shade_colors(rgb, truecolor) }
+    }
+
+    pub fn rgb(&self, step: InRam) -> (u8, u8, u8) {
+        self.rgb[step.index()]
+    }
+
+    pub fn color(&self, step: InRam) -> Color {
+        self.color[step.index()]
+    }
+}
+
+/// The shades of colors, computed once per color and frame: the map needs
+/// one for every cell (computing one takes about a microsecond), and
+/// consecutive cells nearly always share their color.
+#[derive(Debug)]
+pub struct Shades {
+    truecolor: bool,
+    last: Option<((u8, u8, u8), ShadeSet)>,
+    known: HashMap<(u8, u8, u8), ShadeSet>,
+}
+
+impl Shades {
+    pub fn new(truecolor: bool) -> Shades {
+        Shades { truecolor, last: None, known: HashMap::new() }
+    }
+
+    /// The shades of `rgb`.
+    pub fn of(&mut self, rgb: (u8, u8, u8)) -> ShadeSet {
+        if let Some((key, shades)) = self.last
+            && key == rgb
+        {
+            return shades;
+        }
+        let truecolor = self.truecolor;
+        let shades = *self.known.entry(rgb).or_insert_with(|| ShadeSet::new(rgb, truecolor));
+        self.last = Some((rgb, shades));
+        shades
     }
 }
 
@@ -432,6 +496,33 @@ pub fn slot_rgb(slot: u32) -> (u8, u8, u8) {
     oklch_to_rgb(0.75, 0.14, FIRST_HUE + turn * HUES)
 }
 
+/// OKLab of an sRGB color: lightness from 0 to 1 and two axes of color
+/// (green to red, blue to yellow), in which distances match how different
+/// two colors look.
+fn rgb_to_oklab((r, g, b): (u8, u8, u8)) -> [f64; 3] {
+    let linear = |c: u8| {
+        let c = c as f64 / 255.0;
+        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(r), linear(g), linear(b));
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
+}
+
+/// `rgb` with its OKLCH lightness scaled by `factor`, keeping its hue and
+/// its chroma (the strength of its color), the chroma reduced only as far
+/// as sRGB requires at the lower lightness.
+pub fn darken(rgb: (u8, u8, u8), factor: f64) -> (u8, u8, u8) {
+    let [l, a, b] = rgb_to_oklab(rgb);
+    oklch_to_rgb(l * factor, a.hypot(b), b.atan2(a).to_degrees())
+}
+
 /// sRGB of an OKLCH color (lightness 0–1, chroma, hue in degrees), with
 /// the chroma reduced as far as needed to fit in sRGB.
 fn oklch_to_rgb(l: f64, c: f64, hue: f64) -> (u8, u8, u8) {
@@ -469,23 +560,91 @@ pub fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
 }
 
-/// Uses 24-bit color when the terminal supports it, otherwise the nearest
-/// entry of the standard 256-color palette's 6×6×6 cube.
-pub fn to_color((r, g, b): (u8, u8, u8), truecolor: bool) -> Color {
+/// Uses 24-bit color when the terminal supports it, otherwise the entry of
+/// the standard 256-color palette that looks closest ([`nearest_indexed`]).
+pub fn to_color(rgb: (u8, u8, u8), truecolor: bool) -> Color {
     if truecolor {
-        return Color::Rgb(r, g, b);
+        return Color::Rgb(rgb.0, rgb.1, rgb.2);
     }
-    let level = |v: u8| -> u8 {
-        // Cube levels are 0, 95, 135, 175, 215, 255.
-        if v < 48 {
-            0
-        } else if v < 115 {
-            1
-        } else {
-            ((v as u16 - 35) / 40) as u8
+    thread_local! {
+        static INDEXED: std::cell::RefCell<HashMap<(u8, u8, u8), u8>> = Default::default();
+    }
+    Color::Indexed(INDEXED.with(|known| *known.borrow_mut().entry(rgb).or_insert_with(|| nearest_indexed(rgb))))
+}
+
+/// The terminal colors of the shades of `rgb` for all, some and no pages
+/// in RAM. Without 24-bit color, three entries of the 256-color palette,
+/// each darker than the one before: the palette's few dark colors would
+/// otherwise round two shades of some colors to the same entry.
+pub fn shade_colors(rgb: (u8, u8, u8), truecolor: bool) -> [Color; 3] {
+    let shades = InRam::STEPS.map(|s| s.apply(rgb));
+    if truecolor {
+        return shades.map(|(r, g, b)| Color::Rgb(r, g, b));
+    }
+    let mut below = f64::INFINITY;
+    shades.map(|shade| {
+        let i = nearest_entry(shade, below).unwrap_or_else(|| nearest_indexed(shade));
+        below = indexed_oklab()[i as usize - 16][0] - 0.005;
+        Color::Indexed(i)
+    })
+}
+
+/// The OKLab colors of the 256-color palette's entries 16 to 255: its
+/// 6×6×6 color cube and its 24 grays. The first 16 entries are left out:
+/// terminals theme them.
+fn indexed_oklab() -> &'static [[f64; 3]; 240] {
+    static TABLE: std::sync::OnceLock<[[f64; 3]; 240]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+        std::array::from_fn(|k| {
+            let i = k as u8 + 16;
+            let rgb = if i >= 232 {
+                let g = 8 + 10 * (i - 232);
+                (g, g, g)
+            } else {
+                let c = i - 16;
+                (level(c / 36), level(c / 6 % 6), level(c % 6))
+            };
+            rgb_to_oklab(rgb)
+        })
+    })
+}
+
+/// The 256-color palette's entry that looks closest to `rgb`
+/// ([`nearest_entry`]).
+pub fn nearest_indexed(rgb: (u8, u8, u8)) -> u8 {
+    nearest_entry(rgb, f64::INFINITY).unwrap_or(16)
+}
+
+/// Among the 256-color palette's entries darker than OKLab lightness
+/// `below`, the one nearest to `rgb` in OKLab, with a penalty for every
+/// degree of hue lost. The cube has few dark colors, and plain distance
+/// rounds most dark shades to its one dark gray: the penalty keeps a dark
+/// shade of a color the same color, the way the map's shades are meant.
+fn nearest_entry(rgb: (u8, u8, u8), below: f64) -> Option<u8> {
+    let [l, a, b] = rgb_to_oklab(rgb);
+    let chroma = a.hypot(b);
+    let mut best: Option<(f64, u8)> = None;
+    for (k, &[pl, pa, pb]) in indexed_oklab().iter().enumerate() {
+        if pl >= below {
+            continue;
         }
-    };
-    Color::Indexed(16 + 36 * level(r) + 6 * level(g) + level(b))
+        let mut d = (l - pl).powi(2) + (a - pa).powi(2) + (b - pb).powi(2);
+        if chroma > 0.03 {
+            // An entry without color loses the hue entirely.
+            let turn = if pa.hypot(pb) > 0.02 {
+                let diff = (b.atan2(a) - pb.atan2(pa)).abs();
+                diff.min(std::f64::consts::TAU - diff)
+            } else {
+                std::f64::consts::FRAC_PI_2
+            };
+            d += (chroma * turn).powi(2);
+        }
+        if best.is_none_or(|(top, _)| d < top) {
+            best = Some((d, k as u8 + 16));
+        }
+    }
+    best.map(|(_, i)| i)
 }
 
 /// Whether the terminal advertises 24-bit color, by the `COLORTERM`
@@ -535,13 +694,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn indexed_fallback_hits_cube_corners() {
-        assert_eq!(to_color((0, 0, 0), false), Color::Indexed(16));
-        assert_eq!(to_color((255, 255, 255), false), Color::Indexed(231));
-        assert_eq!(to_color((255, 0, 0), false), Color::Indexed(196));
-    }
-
-    #[test]
     fn residency_comes_in_three_steps() {
         let full = PageCounts { known: 4, present: 4, ..Default::default() };
         let half = PageCounts { known: 4, present: 2, ..Default::default() };
@@ -558,7 +710,74 @@ mod tests {
         assert_eq!(InRam::of(&partly_scanned, 4), InRam::Some, "in RAM as far as scanned");
         let base = (200, 100, 50);
         assert_eq!(InRam::All.apply(base), base);
-        assert_eq!(InRam::None.apply(base), (80, 40, 20));
+        let mut shades = Shades::new(true);
+        let set = shades.of(base);
+        assert_eq!(set.rgb, [base, InRam::Some.apply(base), InRam::None.apply(base)]);
+        assert_eq!(set.rgb(InRam::Unscanned), InRam::None.apply(base));
+        let (r, g, b) = set.rgb(InRam::Some);
+        assert_eq!(set.color(InRam::Some), Color::Rgb(r, g, b));
+        assert_eq!(shades.of(base), set, "cached");
+    }
+
+    /// Every color of the fixed palettes and the first keys, the way the
+    /// map draws it.
+    fn drawn_colors() -> Vec<(u8, u8, u8)> {
+        let mut colors: Vec<_> = VmaKind::ALL.iter().map(|k| kind_rgb(*k)).collect();
+        colors.extend((0..16).map(perms_rgb));
+        colors.extend((0..12).map(slot_rgb));
+        colors.extend([Hue::Bloat, Hue::Grew, Hue::Shrank, Hue::Same].iter().map(Hue::rgb));
+        colors
+    }
+
+    #[test]
+    fn shades_are_darker_versions_of_the_same_color() {
+        for rgb in drawn_colors() {
+            let [l, a, b] = rgb_to_oklab(rgb);
+            let mut last_l = l;
+            for step in [InRam::Some, InRam::None] {
+                let [sl, sa, sb] = rgb_to_oklab(step.apply(rgb));
+                assert!((sl - l * step.lightness()).abs() < 0.01, "{rgb:?} {step:?}: lightness {sl} of {l}");
+                assert!(sl < last_l, "{rgb:?}: each step is darker");
+                last_l = sl;
+                if a.hypot(b) > 0.05 {
+                    let turn = (b.atan2(a) - sb.atan2(sa)).abs().to_degrees();
+                    assert!(turn.min(360.0 - turn) < 6.0, "{rgb:?} {step:?} changed hue by {turn}°");
+                    // Saturation lost only where sRGB has no room for it.
+                    assert!(sa.hypot(sb) > a.hypot(b) * 0.5, "{rgb:?} {step:?} turned gray");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_256_color_fallback_keeps_shades_colored_and_apart() {
+        let gray = |i: u8| {
+            let c = i.wrapping_sub(16);
+            i >= 232 || (c / 36 == c / 6 % 6 && c / 6 % 6 == c % 6)
+        };
+        assert_eq!(to_color((0, 0, 0), false), Color::Indexed(16));
+        assert_eq!(to_color((255, 255, 255), false), Color::Indexed(231));
+        assert_eq!(to_color((255, 0, 0), false), Color::Indexed(196));
+        for rgb in drawn_colors() {
+            let steps = shade_colors(rgb, false).map(|c| match c {
+                Color::Indexed(i) => i,
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(steps[0], nearest_indexed(rgb), "the color itself is the nearest entry");
+            let [_, a, b] = rgb_to_oklab(rgb);
+            if a.hypot(b) > 0.05 {
+                assert!(!steps.iter().any(|i| gray(*i)), "{rgb:?}: a shade became gray: {steps:?}");
+            }
+            assert!(steps[0] != steps[1] && steps[1] != steps[2], "{rgb:?}: shades merged: {steps:?}");
+        }
+    }
+
+    #[test]
+    fn parent_process_from_stat() {
+        assert_eq!(parent_of("4242 (bash) S 4100 4242 4100 34816"), Some(4100));
+        assert_eq!(parent_of("77 (we (ird) name) R 1 77 77 0"), Some(1));
+        assert_eq!(parent_of("garbage"), None);
+        assert!(parent_of(&std::fs::read_to_string("/proc/self/stat").unwrap()).is_some());
     }
 
     #[test]
@@ -632,13 +851,5 @@ mod tests {
         assert_eq!(colors.len(), 16);
         assert_eq!(perms_label(perms_key(Perms::parse("r-xp").unwrap())), "r-xp read/exec");
         assert_eq!(perms_label(perms_key(Perms::parse("rw-s").unwrap())), "rw-s read/write, shared");
-    }
-
-    #[test]
-    fn parent_process_from_stat() {
-        assert_eq!(parent_of("4242 (bash) S 4100 4242 4100 34816"), Some(4100));
-        assert_eq!(parent_of("77 (we (ird) name) R 1 77 77 0"), Some(1));
-        assert_eq!(parent_of("garbage"), None);
-        assert!(parent_of(&std::fs::read_to_string("/proc/self/stat").unwrap()).is_some());
     }
 }

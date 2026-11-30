@@ -17,7 +17,7 @@ use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
 use crate::paint::{Painter, Seen, residency_shown};
-use crate::palette::{ColorMode, Hue, InRam, PageState, kind_rgb, mix, perms_label, to_color};
+use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, mix, perms_label, to_color};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -470,7 +470,7 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     put(buf, x + 1, sy, "·", faint());
                     continue;
                 };
-                let color = to_color(look.rgb, truecolor);
+                let color = look.color;
                 if sp_cells.contains(addr) {
                     painter.seen.stack_pointers = true;
                     let style = Style::new().fg(Color::White).bg(color).bold();
@@ -520,28 +520,31 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 Some(GridLine::Row { base, sub }) => Some(line_cells(&painter, app, &mut cache, geom, base, sub)),
                 _ => None,
             });
-            // In dense mode a cell is only a color: brightness is residency
+            // In dense mode a cell is only a color: its shade is residency
             // as everywhere, and since a character has no room for a
             // contour, cells on a mapping boundary are drawn lighter
             // (darker would read as "not in RAM").
-            let mut dense_rgb = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
+            let mut dense_color = |cells: &[(u64, CellSummary)], col: usize, above_owner: Option<u64>| {
                 let (addr, cell) = &cells[col];
                 let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
-                    return Some(CURSOR_RGB);
+                    return Some(to_color(CURSOR_RGB, truecolor));
                 }
-                let rgb = look?.rgb;
+                let look = look?;
                 let boundary = (col > 0 && cells[col - 1].1.owner != cell.owner) || above_owner != cell.owner;
-                Some(if borders && boundary { mix(rgb, (255, 255, 255), DENSE_EDGE_LIGHTEN) } else { rgb })
+                Some(if borders && boundary {
+                    to_color(mix(look.rgb, (255, 255, 255), DENSE_EDGE_LIGHTEN), truecolor)
+                } else {
+                    look.color
+                })
             };
             for col in 0..first.len() {
                 let x = inner.x + gutter + col as u16;
                 if x >= inner.right() {
                     break;
                 }
-                let upper = dense_rgb(&first, col, above[col]).map(|c| to_color(c, truecolor));
-                let lower =
-                    second.as_ref().and_then(|s| dense_rgb(s, col, first[col].1.owner)).map(|c| to_color(c, truecolor));
+                let upper = dense_color(&first, col, above[col]);
+                let lower = second.as_ref().and_then(|s| dense_color(s, col, first[col].1.owner));
                 // An empty half shows the terminal's background. The
                 // foreground's default is the text color instead, so an
                 // empty upper half above a mapped lower one is drawn with
@@ -942,15 +945,15 @@ fn hue_label(app: &App, hue: &Hue) -> String {
 /// RAM and the second the color not in RAM, so that a dark cell can be
 /// matched to its entry as easily as a bright one.
 fn swatch(hue: &Hue, shading: bool, truecolor: bool) -> Vec<Span<'static>> {
-    let base = hue.rgb();
-    let style = |rgb| Style::new().fg(to_color(rgb, truecolor));
+    let shades = ShadeSet::new(hue.rgb(), truecolor);
+    let style = |step| Style::new().fg(shades.color(step));
     match hue {
-        Hue::UnknownHeap => vec![Span::styled("╱╱", style(base))],
-        Hue::Page(PageState::Unknown) => vec![Span::styled("??", style(base))],
+        Hue::UnknownHeap => vec![Span::styled("╱╱", style(InRam::All))],
+        Hue::Page(PageState::Unknown) => vec![Span::styled("??", style(InRam::All))],
         _ if shading && hue.shows_residency() => {
-            vec![Span::styled("█", style(base)), Span::styled("█", style(InRam::None.apply(base)))]
+            vec![Span::styled("█", style(InRam::All)), Span::styled("█", style(InRam::None))]
         }
-        _ => vec![Span::styled("██", style(base))],
+        _ => vec![Span::styled("██", style(InRam::All))],
     }
 }
 

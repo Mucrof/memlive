@@ -9,10 +9,11 @@ use mv_core::arena::ArenaId;
 use mv_core::cells::CellSummary;
 use mv_core::heap::StackId;
 use mv_core::{Model, Vma};
+use ratatui::style::Color;
 
 use crate::app::App;
 use crate::heapview::{Solo, site_name};
-use crate::palette::{ColorMode, Family, Hue, InRam, PageState, kind_from_key, object_key};
+use crate::palette::{ColorMode, Family, Hue, InRam, PageState, Shades, kind_from_key, object_key};
 
 /// The color of one cell.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,9 +21,12 @@ pub struct Look {
     pub hue: Hue,
     /// The hue's own color.
     pub base: (u8, u8, u8),
-    /// The color to draw: `base` at the brightness of the cell's residency.
+    /// The color to draw: the shade of `base` for the cell's residency.
     pub rgb: (u8, u8, u8),
-    /// The cell's residency, when brightness shows it.
+    /// `rgb` as the terminal is sent it: 24-bit, or an entry of the
+    /// 256-color palette chosen to keep the three shades apart.
+    pub color: Color,
+    /// The cell's residency, when shades show it.
     pub in_ram: Option<InRam>,
 }
 
@@ -61,12 +65,13 @@ pub struct Seen {
 pub struct Painter<'a> {
     app: &'a App,
     view: &'a Model,
-    /// Whether brightness shows residency: the user wants it (`o`) and pages
+    /// Whether shades show residency: the user wants it (`o`) and pages
     /// have been scanned at all. Without any scan (residency is not
     /// available, or the first scan has not arrived) every cell would be
-    /// "not scanned"; it is better then to show the hues at full brightness
-    /// and say so in the legend.
+    /// "not scanned"; it is better then to show the colors as they are and
+    /// say so in the legend.
     shading: bool,
+    shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
     objects: RefCell<HashMap<u64, Arc<str>>>,
     sites: HashMap<StackId, Arc<str>>,
@@ -81,6 +86,7 @@ impl<'a> Painter<'a> {
             app,
             view,
             shading: residency_shown(app),
+            shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
             sites: HashMap::new(),
             arenas: HashMap::new(),
@@ -116,12 +122,13 @@ impl<'a> Painter<'a> {
         };
         let base = hue.rgb();
         let in_ram = (self.shading && hue.shows_residency()).then(|| InRam::of(&cell.pages, mapped_pages));
-        let rgb = in_ram.map_or(base, |r| r.apply(base));
+        let shades = self.shades.of(base);
+        let step = in_ram.unwrap_or(InRam::All);
         if let Some(step) = in_ram {
             self.seen.steps.insert(step);
         }
         *self.seen.hues.entry(hue.clone()).or_default() += 1;
-        Some(Look { hue, base, rgb, in_ram })
+        Some(Look { hue, base, rgb: shades.rgb(step), color: shades.color(step), in_ram })
     }
 
     /// In the heap modes: what the blocks of the cell are, or why it has
@@ -200,7 +207,7 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// Whether brightness shows residency in the current view.
+/// Whether shades show residency in the current view.
 pub fn residency_shown(app: &App) -> bool {
     app.grid.shading && app.color_mode != ColorMode::Pages && !app.view().residency().is_empty()
 }
@@ -215,6 +222,7 @@ mod tests {
 
     fn app() -> App {
         let mut app = App::new(TargetSummary::default());
+        app.truecolor = true;
         let perms = Perms::parse("rw-p").unwrap();
         let vma = Vma {
             start: 0x10000,
@@ -242,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn brightness_follows_residency_in_three_steps() {
+    fn shade_follows_residency_in_three_steps() {
         let mut app = app();
         let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: PageFlags(PageFlags::PRESENT) }];
         app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x20000, runs }));
@@ -252,13 +260,15 @@ mod tests {
         let none = p.look(0x10000, &cell(0)).unwrap();
         assert_eq!(all.rgb, all.base);
         assert_eq!((some.in_ram, none.in_ram), (Some(InRam::Some), Some(InRam::None)));
-        assert!(none.rgb.0 < some.rgb.0 && some.rgb.0 < all.rgb.0);
+        assert_eq!((some.rgb, none.rgb), (InRam::Some.apply(all.base), InRam::None.apply(all.base)));
+        let (r, g, b) = none.rgb;
+        assert_eq!(none.color, Color::Rgb(r, g, b));
         assert_eq!(p.seen.hues.get(&Hue::Kind(mv_core::VmaKind::Data)), Some(&3));
         assert_eq!(p.seen.steps.len(), 3);
     }
 
     #[test]
-    fn without_any_scan_hues_are_not_darkened() {
+    fn without_any_scan_colors_are_not_shaded() {
         let app = app();
         let mut p = Painter::new(&app);
         let look = p.look(0x10000, &cell(0)).unwrap();
