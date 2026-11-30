@@ -296,6 +296,11 @@ impl<'a> Painter<'a> {
                 return Hue::SoloOther;
             }
         }
+        // Found by a heap walk: no site and no thread to color by.
+        let untraced = matches!(h.top_stack, mv_core::heap::WALKED | mv_core::heap::TCACHE_STRUCT);
+        if untraced && matches!(app.color_mode, ColorMode::Site | ColorMode::Thread) {
+            return Hue::Untraced;
+        }
         match app.color_mode {
             ColorMode::Thread => Hue::Thread { tid: h.top_tid, slot: self.slot(Family::Thread, h.top_tid as u64) },
             ColorMode::Arena => {

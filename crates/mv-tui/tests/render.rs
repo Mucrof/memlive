@@ -181,3 +181,43 @@ fn dense_mode_leaves_empty_upper_halves_dark() {
         }
     }
 }
+
+/// After a heap walk: the blocks from before tracing are blocks of their own
+/// color, not unknown memory; the inspector says what the walk found, also
+/// where free memory is kept; the Stats tab reports the walk.
+#[test]
+fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
+    use mv_core::walk::{Chunk, ChunkState, HeapWalk};
+    let mut app = sample_app();
+    let heap = 0x5555_5557_0000u64;
+    let walk = HeapWalk {
+        regions: vec![(heap, 0x5555_5559_1000)],
+        chunks: vec![
+            Chunk { addr: heap, size: 0x2010, state: ChunkState::InUse },
+            Chunk { addr: heap + 0x2010, size: 0x90, state: ChunkState::Tcache { tid: 4242 } },
+            Chunk { addr: heap + 0x20a0, size: 0x1ef60, state: ChunkState::Top },
+        ],
+        stopped_ns: 1_500_000,
+        ..HeapWalk::default()
+    };
+    app.ingest(Message::Events(vec![
+        Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body: Body::HeapTraced { from_start: false } },
+        Event::new(3, Source::Walker, Body::HeapWalk(Arc::new(walk))),
+    ]));
+    app.color_mode = mv_tui::palette::ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(heap);
+    let screen = render(&mut app, 140, 40);
+    let heap_row = screen.lines().find(|l| l.contains("555555570000 ")).expect("the brk heap's row");
+    assert!(!heap_row.contains('╱'), "nothing in the brk heap is unknown any more: {heap_row}");
+    assert!(screen.contains("blocks from before tracing (heap walk)"), "the legend's entry for them");
+    assert!(screen.contains("found by the walk") && screen.contains("(allocated before tracing)"));
+    app.jump_to(heap + 0x2000);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("in the cache (tcache) of thread 4242"), "where the free chunk is kept");
+    app.tab = Tab::Stats;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("heap walk +") && screen.contains("1 block from before tracing found"));
+    assert!(screen.contains("main arena (brk heap) ") && !screen.contains("main arena (brk heap) *"), "complete");
+}

@@ -121,8 +121,10 @@ pub struct WalkSummary {
     pub ts_ns: u64,
     pub chunks: u64,
     pub in_use: u64,
-    /// Blocks the walk found that tracing had not seen: allocated before
-    /// tracing started.
+    /// Blocks of the program the walk found that tracing had not seen:
+    /// allocated before tracing started. (glibc's per-thread caches, which
+    /// glibc allocates for itself without going through malloc, are not
+    /// counted.)
     pub found: u64,
     /// Blocks the model held that the walk found free: their free was not
     /// seen (or was still in progress).

@@ -152,6 +152,10 @@ pub enum Hue {
     /// Heap modes: allocator memory from before tracing started, about
     /// which nothing is known yet. Drawn hatched.
     UnknownHeap,
+    /// Site and thread modes: blocks tracing did not see allocated, which a
+    /// heap walk found: allocated before tracing started (from an unknown
+    /// place, by an unknown thread), or glibc's own per-thread caches.
+    Untraced,
     /// Heap modes: memory without a live block. Not shaded.
     NoBlock,
     /// Solo: blocks of other sites or threads. Not shaded.
@@ -178,6 +182,9 @@ impl Hue {
             }
             Hue::Bloat => (225, 70, 225),
             Hue::UnknownHeap => (140, 140, 140),
+            // A muted tan: away from the hues sites and threads get (yellow
+            // through blue to violet), and from bloat and the cursor.
+            Hue::Untraced => (190, 150, 110),
             Hue::NoBlock => (48, 48, 54),
             Hue::SoloOther => (105, 105, 105),
             Hue::Grew => (80, 220, 90),

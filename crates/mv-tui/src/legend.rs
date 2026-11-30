@@ -118,6 +118,7 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         Hue::Arena { id, .. } => id.label(),
         Hue::Bloat => "free but in RAM (bloat)".to_string(),
         Hue::UnknownHeap => "heap from before tracing".to_string(),
+        Hue::Untraced => "blocks from before tracing (heap walk)".to_string(),
         Hue::NoBlock => "no live block".to_string(),
         Hue::SoloOther => "other blocks (solo)".to_string(),
         Hue::Grew => "grew".to_string(),

@@ -225,6 +225,13 @@ struct PollArgs {
     /// a live session.
     #[arg(long, conflicts_with = "record")]
     no_dvr: bool,
+    /// Do not walk the heap when attaching. A walk reads glibc's records of
+    /// the heap while the program's threads are stopped for a few
+    /// milliseconds, and finds the blocks allocated before tracing started,
+    /// which are unknown otherwise until they are freed. W walks the heap
+    /// on request in any case.
+    #[arg(long)]
+    no_heap_walk: bool,
 }
 
 impl PollArgs {
@@ -667,12 +674,27 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         }
     };
 
+    // The heap walker: it stops the program's threads with ptrace, which
+    // needs root or a program mviewer started. When attaching while
+    // allocations are traced, it walks once right away, so that the blocks
+    // from before tracing are known.
+    // SAFETY: geteuid has no preconditions.
+    let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some();
+    let walker = can_stop.then(|| {
+        let traced = tracer.as_ref().is_some_and(|t| t.allocator.is_ok()) && poll.alloc != Alloc::Off;
+        let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
+        mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
+    });
+    if let Some(w) = &walker {
+        app = app.with_heap_walker(w.requester());
+    }
     // The poller owns a launched child: it collects the exit status and
     // terminates the program when dropped.
     let poller = Poller::spawn(pid, cfg, child.0.take(), tx);
     let result = mv_tui::run(app, rx);
     // Stopping the collectors drops the last senders, which lets the
     // recorder write its index and footer.
+    drop(walker);
     drop(residency);
     drop(poller);
     // The program is gone now: the agent's rings are read one last time.

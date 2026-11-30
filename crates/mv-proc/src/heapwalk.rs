@@ -31,12 +31,16 @@
 //! known structures there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mv_core::memory::MemoryReader;
 use mv_core::vma::Vma;
 use mv_core::walk::{Chunk, ChunkState, HeapWalk, WalkedArena};
+use mv_core::{Body, Event, Message, Source};
 
 use crate::stop::{Stopped, StoppedThread};
 
@@ -115,6 +119,72 @@ pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, 
             Err(e) => return Err(e),
         }
     }
+}
+
+/// How often a walk starts again while a stopped thread holds an arena's
+/// lock, 2 ms apart, before the locked arenas are left out.
+const RETRIES: u32 = 50;
+
+/// Walks the heap of a process in a thread of its own: once at the start
+/// if asked to, and whenever a request comes through [`HeapWalker::requester`].
+/// Each result goes into `out` as a [`Body::HeapWalk`] event stamped with
+/// the moment the threads were stopped; a failure, with its reason, as a
+/// warning.
+pub struct HeapWalker {
+    requests: Option<SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl HeapWalker {
+    pub fn spawn(pid: u32, at_start: bool, out: SyncSender<Message>, clock: fn() -> u64) -> HeapWalker {
+        // One request waiting at most: asking again during a walk asks for
+        // one more, not for many.
+        let (tx, rx) = sync_channel::<()>(1);
+        if at_start {
+            let _ = tx.try_send(());
+        }
+        let thread = std::thread::Builder::new()
+            .name("mv-heapwalk".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let message = match walk_once(pid, clock) {
+                        Ok((ts, walk)) => {
+                            Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
+                        }
+                        Err(e) => Message::Warning(format!("the heap could not be walked: {e:#}")),
+                    };
+                    if out.send(message).is_err() {
+                        return;
+                    }
+                }
+            })
+            .expect("spawning the heap walker thread");
+        HeapWalker { requests: Some(tx), thread: Some(thread) }
+    }
+
+    /// Sending on this asks for a walk.
+    pub fn requester(&self) -> SyncSender<()> {
+        self.requests.clone().expect("present until dropped")
+    }
+}
+
+impl Drop for HeapWalker {
+    /// Waits for a walk under way; the thread ends once every requester is
+    /// gone.
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn walk_once(pid: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
+    let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
+        bail!("the process has exited");
+    };
+    check_glibc(pid, &maps)?;
+    walk_process(pid, RETRIES, clock)
 }
 
 /// Reads memory through a window, so that walking chunk headers one after

@@ -547,6 +547,13 @@ impl Heap {
         self.walked_free.range(..=addr).next_back().filter(|(_, (end, _))| addr < *end).map(|(&s, &(e, st))| (s, e, st))
     }
 
+    /// The free chunks of the latest walks that overlap `[start, end)` and
+    /// nothing was allocated in since: `(block start, end, state)`.
+    pub fn walked_free_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, ChunkState)> + '_ {
+        let before = self.walked_free.range(..start).next_back().filter(|(_, (e, _))| *e > start);
+        before.into_iter().chain(self.walked_free.range(start..end.max(start))).map(|(&s, &(e, st))| (s, e, st))
+    }
+
     fn forget_walked_free(&mut self, start: u64, end: u64) {
         if self.walked_free.is_empty() {
             return;
@@ -622,7 +629,7 @@ impl Heap {
             self.total.add_live(al.size);
             self.sites.entry(stack).or_default().add_live(al.size);
             self.threads.entry(tid).or_default().tally.add_live(al.size);
-            summary.found += 1;
+            summary.found += (stack == WALKED) as u64;
         }
         self.last_walk = Some(summary);
     }
@@ -730,7 +737,8 @@ mod tests {
         assert_eq!(h.walked_free_at(0x1090).map(|(s, _, st)| (s, st)), Some((0x1080, ChunkState::Tcache { tid: 3 })));
         assert_eq!(h.known_free().covered(0x1000, 0x2000), 0x40 + 0x30 + 0xbf0);
         let s = h.last_walk.unwrap();
-        assert_eq!((s.chunks, s.in_use, s.found, s.stale, s.tcache_chunks), (6, 3, 2, 0, 1));
+        // The cache structure is glibc's own, not a block of the program.
+        assert_eq!((s.chunks, s.in_use, s.found, s.stale, s.tcache_chunks), (6, 3, 1, 0, 1));
         // A block found by the walk is freed like any other, and the
         // tallies do not count it as an allocation seen.
         h.free(0x1010, None, 4, 30);

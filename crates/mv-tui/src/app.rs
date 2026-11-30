@@ -247,6 +247,10 @@ pub struct App {
     pub recording: Option<RecordingInfo>,
     /// Where marks set by the user go, so that they are recorded too.
     pub marks_tx: Option<SyncSender<Message>>,
+    /// Asks the heap walker for a walk, when this session has one.
+    pub walker: Option<SyncSender<()>>,
+    /// Time of the latest heap walk the status line announced.
+    walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
     pub timeline: Timeline,
@@ -296,6 +300,8 @@ impl App {
             player: None,
             recording: None,
             marks_tx: None,
+            walker: None,
+            walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
             watch: None,
@@ -341,6 +347,12 @@ impl App {
         self.player = Some(player);
         self.recording = Some(recording);
         self.marks_tx = Some(marks);
+        self
+    }
+
+    /// `W` asks `walker` for a walk of the heap.
+    pub fn with_heap_walker(mut self, walker: SyncSender<()>) -> App {
+        self.walker = Some(walker);
         self
     }
 
@@ -435,6 +447,49 @@ impl App {
                 self.set_status(format!("warning: {w}"));
                 self.last_warning = Some(w);
             }
+        }
+        self.announce_walk();
+    }
+
+    /// Says what the latest heap walk found, once.
+    fn announce_walk(&mut self) {
+        let Some(w) = self.live.heap().last_walk else { return };
+        if self.walk_announced == Some(w.ts_ns) {
+            return;
+        }
+        self.walk_announced = Some(w.ts_ns);
+        let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
+        let mut text = format!(
+            "heap walk: {} chunks, {} from before tracing found, {} chunks free in threads' caches; \
+             threads stopped {:.1} ms",
+            w.chunks,
+            blocks(w.found),
+            w.tcache_chunks,
+            w.stopped_ns as f64 / 1e6
+        );
+        if w.stale > 0 {
+            text.push_str(&format!("; {} that tracing thought live were free", blocks(w.stale)));
+        }
+        if w.skipped > 0 {
+            text.push_str(&format!("; {} parts not walked (see the Stats tab)", w.skipped));
+        }
+        self.set_status(text);
+    }
+
+    /// `W`: walks the heap now.
+    fn request_walk(&mut self) {
+        if self.replay {
+            self.set_status("a heap walk reads the running program: not possible in a replay");
+            return;
+        }
+        match &self.walker {
+            None => self.set_status(
+                "no heap walker in this session: it needs root, or a program started with `mviewer run`, and glibc",
+            ),
+            Some(tx) => match tx.try_send(()) {
+                Ok(()) => self.set_status("walking the heap (the program's threads stop for a moment)…"),
+                Err(_) => self.set_status("a heap walk is already under way"),
+            },
         }
     }
 
@@ -1136,6 +1191,7 @@ impl App {
             KeyCode::Char('m') => self.set_mark(),
             KeyCode::Char('\'') => self.jump_to_next_mark(),
             KeyCode::Char('w') => self.toggle_watch(),
+            KeyCode::Char('W') => self.request_walk(),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
                 self.color_mode = self.color_mode.next(traced);

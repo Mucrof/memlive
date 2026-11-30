@@ -2,9 +2,11 @@
 //! the grid's size and scroll position, through `App::prepare_grid`.
 
 use mv_core::cells::{CellSummary, summarize_row};
+use mv_core::heap::{TCACHE_STRUCT, WALKED};
 use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
+use mv_core::walk::ChunkState;
 use mv_core::{Body, Event};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -797,18 +799,54 @@ fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let now = app.view().last_ts_ns();
     let blocks: Vec<_> = heap.overlapping(start, end).collect();
     for (a, al) in blocks.iter().take(5) {
-        let age = now.saturating_sub(al.born_ns) as f64 / 1e9;
+        // A block a heap walk found has no age, thread or site of its own.
+        let (when, site) = match al.stack {
+            WALKED => (format!("found by the walk +{:.1}s", app.timeline.rel(al.born_ns)), site_name(heap, al.stack)),
+            TCACHE_STRUCT => (
+                format!("found by the walk +{:.1}s", app.timeline.rel(al.born_ns)),
+                format!("glibc's per-thread cache of thread {}", thread_label(app, al.tid)),
+            ),
+            _ => {
+                let age = now.saturating_sub(al.born_ns) as f64 / 1e9;
+                (format!("{age:.1}s t{}", al.tid), short_name(&site_name(heap, al.stack)).to_string())
+            }
+        };
         lines.push(Line::from(vec![
             Span::styled(format!("{a:#x} "), Style::new().fg(Color::White)),
             Span::raw(format!("{} ", format_size_short(al.size))),
-            Span::styled(format!("{age:.1}s t{}", al.tid), dim()),
+            Span::styled(when, dim()),
         ]));
-        lines.push(Line::styled(format!("  {}", short_name(&site_name(heap, al.stack))), dim()));
+        lines.push(Line::styled(format!("  {site}"), dim()));
     }
     if blocks.len() > 5 {
         lines.push(Line::styled(format!("… and {} more blocks", blocks.len() - 5), dim()));
     }
+    // Where glibc keeps the free memory here, as the latest walk found it.
+    let free: Vec<_> = heap.walked_free_in(start, end).collect();
+    for &(s, e, state) in free.iter().take(2) {
+        let at = heap.last_walk.map(|w| format!(", as the walk at +{:.1}s found it", app.timeline.rel(w.ts_ns)));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{s:#x} "), Style::new().fg(Color::White)),
+            Span::raw(format!("{} free", format_size_short(e - s))),
+            Span::styled(at.unwrap_or_default(), dim()),
+        ]));
+        lines.push(Line::styled(format!("  {}", free_chunk_place(app, state)), dim()));
+    }
+    if free.len() > 2 {
+        lines.push(Line::styled(format!("… and {} more free chunks", free.len() - 2), dim()));
+    }
     lines
+}
+
+/// Where a free chunk is kept, in words.
+fn free_chunk_place(app: &App, state: ChunkState) -> String {
+    match state {
+        ChunkState::Tcache { tid } if tid != 0 => format!("in the cache (tcache) of thread {}", thread_label(app, tid)),
+        ChunkState::Tcache { .. } => "in a thread's cache (tcache)".into(),
+        ChunkState::Binned => "in a bin of its arena".into(),
+        ChunkState::Top => "the top of its arena, where new chunks are cut".into(),
+        other => other.describe(),
+    }
 }
 
 pub(crate) fn thread_label(app: &App, tid: u32) -> String {
@@ -1167,7 +1205,7 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
 /// stays resident is bloat.
 fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let heap = app.view().heap();
-    let [table_area, notes] = Layout::vertical([Constraint::Min(5), Constraint::Length(7)]).areas(area);
+    let [table_area, notes] = Layout::vertical([Constraint::Min(5), Constraint::Length(8)]).areas(area);
     let rows = arena_rows(app.view());
     let size = |b: u64| format_size_short(b);
     let table_rows: Vec<Row> = rows
@@ -1210,7 +1248,26 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         heap.inferred_frees
     );
     f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
+    let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
+    let walk = match heap.last_walk {
+        Some(w) => format!(
+            " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
+             threads stopped {:.1} ms{}{} (W walks again)",
+            app.timeline.rel(w.ts_ns),
+            w.chunks,
+            blocks(w.found),
+            blocks(w.stale),
+            w.stopped_ns as f64 / 1e6,
+            if w.retries > 0 { format!(", {} retries", w.retries) } else { String::new() },
+            if w.skipped > 0 { format!(", {} parts not walked", w.skipped) } else { String::new() },
+        ),
+        None if heap.all_known() => {
+            " no heap walk: everything was traced from the start (W walks the heap anyway)".into()
+        }
+        None => " no heap walk yet: blocks from before tracing are unknown until freed (W walks the heap)".into(),
+    };
     let text = vec![
+        Line::styled(walk, Style::new().fg(Color::White)),
         Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
         Line::styled(" free: usable minus live · bloat: in RAM minus live, memory freed but still held", dim()),
         Line::styled(" largest free: the longest stretch without a live block · frag: share of free memory", dim()),
@@ -1382,6 +1439,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
+        key(
+            "W",
+            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept",
+        ),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),

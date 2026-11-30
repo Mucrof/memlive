@@ -21,6 +21,8 @@ pub enum Solo {
 pub fn site_name(heap: &Heap, stack: StackId) -> String {
     match heap.stack(stack) {
         None if stack == mv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None if stack == mv_core::heap::WALKED => "(allocated before tracing)".into(),
+        None if stack == mv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
         Some(st) if st.site().is_some() => st.site().unwrap_or_default().to_string(),
         Some(st) if !st.frames.is_empty() && st.names.is_empty() => format!("(stack #{stack}, naming…)"),
         _ => format!("(stack #{stack})"),
@@ -100,7 +102,8 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
             row.growth = Some(row.live_bytes as i64 - before.get(name).copied().unwrap_or(0) as i64);
         }
     }
-    let mut rows: Vec<SiteRow> = rows.into_values().filter(|r| r.allocs > 0).collect();
+    // Blocks found by a heap walk are live without an allocation seen.
+    let mut rows: Vec<SiteRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
     rows.sort_by(|a, b| {
         let key = |r: &SiteRow| match sort {
             SiteSort::Live => r.live_bytes as i64,
