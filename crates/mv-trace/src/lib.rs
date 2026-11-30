@@ -11,6 +11,7 @@
 //! keeps polling /proc instead.
 
 pub mod agent;
+pub mod bpf_stack;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
@@ -174,6 +175,12 @@ fn libc_of(pid: u32) -> Option<String> {
 }
 
 fn attach_allocator(ebpf: &mut Ebpf, pid: u32, object: Option<&str>) -> Result<String, String> {
+    // A uprobe program on a private stack can crash the kernel (see
+    // `bpf_stack`); the test of this crate keeps that from being built, and
+    // this keeps a build with another compiler from attaching one.
+    if let Some(why) = bpf_stack::private_stack_risk(OBJECT) {
+        return Err(why);
+    }
     let libc = match object {
         Some(path) => path.to_string(),
         None => libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
@@ -540,4 +547,37 @@ fn mv_core_clock() -> u64 {
     // SAFETY: `ts` is a valid, writable timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The uprobe programs run preemptible: on a private stack, which the
+    /// kernel gives programs with 64 bytes of stack or more, a second run
+    /// on the same CPU overwrites the first one's (see `bpf_stack`).
+    #[test]
+    fn uprobe_programs_stay_off_the_private_stack() {
+        if !built_in() {
+            return;
+        }
+        let programs = bpf_stack::program_stacks(OBJECT).expect("the eBPF object parses");
+        for p in &programs {
+            println!(
+                "{:<12} {:<26} {:>4} bytes{}",
+                p.section,
+                p.name,
+                p.depth,
+                if p.calls_subprograms { ", calls subprograms" } else { "" }
+            );
+        }
+        assert!(programs.iter().filter(|p| p.subprogram()).all(|p| !p.private_stack()), "subprograms are small");
+        let uprobes: Vec<_> = programs.iter().filter(|p| p.preemptible()).collect();
+        let expected = ALLOC_FUNCTIONS.len() + FREE_FUNCTIONS.len() + 1;
+        assert_eq!(uprobes.len(), expected, "every allocation probe and alloc_return");
+        assert_eq!(bpf_stack::private_stack_risk(OBJECT), None);
+        // The analysis does see large stacks: the tracepoint programs, which
+        // the kernel never runs twice at once on a CPU, have them.
+        assert!(programs.iter().any(|p| !p.preemptible() && p.private_stack()));
+    }
 }
