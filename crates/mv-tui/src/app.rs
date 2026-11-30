@@ -702,7 +702,7 @@ impl App {
             Message::Events(events) => {
                 for e in events {
                     self.timeline.observe(&e);
-                    self.live.apply(e.clone());
+                    self.live.apply_ref(&e);
                     // While following the present, a change to the watched
                     // cell is announced; playback of the past stops on it
                     // instead (see `tick`).

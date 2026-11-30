@@ -207,6 +207,14 @@ impl Model {
     /// In timestamp order these rules never change anything, so replaying a
     /// recording gives exactly the state that was shown live.
     pub fn apply(&mut self, event: Event) {
+        self.apply_ref(&event);
+    }
+
+    /// Applies one event, as [`Model::apply`], without taking it: only the
+    /// few kept in the event log are copied, so that the interface and the
+    /// recorder, which keep the event for other uses too, do not copy the
+    /// millions of allocations and frees a second.
+    pub fn apply_ref(&mut self, event: &Event) {
         let ts = event.ts_ns;
         self.last_ts_ns = self.last_ts_ns.max(ts);
         self.generation += 1;
@@ -435,7 +443,7 @@ impl Model {
             if self.log.len() == EVENT_LOG_CAPACITY {
                 self.log.pop_front();
             }
-            self.log.push_back(event);
+            self.log.push_back(event.clone());
         }
     }
 

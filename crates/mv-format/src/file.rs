@@ -558,13 +558,13 @@ impl Writer {
     pub fn push(&mut self, event: Event) -> Result<()> {
         let ts = event.ts_ns;
         if let Some(every) = self.cfg.snapshots_every {
-            self.model.apply(event);
+            self.model.apply_ref(&event);
             if self.last_keyframe.is_none_or(|(t, _)| ts.saturating_sub(t) >= every.as_nanos() as u64) {
                 self.write_keyframe(ts)?;
             }
             return Ok(());
         }
-        self.model.apply(event.clone());
+        self.model.apply_ref(&event);
         if self.pending.is_empty() {
             self.pending_since = Some(Instant::now());
         }
