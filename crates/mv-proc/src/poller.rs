@@ -23,6 +23,7 @@ use mv_core::{Body, Counters, Event, ExitInfo, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
 use crate::launch::terminate;
+use crate::residency::SharedMaps;
 use crate::target::{self, MapsRead};
 
 /// Largest fraction of one CPU core the poller may keep busy. After a tick
@@ -37,17 +38,23 @@ fn smooth(avg: f64, sample: f64) -> f64 {
     if avg == 0.0 { sample } else { avg * 0.8 + sample * 0.2 }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PollConfig {
     /// How often maps, threads and counters are sampled.
     pub interval: Duration,
     /// How often smaps is sampled; `None` disables it.
     pub smaps_interval: Option<Duration>,
+    /// Where to publish each new mapping list for the residency scanner.
+    pub publish_maps: Option<Arc<SharedMaps>>,
 }
 
 impl Default for PollConfig {
     fn default() -> Self {
-        PollConfig { interval: Duration::from_millis(100), smaps_interval: Some(Duration::from_secs(2)) }
+        PollConfig {
+            interval: Duration::from_millis(100),
+            smaps_interval: Some(Duration::from_secs(2)),
+            publish_maps: None,
+        }
     }
 }
 
@@ -201,6 +208,9 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     match target::read_maps(pid) {
         Ok(MapsRead::Live(vmas)) => {
             events.extend(diff_vmas(&st.vmas, &vmas).into_iter().map(ev));
+            if let Some(shared) = &cfg.publish_maps {
+                shared.publish(&vmas);
+            }
             st.vmas = vmas;
             st.warned = false;
         }

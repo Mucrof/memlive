@@ -31,7 +31,11 @@ fn poller_builds_the_model_and_reports_exit() {
     let child = sleeper();
     let pid = child.id();
     let (tx, rx) = mpsc::channel();
-    let cfg = PollConfig { interval: Duration::from_millis(20), smaps_interval: Some(Duration::from_millis(20)) };
+    let cfg = PollConfig {
+        interval: Duration::from_millis(20),
+        smaps_interval: Some(Duration::from_millis(20)),
+        ..Default::default()
+    };
     let poller = Poller::spawn(pid, cfg, Some(child), tx);
     let mut model = Model::default();
     let deadline = Instant::now() + Duration::from_secs(5);

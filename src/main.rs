@@ -82,6 +82,7 @@ impl PollArgs {
         Ok(PollConfig {
             interval: Duration::from_millis(1000 / self.hz as u64),
             smaps_interval: (!self.no_smaps).then(|| Duration::from_secs_f64(self.smaps_every)),
+            publish_maps: None,
         })
     }
 }

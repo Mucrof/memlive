@@ -7,7 +7,9 @@
 
 pub mod cells;
 pub mod event;
+pub mod focus;
 pub mod layout;
+pub mod memory;
 pub mod model;
 pub mod pages;
 pub mod reconcile;

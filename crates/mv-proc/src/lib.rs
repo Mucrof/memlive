@@ -1,16 +1,22 @@
 //! Linux data collection for mviewer.
 //!
-//! This crate learns about a target exclusively through `/proc`, which needs no
-//! special privileges for processes of the same user. The poller converts the
-//! snapshots it reads into the events of `mv-core`, so the model never needs to
-//! know where data came from.
+//! Everything here works through `/proc`, which needs no special privileges
+//! for processes of the same user. Two collector threads produce the events of
+//! `mv-core`: the poller (mapping list, threads, counters, smaps) and the
+//! residency watcher (page tables through pagemap). The model never needs to
+//! know which source an event came from.
 
 pub mod clock;
 pub mod doctor;
 pub mod launch;
+pub mod memory;
+pub mod pagemap;
 pub mod parse;
 pub mod poller;
+pub mod residency;
 pub mod target;
 
+pub use memory::ProcessMemory;
 pub use poller::{PollConfig, Poller};
+pub use residency::{ResidencyConfig, ResidencyWatcher, SharedMaps};
 pub use target::TargetInfo;
