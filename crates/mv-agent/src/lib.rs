@@ -107,6 +107,11 @@ struct ThreadState {
     countdown: Cell<u32>,
     /// When the thread was about to fork, for the child's first record.
     fork_ns: Cell<u64>,
+    /// The tail of the thread's ring as last read: the reader only moves
+    /// it forward, so the room it shows is there at least, and the tail,
+    /// on the reader's cache line, is read again only when that room runs
+    /// out. 0 (never more than the true tail) after a ring is claimed.
+    tail_seen: Cell<u64>,
 }
 
 thread_local! {
@@ -118,6 +123,7 @@ thread_local! {
             stack_top: Cell::new(0),
             countdown: Cell::new(1),
             fork_ns: Cell::new(0),
+            tail_seen: Cell::new(0),
         }
     };
 }
@@ -481,14 +487,30 @@ struct Local {
 /// happened inside the call, before the record could be written; and so do
 /// changes of the address space, which are all written after their system
 /// call (a late one is then put in order by the model's guarded apply).
-unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
+///
+/// `tail_seen` is the writer's copy of the ring's tail, for a ring only
+/// its thread writes; the fallback ring, shared, reads the tail each time.
+unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<u64>>) -> u64 {
     let r = ring_header(index);
     let len = rec.h.len as u64;
     let size = size as u64;
     let head = r.head.load(Ordering::Relaxed);
     let mut waited_since = 0u64;
+    if let Some(seen) = tail_seen
+        && head - seen.get() + len <= size
+    {
+        let used = head - seen.get();
+        if used < size / 2 && used + len >= size / 2 {
+            wake_reader();
+        }
+        publish(r, index, size, head, len, rec);
+        return 0;
+    }
     loop {
         let tail = r.tail.load(Ordering::Acquire);
+        if let Some(seen) = tail_seen {
+            seen.set(tail);
+        }
         let used = head - tail;
         if used + len <= size {
             if used < size / 2 && used + len >= size / 2 {
@@ -534,6 +556,14 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
     if waited != 0 {
         r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
     }
+    publish(r, index, size, head, len, rec);
+    waited
+}
+
+/// Copies the record into the ring at `head`, where there is room for it,
+/// and then moves the head past it, which hands it to the reader.
+#[inline(always)]
+unsafe fn publish(r: &RingHeader, index: u32, size: u64, head: u64, len: u64, rec: &Local) {
     let data = ring_data(index);
     let at = (head & (size - 1)) as usize;
     let first = (len as usize).min(size as usize - at);
@@ -543,7 +573,6 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local) -> u64 {
         core::ptr::copy_nonoverlapping(src.add(first), data, len as usize - first);
     }
     r.head.store(head + len, Ordering::Release);
-    waited
 }
 
 /// Writes into the shared fallback ring. `wait_for_lock` is false for calls
@@ -581,7 +610,7 @@ unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
             core::hint::spin_loop();
         }
     }
-    let waited = write(slots, FALLBACK_BYTES.load(Ordering::Relaxed), rec);
+    let waited = write(slots, FALLBACK_BYTES.load(Ordering::Relaxed), rec, None);
     lock.store(0, Ordering::Release);
     waited
 }
@@ -688,15 +717,21 @@ impl Call<'_> {
         if ring == NO_RING_YET {
             ring = claim(rec.h.tid);
             t.ring.set(ring);
+            t.tail_seen.set(0);
         }
         let index = if ring == FALLBACK { SLOTS.load(Ordering::Relaxed) } else { ring - 1 };
         let waited = if ring == FALLBACK {
             write_fallback(rec, true)
         } else {
-            write(index, RING_BYTES.load(Ordering::Relaxed), rec)
+            write(index, RING_BYTES.load(Ordering::Relaxed), rec, Some(&t.tail_seen))
         };
         let r = ring_header(index);
-        r.calls.fetch_add(1, Ordering::Relaxed);
+        if ring == FALLBACK {
+            r.calls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Only this thread writes its ring's counter: no locked add.
+            r.calls.store(r.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
         if self.sample_start != 0 {
             let end = now();
             // Time in the agent: before the real call and after it, less the
