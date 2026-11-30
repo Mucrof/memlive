@@ -501,6 +501,12 @@ impl PageGroup {
     fn has(&self, slot: u64) -> bool {
         self.mask & (1 << slot) != 0
     }
+
+    /// Where the records of slots `lo..=hi` are in `pages`.
+    fn span(&self, lo: u64, hi: u64) -> std::ops::Range<usize> {
+        let upto = if hi == 63 { u64::MAX } else { (1u64 << (hi + 1)) - 1 };
+        self.index(lo)..(self.mask & upto).count_ones() as usize
+    }
 }
 
 /// The pages `range` takes, as inclusive bounds; None if it takes none.
@@ -576,29 +582,29 @@ impl PageMap {
     }
 
     /// The records of the pages in `range`, in order, with their numbers.
+    /// The records of the pages in `range`, in order, with their numbers:
+    /// in each group, the slice of records the range takes, found from the
+    /// mask, so that a range of a page or two costs a lookup, not a walk
+    /// through its group.
     fn range(&self, range: impl std::ops::RangeBounds<u64>) -> impl DoubleEndedIterator<Item = (u64, &Page)> {
         let bounds = page_bounds(range);
         let (lo, hi) = bounds.unwrap_or((1, 0));
         let groups = bounds.map(|_| self.groups.range(lo / 64..=hi / 64));
-        groups
-            .into_iter()
-            .flatten()
-            .flat_map(|(g, group)| group.pages.iter().map(move |p| (g * 64 + p.slot as u64, p)))
-            .filter(move |(p, _)| (lo..=hi).contains(p))
+        groups.into_iter().flatten().flat_map(move |(&g, group)| {
+            let (first, last) = (if g == lo / 64 { lo % 64 } else { 0 }, if g == hi / 64 { hi % 64 } else { 63 });
+            group.pages[group.span(first, last)].iter().map(move |p| (g * 64 + p.slot as u64, p))
+        })
     }
 
     fn range_mut(&mut self, range: impl std::ops::RangeBounds<u64>) -> impl Iterator<Item = (u64, &mut Page)> {
         let bounds = page_bounds(range);
         let (lo, hi) = bounds.unwrap_or((1, 0));
         let groups = bounds.map(|_| self.groups.range_mut(lo / 64..=hi / 64));
-        groups
-            .into_iter()
-            .flatten()
-            .flat_map(|(g, group)| {
-                let g = *g;
-                group.pages.iter_mut().map(move |p| (g * 64 + p.slot as u64, p))
-            })
-            .filter(move |(p, _)| (lo..=hi).contains(p))
+        groups.into_iter().flatten().flat_map(move |(&g, group)| {
+            let (first, last) = (if g == lo / 64 { lo % 64 } else { 0 }, if g == hi / 64 { hi % 64 } else { 63 });
+            let span = group.span(first, last);
+            group.pages[span].iter_mut().map(move |p| (g * 64 + p.slot as u64, p))
+        })
     }
 
     fn values(&self) -> impl Iterator<Item = &Page> {
