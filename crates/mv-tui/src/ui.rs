@@ -15,7 +15,9 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
-use crate::app::{App, BiographyState, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
+use crate::app::{
+    App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows,
+};
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
 use crate::legend;
@@ -1371,6 +1373,10 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
 fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let height = area.height.saturating_sub(2) as usize;
     app.grid.rows_visible = height.max(1) as u64;
+    if app.findings.is_some() {
+        draw_findings(f, area, app);
+        return;
+    }
     if app.biography.is_some() {
         draw_biography(f, area, app);
         return;
@@ -1387,6 +1393,98 @@ fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
         "from /proc snapshots: changes shorter than one poll are not seen"
     };
     let title = format!(" events · {} kept · {follow} · {source} ", log.len());
+    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// The result of a pointer scan: who points into a range, or the blocks a leak
+/// scan found unreachable.
+fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
+    let Some(view) = &app.findings else { return };
+    let height = area.height.saturating_sub(2) as usize;
+    let heap = app.live().heap();
+    let aw = addr_width(app.live().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let keys = "j k select, Enter: go there, Esc: the log";
+    let what = match view.what {
+        FindingsKind::WhoPoints { start, end } => format!("who points into [{start:#x}, {end:#x})"),
+        FindingsKind::Leaks => "leak scan".to_string(),
+    };
+    let (title, lines): (String, Vec<Line>) = match &view.state {
+        FindingsState::Working(_) => (
+            format!(" {what} · the program is stopped and read "),
+            vec![Line::styled(" its threads are stopped while its memory is read, usually for milliseconds", dim())],
+        ),
+        FindingsState::Failed(why) => (format!(" {what} "), vec![Line::styled(format!(" failed: {why}"), dim())]),
+        FindingsState::Done(Found::Pointers(hits)) => {
+            let lines = hits
+                .iter()
+                .map(|h| match h.holder {
+                    mv_core::pointers::Holder::Memory(at) => {
+                        let place = match heap.at(at) {
+                            Some((b, al)) => {
+                                format!("in block {b:#x} (+{:#x}), {}", at - b, short_name(&site_name(heap, al.stack)))
+                            }
+                            None => {
+                                app.live().vma_at(at).map(|v| format!("in {}", v.display_name())).unwrap_or_default()
+                            }
+                        };
+                        Line::from(vec![
+                            Span::styled(format!("{at:0aw$x} "), Style::new().fg(Color::White)),
+                            Span::raw(format!("holds {:#x}  ", h.value)),
+                            Span::styled(place, dim()),
+                        ])
+                    }
+                    mv_core::pointers::Holder::Register { tid, name } => Line::from(vec![
+                        Span::styled(format!("{:>aw$} ", format!("register {name}")), Style::new().fg(Color::White)),
+                        Span::raw(format!("holds {:#x}  ", h.value)),
+                        Span::styled(format!("of thread {}", thread_label(app, tid)), dim()),
+                    ]),
+                })
+                .collect();
+            (format!(" {what} · {} pointers · {keys} ", hits.len()), lines)
+        }
+        FindingsState::Done(Found::Leaks(r)) => {
+            let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
+            let now = app.live().last_ts_ns();
+            let lines = r
+                .unreachable
+                .iter()
+                .map(|&(s, e)| {
+                    let (site, age) = match heap.at(s) {
+                        Some((_, al)) => (
+                            short_name(&site_name(heap, al.stack)).to_string(),
+                            format!("{:.1}s old", now.saturating_sub(al.born_ns) as f64 / 1e9),
+                        ),
+                        None => (String::new(), String::new()),
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{s:0aw$x} "), Style::new().fg(Color::White)),
+                        Span::raw(format!("{:>7}  {site}  ", format_size_short(e - s))),
+                        Span::styled(age, dim()),
+                    ])
+                })
+                .collect();
+            (
+                format!(
+                    " {what} · {} of {} blocks unreachable, {} · roots {} and blocks {} read, stopped {:.1} ms · {keys} ",
+                    r.unreachable.len(),
+                    r.blocks,
+                    format_size_short(bytes),
+                    format_size_short(r.root_bytes),
+                    format_size_short(r.block_bytes),
+                    r.stopped_ns as f64 / 1e6
+                ),
+                lines,
+            )
+        }
+    };
+    let first = view.selected.saturating_sub(height.saturating_sub(1));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .map(|(i, l)| if i == view.selected && !view.is_empty() { l.style(Style::new().reversed()) } else { l })
+        .collect();
     f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
 }
 
@@ -1546,6 +1644,11 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "B",
             "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",
         ),
+        key(
+            "p",
+            "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
+        ),
+        key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation"),

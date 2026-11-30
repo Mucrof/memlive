@@ -38,9 +38,22 @@ pub struct StoppedThread {
     /// thread-local variables are found.
     pub fs_base: u64,
     pub ip: u64,
+    /// The general registers, in the order of [`REGISTER_NAMES`]; `rsp`,
+    /// the stack pointer, is the eighth.
+    pub regs: [u64; 16],
     /// A signal that arrived for it while it was being stopped, to deliver
     /// when it resumes.
     pub(crate) signal: i32,
+}
+
+/// Names of [`StoppedThread::regs`].
+pub const REGISTER_NAMES: [&str; 16] =
+    ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
+impl StoppedThread {
+    pub fn sp(&self) -> u64 {
+        self.regs[7]
+    }
 }
 
 /// Every thread of a process, stopped until this is dropped.
@@ -177,5 +190,8 @@ fn read_thread(tid: u32) -> StoppedThread {
         unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid as libc::pid_t, 0, &mut info as *mut libc::siginfo_t) };
     let interrupt = info.si_signo == libc::SIGTRAP && (info.si_code >> 8) == libc::PTRACE_EVENT_STOP;
     let signal = if got == 0 && !interrupt { info.si_signo } else { 0 };
-    StoppedThread { tid, fs_base: regs.fs_base, ip: regs.rip, signal }
+    let r = &regs;
+    let gprs =
+        [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
+    StoppedThread { tid, fs_base: regs.fs_base, ip: regs.rip, regs: gprs, signal }
 }

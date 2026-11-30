@@ -8,6 +8,7 @@ use mv_core::focus::Focus;
 use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
 use mv_core::memory::MemoryReader;
 use mv_core::pages::{PAGE_SIZE, PageFlags};
+use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
 use mv_core::units::{format_size, parse_addr, parse_size};
 use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
@@ -253,6 +254,12 @@ pub struct App {
     /// The biography of an address range shown in the Events tab, while one is
     /// open.
     pub biography: Option<BiographyView>,
+    /// Scans the live program for pointers, when this session may stop and read
+    /// it.
+    pub pointers: Option<Arc<dyn PointerScanner>>,
+    /// The result of a pointer scan shown in the Events tab, while one is
+    /// open.
+    pub findings: Option<FindingsView>,
     /// Time of the latest heap walk the status line announced.
     walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
@@ -312,6 +319,57 @@ pub enum BiographyNews {
     Done(Result<Biography, String>),
 }
 
+/// A pointer scan: who points into a range, or which blocks nothing points at.
+pub struct FindingsView {
+    pub what: FindingsKind,
+    pub state: FindingsState,
+    pub selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingsKind {
+    WhoPoints { start: u64, end: u64 },
+    Leaks,
+}
+
+pub enum FindingsState {
+    Working(Receiver<Result<Found, String>>),
+    Done(Found),
+    Failed(String),
+}
+
+pub enum Found {
+    Pointers(Vec<PointerHit>),
+    Leaks(Reachability),
+}
+
+impl FindingsView {
+    /// Number of lines that can be selected.
+    pub fn len(&self) -> usize {
+        match &self.state {
+            FindingsState::Done(Found::Pointers(p)) => p.len(),
+            FindingsState::Done(Found::Leaks(r)) => r.unreachable.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The address the selected line is about.
+    pub fn selected_address(&self) -> Option<u64> {
+        match &self.state {
+            FindingsState::Done(Found::Pointers(p)) => match p.get(self.selected)?.holder {
+                mv_core::pointers::Holder::Memory(at) => Some(at),
+                mv_core::pointers::Holder::Register { .. } => None,
+            },
+            FindingsState::Done(Found::Leaks(r)) => r.unreachable.get(self.selected).map(|b| b.0),
+            _ => None,
+        }
+    }
+}
+
 impl App {
     pub fn new(target: TargetSummary) -> App {
         App {
@@ -330,6 +388,8 @@ impl App {
             marks_tx: None,
             walker: None,
             biography: None,
+            pointers: None,
+            findings: None,
             walk_announced: None,
             replay: false,
             timeline: Timeline::default(),
@@ -376,6 +436,12 @@ impl App {
         self.player = Some(player);
         self.recording = Some(recording);
         self.marks_tx = Some(marks);
+        self
+    }
+
+    /// `p` and `R` scan the live program for pointers through `scanner`.
+    pub fn with_pointer_scanner(mut self, scanner: Arc<dyn PointerScanner>) -> App {
+        self.pointers = Some(scanner);
         self
     }
 
@@ -677,8 +743,86 @@ impl App {
     /// Advances playback by `elapsed` wall time. Returns true if the view
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
-        let read = self.poll_biography();
+        let read = self.poll_biography() | self.poll_findings();
         self.tick_playback(elapsed) || read
+    }
+
+    /// Takes the result of a pointer scan, once it is there.
+    fn poll_findings(&mut self) -> bool {
+        let Some(view) = self.findings.as_mut() else { return false };
+        let FindingsState::Working(rx) = &view.state else { return false };
+        let Ok(result) = rx.try_recv() else { return false };
+        view.state = match result {
+            Ok(found) => FindingsState::Done(found),
+            Err(e) => FindingsState::Failed(e),
+        };
+        true
+    }
+
+    /// Starts a pointer scan in a thread of its own; the result shows in
+    /// the Events tab.
+    fn scan_pointers(&mut self, what: FindingsKind) {
+        if self.replay || !self.following() {
+            self.set_status("pointer scans read the running program: go back to live ($) first");
+            return;
+        }
+        let Some(scanner) = self.pointers.clone() else {
+            self.set_status(
+                "no pointer scans in this session: they need root, or a program started with `mviewer run`",
+            );
+            return;
+        };
+        let blocks: Vec<(u64, u64)> = self.live.heap().allocations().map(|(a, al)| (a, a + al.size.max(1))).collect();
+        if what == FindingsKind::Leaks {
+            if blocks.is_empty() {
+                self.set_status("no live blocks known: a leak scan needs traced allocations or a heap walk (W)");
+                return;
+            }
+            if !self.live.heap().all_known() && self.live.heap().last_walk.is_none() {
+                self.set_status("blocks from before tracing are unknown: walk the heap (W) first for a complete scan");
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("mv-pointers".into()).spawn(move || {
+            let result = match what {
+                FindingsKind::WhoPoints { start, end } => scanner.who_points(start, end, 1000).map(Found::Pointers),
+                FindingsKind::Leaks => scanner.reachability(&blocks).map(Found::Leaks),
+            };
+            let _ = tx.send(result);
+        });
+        if let Err(e) = spawned {
+            self.set_status(format!("cannot scan: {e}"));
+            return;
+        }
+        self.biography = None;
+        self.findings = Some(FindingsView { what, state: FindingsState::Working(rx), selected: 0 });
+        self.tab = Tab::Events;
+    }
+
+    /// `p`: who points at the block under the hex cursor (or its line), or
+    /// into the cursor's cell.
+    fn who_points_here(&mut self) {
+        let (start, end) = match (&self.hex, self.grid.cursor) {
+            (Some(hex), _) => match self.view().heap().at(hex.cursor) {
+                Some((a, al)) => (a, a + al.size.max(1)),
+                None => (hex.cursor & !(HEX_ROW_BYTES - 1), (hex.cursor & !(HEX_ROW_BYTES - 1)) + HEX_ROW_BYTES),
+            },
+            (None, Some(cell)) => (cell, cell.saturating_add(self.grid.bytes_per_cell)),
+            (None, None) => return,
+        };
+        self.scan_pointers(FindingsKind::WhoPoints { start, end });
+    }
+
+    /// Enter on a finding: the map, and the hex view where memory can be
+    /// read, at its address.
+    fn show_finding(&mut self) {
+        let Some(addr) = self.findings.as_ref().and_then(|f| f.selected_address()) else { return };
+        self.jump_to(addr);
+        if self.memory.is_some() && self.following() {
+            self.open_hex();
+            self.hex_jump(addr, false);
+        }
+        self.set_status(format!("{addr:#x} (5 returns to the findings)"));
     }
 
     /// Takes what the thread reading a biography has sent; true if anything.
@@ -742,6 +886,7 @@ impl App {
             self.set_status(format!("cannot read the biography: {e}"));
             return;
         }
+        self.findings = None;
         self.biography =
             Some(BiographyView { start, end, state: BiographyState::Reading { progress: 0.0, from: rx }, selected: 0 });
         self.tab = Tab::Events;
@@ -1321,6 +1466,8 @@ impl App {
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(),
             KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
+            KeyCode::Char('p') => self.who_points_here(),
+            KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
                 self.color_mode = self.color_mode.next(traced);
@@ -1336,6 +1483,7 @@ impl App {
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
+            KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
             KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
             KeyCode::Esc => self.status = None,
             _ => match self.tab {
@@ -1551,6 +1699,23 @@ impl App {
     }
 
     fn handle_events_key(&mut self, key: KeyEvent) {
+        if let Some(view) = self.findings.as_mut() {
+            let last = view.len().saturating_sub(1);
+            let page = self.grid.rows_visible as usize;
+            view.selected = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => view.selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => (view.selected + 1).min(last),
+                KeyCode::PageUp => view.selected.saturating_sub(page),
+                KeyCode::PageDown => (view.selected + page).min(last),
+                KeyCode::Home => 0,
+                KeyCode::End => last,
+                _ => view.selected,
+            };
+            if key.code == KeyCode::Enter {
+                self.show_finding();
+            }
+            return;
+        }
         if let Some(view) = self.biography.as_mut() {
             let n = match &view.state {
                 BiographyState::Done(b) => b.events.len(),

@@ -775,7 +775,7 @@ mod tests {
         mem.0.borrow_mut().insert(tp - TLS_WINDOW, vec![0; TLS_WINDOW as usize]);
         mem.put_u64(tp - 0x40, tc + 16);
         mem.put_u64(tp - 0x48, h + HEAP_INFO);
-        let threads = [StoppedThread { tid: 42, fs_base: tp, ip: 0, signal: 0 }];
+        let threads = [StoppedThread { tid: 42, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
 
         let walk = walk(&mem, &maps, &threads, false).unwrap().unwrap();
         let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();

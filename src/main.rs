@@ -688,6 +688,11 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     if let Some(w) = &walker {
         app = app.with_heap_walker(w.requester());
     }
+    // Pointer scans (who points here, leaks) stop and read the program
+    // like the walker.
+    if can_stop {
+        app = app.with_pointer_scanner(Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+    }
     // The poller owns a launched child: it collects the exit status and
     // terminates the program when dropped.
     let poller = Poller::spawn(pid, cfg, child.0.take(), tx);

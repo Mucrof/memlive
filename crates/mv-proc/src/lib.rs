@@ -13,6 +13,7 @@ pub mod launch;
 pub mod memory;
 pub mod pagemap;
 pub mod parse;
+pub mod pointers;
 pub mod poller;
 pub mod residency;
 pub mod sequencer;

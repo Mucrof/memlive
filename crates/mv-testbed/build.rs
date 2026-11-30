@@ -23,4 +23,16 @@ fn main() {
         }
         _ => println!("cargo::warning=g++ not available: the C++ heap tests will be skipped"),
     }
+    println!("cargo::rustc-check-cfg=cfg(pointers_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pointers");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer"])
+        .arg("cpp/pointers.c")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_POINTERS={}", out.display());
+        println!("cargo::rustc-cfg=pointers_program");
+    }
 }

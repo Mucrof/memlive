@@ -14,6 +14,7 @@ pub mod layout;
 pub mod memory;
 pub mod model;
 pub mod pages;
+pub mod pointers;
 pub mod reconcile;
 pub mod sequencer;
 pub mod units;
