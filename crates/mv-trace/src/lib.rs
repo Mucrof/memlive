@@ -352,7 +352,8 @@ fn attach_allocator(
     }
     let libc = match object {
         Some(path) => path.to_string(),
-        None => allocator_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
+        // A program without a shared C library has its malloc in itself.
+        None => allocator_of(pid).unwrap_or_else(|| format!("/proc/{pid}/exe")),
     };
     if let Some(probes) = inherited {
         attach_inherited(ebpf, pid, &libc, probes)?;
@@ -389,8 +390,80 @@ fn attach_allocator(
     if frees == 0 {
         return Err(format!("cannot probe free in {libc}"));
     }
-    Ok(libc.split("/root").nth(1).unwrap_or(&libc).to_string())
+    let mut shown = libc.split("/root").nth(1).unwrap_or(&libc).to_string();
+    // An allocator linked into the program itself, which it calls instead
+    // of malloc (Rust's mimalloc and jemalloc crates).
+    let exe = format!("/proc/{pid}/exe");
+    for (name, set) in STATIC_ALLOCATORS {
+        let mut probed = 0;
+        for &(symbol, prog, ret) in *set {
+            if attach_at(ebpf, prog, symbol, &exe, scope).is_ok() {
+                probed += 1;
+                if ret {
+                    attach_at(ebpf, "alloc_return", symbol, &exe, scope)?;
+                }
+            }
+        }
+        if probed > 0 {
+            shown = format!("{shown} and {name} in the program ({probed} functions)");
+        }
+    }
+    Ok(shown)
 }
+
+/// Puts the uprobe program `prog` on `symbol` of the file at `path`.
+fn attach_at(ebpf: &mut Ebpf, prog: &str, symbol: &str, path: &str, scope: UProbeScope) -> Result<(), String> {
+    let p: &mut UProbe = ebpf
+        .program_mut(prog)
+        .ok_or_else(|| format!("{prog} missing from the object"))?
+        .try_into()
+        .map_err(|e| format!("{e}"))?;
+    if p.fd().is_err() {
+        p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+    }
+    p.attach([symbol], path, scope).map(|_| ()).map_err(|e| format!("{symbol}: {e}"))
+}
+
+/// Allocators that programs link in statically and call by names of their
+/// own, not through malloc: what Rust's mimalloc and tikv-jemallocator
+/// crates call (C functions, which the Rust caller cannot inline). Each
+/// function with the probe that reads its arguments right (the size
+/// first; for reallocations the block, then the size; for frees the block,
+/// then the size if any) and whether its return is probed. The probes
+/// count calls nested in a probed call once, so functions calling each
+/// other are not reported twice.
+/// A function of an allocator: its symbol, the probe on its entry, and
+/// whether its return is probed too.
+type Probe = (&'static str, &'static str, bool);
+
+const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
+    (
+        "mimalloc",
+        &[
+            ("mi_malloc", "malloc_enter", true),
+            ("mi_malloc_aligned", "malloc_enter", true),
+            ("mi_zalloc", "malloc_enter", true),
+            ("mi_zalloc_aligned", "malloc_enter", true),
+            ("mi_calloc", "calloc_enter", true),
+            ("mi_realloc", "realloc_enter", true),
+            ("mi_realloc_aligned", "realloc_enter", true),
+            ("mi_free", "free_entry", false),
+        ],
+    ),
+    (
+        "jemalloc",
+        &[
+            ("_rjem_malloc", "malloc_enter", true),
+            ("_rjem_mallocx", "malloc_enter", true),
+            ("_rjem_calloc", "calloc_enter", true),
+            ("_rjem_realloc", "realloc_enter", true),
+            ("_rjem_rallocx", "realloc_enter", true),
+            ("_rjem_free", "free_entry", false),
+            ("_rjem_sdallocx", "free_sized_entry", false),
+            ("_rjem_dallocx", "free_entry", false),
+        ],
+    ),
+];
 
 /// [`attach_allocator`] through tracefs, for probes the target's threads
 /// pass on to what they create.
