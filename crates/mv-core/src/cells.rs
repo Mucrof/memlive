@@ -31,6 +31,9 @@ pub struct CellSummary {
     /// Part of a heap that existed before allocation tracing started, about
     /// which nothing is known yet: no traced block, nothing known free.
     pub unknown: bool,
+    /// When a page of the cell was last found written, while write heat
+    /// was collected.
+    pub written: Option<u64>,
 }
 
 impl CellSummary {
@@ -113,6 +116,7 @@ pub fn summarize_row(
         summary.dominant = best.map(|(k, _)| k);
         if summary.mapped > 0 {
             summary.pages = model.residency().counts(cs, ce);
+            summary.written = model.residency().last_written(cs, ce);
             if traced {
                 summary.heap = heap.summary(cs, ce);
                 let owner = vmas[owner_index];

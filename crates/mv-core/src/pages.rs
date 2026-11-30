@@ -234,11 +234,24 @@ impl Chunk {
     }
 }
 
+/// When the pages of a 2 MiB chunk were last seen written.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Written {
+    /// Per page, the time of the latest scan that found it written (0:
+    /// never); always `CHUNK_PAGES` long.
+    at: Box<[u64]>,
+    latest: u64,
+}
+
 /// Residency of the whole address space.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Residency {
     known: RangeSet,
     chunks: BTreeMap<u64, Chunk>,
+    /// Write heat: while it is collected, scans report pages written since the
+    /// kernel's soft-dirty bits were last cleared, and each such page is
+    /// stamped with the scan's time.
+    written: BTreeMap<u64, Written>,
 }
 
 fn chunk_of(addr: u64) -> u64 {
@@ -295,6 +308,60 @@ impl Residency {
         let end = end.next_multiple_of(PAGE_SIZE);
         self.known.remove(start, end);
         self.zero_range(start, end);
+        self.stamp_written(start, end, 0);
+    }
+
+    /// The pages of `[start, end)` were found written by a scan at `ts`.
+    pub fn mark_written(&mut self, start: u64, end: u64, ts: u64) {
+        self.stamp_written(start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE), ts);
+    }
+
+    fn stamp_written(&mut self, start: u64, end: u64, ts: u64) {
+        if start >= end || (ts == 0 && self.written.is_empty()) {
+            return;
+        }
+        let mut page = start;
+        while page < end {
+            let k = chunk_of(page);
+            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
+            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
+            if ts == 0 {
+                if let Some(w) = self.written.get_mut(&k) {
+                    w.at[from..to].fill(0);
+                    w.latest = w.at.iter().copied().max().unwrap_or(0);
+                    if w.latest == 0 {
+                        self.written.remove(&k);
+                    }
+                }
+            } else {
+                let w = self
+                    .written
+                    .entry(k)
+                    .or_insert_with(|| Written { at: vec![0; CHUNK_PAGES].into_boxed_slice(), latest: 0 });
+                w.at[from..to].fill(ts);
+                w.latest = w.latest.max(ts);
+            }
+            page = chunk_end;
+        }
+    }
+
+    /// When a page of `[start, end)` was last found written, if ever while
+    /// write heat was collected.
+    pub fn last_written(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end || self.written.is_empty() {
+            return None;
+        }
+        let mut latest = 0;
+        for (&k, w) in self.written.range(chunk_of(start)..=chunk_of(end - 1)) {
+            let base = k * CHUNK_BYTES;
+            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
+            latest = latest.max(if s == base && e == base + CHUNK_BYTES {
+                w.latest
+            } else {
+                w.at[page_in_chunk(s)..page_in_chunk(e - 1) + 1].iter().copied().max().unwrap_or(0)
+            });
+        }
+        (latest > 0).then_some(latest)
     }
 
     /// Sets the flag bytes of `[start, end)` to zero, dropping chunks that

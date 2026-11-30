@@ -1280,6 +1280,15 @@ impl App {
     // ----- keys ------------------------------------------------------------
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_inner(key);
+        // Write heat costs the program page faults: it is collected only
+        // while it is shown.
+        if let Some(focus) = &self.focus {
+            focus.set_heat(self.color_mode == ColorMode::Writes);
+        }
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -1315,7 +1324,14 @@ impl App {
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
                 self.color_mode = self.color_mode.next(traced);
-                self.set_status(format!("color by {}", self.color_mode.label()));
+                if self.color_mode == ColorMode::Writes && self.focus.is_some() {
+                    self.set_status(
+                        "color by recent writes: mviewer clears the program's soft-dirty bits every second, \
+                         and its first write to each page after that costs it a page fault",
+                    );
+                } else {
+                    self.set_status(format!("color by {}", self.color_mode.label()));
+                }
             }
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),

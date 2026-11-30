@@ -83,6 +83,11 @@ impl Default for ResidencyConfig {
 /// call holds the target's memory-map lock (about a millisecond).
 const BACKGROUND_MAX_PAGES: u64 = 1 << 16;
 
+/// While write heat is collected, the target's soft-dirty bits are cleared
+/// this often, which makes it the resolution of the heat: a page is seen
+/// written by the scans until the next clear.
+const HEAT_PERIOD: Duration = Duration::from_secs(1);
+
 pub struct ResidencyWatcher {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -105,7 +110,7 @@ impl ResidencyWatcher {
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-residency".into())
-            .spawn(move || run(scanner, cfg, &maps, &focus, &tx, &stop_flag))
+            .spawn(move || run(pid, scanner, cfg, &maps, &focus, &tx, &stop_flag))
             .expect("spawning the residency thread");
         Ok(ResidencyWatcher { stop, thread: Some(thread), method })
     }
@@ -145,7 +150,40 @@ enum Outcome {
     Stop,
 }
 
+/// Write heat: clearing the target's soft-dirty bits, after which the kernel
+/// marks each page again when it is first written. The write that marks it
+/// makes the target take a minor page fault, once per page and clear, which is
+/// the cost of the overlay.
+struct Heat {
+    path: String,
+    last_clear: Option<Instant>,
+    failed: bool,
+}
+
+impl Heat {
+    /// Clears the bits if heat is on and it is time; turned on, it clears at
+    /// once, since until then every page the program ever wrote is dirty.
+    fn tick(&mut self, on: bool, tx: &SyncSender<Message>) {
+        if !on {
+            self.last_clear = None;
+            return;
+        }
+        if self.failed || self.last_clear.is_some_and(|t| t.elapsed() < HEAT_PERIOD) {
+            return;
+        }
+        // "4" clears the soft-dirty bits of every page of the process.
+        match std::fs::write(&self.path, "4") {
+            Ok(()) => self.last_clear = Some(Instant::now()),
+            Err(e) => {
+                self.failed = true;
+                let _ = tx.send(Message::Warning(format!("write heat is not available: {}: {e}", self.path)));
+            }
+        }
+    }
+}
+
 fn run(
+    pid: u32,
     mut scanner: PageScanner,
     cfg: ResidencyConfig,
     maps: &SharedMaps,
@@ -154,8 +192,12 @@ fn run(
     stop: &AtomicBool,
 ) {
     let mut st = State { last_focus: None, background_pos: 0, background_sent: HashMap::new() };
+    let mut heat = Heat { path: format!("/proc/{pid}/clear_refs"), last_clear: None, failed: false };
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
+        let on = focus.heat();
+        heat.tick(on, tx);
+        scanner.set_soft_dirty(on && !heat.failed);
         let targets = maps.snapshot();
         if !targets.is_empty() {
             if let Outcome::Stop = scan_focus(&mut scanner, &targets, focus, tx, &mut st) {

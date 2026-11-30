@@ -1,6 +1,7 @@
 //! Hints from the viewer to the collectors.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The address range the user is looking at right now.
 ///
@@ -11,6 +12,9 @@ use std::sync::Mutex;
 #[derive(Debug, Default)]
 pub struct Focus {
     range: Mutex<Option<(u64, u64)>>,
+    /// Write heat is shown: the residency scanner clears the target's
+    /// soft-dirty bits periodically and reports written pages.
+    heat: AtomicBool,
 }
 
 impl Focus {
@@ -23,5 +27,13 @@ impl Focus {
 
     pub fn get(&self) -> Option<(u64, u64)> {
         self.range.lock().ok().and_then(|r| *r)
+    }
+
+    pub fn set_heat(&self, on: bool) {
+        self.heat.store(on, Ordering::Relaxed);
+    }
+
+    pub fn heat(&self) -> bool {
+        self.heat.load(Ordering::Relaxed)
     }
 }

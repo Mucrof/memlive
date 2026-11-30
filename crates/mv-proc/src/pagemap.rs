@@ -26,6 +26,7 @@ const PAGE_IS_PRESENT: u64 = 1 << 3;
 const PAGE_IS_SWAPPED: u64 = 1 << 4;
 const PAGE_IS_PFNZERO: u64 = 1 << 5;
 const PAGE_IS_HUGE: u64 = 1 << 6;
+const PAGE_IS_SOFT_DIRTY: u64 = 1 << 7;
 const PAGE_IS_GUARD: u64 = 1 << 8;
 
 /// `_IOWR('f', 16, struct pm_scan_arg)`: direction bits 3 (read and write),
@@ -61,9 +62,10 @@ struct PmScanArg {
 /// none of these states were never touched, and are left out of the result
 /// so that untouched memory costs nothing to report.
 const ANY_OF: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_GUARD;
-/// Categories reported back. Soft-dirty is deliberately left out until the
-/// write-heat overlay needs it: every freshly written page is soft-dirty,
-/// and reporting it would split otherwise identical runs.
+/// Categories reported back. Soft-dirty only while write heat is collected
+/// (see [`PageScanner::set_soft_dirty`]): until mviewer clears the bits,
+/// every page the program ever wrote is soft-dirty, and reporting that would
+/// only split otherwise identical runs.
 const RETURNED: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_FILE | PAGE_IS_PFNZERO | PAGE_IS_HUGE | PAGE_IS_GUARD;
 
 /// Runs are collected this many at a time per ioctl call.
@@ -83,16 +85,21 @@ fn flags_from_categories(c: u64) -> PageFlags {
     set(PAGE_IS_FILE, PageFlags::FILE);
     set(PAGE_IS_PFNZERO, PageFlags::ZERO);
     set(PAGE_IS_HUGE, PageFlags::HUGE);
+    set(PAGE_IS_SOFT_DIRTY, PageFlags::SOFT_DIRTY);
     set(PAGE_IS_GUARD, PageFlags::GUARD);
     PageFlags(f)
 }
 
 /// Decodes one raw pagemap entry (Documentation/admin-guide/mm/pagemap.rst):
 /// bit 63 present, 62 swapped, 61 file-page or shared-anonymous, 58 guard
-/// region. The zero page and huge pages cannot be recognised this way
-/// without root, so the fallback never reports them.
-fn flags_from_entry(e: u64) -> PageFlags {
+/// region, 55 soft-dirty (kept only if `soft_dirty`). The zero page and huge
+/// pages cannot be recognised this way without root, so the fallback never
+/// reports them.
+fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     let mut f = 0;
+    if soft_dirty && e & (1 << 55) != 0 && e & (3 << 62) != 0 {
+        f |= PageFlags::SOFT_DIRTY;
+    }
     if e & (1 << 63) != 0 {
         f |= PageFlags::PRESENT;
     }
@@ -143,6 +150,7 @@ pub struct PageScanner {
     method: Method,
     regions: Vec<PageRegion>,
     entries: Vec<u8>,
+    soft_dirty: bool,
 }
 
 impl PageScanner {
@@ -155,6 +163,7 @@ impl PageScanner {
             method: Method::Scan,
             regions: vec![PageRegion::default(); REGIONS_PER_CALL],
             entries: Vec::new(),
+            soft_dirty: false,
         };
         // Probe with the first page of the address space, which is never
         // mapped: the ioctl succeeds with no runs if the kernel has it.
@@ -175,6 +184,12 @@ impl PageScanner {
     /// Uses a specific method, for tests and benchmarks of the fallback.
     pub fn set_method(&mut self, method: Method) {
         self.method = method;
+    }
+
+    /// Whether scans report which pages are soft-dirty: written since the
+    /// target's soft-dirty bits were last cleared (write heat).
+    pub fn set_soft_dirty(&mut self, on: bool) {
+        self.soft_dirty = on;
     }
 
     /// Scans `[start, end)` (page-aligned, inside one mapping, below the top
@@ -202,7 +217,7 @@ impl PageScanner {
                 vec_len: self.regions.len() as u64,
                 max_pages: if max_pages == 0 { 0 } else { max_pages.saturating_sub(reported).max(1) },
                 category_anyof_mask: ANY_OF,
-                return_mask: RETURNED,
+                return_mask: RETURNED | if self.soft_dirty { PAGE_IS_SOFT_DIRTY } else { 0 },
                 ..Default::default()
             };
             // SAFETY: `arg` is a valid pm_scan_arg whose `vec` points to
@@ -241,7 +256,7 @@ impl PageScanner {
                 return Ok(pos);
             }
             for (i, raw) in self.entries[..got * 8].as_chunks::<8>().0.iter().enumerate() {
-                let flags = flags_from_entry(u64::from_le_bytes(*raw));
+                let flags = flags_from_entry(u64::from_le_bytes(*raw), self.soft_dirty);
                 if !flags.is_empty() {
                     let page = pos + i as u64 * PAGE_SIZE;
                     push_run(out, PageRun { start: page, end: page + PAGE_SIZE, flags });
@@ -271,10 +286,13 @@ mod tests {
 
     #[test]
     fn decodes_raw_entries() {
-        assert_eq!(flags_from_entry(1 << 63), PageFlags(PageFlags::PRESENT));
-        assert_eq!(flags_from_entry((1 << 63) | (1 << 61)), PageFlags(PageFlags::PRESENT | PageFlags::FILE));
-        assert_eq!(flags_from_entry(1 << 61), PageFlags(0), "file bit alone means nothing");
-        assert_eq!(flags_from_entry(1 << 62), PageFlags(PageFlags::SWAPPED));
+        assert_eq!(flags_from_entry(1 << 63, false), PageFlags(PageFlags::PRESENT));
+        assert_eq!(flags_from_entry((1 << 63) | (1 << 61), false), PageFlags(PageFlags::PRESENT | PageFlags::FILE));
+        assert_eq!(flags_from_entry(1 << 61, false), PageFlags(0), "file bit alone means nothing");
+        assert_eq!(flags_from_entry(1 << 62, false), PageFlags(PageFlags::SWAPPED));
+        let dirty = (1 << 63) | (1 << 55);
+        assert_eq!(flags_from_entry(dirty, false), PageFlags(PageFlags::PRESENT), "only while heat is collected");
+        assert_eq!(flags_from_entry(dirty, true), PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY));
     }
 
     #[test]

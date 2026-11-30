@@ -661,6 +661,11 @@ impl Model {
             let first = runs.partition_point(|r| r.end <= s);
             let last = first + runs[first..].partition_point(|r| r.start < e);
             self.residency.apply_scan(s, e, &runs[first..last]);
+            // Write heat: pages written since the soft-dirty bits were last
+            // cleared (scans report them only while heat is collected).
+            for r in runs[first..last].iter().filter(|r| r.flags.has(crate::pages::PageFlags::SOFT_DIRTY)) {
+                self.residency.mark_written(r.start.max(s), r.end.min(e), ts_ns);
+            }
         }
     }
 
@@ -1191,6 +1196,39 @@ mod tests {
         (reprotected.inode, reprotected.perms) = (78, Perms::parse("rw-p").unwrap());
         m.apply(sync(30, vec![reprotected]));
         assert_eq!(m.residency().counts(0x1000, 0x3000).present, 2);
+    }
+
+    #[test]
+    fn pages_found_written_are_stamped_and_forgotten_when_unmapped() {
+        use crate::pages::{PageFlags, PageRun};
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        let present = PageFlags(PageFlags::PRESENT);
+        let dirty = PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY);
+        let scan = |ts, runs: Vec<PageRun>| {
+            Event::new(ts, Source::PageScan, Body::PageRuns { start: 0x1000, end: 0x9000, runs })
+        };
+        m.apply(scan(
+            20,
+            vec![
+                PageRun { start: 0x1000, end: 0x3000, flags: dirty },
+                PageRun { start: 0x3000, end: 0x9000, flags: present },
+            ],
+        ));
+        // A later scan without the page written keeps the earlier stamp.
+        m.apply(scan(
+            30,
+            vec![
+                PageRun { start: 0x1000, end: 0x2000, flags: dirty },
+                PageRun { start: 0x2000, end: 0x9000, flags: present },
+            ],
+        ));
+        let r = m.residency();
+        assert_eq!((r.last_written(0x1000, 0x2000), r.last_written(0x2000, 0x3000)), (Some(30), Some(20)));
+        assert_eq!(r.last_written(0x3000, 0x9000), None, "never written while heat was collected");
+        assert_eq!(r.last_written(0x1000, 0x9000), Some(30), "a cell: its latest write");
+        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x1000 }));
+        assert_eq!(m.residency().last_written(0x1000, 0x2000), None);
     }
 
     #[test]
