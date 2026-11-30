@@ -915,7 +915,14 @@ impl Reader {
             // are read (the ring is borrowed meanwhile); its events carry
             // the exec's time, which orders them.
             let mut exec_at = None;
-            while let Some(item) = self.ring.next() {
+            // At most a batch per round, as the pipeline's stages take
+            // them: under a steady stream the ring never empties, and the
+            // events read would pile up here unsent. What is left is read
+            // at once in the next round (the ring stays readable).
+            let mut read = 0;
+            while read < mv_core::MAX_BATCH {
+                let Some(item) = self.ring.next() else { break };
+                read += 1;
                 if item.len() < 12 {
                     continue;
                 }
