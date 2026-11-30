@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! "MVREC\0\0\0"  u32 version  u32 header length  header (postcard)
-//! chunk*         48-byte chunk header + zstd payload
+//! chunk*         48-byte chunk header + zstd payload: events, a keyframe,
+//!                or the bytes of a capture of memory contents
 //! index chunk    the list of all chunks (postcard), written on close
 //! footer         u64 offset of the index chunk, "MVRINDEX"
 //! ```
@@ -24,7 +25,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use mv_core::{Event, Model};
+use mv_core::contents::Capture;
+use mv_core::{Body, Event, Model};
 use serde::{Deserialize, Serialize};
 
 use crate::codec;
@@ -43,10 +45,11 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// by page in keyframes; version 11, costs estimated for uprobes; version 12,
 /// the mappings a creation replaced, which a late mremap may still move;
 /// version 13, the programs the target executed; version 14, the call stacks of
-/// changes to the address space, and which call made each part of it. Older
-/// files cannot be read: neither their keyframes nor their events decode with
-/// the newer model.
-pub const VERSION: u32 = 14;
+/// changes to the address space, and which call made each part of it; version
+/// 15, memory contents captured at marks, their bytes in chunks of their own
+/// and their descriptions in the stream and the model. Older files cannot be
+/// read: neither their keyframes nor their events decode with the newer model.
+pub const VERSION: u32 = 15;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -81,6 +84,11 @@ pub enum ChunkKind {
     Events = 1,
     Keyframe = 2,
     Index = 3,
+    /// The bytes of one capture of memory contents, kept apart so that
+    /// replaying events never decodes them. Its time is the capture's, and its
+    /// `first_index` the position of the capture's description in the stream of
+    /// events.
+    Contents = 4,
 }
 
 impl ChunkKind {
@@ -89,6 +97,7 @@ impl ChunkKind {
             1 => Some(ChunkKind::Events),
             2 => Some(ChunkKind::Keyframe),
             3 => Some(ChunkKind::Index),
+            4 => Some(ChunkKind::Contents),
             _ => None,
         }
     }
@@ -217,6 +226,8 @@ pub struct Writer {
     pending_since: Option<Instant>,
     written_events: u64,
     last_keyframe: Option<(u64, u64)>,
+    /// Captures of memory contents written, and the bytes they copied.
+    captures: (u64, u64),
 }
 
 /// The thread that writes chunks, and what it reports.
@@ -263,6 +274,11 @@ enum Job {
         applied: u64,
         ts: u64,
     },
+    Contents {
+        capture: Arc<Capture>,
+        ts: u64,
+        first_index: u64,
+    },
     /// Reply once everything handed over before is written.
     Sync(Sender<()>),
     Forget {
@@ -290,9 +306,10 @@ impl Out {
         for job in jobs {
             let failed = self.state.failed.load(Ordering::Acquire);
             let result = match job {
-                Job::Events { .. } | Job::Keyframe { .. } if failed => Ok(()),
+                Job::Events { .. } | Job::Keyframe { .. } | Job::Contents { .. } if failed => Ok(()),
                 Job::Events { events, first_index } => self.write_events(&events, first_index),
                 Job::Keyframe { raw, applied, ts } => self.write_keyframe(&raw, applied, ts),
+                Job::Contents { capture, ts, first_index } => self.write_contents(&capture, ts, first_index),
                 Job::Sync(reply) => {
                     let _ = reply.send(());
                     Ok(())
@@ -375,6 +392,24 @@ impl Out {
         self.state.last_keyframe_bytes.store(self.pos - before, Ordering::Relaxed);
         self.state.event_bytes_since_keyframe.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The bytes of a capture, encoded here rather than by the thread that
+    /// records: a capture holds up to 64 MiB.
+    fn write_contents(&mut self, capture: &Capture, ts: u64, first_index: u64) -> Result<()> {
+        let raw = codec::encode_capture(capture)?;
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Contents,
+            first_index,
+            count: 0,
+            t_first: ts,
+            t_last: ts,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, &raw)
     }
 
     /// See [`Writer::forget_oldest`].
@@ -489,6 +524,7 @@ impl Writer {
             pending_since: None,
             written_events: 0,
             last_keyframe: None,
+            captures: (0, 0),
         })
     }
 
@@ -570,8 +606,27 @@ impl Writer {
         }
     }
 
-    /// Records one event.
+    /// Captures of memory contents recorded so far, and the bytes they
+    /// copied.
+    pub fn captures(&self) -> (u64, u64) {
+        self.captures
+    }
+
+    /// Records one event. The bytes of a capture of memory contents go
+    /// into a chunk of their own, after the events before it, and the
+    /// stream keeps its description.
     pub fn push(&mut self, event: Event) -> Result<()> {
+        let event = match &event.body {
+            Body::Contents(capture) if !capture.bytes.is_empty() => {
+                self.flush_events()?;
+                let first_index = self.written_events;
+                self.send(Job::Contents { capture: capture.clone(), ts: event.ts_ns, first_index })?;
+                self.captures.0 += 1;
+                self.captures.1 += capture.bytes.len() as u64;
+                Event { body: Body::Contents(Arc::new(capture.description())), ..event }
+            }
+            _ => event,
+        };
         let ts = event.ts_ns;
         if let Some(every) = self.cfg.snapshots_every {
             self.model.apply_ref(&event);
@@ -818,5 +873,12 @@ impl Reader {
     pub fn read_keyframe(&mut self, meta: &ChunkMeta) -> Result<Model> {
         let raw = self.read_payload(meta)?;
         codec::decode_model(&raw)
+    }
+
+    /// The capture of memory contents a chunk of kind
+    /// [`ChunkKind::Contents`] holds, with its bytes.
+    pub fn read_contents(&mut self, meta: &ChunkMeta) -> Result<Capture> {
+        let raw = self.read_payload(meta)?;
+        codec::decode_capture(&raw)
     }
 }

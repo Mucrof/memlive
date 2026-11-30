@@ -18,6 +18,7 @@
 //! remains, because consecutive scans and polls are very similar.
 
 use anyhow::{Context, Result};
+use mv_core::contents::Capture;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::{Body, Event, Model, Source};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,15 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
 
 pub fn decode_model(raw: &[u8]) -> Result<Model> {
     postcard::from_bytes(raw).context("decoding a keyframe")
+}
+
+/// A capture of memory contents, with its bytes, for a chunk of its own.
+pub fn encode_capture(capture: &Capture) -> Result<Vec<u8>> {
+    postcard::to_stdvec(capture).context("encoding a capture of memory contents")
+}
+
+pub fn decode_capture(raw: &[u8]) -> Result<Capture> {
+    postcard::from_bytes(raw).context("decoding a capture of memory contents")
 }
 
 pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {

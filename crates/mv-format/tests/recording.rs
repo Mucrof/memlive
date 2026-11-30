@@ -271,6 +271,81 @@ fn a_recording_that_gives_back_its_oldest_part_still_replays_the_rest() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Memory contents captured at a mark: the bytes go into a chunk of their own,
+/// the stream and the model keep the description, keyframes carry it, and the
+/// player reads the bytes back, also from a file whose writer was killed.
+#[test]
+fn captured_contents_are_kept_apart_and_read_back() {
+    use mv_core::contents::{Capture, PageCopy};
+    use std::sync::Arc;
+    let capture = |label: &str, fill: u8| {
+        let mut c = Capture::new(BASE, BASE + 4 * PAGE_SIZE, label.into());
+        c.push_copied(BASE, &vec![fill; 2 * PAGE_SIZE as usize]);
+        c.push_missing(BASE + 2 * PAGE_SIZE, BASE + 3 * PAGE_SIZE, PageCopy::NotInRam);
+        c.push_copied(BASE + 3 * PAGE_SIZE, &(0..PAGE_SIZE).map(|i| i as u8).collect::<Vec<_>>());
+        c.stopped_ns = 1234;
+        Arc::new(c)
+    };
+    let (first, second) = (capture("mark 1", 0xaa), capture("mark 2", 0xbb));
+    let mut events = session(10_000, 17);
+    let (t1, t2) = (events[3_000].ts_ns, events[8_000].ts_ns);
+    events.insert(8_001, Event::new(t2, Source::Launcher, Body::Contents(second.clone())));
+    events.insert(3_001, Event::new(t1, Source::Launcher, Body::Contents(first.clone())));
+    let path = temp_path("contents");
+    let cfg = WriterConfig { keyframe_every_events: 1_000, ..Default::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    assert_eq!(w.captures(), (2, 6 * PAGE_SIZE));
+    w.finish().unwrap();
+
+    let reader = Reader::open(&path).unwrap();
+    let contents: Vec<_> = reader.chunks().into_iter().filter(|c| c.kind == mv_format::ChunkKind::Contents).collect();
+    assert_eq!(contents.iter().map(|c| (c.t_first, c.first_index)).collect::<Vec<_>>(), [(t1, 3_001), (t2, 8_002)]);
+    let mut player = Player::new(reader);
+    let (held, bytes) = player.contents_held();
+    assert!(held == 2 && bytes > 6 * PAGE_SIZE, "{held} captures, {bytes} bytes");
+    // The stream holds each capture's description at its place.
+    let mut at = Vec::new();
+    let mut i = 0u64;
+    player
+        .for_each_event(|e| {
+            if let Body::Contents(c) = &e.body {
+                assert!(c.bytes.is_empty() && c.runs == first.runs, "a description, without the bytes");
+                at.push(i);
+            }
+            i += 1;
+        })
+        .unwrap();
+    assert_eq!(at, [3_001, 8_002]);
+    // Between the two, the model knows the first; its bytes come from its
+    // chunk, exactly as captured.
+    player.seek_time(t1 + 1).unwrap();
+    assert_eq!(player.model().captures().iter().map(|(t, _)| *t).collect::<Vec<_>>(), [t1]);
+    assert_eq!(player.capture(t1).unwrap().as_deref(), Some(&*first));
+    assert_eq!(player.capture(t1 + 1).unwrap(), None, "no capture at that moment");
+    // At the end, from a keyframe written after both.
+    let last_keyframe = player.reader().chunks().into_iter().rfind(|c| c.kind == mv_format::ChunkKind::Keyframe);
+    assert!(last_keyframe.unwrap().first_index > 8_002);
+    player.seek_index(0).unwrap();
+    player.seek_index(player.total_events()).unwrap();
+    assert_eq!(player.model().captures().len(), 2);
+    assert_eq!(fingerprint(player.model()), reference(&events, events.len()));
+    assert_eq!(player.capture(t2).unwrap().as_deref(), Some(&*second));
+    // A file without its index finds its contents chunks again.
+    let full = std::fs::read(&path).unwrap();
+    let cut_path = temp_path("contents-cut");
+    std::fs::write(&cut_path, &full[..full.len() - 16]).unwrap();
+    let reader = Reader::open(&cut_path).unwrap();
+    assert!(reader.was_recovered());
+    let mut player = Player::new(reader);
+    assert_eq!(player.contents_held().0, 2);
+    assert_eq!(player.capture(t2).unwrap().as_deref(), Some(&*second));
+    std::fs::remove_file(&cut_path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn the_recorder_forwards_everything_it_records() {
     let events = session(2_000, 13);

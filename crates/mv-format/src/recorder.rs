@@ -29,6 +29,10 @@ pub struct RecordingStats {
     /// Once a size limit made the recording give back its oldest part:
     /// the time of the earliest moment it still holds (0 before that).
     pub kept_from_ns: AtomicU64,
+    /// Captures of memory contents recorded, and the bytes they copied: a file
+    /// that holds contents must say so.
+    pub captures: AtomicU64,
+    pub captured_bytes: AtomicU64,
 }
 
 pub struct Recorder {
@@ -156,6 +160,9 @@ fn run(
             stats.bytes.store(writer.bytes_kept(), Ordering::Relaxed);
             stats.raw_bytes.store(writer.bytes_raw(), Ordering::Relaxed);
             stats.events.store(writer.events_written(), Ordering::Relaxed);
+            let (captures, captured) = writer.captures();
+            stats.captures.store(captures, Ordering::Relaxed);
+            stats.captured_bytes.store(captured, Ordering::Relaxed);
         }
         if let Err(e) = result {
             failed = true;

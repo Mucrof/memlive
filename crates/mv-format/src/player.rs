@@ -13,7 +13,10 @@
 //! goes no further back than that. So does the recording of a forked child,
 //! which starts from its parent's model (`Writer::start_from`).
 
+use std::sync::Arc;
+
 use anyhow::{Result, bail};
+use mv_core::contents::Capture;
 use mv_core::{Event, Model};
 
 use crate::file::{ChunkKind, ChunkMeta, Reader};
@@ -30,6 +33,9 @@ pub struct Player {
     /// The keyframe the model was loaded from, by its offset in the file;
     /// `None` for the empty model a recording without one starts from.
     base: Option<u64>,
+    /// The capture of memory contents read last, by the offset of its
+    /// chunk: the hex view reads the same one frame after frame.
+    capture: Option<(u64, Arc<Capture>)>,
 }
 
 /// Why `advance` stopped.
@@ -47,7 +53,7 @@ impl Player {
     pub fn new(reader: Reader) -> Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
-        Player { reader, chunks, model: Model::default(), cached: None, playhead, base: None }
+        Player { reader, chunks, model: Model::default(), cached: None, playhead, base: None, capture: None }
     }
 
     pub fn reader(&self) -> &Reader {
@@ -113,6 +119,46 @@ impl Player {
         };
         let last = self.chunks.iter().filter(|c| c.kind != ChunkKind::Index).map(|c| c.t_last).max()?;
         Some((first, last))
+    }
+
+    /// How many captures of memory contents the recording holds, and the
+    /// bytes of their chunks before compression: a recording that holds
+    /// contents says so when it is opened.
+    pub fn contents_held(&self) -> (usize, u64) {
+        let chunks = self.chunks.iter().filter(|c| c.kind == ChunkKind::Contents);
+        chunks.fold((0, 0), |(n, bytes), c| (n + 1, bytes + c.raw_len as u64))
+    }
+
+    /// The capture of memory contents taken at `ts`, with its bytes, read
+    /// from its chunk; `None` if the recording no longer holds it (a
+    /// rewind buffer gives back its oldest part). The model's captures say
+    /// which exist and when.
+    pub fn capture(&mut self, ts: u64) -> Result<Option<Arc<Capture>>> {
+        let found =
+            |chunks: &[ChunkMeta]| chunks.iter().find(|c| c.kind == ChunkKind::Contents && c.t_first == ts).copied();
+        let meta = match found(&self.chunks) {
+            Some(meta) => meta,
+            None => {
+                self.refresh();
+                match found(&self.chunks) {
+                    Some(meta) => meta,
+                    None => return Ok(None),
+                }
+            }
+        };
+        if let Some((at, capture)) = &self.capture
+            && *at == meta.offset
+        {
+            return Ok(Some(capture.clone()));
+        }
+        let capture = match self.reader.read_contents(&meta) {
+            Ok(c) => Arc::new(c),
+            // Given back by a live recording since the list was taken.
+            Err(_) if !self.reader.chunks().iter().any(|c| c.offset == meta.offset) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        self.capture = Some((meta.offset, capture.clone()));
+        Ok(Some(capture))
     }
 
     /// The event at recording index `index`, if it exists.
