@@ -37,6 +37,11 @@ pub trait Follow {
     /// `child` is not followed (there is no room for it): whatever was
     /// made ready for it goes.
     fn decline(&mut self, child: u32);
+    /// Whether `child` can be followed at all: a child whose events are
+    /// collected from its fork only while there is room for it may not be.
+    fn followable(&self, _child: u32) -> bool {
+        true
+    }
     /// The sessions started since the last call, by child, or why one
     /// could not be started (the child may be gone already).
     fn started(&mut self) -> Vec<(u32, Result<Session, String>)>;
@@ -48,9 +53,16 @@ pub trait Follow {
 }
 
 /// Most processes shown at once. When a new child would be one more, the
-/// oldest session of a process that has ended makes room, if there is one;
-/// otherwise the child is reported only in its parent's Events tab.
+/// oldest session of a process that ended at least [`KEEP_ENDED`] ago makes
+/// room, if there is one; otherwise the child is reported only in its
+/// parent's Events tab.
 pub const MAX_PROCESSES: usize = 16;
+
+/// How long the session of a process that ended is kept before it can make
+/// room for another. A program that forks short-lived children by the
+/// thousand a second would otherwise have every one of them followed in
+/// turn, each session started and dropped at once.
+pub const KEEP_ENDED: Duration = Duration::from_secs(5);
 
 /// A child being followed whose session has not started yet.
 struct Pending {
@@ -71,6 +83,8 @@ pub struct Process {
     children_seen: usize,
     /// Its exit was passed on to the follower.
     exit_told: bool,
+    /// When it was first seen to have ended (exited, or its stream gone).
+    ended_at: Option<Instant>,
 }
 
 /// The processes the interface shows, one at a time.
@@ -83,15 +97,25 @@ pub struct Processes {
     /// and the user was told: once is enough.
     told_limit: bool,
     told_follow: bool,
+    /// How long an ended process's session is kept before it can make room
+    /// ([`KEEP_ENDED`]).
+    pub keep_ended: Duration,
 }
 
 impl Processes {
     pub fn new(sessions: Vec<Session>) -> Processes {
         let list = sessions
             .into_iter()
-            .map(|(app, rx)| Process { app, rx, ended: false, children_seen: 0, exit_told: false })
+            .map(|(app, rx)| Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None })
             .collect();
-        let p = Processes { list, active: 0, pending: Vec::new(), told_limit: false, told_follow: false };
+        let p = Processes {
+            list,
+            active: 0,
+            pending: Vec::new(),
+            told_limit: false,
+            told_follow: false,
+            keep_ended: KEEP_ENDED,
+        };
         p.sync_focus();
         p
     }
@@ -148,6 +172,11 @@ impl Processes {
                 }
             }
         }
+        for p in &mut self.list {
+            if p.ended_at.is_none() && (p.ended || p.app.live().exited().is_some()) {
+                p.ended_at = Some(Instant::now());
+            }
+        }
         // The children reported since the last call, by every process, with
         // the copy of the parent's model taken at the fork, if one was.
         let mut new: Vec<(Pending, Option<Model>)> = Vec::new();
@@ -189,14 +218,18 @@ impl Processes {
             if known(p.child) {
                 continue;
             }
-            if self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow) {
+            if !follow.followable(p.child)
+                || (self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow))
+            {
                 follow.decline(p.child);
                 if !self.told_limit {
                     self.told_limit = true;
                     let text = format!(
                         "not following child process {} ({}), nor later ones while {MAX_PROCESSES} processes are \
-                         running and followed",
-                        p.child, p.name
+                         shown (one that ended makes room {} s after)",
+                        p.child,
+                        p.name,
+                        KEEP_ENDED.as_secs()
                     );
                     self.list[self.active].app.set_status(text);
                 }
@@ -227,7 +260,7 @@ impl Processes {
                 } else {
                     format!("from {late:.2} s after it was reported")
                 };
-                self.list.push(Process { app, rx, ended: false, children_seen: 0, exit_told: false });
+                self.list.push(Process { app, rx, ended: false, children_seen: 0, exit_told: false, ended_at: None });
                 self.sync_focus();
                 format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
             }
@@ -236,10 +269,12 @@ impl Processes {
         self.list[self.active].app.set_status(text);
     }
 
-    /// Drops the oldest session of a child that has ended, unless it is
-    /// shown, to make room for another; true if there was one.
+    /// Drops the oldest session of a child that ended at least
+    /// [`KEEP_ENDED`] ago, unless it is shown, to make room for another;
+    /// true if there was one.
     fn make_room(&mut self, follow: &mut dyn Follow) -> bool {
-        let gone = |p: &Process| p.ended || p.app.live().exited().is_some();
+        let keep = self.keep_ended;
+        let gone = |p: &Process| p.ended_at.is_some_and(|t| t.elapsed() >= keep);
         let Some(k) = (1..self.list.len()).find(|&k| k != self.active && gone(&self.list[k])) else { return false };
         // Its interface goes first: it holds senders its collectors wait
         // for when they stop.

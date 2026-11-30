@@ -949,6 +949,11 @@ impl Collectors {
             Some(_) => (None, String::new()),
             None => start_tracer(pid, poll, launch.as_ref(), &tx, family)?,
         };
+        if let (Some(f), Some(t)) = (family, &tracer)
+            && t.follows_forks
+        {
+            f.set_streaming();
+        }
         let mut sources: Vec<String> = Vec::new();
         if let Some(t) = &tracer {
             cfg.interval = RECONCILE_INTERVAL;
@@ -1375,6 +1380,10 @@ impl mv_tui::Follow for Follower {
 
     fn decline(&mut self, child: u32) {
         self.family.close(child);
+    }
+
+    fn followable(&self, child: u32) -> bool {
+        self.family.followable(child)
     }
 
     fn exited(&mut self, child: u32) {

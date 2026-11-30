@@ -203,7 +203,8 @@ fn an_ended_child_makes_room_for_a_new_one() {
     procs.ingest(Instant::now() + Duration::from_secs(1));
     procs.follow_children(Some(&mut follow));
     assert!(!follow.asked.iter().any(|&(c, _)| c == 200));
-    // The second child exits: the next one takes its place.
+    // The second child exits: its session stays a while, then the next
+    // child takes its place.
     follow.feeds[1]
         .send(Message::Events(vec![Event::new(9, Source::ProcPoll, Body::Exit(Default::default()))]))
         .unwrap();
@@ -212,7 +213,14 @@ fn an_ended_child_makes_room_for_a_new_one() {
     procs.ingest(Instant::now() + Duration::from_secs(1));
     procs.follow_children(Some(&mut follow));
     assert_eq!(follow.exited, vec![102], "its collectors can stop");
+    assert!(follow.unfollowed.is_empty(), "an ended child's session is kept for a while");
+    assert!(!follow.asked.iter().any(|&(c, _)| c == 201));
+    assert!(follow.declined.contains(&201));
+    procs.keep_ended = Duration::ZERO;
+    tx.send(Message::Events(vec![fork(202)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
     assert_eq!(follow.unfollowed, vec![102]);
-    assert!(follow.asked.iter().any(|&(c, _)| c == 201));
+    assert!(follow.asked.iter().any(|&(c, _)| c == 202));
     assert!(procs.list.iter().all(|p| p.app.target.pid != 102));
 }

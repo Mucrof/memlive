@@ -188,6 +188,8 @@ pub struct Tracer {
     /// this machine when tracing started (see `calibrate`), or why it could
     /// not be.
     pub uprobe_cost: Result<calibrate::UprobeCost, String>,
+    /// The target's children are followed from their fork.
+    pub follows_forks: bool,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
 }
@@ -602,6 +604,7 @@ impl Tracer {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TraceStats::default());
         let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
+        let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
         let target =
             Proc { tx: tx.clone(), translator, calls: CallCounts::default(), batch: Vec::new(), symbols: None };
@@ -644,6 +647,7 @@ impl Tracer {
             allocator,
             annotations,
             uprobe_cost,
+            follows_forks,
             _symbols: symbols,
         })
     }

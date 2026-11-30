@@ -9,6 +9,14 @@
 //! collectors (polling, residency and the rest) around it. When both the
 //! tracer and the agent watch a child (a program launched as root), they
 //! share its stream.
+//!
+//! At most [`MAX_STREAMS`] streams are open at once, from the fork until the
+//! child's session stops or the interface declines the child: the interface
+//! shows at most that many children next to the target, and a program that
+//! forks thousands of times a second would otherwise make mviewer open a
+//! stream, start a sequencer and copy the parent's model for each child. The
+//! others are reported in their parent's events only, as the interface does
+//! when it has no room.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +25,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use mv_core::{Message, Source};
+
+/// Most streams open at once: as many children as the interface shows
+/// besides the target.
+pub const MAX_STREAMS: usize = mv_tui::sessions::MAX_PROCESSES - 1;
 
 /// A child's stream.
 struct Stream {
@@ -50,6 +62,9 @@ pub struct Family {
     streams: Mutex<HashMap<u32, Stream>>,
     /// Set once mviewer quits: no new child is followed.
     closed: AtomicBool,
+    /// A reader follows children from their fork: a child without a
+    /// stream is then not followed at all (see [`Family::followable`]).
+    streaming: AtomicBool,
 }
 
 impl Family {
@@ -64,6 +79,9 @@ impl Family {
             return None;
         }
         let mut streams = self.streams();
+        if !streams.contains_key(&child) && streams.len() >= MAX_STREAMS {
+            return None;
+        }
         let s = streams.entry(child).or_insert_with(|| {
             let (tx, unsorted) = mv_core::pipeline();
             let (sorted_tx, collected) = mv_core::pipeline();
@@ -90,6 +108,19 @@ impl Family {
         let s = streams.get_mut(&child)?;
         let (collected, sequencer) = s.pipeline.take()?;
         Some(Feed { tx: s.tx.clone(), collected, sequencer, copy: s.copy, ebpf: s.ebpf, agent: s.agent })
+    }
+
+    /// A reader follows children from their fork.
+    pub fn set_streaming(&self) {
+        self.streaming.store(true, Ordering::Release);
+    }
+
+    /// Whether the interface may follow `child`: while a reader follows
+    /// children from their fork, only one with a stream. One without was
+    /// refused for lack of room, and starting a tracer of its own instead
+    /// would bring back what following from the fork saves.
+    pub fn followable(&self, child: u32) -> bool {
+        !self.streaming.load(Ordering::Acquire) || self.streams().contains_key(&child)
     }
 
     /// Forgets `child`'s stream. If no session took it, its events go:
