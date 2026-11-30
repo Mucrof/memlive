@@ -18,7 +18,7 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   memory is (code, heap, stack, file, shared, anonymous); other color modes
   (`c`) show permissions, objects, page states, recent writes, recent
   accesses, copy-on-write sharing, and for the heap the allocation site,
-  thread or arena.
+  thread, arena, age or size class.
 - **Pages**: how much of each cell is in RAM (darker shades of the same
   color, `o`), and how much of it is mapped or, in heaps, held by live
   blocks (bar height, `f`).
