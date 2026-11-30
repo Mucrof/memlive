@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::heapview::{self, Baseline, SiteSort, Solo};
 use crate::history::{Mode, RecordingInfo, Timeline, Watch, describe};
+use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 
 /// Zoom steps multiply or divide the granularity by this factor.
@@ -234,6 +235,9 @@ pub struct App {
     pub color_mode: ColorMode,
     /// The colors given so far to files, sites, threads and arenas.
     pub keyed: std::cell::RefCell<KeyedHues>,
+    /// What the legend listed lately, so that it holds still while the
+    /// view does.
+    pub legend: std::cell::RefCell<LegendMemory>,
     pub truecolor: bool,
     /// What is shown: the present, a frozen copy, or a moment of the recording.
     pub mode: Mode,
@@ -284,6 +288,7 @@ impl App {
             grid: GridState::default(),
             color_mode: ColorMode::Kind,
             keyed: Default::default(),
+            legend: Default::default(),
             truecolor: detect_truecolor(),
             mode: Mode::Live,
             player: None,

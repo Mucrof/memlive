@@ -73,6 +73,17 @@ impl FillLevel {
             FillLevel::Empty => "none",
         }
     }
+
+    /// The level in a sentence, for the inspector.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            FillLevel::Full => "all",
+            FillLevel::ThreeQuarters => "¾ or more",
+            FillLevel::Half => "half or more",
+            FillLevel::Less => "under half",
+            FillLevel::Empty => "none",
+        }
+    }
 }
 
 /// What a cell's bar measures.
@@ -137,6 +148,8 @@ pub struct Seen {
     pub hues: HashMap<Hue, u64>,
     /// Residency steps drawn.
     pub steps: HashSet<InRam>,
+    /// How the cursor's cell looks under the cursor's brackets.
+    pub cursor: Option<Look>,
     /// The hex view drew this frame instead of the grid: its colors are
     /// those of the mappings pointers point into.
     pub hex: bool,
@@ -204,7 +217,8 @@ impl<'a> Painter<'a> {
     }
 
     /// The look of the cell at `addr`, or `None` if nothing is mapped there.
-    /// Records the hue and the residency step for the legend.
+    /// Records the hue and the residency step for the legend, and the look
+    /// of the cursor's cell for the inspector.
     pub fn look(&mut self, addr: u64, cell: &CellSummary) -> Option<Look> {
         let class = cell.dominant?;
         let mapped_pages = cell.mapped_pages();
@@ -229,6 +243,9 @@ impl<'a> Painter<'a> {
         let look =
             Look { base, rgb: shades.rgb(step), color: shades.color(step), in_ram, fill, unknown: cell.unknown, hue };
         *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
+        if self.app.grid.cursor == Some(addr) && self.app.hex.is_none() {
+            self.seen.cursor = Some(look.clone());
+        }
         Some(look)
     }
 
@@ -426,6 +443,17 @@ mod tests {
         use FillLevel::*;
         assert_eq!(levels, [Empty, Less, Less, Half, Half, ThreeQuarters, ThreeQuarters, Full]);
         assert!(levels.iter().all(|l| l.glyph() != "▇" && l.glyph() != "▊"));
+    }
+
+    #[test]
+    fn the_cursor_cell_is_recorded() {
+        let mut app = scanned();
+        app.grid.cursor = Some(0x14000);
+        let mut p = Painter::new(&app);
+        p.look(0x10000, &cell(4));
+        assert_eq!(p.seen.cursor, None);
+        let look = p.look(0x14000, &cell(0)).unwrap();
+        assert_eq!(p.seen.cursor, Some(look));
     }
 
     #[test]

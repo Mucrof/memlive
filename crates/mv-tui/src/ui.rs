@@ -16,8 +16,9 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wra
 use crate::app::{App, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows};
 use crate::heapview::{Solo, arena_rows, short_name, site_name, site_rows};
 use crate::history::Mode;
-use crate::paint::{FillLevel, FillOf, Look, Painter, Seen, bars_shown, residency_shown};
-use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label, to_color};
+use crate::legend;
+use crate::paint::{FillOf, Look, Painter, Seen};
+use crate::palette::{Hue, kind_rgb, to_color};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -40,7 +41,7 @@ fn cursor_style(truecolor: bool) -> Style {
     Style::new().fg(Color::White).bg(to_color(CURSOR_RGB, truecolor)).bold()
 }
 
-fn dim() -> Style {
+pub(crate) fn dim() -> Style {
     Style::new().fg(Color::Indexed(244))
 }
 
@@ -629,7 +630,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
-    let legend = legend_lines(app, seen, inner.width as usize, budget);
+    let legend = legend::lines(app, seen, inner.width as usize, budget, std::time::Instant::now());
     let [top, bottom] =
         Layout::vertical([Constraint::Min(4), Constraint::Length(legend.len() as u16 + 1)]).areas(inner);
 
@@ -645,6 +646,9 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
         lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
         lines.push(kv("", format!("…{cell_end:#x})")));
+        if let Some(look) = &seen.cursor {
+            lines.extend(look_lines(app, look));
+        }
         lines.extend(page_lines(app, cursor, cell_end));
         lines.extend(block_lines(app, cursor, cell_end));
         lines.push(Line::raw(""));
@@ -733,6 +737,36 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     f.render_widget(Paragraph::new(legend), bottom);
 }
 
+/// How the cursor's cell looks on the map, which the cursor hides, and
+/// what its color, shade and bar say: the legend's entry for it, in words.
+fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
+    let (style, glyph) = cell_style(look, app.truecolor);
+    let glyph = if app.grid.dense { "█" } else { glyph };
+    let mut why = Vec::new();
+    if look.unknown && !app.grid.dense {
+        why.push("contents unknown".to_string());
+    }
+    if let Some(step) = look.in_ram {
+        why.push(step.phrase().to_string());
+    }
+    if let Some(fill) = look.fill.filter(|_| !look.unknown && !look.unscanned()) {
+        let of = match fill.of {
+            FillOf::Mapped => "mapped",
+            FillOf::LiveBlocks => "in live blocks",
+        };
+        why.push(format!("{} {of}", fill.level.phrase()));
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{:<8}", "looks"), dim()),
+        Span::styled(glyph.repeat(2), style),
+        Span::raw(format!(" {}", legend::hue_label(app, &look.hue))),
+    ])];
+    if !why.is_empty() {
+        lines.push(kv("", why.join(", ")));
+    }
+    lines
+}
+
 /// The traced heap blocks in the cursor's cell: for a small cell each block
 /// with its size, age, thread and site; for a large one the totals.
 fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
@@ -777,7 +811,7 @@ fn block_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     lines
 }
 
-fn thread_label(app: &App, tid: u32) -> String {
+pub(crate) fn thread_label(app: &App, tid: u32) -> String {
     match app.view().threads().get(&tid) {
         Some(t) => format!("{tid} {}", t.name),
         None => tid.to_string(),
@@ -875,182 +909,8 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     out
 }
 
-/// The neutral color the legend shows the residency steps in.
-const LEGEND_NEUTRAL: (u8, u8, u8) = (215, 215, 215);
-
-/// What a hue stands for, in words.
-fn hue_label(app: &App, hue: &Hue) -> String {
-    match hue {
-        Hue::Kind(k) => k.label().to_string(),
-        Hue::Perms(key) => perms_label(*key),
-        Hue::Anonymous => "anonymous memory".to_string(),
-        Hue::Object { name, .. } if name.starts_with('/') => name.rsplit('/').next().unwrap_or(name).to_string(),
-        Hue::Object { name, .. } => name.to_string(),
-        Hue::Page(p) => p.label().to_string(),
-        Hue::Site { name, .. } => short_name(name).to_string(),
-        Hue::Thread { tid, .. } => {
-            format!("{}{}", thread_label(app, *tid), if *tid == app.target.pid { " (main)" } else { "" })
-        }
-        Hue::Arena { id, .. } => id.label(),
-        Hue::Bloat => "free but in RAM (bloat)".to_string(),
-        Hue::UnknownHeap => "heap from before tracing".to_string(),
-        Hue::NoBlock => "no live block".to_string(),
-        Hue::SoloOther => "other blocks (solo)".to_string(),
-        Hue::Grew => "grew".to_string(),
-        Hue::Shrank => "shrank".to_string(),
-        Hue::Same => "unchanged".to_string(),
-    }
-}
-
-/// The two characters that stand for a hue in the legend, drawn as the map
-/// draws it. Where brightness shows residency, the first is the color in
-/// RAM and the second the color not in RAM, so that a dark cell can be
-/// matched to its entry as easily as a bright one.
-fn swatch(hue: &Hue, shading: bool, truecolor: bool) -> Vec<Span<'static>> {
-    let shades = ShadeSet::new(hue.rgb(), truecolor);
-    let style = |step| Style::new().fg(shades.color(step));
-    match hue {
-        Hue::UnknownHeap => vec![Span::styled("╱╱", style(InRam::All))],
-        Hue::Page(PageState::Unknown) => vec![Span::styled("??", style(InRam::All))],
-        _ if shading && hue.shows_residency() => {
-            vec![Span::styled("█", style(InRam::All)), Span::styled("█", style(InRam::None))]
-        }
-        _ => vec![Span::styled("██", style(InRam::All))],
-    }
-}
-
-/// The legend: what every color and glyph on screen means. It is built from
-/// what the frame drew, so it neither explains colors that are not there nor
-/// leaves out one that is. At most `budget` lines of `width` characters.
-fn legend_lines(app: &App, seen: &Seen, width: usize, budget: usize) -> Vec<Line<'static>> {
-    let truecolor = app.truecolor;
-    let shading = !seen.hex && residency_shown(app);
-    let dense = app.grid.dense && !seen.hex;
-    let title = if seen.hex {
-        "pointers: colored by the kind they point to".to_string()
-    } else {
-        match (&app.diff, app.color_mode) {
-            (Some(b), ColorMode::Diff) => format!("color: live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
-            _ => format!("color: {} (c)", app.color_mode.label()),
-        }
-    };
-    let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
-
-    // One entry per hue drawn: the many generated colors (files, sites,
-    // threads, arenas) one per line, by how much of the screen they cover;
-    // the fixed palettes in their own order, two per line when they fit.
-    let entry = |hue: &Hue, room: usize| {
-        let mut spans = swatch(hue, shading, truecolor);
-        spans.push(Span::styled(format!(" {}", clip(&hue_label(app, hue), room.saturating_sub(3))), dim()));
-        spans
-    };
-    let mut keyed: Vec<(&Hue, u64)> = seen.hues.iter().filter(|(h, _)| h.is_keyed()).map(|(h, n)| (h, *n)).collect();
-    keyed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    let mut fixed: Vec<&Hue> = seen.hues.keys().filter(|h| !h.is_keyed()).collect();
-    fixed.sort();
-    // Each line with the number of hues it explains.
-    let mut entries: Vec<(Line<'static>, usize)> =
-        keyed.iter().map(|(h, _)| (Line::from(entry(h, width)), 1)).collect();
-    let half = width / 2;
-    if fixed.iter().all(|h| hue_label(app, h).chars().count() + 4 <= half) {
-        for pair in fixed.chunks(2) {
-            let mut spans = Vec::new();
-            for h in pair {
-                let mut e = entry(h, half);
-                let used: usize = e.iter().map(|s| s.width()).sum();
-                e.push(Span::raw(" ".repeat(half.saturating_sub(used))));
-                spans.extend(e);
-            }
-            entries.push((Line::from(spans), pair.len()));
-        }
-    } else {
-        entries.extend(fixed.iter().map(|h| (Line::from(entry(h, width)), 1)));
-    }
-
-    let mut footer: Vec<Line<'static>> = Vec::new();
-    let note = |text: &str| Line::styled(clip(text, width), dim());
-    if seen.hex {
-        footer.push(note("underlined: points into a mapping (f follows)"));
-    } else if app.color_mode != ColorMode::Pages {
-        if shading {
-            let mut spans = vec![Span::styled("in RAM ", dim())];
-            for step in InRam::STEPS {
-                spans.push(Span::styled("██", Style::new().fg(to_color(step.apply(LEGEND_NEUTRAL), truecolor))));
-                spans.push(Span::styled(format!(" {} ", step.label()), dim()));
-            }
-            spans.push(Span::styled("(o)", dim()));
-            footer.push(Line::from(spans));
-        } else if !app.grid.shading {
-            footer.push(note("in RAM: not shown (o shows it)"));
-        } else {
-            footer.push(note("in RAM: not known, no page scanned yet"));
-        }
-    }
-    if !seen.hex && !dense {
-        if bars_shown(app) {
-            let mut text = "mapped".to_string();
-            for level in FillLevel::BARS {
-                text.push_str(&format!(" {} {}", level.glyph(), level.label()));
-            }
-            footer.push(note(&format!("{text} · none (f)")));
-            if seen.heap_glyphs {
-                footer.push(note("  in heaps: share in live blocks"));
-            }
-        } else {
-            footer.push(note("mapped: not shown (f shows it)"));
-        }
-        if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {
-            footer.push(note("╱╱ heap from before tracing"));
-        }
-        if seen.unscanned {
-            footer.push(note("?? pages not scanned yet"));
-        }
-    }
-    if dense {
-        footer.push(note("dense: color only, no bars or contours (D)"));
-        if seen.steps.contains(&InRam::Unscanned) {
-            footer.push(note("darkest also: pages not scanned yet"));
-        }
-    }
-    if app.grid.borders && !seen.hex && !dense {
-        footer.push(note("thin dark line: mapping boundary (b)"));
-    }
-    if seen.stack_pointers {
-        footer.push(note("▸◂ where a thread's stack pointer is"));
-    }
-    if seen.watched {
-        footer.push(note("<> the watched cell (w)"));
-    }
-    if let Some(solo) = &app.solo {
-        let who = match solo {
-            Solo::Site(name) => short_name(name).to_string(),
-            Solo::Thread(tid) => format!("thread {tid}"),
-        };
-        footer.push(note(&format!("solo: {who} (s ends it)")));
-    }
-
-    // Too long: keep at least a few entries, dropping the last notes first,
-    // then shorten the list of entries.
-    let min_entries = entries.len().min(3);
-    while header.len() + min_entries + footer.len() > budget && !footer.is_empty() {
-        footer.pop();
-    }
-    let room = budget.saturating_sub(header.len() + footer.len());
-    let mut lines = header;
-    if entries.len() > room {
-        let shown = room.saturating_sub(1);
-        let hidden: usize = entries[shown..].iter().map(|(_, n)| n).sum();
-        lines.extend(entries.into_iter().take(shown).map(|(l, _)| l));
-        lines.push(note(&format!("… and {hidden} more colors on screen")));
-    } else {
-        lines.extend(entries.into_iter().map(|(l, _)| l));
-    }
-    lines.extend(footer);
-    lines
-}
-
 /// `text` cut to `width` characters, with an ellipsis if it was longer.
-fn clip(text: &str, width: usize) -> String {
+pub(crate) fn clip(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.to_string();
     }
@@ -1534,7 +1394,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::raw("  Color says what the memory is, by the mode c selects. Its shade says how much of a"),
         Line::raw("  cell is in RAM, in three steps: all of it, some, none (swapped-out pages and the zero"),
         Line::raw("  page count as not in RAM; the page-state mode tells them apart). ?? marks pages not"),
-        Line::raw("  scanned yet. Each legend entry shows its color in RAM and, beside it, not in RAM."),
+        Line::raw("  scanned yet. Each legend entry shows its color's three shades: all, some, none in RAM."),
         Line::raw("  A cell's bar shows how much of it is mapped (█ all ▆ ¾ ▄ ½ ▂ less, f turns bars off);"),
         Line::raw("  in the allocator's memory, while allocations are traced, how much is in live blocks,"),
         Line::raw("  and ╱╱ marks allocator memory from before tracing started, whose contents are unknown."),

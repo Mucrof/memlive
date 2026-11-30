@@ -192,11 +192,17 @@ impl Hue {
         !matches!(self, Hue::Page(_) | Hue::NoBlock | Hue::SoloOther | Hue::UnknownHeap)
     }
 
-    /// Whether the hue is one of many generated colors (a file, a site, a
-    /// thread, an arena), listed by how much of the screen it covers rather
-    /// than in a fixed order.
-    pub fn is_keyed(&self) -> bool {
-        matches!(self, Hue::Object { .. } | Hue::Site { .. } | Hue::Thread { .. } | Hue::Arena { .. })
+    /// The color slot of one of the many generated colors (a file, a site,
+    /// a thread, an arena), `None` for the fixed palettes. Slots are handed
+    /// out in the order keys are first drawn, which makes them the
+    /// legend's order: it holds still as long as the session.
+    pub fn slot(&self) -> Option<u32> {
+        match self {
+            Hue::Object { slot, .. } | Hue::Site { slot, .. } | Hue::Thread { slot, .. } | Hue::Arena { slot, .. } => {
+                Some(*slot)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -280,6 +286,16 @@ impl InRam {
             InRam::Some => "some",
             InRam::None => "none",
             InRam::Unscanned => "not scanned",
+        }
+    }
+
+    /// The step in a sentence, for the inspector.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            InRam::All => "all in RAM",
+            InRam::Some => "partly in RAM",
+            InRam::None => "not in RAM",
+            InRam::Unscanned => "not scanned yet",
         }
     }
 
