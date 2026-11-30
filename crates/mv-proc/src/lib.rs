@@ -6,6 +6,7 @@
 //! residency watcher (page tables through pagemap). The model never needs to
 //! know which source an event came from.
 
+pub mod capture;
 pub mod clock;
 pub mod doctor;
 pub mod heapwalk;

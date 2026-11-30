@@ -33,6 +33,80 @@ fn reads_a_live_child() {
     launch::terminate(&mut child);
 }
 
+/// A capture of memory contents copies what is in RAM, exactly, says what the
+/// other pages were, and lets the program go on.
+#[test]
+fn captures_a_child_s_memory_while_its_threads_are_stopped() {
+    use mv_core::contents::{Missing, PageCopy};
+    use mv_core::pages::PAGE_SIZE;
+    use mv_proc::capture::{CaptureRequest, capture};
+    let mut child = sleeper();
+    let pid = child.id();
+    // The program's own file, once its code ran: it is asleep, past the
+    // dynamic loader, which maps the C library.
+    let state = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit(')').next().unwrap().split_whitespace().next().unwrap().to_string()
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let image = loop {
+        let MapsRead::Live(vmas) = target::read_maps(pid).unwrap() else { panic!("child is gone") };
+        let found = vmas.iter().find(|v| v.offset == 0 && v.name.as_deref().is_some_and(|n| n.ends_with("/sleep")));
+        let libc = vmas.iter().any(|v| v.name.as_deref().is_some_and(|n| n.contains("libc.so")));
+        match found {
+            Some(v) if libc && state() == "S" => break (v.clone(), vmas),
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => panic!("sleep never went to sleep"),
+        }
+    };
+    let (file, vmas) = image;
+    // Every mapping of the program's file: the pages it touched are in
+    // its page tables and copied; the others are not read, although the
+    // kernel may hold them in its page cache (it read the ELF header
+    // through the file, not through the mapping).
+    let path = file.name.clone().unwrap();
+    let mine: Vec<_> = vmas.iter().filter(|v| v.name == file.name).collect();
+    let end = mine.iter().map(|v| v.end).max().unwrap();
+    let req = CaptureRequest { start: file.start, end, label: "mark 1".into() };
+    let before = mv_proc::clock::monotonic_ns();
+    let (ts, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    assert!(ts >= before && c.stopped_ns > 0, "stamped when the threads stopped, for {} ns", c.stopped_ns);
+    assert_eq!(&*c.label, "mark 1");
+    // Its code, which nothing writes (unlike the relocated data the
+    // dynamic loader makes read-only afterwards), is the file's bytes.
+    let bytes = std::fs::read(&*path).unwrap();
+    let mut compared = 0;
+    for v in mine.iter().filter(|v| v.perms.exec) {
+        for page in (v.start..v.end).step_by(PAGE_SIZE as usize) {
+            if let Ok(got) = c.read(page, PAGE_SIZE) {
+                let at = (v.offset + page - v.start) as usize;
+                let want = &bytes[at..(at + PAGE_SIZE as usize).min(bytes.len())];
+                assert!(got == want, "page {page:#x} differs from the file at {at:#x}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 0, "the code that ran is in RAM");
+    assert_eq!(c.copied(), c.bytes.len() as u64);
+    // The stack: its top is in RAM, most of the rest was never touched.
+    let stack = vmas.iter().find(|v| v.name.as_deref() == Some("[stack]")).unwrap();
+    let req = CaptureRequest { start: stack.start, end: stack.end, label: "mark 2".into() };
+    let (_, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    let (by, unmapped) = c.bytes_by_state();
+    assert!(by[PageCopy::Copied as usize] > 0 && by[PageCopy::NotInRam as usize] > 0, "{by:?}");
+    assert_eq!((by.iter().sum::<u64>(), unmapped), (stack.end - stack.start, 0));
+    assert!(c.read(stack.end - 8, 8).is_ok());
+    assert_eq!(c.read(stack.start, 8), Err(Missing::Page(PageCopy::NotInRam)), "never touched, and not read");
+    // The program goes on: once its interrupted sleep restarts, it sleeps
+    // again, rather than staying stopped by a tracer ("t").
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while state() != "S" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state(), "S", "the threads were let go");
+    launch::terminate(&mut child);
+}
+
 #[test]
 fn poller_builds_the_model_and_reports_exit() {
     let child = sleeper();
