@@ -755,8 +755,10 @@ impl Heap {
                 }
             }
         } else {
+            // A block of 0 bytes (malloc(0)) counts as one, as page records
+            // count it, so that a range shows the same at every zoom.
             for (a, al) in self.overlapping(start, end) {
-                let bytes = (a + al.size).min(end) - a.max(start);
+                let bytes = (a + al.size.max(1)).min(end) - a.max(start);
                 s.allocated += bytes;
                 if a >= start {
                     s.count += 1;
@@ -1389,6 +1391,17 @@ mod tests {
         assert_eq!(h.known_free_in(0x1000, 0x2000), 100);
         assert_eq!(h.summary(0x2000, 0x4000).allocated, 5000);
         assert_eq!(h.summary(0x3000, 0x3100).allocated, 0x100);
+    }
+
+    #[test]
+    fn a_block_of_no_bytes_counts_the_same_at_every_zoom() {
+        let mut h = Heap::default();
+        h.alloc(0x1010, 0, 1, 1, 1);
+        h.alloc(0x1100, 32, 1, 1, 1);
+        let page = h.summary(0x1000, 0x2000);
+        let parts = h.summary(0x1000, 0x1080).allocated + h.summary(0x1080, 0x2000).allocated;
+        assert_eq!((page.allocated, page.count), (33, 2));
+        assert_eq!(parts, page.allocated);
     }
 
     #[test]
