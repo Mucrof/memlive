@@ -57,6 +57,10 @@ pub enum ColorMode {
     /// back which were used since, through the kernel's idle page tracking;
     /// that needs root.
     Accesses,
+    /// Which pages share their frame of physical memory with other mappings
+    /// (the copy-on-write view): after a fork, the parent's pages with the
+    /// child, until one of them writes and copies them.
+    Sharing,
     /// Heap blocks by allocation site (the code that asked for them); other
     /// memory is gray. Needs allocation tracing.
     Site,
@@ -79,7 +83,8 @@ impl ColorMode {
             ColorMode::Object => ColorMode::Pages,
             ColorMode::Pages => ColorMode::Writes,
             ColorMode::Writes => ColorMode::Accesses,
-            ColorMode::Accesses if heap => ColorMode::Site,
+            ColorMode::Accesses => ColorMode::Sharing,
+            ColorMode::Sharing if heap => ColorMode::Site,
             ColorMode::Site => ColorMode::Thread,
             ColorMode::Thread => ColorMode::Arena,
             _ => ColorMode::Kind,
@@ -99,6 +104,7 @@ impl ColorMode {
             ColorMode::Pages => "page state",
             ColorMode::Writes => "recent writes",
             ColorMode::Accesses => "recent accesses",
+            ColorMode::Sharing => "sharing (copy-on-write)",
             ColorMode::Site => "allocation site",
             ColorMode::Thread => "allocating thread",
             ColorMode::Arena => "arena",
@@ -186,7 +192,58 @@ pub enum Hue {
     Accessed(HeatAge),
     /// Access heat: no page of the cell could be told about (none in RAM,
     /// or all shared with other processes), nor was one seen used lately.
+    /// The copy-on-write view: no page of the cell in RAM, as far as the
+    /// latest scans saw.
     NotTracked,
+    /// The copy-on-write view: how most of the cell's pages in RAM are
+    /// shared.
+    Shared(Sharing),
+}
+
+/// How widely a cell's pages in RAM share their frames, in the steps the
+/// copy-on-write view colors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Sharing {
+    /// Mapped by this process alone.
+    Private,
+    /// Shared with one other mapping: a forked child, typically.
+    WithOne,
+    /// Shared with two or more other mappings.
+    WithMore,
+    /// Shared, how widely unknown: without root, or for frames the kernel
+    /// keeps no count of (the zero page).
+    Shared,
+}
+
+impl Sharing {
+    /// The class most of the counted pages are in, if any page is.
+    pub fn dominant(c: &mv_core::pages::SharingCounts) -> Option<Sharing> {
+        let classes = [
+            (c.private, Sharing::Private),
+            (c.with_one, Sharing::WithOne),
+            (c.with_more, Sharing::WithMore),
+            (c.shared, Sharing::Shared),
+        ];
+        classes.into_iter().filter(|(n, _)| *n > 0).max_by_key(|(n, _)| *n).map(|(_, s)| s)
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Sharing::Private => (90, 150, 220),
+            Sharing::WithOne => (240, 150, 40),
+            Sharing::WithMore => (190, 100, 210),
+            Sharing::Shared => (220, 200, 90),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sharing::Private => "private: this process alone",
+            Sharing::WithOne => "shared with one other (fork, copy-on-write)",
+            Sharing::WithMore => "shared with more mappings",
+            Sharing::Shared => "shared, how widely unknown",
+        }
+    }
 }
 
 /// How long ago a cell was last seen written (or used), in the steps the
@@ -254,6 +311,7 @@ impl Hue {
             Hue::Same => (90, 125, 200),
             Hue::Written(age) | Hue::Accessed(age) => age.rgb(),
             Hue::NotTracked => (48, 48, 54),
+            Hue::Shared(s) => s.rgb(),
         }
     }
 
@@ -802,8 +860,9 @@ mod tests {
         assert_eq!(HeatAge::of(None, now), HeatAge::Older);
         assert_eq!(ColorMode::Pages.next(false), ColorMode::Writes);
         assert_eq!(ColorMode::Writes.next(false), ColorMode::Accesses);
-        assert_eq!(ColorMode::Accesses.next(true), ColorMode::Site);
-        assert_eq!(ColorMode::Accesses.next(false), ColorMode::Kind);
+        assert_eq!(ColorMode::Accesses.next(true), ColorMode::Sharing);
+        assert_eq!(ColorMode::Sharing.next(true), ColorMode::Site);
+        assert_eq!(ColorMode::Sharing.next(false), ColorMode::Kind);
     }
 
     #[test]

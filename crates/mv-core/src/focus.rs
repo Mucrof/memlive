@@ -18,6 +18,9 @@ pub struct Focus {
     /// Access heat is shown: the residency scanner marks the pages in view idle
     /// periodically and reports those used since.
     access_heat: AtomicBool,
+    /// The copy-on-write view is shown: pages in view are scanned for which
+    /// share their frames with other mappings.
+    sharing: AtomicBool,
 }
 
 impl Focus {
@@ -46,5 +49,13 @@ impl Focus {
 
     pub fn access_heat(&self) -> bool {
         self.access_heat.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sharing(&self, on: bool) {
+        self.sharing.store(on, Ordering::Relaxed);
+    }
+
+    pub fn sharing(&self) -> bool {
+        self.sharing.load(Ordering::Relaxed)
     }
 }

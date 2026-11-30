@@ -231,6 +231,14 @@ impl Model {
                 self.apply_scan(ts, *start, *end, runs);
                 false
             }
+            Body::Sharing { start, end, runs } => {
+                for (s, e) in self.pieces_born_by(*start, *end, ts) {
+                    let first = runs.partition_point(|r| r.1 <= s);
+                    let last = first + runs[first..].partition_point(|r| r.0 < e);
+                    self.residency.apply_sharing(s, e, &runs[first..last]);
+                }
+                false
+            }
             Body::Accesses { start, end, tracked, accessed } => {
                 // Runs are sorted and disjoint: give each mapping its own.
                 let within = |runs: &'_ [(u64, u64)], s: u64, e: u64| {
@@ -1279,6 +1287,30 @@ mod tests {
         m.apply(at(50, Body::Map(anon(0x1000, 0x3000, "rw-p"))));
         m.apply(round(45, vec![(0x1000, 0x3000)], vec![(0x1000, 0x3000)]));
         assert_eq!(m.residency().last_accessed(0x1000, 0x3000), None);
+    }
+
+    #[test]
+    fn sharing_scans_say_which_pages_share_their_frames() {
+        use crate::pages::Sharers;
+        let mut m = Model::default();
+        m.apply(at(10, Body::Map(anon(0x1000, 0x9000, "rw-p"))));
+        let scan = |ts, runs: Vec<(u64, u64, u8)>| {
+            Event::new(ts, Source::PageScan, Body::Sharing { start: 0x1000, end: 0x9000, runs })
+        };
+        // Just after a fork: every page shared with the child.
+        m.apply(scan(20, vec![(0x1000, 0x9000, 2)]));
+        assert_eq!(m.residency().sharing(0x1000, 0x9000).with_one, 8);
+        // The parent wrote two pages: they are its own now. One page left
+        // RAM, and one is shared, how widely is unknown.
+        m.apply(scan(
+            30,
+            vec![(0x1000, 0x3000, Sharers::PRIVATE), (0x3000, 0x8000, 2), (0x8000, 0x9000, Sharers::SHARED)],
+        ));
+        let c = m.residency().sharing(0x1000, 0x9000);
+        assert_eq!((c.private, c.with_one, c.with_more, c.shared), (2, 5, 0, 1));
+        assert_eq!(m.residency().sharing(0x1000, 0x2000).private, 1);
+        m.apply(at(40, Body::Unmap { start: 0x1000, len: 0x8000 }));
+        assert_eq!(m.residency().sharing(0x1000, 0x9000).total(), 0);
     }
 
     #[test]

@@ -1457,7 +1457,8 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::HeapWalk(_)
         | Body::PoolAlloc { .. }
         | Body::PoolFree { .. }
-        | Body::Accesses { .. } => ("", Color::Reset, String::new()),
+        | Body::Accesses { .. }
+        | Body::Sharing { .. } => ("", Color::Reset, String::new()),
         Body::HeapTraced { from_start: false } => {
             ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())
         }
@@ -1746,12 +1747,15 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("[  ]", "previous / next mapping"),
         key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
         key("c", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
-        key("", "site / thread / arena"),
+        key("", "sharing / site / thread / arena"),
         key("", "recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
         key("", "takes a page fault per page it writes per second, about 1% of a core for the C++ testbed)"),
         key("", "recent accesses (root): each second the pages in view are marked idle, and those read or"),
         key("", "written since are found (idle page tracking); pages shared with other processes, or not in"),
         key("", "RAM, are not tracked. It costs mviewer about 1 µs of kernel time per page in RAM in view"),
+        key("", "sharing (copy-on-write view): pages in RAM that share their frame with other mappings; after"),
+        key("", "a fork, the parent's pages are shared with the child until one of them writes and copies"),
+        key("", "them. As root, how many mappings share each frame (one other: the forked child)"),
         key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
         key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
         key("b", "contours between mappings on/off"),

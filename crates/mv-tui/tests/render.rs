@@ -310,3 +310,36 @@ fn recent_accesses_color_cells_by_age_and_say_what_is_not_tracked() {
     }
     assert!(screen.contains("looks   ██ accessed in the last second"), "the cursor's cell");
 }
+
+/// The copy-on-write view: cells are colored by how widely most of their pages
+/// in RAM share their frames.
+#[test]
+fn the_sharing_view_tells_private_pages_from_shared_ones() {
+    use mv_core::pages::Sharers;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let base = 0x7f00_0000_0000u64;
+    let runs = vec![
+        (base, base + 0x4000, Sharers::PRIVATE),
+        (base + 0x4000, base + 0x8000, 2),
+        (base + 0x8000, base + 0x9000, 40),
+        (base + 0x9000, base + 0xa000, Sharers::SHARED),
+    ];
+    let body = Body::Sharing { start: base, end: base + 0x21000, runs };
+    app.ingest(Message::Events(vec![Event::new(2_000_000_000, Source::PageScan, body)]));
+    app.color_mode = mv_tui::palette::ColorMode::Sharing;
+    render(&mut app, 160, 40);
+    app.jump_to(base);
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    let screen = render(&mut app, 160, 40);
+    for label in [
+        "color: sharing (copy-on-write)",
+        "private: this process alone",
+        "shared with one other (fork, copy-on-write)",
+        "shared with more mappings",
+        "shared, how widely unknown",
+        "not in RAM, or not scanned yet",
+    ] {
+        assert!(screen.contains(label), "{label}");
+    }
+}

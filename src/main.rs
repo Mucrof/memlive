@@ -616,6 +616,7 @@ struct Collectors {
     pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
     residency: Option<ResidencyWatcher>,
     access: Option<mv_proc::idle::AccessWatcher>,
+    sharing: Option<mv_proc::sharing::SharingWatcher>,
     poller: Option<Poller>,
     agent_reader: Option<mv_trace::agent::AgentReader>,
     tracer: Option<mv_trace::Tracer>,
@@ -692,9 +693,13 @@ impl Collectors {
                 }
             }
         };
-        // Access heat watches the mappings in view, so it needs them too.
-        let access =
-            residency.is_some().then(|| mv_proc::idle::AccessWatcher::spawn(pid, maps, focus.clone(), tx.clone()));
+        // Access heat and the copy-on-write view look at the mappings in
+        // view, so they need them too.
+        let access = residency
+            .is_some()
+            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, maps.clone(), focus.clone(), tx.clone()));
+        let sharing =
+            residency.is_some().then(|| mv_proc::sharing::SharingWatcher::spawn(pid, maps, focus.clone(), tx.clone()));
         // The heap walker and pointer scans stop the program's threads with
         // ptrace, which needs root or a program mviewer started. When
         // attaching while allocations are traced, the walker walks once
@@ -719,6 +724,7 @@ impl Collectors {
             pointers,
             residency,
             access,
+            sharing,
             poller: Some(poller),
             agent_reader,
             tracer,
@@ -736,6 +742,7 @@ impl Collectors {
         self.tx.take();
         drop(self.walker.take());
         drop(self.access.take());
+        drop(self.sharing.take());
         drop(self.residency.take());
         drop(self.poller.take());
         // The program is gone now: the agent's rings are read one last time.

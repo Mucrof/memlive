@@ -1626,6 +1626,7 @@ impl App {
         if let Some(focus) = &self.focus {
             focus.set_heat(self.color_mode == ColorMode::Writes);
             focus.set_access_heat(self.color_mode == ColorMode::Accesses);
+            focus.set_sharing(self.color_mode == ColorMode::Sharing);
         }
     }
 
@@ -1675,6 +1676,11 @@ impl App {
                     self.set_status(
                         "color by recent writes: mviewer clears the program's soft-dirty bits every second, \
                          and its first write to each page after that costs it a page fault",
+                    );
+                } else if self.color_mode == ColorMode::Sharing && self.focus.is_some() {
+                    self.set_status(
+                        "color by sharing: pages in RAM that share their frame with other mappings, scanned twice \
+                         a second; after a fork, the child's copy-on-write pages",
                     );
                 } else if self.color_mode == ColorMode::Accesses && self.focus.is_some() {
                     self.set_status(

@@ -29,6 +29,54 @@ pub fn page_ceil(addr: u64) -> u64 {
     addr.checked_next_multiple_of(PAGE_SIZE).unwrap_or(u64::MAX - (PAGE_SIZE - 1))
 }
 
+/// How many mappings share the frame of a page in RAM, as a byte:
+/// [`Sharers::PRIVATE`] for this mapping alone, the number of mappings from 2
+/// to 253, [`Sharers::MANY`] for 254 or more, and [`Sharers::SHARED`] for
+/// shared with others, but how widely is unknown (without root). After a fork,
+/// every private page of the parent is shared with the child (2 mappings) until
+/// one of them writes it and gets a copy of its own (copy-on-write).
+pub struct Sharers;
+
+impl Sharers {
+    pub const PRIVATE: u8 = 1;
+    pub const MANY: u8 = 254;
+    pub const SHARED: u8 = 255;
+
+    /// The code for `count` mappings.
+    pub fn of(count: u64) -> u8 {
+        count.clamp(1, Sharers::MANY as u64) as u8
+    }
+}
+
+/// Pages in RAM of a range by how widely they are shared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharingCounts {
+    /// Mapped by this process alone.
+    pub private: u64,
+    /// Shared with exactly one other mapping (a forked child, for example).
+    pub with_one: u64,
+    /// Shared with two or more other mappings.
+    pub with_more: u64,
+    /// Shared, how widely unknown.
+    pub shared: u64,
+}
+
+impl SharingCounts {
+    pub fn total(&self) -> u64 {
+        self.private + self.with_one + self.with_more + self.shared
+    }
+
+    fn add(&mut self, code: u8, pages: u64) {
+        match code {
+            0 => {}
+            Sharers::PRIVATE => self.private += pages,
+            2 => self.with_one += pages,
+            Sharers::SHARED => self.shared += pages,
+            _ => self.with_more += pages,
+        }
+    }
+}
+
 /// State of one page, as reported by the kernel's pagemap interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageFlags(pub u8);
@@ -322,6 +370,10 @@ pub struct Residency {
     /// could tell about: in RAM, mapped by this process alone, and watched
     /// since the round before. About the others nothing is known.
     access_tracked: RangeSet,
+    /// The copy-on-write view: per page, a [`Sharers`] code from the latest
+    /// sharing scan, 0 where none said anything; by 2 MiB chunk, only where a
+    /// page was found in RAM.
+    sharing: BTreeMap<u64, Box<[u8]>>,
 }
 
 fn chunk_of(addr: u64) -> u64 {
@@ -381,6 +433,61 @@ impl Residency {
         self.written.stamp(start, end, 0);
         self.accessed.stamp(start, end, 0);
         self.access_tracked.remove(start, end);
+        self.set_sharing(start, end, 0);
+    }
+
+    /// The result of a sharing scan of `[start, end)`: the pages of `runs`
+    /// are in RAM, with a [`Sharers`] code each; nothing is known of the
+    /// others any more.
+    pub fn apply_sharing(&mut self, start: u64, end: u64, runs: &[(u64, u64, u8)]) {
+        let (start, end) = (start - start % PAGE_SIZE, page_ceil(end));
+        self.set_sharing(start, end, 0);
+        for &(s, e, code) in runs {
+            let (s, e) = (s.max(start), e.min(end));
+            if s < e {
+                self.set_sharing(s - s % PAGE_SIZE, page_ceil(e), code);
+            }
+        }
+    }
+
+    fn set_sharing(&mut self, start: u64, end: u64, code: u8) {
+        if start >= end || (code == 0 && self.sharing.is_empty()) {
+            return;
+        }
+        let mut page = start;
+        while page < end {
+            let k = chunk_of(page);
+            let chunk_end = ((k + 1) * CHUNK_BYTES).min(end);
+            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
+            if code == 0 {
+                if let Some(c) = self.sharing.get_mut(&k) {
+                    c[from..to].fill(0);
+                    if c.iter().all(|&b| b == 0) {
+                        self.sharing.remove(&k);
+                    }
+                }
+            } else {
+                self.sharing.entry(k).or_insert_with(|| vec![0; CHUNK_PAGES].into_boxed_slice())[from..to].fill(code);
+            }
+            page = chunk_end;
+        }
+    }
+
+    /// The pages of `[start, end)` the latest sharing scans found in RAM,
+    /// by how widely they are shared.
+    pub fn sharing(&self, start: u64, end: u64) -> SharingCounts {
+        let mut out = SharingCounts::default();
+        if start >= end || self.sharing.is_empty() {
+            return out;
+        }
+        for (&k, c) in self.sharing.range(chunk_of(start)..=chunk_of(end - 1)) {
+            let base = k * CHUNK_BYTES;
+            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
+            for &code in &c[page_in_chunk(s)..page_in_chunk(e - 1) + 1] {
+                out.add(code, 1);
+            }
+        }
+        out
     }
 
     /// The pages of `[start, end)` were found written by a scan at `ts`.

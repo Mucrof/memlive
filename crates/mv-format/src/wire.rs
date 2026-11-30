@@ -43,8 +43,9 @@ pub struct Hello {
     pub pointers: bool,
 }
 
-/// Version 2 tells access heat apart from write heat.
-pub const VERSION: u32 = 2;
+/// Version 2 tells access heat apart from write heat; version 3 adds the
+/// copy-on-write view.
+pub const VERSION: u32 = 3;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +78,9 @@ pub enum ToServer {
         writes: bool,
         accesses: bool,
     },
+    /// Whether the copy-on-write view is shown (and pages in view must be
+    /// scanned for sharing).
+    Sharing(bool),
     /// Walk the heap.
     Walk,
     /// A mark the user set, to put into the stream.

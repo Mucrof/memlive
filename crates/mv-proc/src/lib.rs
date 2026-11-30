@@ -18,6 +18,7 @@ pub mod pointers;
 pub mod poller;
 pub mod residency;
 pub mod sequencer;
+pub mod sharing;
 pub mod stop;
 pub mod target;
 

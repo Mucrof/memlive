@@ -13,7 +13,7 @@ use ratatui::style::Color;
 
 use crate::app::App;
 use crate::heapview::{Solo, site_name};
-use crate::palette::{ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, kind_from_key, object_key};
+use crate::palette::{ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, kind_from_key, object_key};
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
 /// allocator's memory its share in live blocks ([`FillOf`]).
@@ -240,6 +240,7 @@ impl<'a> Painter<'a> {
                 HeatAge::Older if !cell.access_tracked => Hue::NotTracked,
                 age => Hue::Accessed(age),
             },
+            ColorMode::Sharing => Sharing::dominant(&cell.sharing).map_or(Hue::NotTracked, Hue::Shared),
             ColorMode::Site | ColorMode::Thread | ColorMode::Arena | ColorMode::Diff => self.heap_hue(addr, cell),
         };
         let base = hue.rgb();

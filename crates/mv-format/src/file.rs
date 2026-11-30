@@ -34,10 +34,10 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// from a program's start and the tracer's cost; version 4, heap walks, and
 /// what the model keeps of them; version 5, the pools and marks programs report
 /// themselves, and access heat; version 6, which recent frees found no block
-/// (the heap model pairs them with allocations delivered late). Older files
-/// cannot be read: neither their keyframes nor their events decode with the
-/// newer model.
-pub const VERSION: u32 = 6;
+/// (the heap model pairs them with allocations delivered late); version 7, the
+/// copy-on-write view. Older files cannot be read: neither their keyframes nor
+/// their events decode with the newer model.
+pub const VERSION: u32 = 7;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

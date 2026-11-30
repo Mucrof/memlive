@@ -284,6 +284,15 @@ pub enum Body {
         tracked: Vec<(u64, u64)>,
         accessed: Vec<(u64, u64)>,
     },
+    /// Which pages of `[start, end)` in RAM share their frame with other
+    /// mappings (the copy-on-write view): runs of pages with the number of
+    /// mappings of their frames, a [`crate::pages::Sharers`] code. Pages of the
+    /// range outside the runs are not in RAM.
+    Sharing {
+        start: u64,
+        end: u64,
+        runs: Vec<(u64, u64, u8)>,
+    },
 }
 
 impl Body {

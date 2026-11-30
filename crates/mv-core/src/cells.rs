@@ -40,6 +40,9 @@ pub struct CellSummary {
     /// Whether the latest round of access heat could tell about a page of
     /// the cell.
     pub access_tracked: bool,
+    /// The cell's pages in RAM by how widely they are shared, from the
+    /// latest sharing scans.
+    pub sharing: crate::pages::SharingCounts,
 }
 
 impl CellSummary {
@@ -125,6 +128,7 @@ pub fn summarize_row(
             summary.written = model.residency().last_written(cs, ce);
             summary.accessed = model.residency().last_accessed(cs, ce);
             summary.access_tracked = model.residency().access_tracked(cs, ce) > 0;
+            summary.sharing = model.residency().sharing(cs, ce);
             if traced {
                 summary.heap = heap.summary(cs, ce);
                 let owner = vmas[owner_index];
