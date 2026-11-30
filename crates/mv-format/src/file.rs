@@ -140,9 +140,14 @@ pub type SharedIndex = Arc<Mutex<Vec<ChunkMeta>>>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct WriterConfig {
-    /// Write a keyframe after this much recorded time...
+    /// Write keyframes at most this often (in recorded time), and only once
+    /// the compressed events written since the last keyframe are at least as
+    /// large as that keyframe. A keyframe exists to bound how much a seek has
+    /// to replay; when few events arrive, replaying them is cheap, and a
+    /// full copy of the model every few seconds would dominate the file (for
+    /// a process with 20 000 mappings, 0.5 GiB per hour of an idle target).
     pub keyframe_every: Duration,
-    /// ...or after this many events, whichever comes first.
+    /// Always write a keyframe after this many events.
     pub keyframe_every_events: u64,
     /// Close an events chunk after this many events...
     pub chunk_events: usize,
@@ -174,6 +179,9 @@ pub struct Writer {
     pending_since: Option<Instant>,
     written_events: u64,
     last_keyframe: Option<(u64, u64)>,
+    /// Compressed size of the last keyframe, and of the events since.
+    last_keyframe_bytes: u64,
+    event_bytes_since_keyframe: u64,
     bytes_raw: u64,
 }
 
@@ -208,6 +216,8 @@ impl Writer {
             pending_since: None,
             written_events: 0,
             last_keyframe: None,
+            last_keyframe_bytes: 0,
+            event_bytes_since_keyframe: 0,
             bytes_raw: 0,
         })
     }
@@ -245,8 +255,9 @@ impl Writer {
         let due = match self.last_keyframe {
             None => true,
             Some((t, n)) => {
-                ts.saturating_sub(t) >= self.cfg.keyframe_every.as_nanos() as u64
-                    || applied - n >= self.cfg.keyframe_every_events
+                let waited = ts.saturating_sub(t) >= self.cfg.keyframe_every.as_nanos() as u64;
+                let worth_it = self.event_bytes_since_keyframe >= self.last_keyframe_bytes;
+                (waited && worth_it) || applied - n >= self.cfg.keyframe_every_events
             }
         };
         if due {
@@ -304,7 +315,9 @@ impl Writer {
             comp_len: 0,
             crc: 0,
         };
+        let before = self.pos;
         self.write_chunk(meta, &raw)?;
+        self.event_bytes_since_keyframe += self.pos - before;
         self.written_events += events.len() as u64;
         Ok(())
     }
@@ -323,7 +336,10 @@ impl Writer {
             comp_len: 0,
             crc: 0,
         };
+        let before = self.pos;
         self.write_chunk(meta, &raw)?;
+        self.last_keyframe_bytes = self.pos - before;
+        self.event_bytes_since_keyframe = 0;
         self.last_keyframe = Some((ts, applied));
         Ok(())
     }
