@@ -1,0 +1,170 @@
+//! Attached to a multi-threaded C++ program that has been running untraced,
+//! mviewer gets a complete map of its heap, with nothing unknown left, within
+//! about a second, by walking glibc's records.
+//!
+//! The program runs its first phase before tracing starts, so every block
+//! it holds then is one tracing never saw. After the walk, every block the
+//! program says it holds must be a live block of the model, with the size
+//! glibc reports for it; every arena must be accounted for; and once the
+//! next phase runs traced, no free may name a block mviewer does not know.
+//!
+//! Needs root (ptrace of a process that is not a child, eBPF) and g++;
+//! without them the test says so and passes.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use common::{Pipeline, snapshot};
+use mv_core::heap::WALKED;
+use mv_core::walk::ChunkState;
+use mv_core::{Body, Event, Source};
+use mv_trace::{TraceConfig, Tracer};
+
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The blocks the program reports until its next quiet line: address and
+/// usable size.
+fn blocks_until_quiet(lines: &mpsc::Receiver<String>, phase: i32, mut pump: impl FnMut()) -> BTreeMap<u64, u64> {
+    let mut blocks = BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < deadline, "phase {phase} never went quiet");
+        pump();
+        let Ok(line) = lines.try_recv() else { continue };
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.as_slice() {
+            ["block", addr, usable] => {
+                let addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).unwrap();
+                blocks.insert(addr, usable.parse().unwrap());
+            }
+            ["quiet", n] => {
+                assert_eq!(n.parse::<i32>().unwrap(), phase);
+                return blocks;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(heap_workers)]
+#[test]
+fn a_walk_completes_the_heap_of_a_running_program() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for ptrace and eBPF (run the test binary with sudo)");
+        return;
+    }
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_WORKERS"))
+            .env("MV_HEAP_BLOCKS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-workers"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = child.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let early = lines.recv_timeout(Duration::from_secs(60)).expect("heap-workers stopped talking");
+    assert!(early.starts_with("early "));
+    // The first phase runs untraced.
+    writeln!(stdin, "go").unwrap();
+    let untraced = blocks_until_quiet(&lines, 1, || std::thread::sleep(Duration::from_millis(5)));
+
+    // Attach: trace allocations from now on, then walk what was there.
+    let attach = Instant::now();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx).expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    let mut p = Pipeline::new();
+    p.feed(vec![snapshot(pid)], false);
+    let maps = match mv_proc::target::read_maps(pid).unwrap() {
+        mv_proc::target::MapsRead::Live(m) => m,
+        _ => panic!("heap-workers is gone"),
+    };
+    mv_proc::heapwalk::check_glibc(pid, &maps).expect("a glibc the walker knows");
+    let (ts, walk) = mv_proc::heapwalk::walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let complete = attach.elapsed();
+    let count = |f: fn(ChunkState) -> bool| walk.chunks.iter().filter(|c| f(c.state)).count();
+    eprintln!(
+        "walk: {} chunks ({} in use, {} in tcaches, {} binned), {} arenas, threads stopped {:.1} ms, {} retries; \
+         attach to complete map {:.0} ms",
+        walk.chunks.len(),
+        count(|s| s == ChunkState::InUse),
+        count(|s| matches!(s, ChunkState::Tcache { .. })),
+        count(|s| s == ChunkState::Binned),
+        walk.arenas.len(),
+        walk.stopped_ns as f64 / 1e6,
+        walk.retries,
+        complete.as_secs_f64() * 1e3
+    );
+    assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    assert_eq!(walk.arenas.len(), 5, "the main arena and one per worker");
+    assert!(
+        count(|s| matches!(s, ChunkState::Tcache { tid: 0 })) == 0,
+        "every cached chunk is in the cache of a known thread"
+    );
+    p.feed(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))], false);
+    p.settle(&rx, Duration::from_millis(500));
+
+    let heap = p.model.heap();
+    // Nothing is unknown: every arena is accounted for.
+    for v in p.model.vmas().filter(|v| p.model.arena_of(v).is_some()) {
+        assert!(heap.is_fresh(v.start, v.end), "{:#x}-{:#x} is still unknown", v.start, v.end);
+    }
+    // Every block the program holds is known, with glibc's usable size.
+    for (&addr, &usable) in &untraced {
+        let found = heap.at(addr).filter(|(a, _)| *a == addr).map(|(_, al)| (al.size, al.stack));
+        assert_eq!(found, Some((usable, WALKED)), "block {addr:#x} of {usable} bytes");
+    }
+    let summary = heap.last_walk.unwrap();
+    assert!(summary.found as usize >= untraced.len());
+    assert_eq!((summary.stale, heap.inferred_frees), (0, 0), "the walk found no block tracing thought live");
+    assert!(complete < Duration::from_millis(1500), "attach to complete map took {complete:?}");
+
+    // The next phase, traced: it frees blocks of the first one, which the
+    // walk found, and must find each of them known.
+    writeln!(stdin).unwrap();
+    let traced = blocks_until_quiet(&lines, 2, || p.settle(&rx, Duration::from_millis(5)));
+    p.settle(&rx, Duration::from_millis(1000));
+    let heap = p.model.heap();
+    let lost = tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "phase 2: {} blocks held, {} of them from phase 1; {} live blocks in the model, {} frees, {lost} lost",
+        traced.len(),
+        traced.keys().filter(|a| untraced.contains_key(a)).count(),
+        heap.len(),
+        heap.total().frees
+    );
+    assert_eq!(lost, 0, "events were lost");
+    assert_eq!(heap.frees_of_unknown, 0, "a free named a block mviewer did not know");
+    assert_eq!(heap.inferred_frees, 0, "a free was missed");
+    for (&addr, &usable) in &traced {
+        let found = heap.at(addr).filter(|(a, _)| *a == addr).map(|(_, al)| al.size);
+        assert!(found.is_some_and(|size| size <= usable), "block {addr:#x} of {usable} bytes: {found:?}");
+    }
+    drop(stdin);
+}
+
+#[cfg(not(heap_workers))]
+#[test]
+fn a_walk_completes_the_heap_of_a_running_program() {
+    eprintln!("skipped: g++ was not available to build heap-workers");
+}

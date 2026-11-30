@@ -11,7 +11,12 @@
 //   tid <n> <worker>          once per worker, at the start
 //   site <name> <live bytes> <live blocks>
 //   thread <tid> <live bytes> <live blocks>
+//   block <address> <usable size>   with MV_HEAP_BLOCKS=1, every live block
 //   quiet <phase>
+//
+// The block lines name every block the program holds, with the size
+// malloc_usable_size reports, for checking the heap walker, which also finds
+// blocks allocated before tracing started.
 //
 // Before the first quiet point it allocates "early" blocks and waits, so
 // that mviewer can attach after them; phase 1 frees them, which a tracer
@@ -32,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <malloc.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -174,7 +180,32 @@ static void work(int w, int phase, std::vector<Block> &kept) {
     }
 }
 
-static void report(int phase, const long *tids) {
+static void print_block(const void *p) {
+    printf("block %p %zu\n", p, malloc_usable_size(const_cast<void *>(p)));
+}
+
+static void report(int phase, const long *tids, const std::vector<Block> *kept) {
+    if (getenv("MV_HEAP_BLOCKS") != nullptr) {
+        for (int w = 0; w < WORKERS; w++) {
+            for (const Block &b : kept[w]) {
+                switch (b.site) {
+                    case VECTORS: {
+                        auto *v = static_cast<std::vector<long> *>(b.owner);
+                        print_block(v);
+                        print_block(v->data());
+                        break;
+                    }
+                    case STRINGS: {
+                        auto *str = static_cast<std::string *>(b.owner);
+                        print_block(str);
+                        print_block(str->data());
+                        break;
+                    }
+                    default: print_block(b.ptr); break;
+                }
+            }
+        }
+    }
     for (int s = 0; s < SITES; s++) {
         long bytes = 0, count = 0;
         for (int w = 0; w < WORKERS; w++) bytes += live_bytes[w][s], count += live_count[w][s];
@@ -238,7 +269,7 @@ int main() {
             for (auto &m : mailbox[w]) release(m);
             mailbox[w].clear();
         }
-        report(p, tids);
+        report(p, tids, kept);
         if (loop) {
             usleep(500000);
         } else if (!std::getline(std::cin, line)) {
