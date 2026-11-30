@@ -17,6 +17,7 @@ pub mod pages;
 pub mod pointers;
 pub mod reconcile;
 pub mod sequencer;
+pub mod symbols;
 pub mod units;
 pub mod vma;
 pub mod walk;

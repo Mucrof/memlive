@@ -2075,7 +2075,9 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Z", "fit the mapping under the cursor"),
         key("= <size>", "set the granularity, e.g. 4K, 16K, 2M (powers of two)"),
         key("[  ]", "previous / next mapping"),
-        key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text"),
+        key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text, or else a"),
+        key("", "function or variable of that name in the program's files (main, malloc, Cache::grow, environ);"),
+        key("", "several: n N go through them. Names are read from the files on disk (symbol tables)"),
         key("c", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
         key("", "sharing / site / thread / arena"),
         key("", "recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
@@ -2145,7 +2147,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("h j k l / arrows", "move by 8-byte word / line"),
         key("f  Enter", "follow the pointer under the cursor (underlined values point into mappings)"),
         key("Backspace", "return from a followed pointer"),
-        key("g <addr>", "go to an address"),
+        key("g <addr|name>", "go to an address, a function or a variable"),
         key("x  Esc", "close the hex view"),
         Line::raw(""),
         section("Mappings / Threads / Events / Help"),
@@ -2212,7 +2214,7 @@ pub(crate) fn time_state(app: &App) -> String {
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(p) = &app.prompt {
         let label = match p.kind {
-            PromptKind::Goto => "go to (hex address or name): ",
+            PromptKind::Goto => "go to (hex address, mapping, function or variable): ",
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ",
             PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ",
             PromptKind::EventFilter => "show events: ",

@@ -352,7 +352,10 @@ pub fn view(socket: &Path, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()
             }
         });
     }
-    let mut app = App::new(target.clone()).with_clock(clock).with_focus(focus);
+    let mut app = App::new(target.clone())
+        .with_clock(clock)
+        .with_focus(focus)
+        .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(hello.pid)));
     if hello.memory {
         app = app.with_memory(Box::new(RemoteMemory(client.clone())));
     }

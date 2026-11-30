@@ -1063,7 +1063,8 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     let mut app = App::new(target.clone())
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
-        .with_memory(Box::new(ProcessMemory::new(pid)));
+        .with_memory(Box::new(ProcessMemory::new(pid)))
+        .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
     let size = RewindSize { asked: poll.rewind_limit, reserved: 0 };
     let (rx, recorder, limit) = start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender())?;
     if let Some(w) = &c.walker {
@@ -1203,7 +1204,8 @@ impl Follower {
         let mut app = App::new(target.clone())
             .with_clock(monotonic_ns)
             .with_focus(c.focus.clone())
-            .with_memory(Box::new(ProcessMemory::new(child)));
+            .with_memory(Box::new(ProcessMemory::new(child)))
+            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)));
         let size = RewindSize { asked: self.poll.rewind_limit, reserved: self.reserved() };
         let (rx, recorder, limit) =
             match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender()) {
@@ -1372,7 +1374,10 @@ fn replay(files: &[PathBuf]) -> Result<()> {
             events: "recorded".into(),
             parent: h.parent_pid,
         };
-        let mut app = App::new(target).replaying(Player::new(reader));
+        // The program's files are read where the recording says they were.
+        let mut app = App::new(target)
+            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::new(None)))
+            .replaying(Player::new(reader));
         if recovered {
             app.set_status(format!(
                 "{} was not closed properly; everything up to the last complete chunk was recovered",

@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod bpf_stack;
 pub mod calibrate;
+pub mod inspect;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;

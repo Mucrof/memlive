@@ -9,6 +9,7 @@ use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_
 use mv_core::memory::MemoryReader;
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mv_core::symbols::{MappedFile, SymbolFinder};
 use mv_core::units::{format_size, parse_addr, parse_size};
 use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
@@ -91,6 +92,11 @@ pub enum PromptKind {
     EventFilter,
 }
 
+/// The file name of a path, for messages.
+fn short_path(path: &str) -> &str {
+    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path)
+}
+
 /// What `/` looks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
@@ -98,6 +104,9 @@ pub enum Query {
     Size { lo: u64, hi: u64 },
     /// Blocks a thread allocated, and its stack.
     Thread(u32),
+    /// Places found once and for all, `(address, length, what)` in address
+    /// order: the functions and variables `g` found by name.
+    Places(Vec<(u64, u64, String)>),
     /// Blocks whose site, and pool blocks whose pool, and mappings whose
     /// name contain this (lowercase).
     Text(String),
@@ -321,6 +330,9 @@ pub struct App {
     /// Scans the live program for pointers, when this session may stop and read
     /// it.
     pub pointers: Option<Arc<dyn PointerScanner>>,
+    /// Finds functions and variables by name in the program's files, for
+    /// `g`, when this session can read them.
+    pub symbols: Option<Arc<dyn SymbolFinder>>,
     /// The result of a pointer scan shown in the Events tab, while one is
     /// open.
     pub findings: Option<FindingsView>,
@@ -483,6 +495,7 @@ impl App {
             walker: None,
             biography: None,
             pointers: None,
+            symbols: None,
             findings: None,
             leaks: None,
             minimap: false,
@@ -547,6 +560,9 @@ impl App {
     /// What the search matches in the model shown, `(address, length,
     /// what)`, in address order.
     pub fn matches(&self, query: &Query) -> Vec<(u64, u64, String)> {
+        if let Query::Places(places) = query {
+            return places.clone();
+        }
         let view = self.view();
         let heap = view.heap();
         let mut out: Vec<(u64, u64, String)> = Vec::new();
@@ -557,6 +573,7 @@ impl App {
                 Query::Size { lo, hi } => (*lo..=*hi).contains(&al.size),
                 Query::Thread(t) => al.tid == *t,
                 Query::Text(t) => site(al.stack).to_lowercase().contains(t.as_str()),
+                Query::Places(_) => false,
             };
             if hit {
                 out.push((a, al.size.max(1), format!("{} {}", format_size(al.size), site(al.stack))));
@@ -567,6 +584,7 @@ impl App {
                 Query::Size { lo, hi } => (*lo..=*hi).contains(&b.size),
                 Query::Thread(t) => b.tid == *t,
                 Query::Text(t) => b.pool.to_lowercase().contains(t.as_str()),
+                Query::Places(_) => false,
             };
             if hit {
                 out.push((a, b.size.max(1), format!("{} of pool {}", format_size(b.size), b.pool)));
@@ -583,7 +601,7 @@ impl App {
                     out.push((s, e - s, format!("stack of thread {t}")));
                 }
             }
-            Query::Size { .. } => {}
+            Query::Size { .. } | Query::Places(_) => {}
         }
         out.sort_by_key(|m| m.0);
         out.dedup_by_key(|m| m.0);
@@ -647,6 +665,12 @@ impl App {
     /// `p` and `R` scan the live program for pointers through `scanner`.
     pub fn with_pointer_scanner(mut self, scanner: Arc<dyn PointerScanner>) -> App {
         self.pointers = Some(scanner);
+        self
+    }
+
+    /// `g` finds functions and variables through `finder`.
+    pub fn with_symbols(mut self, finder: Arc<dyn SymbolFinder>) -> App {
+        self.symbols = Some(finder);
         self
     }
 
@@ -1729,7 +1753,65 @@ impl App {
                 self.jump_to(start);
                 self.set_status(format!("{name} at {start:#x}"));
             }
-            None => self.set_status(format!("no mapping matches {input:?}")),
+            None => self.goto_symbol(input),
+        }
+    }
+
+    /// `g` with a name no mapping has: the functions and variables named
+    /// so in the files the program maps, or failing any, those whose names
+    /// contain it. `n` and `N` then go through them.
+    fn goto_symbol(&mut self, input: &str) {
+        let Some(finder) = self.symbols.clone() else {
+            self.set_status(format!("no mapping matches {input:?}"));
+            return;
+        };
+        let files: Vec<MappedFile> = self
+            .view()
+            .vmas()
+            .filter_map(|v| {
+                // A memory file (the preload agent's library) has no path to
+                // open.
+                let path = v.name.as_deref().filter(|n| n.starts_with('/') && !n.starts_with("/memfd:"))?;
+                if v.inode == 0 {
+                    return None;
+                }
+                let path = path.trim_end_matches(" (deleted)").to_string();
+                Some(MappedFile { path, start: v.start, end: v.end, offset: v.offset, inode: v.inode })
+            })
+            .collect();
+        let found = finder.find(input, &files);
+        let skipped = match found.skipped.as_slice() {
+            [] => String::new(),
+            [(path, why)] => format!("; not searched: {} ({why})", short_path(path)),
+            more => format!("; {} files not searched, such as {} ({})", more.len(), short_path(&more[0].0), more[0].1),
+        };
+        if found.found.is_empty() {
+            self.set_status(format!(
+                "no mapping, function or variable matches {input:?} (a function the compiler inlined everywhere has \
+                 no address of its own){skipped}"
+            ));
+            return;
+        }
+        let places = found
+            .found
+            .iter()
+            .map(|s| {
+                let size = if s.size > 0 { format!(", {}", format_size(s.size)) } else { String::new() };
+                (s.addr, s.size.max(1), format!("{} {} ({}{size})", s.kind.word(), s.name, short_path(&s.path)))
+            })
+            .collect();
+        self.search = Some(Search { query: Query::Places(places), text: input.to_string() });
+        self.go_to_match(true, true);
+        let mut notes = String::new();
+        if !found.exact {
+            notes.push_str("; nothing is named so: these contain the name");
+        }
+        if found.more > 0 {
+            notes.push_str(&format!("; {} more not listed", found.more));
+        }
+        notes.push_str(&skipped);
+        if let Some((text, _)) = self.status.as_mut() {
+            text.push_str(&notes);
         }
     }
 
@@ -2593,6 +2675,60 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.grid.cursor, Some(0x10000), "name search wraps around");
+    }
+
+    /// Two functions named `grow`, and one whose name only contains
+    /// `mal`, in the program's executable.
+    struct FakeSymbols;
+
+    impl SymbolFinder for FakeSymbols {
+        fn find(&self, name: &str, files: &[MappedFile]) -> mv_core::symbols::SymbolSearch {
+            use mv_core::symbols::{FoundSymbol, SymbolKind, SymbolSearch};
+            assert_eq!(files.len(), 1, "the executable, not the anonymous mapping");
+            let at = |addr, name: &str| FoundSymbol {
+                name: name.into(),
+                addr,
+                size: 16,
+                kind: SymbolKind::Function,
+                path: files[0].path.clone(),
+            };
+            match name {
+                "grow" => SymbolSearch {
+                    found: vec![at(0x12000, "Cache::grow()"), at(0x18000, "Pool::grow()")],
+                    exact: true,
+                    ..SymbolSearch::default()
+                },
+                "mal" => SymbolSearch { found: vec![at(0x14000, "malloc")], ..SymbolSearch::default() },
+                _ => SymbolSearch::default(),
+            }
+        }
+    }
+
+    #[test]
+    fn goto_finds_functions_by_name_and_n_goes_through_them() {
+        let mut app = app_with(&[(0x10000, 0x20000, "/usr/bin/x"), (0x7f00_0000_0000, 0x7f00_0001_0000, "")]);
+        // The executable is a file: an inode of its own.
+        let mut exe = app.view().vma_at(0x10000).unwrap().clone();
+        exe.inode = 42;
+        app.apply_live(Event::new(1, Source::ProcPoll, Body::Map(exe)));
+        app = app.with_symbols(Arc::new(FakeSymbols));
+        fixed_grid(&mut app);
+        let type_in = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.handle_key(key(KeyCode::Char(c)));
+            }
+            app.handle_key(key(KeyCode::Enter));
+        };
+        type_in(&mut app, "ggrow");
+        assert_eq!(app.grid.cursor, Some(0x12000));
+        assert!(app.status().unwrap().contains("function Cache::grow() (x, 16 B)"), "{:?}", app.status());
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.grid.cursor, Some(0x18000), "n goes to the next one");
+        type_in(&mut app, "gmal");
+        assert_eq!(app.grid.cursor, Some(0x14000));
+        assert!(app.status().unwrap().contains("these contain the name"), "{:?}", app.status());
+        type_in(&mut app, "gnothing");
+        assert!(app.status().unwrap().contains("no mapping, function or variable"), "{:?}", app.status());
     }
 
     #[test]
