@@ -1056,8 +1056,6 @@ struct Follower {
     /// Collectors started in threads of their own come back here.
     started_tx: mpsc::Sender<Started>,
     started_rx: mpsc::Receiver<Started>,
-    /// Collectors being started.
-    starting: usize,
     children: Vec<FollowedChild>,
     /// Children no longer shown, being stopped; each thread returns the
     /// recording it kept.
@@ -1114,7 +1112,6 @@ impl Follower {
             buffers,
             started_tx,
             started_rx,
-            starting: 0,
             children: Vec::new(),
             finishing: Vec::new(),
         }
@@ -1158,9 +1155,12 @@ impl Follower {
     /// Stops every child's collectors, in parallel, and finishes their
     /// recordings; returns the recordings kept.
     fn finish(mut self) -> Vec<Kept> {
-        // Collectors still starting are stopped as they arrive.
-        for _ in 0..self.starting {
-            if let Ok((pid, Ok((c, _)))) = self.started_rx.recv() {
+        // Collectors still starting are stopped as they arrive. Without
+        // this end of the channel, the wait ends when the last thread that
+        // starts some is gone, also if it panicked without a word.
+        drop(self.started_tx);
+        for (pid, started) in self.started_rx.iter() {
+            if let Ok((c, _)) = started {
                 self.children.push(FollowedChild::new(pid, c));
             }
         }
@@ -1179,8 +1179,8 @@ impl mv_tui::Follow for Follower {
             let c = Collectors::start(child, &poll, &mut target, None, descendants)?;
             anyhow::Ok((c, target))
         };
-        // Whatever happens, one answer comes back for the child.
-        self.starting += 1;
+        // Whatever happens, one answer comes back for the child (or its
+        // thread goes away, see `finish`).
         let spawned = std::thread::Builder::new().name("mv-follow".into()).spawn(move || {
             let _ = tx.send((child, start().map_err(|e| format!("{e:#}"))));
         });
@@ -1192,7 +1192,6 @@ impl mv_tui::Follow for Follower {
     fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {
         let mut out = Vec::new();
         while let Ok((child, result)) = self.started_rx.try_recv() {
-            self.starting -= 1;
             let session = result.and_then(|(c, target)| self.open(child, c, target).map_err(|e| format!("{e:#}")));
             out.push((child, session));
         }
