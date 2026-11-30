@@ -17,7 +17,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -191,10 +194,13 @@ impl Default for WriterConfig {
 }
 
 /// Writes a recording. It applies every event to a model of its own, so
-/// that it can write keyframes without depending on the interface.
+/// that it can write keyframes without depending on the interface, and
+/// decides where keyframes go. Encoding, compressing and writing the chunks
+/// happen in a thread of their own (`mv-writer`), in the order they were
+/// handed over: at millions of events a second, they took a third of the
+/// time of the thread that records.
 pub struct Writer {
-    out: BufWriter<File>,
-    pos: u64,
+    sink: Option<Sink>,
     index: SharedIndex,
     cfg: WriterConfig,
     model: Model,
@@ -202,16 +208,228 @@ pub struct Writer {
     pending_since: Option<Instant>,
     written_events: u64,
     last_keyframe: Option<(u64, u64)>,
+}
+
+/// The thread that writes chunks, and what it reports.
+struct Sink {
+    jobs: SyncSender<Job>,
+    thread: JoinHandle<()>,
+    state: Arc<SinkState>,
+}
+
+/// Counters the writing thread keeps for the writer.
+#[derive(Default)]
+struct SinkState {
+    /// Bytes written to the file so far.
+    pos: AtomicU64,
+    /// Bytes of chunks given back so far.
+    forgotten: AtomicU64,
+    bytes_raw: AtomicU64,
     /// Compressed size of the last keyframe, and of the events since.
-    last_keyframe_bytes: u64,
-    event_bytes_since_keyframe: u64,
-    bytes_raw: u64,
+    last_keyframe_bytes: AtomicU64,
+    event_bytes_since_keyframe: AtomicU64,
+    /// Writing failed; the error is in `error`.
+    failed: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+impl SinkState {
+    fn check(&self) -> Result<()> {
+        if !self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let error = self.error.lock().ok().and_then(|e| e.clone()).unwrap_or_default();
+        bail!("writing the recording failed: {error}")
+    }
+}
+
+/// Work for the writing thread, done in order.
+enum Job {
+    Events {
+        events: Vec<Event>,
+        first_index: u64,
+    },
+    Keyframe {
+        raw: Vec<u8>,
+        applied: u64,
+        ts: u64,
+    },
+    /// Reply once everything handed over before is written.
+    Sync(Sender<()>),
+    Forget {
+        keep: u64,
+        reply: Sender<Result<Option<u64>>>,
+    },
+    Finish(Sender<Result<()>>),
+}
+
+/// The writing thread's side: the file and where it stands.
+struct Out {
+    out: BufWriter<File>,
+    pos: u64,
+    index: SharedIndex,
     /// Where the chunks still kept start, after [`Writer::forget_oldest`]
     /// gave back the space of those before.
     kept_from: u64,
-    /// Bytes of chunks given back so far.
     forgotten: u64,
+    bytes_raw: u64,
+    state: Arc<SinkState>,
 }
+
+impl Out {
+    fn run(mut self, jobs: Receiver<Job>) {
+        for job in jobs {
+            let failed = self.state.failed.load(Ordering::Acquire);
+            let result = match job {
+                Job::Events { .. } | Job::Keyframe { .. } if failed => Ok(()),
+                Job::Events { events, first_index } => self.write_events(&events, first_index),
+                Job::Keyframe { raw, applied, ts } => self.write_keyframe(&raw, applied, ts),
+                Job::Sync(reply) => {
+                    let _ = reply.send(());
+                    Ok(())
+                }
+                Job::Forget { keep, reply } => {
+                    let _ =
+                        reply.send(if failed { self.state.check().map(|_| None) } else { self.forget_oldest(keep) });
+                    Ok(())
+                }
+                Job::Finish(reply) => {
+                    let _ = reply.send(if failed { self.state.check() } else { self.finish() });
+                    return;
+                }
+            };
+            if let Err(e) = result
+                && !self.state.failed.swap(true, Ordering::AcqRel)
+                && let Ok(mut error) = self.state.error.lock()
+            {
+                *error = Some(format!("{e:#}"));
+            }
+        }
+    }
+
+    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8]) -> Result<()> {
+        let compressed = codec::compress(raw)?;
+        meta.offset = self.pos;
+        meta.raw_len = raw.len() as u32;
+        meta.comp_len = compressed.len() as u32;
+        meta.crc = crc32fast::hash(&compressed);
+        self.out.write_all(&meta.encode_header())?;
+        self.out.write_all(&compressed)?;
+        self.out.flush()?;
+        self.pos = meta.end();
+        self.bytes_raw += raw.len() as u64;
+        self.state.pos.store(self.pos, Ordering::Release);
+        self.state.bytes_raw.store(self.bytes_raw, Ordering::Relaxed);
+        if meta.kind != ChunkKind::Index
+            && let Ok(mut idx) = self.index.lock()
+        {
+            idx.push(meta);
+        }
+        Ok(())
+    }
+
+    fn write_events(&mut self, events: &[Event], first_index: u64) -> Result<()> {
+        let t_first = events[0].ts_ns;
+        let t_last = events.iter().map(|e| e.ts_ns).max().unwrap_or(t_first);
+        let raw = codec::encode_events(events, t_first)?;
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Events,
+            first_index,
+            count: events.len() as u32,
+            t_first,
+            t_last,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        let before = self.pos;
+        self.write_chunk(meta, &raw)?;
+        self.state.event_bytes_since_keyframe.fetch_add(self.pos - before, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_keyframe(&mut self, raw: &[u8], applied: u64, ts: u64) -> Result<()> {
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Keyframe,
+            first_index: applied,
+            count: 0,
+            t_first: ts,
+            t_last: ts,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        let before = self.pos;
+        self.write_chunk(meta, raw)?;
+        self.state.last_keyframe_bytes.store(self.pos - before, Ordering::Relaxed);
+        self.state.event_bytes_since_keyframe.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// See [`Writer::forget_oldest`].
+    fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
+        let at_least = self.pos.saturating_sub(keep);
+        let cut = {
+            let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
+            let Some(k) = index.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied() else {
+                return Ok(None);
+            };
+            if k.offset <= self.kept_from {
+                return Ok(None);
+            }
+            index.retain(|c| c.offset >= k.offset);
+            k
+        };
+        let len = cut.offset - self.kept_from;
+        let fd = std::os::fd::AsRawFd::as_raw_fd(self.out.get_ref());
+        // SAFETY: fallocate on our own open file, within what was written.
+        let status = unsafe {
+            libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                self.kept_from as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::last_os_error()).context("giving back the oldest part of the recording");
+        }
+        self.forgotten += len;
+        self.state.forgotten.store(self.forgotten, Ordering::Release);
+        self.kept_from = cut.offset;
+        Ok(Some(cut.t_last))
+    }
+
+    /// Writes the index and the footer.
+    fn finish(&mut self) -> Result<()> {
+        let chunks = self.index.lock().map(|i| i.clone()).unwrap_or_default();
+        let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
+        let index_offset = self.pos;
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Index,
+            first_index: 0,
+            count: chunks.len() as u32,
+            t_first: 0,
+            t_last: 0,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, &raw)?;
+        self.out.write_all(&index_offset.to_le_bytes())?;
+        self.out.write_all(FOOTER_MAGIC)?;
+        self.out.flush()?;
+        Ok(())
+    }
+}
+
+/// Chunks handed to the writing thread and not written yet, at most: the
+/// writer waits beyond, so that a slow disk slows down recording rather
+/// than fills memory.
+const SINK_DEPTH: usize = 4;
 
 impl Writer {
     /// Creates `path` (readable and writable by the owner only: a recording
@@ -244,21 +462,24 @@ impl Writer {
         out.write_all(&header_bytes)?;
         out.flush()?;
         let pos = 16 + header_bytes.len() as u64;
+        let index: SharedIndex = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
+        let out =
+            Out { out, pos, index: index.clone(), kept_from: pos, forgotten: 0, bytes_raw: 0, state: state.clone() };
+        let (jobs, rx) = sync_channel(SINK_DEPTH);
+        let thread = std::thread::Builder::new()
+            .name("mv-writer".into())
+            .spawn(move || out.run(rx))
+            .context("starting the thread that writes the recording")?;
         Ok(Writer {
-            out,
-            pos,
-            index: Arc::new(Mutex::new(Vec::new())),
+            sink: Some(Sink { jobs, thread, state }),
+            index,
             cfg,
             model: Model::default(),
             pending: Vec::new(),
             pending_since: None,
             written_events: 0,
             last_keyframe: None,
-            last_keyframe_bytes: 0,
-            event_bytes_since_keyframe: 0,
-            bytes_raw: 0,
-            kept_from: pos,
-            forgotten: 0,
         })
     }
 
@@ -266,14 +487,33 @@ impl Writer {
         self.index.clone()
     }
 
+    fn sink(&self) -> &Sink {
+        self.sink.as_ref().expect("present until finished")
+    }
+
+    fn send(&self, job: Job) -> Result<()> {
+        let sink = self.sink();
+        sink.state.check()?;
+        sink.jobs.send(job).map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))
+    }
+
+    /// Waits until everything handed over so far is written.
+    pub fn sync(&self) -> Result<()> {
+        let (tx, rx) = channel();
+        self.send(Job::Sync(tx))?;
+        rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?;
+        self.sink().state.check()
+    }
+
     /// Bytes written to the file so far.
     pub fn bytes_written(&self) -> u64 {
-        self.pos
+        self.sink().state.pos.load(Ordering::Acquire)
     }
 
     /// Bytes the file holds: those written, less the chunks given back.
     pub fn bytes_kept(&self) -> u64 {
-        self.pos - self.forgotten
+        let state = &self.sink().state;
+        state.pos.load(Ordering::Acquire) - state.forgotten.load(Ordering::Acquire)
     }
 
     /// Gives back the space of the oldest chunks, so that the recording
@@ -284,45 +524,20 @@ impl Writer {
     /// first, so that readers no longer go there, and then their bytes are
     /// punched out of the file: their offsets, and those of the chunks
     /// after, stay where they are, but the file system frees the space.
-    /// Fails where the file system cannot punch holes into a file.
+    /// Fails where the file system cannot punch holes into a file. Waits
+    /// until everything handed over before is written.
     ///
     /// This turns a recording that would stop at its size limit into one
     /// that keeps its latest part, as a rewind buffer should.
     pub fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
-        let at_least = self.pos.saturating_sub(keep);
-        let cut = {
-            let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
-            let Some(k) = index.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied() else {
-                return Ok(None);
-            };
-            if k.offset <= self.kept_from {
-                return Ok(None);
-            }
-            index.retain(|c| c.offset >= k.offset);
-            k
-        };
-        let len = cut.offset - self.kept_from;
-        let fd = std::os::fd::AsRawFd::as_raw_fd(self.out.get_ref());
-        // SAFETY: fallocate on our own open file, within what was written.
-        let status = unsafe {
-            libc::fallocate(
-                fd,
-                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                self.kept_from as libc::off_t,
-                len as libc::off_t,
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::last_os_error()).context("giving back the oldest part of the recording");
-        }
-        self.forgotten += len;
-        self.kept_from = cut.offset;
-        Ok(Some(cut.t_last))
+        let (tx, rx) = channel();
+        self.send(Job::Forget { keep, reply: tx })?;
+        rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
     }
 
     /// Bytes of payload before compression, for reporting the ratio.
     pub fn bytes_raw(&self) -> u64 {
-        self.bytes_raw
+        self.sink().state.bytes_raw.load(Ordering::Relaxed)
     }
 
     pub fn events_written(&self) -> u64 {
@@ -344,8 +559,10 @@ impl Writer {
         let due = match self.last_keyframe {
             None => true,
             Some((t, n)) => {
+                let state = &self.sink().state;
                 let waited = ts.saturating_sub(t) >= self.cfg.keyframe_every.as_nanos() as u64;
-                let worth_it = self.event_bytes_since_keyframe >= self.last_keyframe_bytes;
+                let worth_it = state.event_bytes_since_keyframe.load(Ordering::Relaxed)
+                    >= state.last_keyframe_bytes.load(Ordering::Relaxed);
                 (waited && worth_it) || applied - n >= self.cfg.keyframe_every_events
             }
         };
@@ -356,30 +573,15 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes the pending events if they have waited long enough. Call this
-    /// regularly when no events arrive.
+    /// Writes the pending events if they have waited long enough, and then
+    /// waits until they are written, so that readers of the file see them.
+    /// Call this regularly when no events arrive. Under a steady stream,
+    /// chunks fill up and go before they wait that long, and this costs
+    /// nothing.
     pub fn tick(&mut self) -> Result<()> {
         if self.pending_since.is_some_and(|t| t.elapsed() >= self.cfg.flush_every) {
             self.flush_events()?;
-        }
-        Ok(())
-    }
-
-    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8]) -> Result<()> {
-        let compressed = codec::compress(raw)?;
-        meta.offset = self.pos;
-        meta.raw_len = raw.len() as u32;
-        meta.comp_len = compressed.len() as u32;
-        meta.crc = crc32fast::hash(&compressed);
-        self.out.write_all(&meta.encode_header())?;
-        self.out.write_all(&compressed)?;
-        self.out.flush()?;
-        self.pos = meta.end();
-        self.bytes_raw += raw.len() as u64;
-        if meta.kind != ChunkKind::Index
-            && let Ok(mut idx) = self.index.lock()
-        {
-            idx.push(meta);
+            self.sync()?;
         }
         Ok(())
     }
@@ -388,47 +590,17 @@ impl Writer {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let events = std::mem::take(&mut self.pending);
+        let events = std::mem::replace(&mut self.pending, Vec::with_capacity(self.cfg.chunk_events.min(1 << 16)));
         self.pending_since = None;
-        let t_first = events[0].ts_ns;
-        let t_last = events.iter().map(|e| e.ts_ns).max().unwrap_or(t_first);
-        let raw = codec::encode_events(&events, t_first)?;
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Events,
-            first_index: self.written_events,
-            count: events.len() as u32,
-            t_first,
-            t_last,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
-        let before = self.pos;
-        self.write_chunk(meta, &raw)?;
-        self.event_bytes_since_keyframe += self.pos - before;
+        let first_index = self.written_events;
         self.written_events += events.len() as u64;
-        Ok(())
+        self.send(Job::Events { events, first_index })
     }
 
     fn write_keyframe(&mut self, ts: u64) -> Result<()> {
         let raw = codec::encode_model(&self.model)?;
         let applied = self.model.events_applied();
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Keyframe,
-            first_index: applied,
-            count: 0,
-            t_first: ts,
-            t_last: ts,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
-        let before = self.pos;
-        self.write_chunk(meta, &raw)?;
-        self.last_keyframe_bytes = self.pos - before;
-        self.event_bytes_since_keyframe = 0;
+        self.send(Job::Keyframe { raw, applied, ts })?;
         self.last_keyframe = Some((ts, applied));
         Ok(())
     }
@@ -436,25 +608,16 @@ impl Writer {
     /// Writes the remaining events, the index and the footer.
     pub fn finish(mut self) -> Result<()> {
         self.flush_events()?;
-        let chunks = self.index.lock().map(|i| i.clone()).unwrap_or_default();
-        let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
-        let index_offset = self.pos;
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Index,
-            first_index: 0,
-            count: chunks.len() as u32,
-            t_first: 0,
-            t_last: 0,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
+        let sink = self.sink.take().expect("present until finished");
+        let (tx, rx) = channel();
+        let sent = sink.jobs.send(Job::Finish(tx));
+        drop(sink.jobs);
+        let result = match sent {
+            Ok(()) => rx.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("the thread writing the recording stopped"))),
+            Err(_) => sink.state.check().and(Err(anyhow::anyhow!("the thread writing the recording stopped"))),
         };
-        self.write_chunk(meta, &raw)?;
-        self.out.write_all(&index_offset.to_le_bytes())?;
-        self.out.write_all(FOOTER_MAGIC)?;
-        self.out.flush()?;
-        Ok(())
+        let _ = sink.thread.join();
+        result
     }
 }
 
