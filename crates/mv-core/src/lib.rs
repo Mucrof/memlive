@@ -8,6 +8,7 @@
 pub mod cells;
 pub mod event;
 pub mod focus;
+pub mod heap;
 pub mod layout;
 pub mod memory;
 pub mod model;

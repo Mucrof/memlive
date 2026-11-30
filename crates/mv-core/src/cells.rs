@@ -1,9 +1,10 @@
 //! Summarizing the address range behind each grid cell.
 
+use crate::heap::HeapSummary;
 use crate::layout::Geometry;
 use crate::model::Model;
 use crate::pages::PageCounts;
-use crate::vma::Vma;
+use crate::vma::{Vma, VmaKind};
 
 /// What the grid needs to draw one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +22,14 @@ pub struct CellSummary {
     /// Residency of the cell's pages (only pages inside mappings can have
     /// any state, because unmapping forgets residency).
     pub pages: PageCounts,
+    /// The allocator's view of the cell, while allocations are traced.
+    pub heap: HeapSummary,
+    /// The cell belongs to the allocator: the brk heap, an arena, or memory
+    /// holding traced blocks.
+    pub heap_like: bool,
+    /// Part of a heap that existed before allocation tracing started, about
+    /// which nothing is known yet: no traced block, nothing known free.
+    pub unknown: bool,
 }
 
 impl CellSummary {
@@ -94,6 +103,17 @@ pub fn summarize_row(
         summary.dominant = best.map(|(k, _)| k);
         if summary.mapped > 0 {
             summary.pages = model.residency().counts(cs, ce);
+            let heap = model.heap();
+            if heap.since_ns.is_some() {
+                summary.heap = heap.summary(cs, ce);
+                let owner = summary.owner.and_then(|o| model.vma_at(o));
+                let allocator = owner.is_some_and(|v| matches!(v.kind, VmaKind::Heap | VmaKind::Malloc));
+                summary.heap_like = allocator || summary.heap.allocated > 0;
+                summary.unknown = allocator
+                    && summary.heap.allocated == 0
+                    && summary.heap.known_free == 0
+                    && !heap.is_fresh(cs.max(owner.map_or(cs, |v| v.start)), ce.min(owner.map_or(ce, |v| v.end)));
+            }
         }
         out.push(summary);
     }

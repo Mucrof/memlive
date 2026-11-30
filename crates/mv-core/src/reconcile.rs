@@ -340,6 +340,11 @@ impl Reconciler {
                         | Body::Counters(_)
                         | Body::Rss { .. }
                         | Body::StackPointer { .. }
+                        | Body::Alloc { .. }
+                        | Body::Free { .. }
+                        | Body::Realloc { .. }
+                        | Body::Stack { .. }
+                        | Body::StackNames { .. }
                 );
                 if needed {
                     self.shadow.apply(event.clone());

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::heap::StackId;
 use crate::pages::PageRun;
 use crate::vma::{Perms, Vma};
 
@@ -195,6 +196,43 @@ pub enum Body {
     Synced {
         drift_bytes: u64,
     },
+    /// Allocation tracing started now: blocks allocated before this are not
+    /// known until they are freed (or the heap is walked).
+    HeapTraced,
+    /// malloc and its relatives returned a block (stamped at the return).
+    /// The event's thread made the call.
+    Alloc {
+        addr: u64,
+        size: u64,
+        stack: StackId,
+    },
+    /// free (stamped at the entry). `size` is the block's usable size when
+    /// known: given to free_sized, or read from glibc's chunk header, which
+    /// is how blocks allocated before tracing still get a size.
+    Free {
+        addr: u64,
+        size: Option<u64>,
+    },
+    /// realloc moved or resized `old` into `new` (stamped at the return;
+    /// `begin_ns` is the entry, when `old` started to be released). Either
+    /// may be 0: realloc(NULL, n) allocates, realloc(p, 0) frees.
+    Realloc {
+        old: u64,
+        new: u64,
+        size: u64,
+        begin_ns: u64,
+        stack: StackId,
+    },
+    /// The frames of a call stack, innermost first, sent once per stack.
+    Stack {
+        id: StackId,
+        frames: Vec<u64>,
+    },
+    /// Function names for a stack's frames, from the symbolizer.
+    StackNames {
+        id: StackId,
+        names: Vec<Arc<str>>,
+    },
 }
 
 impl Body {
@@ -207,6 +245,18 @@ impl Body {
             Body::PageRuns { start, end, .. } => Some((*start, *end)),
             Body::Protect { start, len, .. } | Body::Discard { start, len } => {
                 Some((*start, start.saturating_add(*len)))
+            }
+            Body::Alloc { addr, size, .. } => Some((*addr, addr.saturating_add((*size).max(1)))),
+            Body::Free { addr, size } => Some((*addr, addr.saturating_add(size.unwrap_or(1).max(1)))),
+            Body::Realloc { old, new, size, .. } => {
+                let (a, b) = if *old == 0 {
+                    (*new, *new)
+                } else if *new == 0 {
+                    (*old, *old)
+                } else {
+                    (*old, *new)
+                };
+                Some((a.min(b), a.max(b).saturating_add((*size).max(1))))
             }
             Body::Remap { old_start, old_len, new_start, new_len, .. } => Some((
                 (*old_start).min(*new_start),
@@ -238,7 +288,7 @@ impl Body {
     /// Whether this event removes something. On equal timestamps, removals
     /// are ordered first.
     pub fn is_removal(&self) -> bool {
-        matches!(self, Body::Unmap { .. } | Body::Discard { .. } | Body::ThreadExit { .. })
+        matches!(self, Body::Unmap { .. } | Body::Discard { .. } | Body::ThreadExit { .. } | Body::Free { .. })
     }
 }
 

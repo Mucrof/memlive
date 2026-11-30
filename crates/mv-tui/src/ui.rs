@@ -963,7 +963,13 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::Rss { .. }
         | Body::StackPointer { .. }
         | Body::VmaSync { .. }
-        | Body::Synced { .. } => ("", Color::Reset, String::new()),
+        | Body::Synced { .. }
+        | Body::Alloc { .. }
+        | Body::Free { .. }
+        | Body::Realloc { .. }
+        | Body::Stack { .. }
+        | Body::StackNames { .. } => ("", Color::Reset, String::new()),
+        Body::HeapTraced => ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into()),
     };
     // While tracing, a change found only by comparing with /proc is either
     // something events cannot see (a file name, the main stack growing) or

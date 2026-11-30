@@ -71,10 +71,14 @@ pub enum VmaKind {
     Guard,
     /// Kernel-provided pages: `[vdso]`, `[vvar]`, `[vsyscall]`, `[uprobes]`.
     Kernel,
+    /// Memory the allocator mapped for itself: glibc's arenas of other
+    /// threads, and blocks too large for an arena (known from tracing: the
+    /// mapping was made while a thread was inside malloc).
+    Malloc,
 }
 
 impl VmaKind {
-    pub const ALL: [VmaKind; 10] = [
+    pub const ALL: [VmaKind; 11] = [
         VmaKind::Code,
         VmaKind::ReadOnly,
         VmaKind::Data,
@@ -85,6 +89,7 @@ impl VmaKind {
         VmaKind::Jit,
         VmaKind::Guard,
         VmaKind::Kernel,
+        VmaKind::Malloc,
     ];
 
     pub fn label(self) -> &'static str {
@@ -99,7 +104,15 @@ impl VmaKind {
             VmaKind::Jit => "jit (anon x)",
             VmaKind::Guard => "guard/reserve",
             VmaKind::Kernel => "vdso/kernel",
+            VmaKind::Malloc => "malloc arena",
         }
+    }
+
+    /// Kinds given by what made a mapping rather than by what /proc shows;
+    /// a /proc snapshot reports them as plain anonymous memory, and the
+    /// label must survive that.
+    pub fn is_label(self) -> bool {
+        matches!(self, VmaKind::Stack | VmaKind::Malloc)
     }
 }
 

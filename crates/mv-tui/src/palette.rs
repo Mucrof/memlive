@@ -188,6 +188,7 @@ pub fn kind_rgb(kind: VmaKind) -> (u8, u8, u8) {
         VmaKind::Jit => (235, 235, 235),
         VmaKind::Guard => (105, 105, 105),
         VmaKind::Kernel => (170, 150, 115),
+        VmaKind::Malloc => (240, 180, 95),
     }
 }
 

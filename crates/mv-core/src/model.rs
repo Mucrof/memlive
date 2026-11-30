@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
+use crate::heap::Heap;
 use crate::pages::{PageRun, Residency};
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
@@ -122,6 +123,8 @@ pub struct Model {
     drift_bytes: u64,
     /// Only the address space is wanted (see [`Model::address_space_only`]).
     lean: bool,
+    /// The allocator layer.
+    heap: Heap,
     residency: Residency,
     /// Time of the most recent residency scan.
     last_scan_ns: Option<u64>,
@@ -174,6 +177,9 @@ impl Model {
                 // A traced mmap creates new memory even where something was
                 // mapped (MAP_FIXED); a snapshot describes memory that exists.
                 self.map(vma.clone(), ts, event.src != Source::Ebpf);
+                if event.src == Source::Ebpf && !self.lean {
+                    self.heap.mark_fresh(vma.start, vma.end);
+                }
                 true
             }
             Body::Unmap { start, len } => {
@@ -272,6 +278,39 @@ impl Model {
                 self.drift_bytes += drift_bytes;
                 false
             }
+            Body::HeapTraced => {
+                self.heap.start(ts);
+                true
+            }
+            Body::Alloc { addr, size, stack } => {
+                if !self.lean {
+                    self.heap.alloc(*addr, *size, event.tid, *stack, ts);
+                }
+                false
+            }
+            Body::Free { addr, size } => {
+                if !self.lean {
+                    self.heap.free(*addr, *size, event.tid, ts);
+                }
+                false
+            }
+            Body::Realloc { old, new, size, begin_ns, stack } => {
+                if !self.lean {
+                    // The old block is released when the call is entered,
+                    // the new one exists when it returns.
+                    self.heap.free(*old, None, event.tid, *begin_ns);
+                    self.heap.alloc(*new, *size, event.tid, *stack, ts);
+                }
+                false
+            }
+            Body::Stack { id, frames } => {
+                self.heap.add_stack(*id, frames.clone());
+                false
+            }
+            Body::StackNames { id, names } => {
+                self.heap.name_stack(*id, names.clone());
+                false
+            }
             Body::Exit(info) => {
                 self.exited = Some(*info);
                 true
@@ -284,6 +323,12 @@ impl Model {
             }
             self.log.push_back(event);
         }
+    }
+
+    /// When the mapping starting at `start` was created (0 if unknown, for
+    /// mappings that existed before the first snapshot).
+    pub fn born_ns(&self, start: u64) -> u64 {
+        self.born_at(start)
     }
 
     fn born_at(&self, start: u64) -> u64 {
@@ -361,13 +406,17 @@ impl Model {
                 && pieces.last().is_some_and(|p| p.1 == vma.end)
                 && pieces.windows(2).all(|w| w[0].1 == w[1].0);
             if contiguous && pieces.iter().all(|p| p.2 == vma.perms) {
-                let stack = pieces.iter().any(|p| p.3 == VmaKind::Stack);
                 for &(start, ..) in &pieces {
                     self.vmas.remove(&start);
                     self.born.remove(&start);
                     self.usage.remove(&start);
                 }
-                let kind = if stack && vma.kind == VmaKind::Anon { VmaKind::Stack } else { vma.kind };
+                // A label given by tracing (stack, allocator) is not in /proc.
+                let label = pieces.iter().map(|p| p.3).find(|k| k.is_label());
+                let kind = match label {
+                    Some(k) if vma.kind == VmaKind::Anon => k,
+                    _ => vma.kind,
+                };
                 // The report proves the mapping existed at `ts`, so a removal
                 // stamped earlier that arrives later must leave it alone.
                 self.born.insert(vma.start, ts);
@@ -405,8 +454,8 @@ impl Model {
             let Some(mut piece) = v.clipped(s, e) else { continue };
             piece.perms = Perms { shared: v.perms.shared, ..perms };
             piece.kind = classify(piece.perms, piece.inode, piece.name.as_deref());
-            if v.kind == VmaKind::Stack && piece.kind == VmaKind::Anon {
-                piece.kind = VmaKind::Stack;
+            if v.kind.is_label() && piece.kind == VmaKind::Anon {
+                piece.kind = v.kind;
             }
             // Splitting keeps the residency of the pages: they did not move.
             self.split_at(s);
@@ -475,13 +524,33 @@ impl Model {
 
     /// A thread created before tracing started: no `clone3` told where its
     /// stack is, but its stack pointer is in it.
+    ///
+    /// The stack is the mapping the stack pointer is in, with one
+    /// complication: glibc 2.42 and later mark guard pages with
+    /// `MADV_GUARD_INSTALL` instead of a separate mapping, so the kernel
+    /// merges thread stacks that lie next to each other into one mapping.
+    /// glibc maps them one below the other, all of the default size (8 MiB
+    /// plus a 4 KiB guard page, from the default stack limit), so a mapping
+    /// that is an exact multiple of that is cut into equal slices from the
+    /// top, and the thread gets the slice its stack pointer is in.
     fn infer_stack(&mut self, tid: u32, sp: u64) {
+        const GLIBC_DEFAULT_STACK: u64 = (8 << 20) + 4096;
         let Some(v) = self.vma_at(sp) else { return };
-        if v.name.is_some() || v.is_file_backed() || self.stack_at(sp).is_some() {
+        if v.name.is_some() || v.is_file_backed() {
             // The main thread's [stack], or not a thread stack at all.
             return;
         }
-        let (start, end) = (v.start, v.end);
+        let (mut start, mut end) = (v.start, v.end);
+        if v.len() > GLIBC_DEFAULT_STACK && v.len() % GLIBC_DEFAULT_STACK == 0 {
+            let k = (v.end - 1 - sp) / GLIBC_DEFAULT_STACK;
+            end = v.end - k * GLIBC_DEFAULT_STACK;
+            start = end - GLIBC_DEFAULT_STACK;
+        }
+        // A stack known exactly from clone3 is never replaced by a guess.
+        if self.stack_at(sp).is_some_and(|st| st.exact) {
+            return;
+        }
+        self.stacks.retain(|_, st| st.exact || st.end <= start || st.start >= end);
         self.stacks.insert(start, ThreadStack { start, end, tls: 0, owner: Some(tid), last_owner: tid, exact: false });
         if let Some(t) = self.threads.get_mut(&tid) {
             t.stack = Some((start, end));
@@ -544,6 +613,7 @@ impl Model {
         }
         if !self.lean {
             self.residency.clear(start, end);
+            self.heap.forget_range(start, end);
         }
     }
 
@@ -621,6 +691,11 @@ impl Model {
 
     pub fn stacks(&self) -> impl Iterator<Item = &ThreadStack> {
         self.stacks.values()
+    }
+
+    /// The allocator layer: blocks, stacks, sites, per-thread figures.
+    pub fn heap(&self) -> &Heap {
+        &self.heap
     }
 
     /// Events lost by collectors so far.
@@ -929,6 +1004,21 @@ mod tests {
         // Unmapped: no longer a stack.
         m.apply(at(40, Body::Unmap { start: 0x10000, len: 0x10000 }));
         assert!(m.stack_at(0x12000).is_none());
+    }
+
+    #[test]
+    fn merged_stacks_of_threads_from_before_tracing_are_cut_into_slices() {
+        let unit = (8 << 20) + 4096;
+        let mut m = Model::default();
+        // Three stacks next to each other, merged into one mapping.
+        m.apply(at(10, Body::Map(anon(0x7000_0000_0000, 0x7000_0000_0000 + 3 * unit, "rw-p"))));
+        for (tid, k) in [(1u32, 0u64), (2, 1), (3, 2)] {
+            m.apply(at(11, Body::ThreadStart { tid, name: "t".into() }));
+            let top = 0x7000_0000_0000 + 3 * unit - k * unit;
+            m.apply(at(12, Body::StackPointer { tid, sp: top - 0x2000 }));
+            assert_eq!(m.threads()[&tid].stack, Some((top - unit, top)), "thread {tid}");
+        }
+        assert_eq!(m.stacks().count(), 3);
     }
 
     #[test]
