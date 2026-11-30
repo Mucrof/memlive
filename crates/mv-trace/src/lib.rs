@@ -10,6 +10,7 @@
 //! not available, [`Tracer::start`] fails with an explanation, and mviewer
 //! keeps polling /proc instead.
 
+pub mod agent;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
@@ -359,7 +360,7 @@ impl Tracer {
         let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
         let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
-        let symbols = allocator.is_ok().then(|| Symbols::spawn(pid, tx.clone(), mv_core_clock));
+        let symbols = allocator.is_ok().then(|| Symbols::spawn(pid, tx.clone(), mv_core_clock, Source::Ebpf));
         let mut translator = Translator::new(current_brk(pid), resolve_fd);
         if let Some(s) = &symbols {
             translator = translator.with_symbolizer(s.sender());

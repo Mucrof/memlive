@@ -1,4 +1,5 @@
-//! Compiles the eBPF programs (crate `mv-ebpf`) and embeds the result.
+//! Compiles the eBPF programs (crate `mv-ebpf`) and the preload agent
+//! (crate `mv-agent`), both of which mviewer embeds.
 //!
 //! BPF programs need a nightly toolchain and `bpf-linker` (see the README
 //! of `mv-ebpf`). Without them mviewer still builds: the embedded object is
@@ -12,6 +13,82 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    build_agent();
+    build_ebpf();
+}
+
+/// Removes what cargo set for this build script from a nested cargo
+/// command: those settings name this build's compiler flags and target
+/// directory.
+fn clean_env(cmd: &mut Command) {
+    for (key, _) in env::vars_os() {
+        let k = key.to_string_lossy();
+        let inherited = (k.starts_with("CARGO_") && k != "CARGO_HOME")
+            || matches!(
+                &*k,
+                "CARGO"
+                    | "RUSTC"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "RUSTDOC"
+                    | "RUSTFLAGS"
+                    | "RUSTUP_TOOLCHAIN"
+            );
+        if inherited {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// The agent is a shared library that a launched program loads with
+/// LD_PRELOAD. It is built by a nested cargo, with its own flags:
+///
+/// - frame pointers, because the agent walks the program's stack starting
+///   from its own frame;
+/// - `panic=abort`, because nothing may unwind out of a malloc.
+///
+/// If that build fails, mviewer still builds, with an empty library, and
+/// launch mode falls back to polling (or to uprobes as root).
+fn build_agent() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
+    let agent = manifest.join("../mv-agent");
+    let common = manifest.join("../mv-ebpf-common");
+    for p in [agent.join("src"), agent.join("Cargo.toml"), common.join("src")] {
+        println!("cargo::rerun-if-changed={}", p.display());
+    }
+    println!("cargo::rustc-check-cfg=cfg(mv_agent)");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
+    let library = out_dir.join("libmv_agent.so");
+    let skip = |why: &str| {
+        println!("cargo::warning=building without the preload agent: {why}");
+        fs::write(&library, b"").expect("writing the empty agent library");
+    };
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = out_dir.join("agent-target");
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "--release", "--package", "mv-agent", "--manifest-path"]).arg(manifest.join("../../Cargo.toml"));
+    clean_env(&mut cmd);
+    cmd.env("CARGO_TARGET_DIR", &target_dir);
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", "-Cforce-frame-pointers=yes\x1f-Cpanic=abort");
+    let output = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => return skip(&format!("could not run cargo ({e})")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            println!("cargo::warning=  {line}");
+        }
+        return skip("the agent build failed");
+    }
+    let built = target_dir.join("release/libmv_agent.so");
+    if let Err(e) = fs::copy(&built, &library) {
+        return skip(&format!("copying {}: {e}", built.display()));
+    }
+    println!("cargo::rustc-cfg=mv_agent");
+}
+
+fn build_ebpf() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let ebpf = manifest.join("../mv-ebpf");
     let common = manifest.join("../mv-ebpf-common");
@@ -37,23 +114,7 @@ fn main() {
     let target_dir = out_dir.join("ebpf-target");
     let mut cmd = Command::new("rustup");
     cmd.args(["run", "nightly", "cargo", "build", "--release"]).current_dir(&ebpf);
-    for (key, _) in env::vars_os() {
-        let k = key.to_string_lossy();
-        let inherited = (k.starts_with("CARGO_") && k != "CARGO_HOME")
-            || matches!(
-                &*k,
-                "CARGO"
-                    | "RUSTC"
-                    | "RUSTC_WRAPPER"
-                    | "RUSTC_WORKSPACE_WRAPPER"
-                    | "RUSTDOC"
-                    | "RUSTFLAGS"
-                    | "RUSTUP_TOOLCHAIN"
-            );
-        if inherited {
-            cmd.env_remove(&key);
-        }
-    }
+    clean_env(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", &target_dir);
     let output = match cmd.output() {
         Ok(o) => o,

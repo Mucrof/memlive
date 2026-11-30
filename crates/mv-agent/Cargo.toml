@@ -1,0 +1,16 @@
+[package]
+name = "mv-agent"
+description = "LD_PRELOAD agent that reports a launched program's allocations to mviewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# A shared library for LD_PRELOAD, never a dependency: linking it into
+# another Rust program would replace that program's malloc. mv-trace builds
+# it with frame pointers (see its build script) and embeds the result.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true
+mv-ebpf-common = { path = "../mv-ebpf-common" }

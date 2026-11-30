@@ -1,0 +1,707 @@
+//! The preload agent: reports every allocation and free of a program that
+//! mviewer launched.
+//!
+//! `mviewer run` starts the program with this library in LD_PRELOAD. The
+//! dynamic loader then resolves the program's calls to malloc, free and
+//! their relatives to the functions below instead of the C library's. Each
+//! one calls the C library's own implementation, which glibc exports under
+//! a second name (`__libc_malloc` and so on), and writes a record of the
+//! call into shared memory that mviewer reads. Calling those names directly,
+//! rather than looking the real functions up with `dlsym`, avoids the usual
+//! bootstrap problem: `dlsym` itself allocates.
+//!
+//! The rules for code in here, which runs inside every allocation of the
+//! program:
+//!
+//! - never allocate, and never call anything that might (no `std`
+//!   collections, formatting or panics with messages);
+//! - keep per-thread state in constant-initialized thread-locals, which
+//!   need no allocation when a thread first touches them;
+//! - a call that arrives while the same thread is already inside the agent
+//!   comes from a signal handler: it goes to the shared fallback ring
+//!   with a lock that is only tried, never waited for, so it cannot
+//!   deadlock;
+//! - after `fork`, the child stops recording: it would otherwise write into
+//!   the parent's rings;
+//! - stacks are walked through frame pointers, and only inside the thread's
+//!   own stack, whose bounds are known, so a program built without frame
+//!   pointers gets short stacks but never a bad memory access.
+//!
+//! The effect-timestamp rule decides when each call is stamped: a free before
+//! the block is released, an allocation after it exists, and a realloc at both
+//! ends.
+#![allow(clippy::missing_safety_doc, unsafe_op_in_unsafe_fn)]
+
+use core::cell::Cell;
+use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+
+use mv_ebpf_common::agent::{
+    FLAG_DROP_WHEN_FULL, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES,
+    RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+};
+use mv_ebpf_common::{func, kind};
+
+unsafe extern "C" {
+    fn __libc_malloc(size: usize) -> *mut c_void;
+    fn __libc_free(ptr: *mut c_void);
+    fn __libc_calloc(count: usize, size: usize) -> *mut c_void;
+    fn __libc_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
+    fn __libc_memalign(alignment: usize, size: usize) -> *mut c_void;
+    fn __libc_valloc(size: usize) -> *mut c_void;
+    fn __libc_pvalloc(size: usize) -> *mut c_void;
+    /// The stack pointer when the program started: the top of the main
+    /// thread's stack, as far as its frames go. Defined by the dynamic loader.
+    static __libc_stack_end: *mut c_void;
+}
+
+// ----- global state ----------------------------------------------------------
+
+const UNINIT: u8 = 0;
+const STARTING: u8 = 1;
+const ACTIVE: u8 = 2;
+/// Not recording: not the launched process, no shared memory, or a child
+/// after fork.
+const OFF: u8 = 3;
+
+static STATE: AtomicU8 = AtomicU8::new(UNINIT);
+/// The shared memory, its layout, and our process id. Written once before
+/// `STATE` becomes `ACTIVE`, read only after.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static SLOTS: AtomicU32 = AtomicU32::new(0);
+static RING_BYTES: AtomicU32 = AtomicU32::new(0);
+static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
+static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
+static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
+static DROP_WHEN_FULL: AtomicU32 = AtomicU32::new(0);
+static PID: AtomicU32 = AtomicU32::new(0);
+static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
+/// The thread-specific key whose destructor gives a thread's ring back.
+static KEY: AtomicU32 = AtomicU32::new(0);
+
+/// `ThreadState::ring` before the thread has a ring.
+const NO_RING_YET: u32 = 0;
+/// `ThreadState::ring` when the thread uses the fallback ring (no ring was
+/// free, or the thread is exiting).
+const FALLBACK: u32 = u32::MAX;
+
+struct ThreadState {
+    /// Index of the thread's ring plus one, or one of the values above.
+    ring: Cell<u32>,
+    tid: Cell<u32>,
+    /// Inside the agent right now: a call arriving now comes from a signal
+    /// handler.
+    busy: Cell<bool>,
+    /// Upper bound of the thread's stack for walking frames (0: unknown).
+    stack_top: Cell<usize>,
+    /// Calls left until the next cost measurement.
+    countdown: Cell<u32>,
+}
+
+thread_local! {
+    static THREAD: ThreadState = const {
+        ThreadState {
+            ring: Cell::new(NO_RING_YET),
+            tid: Cell::new(0),
+            busy: Cell::new(false),
+            stack_top: Cell::new(0),
+            countdown: Cell::new(1),
+        }
+    };
+}
+
+fn header() -> &'static Header {
+    // SAFETY: only called while ACTIVE, when BASE points at the mapped file,
+    // whose first bytes are the header.
+    unsafe { &*(BASE.load(Ordering::Relaxed) as *const Header) }
+}
+
+fn now() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain vDSO call with a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+// ----- starting --------------------------------------------------------------
+
+/// Whether calls are recorded, starting the agent on the first call.
+#[inline(always)]
+fn active() -> bool {
+    match STATE.load(Ordering::Acquire) {
+        ACTIVE => true,
+        UNINIT => start(),
+        _ => false,
+    }
+}
+
+/// Starts the agent when the library is loaded, before the program's own
+/// code runs. Allocations made earlier (by the dynamic loader and the C
+/// library's start-up, after the loader switches to the real malloc) start
+/// it through [`active`] instead.
+extern "C" fn on_load() {
+    active();
+}
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static ON_LOAD: extern "C" fn() = on_load;
+
+#[cold]
+fn start() -> bool {
+    if STATE.compare_exchange(UNINIT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        // Another thread is starting the agent: this call goes unrecorded.
+        // Programs make their first allocation before starting threads, so
+        // this does not happen in practice.
+        return STATE.load(Ordering::Acquire) == ACTIVE;
+    }
+    // SAFETY: runs once, before anything is recorded.
+    let ok = unsafe { setup() };
+    STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
+    ok
+}
+
+/// The descriptor from the environment, parsed without allocating.
+unsafe fn env_fd() -> Option<c_int> {
+    let name = c"MVIEWER_AGENT_FD";
+    let v = libc::getenv(name.as_ptr());
+    if v.is_null() {
+        return None;
+    }
+    let mut fd: c_int = 0;
+    let mut p = v as *const u8;
+    if *p == 0 {
+        return None;
+    }
+    while *p != 0 {
+        let d = (*p).wrapping_sub(b'0');
+        if d > 9 || fd > 1 << 20 {
+            return None;
+        }
+        fd = fd * 10 + d as c_int;
+        p = p.add(1);
+    }
+    Some(fd)
+}
+
+unsafe fn setup() -> bool {
+    let Some(fd) = env_fd() else { return false };
+    // Look at the header read-only first: the descriptor may not be ours in
+    // a process that merely inherited the environment.
+    let peek = libc::mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+    if peek == libc::MAP_FAILED {
+        return false;
+    }
+    let h = &*(peek as *const Header);
+    let (magic, version, slots, ring_bytes, fallback_bytes, target) =
+        (h.magic, h.version, h.slots, h.ring_bytes, h.fallback_bytes, h.target_pid);
+    let (flags, frames, sample_every) = (h.flags, h.max_frames, h.sample_every);
+    libc::munmap(peek, HEADER_BYTES);
+    if magic != MAGIC || version != VERSION {
+        return false;
+    }
+    let pid = libc::getpid() as u32;
+    if pid != target {
+        // A child of the launched program, which inherited its environment
+        // and descriptors: it is not watched. Close the descriptor, which
+        // is known to be mviewer's memory file.
+        libc::close(fd);
+        return false;
+    }
+    if !ring_bytes.is_power_of_two() || !fallback_bytes.is_power_of_two() {
+        return false;
+    }
+    let len = total_bytes(slots, ring_bytes, fallback_bytes);
+    let base = libc::mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+    if base == libc::MAP_FAILED {
+        return false;
+    }
+    BASE.store(base as usize, Ordering::Relaxed);
+    SLOTS.store(slots, Ordering::Relaxed);
+    RING_BYTES.store(ring_bytes, Ordering::Relaxed);
+    FALLBACK_BYTES.store(fallback_bytes, Ordering::Relaxed);
+    MAX_FRAMES_NOW.store(frames.min(MAX_FRAMES as u32), Ordering::Relaxed);
+    SAMPLE_EVERY.store(sample_every.max(1), Ordering::Relaxed);
+    DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
+    PID.store(pid, Ordering::Relaxed);
+
+    let mut key: libc::pthread_key_t = 0;
+    if libc::pthread_key_create(&mut key, Some(thread_exit)) != 0 {
+        return false;
+    }
+    KEY.store(key, Ordering::Relaxed);
+    libc::pthread_atfork(None, None, Some(after_fork_in_child));
+
+    // The cost of reading the clock, to take out of cost measurements.
+    let t0 = now();
+    for _ in 0..31 {
+        now();
+    }
+    let clock = (now() - t0) / 32;
+    CLOCK_NS.store(clock as u32, Ordering::Relaxed);
+
+    let h = header();
+    h.clock_ns.store(clock, Ordering::Relaxed);
+    h.image_start_ns.store(now(), Ordering::Relaxed);
+    let image = h.images.fetch_add(1, Ordering::AcqRel) + 1;
+    if image > 1 {
+        // The process executed a new program: the rings still hold what
+        // the previous one wrote, and the threads that owned them are gone.
+        // mviewer reads and resets them; wait for that, for up to 2 s.
+        h.reset_request.store(image, Ordering::Release);
+        let mut waited = 0;
+        while h.reset_done.load(Ordering::Acquire) != image {
+            if waited >= 2000 {
+                return false;
+            }
+            sleep_us(1000);
+            waited += 1;
+        }
+    }
+    true
+}
+
+/// Wakes mviewer's reader, which may be sleeping on the `wake` word (a
+/// futex in shared memory, hence not process-private).
+fn wake_reader() {
+    let wake = &header().wake;
+    wake.fetch_add(1, Ordering::Release);
+    // SAFETY: a futex wake on a valid, aligned word of the shared mapping.
+    unsafe { libc::syscall(libc::SYS_futex, wake.as_ptr(), libc::FUTEX_WAKE, 1) };
+}
+
+fn sleep_us(us: u64) {
+    let ts = libc::timespec { tv_sec: 0, tv_nsec: (us * 1000) as libc::c_long };
+    // SAFETY: valid timespec; an early wake-up (signal) is harmless.
+    unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
+}
+
+extern "C" fn after_fork_in_child() {
+    STATE.store(OFF, Ordering::Release);
+}
+
+/// Destructor of the thread-specific key: the thread is exiting. Its ring
+/// goes back to mviewer, which frees it once read; frees made by later
+/// destructors go to the fallback ring.
+extern "C" fn thread_exit(value: *mut c_void) {
+    let index = value as usize;
+    if index == 0 || STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    // SAFETY: the value was set from a valid ring index plus one.
+    let ring = unsafe { ring_header(index as u32 - 1) };
+    ring.state.store(RING_RETIRED, Ordering::Release);
+    let _ = THREAD.try_with(|t| t.ring.set(FALLBACK));
+}
+
+// ----- rings -----------------------------------------------------------------
+
+/// Ring `index`; the fallback ring is `index == SLOTS`, right after the others.
+unsafe fn ring_header(index: u32) -> &'static RingHeader {
+    let off = ring_offset(index, RING_BYTES.load(Ordering::Relaxed));
+    &*((BASE.load(Ordering::Relaxed) + off) as *const RingHeader)
+}
+
+unsafe fn ring_data(index: u32) -> *mut u8 {
+    let off = ring_offset(index, RING_BYTES.load(Ordering::Relaxed)) + RING_HEADER_BYTES;
+    (BASE.load(Ordering::Relaxed) + off) as *mut u8
+}
+
+/// Claims a free ring for the calling thread.
+unsafe fn claim(tid: u32) -> u32 {
+    let slots = SLOTS.load(Ordering::Relaxed);
+    for i in 0..slots {
+        let r = ring_header(i);
+        if r.state.load(Ordering::Relaxed) == RING_FREE
+            && r.state.compare_exchange(RING_FREE, RING_OWNED, Ordering::Acquire, Ordering::Relaxed).is_ok()
+        {
+            r.tid.store(tid, Ordering::Relaxed);
+            header().slots_used.fetch_max(i + 1, Ordering::Relaxed);
+            // Have the ring given back when the thread exits. Keys below 32
+            // live inside glibc's thread descriptor: this does not allocate.
+            libc::pthread_setspecific(KEY.load(Ordering::Relaxed), (i as usize + 1) as *const c_void);
+            return i + 1;
+        }
+    }
+    FALLBACK
+}
+
+/// A record and its stack, laid out as it is written.
+#[repr(C)]
+struct Local {
+    h: RecordHeader,
+    frames: [u64; MAX_FRAMES],
+}
+
+/// Copies `rec` into ring `index` (size `size`), waiting for room or
+/// dropping it according to the policy. Returns how long it waited.
+unsafe fn write(index: u32, size: u32, rec: &Local) -> u64 {
+    let r = ring_header(index);
+    let len = rec.h.len as u64;
+    let size = size as u64;
+    let head = r.head.load(Ordering::Relaxed);
+    let mut waited_since = 0u64;
+    loop {
+        let tail = r.tail.load(Ordering::Acquire);
+        let used = head - tail;
+        if used + len <= size {
+            if used < size / 2 && used + len >= size / 2 {
+                wake_reader();
+            }
+            break;
+        }
+        wake_reader();
+        // Full. Wait while mviewer is reading (it looked in the last
+        // second), unless told to drop.
+        let t = now();
+        let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
+        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive {
+            r.lost.fetch_add(1, Ordering::Relaxed);
+            let waited = if waited_since != 0 { t - waited_since } else { 0 };
+            r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
+            return waited;
+        }
+        if waited_since == 0 {
+            waited_since = t;
+        }
+        sleep_us(50);
+    }
+    let waited = if waited_since != 0 { now() - waited_since } else { 0 };
+    if waited != 0 {
+        r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
+    }
+    let data = ring_data(index);
+    let at = (head & (size - 1)) as usize;
+    let first = (len as usize).min(size as usize - at);
+    let src = rec as *const Local as *const u8;
+    core::ptr::copy_nonoverlapping(src, data.add(at), first);
+    if first < len as usize {
+        core::ptr::copy_nonoverlapping(src.add(first), data, len as usize - first);
+    }
+    r.head.store(head + len, Ordering::Release);
+    waited
+}
+
+/// Writes into the shared fallback ring. `wait_for_lock` is false for calls
+/// from a signal handler, which must not wait for a lock that the
+/// interrupted code may hold.
+unsafe fn write_fallback(rec: &Local, wait_for_lock: bool) -> u64 {
+    let lock = &header().fallback_lock;
+    let slots = SLOTS.load(Ordering::Relaxed);
+    let mut spins = 0u32;
+    while lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if !wait_for_lock {
+            ring_header(slots).lost.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        spins += 1;
+        if spins > 100 {
+            libc::sched_yield();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    let waited = write(slots, FALLBACK_BYTES.load(Ordering::Relaxed), rec);
+    lock.store(0, Ordering::Release);
+    waited
+}
+
+// ----- stacks ----------------------------------------------------------------
+
+#[inline(always)]
+fn frame_pointer() -> usize {
+    let fp: usize;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+    fp
+}
+
+#[inline(always)]
+fn stack_pointer() -> usize {
+    let sp: usize;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    sp
+}
+
+/// The highest address of the calling thread's stack that frames can be
+/// in. For the main thread, where the program started; for threads made
+/// by glibc, the thread descriptor, which glibc puts at the top of the
+/// thread's stack mapping (and which `%fs:0` points to). Otherwise unknown.
+unsafe fn stack_top(tid: u32) -> usize {
+    if tid == PID.load(Ordering::Relaxed) {
+        return __libc_stack_end as usize;
+    }
+    let tcb: usize;
+    core::arch::asm!("mov {}, fs:0", out(reg) tcb, options(nostack, preserves_flags, readonly));
+    let sp = stack_pointer();
+    if tcb > sp && tcb - sp < 1 << 30 { tcb } else { 0 }
+}
+
+/// Return addresses, innermost first, from the frame at `fp` (the hook's
+/// own frame, so the first one is in the hook's caller). Every frame read
+/// lies between the current stack pointer and the top of the stack, which
+/// are mapped, so a chain broken by code without frame pointers just ends.
+#[inline(always)]
+unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
+    // The hook's own frame is always valid: its return address is the call site.
+    out[0] = *((fp + 8) as *const u64);
+    if top == 0 {
+        return 1;
+    }
+    let sp = stack_pointer();
+    let mut n = 1;
+    while n < max {
+        let next = *(fp as *const usize);
+        if next <= fp || next < sp || next + 16 > top || next & 7 != 0 {
+            break;
+        }
+        fp = next;
+        let ret = *((fp + 8) as *const u64);
+        if ret == 0 {
+            break;
+        }
+        out[n] = ret;
+        n += 1;
+    }
+    n as u32
+}
+
+// ----- recording ---------------------------------------------------------------
+
+/// One call being recorded.
+struct Call<'a> {
+    t: &'a ThreadState,
+    /// Whether this call's cost is measured, and when it started.
+    sample_start: u64,
+}
+
+/// Starts recording a call on this thread, or returns `None` if it is not
+/// recorded (agent inactive) or is nested in another (a signal handler).
+#[inline(always)]
+fn begin(t: &ThreadState) -> Option<Call<'_>> {
+    if t.busy.get() {
+        return None;
+    }
+    t.busy.set(true);
+    let c = t.countdown.get();
+    let sample_start = if c <= 1 {
+        t.countdown.set(SAMPLE_EVERY.load(Ordering::Relaxed));
+        now()
+    } else {
+        t.countdown.set(c - 1);
+        0
+    };
+    Some(Call { t, sample_start })
+}
+
+impl Call<'_> {
+    /// Writes the record. `before`/`after` bracket the real call (0 when
+    /// not taken), `clocks` is how many clock readings the call needs
+    /// without measurement.
+    #[inline(always)]
+    unsafe fn finish(self, rec: &mut Local, before: u64, after: u64, clocks: u64) {
+        let t = self.t;
+        rec.h.tid = t.tid.get();
+        let mut ring = t.ring.get();
+        if ring == NO_RING_YET {
+            ring = claim(rec.h.tid);
+            t.ring.set(ring);
+        }
+        let index = if ring == FALLBACK { SLOTS.load(Ordering::Relaxed) } else { ring - 1 };
+        let waited = if ring == FALLBACK {
+            write_fallback(rec, true)
+        } else {
+            write(index, RING_BYTES.load(Ordering::Relaxed), rec)
+        };
+        let r = ring_header(index);
+        r.calls.fetch_add(1, Ordering::Relaxed);
+        if self.sample_start != 0 {
+            let end = now();
+            // Time in the agent: before the real call and after it, less the
+            // measurement's own clock readings (about one per interval),
+            // plus the readings an unmeasured call makes. Waiting for room
+            // is counted apart.
+            let clock = CLOCK_NS.load(Ordering::Relaxed) as u64;
+            let spent = (before.max(self.sample_start) - self.sample_start) + (end - after.min(end));
+            let spent = spent.saturating_sub(waited);
+            let cost = (spent + clocks * clock).saturating_sub(2 * clock);
+            r.sampled.fetch_add(1, Ordering::Relaxed);
+            r.sampled_ns.fetch_add(cost, Ordering::Relaxed);
+        }
+        t.busy.set(false);
+    }
+}
+
+/// Learns the thread's id and stack bounds on its first recorded call.
+#[inline(always)]
+unsafe fn know_thread(t: &ThreadState) {
+    if t.tid.get() == 0 {
+        let tid = libc::syscall(libc::SYS_gettid) as u32;
+        t.tid.set(tid);
+        t.stack_top.set(stack_top(tid));
+    }
+}
+
+/// Records a call made from a signal handler while the thread was inside
+/// the agent, through the fallback ring and without stack.
+#[cold]
+unsafe fn record_nested(mut rec: Local) {
+    rec.h.tid = libc::syscall(libc::SYS_gettid) as u32;
+    rec.h.nframes = 0;
+    rec.h.len = RECORD_HEADER_BYTES as u16;
+    write_fallback(&rec, false);
+}
+
+fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
+    Local {
+        h: RecordHeader { len: 0, kind: kind_ as u8, func: func_ as u8, args, ..Default::default() },
+        frames: [0; MAX_FRAMES],
+    }
+}
+
+/// An allocation function: `real` makes the call and returns the block.
+#[inline(always)]
+unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *mut c_void) -> *mut c_void {
+    if !active() {
+        return real();
+    }
+    THREAD.with(|t| {
+        let Some(call) = begin(t) else {
+            let ret = real();
+            let mut rec = new_record(kind::ALLOC, f, args);
+            rec.h.ret = ret as u64;
+            rec.h.ts_ns = now();
+            rec.h.entry_ns = rec.h.ts_ns;
+            record_nested(rec);
+            return ret;
+        };
+        let realloc = f == func::REALLOC;
+        let before = if realloc || call.sample_start != 0 { now() } else { 0 };
+        let ret = real();
+        let after = now();
+        let mut rec = new_record(kind::ALLOC, f, args);
+        rec.h.entry_ns = if realloc { before } else { after };
+        rec.h.ts_ns = after;
+        rec.h.ret = ret as u64;
+        know_thread(t);
+        let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
+        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) };
+        rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
+        call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
+        ret
+    })
+}
+
+/// A posix_memalign-style call: the block comes back through `out`.
+#[inline(always)]
+unsafe fn allocation_out(fp: usize, args: [u64; 3], out: *mut *mut c_void, real: impl FnOnce() -> c_int) -> c_int {
+    let mut status = 0;
+    allocation(fp, func::POSIX_MEMALIGN, args, || {
+        status = real();
+        if status == 0 { *out } else { core::ptr::null_mut() }
+    });
+    status
+}
+
+// ----- the interposed functions ----------------------------------------------
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::MALLOC, [size as u64, 0, 0], || __libc_malloc(size))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::CALLOC, [count as u64, size as u64, 0], || __libc_calloc(count, size))
+}
+
+/// reallocarray, which glibc implements by calling realloc through the
+/// dynamic linker, arrives here too.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::REALLOC, [ptr as u64, size as u64, 0], || __libc_realloc(ptr, size))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::MEMALIGN, [alignment as u64, size as u64, 0], || __libc_memalign(alignment, size))
+}
+
+/// glibc's checks, then its memalign (aligned_alloc is not exported under a
+/// second name).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    if !alignment.is_power_of_two() {
+        *libc::__errno_location() = libc::EINVAL;
+        return core::ptr::null_mut();
+    }
+    allocation(fp, func::ALIGNED_ALLOC, [alignment as u64, size as u64, 0], || __libc_memalign(alignment, size))
+}
+
+/// glibc's checks, then its memalign.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
+    let fp = frame_pointer();
+    let word = core::mem::size_of::<*mut c_void>();
+    if !alignment.is_multiple_of(word) || !(alignment / word).is_power_of_two() {
+        return libc::EINVAL;
+    }
+    allocation_out(fp, [out as u64, alignment as u64, size as u64], out, || {
+        let p = __libc_memalign(alignment, size);
+        if p.is_null() {
+            libc::ENOMEM
+        } else {
+            *out = p;
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::VALLOC, [size as u64, 0, 0], || __libc_valloc(size))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
+    let fp = frame_pointer();
+    allocation(fp, func::PVALLOC, [size as u64, 0, 0], || __libc_pvalloc(size))
+}
+
+/// free_sized and free_aligned_sized (glibc 2.43) call free through the
+/// dynamic linker, so they arrive here too.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free(ptr: *mut c_void) {
+    if ptr.is_null() || !active() {
+        return __libc_free(ptr);
+    }
+    THREAD.with(|t| {
+        // The chunk header before the block holds its size; it must be read
+        // before the block is released.
+        let chunk = *(ptr as *const u64).sub(1);
+        let Some(call) = begin(t) else {
+            let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
+            rec.h.entry_ns = now();
+            rec.h.ts_ns = rec.h.entry_ns;
+            __libc_free(ptr);
+            record_nested(rec);
+            return;
+        };
+        know_thread(t);
+        let at = now();
+        __libc_free(ptr);
+        let after = if call.sample_start != 0 { now() } else { at };
+        let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
+        rec.h.entry_ns = at;
+        rec.h.ts_ns = at;
+        rec.h.len = RECORD_HEADER_BYTES as u16;
+        call.finish(&mut rec, at, after, 1);
+    })
+}

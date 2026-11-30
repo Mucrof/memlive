@@ -1,4 +1,5 @@
-//! What mviewer's eBPF programs and their loader exchange.
+//! What mviewer's tracers (its eBPF programs and its preload agent) and
+//! the collector exchange.
 //!
 //! This crate is compiled twice: for the BPF target, as part of the
 //! programs that run in the kernel (`mv-ebpf`), and for the host, as part of
@@ -218,4 +219,166 @@ mod user {
     unsafe impl aya::Pod for super::Config {}
     unsafe impl aya::Pod for super::AllocRecord {}
     unsafe impl aya::Pod for super::LiveBlock {}
+}
+
+/// The shared memory between the preload agent (`mv-agent`, loaded into a
+/// launched program with LD_PRELOAD) and mviewer.
+///
+/// mviewer creates a memory file (memfd) and passes its descriptor to the
+/// program, which inherits it. The file holds a [`Header`], then
+/// [`Header::slots`] per-thread rings, then one shared fallback ring. Each
+/// ring is a [`RingHeader`] followed by its bytes.
+///
+/// A thread claims a ring of its own on its first allocator call and gives
+/// it back when it exits. Only that thread writes into the ring and only
+/// mviewer reads it, so the ring needs no lock: the writer advances `head`
+/// after writing a record, the reader advances `tail` after reading it.
+/// Threads beyond the number of rings, threads that are exiting, and calls
+/// made from a signal handler while the thread was already in the agent
+/// share the fallback ring, under a spin lock.
+///
+/// Records are a [`RecordHeader`] followed by `nframes` return addresses,
+/// written contiguously modulo the ring size, each starting at a multiple of
+/// 8 bytes. `head` and `tail` count bytes since the ring was last reset, so
+/// `head - tail` is what is waiting.
+#[cfg(not(target_arch = "bpf"))]
+pub mod agent {
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+
+    pub const MAGIC: u64 = u64::from_le_bytes(*b"mvagent\0");
+    /// Changes whenever the layout below changes: an agent of another
+    /// mviewer build stays inactive rather than misreading the memory.
+    pub const VERSION: u32 = 1;
+
+    /// Environment variable that gives the agent the memory file's descriptor.
+    pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
+
+    /// Bit in [`Header::flags`]: when a ring is full, drop the record (and
+    /// count it) instead of waiting for mviewer to make room.
+    pub const FLAG_DROP_WHEN_FULL: u32 = 1;
+
+    /// Values of [`RingHeader::state`].
+    pub const RING_FREE: u32 = 0;
+    pub const RING_OWNED: u32 = 1;
+    /// Its thread exited: mviewer frees the ring once it has read it all.
+    pub const RING_RETIRED: u32 = 2;
+
+    /// Most frames an agent captures per allocation.
+    pub const MAX_FRAMES: usize = 32;
+
+    #[repr(C)]
+    pub struct Header {
+        // Written by mviewer before the program starts.
+        pub magic: u64,
+        pub version: u32,
+        /// Number of per-thread rings.
+        pub slots: u32,
+        /// Bytes of data per per-thread ring (a power of two).
+        pub ring_bytes: u32,
+        /// Bytes of data in the fallback ring (a power of two).
+        pub fallback_bytes: u32,
+        /// Only this process records; others (its children, which inherit
+        /// the environment) leave the agent inactive.
+        pub target_pid: u32,
+        pub flags: u32,
+        /// Frames captured per allocation (at most [`MAX_FRAMES`]).
+        pub max_frames: u32,
+        /// Calls between two measurements of the agent's own cost.
+        pub sample_every: u32,
+
+        // Written by the agent.
+        /// How many program images have started the agent. More than one
+        /// means the process executed a new program (`execve`).
+        pub images: AtomicU32,
+        /// Set by an agent that starts in a new program image: it asks
+        /// mviewer to read and reset every ring, and waits for
+        /// [`Header::reset_done`] to reach the same value.
+        pub reset_request: AtomicU32,
+        /// When the latest image started its agent (CLOCK_MONOTONIC).
+        pub image_start_ns: AtomicU64,
+        /// The cost of one clock reading, measured by the agent at start,
+        /// to be taken out of its cost measurements.
+        pub clock_ns: AtomicU64,
+        /// Highest ring index claimed so far, plus one.
+        pub slots_used: AtomicU32,
+        /// Spin lock of the fallback ring.
+        pub fallback_lock: AtomicU32,
+
+        /// Bumped by a thread whose ring has become half full, which then
+        /// wakes mviewer's reader if it sleeps on this word (a futex).
+        pub wake: AtomicU32,
+
+        // Written by mviewer.
+        pub reset_done: AtomicU32,
+        /// When mviewer last looked at the rings. A thread waits for room
+        /// only while this is recent, so that the program does not hang if
+        /// mviewer is gone.
+        pub heartbeat_ns: AtomicU64,
+    }
+
+    /// The control block of a ring, followed by its data. Fields written by
+    /// the reader and by the writer are on separate cache lines.
+    #[repr(C, align(64))]
+    pub struct RingHeader {
+        /// Bytes written so far (writer).
+        pub head: AtomicU64,
+        pub state: AtomicU32,
+        /// The thread that owns the ring.
+        pub tid: AtomicU32,
+        /// Allocator calls made by the owning threads.
+        pub calls: AtomicU64,
+        /// Records that could not be written (full ring with the drop policy).
+        pub lost: AtomicU64,
+        /// Calls whose cost was measured, and their total cost.
+        pub sampled: AtomicU64,
+        pub sampled_ns: AtomicU64,
+        /// Time spent waiting for room.
+        pub blocked_ns: AtomicU64,
+        pub _writer_pad: u64,
+        /// Bytes read so far (reader).
+        pub tail: AtomicU64,
+        pub _reader_pad: [u64; 7],
+    }
+
+    /// Size of [`Header`], rounded up so that rings start on a cache line.
+    pub const HEADER_BYTES: usize = 128;
+    pub const RING_HEADER_BYTES: usize = core::mem::size_of::<RingHeader>();
+
+    /// One allocator call. `kind` is [`super::kind::ALLOC`] (with `func`
+    /// from [`super::func`]) or [`super::kind::FREE`].
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct RecordHeader {
+        /// Bytes of the whole record, frames included.
+        pub len: u16,
+        pub kind: u8,
+        pub func: u8,
+        pub tid: u32,
+        /// When the call was entered (frees and reallocs: the release).
+        pub entry_ns: u64,
+        /// When the call returned (the block exists from then on).
+        pub ts_ns: u64,
+        /// For allocations, the function's arguments; for frees, the
+        /// pointer, the 8 bytes before it (glibc's chunk header) and 0.
+        pub args: [u64; 3],
+        pub ret: u64,
+        pub nframes: u32,
+        pub _pad: u32,
+    }
+
+    pub const RECORD_HEADER_BYTES: usize = core::mem::size_of::<RecordHeader>();
+
+    /// Where ring `i` starts (the fallback ring is `i == slots`).
+    pub const fn ring_offset(i: u32, ring_bytes: u32) -> usize {
+        HEADER_BYTES + i as usize * (RING_HEADER_BYTES + ring_bytes as usize)
+    }
+
+    /// Size of the whole memory file.
+    pub const fn total_bytes(slots: u32, ring_bytes: u32, fallback_bytes: u32) -> usize {
+        ring_offset(slots, ring_bytes) + RING_HEADER_BYTES + fallback_bytes as usize
+    }
+
+    const _: () = assert!(core::mem::size_of::<Header>() <= HEADER_BYTES);
+    const _: () = assert!(RING_HEADER_BYTES == 128);
+    const _: () = assert!(RECORD_HEADER_BYTES == 64);
 }

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::mpsc::Sender;
 
 use mv_core::heap::StackId;
@@ -38,15 +39,47 @@ pub struct FileInfo {
     pub inode: u64,
 }
 
+/// A fast hash for return addresses (the multiplicative hash of rustc's
+/// FxHasher). Stacks are looked up once per allocation, millions of times a
+/// second, and come from the traced program, not from an attacker who could
+/// choose colliding keys, so the default SipHash's protection is not needed.
+#[derive(Default)]
+pub struct FrameHasher(u64);
+
+impl Hasher for FrameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 pub struct Translator {
     /// The current program break (end of the brk heap), once known.
     brk: Option<u64>,
     /// Looks up an open file descriptor of the target: `(tgid, fd)`.
     resolve_fd: Box<dyn FnMut(u32, i32) -> Option<FileInfo> + Send>,
     /// Interned stacks. Ids start at 1 (0 is "no stack").
-    stacks: HashMap<Vec<u64>, StackId>,
+    stacks: HashMap<Vec<u64>, StackId, BuildHasherDefault<FrameHasher>>,
+    next_stack: StackId,
     /// Where new stacks go to be named.
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
+    /// Who the events come from.
+    source: Source,
 }
 
 /// The usable size of a glibc chunk from its header: the chunk size is in
@@ -74,7 +107,28 @@ impl Translator {
     /// `brk` is the program break when tracing starts (the end of `[heap]`
     /// in the maps, or the start of the heap area if it is still empty).
     pub fn new(brk: Option<u64>, resolve_fd: impl FnMut(u32, i32) -> Option<FileInfo> + Send + 'static) -> Translator {
-        Translator { brk, resolve_fd: Box::new(resolve_fd), stacks: HashMap::new(), symbolize: None }
+        Translator {
+            brk,
+            resolve_fd: Box::new(resolve_fd),
+            stacks: HashMap::default(),
+            next_stack: 1,
+            symbolize: None,
+            source: Source::Ebpf,
+        }
+    }
+
+    /// Marks the events as coming from `source` (the preload agent uses
+    /// the same records for allocations).
+    pub fn with_source(mut self, source: Source) -> Translator {
+        self.source = source;
+        self
+    }
+
+    /// The process executed a new program: the same addresses now hold
+    /// other code, so stacks seen so far must not be reused. Their ids are
+    /// not reused either, since the model still knows them.
+    pub fn forget_stacks(&mut self) {
+        self.stacks.clear();
     }
 
     /// Sends each new stack to the symbolizer.
@@ -91,9 +145,10 @@ impl Translator {
         if let Some(&id) = self.stacks.get(frames) {
             return id;
         }
-        let id = self.stacks.len() as StackId + 1;
+        let id = self.next_stack;
+        self.next_stack += 1;
         self.stacks.insert(frames.to_vec(), id);
-        out.push(Event::new(ts, Source::Ebpf, Body::Stack { id, frames: frames.to_vec() }));
+        out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec() }));
         if let Some(tx) = &self.symbolize {
             let _ = tx.send((id, frames.to_vec()));
         }
@@ -102,9 +157,25 @@ impl Translator {
 
     pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
         let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
-        let stack = self.intern(frames, r.ts_ns, out);
-        let a = r.args;
-        let size = match r.func {
+        self.translate_alloc_parts(r.func, r.tid, r.entry_ns, r.ts_ns, r.args, r.ret, frames, out);
+    }
+
+    /// An allocation call `func(args) = ret` made by thread `tid`, entered
+    /// at `entry_ns` and returned at `ts_ns`.
+    #[allow(clippy::too_many_arguments, reason = "the fields of one record")]
+    pub fn translate_alloc_parts(
+        &mut self,
+        func: u32,
+        tid: u32,
+        entry_ns: u64,
+        ts_ns: u64,
+        a: [u64; 3],
+        ret: u64,
+        frames: &[u64],
+        out: &mut Vec<Event>,
+    ) {
+        let stack = self.intern(frames, ts_ns, out);
+        let size = match func {
             func::CALLOC => a[0].wrapping_mul(a[1]),
             func::REALLOC => a[1],
             func::REALLOCARRAY => a[1].wrapping_mul(a[2]),
@@ -112,18 +183,19 @@ impl Translator {
             func::POSIX_MEMALIGN => a[2],
             _ => a[0],
         };
-        let body = match r.func {
+        let body = match func {
             func::REALLOC | func::REALLOCARRAY if a[0] != 0 => {
-                Body::Realloc { old: a[0], new: r.ret, size, begin_ns: r.entry_ns, stack }
+                Body::Realloc { old: a[0], new: ret, size, begin_ns: entry_ns, stack }
             }
-            _ => Body::Alloc { addr: r.ret, size, stack },
+            _ => Body::Alloc { addr: ret, size, stack },
         };
-        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: Source::Ebpf, body });
+        out.push(Event { ts_ns, tid, src: self.source, body });
     }
 
     pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
         let a = r.args;
-        let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src: Source::Ebpf, body });
+        let src = self.source;
+        let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src, body });
         match r.kind {
             kind::MMAP => {
                 let (start, len, prot, flags, fd) = (r.ret as u64, page_up(a[1]), a[2], a[3], a[4] as i32);

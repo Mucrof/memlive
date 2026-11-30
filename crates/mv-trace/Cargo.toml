@@ -12,3 +12,6 @@ anyhow.workspace = true
 libc.workspace = true
 aya = "0.16"
 blazesym = "0.2"
+
+[dev-dependencies]
+mv-proc.workspace = true
