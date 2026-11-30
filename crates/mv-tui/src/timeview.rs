@@ -236,6 +236,10 @@ fn recording_note(app: &App) -> String {
             let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let what = if r.kept { format!("REC {name}") } else { "rewind buffer".to_string() };
+            // A held timeline holds still: the size would keep growing.
+            if app.timeline_held() {
+                return format!(" · {what}, still recording");
+            }
             // Once the buffer reached its size limit, it keeps the latest
             // part: say how far back it goes.
             let from = r.stats.kept_from_ns.load(std::sync::atomic::Ordering::Relaxed);
@@ -262,20 +266,20 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let title = format!(
         " timeline · {} · session {:.1}s{}{watch} · t: full screen · space ,. <> () ^$ m ' w ",
         time_state(app),
-        tl.rel(app.present()),
+        tl.rel(app.timeline_end()),
         recording_note(app),
     );
     let Some(start) = tl.start else {
         f.render_widget(Block::bordered().title(title).border_style(faint()), area);
         return;
     };
-    let present = app.present().max(start);
+    let present = app.timeline_end().max(start);
     let width = area.width.saturating_sub(2 + NAME_W);
     // The present falls in the last column.
     let cols = Columns::new(start, present + 1, width);
     let mut curves = curves(tl, cols);
     curves.truncate((area.height.saturating_sub(3) as usize).max(1));
-    let block = Block::bordered().title(title).title_bottom(panel_legend(&curves, tl)).border_style(faint());
+    let block = Block::bordered().title(title).title_bottom(panel_legend(&curves, tl, cols)).border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
     if width < 2 || inner.height < 2 {
@@ -302,9 +306,17 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     put(buf, x0 + playhead, marks_y, "▲", playhead_style(app));
 }
 
+/// Whether the program's marks in `cols` are too many to draw: more than
+/// one every four columns. They are then only counted, and zooming in
+/// (the full-screen timeline) draws them once they are apart.
+fn crowded(tl: &Timeline, cols: Columns) -> bool {
+    let program = tl.marks.iter().filter(|m| !m.own && cols.shows(m.t)).count();
+    program * 4 > cols.n as usize
+}
+
 /// The panel's bottom line: what the top of each row stands for, and how
 /// many marks there are, also those too close together to draw apart.
-fn panel_legend(curves: &[Curve], tl: &Timeline) -> Line<'static> {
+fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns) -> Line<'static> {
     let mut spans = vec![Span::styled(" peak ", dim())];
     for (i, c) in curves.iter().enumerate() {
         if i > 0 {
@@ -322,7 +334,8 @@ fn panel_legend(curves: &[Curve], tl: &Timeline) -> Line<'static> {
             let (glyph, style) = kind.glyph();
             spans.push(Span::styled(" · ", faint()));
             spans.push(Span::styled(glyph, style));
-            spans.push(Span::styled(format!(" {}", kind.count(n)), dim()));
+            let hidden = if kind == Moment::Program && crowded(tl, cols) { ", too close to draw (t)" } else { "" };
+            spans.push(Span::styled(format!(" {}{hidden}", kind.count(n)), dim()));
         }
     }
     spans.push(Span::raw(" "));
@@ -364,10 +377,11 @@ impl Moment {
 /// many a second: those are ticks, so that a crowd of them stays quiet,
 /// named only where there is room.
 fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline) {
+    let crowd = crowded(tl, cols);
     let mut points: Vec<(u16, Moment, &str)> = tl
         .marks
         .iter()
-        .filter(|m| cols.shows(m.t))
+        .filter(|m| cols.shows(m.t) && (m.own || !crowd))
         .map(|m| (cols.x_of(m.t), if m.own { Moment::Own } else { Moment::Program }, &*m.label))
         .chain(tl.execs.iter().filter(|(t, _)| cols.shows(*t)).map(|(t, name)| (cols.x_of(*t), Moment::Exec, &**name)))
         .collect();
@@ -394,9 +408,12 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline)
         // Free columns after the glyph: one stays blank after it, and one
         // before whatever comes next.
         let free = stops[x + 1..].iter().take_while(|t| !**t).count();
-        let room = free.saturating_sub(if x + 1 + free < w { 2 } else { 1 });
-        if room >= label.chars().count().min(3) && room > 0 {
-            let text = clip(label, room.min(LABEL_MAX));
+        let room = free.saturating_sub(if x + 1 + free < w { 2 } else { 1 }).min(LABEL_MAX);
+        // A name is written whole, or cut but still readable: never a
+        // stub such as "phase…" repeated along the row.
+        let whole = label.chars().count() <= room;
+        if whole || (kind != Moment::Program && room >= 8) {
+            let text = clip(label, room);
             let n = text.chars().count();
             buf.set_string(x0 + x as u16 + 2, y, text, kind.glyph().1.not_bold());
             // With a blank after it, where a tick of the program's may
@@ -471,7 +488,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
         f.render_widget(Block::bordered().title(" timeline · nothing recorded yet ").border_style(faint()), area);
         return;
     };
-    let present = app.present().max(start + 1);
+    let present = app.timeline_end().max(start + 1);
     let (from, to) = view.window(start, present);
     let width = area.width.saturating_sub(2 + GUTTER);
     let cols = Columns::new(from, to, width);
@@ -592,6 +609,11 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     }
     let marks_y = inner.y + 1 + per * curves.len() as u16;
     buf.set_string(inner.x, marks_y, format!("{:>w$}  ", "marks", w = GUTTER as usize - 2), dim());
+    if crowded(tl, cols) {
+        let n = tl.marks.iter().filter(|m| !m.own && cols.shows(m.t)).count();
+        let text = format!("{n} marks by the program in view, too close to draw: + zooms in");
+        buf.set_string(x0, marks_y, clip(&text, cols.n as usize), dim());
+    }
     draw_moments(buf, x0, marks_y, cols, tl);
     // The axis: a tick and a label at each round moment.
     let (axis_y, labels_y) = (marks_y + 1, marks_y + 2);

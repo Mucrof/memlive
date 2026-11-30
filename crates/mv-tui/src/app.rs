@@ -357,6 +357,13 @@ pub struct App {
     pub timeline: Timeline,
     /// The full-screen timeline, while it is open (`t`).
     pub time_view: Option<TimeView>,
+    /// While paused, the timeline holds still too (`T`): it stops growing
+    /// and stops counting the seconds behind live. Off, it grows to the
+    /// present, as by default.
+    pub hold_timeline: bool,
+    /// The present when the view stopped following it, where a held
+    /// timeline ends.
+    held_at: Option<u64>,
     /// Samples of a replayed recording's model, for its curves, read in a
     /// thread of their own (see [`crate::history::sample_recording`]).
     samples: Option<Receiver<Sample>>,
@@ -506,6 +513,8 @@ impl App {
             replay: false,
             timeline: Timeline::default(),
             time_view: None,
+            hold_timeline: false,
+            held_at: None,
             samples: None,
             watch: None,
             prompt: None,
@@ -759,6 +768,20 @@ impl App {
         }
     }
 
+    /// Where the timeline ends: the present, or while paused with the
+    /// timeline held (`T`), the moment of pausing.
+    pub fn timeline_end(&self) -> u64 {
+        match self.held_at {
+            Some(t) if self.timeline_held() => t,
+            _ => self.present(),
+        }
+    }
+
+    /// Whether the timeline holds still: paused, with `T` on.
+    pub fn timeline_held(&self) -> bool {
+        self.hold_timeline && !self.following() && self.held_at.is_some()
+    }
+
     /// The model being shown.
     pub fn view(&self) -> &Model {
         match &self.mode {
@@ -884,6 +907,7 @@ impl App {
         }
         // The hex view reads the live process, which no longer matches.
         self.hex = None;
+        self.held_at = Some(self.present());
         self.mode = Mode::History { playing: false, speed: 1.0 };
         true
     }
@@ -897,6 +921,7 @@ impl App {
             self.set_status("end of the recording");
         } else {
             self.mode = Mode::Live;
+            self.held_at = None;
             self.set_status("following the present again");
         }
     }
@@ -942,13 +967,23 @@ impl App {
         match &mut self.mode {
             Mode::Live if self.player.is_some() => {
                 self.enter_history();
-                self.set_status("paused: collection and recording continue; space plays, $ returns to live");
+                self.set_status(
+                    "paused: collection and recording continue; space plays, $ returns to live, T holds the timeline \
+                     still too",
+                );
             }
             Mode::Live => {
+                self.held_at = Some(self.present());
                 self.mode = Mode::Frozen(Box::new(self.live.clone()));
-                self.set_status("paused: display frozen, data still collected (no recording, so no rewind)");
+                self.set_status(
+                    "paused: display frozen, data still collected (no recording, so no rewind); T holds the timeline \
+                     still too",
+                );
             }
-            Mode::Frozen(_) => self.mode = Mode::Live,
+            Mode::Frozen(_) => {
+                self.mode = Mode::Live;
+                self.held_at = None;
+            }
             Mode::History { playing, speed } => {
                 *playing = !*playing;
                 let text = if *playing { format!("playing at ×{speed}") } else { "paused".to_string() };
@@ -1044,7 +1079,7 @@ impl App {
                 self.time_view = None;
                 return false;
             }
-            KeyCode::Char('q' | ' ' | ',' | '.' | '<' | '>' | '(' | ')' | '^' | '$' | 'm' | 'w') => {
+            KeyCode::Char('q' | ' ' | ',' | '.' | '<' | '>' | '(' | ')' | '^' | '$' | 'm' | 'w' | 'T') => {
                 // Playback moves the playhead: the cursor goes back to it.
                 if let Some(v) = self.time_view.as_mut() {
                     v.cursor = None;
@@ -1058,7 +1093,7 @@ impl App {
             self.set_status("nothing recorded yet");
             return true;
         };
-        let (present, playhead) = (self.present(), self.playhead());
+        let (present, playhead) = (self.timeline_end(), self.playhead());
         let Some(view) = self.time_view.as_mut() else { return false };
         let cursor = view.cursor_at(playhead, start, present);
         match key.code {
@@ -2049,6 +2084,14 @@ impl App {
             KeyCode::Char('$') => self.go_live(),
             KeyCode::Char('m') => self.set_mark(),
             KeyCode::Char('\'') => self.jump_to_next_mark(),
+            KeyCode::Char('T') => {
+                self.hold_timeline = !self.hold_timeline;
+                self.set_status(if self.hold_timeline {
+                    "while paused, the timeline holds still too (T: let it grow to the present)"
+                } else {
+                    "while paused, the timeline grows to the present and counts the seconds behind live (T: hold it)"
+                });
+            }
             KeyCode::Char('t') => {
                 self.time_view = Some(TimeView::default());
                 self.set_status("the timeline, full screen: h l move its cursor, + - zoom, Enter shows that moment");

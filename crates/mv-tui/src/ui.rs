@@ -2133,6 +2133,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("(  )", "playback speed ÷2 / ×2"),
         key("^  $", "start of the recording / end (back to live)"),
         key("m  '", "set a mark / jump to the next mark (yours, the program's, or an exec)"),
+        key("T", "while paused, hold the timeline still too: it stops growing to the present and stops counting"),
+        key("", "the seconds behind live (collection and recording go on); T again lets it grow"),
         key("t", "the timeline full screen: a band per curve with its scale, the marks named as far as they fit"),
         key("  h l  H L  Home End", "move its cursor (it starts at the moment shown) by a column, eight, to an end"),
         key("  + -  0", "zoom in and out around the cursor, down to 100 ms; the whole session"),
@@ -2194,6 +2196,12 @@ pub(crate) fn time_state(app: &App) -> String {
     // How far the view is behind the present. The present keeps moving while
     // the view is paused, so this keeps growing, as it should.
     let behind = (app.timeline.rel(app.present()) - at).max(0.0);
+    // Held (`T`): nothing that counts on while the clock runs.
+    if app.timeline_held() {
+        let what = if matches!(app.mode, Mode::Frozen(_)) { "PAUSED" } else { "PAST" };
+        let icon = if matches!(app.mode, Mode::History { playing: true, .. }) { "▶" } else { "❚❚" };
+        return format!("{icon} {what} +{at:.1}s, timeline held (T)");
+    }
     match &app.mode {
         Mode::History { playing, speed } => {
             let icon = if *playing { "▶" } else { "❚❚" };

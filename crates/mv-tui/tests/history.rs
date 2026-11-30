@@ -237,6 +237,40 @@ fn a_paused_screen_does_not_change_while_the_present_does() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// With `T`, a paused timeline holds still too: what the panel and the
+/// header say stays as it was while the present moves on, and grows again
+/// once `T` lets it. The default stays as the previous test says.
+#[test]
+fn t_holds_the_timeline_still_while_paused() {
+    let (mut app, mut writer, path) = live_app();
+    for e in session() {
+        feed(&mut app, &mut writer, e);
+    }
+    app.handle_key(key(' '));
+    app.handle_key(key('T'));
+    let (panel_before, _) = split_screen(&screen(&mut app));
+    assert!(panel_before.contains("timeline held (T)"), "{panel_before}");
+    for i in 0..10u64 {
+        let ts = 12 * SEC + i * SEC;
+        let rss = Counters { rss: (50 + i) << 20, ..Default::default() };
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(rss)));
+    }
+    let (panel_after, _) = split_screen(&screen(&mut app));
+    assert_eq!(panel_before, panel_after, "the held timeline moved");
+    // Let it grow: it reaches the present, and says how far behind it is.
+    app.handle_key(key('T'));
+    let (grown, _) = split_screen(&screen(&mut app));
+    assert!(grown.contains("PAST −11.0s behind live") && grown.contains("session 20.0s"), "{grown}");
+    // Held again, then live: following the present, nothing is held.
+    app.handle_key(key('T'));
+    app.handle_key(key('$'));
+    assert!(!app.timeline_held());
+    let (live, _) = split_screen(&screen(&mut app));
+    assert!(live.contains("LIVE"), "{live}");
+    writer.finish().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The playhead is visible from the start, at the right end of the timeline
 /// while following the present. (A label used to be drawn over it.)
 #[test]
