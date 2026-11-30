@@ -367,7 +367,7 @@ impl Processes {
             && at < start
         {
             text.push_str(&format!(
-                ": it started at +{:.1}s, after the moment shown (+{:.1}s), so every process now shows its start",
+                ": it started at +{:.3}s, after the moment shown (+{:.3}s), so every process now shows its start",
                 app.timeline.rel(start),
                 app.timeline.rel(at)
             ));

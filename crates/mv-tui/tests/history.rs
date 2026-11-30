@@ -467,7 +467,7 @@ fn recordings_replayed_together_share_one_clock() {
     procs.tick(Duration::ZERO);
     assert_eq!(procs.shown().playhead(), 4 * SEC);
     assert_eq!(procs.list[0].app.playhead(), 4 * SEC);
-    assert!(procs.shown().status().unwrap_or_default().contains("it started at +3.0s"));
+    assert!(procs.shown().status().unwrap_or_default().contains("it started at +3.000s"));
     std::fs::remove_file(&parent).unwrap();
     std::fs::remove_file(&child).unwrap();
 }
