@@ -58,10 +58,12 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<OsString>,
     },
-    /// Record a process without the interface: as long as it runs, for
-    /// --duration, or until Ctrl-C. Give a process with -p, or a program to
-    /// start after `--`, as `run` does (it is terminated when recording
-    /// stops). Replay the file with `mviewer replay`.
+    /// Record a process without the interface.
+    ///
+    /// Records as long as the process runs, for --duration, or until
+    /// Ctrl-C. Give a process with -p, or a program to start after `--`, as
+    /// `run` does (it is terminated when recording stops). Replay the file
+    /// with `mviewer replay`.
     Record {
         /// Process id to record, instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
@@ -91,10 +93,11 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
-    /// Collect for a viewer that runs as you, in another process: run this
-    /// with sudo (eBPF and stopping threads need root), then `mviewer view
-    /// SOCKET` as yourself. The interface then has your terminal and
-    /// environment, and keeps its files as you.
+    /// Collect as root for a viewer that runs as you (`mviewer view`).
+    ///
+    /// Run this with sudo (eBPF and stopping threads need root), then
+    /// `mviewer view SOCKET` as yourself. The interface then has your
+    /// terminal and environment, and keeps its files as you.
     Serve {
         /// Process id to watch.
         pid: u32,
@@ -116,17 +119,20 @@ enum Command {
         #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with = "no_dvr")]
         rewind_limit: Option<u64>,
     },
-    /// Replay a recording made with --record (or recovered from a crash).
-    /// Several recordings are shown as processes side by side (P switches),
-    /// as when their children were followed with -f.
+    /// Replay recordings made with --record or `mviewer record`.
+    ///
+    /// A recording cut short by a crash is recovered up to its last
+    /// complete chunk. Several recordings are shown as processes side by
+    /// side (P switches), as when their children were followed with -f.
     Replay {
         /// The .mvr files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Export a recording for other tools: the live heap as a pprof profile,
-    /// the whole session as a Chrome trace (Perfetto), or the mappings and
-    /// live blocks as CSV.
+    /// Export a recording for other tools (pprof, Perfetto, CSV).
+    ///
+    /// The live heap as a pprof profile, the whole session as a Chrome trace
+    /// (Perfetto), or the mappings and live blocks as CSV.
     Export {
         /// The .mvr file.
         file: PathBuf,
@@ -141,8 +147,11 @@ enum Command {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
-    /// Report which kernel features and privileges are available, and
-    /// optionally whether a given process can be observed.
+    /// Report what mviewer can observe on this machine.
+    ///
+    /// Which kernel features and privileges are available, what tracing an
+    /// allocation costs (as root), and optionally whether a given process
+    /// can be observed.
     Doctor {
         /// Also check this process.
         pid: Option<u32>,

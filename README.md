@@ -1,0 +1,105 @@
+# mviewer
+
+A live, zoomable view of a Linux process's memory, in the terminal. It shows
+the whole address space as a grid of colored cells aligned to addresses,
+from 1 GiB per cell down to single bytes, and follows every mapping, page,
+thread and allocation as they change. Sessions can be recorded, rewound
+while they run, and replayed later.
+
+```
+mviewer attach PID          # watch a running process
+mviewer run -- cmd args     # start a program and watch it from its first instruction
+```
+
+## What it shows
+
+- **Mappings**: every mapping of the address space, folded so that the
+  unmapped gaps of a 128 TiB space take one line each. Color says what the
+  memory is (code, heap, stack, file, shared, anonymous); other color modes
+  (`c`) show permissions, objects, page states, recent writes, recent
+  accesses, copy-on-write sharing, and for the heap the allocation site,
+  thread or arena.
+- **Pages**: how much of each cell is in RAM (darker shades of the same
+  color, `o`), and how much of it is mapped or, in heaps, held by live
+  blocks (bar height, `f`).
+- **Allocations**: every malloc, free and realloc with its call stack and
+  thread, and the blocks from before tracing started, found by walking
+  glibc's heap. Sites, threads and arenas get tabs and statistics (bloat,
+  fragmentation), and diffs between two moments.
+- **Contents**: a hex view (`x`) with pointer following, who points at a
+  block (`p`), and a conservative leak scan (`R`).
+- **Child processes** (`-f`): each child the program forks or spawns gets a
+  session of its own; `P` switches between them.
+
+The Help tab (`?`) explains every color and key.
+
+## Privileges
+
+| | Without root | As root (sudo) |
+|---|---|---|
+| Mappings, threads | polled from /proc, 10 times a second | every change traced with eBPF, exactly |
+| Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
+| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call, shown live) |
+| Heap walk, pointer scans | programs mviewer started | any process |
+| Write heat / access heat | yes / no | yes / yes |
+
+`sudo mviewer serve PID` collects as root and `mviewer view SOCKET` shows it
+as yourself, with your terminal and files. `mviewer doctor [PID]` reports
+what this machine allows and what tracing costs on it.
+
+## Recording
+
+Every live session keeps a rewind buffer: `space` pauses, `<` `>` move by a
+second, `,` `.` by an event, `$` returns to the present while recording
+goes on. To keep a session, add `--record FILE` to `attach` or `run`, or
+record without the interface:
+
+```
+mviewer record -o out.mvr --duration 10m -- cmd args
+mviewer record -p PID -o out.mvr --level snapshots --every 30s
+mviewer replay out.mvr [child.mvr ...]
+mviewer export out.mvr --format pprof|chrome|csv [--at SECONDS]
+```
+
+The snapshots level keeps a model of the program every so often instead of
+every event, for programs watched for hours. Recordings survive a crash up
+to their last complete chunk.
+
+## Programs can describe themselves
+
+`include/mviewer.h` lets a C or C++ program name its own pools and mark
+moments. It costs nothing when mviewer is not there, works through the
+preload agent under `mviewer run`, and through USDT probes when attaching
+as root.
+
+## Building
+
+```
+cargo build --release
+```
+
+builds `target/release/mviewer` with stable Rust (1.88 or later: edition
+2024 with let chains), including the preload agent. The eBPF programs need a nightly
+toolchain with `rust-src` and `bpf-linker` (see `crates/mv-ebpf/README.md`);
+without them the build warns and mviewer polls /proc instead.
+`MVIEWER_NO_EBPF=1` skips them on purpose. Linux on x86-64 only, glibc for
+the allocator layer.
+
+## Testing
+
+```
+cargo test --workspace --release
+```
+
+runs everything that needs no root, the launch test of the preload agent
+included. The tests that trace with eBPF, stop threads or use idle page
+tracking need root; build them, then run each from `crates/mv-testbed`:
+
+```
+cargo test -p mv-testbed --release --no-run
+cd crates/mv-testbed
+sudo ../../target/release/build/mv-testbed/*/out/heap-* --test-threads=1   # and drift, walk, access, ...
+```
+
+`cargo run --release -p mv-core --example apply_bench` and `sequence_bench`
+measure the model and the sequencer.
