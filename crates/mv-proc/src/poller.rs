@@ -29,6 +29,14 @@ use crate::target::{self, MapsRead};
 /// that took `t`, it sleeps at least `t × (1 / MAX_DUTY_CYCLE − 1)`.
 pub const MAX_DUTY_CYCLE: f64 = 0.25;
 
+/// Consecutive throttled ticks before the user is told about it.
+const THROTTLE_WARN_AFTER: u32 = 10;
+
+/// Exponential moving average with a smoothing factor of 0.2.
+fn smooth(avg: f64, sample: f64) -> f64 {
+    if avg == 0.0 { sample } else { avg * 0.8 + sample * 0.2 }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PollConfig {
     /// How often maps, threads and counters are sampled.
@@ -80,6 +88,11 @@ struct State {
     last_smaps: Option<Instant>,
     warned: bool,
     warned_throttle: bool,
+    /// Consecutive ticks on which the duty-cycle limit applied.
+    throttled_ticks: u32,
+    /// Moving average of how long a tick plus its pause took, in seconds.
+    avg_period: f64,
+    avg_busy: f64,
 }
 
 fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
@@ -95,6 +108,9 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: Sender<Message>,
         last_smaps: None,
         warned: false,
         warned_throttle: false,
+        throttled_ticks: 0,
+        avg_period: 0.0,
+        avg_busy: 0.0,
     };
     let finished = loop {
         if stop.load(Ordering::Relaxed) {
@@ -117,13 +133,20 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: Sender<Message>,
                 break true;
             }
         }
-        let (pause, throttled) = next_pause(cfg.interval, started.elapsed());
-        if throttled && !st.warned_throttle {
+        let busy = started.elapsed();
+        let (pause, throttled) = next_pause(cfg.interval, busy);
+        st.avg_busy = smooth(st.avg_busy, busy.as_secs_f64());
+        st.avg_period = smooth(st.avg_period, (busy + pause).as_secs_f64());
+        st.throttled_ticks = if throttled { st.throttled_ticks + 1 } else { 0 };
+        // The first ticks are not representative: the first one turns the
+        // whole mapping list into events and reads smaps. Warn only once the
+        // limit has applied for a while, using averaged numbers.
+        if st.throttled_ticks >= THROTTLE_WARN_AFTER && !st.warned_throttle {
             st.warned_throttle = true;
-            let busy = started.elapsed().as_secs_f64() * 1000.0;
-            let hz = 1.0 / (busy / 1000.0 + pause.as_secs_f64());
             let msg = format!(
-                "reading /proc took {busy:.0} ms; polling slowed to about {hz:.1} Hz to stay below {:.0}% of a core",
+                "a /proc snapshot takes about {:.0} ms; polling slowed to about {:.1} Hz to stay below {:.0}% of a core",
+                st.avg_busy * 1000.0,
+                1.0 / st.avg_period,
                 MAX_DUTY_CYCLE * 100.0
             );
             if tx.send(Message::Warning(msg)).is_err() {
