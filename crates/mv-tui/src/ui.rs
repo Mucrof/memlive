@@ -636,6 +636,14 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let truecolor = app.truecolor;
     let memory = app.memory.as_deref();
     let buf = f.buffer_mut();
+    // Everything within the view: on a narrow screen, the ASCII column
+    // would run on into the inspector.
+    let right = inner.right();
+    let mut put = |x: u16, y: u16, text: &str, style: Style| {
+        if x < right {
+            buf.set_stringn(x, y, text, (right - x) as usize, style);
+        }
+    };
     // One read per visible page per frame, of resident pages only.
     let mut pages: std::collections::HashMap<u64, Result<Vec<u8>, String>> = std::collections::HashMap::new();
     let mut last_note_page = None;
@@ -643,10 +651,10 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         let addr = hex.top + i * HEX_ROW_BYTES;
         let sy = inner.y + i as u16;
         let page = addr - addr % PAGE_SIZE;
-        buf.set_string(inner.x, sy, format!("{addr:016x}"), dim());
+        put(inner.x, sy, &format!("{addr:016x}"), dim());
         let x0 = inner.x + 18;
         if app.view().vma_at(addr).is_none() {
-            buf.set_string(x0, sy, "unmapped", faint());
+            put(x0, sy, "unmapped", faint());
             continue;
         }
         let data = pages.entry(page).or_insert_with(|| read_resident(app.view(), memory, page, PAGE_SIZE as usize));
@@ -672,21 +680,21 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                         style = cursor_style(truecolor);
                     }
                     let text = w.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-                    buf.set_string(x0 + word as u16 * 25, sy, text, style);
+                    put(x0 + word as u16 * 25, sy, &text, style);
                 }
                 let ascii: String =
                     line.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }).collect();
-                buf.set_string(x0 + 51, sy, format!("|{ascii}|"), dim());
+                put(x0 + 51, sy, &format!("|{ascii}|"), dim());
             }
             Err(msg) => {
-                buf.set_string(x0, sy, "·· ".repeat(8).trim_end(), faint());
-                buf.set_string(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
+                put(x0, sy, "·· ".repeat(8).trim_end(), faint());
+                put(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
                 if last_note_page != Some(page) {
-                    buf.set_stringn(x0 + 51, sy, msg.as_str(), inner.right().saturating_sub(x0 + 51) as usize, dim());
+                    put(x0 + 51, sy, msg.as_str(), dim());
                     last_note_page = Some(page);
                 }
                 if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {
-                    buf.set_string(x0 + ((hex.cursor - addr) / 8) as u16 * 25, sy, "▒▒", Style::new().fg(Color::White));
+                    put(x0 + ((hex.cursor - addr) / 8) as u16 * 25, sy, "▒▒", Style::new().fg(Color::White));
                 }
             }
         }
