@@ -37,6 +37,13 @@ pub const HILBERT_SIDE: u64 = 8;
 /// Bytes per line of the hex view.
 pub const HEX_ROW_BYTES: u64 = 16;
 
+/// The highest line the hex view's window may start at, for `rows` rows:
+/// it stops a page short of the end of the address space (kernel memory,
+/// never a process's), so that no address the view computes overflows.
+pub fn hex_top_limit(rows: u64) -> u64 {
+    (u64::MAX - PAGE_SIZE - rows.max(1) * HEX_ROW_BYTES) & !(HEX_ROW_BYTES - 1)
+}
+
 /// Who we are looking at, for the header.
 #[derive(Clone, Debug, Default)]
 pub struct TargetSummary {
@@ -2224,7 +2231,13 @@ impl App {
         let first = self.view().overlapping(cursor, cell_end).next().map_or(cursor, |v| v.start.max(cursor));
         let aim = self.grid.aim.filter(|a| (cursor..cell_end).contains(a) && self.view().vma_at(*a).is_some());
         let addr = aim.unwrap_or(first);
-        self.hex = Some(HexState { cursor: addr & !7, top: addr & !(HEX_ROW_BYTES - 1), rows: 16, back: Vec::new() });
+        let addr = addr.min(hex_top_limit(1));
+        self.hex = Some(HexState {
+            cursor: addr & !7,
+            top: (addr & !(HEX_ROW_BYTES - 1)).min(hex_top_limit(16)),
+            rows: 16,
+            back: Vec::new(),
+        });
         self.publish_hex_focus();
     }
 
@@ -2257,7 +2270,7 @@ impl App {
         if remember {
             hex.back.push(hex.cursor);
         }
-        hex.cursor = addr & !7;
+        hex.cursor = addr.min(hex_top_limit(1)) & !7;
         self.hex_scroll();
     }
 
@@ -2270,6 +2283,8 @@ impl App {
         } else if line >= hex.top + rows * HEX_ROW_BYTES {
             hex.top = line - (rows - 1) * HEX_ROW_BYTES;
         }
+        // The window may grow (a taller terminal) past the limit.
+        hex.top = hex.top.min(hex_top_limit(rows));
         self.publish_hex_focus();
     }
 

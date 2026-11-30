@@ -147,6 +147,46 @@ fn the_last_cell_of_the_address_space_can_be_watched() {
     assert!(app.watch.is_some());
 }
 
+/// Memory that reads as its own address's low byte.
+struct Counting;
+
+impl mv_core::memory::MemoryReader for Counting {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (addr as usize).wrapping_add(i) as u8;
+        }
+        Ok(buf.len())
+    }
+}
+
+/// The hex view on the last pages of the address space: its window stops
+/// short of the end, and moving and drawing there neither panics nor
+/// wraps to address 0.
+#[test]
+fn the_hex_view_at_the_top_of_the_address_space() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app().with_memory(Box::new(Counting));
+    app.ingest(Message::Events(vec![vma(0xffff_ffff_ffff_d000, 0xffff_ffff_ffff_f000, "rw-p", 0, None)]));
+    render(&mut app, 120, 44);
+    app.handle_key(KeyEvent::from(KeyCode::End));
+    for _ in 0..20 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    // Page down to the very end of the address space, and past it.
+    for _ in 0..20_000 {
+        app.handle_key(KeyEvent::from(KeyCode::PageDown));
+    }
+    for k in [KeyCode::Down, KeyCode::Right, KeyCode::PageDown, KeyCode::Up] {
+        app.handle_key(KeyEvent::from(k));
+        render(&mut app, 120, 44);
+        let hex = app.hex.as_ref().expect("open");
+        assert!(hex.top <= mv_tui::app::hex_top_limit(hex.rows), "{:x}", hex.top);
+        assert!(hex.top > 0xffff_ffff_fff0_0000, "it went to the end, not around: {:x}", hex.top);
+        assert!(hex.cursor >= hex.top && hex.cursor < hex.top + hex.rows * 16, "{:x} {:x}", hex.top, hex.cursor);
+    }
+}
+
 #[test]
 fn narrow_terminals_drop_the_inspector() {
     let mut app = sample_app();
