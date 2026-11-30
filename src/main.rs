@@ -601,15 +601,16 @@ fn record(
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
         None => eprintln!("recorded for {:.0?}", started.elapsed()),
     }
+    let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
-        (Some(k), Some(every)) => eprintln!(
+        (Some(k), Some(every)) if k.complete => eprintln!(
             "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: mviewer replay {}",
             load(&stats.events),
             mv_core::units::format_size(load(&stats.bytes)),
             k.path.display(),
             k.path.display()
         ),
-        (Some(k), None) => eprintln!("{}", k.report),
+        (Some(k), _) => eprintln!("{}", k.report),
         (None, _) => {}
     }
     if let Some(f) = filtering.and_then(|t| t.join().ok()) {
@@ -639,6 +640,10 @@ fn record(
                 missing.join(" or ")
             );
         }
+    }
+    // Scripts and CI jobs see a recording that could not be finished.
+    if !complete {
+        bail!("the recording is incomplete");
     }
     Ok(())
 }
@@ -1620,6 +1625,8 @@ fn start_recording(
 struct Kept {
     path: PathBuf,
     report: String,
+    /// Whether the file was finished: written to its end, with its index.
+    complete: bool,
 }
 
 /// Finishes a recording once the stream has ended: returns a kept one, or
@@ -1654,7 +1661,7 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
         ),
         Err(e) => format!("the recording at {} is incomplete: {e:#}", path.display()),
     };
-    Some(Kept { path, report })
+    Some(Kept { path, report, complete: finished.is_ok() })
 }
 
 /// Replays recordings, each shown as a process of its own (`P` switches):
