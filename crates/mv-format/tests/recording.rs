@@ -277,7 +277,7 @@ fn the_recorder_forwards_everything_it_records() {
     let path = temp_path("recorder");
     let (in_tx, in_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::sync_channel(1 << 16);
-    let recorder = Recorder::spawn(&path, &header(), WriterConfig::default(), in_rx, out_tx, None).unwrap();
+    let recorder = Recorder::spawn(&path, &header(), WriterConfig::default(), in_rx, out_tx, None, None).unwrap();
     let stats = recorder.stats();
     for chunk in events.chunks(100) {
         in_tx.send(Message::Events(chunk.to_vec())).unwrap();
@@ -291,6 +291,32 @@ fn the_recorder_forwards_everything_it_records() {
     let mut player = Player::new(Reader::open(&path).unwrap());
     player.seek_index(2_000).unwrap();
     assert_eq!(fingerprint(player.model()), reference(&events, 2_000));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_recording_started_from_a_model_replays_from_it() {
+    // A forked child's recording starts from its parent's model.
+    let mut parent = Model::default();
+    session(500, 21).into_iter().for_each(|e| parent.apply(e));
+    let start = parent.last_ts_ns();
+    let child = parent.inherit(77, 100, start);
+    let later: Vec<Event> = session(300, 22).into_iter().map(|e| Event { ts_ns: e.ts_ns + start, ..e }).collect();
+    let path = temp_path("start-from");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, _out_rx) = mpsc::sync_channel(1 << 16);
+    let recorder =
+        Recorder::spawn(&path, &header(), WriterConfig::default(), in_rx, out_tx, None, Some(child.clone())).unwrap();
+    in_tx.send(Message::Events(later.clone())).unwrap();
+    drop(in_tx);
+    recorder.finish().unwrap();
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    player.seek_index(0).unwrap();
+    assert_eq!(fingerprint(player.model()), fingerprint(&child), "the first keyframe is the model given");
+    player.seek_index(300).unwrap();
+    let mut expected = child;
+    later.into_iter().for_each(|e| expected.apply(e));
+    assert_eq!(fingerprint(player.model()), fingerprint(&expected));
     std::fs::remove_file(&path).unwrap();
 }
 

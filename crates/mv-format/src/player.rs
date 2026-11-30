@@ -10,7 +10,8 @@
 //!
 //! A live recording with a size limit gives back its oldest part (see
 //! `Writer::forget_oldest`): it then starts with a keyframe, and the player
-//! goes no further back than that.
+//! goes no further back than that. So does the recording of a forked child,
+//! which starts from its parent's model (`Writer::start_from`).
 
 use anyhow::{Result, bail};
 use mv_core::{Event, Model};
@@ -26,6 +27,9 @@ pub struct Player {
     /// Time the view stands at: the last applied event, or a seek target
     /// between two events.
     playhead: u64,
+    /// The keyframe the model was loaded from, by its offset in the file;
+    /// `None` for the empty model a recording without one starts from.
+    base: Option<u64>,
 }
 
 /// Why `advance` stopped.
@@ -43,7 +47,7 @@ impl Player {
     pub fn new(reader: Reader) -> Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
-        Player { reader, chunks, model: Model::default(), cached: None, playhead }
+        Player { reader, chunks, model: Model::default(), cached: None, playhead, base: None }
     }
 
     pub fn reader(&self) -> &Reader {
@@ -142,23 +146,35 @@ impl Player {
     /// (or if we must go backward anyway).
     fn restart_from(&mut self, keyframe: Option<ChunkMeta>, going_back: bool) -> Result<()> {
         match keyframe {
-            Some(k) if going_back || k.first_index > self.position() => {
+            Some(k) if going_back || k.first_index > self.position() || self.starts_at(&k) => {
                 self.model = self.reader.read_keyframe(&k)?;
                 self.playhead = k.t_last;
+                self.base = Some(k.offset);
             }
             None if going_back => match self.earliest() {
                 Some(k) => {
                     self.model = self.reader.read_keyframe(&k)?;
                     self.playhead = k.t_last;
+                    self.base = Some(k.offset);
                 }
                 None => {
                     self.model = Model::default();
                     self.playhead = self.time_range().map_or(0, |(t, _)| t);
+                    self.base = None;
                 }
             },
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether the recording starts with keyframe `k`, at the position the
+    /// model stands at, and the model was not loaded from it: the empty
+    /// model a player starts with is not where such a recording starts.
+    fn starts_at(&self, k: &ChunkMeta) -> bool {
+        self.earliest().is_some_and(|e| e.offset == k.offset)
+            && k.first_index == self.position()
+            && self.base != Some(k.offset)
     }
 
     /// Applies events until `limit` says to stop. `on_event` sees the model
@@ -169,9 +185,10 @@ impl Player {
         mut on_event: impl FnMut(&Model, &Event) -> bool,
     ) -> Result<Stop> {
         loop {
-            // What the model shows was given back meanwhile: go on from the
-            // earliest moment the recording still holds.
-            if self.position() < self.earliest_index() {
+            // What the model shows was given back meanwhile, or the
+            // recording starts with a keyframe the model is not from yet: go
+            // on from the earliest moment the recording holds.
+            if self.position() < self.earliest_index() || self.earliest().is_some_and(|k| self.starts_at(&k)) {
                 self.restart_from(self.earliest(), true)?;
             }
             let pos = self.position();

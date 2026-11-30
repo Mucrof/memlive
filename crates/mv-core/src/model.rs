@@ -253,6 +253,42 @@ impl Model {
         Model { lean: true, ..Model::default() }
     }
 
+    /// The model of `child`, a process this one forked at `ts_ns` from
+    /// thread `forking_tid`. A forked child starts with a copy of its parent's
+    /// memory: the same mappings, pages and heap blocks, each with the stack
+    /// that allocated it, and the call that made each mapping. Only the forking
+    /// thread goes on in the child, as its main thread, whose id is the child's
+    /// pid; the stacks of the parent's other threads stay mapped there, owned
+    /// by no thread, as glibc keeps them. The rest is the child's own and
+    /// starts empty: its event log, its children, its exit, its comparisons
+    /// with /proc and its tracer's cost reports. No event counts as applied
+    /// yet, since a recording of the child numbers its events from here.
+    pub fn inherit(&self, child: u32, forking_tid: u32, ts_ns: u64) -> Model {
+        let mut m = self.clone();
+        let forking = m.threads.remove(&forking_tid);
+        m.threads.clear();
+        let mut main = ThreadInfo::new(child, forking.as_ref().map_or_else(|| "?".into(), |t| t.name.clone()), ts_ns);
+        if let Some(t) = forking {
+            (main.stack, main.sp, main.sp_lowest) = (t.stack, t.sp, t.sp_lowest);
+        }
+        m.threads.insert(child, main);
+        for st in m.stacks.values_mut() {
+            match st.owner {
+                Some(tid) if tid == forking_tid => (st.owner, st.last_owner) = (Some(child), child),
+                Some(_) => st.owner = None,
+                None => {}
+            }
+        }
+        m.children.clear();
+        m.exited = None;
+        m.log.clear();
+        m.cost = [None, None];
+        (m.syncs, m.drift_bytes) = (0, 0);
+        m.applied = 0;
+        m.last_ts_ns = m.last_ts_ns.max(ts_ns);
+        m
+    }
+
     /// Applies one event.
     ///
     /// Events arrive in timestamp order, except for the rare one that was
@@ -1093,13 +1129,13 @@ impl Model {
         self.exited
     }
 
-    /// The target's child processes reported so far, oldest first.
     /// The programs the target executed while it was watched, with when,
     /// oldest first: each starts a new epoch.
     pub fn execs(&self) -> &[(u64, Arc<str>)] {
         &self.execs
     }
 
+    /// The target's child processes reported so far, oldest first.
     pub fn children(&self) -> &[ChildProcess] {
         &self.children
     }
@@ -1463,6 +1499,34 @@ mod tests {
         // Unmapped: no longer a stack.
         m.apply(at(40, Body::unmap(0x10000, 0x10000)));
         assert!(m.stack_at(0x12000).is_none());
+    }
+
+    #[test]
+    fn a_forked_child_starts_with_its_parents_memory_and_one_thread() {
+        let mut m = Model::default();
+        m.apply(at(10, Body::map(anon(0x10000, 0x20000, "rw-p"))));
+        m.apply(at(10, Body::map(anon(0x40000, 0x80000, "rw-p"))));
+        m.apply(at(11, Body::ThreadStart { tid: 5, name: "server".into() }));
+        m.apply(at(11, Body::ThreadStart { tid: 7, name: "worker".into() }));
+        m.apply(at(12, Body::ThreadStack { tid: 7, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
+        m.apply(Event { tid: 7, ..at(13, Body::Stack { id: 3, frames: vec![0x401000] }) });
+        m.apply(Event { tid: 7, ..at(13, Body::Alloc { addr: 0x40010, size: 100, stack: 3 }) });
+        m.apply(at(14, Body::Fork { child: 90, name: "server".into() }));
+        m.apply(at(15, Body::Synced { drift_bytes: 0 }));
+        // The worker forks: in the child it is the main thread, pid 91.
+        let c = m.inherit(91, 7, 16);
+        assert_eq!(c.vmas().count(), 2);
+        assert_eq!(c.heap().at(0x40010).map(|(a, b)| (a, b.size, b.stack)), Some((0x40010, 100, 3)), "blocks, sites");
+        assert_eq!(c.threads().keys().copied().collect::<Vec<_>>(), vec![91]);
+        assert_eq!(&*c.threads()[&91].name, "worker");
+        assert_eq!(c.stack_at(0x12000).and_then(|s| s.owner), Some(91), "the forking thread's stack");
+        assert!(c.children().is_empty() && c.event_log().is_empty());
+        assert_eq!((c.syncs(), c.events_applied(), c.last_ts_ns()), (0, 0, 16));
+        // The parent's other threads do not exist in the child: their
+        // stacks are mapped there, owned by nobody.
+        let d = m.inherit(92, 5, 16);
+        assert_eq!(d.stack_at(0x12000).map(|s| (s.owner, s.last_owner)), Some((None, 7)));
+        assert_eq!(m.threads().len(), 2, "the parent is unchanged");
     }
 
     #[test]

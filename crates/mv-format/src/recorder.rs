@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::Result;
-use mv_core::Message;
+use mv_core::{Message, Model};
 
 use crate::file::{Header, SharedIndex, Writer, WriterConfig};
 
@@ -46,7 +46,9 @@ impl Recorder {
     /// the space of its oldest part, a quarter of the limit at a time,
     /// and keeps the latest part (see [`Writer::forget_oldest`]). Where the
     /// file system cannot do that, recording stops there instead. The user
-    /// is told either way. `cfg` says how the file is created.
+    /// is told either way. `cfg` says how the file is created. With
+    /// `initial`, the recording starts from that model instead of an empty
+    /// one (see [`Writer::start_from`]).
     pub fn spawn(
         path: &Path,
         header: &Header,
@@ -54,8 +56,12 @@ impl Recorder {
         input: Receiver<Message>,
         output: SyncSender<Message>,
         limit: Option<u64>,
+        initial: Option<Model>,
     ) -> Result<Recorder> {
-        let writer = Writer::create(path, header, cfg)?;
+        let mut writer = Writer::create(path, header, cfg)?;
+        if let Some(model) = initial {
+            writer.start_from(model)?;
+        }
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
         let thread_stats = stats.clone();

@@ -496,6 +496,19 @@ impl Writer {
         self.index.clone()
     }
 
+    /// Starts the recording from `model` rather than from an empty one: a
+    /// forked child starts with its parent's memory. The model is the first
+    /// keyframe, at its latest time, so that a replay of the child starts
+    /// there. Call it before recording events; the model must count no event as
+    /// applied (see `Model::inherit`).
+    pub fn start_from(&mut self, model: Model) -> Result<()> {
+        if self.written_events > 0 || !self.pending.is_empty() || model.events_applied() > 0 {
+            bail!("a recording starts from a model before its first event, and the model from no event");
+        }
+        self.model = model;
+        self.write_keyframe(self.model.last_ts_ns())
+    }
+
     fn sink(&self) -> &Sink {
         self.sink.as_ref().expect("present until finished")
     }

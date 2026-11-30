@@ -469,7 +469,7 @@ fn record(
     // here only to see the program exit.
     let (forward, rx) = mv_core::pipeline();
     let cfg = WriterConfig { owner: invoking_user(), snapshots_every: snapshots, ..WriterConfig::default() };
-    let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, forward, None)
+    let recorder = Recorder::spawn(path, &recording_header(&target), cfg, collected, forward, None, None)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
     let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
@@ -1324,7 +1324,7 @@ fn start_recording(
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
-    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit)
+    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit, None)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
