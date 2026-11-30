@@ -243,6 +243,8 @@ impl Model {
         if event.src == Source::Ebpf {
             self.traced = true;
         }
+        // What the event log keeps of the event, when not the event itself.
+        let mut logged = None;
         let keep_in_log = match &event.body {
             Body::Map(vma) => {
                 // A traced mmap creates new memory even where something was
@@ -313,16 +315,24 @@ impl Model {
                 false
             }
             Body::ThreadStart { tid, name } => {
-                // Several sources report the same thread (eBPF when it is
-                // created, the task list when it is next polled): keep what
-                // is known about it.
+                // Several sources report the same thread (eBPF or the preload
+                // agent when it starts, the task list when it is next
+                // polled): keep what is known about it. A later report is no
+                // new thread; under another name, the thread was renamed in
+                // between, which the log says.
                 match self.threads.get_mut(tid) {
-                    Some(t) => t.name = name.clone(),
+                    Some(t) if t.name != *name => {
+                        t.name = name.clone();
+                        let body = Body::ThreadRename { tid: *tid, name: name.clone() };
+                        logged = Some(Event { body, ..event.clone() });
+                        true
+                    }
+                    Some(_) => false,
                     None => {
                         self.threads.insert(*tid, ThreadInfo::new(*tid, name.clone(), ts));
+                        true
                     }
                 }
-                true
             }
             Body::ThreadExit { tid } => {
                 if self.threads.remove(tid).is_some() {
@@ -473,7 +483,7 @@ impl Model {
             if self.log.len() == EVENT_LOG_CAPACITY {
                 self.log.pop_front();
             }
-            self.log.push_back(event.clone());
+            self.log.push_back(logged.unwrap_or_else(|| event.clone()));
         }
     }
 
@@ -1103,6 +1113,25 @@ mod tests {
         m.apply(ev(Body::Exit(ExitInfo { code: Some(3), signal: None })));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
+    }
+
+    #[test]
+    fn a_thread_reported_twice_is_one_thread_renamed_in_between() {
+        let mut m = Model::default();
+        // The preload agent reports the thread as it starts, under the name
+        // it inherits; the task list later, under the name it took.
+        m.apply(at(5, Body::ThreadStart { tid: 9, name: "server".into() }));
+        m.apply(at(9, Body::ThreadStart { tid: 9, name: "worker-0".into() }));
+        m.apply(at(12, Body::ThreadStart { tid: 9, name: "worker-0".into() }));
+        assert_eq!(&*m.threads()[&9].name, "worker-0");
+        let log: Vec<&Body> = m.event_log().iter().map(|e| &e.body).collect();
+        assert_eq!(
+            log,
+            [
+                &Body::ThreadStart { tid: 9, name: "server".into() },
+                &Body::ThreadRename { tid: 9, name: "worker-0".into() }
+            ]
+        );
     }
 
     #[test]
