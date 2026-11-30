@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Tabs, Wrap};
 
 use crate::app::{
-    App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, PromptKind, Tab, read_resident, screen_rows,
+    App, BiographyState, FindingsKind, FindingsState, Found, HEX_ROW_BYTES, HexSource, PromptKind, Tab, screen_rows,
 };
 use crate::heapview::{
     BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, short_name, site_name,
@@ -625,16 +625,58 @@ fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
 fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let mut seen = Seen { hex: true, ..Seen::default() };
-    let block = Block::bordered()
-        .title(" memory · hjkl move · f follow pointer · Backspace back · g address · x close ")
-        .border_style(faint());
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    // The block's size does not depend on its title.
+    let inner = Block::bordered().inner(area);
     let rows = inner.height.saturating_sub(2) as u64;
     app.hex_set_rows(rows.max(1));
     let Some(hex) = app.hex.clone() else { return seen };
+    // In the past, the contents kept at a mark, named where they cannot be
+    // missed.
+    let source = app.hex_source();
+    let title_style = match source {
+        HexSource::Present => faint(),
+        _ => Style::new().fg(Color::Yellow),
+    };
+    let title = match source {
+        HexSource::Present => {
+            " memory · hjkl move · f follow pointer · Backspace back · g address · x close ".to_string()
+        }
+        HexSource::Captured { ts, capture } => {
+            let before = app.playhead().saturating_sub(ts) as f64 / 1e9;
+            let when =
+                if before < 0.001 { "this moment".to_string() } else { format!("{before:.3}s before this moment") };
+            format!(
+                " memory kept at {} (+{:.3}s, {when}) · hjkl move · f follow pointer · x close ",
+                capture.label,
+                app.timeline.rel(ts)
+            )
+        }
+        HexSource::NotCaptured => " memory · nothing kept here up to this moment · x close ".to_string(),
+    };
+    let block = Block::bordered().title(Span::styled(title, title_style)).border_style(faint());
+    f.render_widget(block, area);
+    // One read per visible page per frame: of pages in RAM in the present,
+    // of the capture shown in the past.
+    let mut pages: std::collections::HashMap<u64, Result<Vec<u8>, String>> = std::collections::HashMap::new();
+    for i in 0..rows {
+        let page = (hex.top + i * HEX_ROW_BYTES) & !(PAGE_SIZE - 1);
+        if !pages.contains_key(&page) && app.view().vma_at(hex.top + i * HEX_ROW_BYTES).is_some() {
+            let read = app.hex_read(page, PAGE_SIZE as usize);
+            pages.insert(page, read);
+        }
+    }
+    let footer = match app.hex_word() {
+        Ok(v) => {
+            let target = app
+                .view()
+                .vma_at(v)
+                .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
+                .unwrap_or_default();
+            format!("{:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", hex.cursor, v as i64, f64::from_bits(v))
+        }
+        Err(e) => format!("{:#x}: {e}", hex.cursor),
+    };
     let truecolor = app.truecolor;
-    let memory = app.memory.as_deref();
     let buf = f.buffer_mut();
     // Everything within the view: on a narrow screen, the ASCII column
     // would run on into the inspector.
@@ -644,8 +686,6 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             buf.set_stringn(x, y, text, (right - x) as usize, style);
         }
     };
-    // One read per visible page per frame, of resident pages only.
-    let mut pages: std::collections::HashMap<u64, Result<Vec<u8>, String>> = std::collections::HashMap::new();
     let mut last_note_page = None;
     for i in 0..rows {
         let addr = hex.top + i * HEX_ROW_BYTES;
@@ -657,7 +697,7 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             put(x0, sy, "unmapped", faint());
             continue;
         }
-        let data = pages.entry(page).or_insert_with(|| read_resident(app.view(), memory, page, PAGE_SIZE as usize));
+        let Some(data) = pages.get(&page) else { continue };
         match data {
             Ok(bytes) => {
                 let off = (addr - page) as usize;
@@ -699,17 +739,6 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             }
         }
     }
-    let footer = match app.hex_word() {
-        Ok(v) => {
-            let target = app
-                .view()
-                .vma_at(v)
-                .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
-                .unwrap_or_default();
-            format!("{:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", hex.cursor, v as i64, f64::from_bits(v))
-        }
-        Err(e) => format!("{:#x}: {e}", hex.cursor),
-    };
     buf.set_stringn(
         inner.x,
         inner.bottom().saturating_sub(1),
@@ -2161,7 +2190,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw("  memory from before tracing started, whose contents are unknown."),
         Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
         Line::raw("  gray is memory without a live block. Red is always the cursor."),
-        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in."),
+        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in. Memory"),
+        Line::raw("  contents are never recorded unless X asks for a range's at a mark."),
         Line::raw(""),
         section("Map"),
         key("h j k l / arrows", "move the cursor one cell / row"),
@@ -2198,6 +2228,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("D", "dense mode: half blocks, four times as many cells, color only"),
         key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `mviewer run` or root)"),
+        key("X", "keep the memory contents of the selection (v), else of the lines of the hex view, else of the"),
+        key("", "cursor's cell, in the recording, at a new mark: the program's threads stop for the copy, so it is"),
+        key("", "one moment; pages not in RAM are not read. Up to 64 MiB in RAM. In a replay, or while paused, x"),
+        key("", "then shows them. The recording then holds that memory as it was: passwords and keys too"),
         Line::raw(""),
         section("Heap (allocations are traced with eBPF uprobes when running as root)"),
         key("{  }", "previous / next traced block"),
@@ -2254,7 +2288,11 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("f  Enter", "follow the pointer under the cursor (underlined values point into mappings)"),
         key("Backspace", "return from a followed pointer"),
         key("g <addr|name>", "go to an address, a function or a variable"),
+        key("X", "keep the lines on screen in the recording, at a new mark (see X above)"),
         key("x  Esc", "close the hex view"),
+        key("", "in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
+        key("", "moment shown, that cover the cursor; the title names their mark and how long before that"),
+        key("", "moment they were kept"),
         Line::raw(""),
         section("Mappings / Threads / Events / Help"),
         key("j k PgUp PgDn Home End", "move / scroll"),
@@ -2339,6 +2377,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         let hints = match app.tab {
             _ if app.time_view.is_some() => {
                 " h l cursor  H L ×8  Home End  + - zoom  0 whole session  ' \" marks  Enter show that moment  a scale  t Esc close"
+            }
+            Tab::Map if app.hex.is_some() && app.following() => {
+                " hjkl move  f follow pointer  Backspace back  g address  X keep in the recording  x close  q quit"
             }
             Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
             Tab::Map => {

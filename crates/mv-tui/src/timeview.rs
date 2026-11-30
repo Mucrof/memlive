@@ -228,8 +228,23 @@ fn curves(tl: &Timeline, cols: Columns) -> Vec<Curve> {
     curves
 }
 
-/// The recording being written or read, for the panel's title.
+/// The recording being written or read, for the panel's title; and
+/// whether it holds memory contents, which it must say.
 fn recording_note(app: &App) -> String {
+    let held = match (&app.recording, &app.player) {
+        (Some(r), _) => r.stats.captures.load(std::sync::atomic::Ordering::Relaxed) as usize,
+        (None, Some(p)) if app.replay => p.contents_held().0,
+        _ => 0,
+    };
+    let contents = match held {
+        0 => String::new(),
+        1 => " · holds memory contents (1 mark)".to_string(),
+        n => format!(" · holds memory contents ({n} marks)"),
+    };
+    recording_size(app) + &contents
+}
+
+fn recording_size(app: &App) -> String {
     let tl = &app.timeline;
     match &app.recording {
         Some(r) => {

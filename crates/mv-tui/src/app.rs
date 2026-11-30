@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
+use mv_core::contents::{Capture, CaptureRequest, MAX_CAPTURE_BYTES, Missing, PageCopy};
 use mv_core::focus::Focus;
 use mv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
 use mv_core::memory::MemoryReader;
@@ -257,6 +258,19 @@ pub struct HexState {
     pub back: Vec<u64>,
 }
 
+/// Where the hex view's bytes come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HexSource {
+    /// The program, now (or, paused without a recording, still now).
+    Present,
+    /// A moment of the recording: the contents kept at a mark, taken at `ts`;
+    /// the description, without its bytes.
+    Captured { ts: u64, capture: Arc<Capture> },
+    /// A moment of the recording with no contents kept at or before it
+    /// for the lines shown.
+    NotCaptured,
+}
+
 /// One terminal row of the grid: one layout line, or in dense mode up to two
 /// row lines stacked with half blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +338,12 @@ pub struct App {
     pub marks_tx: Option<SyncSender<Message>>,
     /// Asks the heap walker for a walk, when this session has one.
     pub walker: Option<SyncSender<()>>,
+    /// Asks the collectors to keep the contents of a range at a mark
+    /// (`X`), when this session may stop and read the program.
+    pub capturer: Option<SyncSender<CaptureRequest>>,
+    /// The user's marks asked for and not seen back in the stream yet, so
+    /// that marks set in a row get numbers of their own.
+    marks_pending: usize,
     /// The biography of an address range shown in the Events tab, while one is
     /// open.
     pub biography: Option<BiographyView>,
@@ -509,6 +529,8 @@ impl App {
             recording: None,
             marks_tx: None,
             walker: None,
+            capturer: None,
+            marks_pending: 0,
             biography: None,
             pointers: None,
             symbols: None,
@@ -731,6 +753,12 @@ impl App {
         self
     }
 
+    /// `X` asks `capturer` to keep the contents of a range at a mark.
+    pub fn with_capturer(mut self, capturer: SyncSender<CaptureRequest>) -> App {
+        self.capturer = Some(capturer);
+        self
+    }
+
     /// Without a recording, marks still go into the event stream.
     pub fn with_marks(mut self, marks: SyncSender<Message>) -> App {
         self.marks_tx = Some(marks);
@@ -777,6 +805,17 @@ impl App {
             if spawned.is_ok() {
                 self.samples = Some(rx);
             }
+        }
+        // Memory contents are never recorded unless asked for: a recording that
+        // holds some says so.
+        let (held, bytes) = player.contents_held();
+        if held > 0 {
+            self.set_status(format!(
+                "this recording holds memory contents, kept at {held} mark{} ({}): ' goes to the next mark, x shows \
+                 them in the hex view",
+                if held == 1 { "" } else { "s" },
+                format_size(bytes)
+            ));
         }
         let end = player.total_events();
         if let Err(e) = player.seek_index(end) {
@@ -868,6 +907,13 @@ impl App {
                     if let Some(child) = fork {
                         self.forks.push((child, self.live.inherit(child, e.tid, e.ts_ns)));
                     }
+                    match &e.body {
+                        Body::Mark { .. } if e.src == mv_core::Source::Launcher => {
+                            self.marks_pending = self.marks_pending.saturating_sub(1)
+                        }
+                        Body::Contents(c) => self.announce_capture(c),
+                        _ => {}
+                    }
                     let heap = self.live.heap();
                     if heap.since_ns.is_some() {
                         self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
@@ -888,11 +934,95 @@ impl App {
                 }
             }
             Message::Warning(w) => {
+                // A mark asked for with `X` that will not come.
+                if w.starts_with(mv_core::contents::NOT_KEPT) {
+                    self.marks_pending = self.marks_pending.saturating_sub(1);
+                }
                 self.set_status(format!("warning: {w}"));
                 self.last_warning = Some(w);
             }
         }
         self.announce_walk();
+    }
+
+    /// Says what a capture of memory contents kept.
+    fn announce_capture(&mut self, c: &Capture) {
+        let ([copied, not_in_ram, swapped, unreadable], unmapped) = c.bytes_by_state();
+        let mut text = format!(
+            "{}: kept {} of the contents of {:#x}-{:#x}; threads stopped {:.1} ms",
+            c.label,
+            format_size(copied),
+            c.start,
+            c.end,
+            c.stopped_ns as f64 / 1e6
+        );
+        for (bytes, what) in
+            [(not_in_ram, "not in RAM"), (swapped, "swapped out"), (unreadable, "unreadable"), (unmapped, "not mapped")]
+        {
+            if bytes > 0 {
+                text.push_str(&format!("; {} {what}, not read", format_size(bytes)));
+            }
+        }
+        self.set_status(text);
+    }
+
+    /// `X`: keeps the contents of a range in the recording, at a new mark: the
+    /// selection, else the lines on screen in the hex view, else the cursor's
+    /// cell. The collectors stop the program's threads for the copy and send it
+    /// back with the mark.
+    fn capture_contents(&mut self) {
+        if self.replay {
+            self.set_status("contents are kept from a running program: not in a replay");
+            return;
+        }
+        if !self.following() {
+            self.set_status("contents are kept from the present only: $ returns to live");
+            return;
+        }
+        if self.capturer.is_none() {
+            self.set_status(
+                "this session cannot keep memory contents: it needs root, or a program started with `mviewer run`",
+            );
+            return;
+        }
+        if self.recording.is_none() {
+            self.set_status("nothing records this session (--no-dvr): contents are kept only in a recording");
+            return;
+        }
+        let (start, end) = match (self.selected_range().filter(|_| self.hex.is_none()), &self.hex, self.grid.cursor) {
+            (Some(range), _, _) => range,
+            (None, Some(h), _) => (h.top, h.top + h.rows.max(1) * HEX_ROW_BYTES),
+            (None, None, Some(c)) => (c, c.saturating_add(self.grid.bytes_per_cell)),
+            (None, None, None) => return,
+        };
+        let (start, end) = (start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE));
+        if self.live.overlapping(start, end).next().is_none() {
+            self.set_status(format!("nothing is mapped in {start:#x}-{end:#x}: no contents to keep"));
+            return;
+        }
+        // Refused before the program is stopped for it, as far as the scans
+        // tell; the copy checks again.
+        let in_ram = self.live.residency().counts(start, end).present * PAGE_SIZE;
+        if in_ram > MAX_CAPTURE_BYTES {
+            self.set_status(format!(
+                "{} of {start:#x}-{end:#x} is in RAM, more than the {} one capture keeps: select less (v)",
+                format_size(in_ram),
+                format_size(MAX_CAPTURE_BYTES)
+            ));
+            return;
+        }
+        let label: Arc<str> = format!("mark {}", self.timeline.own_marks() + self.marks_pending + 1).into();
+        let request = CaptureRequest { start, end, label: label.clone() };
+        let sent = self.capturer.as_ref().map(|tx| tx.try_send(request));
+        match sent {
+            Some(Ok(())) => {
+                self.marks_pending += 1;
+                self.set_status(format!(
+                    "{label}: keeping the contents of {start:#x}-{end:#x} (the program's threads stop for a moment)…"
+                ));
+            }
+            _ => self.set_status("still keeping the contents asked for before: X again in a moment"),
+        }
     }
 
     /// Says what the latest heap walk found, once.
@@ -961,8 +1091,11 @@ impl App {
             self.set_status(format!("reading the recording: {e:#}"));
             return false;
         }
-        // The hex view reads the live process, which no longer matches.
-        self.hex = None;
+        // The hex view read the live process, which no longer matches: it
+        // stays open only on contents kept at a mark.
+        if self.hex.as_ref().is_some_and(|h| player.model().capture_covering(h.cursor).is_none()) {
+            self.hex = None;
+        }
         self.held_at = Some(self.present());
         self.mode = Mode::History { playing: false, speed: 1.0 };
         true
@@ -1088,7 +1221,7 @@ impl App {
     fn set_mark(&mut self) {
         // Numbered among the user's own marks: the program's (MV_MARK) can
         // be many.
-        let n = self.timeline.own_marks() + 1;
+        let n = self.timeline.own_marks() + self.marks_pending + 1;
         let label: Arc<str> = format!("mark {n}").into();
         if self.following()
             && let Some(tx) = &self.marks_tx
@@ -1099,7 +1232,10 @@ impl App {
             // pipeline this sends into, so waiting for room could wait for
             // itself.
             match tx.try_send(Message::Events(vec![ev])) {
-                Ok(()) => self.set_status(format!("{label} set")),
+                Ok(()) => {
+                    self.marks_pending += 1;
+                    self.set_status(format!("{label} set"))
+                }
                 Err(_) => self.set_status("busy catching up with the program: set the mark again in a moment"),
             }
         } else {
@@ -1116,7 +1252,10 @@ impl App {
         };
         if self.enter_history() {
             self.seek(|p| p.seek_time(t));
-            self.set_status(format!("{what} at +{:.1}s", self.timeline.rel(t)));
+            let kept = self.view().captures().iter().find(|(at, _)| *at == t).map(|(_, c)| {
+                format!(", with the contents of {:#x}-{:#x} it kept (x at the cursor shows them)", c.start, c.end)
+            });
+            self.set_status(format!("{what} at +{:.1}s{}", self.timeline.rel(t), kept.unwrap_or_default()));
         }
     }
 
@@ -1936,13 +2075,15 @@ impl App {
     /// Opens the hex view at the cursor's cell.
     fn open_hex(&mut self) {
         let Some(cursor) = self.grid.cursor else { return };
-        if !self.following() {
+        let past = matches!(self.mode, Mode::History { .. });
+        if past && self.view().captures().is_empty() {
             self.set_status(
-                "memory contents are not recorded: the hex view shows the present only ($ returns to live)",
+                "no memory contents were kept up to this moment: in the present, X keeps a range's at a mark \
+                 ($ returns to live)",
             );
             return;
         }
-        if self.memory.is_none() {
+        if !past && self.memory.is_none() {
             self.set_status("this session has no access to memory contents");
             return;
         }
@@ -2001,13 +2142,60 @@ impl App {
         self.publish_hex_focus();
     }
 
-    /// The 8-byte value under the hex cursor, read only if its page is
-    /// resident: reading a non-resident page would fault it in, changing the
-    /// very thing we are observing.
-    pub fn hex_word(&self) -> Result<u64, String> {
-        let hex = self.hex.as_ref().ok_or("hex view is closed")?;
-        read_resident(self.view(), self.memory.as_deref(), hex.cursor, 8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    /// The 8-byte value under the hex cursor (see [`App::hex_read`]).
+    pub fn hex_word(&mut self) -> Result<u64, String> {
+        let cursor = self.hex.as_ref().ok_or("hex view is closed")?.cursor;
+        self.hex_read(cursor, 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    /// Where the hex view's bytes come from. In the past, from one capture
+    /// at a time: the latest at or before the moment shown that covers the hex
+    /// cursor, or else one of the lines on screen.
+    pub fn hex_source(&self) -> HexSource {
+        if !matches!(self.mode, Mode::History { .. }) {
+            return HexSource::Present;
+        }
+        let Some(hex) = &self.hex else { return HexSource::NotCaptured };
+        let view = self.view();
+        let end = hex.top.saturating_add(hex.rows.max(1) * HEX_ROW_BYTES);
+        let found = view
+            .capture_covering(hex.cursor)
+            .or_else(|| view.captures().iter().rev().find(|(_, c)| c.start < end && c.end > hex.top));
+        match found {
+            Some((ts, c)) => HexSource::Captured { ts: *ts, capture: c.clone() },
+            None => HexSource::NotCaptured,
+        }
+    }
+
+    /// `len` bytes at `addr`, within one page, for the hex view. In the
+    /// present, read from the program, and only where its page is in RAM:
+    /// reading any other page would bring it in, changing the very thing
+    /// observed. In the past, from the capture [`App::hex_source`] picks,
+    /// whose bytes the player reads from the recording.
+    pub fn hex_read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let (ts, capture) = match self.hex_source() {
+            HexSource::Present => return read_resident(self.view(), self.memory.as_deref(), addr, len),
+            HexSource::NotCaptured => return Err("not kept: no contents were kept here up to this moment".into()),
+            HexSource::Captured { ts, capture } => (ts, capture),
+        };
+        let at = &capture.label;
+        match capture.read(addr, len as u64) {
+            Err(Missing::Outside) => return Err(format!("outside what {at} kept")),
+            Err(Missing::Unmapped) => return Err(format!("not mapped at {at}")),
+            Err(Missing::Page(state)) => return Err(format!("{} at {at}: not kept", state.describe())),
+            Ok(_) | Err(Missing::NotHeld) => {}
+        }
+        let held = self.player.as_mut().map(|p| p.capture(ts));
+        let full = match held {
+            Some(Ok(Some(full))) => full,
+            Some(Ok(None)) => return Err(format!("the rewind buffer no longer holds what {at} kept")),
+            Some(Err(e)) => return Err(format!("reading what {at} kept: {e:#}")),
+            None => return Err("no recording to read from".into()),
+        };
+        match full.read(addr, len as u64) {
+            Ok(bytes) if bytes.len() == len => Ok(bytes.to_vec()),
+            Ok(_) | Err(_) => Err(format!("{} at {at}: not kept", PageCopy::Unreadable.describe())),
+        }
     }
 
     /// Follows the pointer under the hex cursor, if it points into a mapping.
@@ -2158,6 +2346,7 @@ impl App {
             }
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(),
+            KeyCode::Char('X') => self.capture_contents(),
             KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
             KeyCode::Char('p') => self.who_points_here(),
             KeyCode::Char('M') => {

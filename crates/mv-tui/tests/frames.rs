@@ -68,15 +68,8 @@ const P: u8 = PageFlags::PRESENT;
 const F: u8 = PageFlags::FILE;
 const K: u64 = 1024;
 
-/// A process with a bit of everything the map can show: an executable,
-/// the brk heap from before tracing started, a glibc arena with its
-/// reservation, an anonymous mapping half on the zero page, JIT code,
-/// shared memory, a file, a thread stack, libc, the main stack, vvar and
-/// vdso; pages in RAM, swapped out, on the zero page and untouched; recent
-/// writes and accesses; pages shared after a fork; blocks of three sites
-/// and three threads, and memory freed but still in RAM.
-fn process() -> App {
-    let mut app = App::new(TargetSummary {
+fn target() -> TargetSummary {
+    TargetSummary {
         pid: 4242,
         name: "demo".into(),
         cmdline: "./demo --level 3".into(),
@@ -84,7 +77,24 @@ fn process() -> App {
         residency: "PAGEMAP_SCAN".into(),
         events: "eBPF".into(),
         parent: None,
-    });
+    }
+}
+
+/// The process of [`process_events`], live.
+fn process() -> App {
+    let mut app = App::new(target());
+    app.ingest(Message::Events(process_events()));
+    app
+}
+
+/// A process with a bit of everything the map can show: an executable,
+/// the brk heap from before tracing started, a glibc arena with its
+/// reservation, an anonymous mapping half on the zero page, JIT code,
+/// shared memory, a file, a thread stack, libc, the main stack, vvar and
+/// vdso; pages in RAM, swapped out, on the zero page and untouched; recent
+/// writes and accesses; pages shared after a fork; blocks of three sites
+/// and three threads, and memory freed but still in RAM.
+fn process_events() -> Vec<Event> {
     let mut events = vec![
         map(EXE, EXE + 0x2000, "r--p", 11, Some("/usr/bin/demo")),
         map(EXE + 0x2000, EXE + 0x5000, "r-xp", 11, Some("/usr/bin/demo")),
@@ -200,8 +210,7 @@ fn process() -> App {
         }),
     ));
     events.sort_by_key(|e| e.ts_ns);
-    app.ingest(Message::Events(events));
-    app
+    events
 }
 
 /// Takes a baseline, then allocates and frees some more, for the diff mode.
@@ -521,4 +530,48 @@ fn the_full_screen_timeline_zooms_in_until_the_marks_have_names() {
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
     }
     insta::assert_snapshot!("timeline_full_screen", snapshot(&mut app));
+}
+
+/// Memory contents kept at a mark, in the hex view of a replay two seconds
+/// later: the bytes the capture copied, the mark that kept them and how long
+/// before the moment shown, and the lines it holds nothing for, saying why.
+#[test]
+fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
+    use mv_core::contents::{Capture, PageCopy};
+    use mv_format::{Header, Player, Reader, Writer, WriterConfig};
+    let mut events = process_events();
+    // The first page of the arena, ending with text and pointers into the
+    // arena; the second page was not in RAM.
+    let mut page = vec![0u8; 4096];
+    page[0xf60..0xf80].copy_from_slice(b"user=demo; token=ab12cd34ef56...");
+    for (k, w) in page[0xf80..0xfa0].chunks_mut(8).enumerate() {
+        w.copy_from_slice(&(ARENA + 0x10 + k as u64 * 0x1000).to_le_bytes());
+    }
+    let mut capture = Capture::new(ARENA, ARENA + 0x2000, "mark 1".into());
+    capture.push_copied(ARENA, &page);
+    capture.push_missing(ARENA + 0x1000, ARENA + 0x2000, PageCopy::NotInRam);
+    capture.stopped_ns = 400_000;
+    events.extend([
+        at(31 * S, Source::Launcher, Body::Mark { label: "mark 1".into() }),
+        at(31 * S, Source::Launcher, Body::Contents(Arc::new(capture))),
+        at(33 * S, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, ..Default::default() })),
+    ]);
+    let path = std::env::temp_dir().join(format!("mviewer-frames-{}-contents.mvr", std::process::id()));
+    let header = Header { version: mv_format::file::VERSION, tool: "test".into(), ..Default::default() };
+    let mut w = Writer::create(&path, &header, WriterConfig::default()).unwrap();
+    for e in events {
+        w.push(e).unwrap();
+    }
+    w.finish().unwrap();
+    let mut app = App::new(target()).replaying(Player::new(Reader::open(&path).unwrap()));
+    std::fs::remove_file(&path).unwrap();
+    let said = draw(&mut app, true).rows.last().cloned().unwrap_or_default();
+    assert!(said.contains("this recording holds memory contents, kept at 1 mark"), "{said}");
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(ARENA + 0xf60);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    // The hex view: its title, the end of the page copied, and the page
+    // that was not.
+    insta::assert_snapshot!("hex_contents_kept", snapshot_rows(&mut app, 3..19));
 }

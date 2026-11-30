@@ -899,6 +899,8 @@ struct Collectors {
     /// What the interface shows, for the residency scanner.
     focus: Arc<Focus>,
     walker: Option<mv_proc::heapwalk::HeapWalker>,
+    /// Copies ranges of memory at marks (`X`).
+    capturer: Option<mv_proc::capture::Capturer>,
     pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
     residency: Option<ResidencyWatcher>,
     access: Option<mv_proc::idle::AccessWatcher>,
@@ -1071,6 +1073,8 @@ impl Collectors {
             mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
         });
         let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+        // Copies of memory contents stop the threads too.
+        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, tx.clone(), monotonic_ns));
         // The poller owns a launched child: it collects the exit status and
         // terminates the program when dropped.
         let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());
@@ -1080,6 +1084,7 @@ impl Collectors {
             sequencer,
             focus,
             walker,
+            capturer,
             pointers,
             residency,
             access,
@@ -1097,8 +1102,9 @@ impl Collectors {
 
     /// Stops what collects from the program: tracing, scans and polling,
     /// which hold kernel resources (an eBPF tracer about a hundred file
-    /// descriptors). What the interface can still ask for, heap walks and
-    /// marks, stays until [`Collectors::stop`].
+    /// descriptors). What the interface can still ask for, heap walks,
+    /// copies of memory contents and marks, stays until
+    /// [`Collectors::stop`].
     fn release_target(&mut self) {
         drop(self.access.take());
         drop(self.sharing.take());
@@ -1112,7 +1118,8 @@ impl Collectors {
     /// Stops every collector, which drops the last senders: the sequencer
     /// releases what it holds and stops, which in turn lets a recorder
     /// write its index and footer. The interface must be gone: it holds
-    /// senders of its own, for heap walks and marks.
+    /// senders of its own, for heap walks, copies of memory contents and
+    /// marks.
     fn stop(mut self) {
         self.tx.take();
         // Events no interface took: nobody reads them, and the sequencer
@@ -1122,6 +1129,7 @@ impl Collectors {
             family.close(pid);
         }
         drop(self.walker.take());
+        drop(self.capturer.take());
         self.release_target();
         let _ = self.sequencer.join();
     }
@@ -1150,6 +1158,9 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {
         app = app.with_heap_walker(w.requester());
+    }
+    if let Some(k) = &c.capturer {
+        app = app.with_capturer(k.requester());
     }
     if let Some(p) = &c.pointers {
         app = app.with_pointer_scanner(p.clone());
@@ -1327,6 +1338,9 @@ impl Follower {
         if let Some(w) = &c.walker {
             app = app.with_heap_walker(w.requester());
         }
+        if let Some(k) = &c.capturer {
+            app = app.with_capturer(k.requester());
+        }
         if let Some(p) = &c.pointers {
             app = app.with_pointer_scanner(p.clone());
         }
@@ -1476,9 +1490,20 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
     }
     let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
     let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
+    // Memory contents are recorded only when asked for, and a file that holds
+    // some says so.
+    let captures = stats.captures.load(std::sync::atomic::Ordering::Relaxed);
+    let contents = match captures {
+        0 => String::new(),
+        n => format!(
+            ", with the memory contents kept at {n} mark{} ({}): it holds whatever that memory held",
+            if n == 1 { "" } else { "s" },
+            mv_core::units::format_size(stats.captured_bytes.load(std::sync::atomic::Ordering::Relaxed))
+        ),
+    };
     let report = match &finished {
         Ok(()) => format!(
-            "recorded {events} events ({}) to {}; replay with: mviewer replay {}",
+            "recorded {events} events ({}) to {}{contents}; replay with: mviewer replay {}",
             mv_core::units::format_size(bytes),
             path.display(),
             path.display()
