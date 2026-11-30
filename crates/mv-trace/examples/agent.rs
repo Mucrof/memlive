@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<()> {
             let _ = all_tx.send(m);
         }
     });
-    let reader = agent.start(pid, tx, clock)?;
+    let reader = agent.start(pid, tx, clock, None)?;
     let mut child = held.release()?;
     let status = child.wait()?;
     std::thread::sleep(Duration::from_millis(600));

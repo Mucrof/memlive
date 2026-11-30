@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
 use mv_core::{Message, Model, Source};
+use mv_trace::agent::{Agent, AgentConfig};
 use mv_trace::{Streams, TraceConfig, Tracer};
 
 /// A stream the tracer opened: parent, child, whether it is a fork, and
@@ -65,36 +66,43 @@ impl Drop for Reap {
     }
 }
 
-#[cfg(forks_program)]
-#[test]
-fn forked_children_are_followed_from_their_fork() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
-    }
-    let mut program = Reap(
-        Command::new(env!("MV_FORKS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"),
-    );
-    let pid = program.0.id();
-    let mut stdin = program.0.stdin.take().unwrap();
-    let (line_tx, lines) = mpsc::channel::<String>();
-    let stdout = program.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = line_tx.send(line);
-        }
-    });
+/// The program, its stdin, and the lines it prints.
+struct Program {
+    _reap: Reap,
+    pid: u32,
+    stdin: std::process::ChildStdin,
+    lines: Receiver<String>,
+}
 
-    let streams = Arc::new(TestStreams::default());
-    let (tx, rx) = mpsc::sync_channel(1 << 16);
-    let tracer = Tracer::start(pid, TraceConfig::default(), tx, Some(streams.clone() as Arc<dyn Streams>))
-        .expect("starting eBPF tracing");
-    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
-    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+impl Program {
+    fn run(mut child: std::process::Child) -> Program {
+        let pid = child.id();
+        let stdin = child.stdin.take().unwrap();
+        let (line_tx, lines) = mpsc::channel::<String>();
+        let stdout = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = line_tx.send(line);
+            }
+        });
+        Program { _reap: Reap(child), pid, stdin, lines }
+    }
+}
+
+/// Lets the program go, follows it and its children (its events arrive on
+/// `rx`, after `first`, and its children's through `streams`) until it is
+/// done, and checks every process against its own accounting.
+fn follow_and_check_with(
+    mut program: Program,
+    rx: Receiver<Message>,
+    streams: &TestStreams,
+    first: Option<mv_core::Event>,
+) {
+    let (pid, lines) = (program.pid, &program.lines);
     let mut parent = Pipeline::new();
     parent.snapshot_forks = true;
-    parent.feed(vec![snapshot(pid)], false);
-    writeln!(stdin, "go").unwrap();
+    parent.feed(first.into_iter().collect(), false);
+    writeln!(program.stdin, "go").unwrap();
 
     // Each child's stream, its parent, and its pipeline once the parent's
     // model was copied at its fork.
@@ -153,8 +161,7 @@ fn forked_children_are_followed_from_their_fork() {
         let p = p.as_mut().expect("every child's model was copied at its fork");
         p.settle(crx, Duration::from_millis(1));
     }
-    let lost = tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(lost, 0, "records were lost");
+    assert_eq!(parent.model.lost_events(), 0, "the parent's events were lost");
 
     let (blocks, bytes) = (truth["parent"][0][1], truth["parent"][0][2]);
     let after = (truth["after"][0][0], truth["after"][0][1]);
@@ -170,18 +177,15 @@ fn forked_children_are_followed_from_their_fork() {
         eprintln!("{pid}: {sites:?}, {} frees of unknown blocks, {} events", model.heap().frees_of_unknown, p.events);
         assert_eq!(sites, want, "process {pid}'s live blocks by site");
         assert_eq!(model.heap().frees_of_unknown, 0, "process {pid} freed blocks the model did not know");
-        // One thread, the process's own, which has exited by now; none of
-        // its parent's.
-        assert!(model.threads().is_empty(), "{:?}", model.threads());
-        let exits: Vec<u32> = model
-            .event_log()
-            .iter()
-            .filter_map(|e| match e.body {
-                mv_core::Body::ThreadExit { tid } => Some(tid),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(exits, vec![pid], "process {pid}'s threads");
+        assert_eq!(model.lost_events(), 0, "process {pid}'s events were lost");
+        // One thread, the process's own, named; none of its parent's. (eBPF
+        // reports its exit too; the agent does not, for a thread the
+        // program did not start through pthread_create: mviewer's /proc
+        // poller does.)
+        assert!(model.threads().iter().all(|(&t, info)| t == pid && &*info.name == "forks"), "{:?}", model.threads());
+        let exits =
+            model.event_log().iter().filter(|e| matches!(e.body, mv_core::Body::ThreadExit { tid } if tid != pid));
+        assert_eq!(exits.count(), 0, "process {pid}'s threads");
     };
     for c in child_truth {
         let (child, freed, freed_bytes, live, live_bytes) = (c[0] as u32, c[1], c[2], c[3], c[4]);
@@ -200,8 +204,59 @@ fn forked_children_are_followed_from_their_fork() {
     assert_eq!(children[&g].0, last, "the grandchild is the last child's");
     let inherited = live_by_site(&children[&last].2.as_ref().unwrap().model)["parent_block"];
     check(g, BTreeMap::from([("parent_block", inherited), ("grand_block", (own, own_bytes))]));
-    drop(stdin);
-    let _ = program.0.wait();
+}
+
+#[cfg(forks_program)]
+#[test]
+fn forked_children_are_followed_from_their_fork() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let program = Program::run(
+        Command::new(env!("MV_FORKS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"),
+    );
+    let pid = program.pid;
+    let streams = Arc::new(TestStreams::default());
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let tracer = Tracer::start(pid, TraceConfig::default(), tx, Some(streams.clone() as Arc<dyn Streams>))
+        .expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+    let snapshot = snapshot(pid);
+    follow_and_check_with(program, rx, &streams, Some(snapshot));
+    let lost = tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(lost, 0, "records were lost");
+}
+
+/// The same program launched under the preload agent, without root: each child
+/// goes on recording in rings of its own from its fork, and the grandchild too.
+#[cfg(forks_program)]
+#[test]
+fn forked_children_are_followed_by_the_agent() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_FORKS"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    agent.report_mappings();
+    agent.follow_forks();
+    let streams = Arc::new(TestStreams::default());
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let reader = agent
+        .start(pid, tx, mv_proc::clock::monotonic_ns, Some(streams.clone() as Arc<dyn Streams>))
+        .expect("starting the agent reader");
+    let program = Program::run(held.release().expect("starting the program"));
+    follow_and_check_with(program, rx, &streams, None);
+    drop(reader);
 }
 
 #[cfg(not(forks_program))]

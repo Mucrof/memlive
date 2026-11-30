@@ -15,6 +15,7 @@
 //! request to reset everything when the program executes another one, and
 //! reports what the agent costs the program.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -27,8 +28,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES,
-    RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
+    RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset,
+    total_bytes,
 };
 use mv_ebpf_common::{Record, kind};
 
@@ -236,8 +238,24 @@ impl Agent {
         unsafe { (*(self.shared.ptr as *mut Header)).target_pid = pid };
     }
 
+    /// Has the agent go on recording in the program's children, which
+    /// `streams` then follows from their fork. Must be called before the
+    /// program is released.
+    pub fn follow_forks(&self) {
+        // SAFETY: as for `set_target`.
+        unsafe { (*(self.shared.ptr as *mut Header)).flags |= FLAG_FOLLOW_FORKS };
+    }
+
     /// Starts reading the rings of process `pid`, before it is released.
-    pub fn start(self, pid: u32, tx: SyncSender<Message>, clock: fn() -> u64) -> Result<AgentReader> {
+    /// The program's events go to `tx`; with `streams`, those of each child
+    /// it forks to a stream of the child's own (see [`Agent::follow_forks`]).
+    pub fn start(
+        self,
+        pid: u32,
+        tx: SyncSender<Message>,
+        clock: fn() -> u64,
+        streams: Option<Arc<dyn crate::Streams>>,
+    ) -> Result<AgentReader> {
         let symbols = Symbols::spawn(pid, tx.clone(), clock, Source::Agent);
         let translator =
             Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
@@ -246,17 +264,19 @@ impl Agent {
             tx.send(Message::Events(vec![Event::new(clock(), Source::Agent, Body::HeapTraced { from_start: true })]));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = self.shared.clone();
+        let target = Proc::new(tx, translator, None, None);
         let reader = Reader {
             shared: self.shared,
-            translator,
-            tx,
+            procs: HashMap::from([(pid, target)]),
+            ignored: HashMap::new(),
+            streams,
             clock,
             pid,
-            retired: Totals::default(),
-            reported_lost: 0,
             started: Instant::now(),
             warned_absent: false,
             first_ring: 0,
+            round: 0,
+            unknown: 0,
         };
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -313,20 +333,75 @@ impl Totals {
     }
 }
 
-struct Reader {
-    shared: Arc<Shared>,
-    translator: Translator,
+/// A process whose records the reader turns into events: the launched
+/// program, or a child followed from its fork, with an address space and so a
+/// translator of its own.
+struct Proc {
     tx: SyncSender<Message>,
-    clock: fn() -> u64,
-    pid: u32,
-    /// Counters of rings that were reset (their thread exited, or the
-    /// program executed another).
+    translator: Translator,
+    /// Events read and not sent yet: newer than a record still unread in
+    /// one of its rings (see `Reader::horizon`).
+    held: Vec<Event>,
+    /// Counters of its rings that were given back (their thread exited).
     retired: Totals,
     reported_lost: u64,
+    /// Program images it started the agent in; the target's first is its
+    /// start, any later one a program it executed.
+    images: u32,
+    /// When it started (field 22 of its stat file), to tell it from a later
+    /// process with its pid.
+    started: Option<u64>,
+    /// A child's own symbolizer; the target's belongs to the reader.
+    symbols: Option<Symbols>,
+}
+
+impl Proc {
+    fn new(tx: SyncSender<Message>, translator: Translator, symbols: Option<Symbols>, started: Option<u64>) -> Proc {
+        Proc {
+            tx,
+            translator,
+            held: Vec::new(),
+            retired: Totals::default(),
+            reported_lost: 0,
+            images: 0,
+            started,
+            symbols,
+        }
+    }
+}
+
+/// When process `pid` started, in clock ticks since boot (field 22 of its
+/// stat file), and whether it still runs (it is neither a zombie nor gone).
+fn process_state(pid: u32) -> Option<(u64, bool)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Fields after the command name, which is in parentheses and may hold
+    // spaces: field 3 (the state) is the first one after ")".
+    let rest = stat.rsplit_once(')')?.1;
+    let mut f = rest.split_whitespace();
+    let state = f.next()?;
+    let started = f.nth(22 - 4)?.parse().ok()?;
+    Some((started, !matches!(state, "Z" | "X")))
+}
+
+struct Reader {
+    shared: Arc<Shared>,
+    /// The processes followed, by pid: the target and its children.
+    procs: HashMap<u32, Proc>,
+    /// Children that are not followed, whose records are dropped, with
+    /// when each started, to tell it from a later process with its pid.
+    ignored: HashMap<u32, Option<u64>>,
+    /// Where the events of child processes go, when they are followed.
+    streams: Option<Arc<dyn crate::Streams>>,
+    clock: fn() -> u64,
+    pid: u32,
     started: Instant,
     warned_absent: bool,
     /// The ring read first in the current round.
     first_ring: u32,
+    /// Records read in the current round, against `MAX_BATCH`.
+    round: usize,
+    /// Records of a process the reader did not know, which went nowhere.
+    unknown: u64,
 }
 
 /// How long the reader sleeps between rounds at most: a thread whose ring
@@ -336,32 +411,21 @@ const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
 impl Reader {
     fn run(mut self, stop: &AtomicBool) {
-        let mut batch = Vec::new();
-        // Events read but not sent yet: newer than a record still unread
-        // in some ring (see `horizon`).
-        let mut held: Vec<Event> = Vec::new();
         let mut last_report = Instant::now();
         loop {
             let stopping = stop.load(Ordering::Relaxed);
             let wake = self.shared.header().wake.load(Ordering::Acquire);
             self.shared.header().heartbeat_ns.store((self.clock)(), Ordering::Relaxed);
-            self.answer_reset(&mut batch);
-            let records = self.drain(&mut batch);
-            // The batch filled up before the rings were empty: go on at once.
-            let more = batch.len() >= mv_core::MAX_BATCH;
+            self.round = 0;
+            let records = self.drain();
+            // The round filled up before the rings were empty: go on at once.
+            let more = self.round >= mv_core::MAX_BATCH;
             if stopping || last_report.elapsed() >= Duration::from_secs(1) {
                 last_report = Instant::now();
-                self.report(&mut batch);
+                self.report();
+                self.reap();
             }
-            held.append(&mut batch);
-            match self.horizon() {
-                Some(h) if !stopping => {
-                    let (now, later): (Vec<Event>, Vec<Event>) = held.drain(..).partition(|e| e.ts_ns < h);
-                    (batch, held) = (now, later);
-                }
-                _ => batch = std::mem::take(&mut held),
-            }
-            if !self.send(&mut batch) {
+            if !self.send(stopping) {
                 return;
             }
             if stopping {
@@ -373,15 +437,64 @@ impl Reader {
         }
     }
 
-    /// Sends what `batch` holds; false once the pipeline is gone. Waits
-    /// while the pipeline is full: the rings then fill up, and the
-    /// program's threads wait in turn.
-    fn send(&mut self, batch: &mut Vec<Event>) -> bool {
-        if batch.is_empty() {
-            return true;
+    /// Sends what each process has read, up to the oldest record still
+    /// unread in one of its rings (everything when `all`), the target's
+    /// first; false once the target's pipeline is gone. Waits while a
+    /// pipeline is full: the rings then fill up, and the program's threads
+    /// wait in turn. A child whose stream is gone (its session was closed,
+    /// or never opened) is no longer followed.
+    fn send(&mut self, all: bool) -> bool {
+        let mut pids: Vec<u32> = self.procs.keys().copied().collect();
+        pids.sort_unstable_by_key(|&p| p != self.pid);
+        for pid in pids {
+            let horizon = if all { None } else { self.horizon(pid) };
+            let p = self.procs.get_mut(&pid).expect("listed");
+            let ready: Vec<Event> = match horizon {
+                Some(h) => {
+                    let (now, later): (Vec<Event>, Vec<Event>) = p.held.drain(..).partition(|e| e.ts_ns < h);
+                    p.held = later;
+                    now
+                }
+                None => std::mem::take(&mut p.held),
+            };
+            if ready.is_empty() || p.tx.send(Message::Events(ready)).is_ok() {
+                continue;
+            }
+            if pid == self.pid {
+                return false;
+            }
+            self.unfollow(pid);
         }
-        let next = Vec::with_capacity(batch.len());
-        self.tx.send(Message::Events(std::mem::replace(batch, next))).is_ok()
+        true
+    }
+
+    /// Stops following child `pid`: its events go nowhere from now on, and
+    /// its symbolizer stops in the background (it may wait for room in the
+    /// child's stream).
+    fn unfollow(&mut self, pid: u32) {
+        let mut started = None;
+        if let Some(mut p) = self.procs.remove(&pid) {
+            started = p.started;
+            if let Some(symbols) = p.symbols.take() {
+                let _ = thread::Builder::new().name("mv-symbols-end".into()).spawn(move || drop(symbols));
+            }
+        }
+        self.ignored.insert(pid, started);
+    }
+
+    /// Drops the records of `pid` from now on: a child not followed.
+    fn ignore(&mut self, pid: u32) {
+        self.ignored.insert(pid, process_state(pid).map(|(t, _)| t));
+    }
+
+    /// Whether `pid` is a child not followed, rather than a later process
+    /// with its pid.
+    fn is_ignored(&self, pid: u32) -> bool {
+        match self.ignored.get(&pid) {
+            None => false,
+            Some(None) => true,
+            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
+        }
     }
 
     /// Sleeps for `timeout`, or until a thread bumps the wake word past
@@ -394,21 +507,25 @@ impl Reader {
         unsafe { libc::syscall(libc::SYS_futex, wake.as_ptr(), libc::FUTEX_WAIT, seen, &ts) };
     }
 
+    fn used(&self) -> u32 {
+        self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots)
+    }
+
     /// Reads every ring; returns the number of records read.
     ///
-    /// When the pipeline cannot take everything at once (a batch holds at
-    /// most `MAX_BATCH` events), every ring gets its share, and the ring
+    /// When the pipeline cannot take everything at once (a round reads at
+    /// most `MAX_BATCH` records), every ring gets its share, and the ring
     /// read first changes from round to round: otherwise the first rings
-    /// would fill every batch, and the threads writing the others would
+    /// would fill every round, and the threads writing the others would
     /// wait for ever.
-    fn drain(&mut self, batch: &mut Vec<Event>) -> usize {
-        let used = self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots);
+    fn drain(&mut self) -> usize {
+        let used = self.used();
         let mut records = 0;
         let share = (mv_core::MAX_BATCH / (used as usize + 1)).max(256);
         self.first_ring = if used == 0 { 0 } else { (self.first_ring + 1) % used };
         for i in (self.first_ring..used).chain(0..self.first_ring) {
-            let quota = (batch.len() + share).min(mv_core::MAX_BATCH);
-            records += self.drain_ring(i, self.shared.ring_bytes as u64, batch, quota);
+            let quota = (self.round + share).min(mv_core::MAX_BATCH);
+            records += self.drain_ring(i, quota);
             let r = self.shared.ring(i);
             if r.state.load(Ordering::Acquire) == RING_RETIRED
                 && r.tail.load(Ordering::Relaxed) == r.head.load(Ordering::Acquire)
@@ -416,79 +533,97 @@ impl Reader {
                 self.recycle(i);
             }
         }
-        let fallback = self.shared.header().fallback_bytes as u64;
-        records + self.drain_ring(self.shared.slots, fallback, batch, mv_core::MAX_BATCH)
+        records + self.drain_ring(self.shared.slots, mv_core::MAX_BATCH)
     }
 
-    /// The time of the oldest record that is still unread in some ring, or
-    /// `None` if every ring was read to its end.
+    /// The size of ring `i`'s data (the fallback ring is `i == slots`).
+    fn size(&self, i: u32) -> u64 {
+        if i == self.shared.slots { self.shared.header().fallback_bytes as u64 } else { self.shared.ring_bytes as u64 }
+    }
+
+    /// The time of the oldest record of process `pid` that is still unread
+    /// in one of its rings or in the shared fallback ring, or `None` if
+    /// those were read to their end.
     ///
     /// Each ring holds one thread's calls in their order, but the rings are
     /// read in turns, a share of each per round, when there is more than
-    /// one batch can take. A thread whose ring filled up while the pipeline
+    /// one round can take. A thread whose ring filled up while the pipeline
     /// was slow is then read behind the others, by as much as its ring
     /// holds, which can be far longer than the sequencer's window: a block
     /// another thread freed would be freed before its allocation arrived.
-    /// So events newer than the oldest unread record wait here until its
-    /// ring has been read up to them.
-    fn horizon(&self) -> Option<u64> {
-        let used = self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots);
-        let fallback = (self.shared.slots, self.shared.header().fallback_bytes as u64);
-        let rings = (0..used).map(|i| (i, self.shared.ring_bytes as u64)).chain(std::iter::once(fallback));
-        rings.filter_map(|(i, size)| self.next_record_ns(i, size)).min()
+    /// So a process's events newer than its oldest unread record wait here
+    /// until that ring has been read up to them.
+    fn horizon(&self, pid: u32) -> Option<u64> {
+        let slots = self.shared.slots;
+        let own = (0..self.used()).filter(|&i| self.shared.ring(i).pid.load(Ordering::Relaxed) == pid);
+        own.chain(std::iter::once(slots))
+            .filter_map(|i| self.next_record(i).map(|(h, _)| h))
+            .filter_map(|h| [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min())
+            .min()
     }
 
-    /// The time of the first unread record of ring `i`: its events are
-    /// stamped no earlier than that.
-    fn next_record_ns(&self, i: u32, size: u64) -> Option<u64> {
+    /// The first unread record of ring `i`, and its length.
+    fn next_record(&self, i: u32) -> Option<(RecordHeader, usize)> {
         let r = self.shared.ring(i);
         let tail = r.tail.load(Ordering::Relaxed);
         if tail >= r.head.load(Ordering::Acquire) {
             return None;
         }
         let mut raw = [0u8; RECORD_HEADER_BYTES];
-        self.shared.read(i, size, tail, &mut raw);
+        self.shared.read(i, self.size(i), tail, &mut raw);
         // SAFETY: RecordHeader is plain integers; any bytes are valid.
         let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
-        [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min()
+        Some((h, h.len as usize))
     }
 
-    /// Gives a ring whose thread is gone back to the pool.
+    /// Gives a ring whose thread is gone back to the pool, its counters to
+    /// its process.
     fn recycle(&mut self, i: u32) {
-        let r = self.shared.ring(i);
-        self.retired.add_ring(r);
+        let shared = self.shared.clone();
+        let r = shared.ring(i);
+        if let Some(p) = self.procs.get_mut(&r.pid.load(Ordering::Relaxed)) {
+            p.retired.add_ring(r);
+        }
         for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail] {
             c.store(0, Ordering::Relaxed);
         }
         r.tid.store(0, Ordering::Relaxed);
+        r.pid.store(0, Ordering::Relaxed);
         r.state.store(RING_FREE, Ordering::Release);
     }
 
-    /// Reads ring `i` (of `size` bytes) until `batch` holds `quota` events.
-    fn drain_ring(&mut self, i: u32, size: u64, batch: &mut Vec<Event>, quota: usize) -> usize {
+    /// Reads ring `i` until the round holds `quota` records.
+    fn drain_ring(&mut self, i: u32, quota: usize) -> usize {
         let shared = self.shared.clone();
+        let size = self.size(i);
         let r = shared.ring(i);
         let head = r.head.load(Ordering::Acquire);
-        let mut tail = r.tail.load(Ordering::Relaxed);
         let mut records = 0;
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
-        while tail < head && batch.len() < quota {
+        while self.round < quota {
+            let tail = r.tail.load(Ordering::Relaxed);
+            if tail >= head {
+                break;
+            }
             shared.read(i, size, tail, &mut raw[..RECORD_HEADER_BYTES]);
             // SAFETY: RecordHeader is plain integers; any bytes are valid.
             let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
             let len = h.len as usize;
             let frames = h.nframes as usize;
-            // Annotations carry text after their frames.
+            // Annotations and names carry text after their frames.
             let text = h.payload as usize;
             let body = frames * 8 + text.next_multiple_of(8);
             if len != RECORD_HEADER_BYTES + body || body > MAX_FRAMES * 8 || tail + len as u64 > head {
                 // Cannot happen with a well-behaved program; if it scribbled
                 // over the ring, skip what is there rather than misread it.
                 r.lost.fetch_add(1, Ordering::Relaxed);
-                tail = head;
+                r.tail.store(head, Ordering::Release);
                 break;
             }
             shared.read(i, size, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
+            // The record is consumed before it is translated: translating
+            // may read other rings, and this one again (see `adopt`).
+            r.tail.store(tail + len as u64, Ordering::Release);
             let mut stack = [0u64; MAX_FRAMES];
             for (k, f) in stack[..frames].iter_mut().enumerate() {
                 let at = RECORD_HEADER_BYTES + k * 8;
@@ -496,17 +631,63 @@ impl Reader {
             }
             let at = RECORD_HEADER_BYTES + frames * 8;
             let text = String::from_utf8_lossy(&raw[at..at + text]).into_owned();
-            self.translate(&h, &stack[..frames], &text, batch);
-            tail += len as u64;
+            self.translate(i, &h, &stack[..frames], &text);
+            self.round += 1;
             records += 1;
         }
-        r.tail.store(tail, Ordering::Release);
         records
     }
 
-    fn translate(&mut self, h: &RecordHeader, frames: &[u64], text: &str, batch: &mut Vec<Event>) {
+    /// Reads every ring of process `pid` but `skip`, and the fallback ring,
+    /// to their end.
+    fn drain_rings_of(&mut self, pid: u32, skip: u32) {
+        let slots = self.shared.slots;
+        for i in (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots)) {
+            if i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid {
+                self.drain_ring(i, usize::MAX);
+            }
+        }
+    }
+
+    /// A record of a process the reader does not know: its first record,
+    /// which says it was forked or started a program, is the next unread
+    /// one of one of its rings, which the reader has not reached yet in
+    /// this round. Reads that one now; true if the process is followed.
+    fn adopt(&mut self, pid: u32, skip: u32) -> bool {
+        let slots = self.shared.slots;
+        let rings = (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots).filter(|&i| i != skip));
+        let first = rings.into_iter().find(|&i| {
+            (i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid)
+                && self
+                    .next_record(i)
+                    .is_some_and(|(h, _)| h.pid == pid && matches!(h.kind as u32, kind::FORK | kind::IMAGE))
+        });
+        let Some(i) = first else { return false };
+        // Exactly that record.
+        self.drain_ring(i, self.round + 1);
+        self.procs.contains_key(&pid)
+    }
+
+    fn translate(&mut self, ring: u32, h: &RecordHeader, frames: &[u64], text: &str) {
+        let pid = h.pid;
         match h.kind as u32 {
-            kind::ALLOC => self.translator.translate_alloc_parts(
+            kind::FORK => return self.forked(h, text),
+            kind::IMAGE => return self.image(ring, h, text),
+            _ => {}
+        }
+        if !self.procs.contains_key(&pid) {
+            if self.ignored.contains_key(&pid) {
+                return;
+            }
+            if !self.adopt(pid, ring) {
+                self.unknown += 1;
+                return;
+            }
+        }
+        let Some(p) = self.procs.get_mut(&pid) else { return };
+        let batch = &mut p.held;
+        match h.kind as u32 {
+            kind::ALLOC => p.translator.translate_alloc_parts(
                 h.func as u32,
                 h.tid,
                 h.entry_ns,
@@ -522,7 +703,7 @@ impl Reader {
             }
             // The annotation API.
             kind::POOL_ALLOC => {
-                let stack = self.translator.intern(frames, h.ts_ns, batch);
+                let stack = p.translator.intern(frames, h.ts_ns, batch);
                 let body = Body::PoolAlloc { pool: text.into(), addr: h.args[0], size: h.args[1], stack };
                 batch.push(Event { ts_ns: h.ts_ns, tid: h.tid, src: Source::Agent, body });
             }
@@ -554,85 +735,186 @@ impl Reader {
                 let r = Record {
                     kind: h.kind as u32,
                     tid: h.tid,
-                    tgid: self.pid,
+                    tgid: pid,
                     flags: 0,
                     entry_ns: h.entry_ns,
                     ts_ns: h.ts_ns,
                     args,
                     ret: h.ret as i64,
                 };
-                self.translator.translate_with_stack(&r, frames, batch);
+                p.translator.translate_with_stack(&r, frames, batch);
             }
             _ => {}
         }
     }
 
-    /// The program executed a new one, whose agent waits until every ring
-    /// has been read and reset.
-    fn answer_reset(&mut self, batch: &mut Vec<Event>) {
-        let shared = self.shared.clone();
-        let h = shared.header();
-        let request = h.reset_request.load(Ordering::Acquire);
-        if request == h.reset_done.load(Ordering::Relaxed) {
+    /// A child was forked (its first record): its parent's stream reports
+    /// it, and when children are followed and its parent is, it gets a
+    /// stream of its own, and a translator that starts as a copy of its
+    /// parent's.
+    fn forked(&mut self, h: &RecordHeader, name: &str) {
+        let (child, parent, forking) = (h.args[0] as u32, h.args[1] as u32, h.args[2] as u32);
+        // A fork makes a new process, also where an earlier one had its pid.
+        self.ignored.remove(&child);
+        if self.procs.contains_key(&child) {
             return;
         }
-        // What the previous program wrote last.
-        while self.drain(batch) > 0 {
-            self.send(batch);
-        }
-        for i in 0..self.shared.slots {
-            self.recycle(i);
-        }
-        let fallback = shared.ring(shared.slots);
-        self.retired.add_ring(fallback);
-        for c in [&fallback.calls, &fallback.lost, &fallback.sampled, &fallback.sampled_ns, &fallback.blocked_ns] {
-            c.store(0, Ordering::Relaxed);
-        }
-        fallback.head.store(0, Ordering::Relaxed);
-        fallback.tail.store(0, Ordering::Relaxed);
-        h.fallback_lock.store(0, Ordering::Relaxed);
-        h.slots_used.store(0, Ordering::Relaxed);
-        self.translator.forget_stacks();
-        let ts = h.image_start_ns.load(Ordering::Relaxed);
-        batch.push(Event::new(ts, Source::Agent, Body::HeapTraced { from_start: true }));
-        h.reset_done.store(request, Ordering::Release);
+        let Some(p) = self.procs.get_mut(&parent) else {
+            self.ignore(child);
+            return;
+        };
+        let fork = Body::Fork { child, name: name.into() };
+        p.held.push(Event { ts_ns: h.ts_ns, tid: forking, src: Source::Agent, body: fork });
+        let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, child, true, Source::Agent)) else {
+            self.ignore(child);
+            return;
+        };
+        let symbols = Symbols::spawn(child, tx.clone(), self.clock, Source::Agent);
+        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()));
+        let started = process_state(child).map(|(t, _)| t);
+        self.procs.insert(child, Proc::new(tx, translator, Some(symbols), started));
     }
 
-    fn totals(&self) -> Totals {
-        let mut t = self.retired;
-        for i in 0..=self.shared.slots {
-            t.add_ring(self.shared.ring(i));
+    /// A process started a program with the agent loaded: the target's
+    /// start; a followed process that executed another program, whose
+    /// heap starts over, traced from its first block, and whose addresses
+    /// hold other code; or a child that started a program of its own,
+    /// followed as a new process.
+    fn image(&mut self, ring: u32, h: &RecordHeader, name: &str) {
+        let (pid, parent) = (h.args[0] as u32, h.args[1] as u32);
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.images += 1;
+            if pid == self.pid && p.images == 1 {
+                return;
+            }
+            // What the previous program wrote comes first.
+            self.drain_rings_of(pid, ring);
+            let Some(p) = self.procs.get_mut(&pid) else { return };
+            p.translator.forget_stacks();
+            p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
+            return;
+        }
+        if self.is_ignored(pid) {
+            return;
+        }
+        self.ignored.remove(&pid);
+        let Some(p) = self.procs.get_mut(&parent) else {
+            self.ignore(pid);
+            return;
+        };
+        p.held.push(Event::new(h.ts_ns, Source::Agent, Body::Fork { child: pid, name: name.into() }));
+        let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, pid, false, Source::Agent)) else {
+            self.ignore(pid);
+            return;
+        };
+        let symbols = Symbols::spawn(pid, tx.clone(), self.clock, Source::Agent);
+        let translator =
+            Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
+        let started = process_state(pid).map(|(t, _)| t);
+        let mut p = Proc::new(tx, translator, Some(symbols), started);
+        p.images = 1;
+        p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
+        self.procs.insert(pid, p);
+    }
+
+    /// Whether `pid` still runs, as the process followed under that pid.
+    fn alive(&self, pid: u32) -> bool {
+        match (process_state(pid), self.procs.get(&pid).and_then(|p| p.started)) {
+            (Some((started, running)), Some(known)) => running && started == known,
+            (Some((_, running)), None) => running,
+            (None, _) => false,
+        }
+    }
+
+    /// Gives back the rings of processes that ended: a process that exits
+    /// runs no thread's destructors, so its threads never give their rings
+    /// back. A followed child that ended, with its rings read, is no longer
+    /// followed: its stream ends once its other collectors stop.
+    fn reap(&mut self) {
+        let mut dead: HashSet<u32> = HashSet::new();
+        for i in 0..self.used() {
+            let r = self.shared.ring(i);
+            let pid = r.pid.load(Ordering::Relaxed);
+            if pid == 0 || pid == self.pid || r.state.load(Ordering::Acquire) == RING_FREE {
+                continue;
+            }
+            if dead.contains(&pid) || !self.alive(pid) {
+                dead.insert(pid);
+                self.drain_ring(i, usize::MAX);
+                self.recycle(i);
+            }
+        }
+        let gone: Vec<u32> =
+            self.procs.keys().copied().filter(|&p| p != self.pid && (dead.contains(&p) || !self.alive(p))).collect();
+        for pid in gone {
+            let p = self.procs.get_mut(&pid).expect("listed");
+            let rest = std::mem::take(&mut p.held);
+            if !rest.is_empty() {
+                let _ = p.tx.send(Message::Events(rest));
+            }
+            self.unfollow(pid);
+        }
+    }
+
+    /// The counters of process `pid`: of its rings, those given back, and
+    /// for the target, the fallback ring's.
+    fn totals(&self, pid: u32) -> Totals {
+        let mut t = self.procs.get(&pid).map(|p| p.retired).unwrap_or_default();
+        for i in 0..self.shared.slots {
+            let r = self.shared.ring(i);
+            if r.pid.load(Ordering::Relaxed) == pid && r.state.load(Ordering::Acquire) != RING_FREE {
+                t.add_ring(r);
+            }
+        }
+        if pid == self.pid {
+            t.add_ring(self.shared.ring(self.shared.slots));
         }
         t
     }
 
-    /// Reports the agent's cost and losses.
-    fn report(&mut self, batch: &mut Vec<Event>) {
-        let t = self.totals();
+    /// Reports what the agent costs each process, and its losses.
+    fn report(&mut self) {
         let now = (self.clock)();
-        batch.push(Event::new(
-            now,
-            Source::Agent,
-            Body::TracerCost { calls: t.calls, sampled: t.sampled, sampled_ns: t.sampled_ns, blocked_ns: t.blocked_ns },
-        ));
-        if t.lost > self.reported_lost {
-            let count = t.lost - self.reported_lost;
-            self.reported_lost = t.lost;
-            batch.push(Event::new(now, Source::Agent, Body::Lost { count }));
-            let _ = self.tx.send(Message::Warning(format!(
-                "the agent dropped {count} allocator calls because a ring was full (--on-full drop)"
-            )));
+        let pids: Vec<u32> = self.procs.keys().copied().collect();
+        for pid in pids {
+            let t = self.totals(pid);
+            let p = self.procs.get_mut(&pid).expect("listed");
+            p.held.push(Event::new(
+                now,
+                Source::Agent,
+                Body::TracerCost {
+                    calls: t.calls,
+                    sampled: t.sampled,
+                    sampled_ns: t.sampled_ns,
+                    blocked_ns: t.blocked_ns,
+                },
+            ));
+            if t.lost > p.reported_lost {
+                let count = t.lost - p.reported_lost;
+                p.reported_lost = t.lost;
+                p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
+                let _ = p.tx.send(Message::Warning(format!(
+                    "the agent dropped {count} allocator calls because a ring was full (--on-full drop)"
+                )));
+            }
         }
+        let target = self.procs.get(&self.pid).expect("the target is always followed");
         if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
             self.warned_absent = true;
             let alive = std::path::Path::new(&format!("/proc/{}", self.pid)).exists();
             if alive && self.shared.header().images.load(Ordering::Relaxed) == 0 {
-                let _ = self.tx.send(Message::Warning(
+                let _ = target.tx.send(Message::Warning(
                     "the preload agent has not started in the program: it may not use the C library's malloc yet, \
                      or ignore LD_PRELOAD (setuid programs do)"
                         .into(),
                 ));
             }
+        }
+        if self.unknown > 0 {
+            let count = std::mem::take(&mut self.unknown);
+            let _ = target.tx.send(Message::Warning(format!(
+                "the agent wrote {count} records of processes mviewer did not know, which were dropped"
+            )));
         }
     }
 }

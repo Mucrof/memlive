@@ -32,7 +32,7 @@ fn every_thread_is_reported_when_it_starts_and_when_it_exits() {
     let pid = held.pid();
     agent.set_target(pid);
     let (tx, rx) = mv_core::pipeline();
-    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns).expect("starting the agent reader");
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut child = held.release().expect("starting the threads program");
     let stdout = child.stdout.take().unwrap();
     let (line_tx, lines) = mpsc::channel::<String>();

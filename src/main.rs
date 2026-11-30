@@ -372,12 +372,13 @@ struct PollArgs {
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
     rewind_limit: Option<u64>,
     /// Follow child processes: each process the program forks or spawns gets a
-    /// session of its own, collected like the program's. Attached as root, a
-    /// child is traced from its fork, and its session starts with its parent's
-    /// memory, heap blocks included; otherwise it is followed from when it is
-    /// first seen. P switches between them. At most 16 are shown; the oldest
-    /// that have ended make room for new ones. With --record, a child's
-    /// recording is named after the program's, with the child's pid.
+    /// session of its own, collected like the program's. A child of a program
+    /// started with `mviewer run`, or of one attached as root, is traced from
+    /// its fork, and its session starts with its parent's memory, heap blocks
+    /// included; otherwise it is followed from when it is first seen. P
+    /// switches between them. At most 16 are shown; the oldest that have ended
+    /// make room for new ones. With --record, a child's recording is named
+    /// after the program's, with the child's pid.
     #[arg(long, short = 'f')]
     follow_forks: bool,
     /// Do not walk the heap when attaching. A walk reads glibc's records of
@@ -596,10 +597,10 @@ fn start_tracer(
         from_start: launch.is_some(),
         ..Default::default()
     };
-    // Children are followed from their fork by the tracer when it traces
-    // their allocations too; the agent, which does it for a launched
-    // program, stops in its children.
-    let streams = family.filter(|_| !agent).map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+    // Children are followed from their fork: by the tracer, and for a
+    // launched program, whose allocations the agent traces, by the agent
+    // too, into the same stream.
+    let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
     match mv_trace::Tracer::start(pid, cfg, tx.clone(), streams) {
         Ok(t) => {
             if let Err(why) = &t.allocator
@@ -989,7 +990,14 @@ impl Collectors {
                         agent.report_mappings();
                     }
                     let what = if agent.reports_mappings() { "agent (malloc, mmap)" } else { "agent (malloc)" };
-                    agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns)?);
+                    // With -f, the agent goes on in the program's children,
+                    // followed from their fork.
+                    if let Some(f) = family {
+                        agent.follow_forks();
+                        f.set_streaming();
+                    }
+                    let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+                    agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {

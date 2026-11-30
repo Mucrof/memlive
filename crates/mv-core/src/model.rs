@@ -281,15 +281,19 @@ impl Model {
     /// that allocated it, and the call that made each mapping. Only the forking
     /// thread goes on in the child, as its main thread, whose id is the child's
     /// pid; the stacks of the parent's other threads stay mapped there, owned
-    /// by no thread, as glibc keeps them. The rest is the child's own and
-    /// starts empty: its event log, its children, its exit, its comparisons
-    /// with /proc and its tracer's cost reports. No event counts as applied
-    /// yet, since a recording of the child numbers its events from here.
+    /// by no thread, as glibc keeps them. The main thread has the forking
+    /// thread's name, or where that thread is unknown, the child's as its fork
+    /// reported it. The rest is the child's own and starts empty: its event
+    /// log, its children, its exit, its comparisons with /proc and its tracer's
+    /// cost reports. No event counts as applied yet, since a recording of the
+    /// child numbers its events from here.
     pub fn inherit(&self, child: u32, forking_tid: u32, ts_ns: u64) -> Model {
         let mut m = self.clone();
         let forking = m.threads.remove(&forking_tid);
         m.threads.clear();
-        let mut main = ThreadInfo::new(child, forking.as_ref().map_or_else(|| "?".into(), |t| t.name.clone()), ts_ns);
+        let reported = self.children.iter().find(|c| c.pid == child).map(|c| c.name.clone());
+        let name = forking.as_ref().map(|t| t.name.clone()).or(reported).unwrap_or_else(|| "?".into());
+        let mut main = ThreadInfo::new(child, name, ts_ns);
         if let Some(t) = forking {
             (main.stack, main.sp, main.sp_lowest) = (t.stack, t.sp, t.sp_lowest);
         }

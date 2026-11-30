@@ -78,7 +78,7 @@ fn every_allocation_is_captured_from_the_first_instruction() {
     let pid = held.pid();
     agent.set_target(pid);
     let (tx, rx) = mv_core::pipeline();
-    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns).expect("starting the agent reader");
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut child = Reap(held.release().expect("starting heap-workers"));
 
     let mut stdin = child.0.stdin.take().unwrap();

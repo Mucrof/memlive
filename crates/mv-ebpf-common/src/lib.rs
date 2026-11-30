@@ -59,6 +59,16 @@ pub mod kind {
     pub const POOL_FREE: u32 = 23;
     /// A program marked a moment: its label follows the (absent) frames.
     pub const MARK: u32 = 24;
+    /// A process forked (preload agent only, when children are followed):
+    /// args are the child's pid, the parent's pid and the thread that
+    /// called fork in the parent; the name follows. It is the child's first
+    /// record, stamped when the parent was about to fork.
+    pub const FORK: u32 = 25;
+    /// A process started a program with the agent loaded (preload agent
+    /// only): args are its pid and its parent's; the name follows. The
+    /// target's first is its start; another means that a followed process
+    /// executed a program, or that a child started one of its own.
+    pub const IMAGE: u32 = 26;
 }
 
 /// Allocation functions, in [`AllocRecord::func`].
@@ -318,8 +328,10 @@ pub mod agent {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"mvagent\0");
     /// Changes whenever the layout below changes: an agent of another
     /// mviewer build stays inactive rather than misreading the memory.
-    /// Version 2 adds the calls that change the address space.
-    pub const VERSION: u32 = 2;
+    /// Version 2 adds the calls that change the address space; version 3
+    /// the process of each ring and record, for children followed from
+    /// their fork.
+    pub const VERSION: u32 = 3;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -333,6 +345,12 @@ pub mod agent {
     /// `brk`, `sbrk`). Set when eBPF does not trace the system calls, which it
     /// does for every caller.
     pub const FLAG_TRACE_MAPPINGS: u32 = 2;
+
+    /// Bit in [`Header::flags`]: the target's child processes are followed. A
+    /// forked child goes on recording, in rings of its own, and a descendant
+    /// that starts a program with the agent records too; otherwise only the
+    /// target records.
+    pub const FLAG_FOLLOW_FORKS: u32 = 4;
 
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
@@ -354,8 +372,8 @@ pub mod agent {
         pub ring_bytes: u32,
         /// Bytes of data in the fallback ring (a power of two).
         pub fallback_bytes: u32,
-        /// Only this process records; others (its children, which inherit
-        /// the environment) leave the agent inactive.
+        /// The launched process. Its descendants, which inherit the
+        /// environment, record only with [`FLAG_FOLLOW_FORKS`].
         pub target_pid: u32,
         pub flags: u32,
         /// Frames captured per allocation (at most [`MAX_FRAMES`]).
@@ -364,15 +382,11 @@ pub mod agent {
         pub sample_every: u32,
 
         // Written by the agent.
-        /// How many program images have started the agent. More than one
-        /// means the process executed a new program (`execve`).
+        /// How many program images have started the agent, in every
+        /// process. A process that executes a new program starts it again,
+        /// and its rings from before are given back (see
+        /// [`super::kind::IMAGE`]).
         pub images: AtomicU32,
-        /// Set by an agent that starts in a new program image: it asks
-        /// mviewer to read and reset every ring, and waits for
-        /// [`Header::reset_done`] to reach the same value.
-        pub reset_request: AtomicU32,
-        /// When the latest image started its agent (CLOCK_MONOTONIC).
-        pub image_start_ns: AtomicU64,
         /// The cost of one clock reading, measured by the agent at start,
         /// to be taken out of its cost measurements.
         pub clock_ns: AtomicU64,
@@ -386,7 +400,6 @@ pub mod agent {
         pub wake: AtomicU32,
 
         // Written by mviewer.
-        pub reset_done: AtomicU32,
         /// When mviewer last looked at the rings. A thread waits for room
         /// only while this is recent, so that the program does not hang if
         /// mviewer is gone.
@@ -411,7 +424,9 @@ pub mod agent {
         pub sampled_ns: AtomicU64,
         /// Time spent waiting for room.
         pub blocked_ns: AtomicU64,
-        pub _writer_pad: u64,
+        /// The process of the owning thread.
+        pub pid: AtomicU32,
+        pub _writer_pad: u32,
         /// Bytes read so far (reader).
         pub tail: AtomicU64,
         pub _reader_pad: [u64; 7],
@@ -446,10 +461,13 @@ pub mod agent {
         /// pointer, the 8 bytes before it (glibc's chunk header) and 0.
         pub args: [u64; 3],
         pub ret: u64,
-        pub nframes: u32,
+        pub nframes: u16,
         /// Bytes of text (a pool's name, a mark's label) after the frames,
         /// padded to a multiple of 8 in the record.
-        pub payload: u32,
+        pub payload: u16,
+        /// The process of the thread that made the call: the threads of
+        /// several processes share the fallback ring.
+        pub pid: u32,
     }
 
     pub const RECORD_HEADER_BYTES: usize = core::mem::size_of::<RecordHeader>();

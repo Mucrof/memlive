@@ -41,7 +41,7 @@ fn a_programs_own_pool_and_marks_are_reported() {
     let pid = held.pid();
     agent.set_target(pid);
     let (tx, rx) = mv_core::pipeline();
-    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns).expect("starting the agent reader");
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut child = Reap(held.release().expect("starting the program"));
     let mut line = String::new();
     BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();

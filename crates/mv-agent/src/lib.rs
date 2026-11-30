@@ -22,8 +22,8 @@
 //!   comes from a signal handler: it goes to the shared fallback ring
 //!   with a lock that is only tried, never waited for, so it cannot
 //!   deadlock;
-//! - after `fork`, the child stops recording: it would otherwise write into
-//!   the parent's rings;
+//! - after `fork`, the child stops recording, or with children followed
+//!   takes rings of its own: it would otherwise write into the parent's;
 //! - stacks are walked through frame pointers, and only inside the thread's
 //!   own stack, whose bounds are known, so a program built without frame
 //!   pointers gets short stacks but never a bad memory access.
@@ -38,8 +38,9 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
-    FLAG_DROP_WHEN_FULL, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE,
-    RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
+    RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION,
+    ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
 
@@ -78,6 +79,7 @@ static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
 static DROP_WHEN_FULL: AtomicU32 = AtomicU32::new(0);
 static TRACE_MAPPINGS: AtomicU32 = AtomicU32::new(0);
+static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
@@ -103,6 +105,8 @@ struct ThreadState {
     stack_top: Cell<usize>,
     /// Calls left until the next cost measurement.
     countdown: Cell<u32>,
+    /// When the thread was about to fork, for the child's first record.
+    fork_ns: Cell<u64>,
 }
 
 thread_local! {
@@ -113,6 +117,7 @@ thread_local! {
             busy: Cell::new(false),
             stack_top: Cell::new(0),
             countdown: Cell::new(1),
+            fork_ns: Cell::new(0),
         }
     };
 }
@@ -210,10 +215,10 @@ unsafe fn setup() -> bool {
         return false;
     }
     let pid = libc::getpid() as u32;
-    if pid != target {
-        // A child of the launched program, which inherited its environment
-        // and descriptors: it is not watched. Close the descriptor, which
-        // is known to be mviewer's memory file.
+    if pid != target && flags & FLAG_FOLLOW_FORKS == 0 {
+        // A descendant of the launched program, which inherited its
+        // environment and descriptors: it is not watched. Close the
+        // descriptor, which is known to be mviewer's memory file.
         libc::close(fd);
         return false;
     }
@@ -233,6 +238,7 @@ unsafe fn setup() -> bool {
     SAMPLE_EVERY.store(sample_every.max(1), Ordering::Relaxed);
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
     TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
+    FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
 
     // The key that says when a thread exits is made first: glibc calls the
@@ -247,7 +253,7 @@ unsafe fn setup() -> bool {
         return false;
     }
     KEY.store(key, Ordering::Relaxed);
-    libc::pthread_atfork(None, None, Some(after_fork_in_child));
+    libc::pthread_atfork(Some(before_fork), None, Some(after_fork_in_child));
 
     // The cost of reading the clock, to take out of cost measurements.
     let t0 = now();
@@ -259,23 +265,50 @@ unsafe fn setup() -> bool {
 
     let h = header();
     h.clock_ns.store(clock, Ordering::Relaxed);
-    h.image_start_ns.store(now(), Ordering::Relaxed);
-    let image = h.images.fetch_add(1, Ordering::AcqRel) + 1;
-    if image > 1 {
-        // The process executed a new program: the rings still hold what
-        // the previous one wrote, and the threads that owned them are gone.
-        // mviewer reads and resets them; wait for that, for up to 2 s.
-        h.reset_request.store(image, Ordering::Release);
-        let mut waited = 0;
-        while h.reset_done.load(Ordering::Acquire) != image {
-            if waited >= 2000 {
-                return false;
-            }
-            sleep_us(1000);
-            waited += 1;
+    h.images.fetch_add(1, Ordering::AcqRel);
+    // If this process recorded before it executed this program, its rings
+    // hold what the previous program wrote, and the threads that owned
+    // them are gone: they go back to mviewer, which frees them once read.
+    for i in 0..slots {
+        let r = ring_header(i);
+        if r.pid.load(Ordering::Relaxed) == pid && r.state.load(Ordering::Acquire) == RING_OWNED {
+            r.state.store(RING_RETIRED, Ordering::Release);
         }
     }
+    // Say that this process starts a program: the target's start, a
+    // followed process that executed another program, or a child that
+    // started one of its own.
+    let _ = THREAD.try_with(|t| {
+        know_thread(t);
+        let ts = now();
+        let parent = libc::getppid() as u64;
+        let mut rec = new_record(kind::IMAGE, 0, [pid as u64, parent, 0]);
+        (rec.h.entry_ns, rec.h.ts_ns) = (ts, ts);
+        with_name(&mut rec, 0);
+        write_now(t, &mut rec);
+    });
     true
+}
+
+/// Puts the calling thread's name after `frames` frames of `rec`, and sets
+/// the record's length.
+unsafe fn with_name(rec: &mut Local, frames: usize) {
+    let mut name = [0u8; 16];
+    libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr());
+    let n = name.iter().position(|&c| c == 0).unwrap_or(16);
+    core::ptr::copy_nonoverlapping(name.as_ptr(), rec.frames.as_mut_ptr().add(frames) as *mut u8, n);
+    rec.h.nframes = frames as u16;
+    rec.h.payload = n as u16;
+    rec.h.len = (RECORD_HEADER_BYTES + frames * 8 + n.next_multiple_of(8)) as u16;
+}
+
+/// Writes a record of the agent's own (a process starting, a thread
+/// exiting) from thread `t`, outside any call of the program.
+unsafe fn write_now(t: &ThreadState, rec: &mut Local) {
+    t.busy.set(true);
+    let call = Call { t, sample_start: 0 };
+    let ts = rec.h.ts_ns;
+    call.finish(rec, ts, ts, 1);
 }
 
 /// Wakes mviewer's reader, which may be sleeping on the `wake` word (a
@@ -293,8 +326,66 @@ fn sleep_us(us: u64) {
     unsafe { libc::nanosleep(&ts, core::ptr::null_mut()) };
 }
 
+/// Before a fork: remembers when, for the child's first record.
+extern "C" fn before_fork() {
+    let _ = THREAD.try_with(|t| t.fork_ns.set(now()));
+}
+
+/// In a forked child, before anything else runs in it. The child has one
+/// thread, the one that called fork, with a copy of that thread's state,
+/// which points at the parent's ring. Without children followed, the child
+/// stops recording. With them, it goes on as a process of its own: the thread
+/// gets a ring of its own on its next call, its id and the top of its stack are
+/// those of the child's main thread, threads that other threads of the parent
+/// were starting do not exist here, and the child's first record says that it
+/// was forked, and when.
 extern "C" fn after_fork_in_child() {
-    STATE.store(OFF, Ordering::Release);
+    if STATE.load(Ordering::Acquire) != ACTIVE || FOLLOW_FORKS.load(Ordering::Relaxed) == 0 {
+        STATE.store(OFF, Ordering::Release);
+        return;
+    }
+    // SAFETY: plain system calls.
+    let pid = unsafe { libc::getpid() } as u32;
+    let parent = PID.swap(pid, Ordering::Relaxed);
+    for slot in &START_USED {
+        slot.store(0, Ordering::Relaxed);
+    }
+    let _ = THREAD.try_with(|t| {
+        let forking_tid = t.tid.get();
+        t.ring.set(NO_RING_YET);
+        t.busy.set(false);
+        t.tid.set(pid);
+        // SAFETY: reads registers and the stack bounds of this thread.
+        t.stack_top.set(unsafe { stack_top_after_fork() });
+        // SAFETY: the agent's own key; the ring it named is the parent's.
+        unsafe { libc::pthread_setspecific(KEY.load(Ordering::Relaxed), core::ptr::null()) };
+        let ts = match t.fork_ns.get() {
+            0 => now(),
+            t => t,
+        };
+        let mut rec = new_record(kind::FORK, 0, [pid as u64, parent as u64, forking_tid as u64]);
+        (rec.h.entry_ns, rec.h.ts_ns) = (ts, ts);
+        // SAFETY: the agent is active and this thread is not inside it.
+        unsafe {
+            with_name(&mut rec, 0);
+            write_now(t, &mut rec);
+        }
+    });
+}
+
+/// The top of the calling thread's stack in a forked child, whose main
+/// thread is whichever thread of the parent called fork: a thread made by
+/// glibc has its descriptor at the top of its stack mapping, the parent's
+/// main thread its stack where the program started.
+unsafe fn stack_top_after_fork() -> usize {
+    let tcb: usize;
+    core::arch::asm!("mov {}, fs:0", out(reg) tcb, options(nostack, preserves_flags, readonly));
+    let sp = stack_pointer();
+    if tcb > sp && tcb - sp < 1 << 30 {
+        return tcb;
+    }
+    let end = __libc_stack_end as usize;
+    if end > sp && end - sp < 1 << 30 { end } else { 0 }
 }
 
 /// Destructor of the exit key, set for the threads started through
@@ -354,6 +445,7 @@ unsafe fn claim(tid: u32) -> u32 {
             && r.state.compare_exchange(RING_FREE, RING_OWNED, Ordering::Acquire, Ordering::Relaxed).is_ok()
         {
             r.tid.store(tid, Ordering::Relaxed);
+            r.pid.store(PID.load(Ordering::Relaxed), Ordering::Relaxed);
             header().slots_used.fetch_max(i + 1, Ordering::Relaxed);
             // Have the ring given back when the thread exits. Keys below 32
             // live inside glibc's thread descriptor: this does not allocate.
@@ -571,6 +663,7 @@ impl Call<'_> {
     unsafe fn finish(self, rec: &mut Local, before: u64, after: u64, clocks: u64) {
         let t = self.t;
         rec.h.tid = t.tid.get();
+        rec.h.pid = PID.load(Ordering::Relaxed);
         let mut ring = t.ring.get();
         if ring == NO_RING_YET {
             ring = claim(rec.h.tid);
@@ -616,6 +709,7 @@ unsafe fn know_thread(t: &ThreadState) {
 #[cold]
 unsafe fn record_nested(mut rec: Local) {
     rec.h.tid = libc::syscall(libc::SYS_gettid) as u32;
+    rec.h.pid = PID.load(Ordering::Relaxed);
     rec.h.nframes = 0;
     rec.h.len = RECORD_HEADER_BYTES as u16;
     write_fallback(&mut rec, false);
@@ -654,7 +748,7 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         rec.h.ret = ret as u64;
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) };
+        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 };
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
         ret
@@ -821,7 +915,7 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         rec.h.entry_ns = ts;
         rec.h.ts_ns = ts;
         let max = (MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize).min(MAX_FRAMES - MAX_TEXT / 8);
-        rec.h.nframes = if stack && max > 0 { walk(fp, t.stack_top.get(), &mut rec.frames, max) } else { 0 };
+        rec.h.nframes = if stack && max > 0 { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 } else { 0 };
         let mut n = 0;
         if !text.is_null() {
             while n < MAX_TEXT && *text.add(n) != 0 {
@@ -830,7 +924,7 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         }
         let at = rec.h.nframes as usize;
         core::ptr::copy_nonoverlapping(text as *const u8, rec.frames.as_mut_ptr().add(at) as *mut u8, n);
-        rec.h.payload = n as u32;
+        rec.h.payload = n as u16;
         rec.h.len = (RECORD_HEADER_BYTES + at * 8 + n.next_multiple_of(8)) as u16;
         call.finish(&mut rec, ts, ts, 1);
     })
@@ -921,12 +1015,8 @@ extern "C" fn started(slot: *mut c_void) -> *mut c_void {
                 know_thread(t);
                 let ts = now();
                 let mut rec = new_record(kind::TASK_NEW, 0, [t.tid.get() as u64, 0, 0]);
-                let mut name = [0u8; 16];
-                libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr());
-                let n = name.iter().position(|&c| c == 0).unwrap_or(16);
-                core::ptr::copy_nonoverlapping(name.as_ptr(), rec.frames.as_mut_ptr() as *mut u8, n);
-                (rec.h.entry_ns, rec.h.ts_ns, rec.h.payload) = (ts, ts, n as u32);
-                rec.h.len = (RECORD_HEADER_BYTES + n.next_multiple_of(8)) as u16;
+                (rec.h.entry_ns, rec.h.ts_ns) = (ts, ts);
+                with_name(&mut rec, 0);
                 call.finish(&mut rec, ts, ts, 1);
             }
         });
@@ -1006,7 +1096,7 @@ unsafe fn mapping_call(fp: usize, k: u32, func_: u8, args: [u64; 3], ret: u64, e
         };
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) };
+        rec.h.nframes = if max == 0 { 0 } else { walk(fp, t.stack_top.get(), &mut rec.frames, max) as u16 };
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, ts, ts, 2);
     });
