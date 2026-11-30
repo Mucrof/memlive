@@ -18,7 +18,10 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   memory is (code, heap, stack, file, shared, anonymous); other color modes
   (`c`) show permissions, objects, page states, recent writes, recent
   accesses, copy-on-write sharing, and for the heap the allocation site,
-  thread, arena, age or size class.
+  thread, arena, age or size class. Each change of the address space
+  (mmap, munmap, mprotect, mremap, madvise, brk) comes with the call stack
+  of the code that made it: the inspector says who made a mapping, and the
+  site mode colors mapped memory by that code too.
 - **Pages**: how much of each cell is in RAM (darker shades of the same
   color, `o`), and how much of it is mapped or, in heaps, held by live
   blocks (bar height, `f`).
@@ -37,7 +40,7 @@ The Help tab (`?`) explains every color and key.
 
 | | Without root | As root (sudo) |
 |---|---|---|
-| Mappings, threads | polled from /proc, 10 times a second | every change traced with eBPF, exactly |
+| Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
 | Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call, shown live) |
 | Heap walk, pointer scans | programs mviewer started | any process |
