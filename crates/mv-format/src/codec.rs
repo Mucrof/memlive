@@ -5,7 +5,10 @@
 //! transformations make the numbers small before that:
 //!
 //! - timestamps are stored as the difference to the previous event of the
-//!   chunk, usually a few microseconds;
+//!   chunk, usually a few microseconds. The difference is signed: events
+//!   are in timestamp order except for the rare one that arrived too late
+//!   to be sorted in (see `mv_core::sequencer`), and that one must keep its
+//!   true time, because the model uses it to decide what it may change;
 //! - residency scans are stored as gaps and lengths in pages instead of
 //!   absolute addresses. A scan of a large process can hold a hundred
 //!   thousand runs, and an absolute 47-bit address costs seven bytes, while
@@ -38,7 +41,10 @@ enum StoredBody {
 
 #[derive(Serialize, Deserialize)]
 struct StoredEvent {
-    dt: u64,
+    /// Nanoseconds since the previous event (negative for a late event).
+    /// postcard stores signed numbers in zigzag form, so small negative
+    /// steps stay as small as positive ones.
+    dt: i64,
     tid: u32,
     src: Source,
     body: StoredBody,
@@ -74,11 +80,8 @@ pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
     let stored: Vec<StoredEvent> = events
         .iter()
         .map(|e| {
-            // Events are in causal order, which is not always strictly
-            // increasing time when sources interleave; a negative step is
-            // clamped to zero rather than wrapping.
-            let dt = e.ts_ns.saturating_sub(prev);
-            prev = prev.max(e.ts_ns);
+            let dt = e.ts_ns.wrapping_sub(prev) as i64;
+            prev = e.ts_ns;
             let body = match &e.body {
                 Body::PageRuns { start, end, runs } => {
                     StoredBody::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
@@ -97,7 +100,7 @@ pub fn decode_events(raw: &[u8], t_first: u64) -> Result<Vec<Event>> {
     Ok(stored
         .into_iter()
         .map(|s| {
-            ts += s.dt;
+            ts = ts.wrapping_add_signed(s.dt);
             let body = match s.body {
                 StoredBody::Plain(b) => b,
                 StoredBody::Runs { start, end, runs } => Body::PageRuns { start, end, runs: unpack_runs(start, &runs) },
@@ -147,7 +150,8 @@ mod tests {
 
     #[test]
     fn timestamps_are_restored_from_deltas() {
-        let evs: Vec<Event> = [100, 150, 150, 400]
+        // 120 arrived late and is stored behind 150, with its own time.
+        let evs: Vec<Event> = [100, 150, 150, 120, 400]
             .iter()
             .map(|&t| Event::new(t, Source::ProcPoll, Body::Mark { label: label("x") }))
             .collect();

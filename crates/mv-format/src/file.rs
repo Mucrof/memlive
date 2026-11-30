@@ -29,7 +29,10 @@ use crate::codec;
 const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MVCK";
 const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
-pub const VERSION: u32 = 1;
+/// Version 2 stores signed timestamp steps and the model of the address space
+/// and its threads. Version 1 files cannot be read: neither their keyframes nor
+/// their events decode with the newer model.
+pub const VERSION: u32 = 2;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
