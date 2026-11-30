@@ -67,6 +67,14 @@ collecting for a viewer to come back; `mviewer view --record FILE` records
 what it shows. `mviewer doctor [PID]` reports what this machine allows and
 what tracing costs on it.
 
+Call stacks are walked through frame pointers. A program built without
+them (plain `gcc -O2`, Rust by default) keeps the frame that names each
+site but loses the ones above it; `--unwind dwarf` on a program mviewer
+starts walks them with the program's unwind tables instead, for under a
+microsecond more per call. As root, programs linked with jemalloc,
+tcmalloc or mimalloc (shared, or linked in as Rust's allocator crates do)
+and static programs are traced too.
+
 ## Recording
 
 Every live session keeps a rewind buffer: `space` pauses, `<` `>` move by a
