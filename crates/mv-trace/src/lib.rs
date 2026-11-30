@@ -225,6 +225,23 @@ fn is_libc(path: &str) -> bool {
 
 /// The C library `pid` uses, as a path that reaches it from our mount
 /// namespace too (through /proc/<pid>/root).
+/// The allocator `pid` calls malloc in: a malloc library it maps, which
+/// takes malloc and free over from the C library (jemalloc, tcmalloc or
+/// mimalloc, linked in or preloaded), else its C library. Programs that
+/// link an allocator in statically (Rust's global allocators) are not
+/// told apart here.
+fn allocator_of(pid: u32) -> Option<String> {
+    let maps = read_text(format!("/proc/{pid}/maps")).ok()?;
+    let library = maps.lines().filter_map(maps_line).find(|l| is_malloc_library(&l.path)).map(|l| l.path);
+    library.map(|path| format!("/proc/{pid}/root{path}")).or_else(|| libc_of(pid))
+}
+
+/// A library whose malloc and free replace the C library's.
+fn is_malloc_library(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or("");
+    ["libjemalloc.so", "libtcmalloc.so", "libtcmalloc_minimal.so", "libmimalloc.so"].iter().any(|l| file.starts_with(l))
+}
+
 fn libc_of(pid: u32) -> Option<String> {
     mapped_libc(pid).map(|(path, _)| format!("/proc/{pid}/root{path}"))
 }
@@ -335,7 +352,7 @@ fn attach_allocator(
     }
     let libc = match object {
         Some(path) => path.to_string(),
-        None => libc_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
+        None => allocator_of(pid).ok_or("the target does not use a shared C library (static binary?)")?,
     };
     if let Some(probes) = inherited {
         attach_inherited(ebpf, pid, &libc, probes)?;
@@ -576,7 +593,7 @@ impl Tracer {
             },
             _ => None,
         };
-        let object = cfg.allocator_object.clone().or_else(|| libc_of(pid));
+        let object = cfg.allocator_object.clone().or_else(|| allocator_of(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
             _ => attach_allocator(&mut ebpf, pid, object.as_deref(), inherited.as_mut()),
@@ -1184,6 +1201,15 @@ mod tests {
     /// The uprobe programs run preemptible: on a private stack, which the
     /// kernel gives programs with 64 bytes of stack or more, a second run
     /// on the same CPU overwrites the first one's (see `bpf_stack`).
+    #[test]
+    fn malloc_libraries_are_told_apart_from_others() {
+        assert!(is_malloc_library("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"));
+        assert!(is_malloc_library("/usr/lib/libtcmalloc_minimal.so.4"));
+        assert!(is_malloc_library("/opt/lib/libmimalloc.so.3.2"));
+        assert!(!is_malloc_library("/usr/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(!is_malloc_library("/usr/lib/libmalloc-helper.so"));
+    }
+
     #[test]
     fn uprobe_programs_stay_off_the_private_stack() {
         if !built_in() {
