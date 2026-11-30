@@ -203,6 +203,10 @@ pub struct WriterConfig {
     /// at the end: the "snapshots" recording level, for programs watched for
     /// hours or days. A replay then moves from one snapshot to the next.
     pub snapshots_every: Option<Duration>,
+    /// For a [`crate::Recorder`]: forward only warnings and the program's
+    /// exit, for a caller that shows no events (`mviewer record`); the
+    /// events are then recorded without a copy for the caller.
+    pub forward_exit_only: bool,
 }
 
 impl Default for WriterConfig {
@@ -215,6 +219,7 @@ impl Default for WriterConfig {
             exclusive: false,
             owner: None,
             snapshots_every: None,
+            forward_exit_only: false,
         }
     }
 }

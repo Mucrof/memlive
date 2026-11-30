@@ -559,7 +559,12 @@ fn record(
     // What the recorder forwards, which the interface would show: read
     // here only to see the program exit.
     let (forward, rx) = mv_core::pipeline();
-    let cfg = WriterConfig { owner: invoking_user(), snapshots_every: snapshots, ..WriterConfig::default() };
+    let cfg = WriterConfig {
+        owner: invoking_user(),
+        snapshots_every: snapshots,
+        forward_exit_only: true,
+        ..WriterConfig::default()
+    };
     let recorder = Recorder::spawn(path, &header, cfg, collected, forward, None, None)
         .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();

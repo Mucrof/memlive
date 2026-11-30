@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::Result;
-use mv_core::{Message, Model};
+use mv_core::{Body, Event, Message, Model};
 
 use crate::file::{Header, SharedIndex, Writer, WriterConfig};
 
@@ -62,6 +62,7 @@ impl Recorder {
         limit: Option<u64>,
         initial: Option<Model>,
     ) -> Result<Recorder> {
+        let exit_only = cfg.forward_exit_only;
         let mut writer = Writer::create(path, header, cfg)?;
         if let Some(model) = initial {
             writer.start_from(model)?;
@@ -71,7 +72,7 @@ impl Recorder {
         let thread_stats = stats.clone();
         let thread = thread::Builder::new()
             .name("mv-recorder".into())
-            .spawn(move || run(writer, input, output, &thread_stats, limit))
+            .spawn(move || run(writer, input, output, &thread_stats, limit, exit_only))
             .expect("spawning the recorder thread");
         Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
     }
@@ -104,6 +105,7 @@ fn run(
     output: SyncSender<Message>,
     stats: &RecordingStats,
     limit: Option<u64>,
+    exit_only: bool,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
     // file has neither its last events nor its index.
@@ -118,14 +120,33 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut result = Ok(());
+        let mut msg = msg;
+        // What the caller gets of the events: all of them, a copy each,
+        // or only the program's exit, the others recorded without a copy.
+        let mut kept = None;
+        if exit_only && let Some(Message::Events(events)) = &mut msg {
+            let exit: Vec<Event> = events.iter().filter(|e| matches!(e.body, Body::Exit(_))).cloned().collect();
+            kept = Some(std::mem::replace(events, exit));
+        }
         if failed.is_none() && !full {
-            if let Some(Message::Events(events)) = &msg {
-                for e in events {
-                    result = writer.push(e.clone());
-                    if result.is_err() {
-                        break;
+            match (&kept, &msg) {
+                (Some(_), _) => {
+                    for e in kept.take().into_iter().flatten() {
+                        result = writer.push(e);
+                        if result.is_err() {
+                            break;
+                        }
                     }
                 }
+                (None, Some(Message::Events(events))) => {
+                    for e in events {
+                        result = writer.push(e.clone());
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
             if result.is_ok() {
                 result = writer.tick();
@@ -170,7 +191,7 @@ fn run(
             let _ = output.send(Message::Warning(format!("recording stopped: {e:#}")));
             failed = Some(e);
         }
-        if let Some(msg) = msg
+        if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty()))
             && !viewer_gone
             && output.send(msg).is_err()
         {
