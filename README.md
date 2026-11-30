@@ -51,7 +51,9 @@ what this machine allows and what tracing costs on it.
 
 Every live session keeps a rewind buffer: `space` pauses, `<` `>` move by a
 second, `,` `.` by an event, `$` returns to the present while recording
-goes on. To keep a session, add `--record FILE` to `attach` or `run`, or
+goes on. `t` shows the timeline full screen (RSS, the live heap and events
+a second, with the marks): `+` `-` zoom around its cursor, Enter shows the
+cursor's moment. To keep a session, add `--record FILE` to `attach` or `run`, or
 record without the interface:
 
 ```
