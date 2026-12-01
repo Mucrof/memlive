@@ -1027,10 +1027,6 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         Some(f) if f.dynamic && !f.privileged => launch::loaded_objects(&path),
         _ => Vec::new(),
     };
-    let other_allocator = match &file {
-        Some(f) if f.dynamic && !f.privileged => mv_trace::other_allocator(&path.to_string_lossy(), &objects),
-        _ => None,
-    };
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
     let agent_blocker: Option<String> = match &file {
@@ -1038,13 +1034,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
         Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
-        Some(_) => other_allocator.as_ref().map(|a| {
-            format!(
-                "the program uses another allocator than the C library's ({a}), which the preload agent cannot \
-                 follow yet (it would replace its malloc with the C library's and miss C++'s operators new and \
-                 delete)"
-            )
-        }),
+        // A malloc library the agent follows; a malloc the program defines
+        // itself is bound before any preloaded library.
+        Some(_) if mv_trace::defines_malloc(&path.to_string_lossy()) => Some(
+            "the program defines malloc itself (an allocator linked into it), which the loader binds before any \
+             preloaded library"
+                .into(),
+        ),
+        Some(_) => None,
     };
     let use_agent = poll.alloc != Alloc::Off
         && match args.alloc_via {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mv_core::{Message, Model};
+use mv_trace::agent::{Agent, AgentConfig};
 use mv_trace::{TraceConfig, Tracer};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -157,12 +158,10 @@ fn command(program: &str) -> Command {
     cmd
 }
 
-/// Without root: the preload agent comes before any allocator, calls the C
-/// library's malloc instead of the program's and misses C++'s operators
-/// new and delete, which these allocators define: mviewer must tell such
-/// programs apart, to trace them with uprobes (as root) or say that their
-/// allocations are not traced. A program on the C library's malloc is not
-/// one of them.
+/// mviewer tells programs on another allocator apart: uprobes go on its
+/// functions, and the preload agent, which follows a malloc library, cannot
+/// come before a malloc the program defines itself (tcmalloc here). A
+/// program on the C library's malloc is not one of them.
 #[test]
 fn programs_on_other_allocators_are_told_apart() {
     for (name, program) in programs() {
@@ -175,6 +174,7 @@ fn programs_on_other_allocators_are_told_apart() {
             _ => "libmimalloc.so.3",
         };
         assert_eq!(other.as_deref(), Some(expected), "{name}");
+        assert_eq!(mv_trace::defines_malloc(program), name == "tcmalloc", "{name}");
     }
     #[cfg(heap_workers)]
     {
@@ -182,6 +182,39 @@ fn programs_on_other_allocators_are_told_apart() {
         let objects = mv_proc::launch::loaded_objects(std::path::Path::new(plain));
         assert!(objects.iter().any(|(name, _)| name.starts_with("libc.so")), "{objects:?}");
         assert_eq!(mv_trace::other_allocator(plain, &objects), None);
+    }
+}
+
+/// Without root, launched: the preload agent calls the program's malloc
+/// library after recording, and stands in for the C++ operators new and
+/// delete it defines, so that every allocation is seen. A malloc linked into
+/// the program (tcmalloc here) is bound before the agent, which mviewer then
+/// does not use.
+#[test]
+fn the_agent_follows_malloc_libraries() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    for (name, program) in programs() {
+        if mv_trace::defines_malloc(program) {
+            continue;
+        }
+        let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+        let mut cmd = command(program);
+        for (k, v) in agent.env() {
+            cmd.env(k, v);
+        }
+        let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking heap-workers");
+        let pid = held.pid();
+        agent.set_target(pid);
+        let (tx, rx) = mv_core::pipeline();
+        let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+        let mut t = Testbed::new(held.release().expect("starting heap-workers"));
+        assert!(t.line().starts_with("early "));
+        phases(name, &mut t, &rx, false, true);
+        drop(t);
+        drop(reader);
     }
 }
 

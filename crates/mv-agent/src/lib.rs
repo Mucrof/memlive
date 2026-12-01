@@ -5,11 +5,11 @@
 //! `mviewer run` starts the program with this library in LD_PRELOAD. The
 //! dynamic loader then resolves the program's calls to malloc, free and
 //! their relatives to the functions below instead of the C library's. Each
-//! one calls the C library's own implementation, which glibc exports under
-//! a second name (`__libc_malloc` and so on), and writes a record of the
-//! call into shared memory that mviewer reads. Calling those names directly,
-//! rather than looking the real functions up with `dlsym`, avoids the usual
-//! bootstrap problem: `dlsym` itself allocates.
+//! one calls the next definition of the same function, which is the C
+//! library's or that of a malloc library the program uses (module `next`), and
+//! writes a record of the call into shared memory that mviewer reads. A malloc
+//! library's C++ operators new and delete, which do not call malloc, are stood
+//! in for too (module `cxx`).
 //!
 //! The rules for code in here, which runs inside every allocation of the
 //! program:
@@ -43,6 +43,9 @@ use mv_ebpf_common::agent::{
     ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
+
+mod cxx;
+mod next;
 
 unsafe extern "C" {
     fn __libc_malloc(size: usize) -> *mut c_void;
@@ -112,6 +115,10 @@ struct ThreadState {
     /// on the reader's cache line, is read again only when that room runs
     /// out. 0 (never more than the true tail) after a ring is claimed.
     tail_seen: Cell<u64>,
+    /// Inside a malloc library's operator new or delete, which the agent
+    /// records itself (module `cxx`): the calls it makes are not the
+    /// program's.
+    in_operator: Cell<bool>,
 }
 
 thread_local! {
@@ -124,6 +131,7 @@ thread_local! {
             countdown: Cell::new(1),
             fork_ns: Cell::new(0),
             tail_seen: Cell::new(0),
+            in_operator: Cell::new(false),
         }
     };
 }
@@ -160,6 +168,7 @@ fn active() -> bool {
 extern "C" fn on_load() {
     // SAFETY: runs once, when the library is loaded.
     unsafe {
+        next::look_up();
         find_real_functions();
         find_unwinder();
     }
@@ -916,6 +925,9 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         return real();
     }
     THREAD.with(|t| {
+        if t.in_operator.get() {
+            return real();
+        }
         let Some(call) = begin(t) else {
             let ret = real();
             let mut rec = new_record(kind::ALLOC, f, args);
@@ -958,13 +970,13 @@ unsafe fn allocation_out(fp: usize, args: [u64; 3], out: *mut *mut c_void, real:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn malloc(size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::MALLOC, [size as u64, 0, 0], || __libc_malloc(size))
+    allocation(fp, func::MALLOC, [size as u64, 0, 0], || next::malloc(size))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::CALLOC, [count as u64, size as u64, 0], || __libc_calloc(count, size))
+    allocation(fp, func::CALLOC, [count as u64, size as u64, 0], || next::calloc(count, size))
 }
 
 /// reallocarray, which glibc implements by calling realloc through the
@@ -972,17 +984,16 @@ pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::REALLOC, [ptr as u64, size as u64, 0], || __libc_realloc(ptr, size))
+    allocation(fp, func::REALLOC, [ptr as u64, size as u64, 0], || next::realloc(ptr, size))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memalign(alignment: usize, size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::MEMALIGN, [alignment as u64, size as u64, 0], || __libc_memalign(alignment, size))
+    allocation(fp, func::MEMALIGN, [alignment as u64, size as u64, 0], || next::memalign(alignment, size))
 }
 
-/// glibc's checks, then its memalign (aligned_alloc is not exported under a
-/// second name).
+/// A call that cannot succeed is not recorded.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
     let fp = frame_pointer();
@@ -990,10 +1001,10 @@ pub unsafe extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_
         *libc::__errno_location() = libc::EINVAL;
         return core::ptr::null_mut();
     }
-    allocation(fp, func::ALIGNED_ALLOC, [alignment as u64, size as u64, 0], || __libc_memalign(alignment, size))
+    allocation(fp, func::ALIGNED_ALLOC, [alignment as u64, size as u64, 0], || next::aligned_alloc(alignment, size))
 }
 
-/// glibc's checks, then its memalign.
+/// A call that cannot succeed is not recorded.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize, size: usize) -> c_int {
     let fp = frame_pointer();
@@ -1001,27 +1012,19 @@ pub unsafe extern "C" fn posix_memalign(out: *mut *mut c_void, alignment: usize,
     if !alignment.is_multiple_of(word) || !(alignment / word).is_power_of_two() {
         return libc::EINVAL;
     }
-    allocation_out(fp, [out as u64, alignment as u64, size as u64], out, || {
-        let p = __libc_memalign(alignment, size);
-        if p.is_null() {
-            libc::ENOMEM
-        } else {
-            *out = p;
-            0
-        }
-    })
+    allocation_out(fp, [out as u64, alignment as u64, size as u64], out, || next::posix_memalign(out, alignment, size))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn valloc(size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::VALLOC, [size as u64, 0, 0], || __libc_valloc(size))
+    allocation(fp, func::VALLOC, [size as u64, 0, 0], || next::valloc(size))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::PVALLOC, [size as u64, 0, 0], || __libc_pvalloc(size))
+    allocation(fp, func::PVALLOC, [size as u64, 0, 0], || next::pvalloc(size))
 }
 
 /// free_sized and free_aligned_sized (glibc 2.43) call free through the
@@ -1029,32 +1032,40 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
     if ptr.is_null() || !active() {
-        return __libc_free(ptr);
+        return next::free(ptr);
     }
     THREAD.with(|t| {
-        // The chunk header before the block holds its size; it must be read
-        // before the block is released.
-        let chunk = *(ptr as *const u64).sub(1);
-        // The free is recorded before the block is released: until then
-        // no other thread can be given its address, so the free is in its
-        // ring before that thread's allocation is in another.
-        let Some(call) = begin(t) else {
-            let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
-            rec.h.entry_ns = now();
-            rec.h.ts_ns = rec.h.entry_ns;
-            record_nested(rec);
-            __libc_free(ptr);
-            return;
-        };
-        know_thread(t);
-        let at = now();
-        let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
-        rec.h.entry_ns = at;
-        rec.h.ts_ns = at;
-        rec.h.len = RECORD_HEADER_BYTES as u16;
-        call.finish(&mut rec, at, at, 1);
-        __libc_free(ptr);
+        if !t.in_operator.get() {
+            // The chunk header before the block holds its size; it must be
+            // read before the block is released, and only the C library's
+            // blocks have one (the word before a malloc library's block
+            // may not even be mapped).
+            let chunk = if next::glibc() { *(ptr as *const u64).sub(1) } else { 0 };
+            record_free(t, ptr, chunk);
+        }
+        next::free(ptr);
     })
+}
+
+/// Records the free of `ptr` (with the C library's chunk header, or 0),
+/// before the block is released: until then no other thread can be given
+/// its address, so the free is in its ring before that thread's allocation
+/// is in another.
+unsafe fn record_free(t: &ThreadState, ptr: *mut c_void, chunk: u64) {
+    let Some(call) = begin(t) else {
+        let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
+        rec.h.entry_ns = now();
+        rec.h.ts_ns = rec.h.entry_ns;
+        record_nested(rec);
+        return;
+    };
+    know_thread(t);
+    let at = now();
+    let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
+    rec.h.entry_ns = at;
+    rec.h.ts_ns = at;
+    rec.h.len = RECORD_HEADER_BYTES as u16;
+    call.finish(&mut rec, at, at, 1);
 }
 
 // ----- the annotation API ---------------------------------------

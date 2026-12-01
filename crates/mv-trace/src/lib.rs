@@ -293,10 +293,9 @@ pub fn defines_malloc(path: &str) -> bool {
 /// The allocator other than the C library's that the program at `path`
 /// will use, if any: a malloc library its loader maps (`objects`, as
 /// `mv_proc::launch::loaded_objects` lists them), or a malloc of its own.
-/// The preload agent comes before either and calls the C library's malloc
-/// instead, and does not see C++'s operators new and delete, which such
-/// allocators define without calling malloc: such a program is traced with
-/// uprobes, which follow its allocator.
+/// Uprobes follow either, on the allocator's own functions and C++
+/// operators; the preload agent follows a malloc library but cannot come before
+/// a malloc of the program's own ([`defines_malloc`]).
 pub fn other_allocator(path: &str, objects: &[(String, std::path::PathBuf)]) -> Option<String> {
     let library = objects.iter().map(|(_, p)| p.to_string_lossy()).find(|p| is_malloc_library(p));
     match library {
