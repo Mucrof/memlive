@@ -7,6 +7,7 @@
 pub mod app;
 pub mod eventfilter;
 pub mod flashes;
+pub mod graphics;
 pub mod heapview;
 pub mod history;
 pub mod legend;
@@ -53,6 +54,11 @@ pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn F
 /// text with Shift held.
 pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
     let mut terminal = ratatui::init();
+    // Whether the terminal shows images (the pixel minimap), asked before
+    // its input is read; a terminal that knows none of the questions may
+    // have printed them.
+    graphics::detect();
+    let _ = terminal.clear();
     let mouse = std::env::var_os("MVIEWER_NO_MOUSE").is_none();
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
@@ -61,6 +67,7 @@ pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()>
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
+    graphics::forget();
     ratatui::restore();
     result
 }

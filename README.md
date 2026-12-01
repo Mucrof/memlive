@@ -25,7 +25,10 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   site mode colors mapped memory by that code too.
 - **Pages**: how much of each cell is in RAM (darker shades of the same
   color, `o`), and how much of it is mapped or, in heaps, held by live
-  blocks (bar height, `f`).
+  blocks (bar height, `f`). A minimap of the whole address space (`M`) is
+  an image where the terminal shows images (kitty's protocol or sixel,
+  asked of the terminal when mviewer starts, tmux's own sixel included)
+  and braille everywhere else; `MVIEWER_GRAPHICS=off` keeps braille.
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
   glibc's heap (glibc 2.30 to 2.43, a program in a container included).

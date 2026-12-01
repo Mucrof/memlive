@@ -397,6 +397,8 @@ pub struct App {
     /// The minimap of the whole address space under the inspector, toggled with
     /// `M`.
     pub minimap: bool,
+    /// The minimap's image, where the terminal shows images.
+    pub minimap_image: crate::graphics::MinimapImage,
     /// The latest search (`/`), which `n` and `N` move through.
     pub search: Option<Search>,
     /// Where a range selection (`v`) started: it reaches from this cell to
@@ -586,6 +588,7 @@ impl App {
             findings: None,
             leaks: None,
             minimap: false,
+            minimap_image: Default::default(),
             search: None,
             selection: None,
             grid_hits: None,
