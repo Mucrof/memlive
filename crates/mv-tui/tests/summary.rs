@@ -6,6 +6,9 @@ use mv_core::{Body, Counters, Event, Message, Perms, Source, Vma, VmaKind};
 use mv_format::{Header, Player, Reader, Writer, WriterConfig};
 use mv_tui::{App, TargetSummary};
 
+/// A thread's running totals: (time, allocations, frees).
+type Points = Vec<(u64, u64, u64)>;
+
 fn target() -> TargetSummary {
     TargetSummary {
         pid: 7,
@@ -75,7 +78,7 @@ fn a_replay_starts_from_the_summary_of_what_was_shown_live() {
         (&l.marks, &l.execs, l.start, l.end, l.next_sample_ns)
     );
     let threads = |t: &mv_tui::history::Timeline| {
-        let mut v: Vec<(u32, Vec<(u64, u64, u64)>)> = t.threads.iter().map(|(&k, s)| (k, s.points.clone())).collect();
+        let mut v: Vec<(u32, Points)> = t.threads.iter().map(|(&k, s)| (k, s.points.clone())).collect();
         v.sort_unstable_by_key(|(k, _)| *k);
         v
     };
