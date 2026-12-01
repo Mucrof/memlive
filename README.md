@@ -72,8 +72,11 @@ them (plain `gcc -O2`, Rust by default) keeps the frame that names each
 site but loses the ones above it; `--unwind dwarf` on a program mviewer
 starts walks them with the program's unwind tables instead, for under a
 microsecond more per call. As root, programs linked with jemalloc,
-tcmalloc or mimalloc (shared, or linked in as Rust's allocator crates do)
-and static programs are traced too.
+tcmalloc or mimalloc (shared, linked into the program, or the C functions
+Rust's allocator crates call), their C++ operators new and delete
+included, and static programs are traced too. Without root such programs
+are not traced: the preload agent would put the C library's malloc in
+place of theirs, and mviewer says so instead.
 
 ## Recording
 
