@@ -28,7 +28,8 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   blocks (bar height, `f`).
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
-  glibc's heap. Sites, threads and arenas get tabs and statistics (bloat,
+  glibc's heap (glibc 2.30 to 2.43, a program in a container included).
+  Sites, threads and arenas get tabs and statistics (bloat,
   fragmentation), and diffs between two moments.
 - **Contents**: a hex view (`x`) with pointer following, who points at a
   block (`p`), and a conservative leak scan (`R`). Contents are never
@@ -100,7 +101,10 @@ clock, as they ran. The snapshots level keeps a model of the program every
 so often instead of every event, for programs watched for hours. The
 filtered level keeps only the heap blocks allocated through a function
 (`--site`), by a thread (`--thread`) or of a size (`--min-alloc`), with
-their frees and everything else the program did. Recordings survive a crash up
+their frees and everything else the program did. A recording ends with a
+summary of its timeline and of what each part touched, so that a replay
+opens at once and the history of an address (`B`) reads only the parts
+that hold it. Recordings survive a crash up
 to their last complete chunk. A pprof export with `--range` gives, per call
 stack, what was allocated in the window and what of it is still live at its
 end; `jsonl` writes the events, one JSON object per line, for scripts.
@@ -150,6 +154,11 @@ cargo test -p mv-testbed --release --no-run
 cd crates/mv-testbed
 sudo ../../target/release/build/mv-testbed/*/out/heap-[0-9a-f]* --test-threads=1   # and drift, walk, access, ...
 ```
+
+Two scripts there run what a single machine cannot: `glibc-matrix.sh`
+walks the heap of the C++ testbed built in containers of other
+distributions (podman), and `kernel-matrix.sh` runs the root tests on other
+kernels in virtual machines (virtme-ng).
 
 `cargo run --release -p mv-core --example apply_bench` and `sequence_bench`
 measure the model and the sequencer.

@@ -137,7 +137,12 @@ fn a_walk_completes_the_heap_of_a_running_program() {
     let summary = heap.last_walk.unwrap();
     assert!(summary.found as usize >= untraced.len());
     assert_eq!((summary.stale, heap.inferred_frees), (0, 0), "the walk found no block tracing thought live");
-    assert!(complete < Duration::from_millis(1500), "attach to complete map took {complete:?}");
+    // The limit, for the machine mviewer is developed on. A virtual machine
+    // (the kernel matrix, crates/mv-testbed/kernel-matrix.sh) starts eBPF
+    // tracing far more slowly, its traps costing a nested exit each, and sets
+    // its own.
+    let limit = std::env::var("MV_WALK_LIMIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
+    assert!(complete < Duration::from_millis(limit), "attach to complete map took {complete:?}");
 
     // The next phase, traced: it frees blocks of the first one, which the
     // walk found, and must find each of them known.
