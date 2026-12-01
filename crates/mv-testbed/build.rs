@@ -73,4 +73,30 @@ fn main() {
         println!("cargo::rustc-env=MV_FORKS={}", out.display());
         println!("cargo::rustc-cfg=forks_program");
     }
+    // heap-workers on other allocators, where the system has them: jemalloc and
+    // mimalloc as shared libraries, whose malloc takes over from the C
+    // library's, and tcmalloc linked into the program, which then defines
+    // malloc itself.
+    let allocators: [(&str, &[&str]); 3] = [
+        ("jemalloc", &["-ljemalloc"]),
+        ("mimalloc", &["-lmimalloc"]),
+        ("tcmalloc", &["-Wl,-Bstatic", "-ltcmalloc_minimal", "-Wl,-Bdynamic"]),
+    ];
+    for (name, flags) in allocators {
+        println!("cargo::rustc-check-cfg=cfg(heap_workers_{name})");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(format!("heap-workers-{name}"));
+        let status = Command::new("g++")
+            .args(["-O2", "-g", "-std=c++17", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
+            .arg("-I../../include")
+            .arg("cpp/heap_workers.cpp")
+            .arg("-o")
+            .arg(&out)
+            .args(flags)
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            println!("cargo::rustc-env=MV_HEAP_WORKERS_{}={}", name.to_uppercase(), out.display());
+            println!("cargo::rustc-cfg=heap_workers_{name}");
+        }
+    }
 }

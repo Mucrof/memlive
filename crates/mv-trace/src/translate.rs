@@ -89,15 +89,18 @@ pub struct Translator {
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
     /// Who the events come from.
     source: Source,
-    /// Per thread, the free it reported last, `(address, chunk header)`,
-    /// while nothing else of that thread came after it. This kernel's
-    /// uprobes report a thread's first free twice when return probes are
-    /// in use in the process: the repeat is the same free with nothing in
-    /// between, and is dropped. Looked up for every allocation and free: a fast
-    /// hash of the thread.
-    last_free: mv_core::heap::FastMap<u32, (u64, u64)>,
+    /// Per thread, the address it freed last, while nothing else of that
+    /// thread came after it: a repeat is the same free reported twice (see
+    /// `translate_with_stack`), and is dropped.
+    /// Looked up for every allocation and free: a fast hash of the thread.
+    last_free: mv_core::heap::FastMap<u32, u64>,
     /// Frees reported twice, whose repeat was dropped.
     pub repeated_frees: u64,
+    /// The allocator probed is glibc's, whose chunk header before each
+    /// block gives the size of a block freed that was allocated before
+    /// tracing. Another allocator keeps no such header: the word there is
+    /// whatever lies before the block, and no size is taken from it.
+    pub glibc_headers: bool,
 }
 
 /// The usable size of a glibc chunk from its header: the chunk size is in
@@ -139,6 +142,7 @@ impl Translator {
             source: Source::Ebpf,
             last_free: Default::default(),
             repeated_frees: 0,
+            glibc_headers: true,
         }
     }
 
@@ -191,6 +195,7 @@ impl Translator {
             source: self.source,
             last_free: Default::default(),
             repeated_frees: 0,
+            glibc_headers: self.glibc_headers,
         }
     }
 
@@ -292,17 +297,19 @@ impl Translator {
     /// the system call that made it (innermost first; empty if unknown).
     pub fn translate_with_stack(&mut self, r: &Record, frames: &[u64], out: &mut Vec<Event>) {
         let a = r.args;
-        // A free of the same block by the same thread, with nothing of
-        // that thread between the two: the probe fired twice for one call.
-        // (Freeing a block twice in a row is a double free, which glibc
-        // stops the program for.)
-        if r.kind == kind::FREE {
-            if self.last_free.insert(r.tid, (a[0], a[1])) == Some((a[0], a[1])) {
-                self.repeated_frees += 1;
-                return;
-            }
-        } else {
-            self.last_free.remove(&r.tid);
+        // A free of the same block by the same thread, with no allocation
+        // of that thread between the two, is one call reported twice: the
+        // kernel fired the probe twice, or one probed free function called
+        // another (mimalloc's sized operator delete calls its free), the first
+        // with the size and the second without, so the first is kept. Other
+        // records of the thread can come between the two (a scheduler's sample
+        // of its stack pointer when it is preempted there); no other thread can
+        // be given the block before the inner free has released it. (Freeing a
+        // block twice in a row is a double free, which allocators stop the
+        // program for.)
+        if r.kind == kind::FREE && self.last_free.insert(r.tid, a[0]) == Some(a[0]) {
+            self.repeated_frees += 1;
+            return;
         }
         let src = self.source;
         let changes_mappings =
@@ -348,7 +355,11 @@ impl Translator {
                 push(r.ts_ns, Body::Map { vma, stack });
             }
             kind::FREE => {
-                let size = if a[2] != 0 { Some(a[2]) } else { glibc_usable_size(a[1]) };
+                let size = match a[2] {
+                    0 if self.glibc_headers => glibc_usable_size(a[1]),
+                    0 => None,
+                    size => Some(size),
+                };
                 push(r.entry_ns, Body::Free { addr: a[0], size });
             }
             kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]), stack }),
@@ -590,10 +601,19 @@ mod tests {
         let mut other = rec_free(0x7000, 0x41);
         other.tid = 12;
         assert_eq!(run(&mut t, other).len(), 1);
-        // Anything of the thread in between makes it a second free.
+        // Something else of the thread in between (a system call, a sample
+        // of its stack pointer) does not make it a second free.
         run(&mut t, rec(kind::MADVISE, 1, 1, [0x9000, 4096, 4, 0, 0, 0], 0));
-        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
-        assert_eq!(t.repeated_frees, 1);
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
+        assert_eq!(t.repeated_frees, 2);
+        // A sized free calling the free that is probed too (mimalloc's
+        // sized operator delete): the first, with its size, is kept.
+        let mut out = Vec::new();
+        t.translate_alloc(&alloc, &mut out);
+        let sized = rec(kind::FREE, 9, 9, [0x7000, 0, 48, 0, 0, 0], 0);
+        assert_eq!(run(&mut t, sized)[0].body, Body::Free { addr: 0x7000, size: Some(48) });
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
+        assert_eq!(t.repeated_frees, 3);
     }
 
     #[test]

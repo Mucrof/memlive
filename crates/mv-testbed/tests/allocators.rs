@@ -1,0 +1,242 @@
+//! The C++ testbed built against other allocators (jemalloc and mimalloc as
+//! shared libraries, tcmalloc linked into the program) matches its own
+//! accounting per site and per thread, traced by the preload agent (launched,
+//! no root) and by uprobes (as root, attached and launched).
+//!
+//! Each needs its allocator's development files, which the build script
+//! looks for; without them the case is skipped. The uprobe tests need
+//! root: run the test binary with sudo (`cargo test -p mv-testbed
+//! --no-run` prints it).
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use common::Pipeline;
+use mv_core::{Message, Model};
+use mv_trace::{TraceConfig, Tracer};
+
+const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
+
+/// The variants of heap-workers built here, by allocator.
+#[allow(clippy::vec_init_then_push, reason = "each is there or not by its cfg")]
+fn programs() -> Vec<(&'static str, &'static str)> {
+    let mut all = Vec::new();
+    #[cfg(heap_workers_jemalloc)]
+    all.push(("jemalloc", env!("MV_HEAP_WORKERS_JEMALLOC")));
+    #[cfg(heap_workers_mimalloc)]
+    all.push(("mimalloc", env!("MV_HEAP_WORKERS_MIMALLOC")));
+    #[cfg(heap_workers_tcmalloc)]
+    all.push(("tcmalloc", env!("MV_HEAP_WORKERS_TCMALLOC")));
+    if all.is_empty() {
+        eprintln!("skipped: no other allocator's development files were found (libjemalloc-dev, ...)");
+    }
+    all
+}
+
+fn site_of(model: &Model, stack: u32) -> Option<&'static str> {
+    let site = model.heap().stack(stack)?.site()?;
+    SITES.iter().copied().find(|s| site.strip_prefix(s).is_some_and(|rest| rest.starts_with(['(', '['])))
+}
+
+/// Live (bytes, blocks).
+type Live = (i64, i64);
+
+/// Live bytes and blocks per site, and per thread over the five sites.
+fn measured(model: &Model) -> (BTreeMap<&'static str, Live>, BTreeMap<u32, Live>) {
+    let (mut sites, mut threads) = (BTreeMap::new(), BTreeMap::new());
+    for (_, al) in model.heap().allocations() {
+        let Some(site) = site_of(model, al.stack) else { continue };
+        let s = sites.entry(site).or_insert((0, 0));
+        (s.0, s.1) = (s.0 + al.size as i64, s.1 + 1);
+        let t = threads.entry(al.tid).or_insert((0, 0));
+        (t.0, t.1) = (t.0 + al.size as i64, t.1 + 1);
+    }
+    (sites, threads)
+}
+
+/// A running testbed: its input, and its output line by line.
+struct Testbed {
+    child: std::process::Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+}
+
+impl Testbed {
+    fn new(mut child: std::process::Child) -> Testbed {
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        Testbed { child, stdin, lines }
+    }
+
+    fn line(&self) -> String {
+        self.lines.recv_timeout(Duration::from_secs(60)).expect("heap-workers stopped talking")
+    }
+}
+
+impl Drop for Testbed {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Runs the testbed's three phases (after its "early" line) and compares,
+/// at each quiet point, the model's live heap per site and per thread
+/// with the program's own accounting. `snapshots` reads /proc ten times a
+/// second, as mviewer does without root; `from_start` checks that nothing
+/// was unknown or lost.
+fn phases(name: &str, t: &mut Testbed, rx: &Receiver<Message>, snapshots: bool, from_start: bool) {
+    let mut p = Pipeline::new();
+    let pid = t.child.id();
+    p.feed(vec![common::snapshot(pid)], false);
+    writeln!(t.stdin, "go").unwrap();
+    let mut last_snapshot = Instant::now();
+    for phase in 1..=3 {
+        let (mut truth_sites, mut truth_threads) = (BTreeMap::new(), BTreeMap::new());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "{name}: phase {phase} never went quiet");
+            p.pump(rx, Duration::from_millis(5));
+            if snapshots && last_snapshot.elapsed() >= Duration::from_millis(100) {
+                last_snapshot = Instant::now();
+                p.feed(vec![common::snapshot(pid)], false);
+            }
+            let Ok(line) = t.lines.try_recv() else { continue };
+            let f: Vec<&str> = line.split_whitespace().collect();
+            match f.as_slice() {
+                ["site", site, bytes, count] => {
+                    let site = SITES.iter().copied().find(|s| s == site).unwrap();
+                    truth_sites.insert(site, (bytes.parse::<i64>().unwrap(), count.parse::<i64>().unwrap()));
+                }
+                ["thread", tid, bytes, count] => {
+                    truth_threads.insert(tid.parse::<u32>().unwrap(), (bytes.parse().unwrap(), count.parse().unwrap()));
+                }
+                ["quiet", n] => {
+                    assert_eq!(n.parse::<i32>().unwrap(), phase);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if snapshots {
+            p.feed(vec![common::snapshot(pid)], false);
+        }
+        p.settle(rx, Duration::from_millis(1000));
+        let heap = p.model.heap();
+        let (sites, threads) = measured(&p.model);
+        eprintln!(
+            "{name}, phase {phase}: {} live blocks traced, {} events, {} frees of unknown blocks",
+            heap.len(),
+            p.events,
+            heap.frees_of_unknown
+        );
+        assert_eq!(p.model.lost_events(), 0, "{name}: calls were lost");
+        if from_start {
+            assert_eq!(heap.frees_of_unknown, 0, "{name}: a free named a block whose allocation was not seen");
+        }
+        assert_eq!(sites, truth_sites, "{name}: per-site live heap (bytes, blocks), phase {phase}");
+        assert_eq!(threads, truth_threads, "{name}: per-thread live heap of the five sites, phase {phase}");
+        writeln!(t.stdin).unwrap();
+    }
+}
+
+fn command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd
+}
+
+/// Without root: the preload agent comes before any allocator, calls the C
+/// library's malloc instead of the program's and misses C++'s operators
+/// new and delete, which these allocators define: mviewer must tell such
+/// programs apart, to trace them with uprobes (as root) or say that their
+/// allocations are not traced. A program on the C library's malloc is not
+/// one of them.
+#[test]
+fn programs_on_other_allocators_are_told_apart() {
+    for (name, program) in programs() {
+        let objects = mv_proc::launch::loaded_objects(std::path::Path::new(program));
+        let other = mv_trace::other_allocator(program, &objects);
+        eprintln!("{name}: {other:?}");
+        let expected = match name {
+            "tcmalloc" => "a malloc of its own",
+            "jemalloc" => "libjemalloc.so.2",
+            _ => "libmimalloc.so.3",
+        };
+        assert_eq!(other.as_deref(), Some(expected), "{name}");
+    }
+    #[cfg(heap_workers)]
+    {
+        let plain = env!("MV_HEAP_WORKERS");
+        let objects = mv_proc::launch::loaded_objects(std::path::Path::new(plain));
+        assert!(objects.iter().any(|(name, _)| name.starts_with("libc.so")), "{objects:?}");
+        assert_eq!(mv_trace::other_allocator(plain, &objects), None);
+    }
+}
+
+/// As root, attached to a running program: the probes go on its malloc
+/// library, or on the malloc it defines.
+#[test]
+fn uprobes_trace_programs_on_other_allocators_when_attached() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    for (name, program) in programs() {
+        let mut t = Testbed::new(command(program).spawn().expect("starting heap-workers"));
+        assert!(t.line().starts_with("early "));
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let tracer = Tracer::start(t.child.id(), TraceConfig::default(), tx, None).expect("starting eBPF tracing");
+        let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!("{name}: probed {probed}");
+        phases(name, &mut t, &rx, false, false);
+        drop(t);
+        drop(tracer);
+    }
+}
+
+/// As root, launched with uprobes (`--alloc-via uprobes`): the files are
+/// probed before the program runs, as mviewer resolves them (its malloc
+/// libraries and C library, and its own file for an allocator linked in),
+/// so that every allocation is seen.
+#[test]
+fn uprobes_trace_programs_on_other_allocators_from_the_start() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    for (name, program) in programs() {
+        let objects = mv_proc::launch::loaded_objects(std::path::Path::new(program));
+        let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+        let mut files: Vec<String> =
+            objects.iter().map(|(_, p)| path(p)).filter(|p| mv_trace::is_malloc_library(p)).collect();
+        files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| path(p)));
+        let held = mv_proc::launch::spawn_held(command(program), Vec::new()).expect("forking heap-workers");
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let cfg = TraceConfig {
+            allocator_objects: files,
+            program: Some(program.to_string()),
+            from_start: true,
+            ..TraceConfig::default()
+        };
+        let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+        let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
+        eprintln!("{name}: probed {probed}");
+        let mut t = Testbed::new(held.release().expect("starting heap-workers"));
+        assert!(t.line().starts_with("early "));
+        phases(name, &mut t, &rx, false, true);
+        drop(t);
+        drop(tracer);
+    }
+}

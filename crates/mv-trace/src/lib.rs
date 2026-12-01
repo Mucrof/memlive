@@ -126,6 +126,35 @@ const ALLOC_FUNCTIONS: &[(&str, &str)] = &[
 const FREE_FUNCTIONS: &[(&str, &str)] =
     &[("free", "free_entry"), ("free_sized", "free_sized_entry"), ("free_aligned_sized", "free_aligned_sized_entry")];
 
+/// C++'s operators new and delete, as malloc libraries define them
+/// (jemalloc, tcmalloc and mimalloc all do): those call their allocator
+/// directly, not malloc, so they are probed apart, each with the program
+/// that reads its arguments (the size first; the block first, then its
+/// size if given) and whether its return is probed. The C++ library's own
+/// operators call malloc, which is probed already.
+const CXX_OPERATORS: &[Probe] = &[
+    ("_Znwm", "malloc_enter", true),
+    ("_Znam", "malloc_enter", true),
+    ("_ZnwmRKSt9nothrow_t", "malloc_enter", true),
+    ("_ZnamRKSt9nothrow_t", "malloc_enter", true),
+    ("_ZnwmSt11align_val_t", "malloc_enter", true),
+    ("_ZnamSt11align_val_t", "malloc_enter", true),
+    ("_ZnwmSt11align_val_tRKSt9nothrow_t", "malloc_enter", true),
+    ("_ZnamSt11align_val_tRKSt9nothrow_t", "malloc_enter", true),
+    ("_ZdlPv", "free_entry", false),
+    ("_ZdaPv", "free_entry", false),
+    ("_ZdlPvRKSt9nothrow_t", "free_entry", false),
+    ("_ZdaPvRKSt9nothrow_t", "free_entry", false),
+    ("_ZdlPvSt11align_val_t", "free_entry", false),
+    ("_ZdaPvSt11align_val_t", "free_entry", false),
+    ("_ZdlPvSt11align_val_tRKSt9nothrow_t", "free_entry", false),
+    ("_ZdaPvSt11align_val_tRKSt9nothrow_t", "free_entry", false),
+    ("_ZdlPvm", "free_sized_entry", false),
+    ("_ZdaPvm", "free_sized_entry", false),
+    ("_ZdlPvmSt11align_val_t", "free_sized_entry", false),
+    ("_ZdaPvmSt11align_val_t", "free_sized_entry", false),
+];
+
 #[derive(Clone, Debug)]
 pub struct TraceConfig {
     /// Size of the ring buffer between kernel and user side, in bytes (a
@@ -140,10 +169,15 @@ pub struct TraceConfig {
     pub min_alloc: u64,
     /// Most live blocks state mode can hold.
     pub live_capacity: u32,
-    /// The file whose allocator is probed: by default the C library the
-    /// target has mapped. A launched program is probed before it runs, so
-    /// its executable is named here when it is statically linked.
-    pub allocator_object: Option<String>,
+    /// The files whose allocator is probed: by default the malloc
+    /// libraries and the C library the target has mapped. A launched
+    /// program is probed before it runs, so the libraries it will map are
+    /// named here, or its executable when it is statically linked.
+    pub allocator_objects: Vec<String>,
+    /// The program's executable, where the allocators linked into it are
+    /// probed: by default `/proc/PID/exe`, which a launched program does
+    /// not show until it has executed (it is still a copy of mviewer).
+    pub program: Option<String>,
     /// The target has not started yet (it is launched): tracing covers it
     /// from its first instruction.
     pub from_start: bool,
@@ -158,7 +192,8 @@ impl Default for TraceConfig {
             alloc: AllocMode::Events,
             min_alloc: 0,
             live_capacity: 1 << 20,
-            allocator_object: None,
+            allocator_objects: Vec::new(),
+            program: None,
             from_start: false,
         }
     }
@@ -223,19 +258,55 @@ fn is_libc(path: &str) -> bool {
     file.starts_with("libc.so") || file.starts_with("libc-")
 }
 
-/// The allocator `pid` calls malloc in: a malloc library it maps, which
-/// takes malloc and free over from the C library (jemalloc, tcmalloc or
-/// mimalloc, linked in or preloaded), else its C library. Programs that
-/// link an allocator in statically (Rust's global allocators) are not
-/// told apart here.
-fn allocator_of(pid: u32) -> Option<String> {
-    let maps = read_text(format!("/proc/{pid}/maps")).ok()?;
-    let library = maps.lines().filter_map(maps_line).find(|l| is_malloc_library(&l.path)).map(|l| l.path);
-    library.map(|path| format!("/proc/{pid}/root{path}")).or_else(|| libc_of(pid))
+/// The files `pid` may call malloc in, as paths that reach them from our
+/// mount namespace: the malloc libraries it maps (jemalloc, tcmalloc,
+/// mimalloc, linked in or preloaded), whose malloc and free take over
+/// from the C library's, then its C library, whose own run when a malloc
+/// library is mapped without taking over (opened by a plugin). A program
+/// without a shared C library has its malloc in itself. Allocators linked
+/// into the program are probed apart (see [`attach_allocator`]).
+fn allocator_files(pid: u32) -> Vec<String> {
+    let Ok(maps) = read_text(format!("/proc/{pid}/maps")) else { return Vec::new() };
+    let mut files: Vec<String> = Vec::new();
+    for l in maps.lines().filter_map(maps_line).filter(|l| is_malloc_library(&l.path)) {
+        let file = format!("/proc/{pid}/root{}", l.path);
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files.extend(libc_of(pid));
+    if files.is_empty() {
+        files.push(format!("/proc/{pid}/exe"));
+    }
+    files
+}
+
+/// Whether the program file at `path` defines malloc itself: an allocator
+/// linked into it that replaces the C library's (a static tcmalloc), or a
+/// static program's C library. The dynamic loader then binds every call of
+/// malloc, the C library's own included, to the program's, before any
+/// preloaded library: the preload agent never sees them.
+pub fn defines_malloc(path: &str) -> bool {
+    inherit::offsets(path, &["malloc"]).is_ok_and(|found| found[0].is_some())
+}
+
+/// The allocator other than the C library's that the program at `path`
+/// will use, if any: a malloc library its loader maps (`objects`, as
+/// `mv_proc::launch::loaded_objects` lists them), or a malloc of its own.
+/// The preload agent comes before either and calls the C library's malloc
+/// instead, and does not see C++'s operators new and delete, which such
+/// allocators define without calling malloc: such a program is traced with
+/// uprobes, which follow its allocator.
+pub fn other_allocator(path: &str, objects: &[(String, std::path::PathBuf)]) -> Option<String> {
+    let library = objects.iter().map(|(_, p)| p.to_string_lossy()).find(|p| is_malloc_library(p));
+    match library {
+        Some(p) => Some(p.rsplit('/').next().unwrap_or(&p).to_string()),
+        None => defines_malloc(path).then(|| "a malloc of its own".to_string()),
+    }
 }
 
 /// A library whose malloc and free replace the C library's.
-fn is_malloc_library(path: &str) -> bool {
+pub fn is_malloc_library(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
     ["libjemalloc.so", "libtcmalloc.so", "libtcmalloc_minimal.so", "libmimalloc.so"].iter().any(|l| file.starts_with(l))
 }
@@ -334,14 +405,21 @@ fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
     attached
 }
 
-/// Puts the allocation probes on the C library of `pid` (or on `object`).
-/// With `inherited`, through probes that the threads and processes it
-/// creates inherit (see [`inherit`]), so that its child processes are
-/// traced too.
+/// Puts the allocation probes on `files`, the malloc libraries and C
+/// library of `pid` (see [`allocator_files`]), each for the functions of
+/// the malloc family it has, and with `program` (its executable) on the
+/// allocators linked into it: its own malloc if it defines one (a static
+/// tcmalloc), and those of [`STATIC_ALLOCATORS`]. With `inherited`, through
+/// probes that the threads and processes it creates inherit (see
+/// [`inherit`]), so that its child processes are traced too. Fails unless
+/// one of `files` has malloc and free; what the program links in is
+/// probed where it can be, and its probes that fail are left out. Returns
+/// what was probed, to show.
 fn attach_allocator(
     ebpf: &mut Ebpf,
     pid: u32,
-    object: Option<&str>,
+    files: &[String],
+    program: Option<&str>,
     inherited: Option<&mut InheritedProbes>,
 ) -> Result<String, String> {
     // A uprobe program on a private stack can crash the kernel (see
@@ -350,65 +428,197 @@ fn attach_allocator(
     if let Some(why) = bpf_stack::private_stack_risk(OBJECT) {
         return Err(why);
     }
-    let libc = match object {
-        Some(path) => path.to_string(),
-        // A program without a shared C library has its malloc in itself.
-        None => allocator_of(pid).unwrap_or_else(|| format!("/proc/{pid}/exe")),
+    let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
+    let mut sink = match inherited {
+        Some(probes) => Sink::Inherited(probes, tids),
+        None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?)),
     };
-    if let Some(probes) = inherited {
-        attach_inherited(ebpf, pid, &libc, probes)?;
-        return Ok(libc.split("/root").nth(1).unwrap_or(&libc).to_string());
-    }
-    let scope = UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?);
-    let mut attach = |prog: &str, symbol: &str| -> Result<(), String> {
-        let p: &mut UProbe = ebpf
-            .program_mut(prog)
-            .ok_or_else(|| format!("{prog} missing from the object"))?
-            .try_into()
-            .map_err(|e| format!("{e}"))?;
-        if p.fd().is_err() {
-            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+    let mut probed = Vec::new();
+    let mut first_error = None;
+    for file in files {
+        match probe_family(ebpf, &mut sink, file, is_malloc_library(file)) {
+            Ok(()) => probed.push(shown_path(file)),
+            Err(e) => drop(first_error.get_or_insert(e)),
         }
-        p.attach([symbol], &libc, scope).map(|_| ()).map_err(|e| format!("{symbol}: {e}"))
+    }
+    if probed.is_empty() {
+        return Err(first_error.unwrap_or_else(|| "no allocator to probe".to_string()));
+    }
+    let mut shown = probed.join(" and ");
+    if let Some(program) = program {
+        // A static program's malloc is among `files` already.
+        let own = !files.iter().any(|f| f == program);
+        shown.push_str(&probe_program(ebpf, &mut sink, program, own));
+    }
+    sink.finish(pid)?;
+    Ok(shown)
+}
+
+/// Puts probes on the allocators linked into `program`: its own malloc if
+/// it defines one (a static tcmalloc) and `own_malloc` (it is not probed
+/// already as a static program's allocator), and those of
+/// [`STATIC_ALLOCATORS`]. Returns what to add to what is shown.
+fn probe_program(ebpf: &mut Ebpf, sink: &mut Sink, program: &str, own_malloc: bool) -> String {
+    let mut shown = String::new();
+    // A dynamic program only imports malloc: nothing is put then.
+    if own_malloc && probe_family(ebpf, sink, program, true).is_ok() {
+        shown.push_str(" and the program's own malloc");
+    }
+    for (name, set) in STATIC_ALLOCATORS {
+        let symbols: Vec<&str> = set.iter().map(|p| p.0).collect();
+        let at = sink.locate(program, &symbols);
+        let mut n = 0;
+        for (&(symbol, prog, ret), at) in set.iter().zip(at) {
+            let Some(at) = at else { continue };
+            // An entry without its return would report nothing: both or
+            // neither (the entry alone records no event).
+            if sink.put(ebpf, program, prog, symbol, at, false).is_ok()
+                && (!ret || sink.put(ebpf, program, "alloc_return", symbol, at, true).is_ok())
+            {
+                n += 1;
+            }
+        }
+        if n > 0 {
+            shown.push_str(&format!(" and {name} in the program ({n} functions)"));
+        }
+    }
+    shown
+}
+
+/// [`probe_program`] for `pid`'s program once it has executed, with
+/// probes as [`attach_allocator`] puts them.
+fn attach_program(
+    ebpf: &mut Ebpf,
+    pid: u32,
+    own_malloc: bool,
+    inherited: Option<&mut InheritedProbes>,
+) -> Result<String, String> {
+    let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
+    let mut sink = match inherited {
+        Some(probes) => Sink::Inherited(probes, tids),
+        None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?)),
     };
-    for &(symbol, prog) in ALLOC_FUNCTIONS {
+    let shown = probe_program(ebpf, &mut sink, &format!("/proc/{pid}/exe"), own_malloc);
+    sink.finish(pid)?;
+    Ok(shown)
+}
+
+/// A file's path as shown: as the process names it.
+fn shown_path(file: &str) -> String {
+    match file.split_once("/root") {
+        Some((_, path)) => path.to_string(),
+        None if file.ends_with("/exe") => "the program".to_string(),
+        None => file.to_string(),
+    }
+}
+
+/// Where allocation probes go: uprobes on one process, or tracefs events
+/// that its threads pass on to what they create (-f, [`inherit`]).
+enum Sink<'a> {
+    One(UProbeScope),
+    /// With the threads listed when the probes started.
+    Inherited(&'a mut InheritedProbes, Vec<u32>),
+}
+
+impl Sink<'_> {
+    /// Where `symbols` are in `file`, as file offsets, which only defined
+    /// symbols have: tracefs events need them, and functions that share
+    /// one (aliases: mimalloc's free is also its operator delete[]) are
+    /// probed once. Uprobes on one process find their symbols by name, so
+    /// one not found here is still tried there (`Some(0)`, unknown).
+    fn locate(&self, file: &str, symbols: &[&str]) -> Vec<Option<u64>> {
+        let found = inherit::offsets(file, symbols).unwrap_or_else(|_| vec![None; symbols.len()]);
+        match self {
+            Sink::One(_) => found.into_iter().map(|o| Some(o.unwrap_or(0))).collect(),
+            Sink::Inherited(..) => found,
+        }
+    }
+
+    /// Puts the program `prog` on `symbol` of `file` (at offset `at` for
+    /// tracefs events), on its return if `ret`.
+    fn put(&mut self, ebpf: &mut Ebpf, file: &str, prog: &str, symbol: &str, at: u64, ret: bool) -> Result<(), String> {
+        match self {
+            Sink::One(scope) => attach_at(ebpf, prog, symbol, file, *scope),
+            Sink::Inherited(probes, tids) => {
+                let p: &mut UProbe = ebpf
+                    .program_mut(prog)
+                    .ok_or_else(|| format!("{prog} missing from the object"))?
+                    .try_into()
+                    .map_err(|e| format!("{e}"))?;
+                if p.fd().is_err() {
+                    p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+                }
+                let fd = p.fd().map_err(|e| format!("{e}"))?;
+                probes.attach(fd.as_fd(), file, at, ret, tids).map_err(|e| format!("{e:#}"))
+            }
+        }
+    }
+
+    /// Threads made while tracefs events were opened one by one have only
+    /// some of them: opens them all for those, until no new thread turns up.
+    fn finish(&mut self, pid: u32) -> Result<(), String> {
+        if let Sink::Inherited(probes, _) = self {
+            for _ in 0..16 {
+                if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Puts the probes of the malloc family on `file`: each function of
+/// [`ALLOC_FUNCTIONS`] (with its return) and [`FREE_FUNCTIONS`] it has,
+/// and with `cxx` (another allocator than the C library) each of C++'s
+/// operators ([`CXX_OPERATORS`]). Fails, having put nothing, if it has no
+/// malloc, and if it has no free.
+fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Result<(), String> {
+    let symbols: Vec<&str> = ALLOC_FUNCTIONS.iter().chain(FREE_FUNCTIONS).map(|&(s, _)| s).collect();
+    let at = sink.locate(file, &symbols);
+    // Offsets probed already: an alias is probed once.
+    let mut probed = std::collections::HashSet::new();
+    let mut first = |at: u64| at == 0 || probed.insert(at);
+    for (&(symbol, prog), &at) in ALLOC_FUNCTIONS.iter().zip(&at) {
         // reallocarray, aligned_alloc and the rest exist in every glibc of
         // the last ten years, but other C libraries may lack some.
-        if attach(prog, symbol).is_ok() {
-            attach("alloc_return", symbol)?;
-        } else if symbol == "malloc" {
-            return Err(format!("cannot probe malloc in {libc}"));
+        match at {
+            Some(at) if !first(at) => {}
+            Some(at) if sink.put(ebpf, file, prog, symbol, at, false).is_ok() => {
+                sink.put(ebpf, file, "alloc_return", symbol, at, true)?
+            }
+            _ if symbol == "malloc" => return Err(format!("cannot probe malloc in {}", shown_path(file))),
+            _ => {}
         }
     }
+    // free_sized and free_aligned_sized are new in glibc 2.43.
     let mut frees = 0;
-    for &(symbol, prog) in FREE_FUNCTIONS {
-        // free_sized and free_aligned_sized are new in glibc 2.43.
-        if attach(prog, symbol).is_ok() {
+    for (&(symbol, prog), &at) in FREE_FUNCTIONS.iter().zip(&at[ALLOC_FUNCTIONS.len()..]) {
+        if let Some(at) = at
+            && first(at)
+            && sink.put(ebpf, file, prog, symbol, at, false).is_ok()
+        {
             frees += 1;
         }
     }
     if frees == 0 {
-        return Err(format!("cannot probe free in {libc}"));
+        return Err(format!("cannot probe free in {}", shown_path(file)));
     }
-    let mut shown = libc.split("/root").nth(1).unwrap_or(&libc).to_string();
-    // An allocator linked into the program itself, which it calls instead
-    // of malloc (Rust's mimalloc and jemalloc crates).
-    let exe = format!("/proc/{pid}/exe");
-    for (name, set) in STATIC_ALLOCATORS {
-        let mut probed = 0;
-        for &(symbol, prog, ret) in *set {
-            if attach_at(ebpf, prog, symbol, &exe, scope).is_ok() {
-                probed += 1;
-                if ret {
-                    attach_at(ebpf, "alloc_return", symbol, &exe, scope)?;
-                }
+    if cxx {
+        let symbols: Vec<&str> = CXX_OPERATORS.iter().map(|p| p.0).collect();
+        for (&(symbol, prog, ret), at) in CXX_OPERATORS.iter().zip(sink.locate(file, &symbols)) {
+            // Both the entry and the return, or neither: the entry alone
+            // records nothing.
+            if let Some(at) = at
+                && first(at)
+                && sink.put(ebpf, file, prog, symbol, at, false).is_ok()
+                && ret
+            {
+                sink.put(ebpf, file, "alloc_return", symbol, at, true)?;
             }
         }
-        if probed > 0 {
-            shown = format!("{shown} and {name} in the program ({probed} functions)");
-        }
     }
-    Ok(shown)
+    Ok(())
 }
 
 /// Puts the uprobe program `prog` on `symbol` of the file at `path`.
@@ -464,64 +674,6 @@ const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
         ],
     ),
 ];
-
-/// [`attach_allocator`] through tracefs, for probes the target's threads
-/// pass on to what they create.
-fn attach_inherited(ebpf: &mut Ebpf, pid: u32, libc: &str, probes: &mut InheritedProbes) -> Result<(), String> {
-    let symbols: Vec<&str> = ALLOC_FUNCTIONS.iter().chain(FREE_FUNCTIONS).map(|&(s, _)| s).collect();
-    let offsets = inherit::offsets(libc, &symbols).map_err(|e| format!("{e:#}"))?;
-    let at = |s: &str| symbols.iter().position(|x| *x == s).and_then(|i| offsets[i]);
-    let tids = inherit::threads(pid);
-    let mut put_in = |path: &str, prog: &str, offset: u64, ret: bool| -> Result<(), String> {
-        let p: &mut UProbe = ebpf
-            .program_mut(prog)
-            .ok_or_else(|| format!("{prog} missing from the object"))?
-            .try_into()
-            .map_err(|e| format!("{e}"))?;
-        if p.fd().is_err() {
-            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
-        }
-        let fd = p.fd().map_err(|e| format!("{e}"))?;
-        probes.attach(fd.as_fd(), path, offset, ret, &tids).map_err(|e| format!("{e:#}"))
-    };
-    let mut put = |prog: &str, offset: u64, ret: bool| put_in(libc, prog, offset, ret);
-    for &(symbol, prog) in ALLOC_FUNCTIONS {
-        match at(symbol) {
-            Some(offset) if put(prog, offset, false).is_ok() => put("alloc_return", offset, true)?,
-            _ if symbol == "malloc" => return Err(format!("cannot probe malloc in {libc}")),
-            _ => {}
-        }
-    }
-    let frees =
-        FREE_FUNCTIONS.iter().filter(|&&(symbol, prog)| at(symbol).is_some_and(|o| put(prog, o, false).is_ok()));
-    if frees.count() == 0 {
-        return Err(format!("cannot probe free in {libc}"));
-    }
-    drop(put);
-    // An allocator linked into the program (see STATIC_ALLOCATORS). Its
-    // children that run other programs are not probed there.
-    let exe = format!("/proc/{pid}/exe");
-    for (_, set) in STATIC_ALLOCATORS {
-        let names: Vec<&str> = set.iter().map(|p| p.0).collect();
-        let Ok(found) = inherit::offsets(&exe, &names) else { continue };
-        for (&(_, prog, ret), offset) in set.iter().zip(found) {
-            if let Some(offset) = offset
-                && put_in(&exe, prog, offset, false).is_ok()
-                && ret
-            {
-                put_in(&exe, "alloc_return", offset, true)?;
-            }
-        }
-    }
-    // Threads made while the events were opened one by one have only some
-    // of them: open them all for those, until no new thread turns up.
-    for _ in 0..16 {
-        if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
-            break;
-        }
-    }
-    Ok(())
-}
 
 /// The tracepoint layouts this kernel uses.
 fn layout() -> Config {
@@ -683,13 +835,21 @@ impl Tracer {
             },
             _ => None,
         };
-        let object = cfg.allocator_object.clone().or_else(|| allocator_of(pid));
+        let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
+        let program = cfg.program.clone().unwrap_or_else(|| format!("/proc/{pid}/exe"));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
-            _ => attach_allocator(&mut ebpf, pid, object.as_deref(), inherited.as_mut()),
+            _ => attach_allocator(&mut ebpf, pid, &files, Some(&program), inherited.as_mut()),
         };
-        let probed =
-            allocator.as_ref().ok().and(object).and_then(|path| Some(Probed { file: FileId::of(&path)?, path }));
+        // The C library probed, to compare with the one the program maps,
+        // or the static executable; and every file probed.
+        let probed_files: Vec<FileId> =
+            if allocator.is_ok() { files.iter().filter_map(|f| FileId::of(f)).collect() } else { Vec::new() };
+        let probed = allocator
+            .as_ref()
+            .ok()
+            .and_then(|_| files.iter().find(|f| is_libc(f)).or(files.last()))
+            .and_then(|path| Some(Probed { file: FileId::of(path)?, path: path.clone() }));
         // A launched program has not mapped its C library yet: whether it
         // maps the one probed is checked once it has.
         let verify_until =
@@ -726,7 +886,12 @@ impl Tracer {
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
         let symbols = Symbols::spawn(pid, tx.clone(), mv_core_clock, Source::Ebpf);
-        let translator = Translator::new(current_brk(pid), resolve_fd).with_symbolizer(symbols.sender());
+        let mut translator = Translator::new(current_brk(pid), resolve_fd).with_symbolizer(symbols.sender());
+        // Sizes of blocks freed come from glibc's chunk headers, which
+        // another allocator does not keep: a malloc library, or a malloc
+        // the program defines (a static program's is its C library's).
+        translator.glibc_headers =
+            !files.iter().any(|f| is_malloc_library(f)) && (files.contains(&program) || !defines_malloc(&program));
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
             let body = Body::HeapTraced { from_start: cfg.from_start };
@@ -763,6 +928,8 @@ impl Tracer {
             own_pid: std::process::id(),
             pid,
             probed,
+            probed_files,
+            program_probed: true,
             verify_until,
             launch_exec,
         };
@@ -985,6 +1152,13 @@ struct Reader {
     pid: u32,
     /// The file whose allocator is probed, if allocations are traced.
     probed: Option<Probed>,
+    /// Every file probed for the malloc family: a malloc library mapped
+    /// later (opened by the program, or missed when a launch was resolved)
+    /// is probed when it shows up.
+    probed_files: Vec<FileId>,
+    /// The allocators linked into the current program are probed: not yet
+    /// after it executed another.
+    program_probed: bool,
     /// Until when the C library the program maps is to be compared with
     /// the one probed (after a launch, and after an exec).
     verify_until: Option<Instant>,
@@ -1159,6 +1333,7 @@ impl Reader {
         }
         self.target().batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
         self.verify_until = Some(Instant::now() + VERIFY_FOR);
+        self.program_probed = false;
         // State mode: the old program's blocks are gone with its memory.
         if let Some(live) = &mut self.live {
             let keys: Vec<u64> = live.keys().filter_map(Result::ok).collect();
@@ -1169,34 +1344,53 @@ impl Reader {
         }
     }
 
-    /// Compares the C library the program maps with the one whose
-    /// allocator is probed, until `until`. Probes on another file would never
-    /// fire, and allocations would go untraced without a word: where the
-    /// program maps another C library, or none (a statically linked program it
-    /// executed), the probes are attached there too, and the user is told what
-    /// was missed.
+    /// Compares the allocators the program maps with those probed, until
+    /// `until`. Probes on another file would never fire, and allocations would
+    /// go untraced without a word: where the program maps another C library, or
+    /// none (a statically linked program it executed), or a malloc library no
+    /// probe is on, the probes are attached there too, and the user is told
+    /// what was missed. Then the allocators linked into a program it executed
+    /// are probed, which its file shows only once it has executed.
     fn verify_allocator(&mut self, until: Instant) {
         let Some(probed) = self.probed.clone() else {
             self.verify_until = None;
             return;
         };
+        self.probe_new_malloc_libraries();
         let target = match mapped_libc(self.pid) {
-            Some((_, file)) if file == probed.file => {
-                self.verify_until = None;
-                return;
-            }
-            Some((path, _)) => format!("/proc/{}/root{path}", self.pid),
+            Some((_, file)) if file == probed.file => None,
+            Some((path, _)) => Some(format!("/proc/{}/root{path}", self.pid)),
             // Not mapped yet; at the end, a program without one.
             None if Instant::now() < until => return,
-            None => format!("/proc/{}/exe", self.pid),
+            None => Some(format!("/proc/{}/exe", self.pid)),
         };
         self.verify_until = None;
+        if let Some(target) = target {
+            self.move_allocator(&probed, target);
+        }
+        if !self.program_probed {
+            self.program_probed = true;
+            // A static program's malloc is probed already as its allocator.
+            let own = FileId::of(&format!("/proc/{}/exe", self.pid)).is_none_or(|f| !self.probed_files.contains(&f));
+            let _ = attach_program(&mut self.ebpf, self.pid, own, self.inherited.as_mut());
+        }
+    }
+
+    /// Probes `target`, the allocator the program maps instead of the one
+    /// `probed`, and says that what came before was missed.
+    fn move_allocator(&mut self, probed: &Probed, target: String) {
         let Some(file) = FileId::of(&target).filter(|f| *f != probed.file) else { return };
-        let shown = target.split("/root").nth(1).unwrap_or(&target).to_string();
-        let was = probed.path.split("/root").nth(1).unwrap_or(&probed.path).to_string();
-        let text = match attach_allocator(&mut self.ebpf, self.pid, Some(&target), self.inherited.as_mut()) {
+        let (shown, was) = (shown_path(&target), shown_path(&probed.path));
+        let text = match attach_allocator(
+            &mut self.ebpf,
+            self.pid,
+            std::slice::from_ref(&target),
+            None,
+            self.inherited.as_mut(),
+        ) {
             Ok(_) => {
                 self.probed = Some(Probed { path: target, file });
+                self.probed_files.push(file);
                 format!(
                     "the program's allocator is in {shown}, not in {was}, which was probed: allocations are traced \
                      from now on, and earlier ones were missed"
@@ -1205,6 +1399,46 @@ impl Reader {
             Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
         };
         let _ = self.tx.send(Message::Warning(text));
+    }
+
+    /// Probes the malloc libraries the program maps that no probe is on
+    /// yet: one it opened, or one a launch did not foresee. Their earlier
+    /// allocations were missed, which the user is told.
+    fn probe_new_malloc_libraries(&mut self) {
+        let Ok(maps) = read_text(format!("/proc/{}/maps", self.pid)) else { return };
+        let mut fresh: Vec<(String, FileId)> = Vec::new();
+        for l in maps.lines().filter_map(maps_line).filter(|l| is_malloc_library(&l.path)) {
+            let file = format!("/proc/{}/root{}", self.pid, l.path);
+            if let Some(id) = FileId::of(&file)
+                && !self.probed_files.contains(&id)
+                && !fresh.iter().any(|(_, f)| *f == id)
+            {
+                fresh.push((file, id));
+            }
+        }
+        for (file, id) in fresh {
+            self.probed_files.push(id);
+            for p in self.followed.procs.values_mut() {
+                p.translator.glibc_headers = false;
+            }
+            let shown = shown_path(&file);
+            let text = match attach_allocator(
+                &mut self.ebpf,
+                self.pid,
+                std::slice::from_ref(&file),
+                None,
+                self.inherited.as_mut(),
+            ) {
+                Ok(_) => format!(
+                    "the program maps {shown}, a malloc library that was not probed: its allocations are traced from \
+                     now on, and earlier ones were missed"
+                ),
+                Err(why) => {
+                    format!("allocations through {shown}, a malloc library the program maps, are not traced ({why})")
+                }
+            };
+            let _ = self.tx.send(Message::Warning(text));
+        }
     }
 
     /// State mode: compares the kernel's live blocks with the last scan.

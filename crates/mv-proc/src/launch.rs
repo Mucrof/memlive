@@ -226,30 +226,53 @@ pub fn resolve(program: &OsString) -> Option<PathBuf> {
 /// those are not asked. A loader that has not answered within two seconds
 /// is stopped.
 pub fn c_library(program: &Path) -> Option<PathBuf> {
-    let mut child = Command::new(program)
+    loaded_objects(program).into_iter().find(|(name, _)| name.starts_with("libc.so")).map(|(_, path)| path)
+}
+
+/// The shared libraries `program` will load, each with its file, as the
+/// dynamic loader lists them without running the program
+/// (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does): its needed libraries,
+/// theirs, and what LD_PRELOAD in this environment adds. Empty for a
+/// static program, or one that does not answer within two seconds. As
+/// for [`c_library`], never for a setuid or setgid program.
+pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(mut child) = Command::new(program)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return Vec::new();
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
-    while child.try_wait().ok()?.is_none() {
+    while child.try_wait().ok().flatten().is_none() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            return Vec::new();
         }
         thread::sleep(Duration::from_millis(5));
     }
     let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    // Lines such as "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)".
-    out.lines().find_map(|l| {
-        let (name, rest) = l.trim().split_once(" => ")?;
-        let path = rest.rsplit_once(" (").map_or(rest, |(p, _)| p);
-        (name.starts_with("libc.so") && path.starts_with('/')).then(|| PathBuf::from(path))
-    })
+    if child.stdout.take().is_none_or(|mut o| o.read_to_string(&mut out).is_err()) {
+        return Vec::new();
+    }
+    // Lines such as "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)",
+    // or, for a preloaded library, "\t/usr/lib/libjemalloc.so.2 (0x7f…)".
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (name, path) = match l.split_once(" => ") {
+                Some((name, rest)) => (name, rest.rsplit_once(" (").map_or(rest, |(p, _)| p)),
+                None => {
+                    let path = l.rsplit_once(" (").map_or(l, |(p, _)| p);
+                    (path.rsplit('/').next().unwrap_or(path), path)
+                }
+            };
+            path.starts_with('/').then(|| (name.to_string(), PathBuf::from(path)))
+        })
+        .collect()
 }
 
 /// What matters about a program file for tracing it.

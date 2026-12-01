@@ -737,7 +737,8 @@ fn start_tracer(
             Alloc::Off => mv_trace::AllocMode::Off,
         },
         min_alloc: poll.min_alloc.unwrap_or(0),
-        allocator_object: launch.and_then(|l| l.allocator_object.clone()),
+        allocator_objects: launch.map(|l| l.allocator_objects.clone()).unwrap_or_default(),
+        program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         ..Default::default()
     };
@@ -972,9 +973,11 @@ struct Launch {
     held: launch::Held,
     /// The preload agent, when it traces the allocations.
     agent: Option<mv_trace::agent::Agent>,
-    /// For uprobes on a statically linked program: the executable, whose
-    /// own allocator is probed.
-    allocator_object: Option<String>,
+    /// For uprobes: the files whose allocator is probed before the program
+    /// runs (its C library and malloc libraries, or a static executable).
+    allocator_objects: Vec<String>,
+    /// For uprobes: the program's file, for the allocators linked into it.
+    program: Option<String>,
     /// Things the user should know about how the program is traced.
     notes: Vec<String>,
 }
@@ -1017,14 +1020,30 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     let file = launch::inspect_program(&path).ok();
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
+    // The libraries its loader will map (not asked of a setuid program,
+    // whose loader would run it).
+    let objects = match &file {
+        Some(f) if f.dynamic && !f.privileged => launch::loaded_objects(&path),
+        _ => Vec::new(),
+    };
+    let other_allocator = match &file {
+        Some(f) if f.dynamic && !f.privileged => mv_trace::other_allocator(&path.to_string_lossy(), &objects),
+        _ => None,
+    };
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
-    let agent_blocker = match &file {
-        _ if !mv_trace::agent::built_in() => Some("this mviewer was built without the preload agent"),
+    let agent_blocker: Option<String> = match &file {
+        _ if !mv_trace::agent::built_in() => Some("this mviewer was built without the preload agent".into()),
         None => None,
-        Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply"),
-        Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD"),
-        Some(_) => None,
+        Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
+        Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
+        Some(_) => other_allocator.as_ref().map(|a| {
+            format!(
+                "the program uses another allocator than the C library's ({a}), which the preload agent cannot \
+                 follow yet (it would replace its malloc with the C library's and miss C++'s operators new and \
+                 delete)"
+            )
+        }),
     };
     let use_agent = poll.alloc != Alloc::Off
         && match args.alloc_via {
@@ -1048,7 +1067,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             );
         }
     } else if poll.alloc != Alloc::Off && !root {
-        let why = agent_blocker.unwrap_or("--alloc-via uprobes was asked for");
+        let why = agent_blocker.as_deref().unwrap_or("--alloc-via uprobes was asked for");
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     }
     let agent = if use_agent {
@@ -1061,18 +1080,26 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     } else {
         None
     };
-    // The file whose allocator uprobes probe, placed before the program
+    // The files whose allocator uprobes probe, placed before the program
     // runs: a statically linked program's own executable, or the C library
-    // a dynamically linked one will map, which need not be mviewer's. Without
-    // an answer, the probes go on mviewer's, and the tracer moves them once it
-    // sees another mapped.
-    let allocator_object = match &file {
-        Some(f) if !use_agent && !f.dynamic => Some(path.to_string_lossy().into_owned()),
+    // a dynamically linked one will map, which need not be mviewer's, after the
+    // malloc libraries it will map (jemalloc, tcmalloc, mimalloc), which take
+    // malloc over from it. Without an answer, the probes go on mviewer's C
+    // library, and the tracer moves them once it sees what is mapped.
+    let allocator_objects: Vec<String> = match &file {
+        Some(f) if !use_agent && !f.dynamic => vec![path.to_string_lossy().into_owned()],
         Some(f) if !use_agent && root && poll.alloc != Alloc::Off && !f.privileged => {
-            launch::c_library(&path).map(|p| p.to_string_lossy().into_owned())
+            let name = |p: &Path| p.to_string_lossy().into_owned();
+            let mut files: Vec<String> =
+                objects.iter().map(|(_, p)| name(p)).filter(|p| mv_trace::is_malloc_library(p)).collect();
+            files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| name(p)));
+            files
         }
-        _ => None,
+        _ => Vec::new(),
     };
+    // Allocators linked into the program are probed in its file, which
+    // /proc does not show as the program's until it has executed.
+    let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
     let mut cmd = match io {
         ProgramIo::Away(output) => launch::command(program, rest, output)?,
         ProgramIo::Terminal => launch::command_on_terminal(program, rest),
@@ -1088,7 +1115,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     if let Some(a) = &agent {
         a.set_target(held.pid());
     }
-    Ok(Launch { held, agent, allocator_object, notes })
+    Ok(Launch { held, agent, allocator_objects, program: program_file, notes })
 }
 
 /// The collectors of a session, from the program to the sequencer, and
