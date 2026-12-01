@@ -46,6 +46,9 @@ struct Held {
     event: Event,
 }
 
+/// Most events an emptied run keeps room for (about 2 MiB of them).
+const KEEP_RUN_ROOM: usize = 1 << 14;
+
 /// Events are held in runs, each sorted by key, and released by merging
 /// the runs. Each collector delivers its events almost in order, so
 /// consecutive arrivals nearly always extend the latest run, and a few
@@ -156,6 +159,13 @@ impl Sequencer {
             Some(next) => top.0 = (next.key, r),
             None => {
                 PeekMut::pop(top);
+                // An emptied run is used again, and would keep the room of
+                // the most it ever held: a burst fills one run with most of
+                // a window (hundreds of thousands of events, 120 bytes
+                // each), which then stayed allocated for good.
+                if self.runs[r].capacity() > KEEP_RUN_ROOM {
+                    self.runs[r] = VecDeque::new();
+                }
                 self.free_runs.push(r);
                 if self.open == Some(r) {
                     self.open = None;
@@ -173,6 +183,13 @@ impl Sequencer {
 
     pub fn held(&self) -> usize {
         self.held
+    }
+
+    /// When the next event in order may be released: the end of its
+    /// window. Nothing is released before then, whatever else is held.
+    pub fn next_due(&self) -> Option<u64> {
+        let &Reverse((_, r)) = self.heads.peek()?;
+        self.runs[r].front().map(|h| h.due_ns)
     }
 
     /// Events that arrived after later ones had already been released.
