@@ -939,7 +939,6 @@ impl Model {
         self.label_stacks(start, end);
     }
 
-    /// Marks anonymous mappings that hold a thread stack as stacks.
     /// The start addresses of the thread stacks overlapping `[start, end)`.
     fn stacks_overlapping(&mut self, start: u64, end: u64) -> Vec<u64> {
         if self.stacks.is_empty() || start >= end {
@@ -962,6 +961,7 @@ impl Model {
         self.stacks.insert(st.start, st);
     }
 
+    /// Marks anonymous mappings that hold a thread stack as stacks.
     fn label_stacks(&mut self, start: u64, end: u64) {
         let stacks: Vec<(u64, u64)> = self
             .stacks_overlapping(start, end)

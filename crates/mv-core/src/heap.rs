@@ -581,7 +581,6 @@ impl PageMap {
         Some(page)
     }
 
-    /// The records of the pages in `range`, in order, with their numbers.
     /// The records of the pages in `range`, in order, with their numbers:
     /// in each group, the slice of records the range takes, found from the
     /// mask, so that a range of a page or two costs a lookup, not a walk

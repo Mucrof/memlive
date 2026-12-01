@@ -194,7 +194,6 @@ pub struct Tracer {
     _symbols: Symbols,
 }
 
-/// Whether the file at `path` is a C library, by its name.
 /// Reads a file of `/proc` as text, as `mv_proc::target::read_text` does:
 /// paths and thread names in it need not be UTF-8, and bytes that are not
 /// become U+FFFD rather than the whole file failing to read.
@@ -218,13 +217,12 @@ fn maps_line(line: &str) -> Option<MapsLine<'_>> {
     Some(MapsLine { perms, dev, inode, path: f.collect::<Vec<_>>().join(" ") })
 }
 
+/// Whether the file at `path` is a C library, by its name.
 fn is_libc(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
     file.starts_with("libc.so") || file.starts_with("libc-")
 }
 
-/// The C library `pid` uses, as a path that reaches it from our mount
-/// namespace too (through /proc/<pid>/root).
 /// The allocator `pid` calls malloc in: a malloc library it maps, which
 /// takes malloc and free over from the C library (jemalloc, tcmalloc or
 /// mimalloc, linked in or preloaded), else its C library. Programs that
@@ -242,6 +240,8 @@ fn is_malloc_library(path: &str) -> bool {
     ["libjemalloc.so", "libtcmalloc.so", "libtcmalloc_minimal.so", "libmimalloc.so"].iter().any(|l| file.starts_with(l))
 }
 
+/// The C library `pid` uses, as a path that reaches it from our mount
+/// namespace too (through /proc/<pid>/root).
 fn libc_of(pid: u32) -> Option<String> {
     mapped_libc(pid).map(|(path, _)| format!("/proc/{pid}/root{path}"))
 }
@@ -424,6 +424,10 @@ fn attach_at(ebpf: &mut Ebpf, prog: &str, symbol: &str, path: &str, scope: UProb
     p.attach([symbol], path, scope).map(|_| ()).map_err(|e| format!("{symbol}: {e}"))
 }
 
+/// A function of an allocator: its symbol, the probe on its entry, and
+/// whether its return is probed too.
+type Probe = (&'static str, &'static str, bool);
+
 /// Allocators that programs link in statically and call by names of their
 /// own, not through malloc: what Rust's mimalloc and tikv-jemallocator
 /// crates call (C functions, which the Rust caller cannot inline). Each
@@ -432,10 +436,6 @@ fn attach_at(ebpf: &mut Ebpf, prog: &str, symbol: &str, path: &str, scope: UProb
 /// then the size if any) and whether its return is probed. The probes
 /// count calls nested in a probed call once, so functions calling each
 /// other are not reported twice.
-/// A function of an allocator: its symbol, the probe on its entry, and
-/// whether its return is probed too.
-type Probe = (&'static str, &'static str, bool);
-
 const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
     (
         "mimalloc",
@@ -1288,9 +1288,6 @@ fn mv_core_clock() -> u64 {
 mod tests {
     use super::*;
 
-    /// The uprobe programs run preemptible: on a private stack, which the
-    /// kernel gives programs with 64 bytes of stack or more, a second run
-    /// on the same CPU overwrites the first one's (see `bpf_stack`).
     #[test]
     fn malloc_libraries_are_told_apart_from_others() {
         assert!(is_malloc_library("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"));
@@ -1300,6 +1297,9 @@ mod tests {
         assert!(!is_malloc_library("/usr/lib/libmalloc-helper.so"));
     }
 
+    /// The uprobe programs run preemptible: on a private stack, which the
+    /// kernel gives programs with 64 bytes of stack or more, a second run
+    /// on the same CPU overwrites the first one's (see `bpf_stack`).
     #[test]
     fn uprobe_programs_stay_off_the_private_stack() {
         if !built_in() {
