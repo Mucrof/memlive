@@ -720,25 +720,99 @@ pub fn walk(
         };
         out.chunks.push(Chunk { addr: r.addr, size: r.size, state });
     }
-    // Blocks too large for an arena, each with a mapping of its own that
-    // starts with its header.
+    // Blocks too large for an arena, each in a mapping of its own, which
+    // the kernel merges with its neighbours into one area when they touch:
+    // each anonymous area outside the arenas is walked block after block
+    // from its start. Where a block does not follow, the next is looked for
+    // at the following pages, for a while.
     let in_regions = |v: &Vma| out.regions.iter().any(|&(s, e)| v.start < e && v.end > s);
-    let mapped: Vec<(u64, u64)> = maps
+    let areas: Vec<(u64, u64)> = maps
         .iter()
         .filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write && !v.perms.shared && !in_regions(v))
-        .filter_map(|v| {
-            let field = w.u64(v.start + 8)?;
-            (w.u64(v.start)? == 0 && field & IS_MMAPPED != 0 && field & !SIZE_BITS == v.len())
-                .then_some((v.start, v.len()))
-        })
+        .map(|v| (v.start, v.end))
         .collect();
-    for (start, len) in mapped {
-        out.chunks.push(Chunk { addr: start, size: len, state: ChunkState::Mapped });
-        out.regions.push((start, start + len));
+    let mut budget = MAPPED_SCAN_PAGES;
+    for (start, end) in areas {
+        let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
+        while pos < end && search > 0 && budget > 0 {
+            match mapped_block(&mut w, pos, end) {
+                Some((chunk, usable, block_end)) => {
+                    out.chunks.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
+                    out.regions.push((pos, block_end));
+                    (pos, search) = (block_end, MAPPED_RESYNC_PAGES);
+                }
+                None => {
+                    pos += PAGE;
+                    search -= 1;
+                    budget -= 1;
+                }
+            }
+        }
     }
     out.chunks.sort_unstable_by_key(|c| c.addr);
     out.regions.sort_unstable();
     Ok(Ok(out))
+}
+
+/// Pages looked at for blocks mapped on their own in one walk, and after
+/// the end of a block (or the start of an area) before the area is left:
+/// they bound the time the threads stand still in an anonymous area that
+/// holds no blocks.
+const MAPPED_SCAN_PAGES: u32 = 1 << 16;
+const MAPPED_RESYNC_PAGES: u32 = 64;
+const PAGE: u64 = 4096;
+
+/// The block mapped on its own whose mapping starts at `pos`, a page that
+/// is not past `end`: its chunk, the block's usable size as
+/// malloc_usable_size gives it, and where its mapping ends. The chunk is
+/// at `pos`, or, for a block aligned beyond 16 bytes (memalign and its
+/// relatives), where the block meets the alignment, with its distance from
+/// `pos` in its first word. Its mapping ends at a page boundary right
+/// after the chunk (the block may use all but the header), or 16 bytes
+/// after it, as glibc 2.43 maps them (a next chunk's header, whose first
+/// word the block may use, as in an arena).
+fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let at = |w: &mut Window, chunk: u64| -> Option<(u64, u64, u64)> {
+        if chunk + MINSIZE > end || w.u64(chunk)? != chunk - pos {
+            return None;
+        }
+        let field = w.u64(chunk + 8)?;
+        let size = field & !SIZE_BITS;
+        if field & IS_MMAPPED == 0 || size < MINSIZE || !size.is_multiple_of(16) {
+            return None;
+        }
+        let tight = chunk + size;
+        if tight <= end && tight.is_multiple_of(PAGE) {
+            Some((chunk, size - CHUNK_HDR, tight))
+        } else if tight + CHUNK_HDR <= end && (tight + CHUNK_HDR).is_multiple_of(PAGE) {
+            Some((chunk, size - CHUNK_HDR / 2, tight + CHUNK_HDR))
+        } else {
+            None
+        }
+    };
+    // memalign's chunk lies where the block meets the alignment: at the
+    // first multiple of it (less the header) past the mapping's start, or
+    // one alignment further (older versions want a minimum chunk before
+    // it). glibc made it by mapping a plain chunk first and moving it
+    // there, keeping its end, and that first header stays at the start: the
+    // aligned chunk is looked for only behind such a header, ending where
+    // it does (so a page without a block costs a read or two), and the
+    // chunk at the start is taken when there is none.
+    let plain = at(w, pos)?;
+    let mut align = 32u64;
+    while pos + align < plain.2 {
+        let chunk = (pos + CHUNK_HDR).next_multiple_of(align) - CHUNK_HDR;
+        for chunk in [chunk, chunk + align] {
+            if chunk > pos
+                && let Some(found) = at(w, chunk)
+                && found.2 == plain.2
+            {
+                return Some(found);
+            }
+        }
+        align *= 2;
+    }
+    Some(plain)
 }
 
 /// The C library's writable data: its read-write file mapping and the
@@ -884,7 +958,7 @@ mod tests {
         let h = 0x7f00_0000_0000u64;
         let mem = Fake::default();
         mem.0.borrow_mut().insert(h, vec![0; 0x10000]);
-        let maps = vec![anon(h, h + 0x10000, "rw-p"), anon(h + 0x10000, h + HEAP_MAX, "---p")];
+        let mut maps = vec![anon(h, h + 0x10000, "rw-p"), anon(h + 0x10000, h + HEAP_MAX, "---p")];
         // heap_info: this heap's arena right after it, no previous heap.
         let info: &[u64] = if l.heap_pagesize {
             &[h + l.heap_info, 0, 0x10000, 0x10000, 4096]
@@ -933,9 +1007,27 @@ mod tests {
         mem.put_u64(tp - 0x40, tc + 16);
         mem.put_u64(tp - 0x48, h + l.heap_info);
         let threads = [StoppedThread { tid: 42, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
+        // Blocks mapped on their own, in one area (their mappings touch):
+        // one whose mapping ends with its chunk, one whose mapping ends 16
+        // bytes after it (glibc 2.43), one aligned to 4 KiB by memalign;
+        // then pages that hold none.
+        let m = 0x7d00_0000_0000u64;
+        mem.0.borrow_mut().insert(m, vec![0; 0x40000]);
+        maps.insert(0, anon(m, m + 0x40000, "rw-p"));
+        mem.put_u64(m + 8, 0x10000 | IS_MMAPPED);
+        mem.put_u64(m + 0x10008, 0xfff0 | IS_MMAPPED);
+        let aligned = m + 0x20ff0;
+        mem.put_u64(aligned, aligned - (m + 0x20000));
+        mem.put_u64(aligned + 8, 0xf000 | IS_MMAPPED);
+        // The header memalign's first chunk left at the mapping's start.
+        mem.put_u64(m + 0x20008, 0xfff0 | IS_MMAPPED);
 
         let walk = walk(&mem, &maps, &threads, l, false).unwrap().unwrap();
-        let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();
+        let mapped: Vec<(u64, u64)> =
+            walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).map(|c| (c.block(), c.usable())).collect();
+        assert_eq!(mapped, vec![(m + 16, 0x10000 - 16), (m + 0x10010, 0xfff0 - 8), (aligned + 16, 0xf000 - 8)]);
+        let states: Vec<(u64, ChunkState)> =
+            walk.chunks.iter().filter(|c| c.state != ChunkState::Mapped).map(|c| (c.addr, c.state)).collect();
         let mut expected = vec![
             (tc, ChunkState::TcacheStruct { tid: 42 }),
             (block, ChunkState::InUse),
@@ -947,7 +1039,7 @@ mod tests {
         }
         expected.push((top, ChunkState::Top));
         assert_eq!(states, expected, "{l:?}");
-        assert_eq!(walk.regions, vec![(h, h + HEAP_MAX)]);
+        assert_eq!(walk.regions, vec![(m, m + 0x10000), (m + 0x10000, m + 0x20000), (m + 0x20000, m + 0x30000), (h, h + HEAP_MAX)]);
         assert_eq!(walk.arenas[0].threads, vec![42]);
         assert!(!walk.arenas[0].main);
 
@@ -955,7 +1047,7 @@ mod tests {
         mem.put(h + l.heap_info, &1u32.to_le_bytes());
         assert!(matches!(super::walk(&mem, &maps, &threads, l, false).unwrap(), Err(Busy::Arena(_))));
         let forced = super::walk(&mem, &maps, &threads, l, true).unwrap().unwrap();
-        assert!(forced.chunks.is_empty() && forced.skipped.len() == 1);
+        assert!(forced.chunks.iter().all(|c| c.state == ChunkState::Mapped) && forced.skipped.len() == 1);
     }
 
     #[test]
