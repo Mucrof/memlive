@@ -204,34 +204,63 @@ fn page_bytes(al: &Allocation) -> u32 {
     al.size.clamp(1, PAGE_SIZE) as u32
 }
 
-/// The live blocks of one page that lie wholly in it, in address order,
-/// with the page's summary. One block is kept in place and is its own
-/// summary; several are kept in a box with theirs, so that the record of
-/// a page with one block (a sparse heap: one every page or two) stays
-/// small.
-#[derive(Clone, Debug, Default)]
-enum Blocks {
-    #[default]
-    None,
-    One((u64, Allocation)),
-    Many(Box<ManyBlocks>),
+/// What every page record holds: how many blocks of [`Heap::large`] reach
+/// into the page (a block allocated in the page looks for them there only
+/// if there are any), whether [`Heap::free_pages`] holds the whole page,
+/// and the page's place in its group of 64 ([`PageMap`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Meta {
+    large: u8,
+    whole_free: bool,
+    slot: u8,
 }
 
+/// What the heap knows of one page: the live blocks that lie wholly in it
+/// (in address order), the bytes of it known to be free, and a summary for
+/// drawing it at page granularity and above. Blocks that cross into
+/// another page are kept apart ([`Heap::large`]), and so are pages known
+/// to be free from end to end ([`Heap::free_pages`]): a record per page
+/// they cover cost about a hundred bytes a page, 26 KB for a block of 1
+/// MiB.
+///
+/// A page holding one block and nothing known free, the usual page of a
+/// sparse heap (a block every page or two), is that block and the flags,
+/// in 40 bytes, and its own summary. A page with several blocks or free
+/// ranges keeps them in a box, with its summary.
+///
+/// Recordings store it as it was before it was made smaller (see
+/// [`PageRecord`]), so that their format did not change.
 #[derive(Clone, Debug)]
-struct ManyBlocks {
-    list: Vec<(u64, Allocation)>,
+enum Page {
+    /// Its flags alone, while it is being made.
+    Bare(Meta),
+    One(Meta, (u64, Allocation)),
+    Rich(Meta, Box<RichPage>),
+}
+
+const _: () = assert!(std::mem::size_of::<Page>() == 40);
+
+#[derive(Clone, Debug, Default)]
+struct RichPage {
+    blocks: Vec<(u64, Allocation)>,
     /// Bytes of the blocks.
     bytes: u32,
     /// The block with the most bytes, which gives the page its color when
     /// coloring by site or thread: its stack, thread and bytes.
     top: (StackId, u32, u32),
+    /// Byte ranges of the page known to be free in the allocator, as
+    /// offsets in the page: sorted, disjoint and not touching. They are kept
+    /// apart from the blocks, as they were learned apart: a heap walk can
+    /// report a free chunk where a block allocated after it still lives.
+    /// Empty when the whole page is known to be free (`whole_free`).
+    free: Vec<(u16, u16)>,
 }
 
-impl ManyBlocks {
+impl RichPage {
     /// Finds the block with the most bytes again (the first of equals).
     fn find_top(&mut self) {
         let mut top = (NO_STACK, 0, 0u32);
-        for (_, al) in &self.list {
+        for (_, al) in &self.blocks {
             let b = page_bytes(al);
             if b > top.2 {
                 top = (al.stack, al.tid, b);
@@ -241,159 +270,10 @@ impl ManyBlocks {
     }
 }
 
-impl Blocks {
-    fn as_slice(&self) -> &[(u64, Allocation)] {
-        match self {
-            Blocks::None => &[],
-            Blocks::One(b) => std::slice::from_ref(b),
-            Blocks::Many(m) => &m.list,
-        }
+impl Default for Page {
+    fn default() -> Page {
+        Page::Bare(Meta::default())
     }
-
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-
-    /// Bytes of the page's own live blocks.
-    fn bytes(&self) -> u32 {
-        match self {
-            Blocks::None => 0,
-            Blocks::One((_, al)) => page_bytes(al),
-            Blocks::Many(m) => m.bytes,
-        }
-    }
-
-    /// The stack, thread and bytes of the block with the most bytes.
-    fn top(&self) -> (StackId, u32, u32) {
-        match self {
-            Blocks::None => (NO_STACK, 0, 0),
-            Blocks::One((_, al)) => (al.stack, al.tid, page_bytes(al)),
-            Blocks::Many(m) => m.top,
-        }
-    }
-
-    /// Inserts `b` at position `i`. The block with the most bytes stays
-    /// the summary's unless the new one has more.
-    fn insert(&mut self, i: usize, b: (u64, Allocation)) {
-        *self = match std::mem::take(self) {
-            Blocks::None => Blocks::One(b),
-            Blocks::One(o) => {
-                let list = if i == 0 { vec![b, o] } else { vec![o, b] };
-                let (bo, bb) = (page_bytes(&o.1), page_bytes(&b.1));
-                let top = if bb > bo { (b.1.stack, b.1.tid, bb) } else { (o.1.stack, o.1.tid, bo) };
-                Blocks::Many(Box::new(ManyBlocks { list, bytes: bo + bb, top }))
-            }
-            Blocks::Many(mut m) => {
-                let bb = page_bytes(&b.1);
-                m.bytes += bb;
-                if bb > m.top.2 {
-                    m.top = (b.1.stack, b.1.tid, bb);
-                }
-                m.list.insert(i, b);
-                Blocks::Many(m)
-            }
-        };
-    }
-
-    /// Takes out the block at position `i`. When it was the one with the
-    /// most bytes, the next is found among the others.
-    fn remove(&mut self, i: usize) -> (u64, Allocation) {
-        match std::mem::take(self) {
-            Blocks::None => panic!("no block {i} to remove"),
-            Blocks::One(o) => o,
-            Blocks::Many(mut m) => {
-                let b = m.list.remove(i);
-                if m.list.len() == 1 {
-                    *self = Blocks::One(m.list[0]);
-                } else {
-                    let bb = page_bytes(&b.1);
-                    m.bytes -= bb;
-                    if m.top == (b.1.stack, b.1.tid, bb) {
-                        m.find_top();
-                    }
-                    *self = Blocks::Many(m);
-                }
-                b
-            }
-        }
-    }
-}
-
-/// Byte ranges of a page known to be free, as offsets in the page: sorted,
-/// disjoint and not touching. Most pages have none, so they take a pointer
-/// that is null then, rather than an empty list's three words.
-#[derive(Clone, Debug, Default)]
-#[allow(clippy::box_collection, reason = "a pointer of one word where a list takes three")]
-struct Free(Option<Box<Vec<(u16, u16)>>>);
-
-impl Free {
-    /// The list, to change it; made if there was none. Call `tidy` after.
-    fn vec(&mut self) -> &mut Vec<(u16, u16)> {
-        self.0.get_or_insert_with(Default::default)
-    }
-
-    /// Drops an emptied list.
-    fn tidy(&mut self) {
-        if self.0.as_ref().is_some_and(|v| v.is_empty()) {
-            self.0 = None;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl std::ops::Deref for Free {
-    type Target = [(u16, u16)];
-    fn deref(&self) -> &[(u16, u16)] {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
-    }
-}
-
-impl std::ops::DerefMut for Free {
-    fn deref_mut(&mut self) -> &mut [(u16, u16)] {
-        self.0.as_deref_mut().map_or(&mut [], Vec::as_mut_slice)
-    }
-}
-
-impl FromIterator<(u16, u16)> for Free {
-    fn from_iter<I: IntoIterator<Item = (u16, u16)>>(iter: I) -> Free {
-        let mut f = Free(Some(Box::new(iter.into_iter().collect())));
-        f.tidy();
-        f
-    }
-}
-
-/// What the heap knows of one page: the live blocks that lie wholly in it,
-/// the bytes of it known to be free, and a summary for drawing it at page
-/// granularity and above. Blocks that cross into another page are kept
-/// apart ([`Heap::large`]), and so are pages known to be free from end to
-/// end ([`Heap::free_pages`]): a record per page they cover cost about a
-/// hundred bytes a page, 26 KB for a block of 1 MiB.
-///
-/// Recordings store it as it was before it was made smaller (see
-/// [`PageRecord`]), so that their format did not change.
-#[derive(Clone, Debug, Default)]
-struct Page {
-    blocks: Blocks,
-    /// Byte ranges of the page known to be free in the allocator. They are
-    /// kept apart from the blocks, as they were learned apart: a heap walk
-    /// can report a free chunk where a block allocated after it still
-    /// lives. Empty when the whole page is known to be free (`whole_free`).
-    free: Free,
-    /// Blocks of [`Heap::large`] that reach into the page: a block
-    /// allocated in the page looks for them there only if there are any.
-    large: u8,
-    /// [`Heap::free_pages`] holds the whole page.
-    whole_free: bool,
-    /// The page's place in its group of 64 ([`PageMap`]): the page number
-    /// modulo 64. It fits in what would be padding.
-    slot: u8,
 }
 
 /// A page as recordings store it: its blocks as a list, its free ranges,
@@ -438,20 +318,21 @@ enum BlocksRead {
 
 impl Serialize for Page {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let (top_stack, top_tid, top_bytes) = self.blocks.top();
+        let (top_stack, top_tid, top_bytes) = self.top();
+        let m = self.meta();
         PageRecord {
-            blocks: match &self.blocks {
-                Blocks::None => BlocksRecord::None,
-                Blocks::One(b) => BlocksRecord::One(b),
-                Blocks::Many(m) => BlocksRecord::Many(&m.list),
+            blocks: match self.blocks() {
+                [] => BlocksRecord::None,
+                [b] => BlocksRecord::One(b),
+                list => BlocksRecord::Many(list),
             },
-            free: &self.free,
-            bytes: self.blocks.bytes(),
+            free: self.free(),
+            bytes: self.bytes(),
             top_stack,
             top_tid,
             top_bytes,
-            large: self.large,
-            whole_free: self.whole_free,
+            large: m.large,
+            whole_free: m.whole_free,
         }
         .serialize(s)
     }
@@ -460,15 +341,26 @@ impl Serialize for Page {
 impl<'de> Deserialize<'de> for Page {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Page, D::Error> {
         let r = PageRead::deserialize(d)?;
+        let meta = Meta { large: r.large, whole_free: r.whole_free, slot: 0 };
         let blocks = match r.blocks {
-            BlocksRead::None => Blocks::None,
-            BlocksRead::One(b) => Blocks::One(b),
-            BlocksRead::Many(list) if list.len() == 1 => Blocks::One(list[0]),
-            BlocksRead::Many(list) => {
-                Blocks::Many(Box::new(ManyBlocks { list, bytes: r.bytes, top: (r.top_stack, r.top_tid, r.top_bytes) }))
-            }
+            BlocksRead::None => Vec::new(),
+            BlocksRead::One(b) => vec![b],
+            BlocksRead::Many(list) => list,
         };
-        Ok(Page { blocks, free: r.free.into_iter().collect(), large: r.large, whole_free: r.whole_free, slot: 0 })
+        Ok(match (blocks.as_slice(), r.free.is_empty()) {
+            ([], true) => Page::Bare(meta),
+            ([b], true) => Page::One(meta, *b),
+            _ => {
+                let mut rich =
+                    RichPage { blocks, bytes: r.bytes, top: (r.top_stack, r.top_tid, r.top_bytes), free: r.free };
+                // A page of one block stored no summary of its own.
+                if rich.blocks.len() < 2 {
+                    rich.bytes = rich.blocks.iter().map(|(_, al)| page_bytes(al)).sum();
+                    rich.find_top();
+                }
+                Page::Rich(meta, Box::new(rich))
+            }
+        })
     }
 }
 
@@ -557,7 +449,7 @@ impl PageMap {
         let i = g.index(slot);
         if !g.has(slot) {
             let mut page = make();
-            page.slot = slot as u8;
+            page.meta_mut().slot = slot as u8;
             g.pages.insert(i, page);
             g.mask |= 1 << slot;
             self.len += 1;
@@ -591,7 +483,7 @@ impl PageMap {
         let groups = bounds.map(|_| self.groups.range(lo / 64..=hi / 64));
         groups.into_iter().flatten().flat_map(move |(&g, group)| {
             let (first, last) = (if g == lo / 64 { lo % 64 } else { 0 }, if g == hi / 64 { hi % 64 } else { 63 });
-            group.pages[group.span(first, last)].iter().map(move |p| (g * 64 + p.slot as u64, p))
+            group.pages[group.span(first, last)].iter().map(move |p| (g * 64 + p.meta().slot as u64, p))
         })
     }
 
@@ -602,7 +494,7 @@ impl PageMap {
         groups.into_iter().flatten().flat_map(move |(&g, group)| {
             let (first, last) = (if g == lo / 64 { lo % 64 } else { 0 }, if g == hi / 64 { hi % 64 } else { 63 });
             let span = group.span(first, last);
-            group.pages[span].iter_mut().map(move |p| (g * 64 + p.slot as u64, p))
+            group.pages[span].iter_mut().map(move |p| (g * 64 + p.meta().slot as u64, p))
         })
     }
 
@@ -635,7 +527,9 @@ impl<'de> Deserialize<'de> for PageMap {
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<PageMap, A::Error> {
                 let mut map = PageMap::default();
                 while let Some((p, page)) = access.next_entry::<u64, Page>()? {
-                    *map.get_or_insert_with(p, Page::default) = Page { slot: (p % 64) as u8, ..page };
+                    let mut page = page;
+                    page.meta_mut().slot = (p % 64) as u8;
+                    *map.get_or_insert_with(p, Page::default) = page;
                 }
                 Ok(map)
             }
@@ -654,11 +548,140 @@ impl Page {
             reaching += large.range(..base).next_back().is_some_and(|(a, al)| a + al.size.max(1) > base) as u8;
             reaching += large.range(base..end).take(2).count() as u8;
         }
-        Page { large: reaching, whole_free: !free_pages.is_empty() && free_pages.contains(base), ..Page::default() }
+        let whole_free = !free_pages.is_empty() && free_pages.contains(base);
+        Page::Bare(Meta { large: reaching, whole_free, slot: 0 })
+    }
+
+    fn meta(&self) -> &Meta {
+        match self {
+            Page::Bare(m) | Page::One(m, _) | Page::Rich(m, _) => m,
+        }
+    }
+
+    fn meta_mut(&mut self) -> &mut Meta {
+        match self {
+            Page::Bare(m) | Page::One(m, _) | Page::Rich(m, _) => m,
+        }
+    }
+
+    /// The live blocks lying wholly in the page, in address order.
+    fn blocks(&self) -> &[(u64, Allocation)] {
+        match self {
+            Page::Bare(_) => &[],
+            Page::One(_, b) => std::slice::from_ref(b),
+            Page::Rich(_, r) => &r.blocks,
+        }
+    }
+
+    /// Bytes of the page's own live blocks.
+    fn bytes(&self) -> u32 {
+        match self {
+            Page::Bare(_) => 0,
+            Page::One(_, (_, al)) => page_bytes(al),
+            Page::Rich(_, r) => r.bytes,
+        }
+    }
+
+    /// The stack, thread and bytes of the block with the most bytes.
+    fn top(&self) -> (StackId, u32, u32) {
+        match self {
+            Page::Bare(_) => (NO_STACK, 0, 0),
+            Page::One(_, (_, al)) => (al.stack, al.tid, page_bytes(al)),
+            Page::Rich(_, r) => r.top,
+        }
+    }
+
+    /// Byte ranges of the page known to be free (see [`RichPage::free`]).
+    fn free(&self) -> &[(u16, u16)] {
+        match self {
+            Page::Rich(_, r) => &r.free,
+            _ => &[],
+        }
     }
 
     fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.free.is_empty()
+        self.blocks().is_empty() && self.free().is_empty()
+    }
+
+    /// The page as a rich record, to change its list of blocks or of free
+    /// ranges; [`Page::tidy`] makes it small again if it can be.
+    fn rich(&mut self) -> &mut RichPage {
+        if !matches!(self, Page::Rich(..)) {
+            let meta = *self.meta();
+            let blocks = self.blocks().to_vec();
+            let (bytes, top) = (self.bytes(), self.top());
+            *self = Page::Rich(meta, Box::new(RichPage { blocks, bytes, top, free: Vec::new() }));
+        }
+        match self {
+            Page::Rich(_, r) => r,
+            _ => unreachable!("made rich above"),
+        }
+    }
+
+    /// Back to the small record when a single block, or none, and no free
+    /// range are left.
+    fn tidy(&mut self) {
+        if let Page::Rich(meta, r) = self
+            && r.free.is_empty()
+            && r.blocks.len() < 2
+        {
+            *self = match r.blocks.first() {
+                Some(&b) => Page::One(*meta, b),
+                None => Page::Bare(*meta),
+            };
+        }
+    }
+
+    /// Inserts `b` at position `i`. The block with the most bytes stays
+    /// the summary's unless the new one has more.
+    fn insert_block(&mut self, i: usize, b: (u64, Allocation)) {
+        if let Page::Bare(meta) = *self {
+            *self = Page::One(meta, b);
+            return;
+        }
+        let r = self.rich();
+        let bb = page_bytes(&b.1);
+        r.bytes += bb;
+        if bb > r.top.2 {
+            r.top = (b.1.stack, b.1.tid, bb);
+        }
+        r.blocks.insert(i, b);
+    }
+
+    /// Takes out the block at position `i`. When it was the one with the
+    /// most bytes, the next is found among the others.
+    fn remove_block(&mut self, i: usize) -> (u64, Allocation) {
+        if let Page::One(meta, b) = *self {
+            assert_eq!(i, 0, "no block {i} to remove");
+            *self = Page::Bare(meta);
+            return b;
+        }
+        let r = self.rich();
+        let b = r.blocks.remove(i);
+        let bb = page_bytes(&b.1);
+        r.bytes -= bb;
+        if r.top == (b.1.stack, b.1.tid, bb) {
+            r.find_top();
+        }
+        self.tidy();
+        b
+    }
+
+    /// Forgets the free ranges (the whole page is known free).
+    fn clear_free(&mut self) {
+        if let Page::Rich(_, r) = self {
+            r.free.clear();
+        }
+        self.tidy();
+    }
+
+    /// Replaces the free ranges with `free` (sorted, disjoint, not touching).
+    fn set_free(&mut self, free: Vec<(u16, u16)>) {
+        if free.is_empty() {
+            self.clear_free();
+        } else {
+            self.rich().free = free;
+        }
     }
 
     /// Marks `[lo, hi)` of the page known to be free.
@@ -666,45 +689,43 @@ impl Page {
         if lo >= hi {
             return;
         }
+        let free = &mut self.rich().free;
         // Absorb the pieces that overlap or touch it.
-        let first = self.free.partition_point(|&(_, e)| e < lo);
+        let first = free.partition_point(|&(_, e)| e < lo);
         let mut last = first;
-        while last < self.free.len() && self.free[last].0 <= hi {
-            (lo, hi) = (lo.min(self.free[last].0), hi.max(self.free[last].1));
+        while last < free.len() && free[last].0 <= hi {
+            (lo, hi) = (lo.min(free[last].0), hi.max(free[last].1));
             last += 1;
         }
-        if last == first + 1 {
-            self.free[first] = (lo, hi);
-        } else {
-            self.free.vec().splice(first..last, [(lo, hi)]);
-        }
+        free.splice(first..last, [(lo, hi)]);
     }
 
     /// `[lo, hi)` of the page is no longer known to be free.
     fn remove_free(&mut self, lo: u16, hi: u16) {
-        if lo >= hi || self.free.is_empty() {
+        if lo >= hi || self.free().is_empty() {
             return;
         }
-        let first = self.free.partition_point(|&(_, e)| e <= lo);
-        let last = first + self.free[first..].partition_point(|&(s, _)| s < hi);
+        let free = &mut self.rich().free;
+        let first = free.partition_point(|&(_, e)| e <= lo);
+        let last = first + free[first..].partition_point(|&(s, _)| s < hi);
         if first == last {
             return;
         }
-        let (s, e) = (self.free[first].0, self.free[last - 1].1);
-        let free = self.free.vec();
+        let (s, e) = (free[first].0, free[last - 1].1);
         match (s < lo, e > hi) {
             (false, false) => drop(free.drain(first..last)),
             (true, false) => drop(free.splice(first..last, [(s, lo)])),
             (false, true) => drop(free.splice(first..last, [(hi, e)])),
             (true, true) => drop(free.splice(first..last, [(s, lo), (hi, e)])),
         }
-        self.free.tidy();
+        self.tidy();
     }
 
     /// Bytes of `[lo, hi)` of the page known to be free.
     fn free_in(&self, lo: u16, hi: u16) -> u64 {
-        let first = self.free.partition_point(|&(_, e)| e <= lo);
-        self.free[first..].iter().take_while(|&&(s, _)| s < hi).map(|&(s, e)| (e.min(hi) - s.max(lo)) as u64).sum()
+        let free = self.free();
+        let first = free.partition_point(|&(_, e)| e <= lo);
+        free[first..].iter().take_while(|&&(s, _)| s < hi).map(|&(s, e)| (e.min(hi) - s.max(lo)) as u64).sum()
     }
 }
 
@@ -958,9 +979,9 @@ impl Heap {
     /// The live block starting at `addr`.
     fn block(&self, addr: u64) -> Option<&Allocation> {
         if let Some(page) = self.pages.get(&(addr / PAGE_SIZE))
-            && let Ok(i) = page.blocks.as_slice().binary_search_by_key(&addr, |(a, _)| *a)
+            && let Ok(i) = page.blocks().binary_search_by_key(&addr, |(a, _)| *a)
         {
-            return Some(&page.blocks.as_slice()[i].1);
+            return Some(&page.blocks()[i].1);
         }
         self.large.get(&addr)
     }
@@ -968,7 +989,7 @@ impl Heap {
     /// The last block within `addr`'s page that starts at or before `addr`
     /// (with `inclusive`) or before it, if it reaches `addr`.
     fn local_reaching(&self, addr: u64, inclusive: bool) -> Option<(u64, &Allocation)> {
-        let blocks = self.pages.get(&(addr / PAGE_SIZE))?.blocks.as_slice();
+        let blocks = self.pages.get(&(addr / PAGE_SIZE))?.blocks();
         let i = blocks.partition_point(|(a, _)| *a < addr || (inclusive && *a == addr));
         let (a, al) = blocks.get(i.checked_sub(1)?)?;
         (a + al.size.max(1) > addr).then_some((*a, al))
@@ -1006,7 +1027,7 @@ impl Heap {
             .into_iter()
             .flatten()
             .flat_map(move |(_, p)| {
-                let blocks = p.blocks.as_slice();
+                let blocks = p.blocks();
                 let first = blocks.partition_point(|(a, _)| *a < start);
                 blocks[first..].iter().take_while(move |(a, _)| *a < end)
             })
@@ -1023,7 +1044,7 @@ impl Heap {
         let local = self
             .pages
             .range(addr / PAGE_SIZE..)
-            .flat_map(|(_, p)| p.blocks.as_slice().iter())
+            .flat_map(|(_, p)| p.blocks().iter())
             .find(|(a, _)| *a > addr)
             .map(|(a, al)| (*a, al));
         let large = self.large.range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded)).next();
@@ -1038,7 +1059,7 @@ impl Heap {
             .pages
             .range(..=addr / PAGE_SIZE)
             .rev()
-            .flat_map(|(_, p)| p.blocks.as_slice().iter().rev())
+            .flat_map(|(_, p)| p.blocks().iter().rev())
             .find(|(a, _)| *a < addr)
             .map(|(a, al)| (*a, al));
         let large = self.large.range(..addr).next_back().map(|(a, al)| (*a, al));
@@ -1049,7 +1070,7 @@ impl Heap {
     }
 
     pub fn allocations(&self) -> impl Iterator<Item = (u64, &Allocation)> {
-        let local = self.pages.values().flat_map(|p| p.blocks.as_slice().iter().map(|(a, al)| (*a, al)));
+        let local = self.pages.values().flat_map(|p| p.blocks().iter().map(|(a, al)| (*a, al)));
         by_address(local, self.large.iter().map(|(a, al)| (*a, al)))
     }
 
@@ -1060,9 +1081,9 @@ impl Heap {
         let mut top = 0u64;
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             for (_, p) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
-                s.allocated += p.blocks.bytes() as u64;
-                s.count += p.blocks.len() as u64;
-                let (top_stack, top_tid, top_bytes) = p.blocks.top();
+                s.allocated += p.bytes() as u64;
+                s.count += p.blocks().len() as u64;
+                let (top_stack, top_tid, top_bytes) = p.top();
                 if top_bytes as u64 > top {
                     top = top_bytes as u64;
                     (s.top_stack, s.top_tid) = (top_stack, top_tid);
@@ -1108,7 +1129,7 @@ impl Heap {
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             let mut best: Option<(u64, &Page)> = None;
             for (p, page) in self.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
-                if page.blocks.top().2 > best.map_or(0, |(_, b)| b.blocks.top().2) {
+                if page.top().2 > best.map_or(0, |(_, b)| b.top().2) {
                     best = Some((p, page));
                 }
             }
@@ -1117,10 +1138,9 @@ impl Heap {
             let mut top = 0;
             let mut found = best.and_then(|(p, page)| {
                 let page_end = (p + 1) * PAGE_SIZE;
-                let want = page.blocks.top();
+                let want = page.top();
                 top = want.2 as u64;
-                page.blocks
-                    .as_slice()
+                page.blocks()
                     .iter()
                     .find(|(a, al)| (al.stack, al.tid, ((a + al.size.max(1)).min(page_end) - a) as u32) == want)
                     .copied()
@@ -1159,7 +1179,7 @@ impl Heap {
         let pieces: u64 = self
             .pages
             .range(start / PAGE_SIZE..=(end - 1) / PAGE_SIZE)
-            .filter(|(_, p)| !p.free.is_empty())
+            .filter(|(_, p)| !p.free().is_empty())
             .map(|(p, page)| {
                 let base = p * PAGE_SIZE;
                 let lo = (start.max(base) - base) as u16;
@@ -1186,8 +1206,8 @@ impl Heap {
         self.free_pages.insert(first_whole * PAGE_SIZE, end_whole * PAGE_SIZE);
         let mut emptied = Vec::new();
         for (p, page) in self.pages.range_mut(first_whole..end_whole) {
-            page.whole_free = true;
-            page.free.clear();
+            page.meta_mut().whole_free = true;
+            page.clear_free();
             if page.is_empty() {
                 emptied.push(p);
             }
@@ -1206,7 +1226,7 @@ impl Heap {
     /// `[lo, hi)` of page `p` is known to be free.
     fn insert_free_in_page(&mut self, p: u64, lo: u16, hi: u16) {
         let page = self.pages.get_or_insert_with(p, || Page::fresh(&self.large, &self.free_pages, p));
-        if !page.whole_free {
+        if !page.meta().whole_free {
             page.insert_free(lo, hi);
         }
         if page.is_empty() {
@@ -1227,7 +1247,7 @@ impl Heap {
             let last_whole = last != first && self.free_pages.contains(last * PAGE_SIZE);
             self.free_pages.remove(first * PAGE_SIZE, (last + 1) * PAGE_SIZE);
             for (_, page) in self.pages.range_mut(first..=last) {
-                page.whole_free = false;
+                page.meta_mut().whole_free = false;
             }
             let (first_base, last_base) = (first * PAGE_SIZE, last * PAGE_SIZE);
             if first_whole && start > first_base {
@@ -1242,7 +1262,7 @@ impl Heap {
         }
         let mut emptied = Vec::new();
         for (p, page) in self.pages.range_mut(first..=last) {
-            if page.free.is_empty() {
+            if page.free().is_empty() {
                 continue;
             }
             let base = p * PAGE_SIZE;
@@ -1276,12 +1296,12 @@ impl Heap {
         let (first, last) = (addr / PAGE_SIZE, (end - 1) / PAGE_SIZE);
         if first == last {
             let page = self.pages.get_or_insert_with(first, || Page::fresh(&self.large, &self.free_pages, first));
-            let i = page.blocks.as_slice().partition_point(|(a, _)| *a < addr);
-            page.blocks.insert(i, (addr, al));
+            let i = page.blocks().partition_point(|(a, _)| *a < addr);
+            page.insert_block(i, (addr, al));
         } else {
             self.large.insert(addr, al);
             for (_, page) in self.pages.range_mut(first..=last) {
-                page.large += 1;
+                page.meta_mut().large += 1;
             }
         }
         self.count += 1;
@@ -1291,9 +1311,9 @@ impl Heap {
     fn remove_block(&mut self, addr: u64) -> Option<Allocation> {
         let p = addr / PAGE_SIZE;
         if let Some(page) = self.pages.get_mut(&p)
-            && let Ok(i) = page.blocks.as_slice().binary_search_by_key(&addr, |(a, _)| *a)
+            && let Ok(i) = page.blocks().binary_search_by_key(&addr, |(a, _)| *a)
         {
-            let (_, al) = page.blocks.remove(i);
+            let (_, al) = page.remove_block(i);
             if page.is_empty() {
                 self.pages.remove(&p);
             }
@@ -1303,7 +1323,8 @@ impl Heap {
         let al = self.large.remove(&addr)?;
         let last = (addr + al.size.max(1) - 1) / PAGE_SIZE;
         for (_, page) in self.pages.range_mut(p..=last) {
-            page.large = page.large.saturating_sub(1);
+            let m = page.meta_mut();
+            m.large = m.large.saturating_sub(1);
         }
         self.count -= 1;
         Some(al)
@@ -1382,27 +1403,31 @@ impl Heap {
         // Blocks do not overlap, so the last one starting before `end` is
         // the only one that may reach `addr`, among the page's own blocks and
         // among the large ones.
-        let blocks = page.blocks.as_slice();
+        let blocks = page.blocks();
         let i = blocks.partition_point(|(a, _)| *a < end);
         let blocked = (i > 0 && blocks[i - 1].0 + blocks[i - 1].1.size.max(1) > addr)
-            || (page.large > 0 && self.large.range(..end).next_back().is_some_and(|(a, b)| a + b.size.max(1) > addr));
+            || (page.meta().large > 0
+                && self.large.range(..end).next_back().is_some_and(|(a, b)| a + b.size.max(1) > addr));
         if blocked {
             if page.is_empty() {
                 self.pages.remove(&p);
             }
             return false;
         }
-        page.blocks.insert(i, (addr, al));
+        // The free ranges first: a page left with no other record than
+        // its free ranges is then small again before the block goes in,
+        // rather than boxed and unboxed for every block allocated there.
         let (lo, hi) = ((addr - base) as u16, (end - base) as u16);
-        if page.whole_free {
+        if page.meta().whole_free {
             // The page is no longer free from end to end: what is left of
             // it is, in pieces of its own.
-            page.whole_free = false;
-            page.free = [(0, lo), (hi, PAGE_SIZE as u16)].into_iter().filter(|(l, h)| l < h).collect();
+            page.meta_mut().whole_free = false;
+            page.set_free([(0, lo), (hi, PAGE_SIZE as u16)].into_iter().filter(|(l, h)| l < h).collect());
             self.free_pages.remove(base, base + PAGE_SIZE);
         } else {
             page.remove_free(lo, hi);
         }
+        page.insert_block(i, (addr, al));
         self.count += 1;
         true
     }
@@ -1474,14 +1499,14 @@ impl Heap {
         let p = addr / PAGE_SIZE;
         let base = p * PAGE_SIZE;
         let page = self.pages.get_mut(&p)?;
-        let i = page.blocks.as_slice().binary_search_by_key(&addr, |(a, _)| *a).ok()?;
-        let al = page.blocks.as_slice()[i].1;
+        let i = page.blocks().binary_search_by_key(&addr, |(a, _)| *a).ok()?;
+        let al = page.blocks()[i].1;
         let end = addr + al.size.max(1);
         if al.born_ns > ts {
             return None;
         }
-        page.blocks.remove(i);
-        if !page.whole_free {
+        page.remove_block(i);
+        if !page.meta().whole_free {
             page.insert_free((addr - base) as u16, (end - base) as u16);
         }
         if page.is_empty() {
