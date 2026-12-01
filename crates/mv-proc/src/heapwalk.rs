@@ -5,11 +5,11 @@
 //! What this reads is glibc's malloc, in the layouts of the versions in
 //! [`layout_for`]: 2.43's was checked against its source and a running
 //! program, the older ones against the debug information of the C library of
-//! Ubuntu 20.04, 22.04 and 24.04 and of Debian 13 and their programs. Memory
-//! comes in arenas: the main arena, whose state is a variable of the C library
-//! and whose memory is the brk heap (`[heap]`), and arenas for other threads,
-//! each in heaps of 64 MiB reserved address space (aligned to 64 MiB) that
-//! start with a `heap_info` record; the first heap of an arena holds the
+//! Ubuntu 20.04, 22.04 and 24.04, Debian 13 and Fedora 43, and their programs.
+//! Memory comes in arenas: the main arena, whose state is a variable of the C
+//! library and whose memory is the brk heap (`[heap]`), and arenas for other
+//! threads, each in heaps of 64 MiB reserved address space (aligned to 64 MiB)
+//! that start with a `heap_info` record; the first heap of an arena holds the
 //! arena's state right after it. The states are linked in a ring through their
 //! `next` field. Each heap is a sequence of chunks, each starting with a header
 //! that holds its size and, in its lowest bit, whether the chunk before it is
@@ -135,10 +135,11 @@ const GLIBC_2_35: Layout = Layout {
     key_is_struct: false,
 };
 
-/// The layout of glibc `version`'s malloc, if the walker knows it: 2.31 and
-/// 2.35 to 2.41 (2.42 was never checked) and 2.43. 2.32 to 2.34 differ
-/// from their neighbours only in fields known from the source (the size of
-/// `heap_info`, safe-linking from 2.32, the random key from 2.34).
+/// The layout of glibc `version`'s malloc, if the walker knows it: 2.30 to
+/// 2.43. 2.32 to 2.34 differ from their neighbours only in fields known
+/// from the source (the size of `heap_info`, safe-linking from 2.32, the
+/// random key from 2.34); 2.42 has the older arena, with its fast bins,
+/// and 2.43's cache of 76 bins (checked on Fedora 43).
 pub fn layout_for(version: &str) -> Option<Layout> {
     let (major, minor) = version.split_once('.')?;
     let minor: u32 = minor.split('.').next()?.parse().ok()?;
@@ -147,6 +148,13 @@ pub fn layout_for(version: &str) -> Option<Layout> {
     }
     match minor {
         43 => Some(GLIBC_2_43),
+        42 => Some(Layout {
+            tcache_bins: GLIBC_2_43.tcache_bins,
+            tcache_entries: GLIBC_2_43.tcache_entries,
+            tcache_struct_bytes: GLIBC_2_43.tcache_struct_bytes,
+            tcache_struct_chunk: GLIBC_2_43.tcache_struct_chunk,
+            ..GLIBC_2_35
+        }),
         35..=41 => Some(GLIBC_2_35),
         30..=34 => Some(Layout {
             heap_info: 0x20,
@@ -160,7 +168,7 @@ pub fn layout_for(version: &str) -> Option<Layout> {
 }
 
 /// The versions of glibc whose layout the walker knows, as said to users.
-pub const GLIBC: &str = "2.30 to 2.41 and 2.43";
+pub const GLIBC: &str = "2.30 to 2.43";
 
 /// Why a walk could not be done now, but may succeed if tried again.
 #[derive(Debug)]
@@ -960,12 +968,12 @@ mod tests {
     /// (2.31).
     #[test]
     fn older_layouts_walk_their_fast_bins_and_caches() {
-        for v in ["2.31", "2.33", "2.35", "2.39", "2.41"] {
+        for v in ["2.31", "2.33", "2.35", "2.39", "2.41", "2.42"] {
             walk_a_thread_arena(&layout_for(v).unwrap());
         }
         assert_eq!(layout_for("2.43"), Some(GLIBC_2_43));
-        assert_eq!(layout_for("2.42"), None, "never checked");
         assert_eq!(layout_for("2.29"), None);
+        assert_eq!(layout_for("2.44"), None, "not known yet");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 #!/bin/bash
 # glibc-matrix.sh [IMAGE...]: the heap walker on other versions of glibc.
 #
-# For each container image (by default Ubuntu 20.04, 22.04 and 24.04 and
-# Debian 13: glibc 2.31, 2.35, 2.39 and 2.41), builds the C++ testbed
+# For each container image (by default Ubuntu 20.04, 22.04 and 24.04,
+# Debian 13 and Fedora 43: glibc 2.31, 2.35, 2.39, 2.41 and 2.42; the
+# images use apt or dnf), builds the C++ testbed
 # inside it with that distribution's compiler and C library, runs the
 # testbed's first phase there, and walks its heap from this machine, as
 # root, with the heapwalk example, which checks every block the program
@@ -23,6 +24,7 @@ images=("$@")
     docker.io/library/ubuntu:22.04
     docker.io/library/ubuntu:24.04
     docker.io/library/debian:13
+    registry.fedoraproject.org/fedora:43
 )
 # On disk, not in /tmp, which may be memory.
 work=$(mktemp -d -p "${MATRIX_DIR:-$HOME}" mv-glibc-matrix.XXXXXX)
@@ -35,7 +37,11 @@ for image in "${images[@]}"; do
         -v "$root/crates/mv-testbed/cpp:/src:ro" -v "$root/include:/include:ro" -v "$out:/out" "$image" \
         sh -c '
             export DEBIAN_FRONTEND=noninteractive
-            (apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ libc6-dev) >/out/build.log 2>&1 || exit 1
+            if command -v apt-get >/dev/null; then
+                (apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ libc6-dev) >/out/build.log 2>&1 || exit 1
+            else
+                dnf -q -y install gcc-c++ procps-ng >/out/build.log 2>&1 || exit 1
+            fi
             g++ -O2 -std=c++17 -pthread -fno-omit-frame-pointer -I/include /src/heap_workers.cpp -o /out/heap-workers \
                 >>/out/build.log 2>&1 || exit 1
             ldd --version | head -1 >/out/glibc
