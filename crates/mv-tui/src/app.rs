@@ -823,16 +823,26 @@ impl App {
         self
     }
 
-    /// Replays a recorded file. The timeline is built from all of its
-    /// events, and the view starts at the end, showing the final state.
+    /// Replays a recorded file, and the view starts at the end, showing the
+    /// final state. The timeline is the summary the recorder kept, or else
+    /// built from all of the recording's events.
     pub fn replaying(mut self, mut player: Player) -> App {
-        let mut timeline = Timeline::default();
-        if let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
+        let summary = player
+            .reader()
+            .reopen()
+            .ok()
+            .and_then(|mut r| r.summary())
+            .and_then(|raw| crate::history::timeline_from_summary(&raw));
+        let summarized = summary.is_some();
+        let mut timeline = summary.unwrap_or_default();
+        if !summarized && let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
             self.set_status(format!("reading the recording: {e:#}"));
         }
-        // Snapshots only: the time and the memory curve come from the snapshots
-        // themselves.
-        if player.snapshots_only() {
+        if summarized {
+            // The heap curve and the threads' rates are in it too.
+        } else if player.snapshots_only() {
+            // Snapshots only: the time and the memory curve come from the
+            // snapshots themselves.
             if let Some((first, last)) = player.time_range() {
                 (timeline.start, timeline.end) = (Some(first), last);
             }

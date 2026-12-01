@@ -10,6 +10,8 @@ mv-core.workspace = true
 mv-format.workspace = true
 anyhow.workspace = true
 ratatui.workspace = true
+serde.workspace = true
+postcard = { version = "1", features = ["use-std"] }
 
 [dev-dependencies]
 insta = "1"

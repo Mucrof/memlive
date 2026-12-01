@@ -59,7 +59,7 @@ pub struct RecordingInfo {
 /// live heap. When [`MAX_BUCKETS`] of them no longer span the session they
 /// double in length, merged two by two, so that however long the session,
 /// no peak is lost: only when it happened gets coarser.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Timeline {
     /// Events in each bucket.
     pub events: Vec<u32>,
@@ -111,7 +111,7 @@ impl Default for Timeline {
 
 /// A moment the user (`m`) or the program (`MV_MARK`, include/mviewer.h)
 /// named.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mark {
     pub t: u64,
     pub label: Arc<str>,
@@ -122,7 +122,7 @@ pub struct Mark {
 
 /// The lowest, highest and latest value a quantity took in a bucket of
 /// time; an empty bucket has `min > max`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Extremes {
     pub min: u64,
     pub max: u64,
@@ -210,7 +210,7 @@ impl Sample {
 
 /// A thread's allocations and frees over time, as running totals at the
 /// moments they changed.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ThreadSeries {
     /// `(time, allocations, frees)`.
     pub points: Vec<(u64, u64, u64)>,
@@ -480,6 +480,58 @@ pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
         }
         t = (t + SAMPLE_NS).min(last);
     }
+}
+
+/// The timeline of a recording, kept by the recorder while it records and
+/// stored at its end, so that a replay starts from it instead of decoding every
+/// event twice: once for the timeline, once more, applied to a model, for the
+/// heap curve and the threads' rates. It observes the events as the live
+/// interface does (see `App::ingest`), after the recorder applied each to its
+/// model.
+pub struct TimelineSummary {
+    timeline: Timeline,
+}
+
+/// The version of a stored summary: one of another version is not used
+/// (the replay then reads every event, as without one).
+const SUMMARY_VERSION: u32 = 1;
+
+impl mv_format::Summarizer for TimelineSummary {
+    fn observe(&mut self, model: &Model, e: &Event) {
+        self.timeline.observe(e);
+        let heap = model.heap();
+        if heap.since_ns.is_some() {
+            self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
+        }
+        if e.ts_ns >= self.timeline.next_sample_ns {
+            self.timeline.add(Sample::of(model, e.ts_ns));
+        }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let mut out = SUMMARY_VERSION.to_le_bytes().to_vec();
+        match postcard::to_extend(&self.timeline, out) {
+            Ok(bytes) => {
+                out = bytes;
+                out
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// A summarizer of the timeline, for a recording that is kept.
+pub fn summarizer() -> Box<dyn mv_format::Summarizer> {
+    Box::new(TimelineSummary { timeline: Timeline::default() })
+}
+
+/// The timeline a recording's summary holds, if it is of this version.
+pub fn timeline_from_summary(raw: &[u8]) -> Option<Timeline> {
+    let (version, rest) = raw.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*version) != SUMMARY_VERSION {
+        return None;
+    }
+    postcard::from_bytes(rest).ok()
 }
 
 /// A cell whose changes stop playback ("a data breakpoint in time") or are

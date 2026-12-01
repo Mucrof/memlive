@@ -577,6 +577,7 @@ fn record(
         owner: invoking_user(),
         snapshots_every: snapshots,
         forward_exit_only: true,
+        summarizer: Some(mv_tui::history::summarizer),
         ..WriterConfig::default()
     };
     let recorder = Recorder::spawn(path, &header, cfg, collected, forward, None, None)
@@ -1704,7 +1705,10 @@ fn start_recording(
     // exists there is opened. It is capped; a recording asked for with
     // --record is not.
     let owner = invoking_user();
-    let cfg = WriterConfig { exclusive: !*kept, owner, ..WriterConfig::default() };
+    // A recording that is kept ends with the summary of its timeline, so
+    // that replaying it later need not read all of it.
+    let summarizer = (*kept).then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory);
+    let cfg = WriterConfig { exclusive: !*kept, owner, summarizer, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));

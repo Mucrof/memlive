@@ -1142,7 +1142,9 @@ dependencies = [
  "insta",
  "mv-core",
  "mv-format",
+ "postcard",
  "ratatui",
+ "serde",
 ]
 
 [[package]]

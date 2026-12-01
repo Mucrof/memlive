@@ -7,7 +7,7 @@ use std::time::Duration;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::vma::classify;
 use mv_core::{Body, Counters, Event, Message, Model, Perms, Source, Vma};
-use mv_format::{Header, Player, Reader, Recorder, Stop, Writer, WriterConfig};
+use mv_format::{ChunkKind, Header, Player, Reader, Recorder, Stop, Writer, WriterConfig};
 
 /// A small deterministic pseudo-random generator (no dependencies needed).
 struct Rng(u64);
@@ -599,4 +599,103 @@ fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
         lines[4]
     );
     let _ = std::fs::remove_file(&path);
+}
+
+/// A heap over 64 MiB with blocks allocated and freed at random, so that
+/// each chunk of events touches a scattered part of it.
+fn heap_session(n: usize, seed: u64) -> Vec<Event> {
+    let mut rng = Rng(seed);
+    let mut ts = 1_000_000_000u64;
+    let mut live: Vec<u64> = Vec::new();
+    let mut events = vec![Event::new(ts, Source::Launcher, Body::map(vma(BASE, BASE + (64 << 20), "rw-p")))];
+    for _ in 0..n {
+        ts += 1 + rng.below(1000);
+        let body = if live.is_empty() || rng.below(2) == 0 {
+            let addr = BASE + rng.below(1 << 20) * 64;
+            live.push(addr);
+            Body::Alloc { addr, size: 48, stack: 0 }
+        } else {
+            let addr = live.swap_remove(rng.below(live.len() as u64) as usize);
+            Body::Free { addr, size: None }
+        };
+        events.push(Event::new(ts, Source::Agent, body));
+    }
+    events
+}
+
+/// What each event chunk touched: a biography decodes only the chunks that can
+/// hold events of its range, and finds exactly what a scan of every chunk
+/// finds, in a finished recording and in a live one.
+#[test]
+fn biographies_skip_the_chunks_that_cannot_hold_their_range() {
+    let events = heap_session(60_000, 11);
+    let path = temp_path("touches");
+    let cfg = WriterConfig { chunk_events: 1024, ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    let index = w.index();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    w.sync().unwrap();
+    // Every chunk's events, decoded, for the reference.
+    let mut reader = Reader::open_live(&path, index).unwrap();
+    let all: Vec<(u64, Event)> = {
+        let mut all = Vec::new();
+        for meta in reader.chunks().into_iter().filter(|c| c.kind == ChunkKind::Events) {
+            for (k, e) in reader.read_events(&meta).unwrap().into_iter().enumerate() {
+                all.push((meta.first_index + k as u64, e));
+            }
+        }
+        all
+    };
+    let check = |reader: &mut Reader, what: &str| {
+        let mut skipped = 0;
+        for (start, end) in
+            [(BASE + 0x1000, BASE + 0x1040), (BASE + (1 << 25), BASE + (1 << 25) + 0x10000), (BASE, BASE + 64)]
+        {
+            let bio = mv_format::biography::scan(reader, start, end, |_| true).unwrap();
+            let expected: Vec<u64> =
+                all.iter().filter(|(_, e)| mv_format::biography::touches(e, start, end)).map(|(i, _)| *i).collect();
+            assert_eq!(bio.events.iter().map(|(i, _)| *i).collect::<Vec<_>>(), expected, "{what}: {start:x}..{end:x}");
+            skipped += bio.skipped_chunks;
+        }
+        assert!(skipped > 0, "{what}: no chunk was skipped");
+    };
+    check(&mut reader, "live");
+    w.finish().unwrap();
+    let mut reader = Reader::open(&path).unwrap();
+    assert!(reader.chunks().iter().any(|c| c.kind == ChunkKind::Touches));
+    check(&mut reader, "finished");
+    std::fs::remove_file(&path).unwrap();
+}
+
+struct Counting(u64);
+
+impl mv_format::Summarizer for Counting {
+    fn observe(&mut self, model: &Model, _: &Event) {
+        self.0 = model.events_applied();
+    }
+    fn finish(&mut self) -> Vec<u8> {
+        self.0.to_le_bytes().to_vec()
+    }
+}
+
+/// A recording that is kept ends with its summarizer's summary.
+#[test]
+fn a_summary_is_stored_at_the_end() {
+    let events = session(3_000, 5);
+    let path = temp_path("summary");
+    let cfg = WriterConfig { summarizer: Some(|| Box::new(Counting(0))), ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    w.finish().unwrap();
+    let mut reader = Reader::open(&path).unwrap();
+    assert_eq!(reader.summary(), Some(3_000u64.to_le_bytes().to_vec()));
+    std::fs::remove_file(&path).unwrap();
+    // Without a summarizer, none.
+    write(&path, &events);
+    assert_eq!(Reader::open(&path).unwrap().summary(), None);
+    std::fs::remove_file(&path).unwrap();
 }

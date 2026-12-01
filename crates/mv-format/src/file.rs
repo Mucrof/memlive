@@ -29,6 +29,7 @@ use mv_core::contents::Capture;
 use mv_core::{Body, Event, Model};
 use serde::{Deserialize, Serialize};
 
+use crate::biography::Touches;
 use crate::codec;
 
 const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
@@ -50,9 +51,11 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// and their descriptions in the stream and the model; version 16, what a
 /// filtered recording kept, in its header; version 17, blocks across pages and
 /// whole free pages kept apart from the heap's page records; version 18, the
-/// blocks an unmap took whose free has not arrived yet. Older files cannot be
-/// read: neither their keyframes nor their events decode with the newer model.
-pub const VERSION: u32 = 18;
+/// blocks an unmap took whose free has not arrived yet; version 19, a summary
+/// of the timeline and what each event chunk touched, at the end. Older files
+/// cannot be read: neither their keyframes nor their events decode with the
+/// newer model.
+pub const VERSION: u32 = 19;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -95,6 +98,12 @@ pub enum ChunkKind {
     /// `first_index` the position of the capture's description in the stream of
     /// events.
     Contents = 4,
+    /// The timeline of the whole recording, as its summarizer kept it: bytes
+    /// that only the interface reads.
+    Summary = 5,
+    /// What each event chunk changed ([`Touches`]), for biographies: a list
+    /// of (the chunk's offset, its touches), written at close.
+    Touches = 6,
 }
 
 impl ChunkKind {
@@ -104,6 +113,8 @@ impl ChunkKind {
             2 => Some(ChunkKind::Keyframe),
             3 => Some(ChunkKind::Index),
             4 => Some(ChunkKind::Contents),
+            5 => Some(ChunkKind::Summary),
+            6 => Some(ChunkKind::Touches),
             _ => None,
         }
     }
@@ -171,7 +182,29 @@ impl ChunkMeta {
 
 /// The chunk list of a recording, shared between a writer and readers of
 /// the same file while it is still being written (live rewind).
-pub type SharedIndex = Arc<Mutex<Vec<ChunkMeta>>>;
+pub type SharedIndex = Arc<Mutex<Index>>;
+
+/// The chunks written so far, and what each event chunk among them
+/// touched, by its offset: shared by the writer and the readers of a
+/// recording still being written.
+#[derive(Clone, Debug, Default)]
+pub struct Index {
+    pub chunks: Vec<ChunkMeta>,
+    pub touches: std::collections::HashMap<u64, Arc<Touches>>,
+}
+
+/// Keeps a summary of a recording while it is written, stored at its end
+/// ([`ChunkKind::Summary`]). The format does not read it: whoever replays the
+/// recording does (the interface's timeline).
+pub trait Summarizer: Send {
+    /// After `event` was applied to `model`.
+    fn observe(&mut self, model: &Model, event: &Event);
+    /// The summary, once every event was observed.
+    fn finish(&mut self) -> Vec<u8>;
+}
+
+/// Makes a summarizer for a recording.
+pub type SummarizerFactory = fn() -> Box<dyn Summarizer>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct WriterConfig {
@@ -207,6 +240,9 @@ pub struct WriterConfig {
     /// exit, for a caller that shows no events (`mviewer record`); the
     /// events are then recorded without a copy for the caller.
     pub forward_exit_only: bool,
+    /// Keeps a summary of the recording, stored at its end: for recordings that
+    /// are kept, not for a rewind buffer.
+    pub summarizer: Option<SummarizerFactory>,
 }
 
 impl Default for WriterConfig {
@@ -220,6 +256,7 @@ impl Default for WriterConfig {
             owner: None,
             snapshots_every: None,
             forward_exit_only: false,
+            summarizer: None,
         }
     }
 }
@@ -241,6 +278,8 @@ pub struct Writer {
     last_keyframe: Option<(u64, u64)>,
     /// Captures of memory contents written, and the bytes they copied.
     captures: (u64, u64),
+    /// Keeps the summary written at the end, if asked for.
+    summary: Option<Box<dyn Summarizer>>,
 }
 
 /// The thread that writes chunks, and what it reports.
@@ -298,6 +337,8 @@ enum Job {
         keep: u64,
         reply: Sender<Result<Option<u64>>>,
     },
+    /// The summary of the recording, written as a chunk of its own.
+    Summary(Vec<u8>),
     Finish(Sender<Result<()>>),
 }
 
@@ -323,6 +364,8 @@ impl Out {
                 Job::Events { events, first_index } => self.write_events(&events, first_index),
                 Job::Keyframe { raw, applied, ts } => self.write_keyframe(&raw, applied, ts),
                 Job::Contents { capture, ts, first_index } => self.write_contents(&capture, ts, first_index),
+                Job::Summary(_) if failed => Ok(()),
+                Job::Summary(raw) => self.write_summary(&raw),
                 Job::Sync(reply) => {
                     let _ = reply.send(());
                     Ok(())
@@ -367,7 +410,7 @@ impl Out {
         if meta.kind != ChunkKind::Index
             && let Ok(mut idx) = self.index.lock()
         {
-            idx.push(meta);
+            idx.chunks.push(meta);
         }
         Ok(())
     }
@@ -388,9 +431,30 @@ impl Out {
             crc: 0,
         };
         let before = self.pos;
+        // What the chunk touched, for biographies: known to readers as soon
+        // as the chunk is.
+        let touches = Arc::new(Touches::of(events));
+        if let Ok(mut idx) = self.index.lock() {
+            idx.touches.insert(before, touches);
+        }
         self.write_chunk(meta, &raw)?;
         self.state.event_bytes_since_keyframe.fetch_add(self.pos - before, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn write_summary(&mut self, raw: &[u8]) -> Result<()> {
+        let meta = ChunkMeta {
+            offset: 0,
+            kind: ChunkKind::Summary,
+            first_index: 0,
+            count: 0,
+            t_first: 0,
+            t_last: 0,
+            raw_len: 0,
+            comp_len: 0,
+            crc: 0,
+        };
+        self.write_chunk(meta, raw)
     }
 
     fn write_keyframe(&mut self, raw: &[u8], applied: u64, ts: u64) -> Result<()> {
@@ -436,20 +500,26 @@ impl Out {
         // The chunks before the cut, in write order, so by offset.
         let (cut, taken) = {
             let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
-            let Some(k) = index.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied() else {
+            let Some(k) = index.chunks.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied()
+            else {
                 return Ok(None);
             };
             if k.offset <= self.kept_from {
                 return Ok(None);
             }
-            let first = index.partition_point(|c| c.offset < k.offset);
-            (k, index.drain(..first).collect::<Vec<_>>())
+            let first = index.chunks.partition_point(|c| c.offset < k.offset);
+            let taken: Vec<ChunkMeta> = index.chunks.drain(..first).collect();
+            let touches: Vec<_> =
+                taken.iter().filter_map(|c| index.touches.remove(&c.offset).map(|t| (c.offset, t))).collect();
+            (k, (taken, touches))
         };
         let len = cut.offset - self.kept_from;
         if let Err(e) = punch_hole(self.out.get_ref(), self.kept_from, len) {
             // Their bytes are still there: readers may go back to them.
             if let Ok(mut index) = self.index.lock() {
-                index.splice(0..0, taken);
+                let (chunks, touches) = taken;
+                index.chunks.splice(0..0, chunks);
+                index.touches.extend(touches);
             }
             return Err(e).context("giving back the oldest part of the recording");
         }
@@ -461,7 +531,32 @@ impl Out {
 
     /// Writes the index and the footer.
     fn finish(&mut self) -> Result<()> {
-        let chunks = self.index.lock().map(|i| i.clone()).unwrap_or_default();
+        // What each event chunk touched, in one chunk before the index.
+        let touches: Vec<(u64, Touches)> = self
+            .index
+            .lock()
+            .map(|i| {
+                let mut t: Vec<(u64, Touches)> = i.touches.iter().map(|(&o, t)| (o, (**t).clone())).collect();
+                t.sort_unstable_by_key(|(o, _)| *o);
+                t
+            })
+            .unwrap_or_default();
+        if !touches.is_empty() {
+            let raw = postcard::to_stdvec(&touches).context("encoding what the chunks touched")?;
+            let meta = ChunkMeta {
+                offset: 0,
+                kind: ChunkKind::Touches,
+                first_index: 0,
+                count: touches.len() as u32,
+                t_first: 0,
+                t_last: 0,
+                raw_len: 0,
+                comp_len: 0,
+                crc: 0,
+            };
+            self.write_chunk(meta, &raw)?;
+        }
+        let chunks = self.index.lock().map(|i| i.chunks.clone()).unwrap_or_default();
         let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
         let index_offset = self.pos;
         let meta = ChunkMeta {
@@ -519,7 +614,7 @@ impl Writer {
         out.write_all(&header_bytes)?;
         out.flush()?;
         let pos = 16 + header_bytes.len() as u64;
-        let index: SharedIndex = Arc::new(Mutex::new(Vec::new()));
+        let index: SharedIndex = Arc::new(Mutex::new(Index::default()));
         let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
         let out =
             Out { out, pos, index: index.clone(), kept_from: pos, forgotten: 0, bytes_raw: 0, state: state.clone() };
@@ -538,6 +633,7 @@ impl Writer {
             written_events: 0,
             last_keyframe: None,
             captures: (0, 0),
+            summary: cfg.summarizer.map(|make| make()),
         })
     }
 
@@ -648,12 +744,18 @@ impl Writer {
         let ts = event.ts_ns;
         if let Some(every) = self.cfg.snapshots_every {
             self.model.apply_ref(&event);
+            if let Some(s) = &mut self.summary {
+                s.observe(&self.model, &event);
+            }
             if self.last_keyframe.is_none_or(|(t, _)| ts.saturating_sub(t) >= every.as_nanos() as u64) {
                 self.write_keyframe(self.model.last_ts_ns())?;
             }
             return Ok(());
         }
         self.model.apply_ref(&event);
+        if let Some(s) = &mut self.summary {
+            s.observe(&self.model, &event);
+        }
         if self.pending.is_empty() {
             self.pending_since = Some(Instant::now());
         }
@@ -728,6 +830,12 @@ impl Writer {
         if self.cfg.snapshots_every.is_some() && self.last_keyframe.is_none_or(|(_, n)| n < self.model.events_applied())
         {
             self.write_keyframe(self.model.last_ts_ns())?;
+        }
+        if let Some(mut s) = self.summary.take() {
+            let raw = s.finish();
+            if !raw.is_empty() {
+                self.send(Job::Summary(raw))?;
+            }
         }
         let sink = self.sink.take().expect("present until finished");
         let (tx, rx) = channel();
@@ -857,7 +965,7 @@ impl Reader {
     pub fn chunks(&self) -> Vec<ChunkMeta> {
         match &self.index {
             IndexSource::Fixed(c) => c.clone(),
-            IndexSource::Live(shared) => shared.lock().map(|c| c.clone()).unwrap_or_default(),
+            IndexSource::Live(shared) => shared.lock().map(|i| i.chunks.clone()).unwrap_or_default(),
         }
     }
 
@@ -926,6 +1034,28 @@ impl Reader {
             bail!("chunk at {} is damaged (checksum mismatch)", meta.offset);
         }
         codec::decompress(&compressed, meta.raw_len as usize)
+    }
+
+    /// The summary the recorder kept, if the recording has one: written at
+    /// close, so not in a recording still being written or recovered after a
+    /// crash.
+    pub fn summary(&mut self) -> Option<Vec<u8>> {
+        let meta = self.chunks().into_iter().rfind(|c| c.kind == ChunkKind::Summary)?;
+        self.read_payload(&meta).ok()
+    }
+
+    /// What each event chunk touched, by the chunk's offset, as far as the
+    /// recording says: a chunk without an entry may hold anything.
+    pub fn touches(&mut self) -> std::collections::HashMap<u64, Arc<Touches>> {
+        if let IndexSource::Live(shared) = &self.index {
+            return shared.lock().map(|i| i.touches.clone()).unwrap_or_default();
+        }
+        let Some(meta) = self.chunks().into_iter().rfind(|c| c.kind == ChunkKind::Touches) else {
+            return Default::default();
+        };
+        let list: Vec<(u64, Touches)> =
+            self.read_payload(&meta).ok().and_then(|raw| postcard::from_bytes(&raw).ok()).unwrap_or_default();
+        list.into_iter().map(|(o, t)| (o, Arc::new(t))).collect()
     }
 
     pub fn read_events(&mut self, meta: &ChunkMeta) -> Result<Vec<Event>> {
