@@ -1,0 +1,61 @@
+#!/bin/bash
+# glibc-matrix.sh [IMAGE...]: the heap walker on other versions of glibc.
+#
+# For each container image (by default Ubuntu 20.04, 22.04 and 24.04 and
+# Debian 13: glibc 2.31, 2.35, 2.39 and 2.41), builds the C++ testbed
+# inside it with that distribution's compiler and C library, runs the
+# testbed's first phase there, and walks its heap from this machine, as
+# root, with the heapwalk example, which checks every block the program
+# says it holds: it must be a chunk in use with the usable size
+# malloc_usable_size gave. Exits with a failure if one image fails.
+#
+# Needs podman (the containers run as this user), sudo, network access for
+# the compiler, and the example built first:
+#   cargo build --release -p mv-proc --example heapwalk
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+walker=$root/target/release/examples/heapwalk
+[ -x "$walker" ] || { echo "build the walker first: cargo build --release -p mv-proc --example heapwalk"; exit 2; }
+images=("$@")
+[ ${#images[@]} -eq 0 ] && images=(
+    docker.io/library/ubuntu:20.04
+    docker.io/library/ubuntu:22.04
+    docker.io/library/ubuntu:24.04
+    docker.io/library/debian:13
+)
+# On disk, not in /tmp, which may be memory.
+work=$(mktemp -d -p "${MATRIX_DIR:-$HOME}" mv-glibc-matrix.XXXXXX)
+status=0
+for image in "${images[@]}"; do
+    name=mv-glibc-$$
+    out=$work/$(echo "$image" | tr '/:' '__')
+    mkdir -p "$out"
+    podman run -d --rm --name "$name" \
+        -v "$root/crates/mv-testbed/cpp:/src:ro" -v "$root/include:/include:ro" -v "$out:/out" "$image" \
+        sh -c '
+            export DEBIAN_FRONTEND=noninteractive
+            (apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ libc6-dev) >/out/build.log 2>&1 || exit 1
+            g++ -O2 -std=c++17 -pthread -fno-omit-frame-pointer -I/include /src/heap_workers.cpp -o /out/heap-workers \
+                >>/out/build.log 2>&1 || exit 1
+            ldd --version | head -1 >/out/glibc
+            (echo go; sleep 600) | MV_HEAP_BLOCKS=1 /out/heap-workers >/out/run.log' >/dev/null
+    # The first quiet point: the program then waits for the next line.
+    for _ in $(seq 1 600); do
+        grep -q '^quiet 1' "$out/run.log" 2>/dev/null && break
+        podman container exists "$name" || break
+        sleep 1
+    done
+    if ! grep -q '^quiet 1' "$out/run.log" 2>/dev/null; then
+        echo "== $image: the testbed did not run (see $out/build.log)"
+        status=1
+        podman stop -t 1 "$name" >/dev/null 2>&1
+        continue
+    fi
+    pid=$(pgrep -nx heap-workers)
+    echo "== $image: $(cat "$out/glibc"), pid $pid"
+    sudo "$walker" "$pid" 1 --blocks "$out/run.log" || status=1
+    podman stop -t 1 "$name" >/dev/null 2>&1
+done
+rm -rf "$work"
+exit $status

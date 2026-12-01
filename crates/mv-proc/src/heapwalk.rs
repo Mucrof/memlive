@@ -2,24 +2,29 @@
 //! of the heap from the program's memory, while its threads are stopped, and
 //! reports every chunk and its state.
 //!
-//! What this reads is glibc 2.43's malloc, whose layout was checked against
-//! its source and a running program. Memory comes in arenas: the main arena,
-//! whose state is a variable of the C library and whose memory is the brk heap
-//! (`[heap]`), and arenas for other threads, each in heaps of 64 MiB reserved
-//! address space (aligned to 64 MiB) that start with a `heap_info` record; the
-//! first heap of an arena holds the arena's state right after it. The states
-//! are linked in a ring through their `next` field. Each heap is a sequence of
-//! chunks, each starting with a header that holds its size and, in its lowest
-//! bit, whether the chunk before it is in use. The last chunk of an arena is
-//! its top chunk, free memory new chunks are cut from.
+//! What this reads is glibc's malloc, in the layouts of the versions in
+//! [`layout_for`]: 2.43's was checked against its source and a running
+//! program, the older ones against the debug information of the C library of
+//! Ubuntu 20.04, 22.04 and 24.04 and of Debian 13 and their programs. Memory
+//! comes in arenas: the main arena, whose state is a variable of the C library
+//! and whose memory is the brk heap (`[heap]`), and arenas for other threads,
+//! each in heaps of 64 MiB reserved address space (aligned to 64 MiB) that
+//! start with a `heap_info` record; the first heap of an arena holds the
+//! arena's state right after it. The states are linked in a ring through their
+//! `next` field. Each heap is a sequence of chunks, each starting with a header
+//! that holds its size and, in its lowest bit, whether the chunk before it is
+//! in use. The last chunk of an arena is its top chunk, free memory new chunks
+//! are cut from.
 //!
 //! Free chunks are in one of two places. Those in the arena's bins have the
 //! in-use bit of the next chunk cleared. Those in a thread's cache (tcache)
 //! still look in use; glibc marks them by writing a process-wide random
 //! value (the tcache key) into their second word, which is how the walker
 //! tells them, and each thread's cache structure lists them in chains whose
-//! links are masked ("safe-linking": each link is XORed with its own
-//! address shifted right by 12 bits). glibc 2.43 has no fast bins.
+//! links are masked ("safe-linking", from glibc 2.32: each link is XORed
+//! with its own address shifted right by 12 bits). Before glibc 2.43 an
+//! arena also has fast bins: lists of small free chunks that still look in
+//! use, read from the arena's state.
 //!
 //! The main arena's state is not an exported symbol. With other arenas, the
 //! ring leads to it; without, it is found by its shape: an empty bin is a
@@ -47,16 +52,10 @@ use crate::stop::{Stopped, StoppedThread};
 /// Reserved size and alignment of a heap of a thread arena
 /// (`HEAP_MAX_SIZE`: twice the largest mmap threshold, 32 MiB).
 pub const HEAP_MAX: u64 = 64 << 20;
-/// `sizeof (heap_info)`: arena, previous heap, size, mprotected size, page
-/// size, padding.
-const HEAP_INFO: u64 = 0x30;
-/// `sizeof (struct malloc_state)` in glibc 2.43, and its fields.
-const STATE_SIZE: u64 = 2112;
-const STATE_TOP: usize = 8;
-const STATE_BINS: usize = 24;
-const STATE_NEXT: usize = 2072;
 /// The bins: 127 pairs of list pointers (`NBINS` 128, bin 0 unused).
 const BINS: usize = 127;
+/// The fast bins of glibc before 2.43 (`NFASTBINS`).
+const FASTBINS: usize = 10;
 /// `flags` bit of an arena whose memory is not one contiguous region.
 const NONCONTIGUOUS: u32 = 2;
 const PREV_INUSE: u64 = 1;
@@ -64,22 +63,104 @@ const IS_MMAPPED: u64 = 2;
 const SIZE_BITS: u64 = 7;
 const CHUNK_HDR: u64 = 16;
 const MINSIZE: u64 = 32;
-/// The cache structure of a thread: `uint16_t num_slots[76]` and
-/// `tcache_entry *entries[76]` (64 bins of one size each, 12 for larger
-/// chunks up to 4 MiB), 760 bytes, in a chunk of 0x300.
-const TCACHE_BINS: usize = 76;
+/// The tcache's bins of one size each.
 const TCACHE_SMALL_BINS: usize = 64;
-const TCACHE_ENTRIES: usize = 152;
-const TCACHE_STRUCT_BYTES: usize = 760;
-const TCACHE_STRUCT_CHUNK: u64 = 0x300;
 /// How far below a thread's thread pointer its static thread-local storage
 /// is searched for glibc's variables.
 const TLS_WINDOW: u64 = 16 << 10;
 /// Memory is read in windows of this size.
 const WINDOW: u64 = 64 << 10;
 
-/// The version of glibc whose layout the walker knows.
-pub const GLIBC: &str = "2.43";
+/// Where glibc keeps what the walker reads, in one version of its malloc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// `sizeof (heap_info)`: arena, previous heap, size, mprotected size,
+    /// then (from glibc 2.35) the page size and padding.
+    heap_info: u64,
+    /// Whether `heap_info` has the page size (glibc 2.35 and later).
+    heap_pagesize: bool,
+    /// `sizeof (struct malloc_state)`, and where its fields are.
+    state_size: u64,
+    state_top: usize,
+    state_bins: usize,
+    state_next: usize,
+    /// Where the fast bins are (glibc before 2.43).
+    state_fastbins: Option<usize>,
+    /// The thread's cache structure: `uint16_t num_slots[BINS]` then the
+    /// list heads, in a chunk of `tcache_struct_chunk` bytes.
+    tcache_bins: usize,
+    tcache_entries: usize,
+    tcache_struct_bytes: usize,
+    tcache_struct_chunk: u64,
+    /// List links are masked (glibc 2.32 and later).
+    safe_linking: bool,
+    /// The key that marks a cached chunk is the address of its thread's
+    /// cache structure (glibc 2.29 to 2.33), not one random value.
+    key_is_struct: bool,
+}
+
+/// glibc 2.43: no fast bins, 76 cache bins (64 of one size each, 12 for
+/// larger chunks up to 4 MiB).
+const GLIBC_2_43: Layout = Layout {
+    heap_info: 0x30,
+    heap_pagesize: true,
+    state_size: 2112,
+    state_top: 8,
+    state_bins: 24,
+    state_next: 2072,
+    state_fastbins: None,
+    tcache_bins: 76,
+    tcache_entries: 152,
+    tcache_struct_bytes: 760,
+    tcache_struct_chunk: 0x300,
+    safe_linking: true,
+    key_is_struct: false,
+};
+
+/// glibc 2.35 to 2.41: ten fast bins before the top chunk, 64 cache bins,
+/// a random key (checked on 2.35, 2.39 and 2.41).
+const GLIBC_2_35: Layout = Layout {
+    heap_info: 0x30,
+    heap_pagesize: true,
+    state_size: 2200,
+    state_top: 96,
+    state_bins: 112,
+    state_next: 2160,
+    state_fastbins: Some(16),
+    tcache_bins: 64,
+    tcache_entries: 128,
+    tcache_struct_bytes: 640,
+    tcache_struct_chunk: 0x290,
+    safe_linking: true,
+    key_is_struct: false,
+};
+
+/// The layout of glibc `version`'s malloc, if the walker knows it: 2.31 and
+/// 2.35 to 2.41 (2.42 was never checked) and 2.43. 2.32 to 2.34 differ
+/// from their neighbours only in fields known from the source (the size of
+/// `heap_info`, safe-linking from 2.32, the random key from 2.34).
+pub fn layout_for(version: &str) -> Option<Layout> {
+    let (major, minor) = version.split_once('.')?;
+    let minor: u32 = minor.split('.').next()?.parse().ok()?;
+    if major != "2" {
+        return None;
+    }
+    match minor {
+        43 => Some(GLIBC_2_43),
+        35..=41 => Some(GLIBC_2_35),
+        30..=34 => Some(Layout {
+            heap_info: 0x20,
+            heap_pagesize: false,
+            safe_linking: minor >= 32,
+            key_is_struct: minor < 34,
+            ..GLIBC_2_35
+        }),
+        _ => None,
+    }
+}
+
+/// The versions of glibc whose layout the walker knows, as said to users.
+pub const GLIBC: &str = "2.30 to 2.41 and 2.43";
 
 /// Why a walk could not be done now, but may succeed if tried again.
 #[derive(Debug)]
@@ -95,6 +176,10 @@ pub enum Busy {
 /// arenas still locked are left out. Returns the time the threads were
 /// stopped at (CLOCK_MONOTONIC) and what was found.
 pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
+    let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
+        bail!("the process has exited");
+    };
+    let layout = check_glibc(pid, &maps)?;
     let mut tried = 0;
     loop {
         let stopped = Stopped::all(pid, Duration::from_secs(2))?;
@@ -103,7 +188,7 @@ pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, 
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        let result = walk(&mem, &maps, stopped.threads(), tried >= retries);
+        let result = walk(&mem, &maps, stopped.threads(), &layout, tried >= retries);
         let stopped_ns = stopped.elapsed().as_nanos() as u64;
         drop(stopped);
         match result {
@@ -180,10 +265,6 @@ impl Drop for HeapWalker {
 }
 
 fn walk_once(pid: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
-    let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
-        bail!("the process has exited");
-    };
-    check_glibc(pid, &maps)?;
     walk_process(pid, RETRIES, clock)
 }
 
@@ -245,26 +326,33 @@ struct State {
     top: u64,
     next: u64,
     bins: Vec<(u64, u64)>,
+    /// The fast bins' first chunks (glibc before 2.43).
+    fastbins: Vec<u64>,
+    bins_at: usize,
 }
 
 impl State {
-    fn read(mem: &dyn MemoryReader, addr: u64) -> Option<State> {
-        let b = read_bytes(mem, addr, STATE_SIZE as usize)?;
-        let bins = (0..BINS).map(|i| (word(&b, STATE_BINS + 16 * i), word(&b, STATE_BINS + 16 * i + 8))).collect();
+    fn read(mem: &dyn MemoryReader, addr: u64, l: &Layout) -> Option<State> {
+        let b = read_bytes(mem, addr, l.state_size as usize)?;
+        let bins = (0..BINS).map(|i| (word(&b, l.state_bins + 16 * i), word(&b, l.state_bins + 16 * i + 8))).collect();
+        let fastbins =
+            l.state_fastbins.map_or_else(Vec::new, |at| (0..FASTBINS).map(|i| word(&b, at + 8 * i)).collect());
         Some(State {
             addr,
             mutex: u32::from_le_bytes(b[0..4].try_into().expect("4 bytes")),
             flags: u32::from_le_bytes(b[4..8].try_into().expect("4 bytes")),
-            top: word(&b, STATE_TOP),
-            next: word(&b, STATE_NEXT),
+            top: word(&b, l.state_top),
+            next: word(&b, l.state_next),
             bins,
+            fastbins,
+            bins_at: l.state_bins,
         })
     }
 
     /// The address an empty bin `i` (from 0) points to: the place a chunk
     /// header would have if its list pointers were the bin's.
     fn bin_self(&self, i: usize) -> u64 {
-        self.addr + STATE_BINS as u64 + 16 * i as u64 - 16
+        self.addr + self.bins_at as u64 + 16 * i as u64 - 16
     }
 
     /// Whether this is an arena's state: every bin is empty (both its
@@ -345,8 +433,8 @@ fn walk_chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result
     }
 }
 
-/// The tcache bin a chunk of `size` bytes goes to.
-fn tcache_bin(size: u64) -> Option<usize> {
+/// The tcache bin a chunk of `size` bytes goes to, of `bins`.
+fn tcache_bin(size: u64, bins: usize) -> Option<usize> {
     if size < MINSIZE {
         return None;
     }
@@ -357,23 +445,28 @@ fn tcache_bin(size: u64) -> Option<usize> {
     // Larger chunks: one bin per power of two above the largest small one.
     let max_small = (TCACHE_SMALL_BINS as u64 - 1) * 16 + MINSIZE;
     let i = TCACHE_SMALL_BINS + (size.leading_zeros() as usize).abs_diff(max_small.leading_zeros() as usize);
-    (i < TCACHE_BINS).then_some(i)
+    (i < bins).then_some(i)
 }
 
 /// A thread's cache structure, if the chunk whose block is at `block`
 /// holds one: every non-empty list starts at a chunk of its bin's size,
 /// which looks in use. Returns the list heads and the key found in them.
-fn tcache_heads(w: &mut Window, block: u64, chunks: &HashMap<u64, Raw>) -> Option<(Vec<u64>, HashMap<u64, u32>)> {
-    let b = w.bytes(block, TCACHE_STRUCT_BYTES)?;
+fn tcache_heads(
+    w: &mut Window,
+    block: u64,
+    chunks: &HashMap<u64, Raw>,
+    l: &Layout,
+) -> Option<(Vec<u64>, HashMap<u64, u32>)> {
+    let b = w.bytes(block, l.tcache_struct_bytes)?;
     let mut heads = Vec::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
-    for i in 0..TCACHE_BINS {
-        let e = word(&b, TCACHE_ENTRIES + 8 * i);
+    for i in 0..l.tcache_bins {
+        let e = word(&b, l.tcache_entries + 8 * i);
         if e == 0 {
             continue;
         }
         let c = chunks.get(&e.wrapping_sub(CHUNK_HDR))?;
-        if !c.in_use || tcache_bin(c.size) != Some(i) {
+        if !c.in_use || tcache_bin(c.size, l.tcache_bins) != Some(i) {
             return None;
         }
         *keys.entry(c.words[1]).or_default() += 1;
@@ -429,6 +522,7 @@ pub fn walk(
     mem: &dyn MemoryReader,
     maps: &[Vma],
     threads: &[StoppedThread],
+    l: &Layout,
     force: bool,
 ) -> Result<Result<HeapWalk, Busy>> {
     let mut out = HeapWalk::default();
@@ -438,7 +532,10 @@ pub fn walk(
         let Some(h) = read_bytes(mem, v.start, 40) else { continue };
         let (ar_ptr, prev, size, mprotect_size, pagesize) =
             (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));
-        let sane = size <= HEAP_MAX && size <= mprotect_size && pagesize.is_power_of_two() && prev % HEAP_MAX == 0;
+        let sane = size <= HEAP_MAX
+            && size <= mprotect_size
+            && (!l.heap_pagesize || pagesize.is_power_of_two())
+            && prev % HEAP_MAX == 0;
         if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
             heaps.insert(v.start, (ar_ptr, prev, size));
         }
@@ -449,15 +546,15 @@ pub fn walk(
     // Where chunks can be: the thread arenas' heaps and the brk heap.
     let mut heap_ranges: Vec<(u64, u64)> = heaps.keys().map(|&h| (h, h + HEAP_MAX)).collect();
     heap_ranges.extend(maps.iter().filter(|v| v.name.as_deref() == Some("[heap]")).map(|v| (v.start, v.end)));
-    let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - HEAP_INFO)));
+    let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - l.heap_info)));
     let first = match first {
         Some(a) => a,
-        None => find_main_arena(mem, &libc, &heap_ranges).context("no glibc arena found in the program's memory")?,
+        None => find_main_arena(mem, &libc, &heap_ranges, l).context("no glibc arena found in the program's memory")?,
     };
     let mut states: Vec<State> = Vec::new();
     let mut at = first;
     while !states.iter().any(|s| s.addr == at) {
-        let s = State::read(mem, at).with_context(|| format!("no arena state at {at:#x}"))?;
+        let s = State::read(mem, at, l).with_context(|| format!("no arena state at {at:#x}"))?;
         // A thread stopped while holding the arena's lock may have left it
         // half changed; only an unlocked arena must look right. Its `next`
         // is changed under another lock, only when arenas are created.
@@ -507,7 +604,13 @@ pub fn walk(
             let mut h = s.top & !(HEAP_MAX - 1);
             let mut top = Some(s.top);
             while let Some(&(ar_ptr, prev, size)) = heaps.get(&h).filter(|&&(a, _, _)| a == s.addr) {
-                let start = if ar_ptr == h + HEAP_INFO { h + HEAP_INFO + STATE_SIZE } else { h + HEAP_INFO };
+                // The first heap of an arena holds its state after the
+                // heap's record; the first chunk's block is 16-aligned.
+                let start = if ar_ptr == h + l.heap_info {
+                    (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16) - CHUNK_HDR
+                } else {
+                    h + l.heap_info
+                };
                 match walk_chunks(&mut w, start, h + size, top) {
                     Ok(chunks) => {
                         raws.extend(chunks);
@@ -528,8 +631,8 @@ pub fn walk(
     // Threads' cache structures, and the key that marks cached chunks.
     let mut structs: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
-    for r in raws.iter().filter(|r| r.in_use && r.size == TCACHE_STRUCT_CHUNK) {
-        if let Some((heads, k)) = tcache_heads(&mut w, r.addr + CHUNK_HDR, &by_addr)
+    for r in raws.iter().filter(|r| r.in_use && r.size == l.tcache_struct_chunk) {
+        if let Some((heads, k)) = tcache_heads(&mut w, r.addr + CHUNK_HDR, &by_addr, l)
             && !heads.is_empty()
         {
             structs.insert(r.addr + CHUNK_HDR, heads);
@@ -542,7 +645,7 @@ pub fn walk(
     // Which thread owns which structure, and uses which arena.
     let mut owner: HashMap<u64, u32> = HashMap::new();
     let candidates: HashSet<u64> =
-        raws.iter().filter(|r| r.in_use && r.size == TCACHE_STRUCT_CHUNK).map(|r| r.addr + CHUNK_HDR).collect();
+        raws.iter().filter(|r| r.in_use && r.size == l.tcache_struct_chunk).map(|r| r.addr + CHUNK_HDR).collect();
     let known: HashSet<u64> = structs.keys().copied().collect();
     if let Some((_, held)) = tls_offset(mem, threads, &known) {
         for (tid, block) in held.into_iter().filter(|(_, b)| candidates.contains(b)) {
@@ -571,19 +674,38 @@ pub fn walk(
                     // A loop: only a damaged heap has one.
                     break;
                 }
-                e = (e >> 12) ^ c.words[0];
+                e = if l.safe_linking { (e >> 12) ^ c.words[0] } else { c.words[0] };
             }
         }
     }
+    // The fast bins' chunks (glibc before 2.43) look in use too: each list
+    // starts in the arena's state and goes on through the chunks' first
+    // words, masked like the cache's.
+    let mut fast: HashSet<u64> = HashSet::new();
+    for s in &states {
+        for &head in &s.fastbins {
+            let mut p = head;
+            while let Some(c) = by_addr.get(&p).filter(|c| c.in_use) {
+                if !fast.insert(c.addr) {
+                    break;
+                }
+                let at = c.addr + CHUNK_HDR;
+                p = if l.safe_linking { (at >> 12) ^ c.words[0] } else { c.words[0] };
+            }
+        }
+    }
+    // The key that marks a cached chunk: one random value, or (glibc 2.29
+    // to 2.33) the address of its thread's cache structure.
+    let is_key = |k: u64| if l.key_is_struct { structs.contains_key(&k) } else { key == Some(k) };
     for r in &raws {
         let block = r.addr + CHUNK_HDR;
         let state = if r.top {
             ChunkState::Top
-        } else if !r.in_use {
+        } else if !r.in_use || fast.contains(&r.addr) {
             ChunkState::Binned
         } else if owner.contains_key(&block) || structs.contains_key(&block) {
             ChunkState::TcacheStruct { tid: owner.get(&block).copied().unwrap_or(0) }
-        } else if key.is_some() && r.size >= MINSIZE && Some(r.words[1]) == key {
+        } else if r.size >= MINSIZE && is_key(r.words[1]) {
             ChunkState::Tcache { tid: cached_by.get(&r.addr).copied().unwrap_or(0) }
         } else {
             ChunkState::InUse
@@ -635,15 +757,15 @@ fn libc_data(maps: &[Vma]) -> Vec<(u64, u64)> {
 /// The main arena's state, found by its shape in the C library's data: its
 /// `next` points to itself (there is no other arena), and its bins and top
 /// chunk point into the brk heap or to themselves (see `State::check`).
-fn find_main_arena(mem: &dyn MemoryReader, libc: &[(u64, u64)], heaps: &[(u64, u64)]) -> Option<u64> {
+fn find_main_arena(mem: &dyn MemoryReader, libc: &[(u64, u64)], heaps: &[(u64, u64)], l: &Layout) -> Option<u64> {
     for &(start, end) in libc {
         let b = read_bytes(mem, start, (end - start) as usize)?;
-        for at in (0..b.len().saturating_sub(STATE_SIZE as usize)).step_by(8) {
+        for at in (0..b.len().saturating_sub(l.state_size as usize)).step_by(8) {
             let addr = start + at as u64;
-            if word(&b, at + STATE_NEXT) != addr {
+            if word(&b, at + l.state_next) != addr {
                 continue;
             }
-            if State::read(mem, addr).is_some_and(|s| s.check(heaps).is_ok()) {
+            if State::read(mem, addr, l).is_some_and(|s| s.check(heaps).is_ok()) {
                 return Some(addr);
             }
         }
@@ -661,10 +783,11 @@ pub fn glibc_version(file: &[u8]) -> Option<String> {
     Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
 }
 
-/// Whether the heap of `pid` can be walked: its C library is the glibc this
-/// walker knows. Reads the library through the process's root directory,
-/// so that a program in a container is checked against its own.
-pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<()> {
+/// The layout of `pid`'s malloc, if its heap can be walked: its C library
+/// is a glibc this walker knows. Reads the library through the process's
+/// root directory, so that a program in a container is checked against its
+/// own.
+pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Layout> {
     let libc = maps
         .iter()
         .filter_map(|v| v.name.as_deref())
@@ -672,8 +795,10 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<()> {
         .context("the program has no shared C library (statically linked?); the heap walker reads glibc's")?;
     let file = std::fs::read(format!("/proc/{pid}/root{libc}")).with_context(|| format!("reading {libc}"))?;
     match glibc_version(&file) {
-        Some(v) if v == GLIBC => Ok(()),
-        Some(v) => bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}"),
+        Some(v) => match layout_for(&v) {
+            Some(layout) => Ok(layout),
+            None => bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}"),
+        },
         None => bail!("{libc} does not say which glibc it is"),
     }
 }
@@ -681,6 +806,8 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const L: Layout = GLIBC_2_43;
     use std::cell::RefCell;
 
     /// Memory made of a few byte ranges.
@@ -728,76 +855,117 @@ mod tests {
     }
 
     /// An arena state at `addr` with empty bins, `top` and `next`.
-    fn state(mem: &Fake, addr: u64, top: u64, next: u64) {
+    fn state(mem: &Fake, l: &Layout, addr: u64, top: u64, next: u64) {
         for i in 0..BINS as u64 {
-            let me = addr + STATE_BINS as u64 + 16 * i - 16;
-            mem.put_u64(addr + STATE_BINS as u64 + 16 * i, me);
-            mem.put_u64(addr + STATE_BINS as u64 + 16 * i + 8, me);
+            let me = addr + l.state_bins as u64 + 16 * i - 16;
+            mem.put_u64(addr + l.state_bins as u64 + 16 * i, me);
+            mem.put_u64(addr + l.state_bins as u64 + 16 * i + 8, me);
         }
-        mem.put_u64(addr + STATE_TOP as u64, top);
-        mem.put_u64(addr + STATE_NEXT as u64, next);
+        mem.put_u64(addr + l.state_top as u64, top);
+        mem.put_u64(addr + l.state_next as u64, next);
     }
 
     fn header(mem: &Fake, at: u64, size: u64, prev_in_use: bool) {
         mem.put_u64(at + 8, size | prev_in_use as u64 | 4);
     }
 
-    #[test]
-    fn a_thread_arena_is_walked_and_its_chunks_classified() {
+    /// A thread arena of one heap, in layout `l`: the cache structure, a
+    /// block, a cached chunk, a binned chunk, with fast bins a chunk in
+    /// one, and the top chunk; thread 42 holds the cache and the arena.
+    fn walk_a_thread_arena(l: &Layout) {
         let h = 0x7f00_0000_0000u64;
         let mem = Fake::default();
         mem.0.borrow_mut().insert(h, vec![0; 0x10000]);
         let maps = vec![anon(h, h + 0x10000, "rw-p"), anon(h + 0x10000, h + HEAP_MAX, "---p")];
         // heap_info: this heap's arena right after it, no previous heap.
-        for (i, v) in [h + HEAP_INFO, 0, 0x10000, 0x10000, 4096].into_iter().enumerate() {
+        let info: &[u64] = if l.heap_pagesize {
+            &[h + l.heap_info, 0, 0x10000, 0x10000, 4096]
+        } else {
+            &[h + l.heap_info, 0, 0x10000, 0x10000]
+        };
+        for (i, &v) in info.iter().enumerate() {
             mem.put_u64(h + 8 * i as u64, v);
         }
-        let first = h + HEAP_INFO + STATE_SIZE;
-        // The cache structure, a block, a cached chunk, a binned chunk, top.
-        let (tc, block, cached, binned, top) = (first, first + 0x300, first + 0x340, first + 0x370, first + 0x400);
-        header(&mem, tc, 0x300, true);
+        // The first chunk's block is 16-aligned after the arena's state.
+        let first = (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16) - CHUNK_HDR;
+        let tc = first;
+        let block = tc + l.tcache_struct_chunk;
+        let (cached, binned, fast) = (block + 0x40, block + 0x70, block + 0x100);
+        let top = if l.state_fastbins.is_some() { fast + 0x30 } else { fast };
+        header(&mem, tc, l.tcache_struct_chunk, true);
         header(&mem, block, 0x40, true);
         header(&mem, cached, 0x30, true);
         header(&mem, binned, 0x90, true);
-        mem.put_u64(binned + 16, h + HEAP_INFO + 8); // its list pointers: the unsorted bin
-        mem.put_u64(binned + 24, h + HEAP_INFO + 8);
-        header(&mem, top, h + 0x10000 - top, false);
-        mem.put_u64(top, 0x90); // the free chunk's size, repeated at its end
-        state(&mem, h + HEAP_INFO, top, h + HEAP_INFO);
+        mem.put_u64(binned + 16, h + l.heap_info + 8); // its list pointers: the unsorted bin
+        mem.put_u64(binned + 24, h + l.heap_info + 8);
+        if l.state_fastbins.is_some() {
+            // A chunk of 0x30 in fast bin 1, the last of its list: it looks
+            // in use (the top chunk's lowest bit).
+            header(&mem, fast, 0x30, false);
+            mem.put_u64(fast, 0x90);
+            mem.put_u64(fast + 16, if l.safe_linking { (fast + 16) >> 12 } else { 0 });
+            header(&mem, top, h + 0x10000 - top, true);
+        } else {
+            header(&mem, top, h + 0x10000 - top, false);
+            mem.put_u64(top, 0x90); // the free chunk's size, repeated at its end
+        }
+        state(&mem, l, h + l.heap_info, top, h + l.heap_info);
+        if let Some(at) = l.state_fastbins {
+            mem.put_u64(h + l.heap_info + at as u64 + 8, fast);
+        }
         // The cache: bin 1 (chunks of 0x30) lists the cached chunk.
-        let key = 0x5a5a_1234_9876_a5a5u64;
-        mem.put_u64(tc + 16 + TCACHE_ENTRIES as u64 + 8, cached + 16);
-        mem.put_u64(cached + 16, (cached + 16) >> 12); // last in its chain
+        let key = if l.key_is_struct { tc + 16 } else { 0x5a5a_1234_9876_a5a5u64 };
+        mem.put_u64(tc + 16 + l.tcache_entries as u64 + 8, cached + 16);
+        mem.put_u64(cached + 16, if l.safe_linking { (cached + 16) >> 12 } else { 0 }); // last in its chain
         mem.put_u64(cached + 24, key);
         // Thread 42 holds its cache at 0x40 below its thread pointer, and
         // its arena at 0x48 below.
         let tp = 0x7e00_0000_8000u64;
         mem.0.borrow_mut().insert(tp - TLS_WINDOW, vec![0; TLS_WINDOW as usize]);
         mem.put_u64(tp - 0x40, tc + 16);
-        mem.put_u64(tp - 0x48, h + HEAP_INFO);
+        mem.put_u64(tp - 0x48, h + l.heap_info);
         let threads = [StoppedThread { tid: 42, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
 
-        let walk = walk(&mem, &maps, &threads, false).unwrap().unwrap();
+        let walk = walk(&mem, &maps, &threads, l, false).unwrap().unwrap();
         let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();
-        assert_eq!(
-            states,
-            vec![
-                (tc, ChunkState::TcacheStruct { tid: 42 }),
-                (block, ChunkState::InUse),
-                (cached, ChunkState::Tcache { tid: 42 }),
-                (binned, ChunkState::Binned),
-                (top, ChunkState::Top),
-            ]
-        );
+        let mut expected = vec![
+            (tc, ChunkState::TcacheStruct { tid: 42 }),
+            (block, ChunkState::InUse),
+            (cached, ChunkState::Tcache { tid: 42 }),
+            (binned, ChunkState::Binned),
+        ];
+        if l.state_fastbins.is_some() {
+            expected.push((fast, ChunkState::Binned));
+        }
+        expected.push((top, ChunkState::Top));
+        assert_eq!(states, expected, "{l:?}");
         assert_eq!(walk.regions, vec![(h, h + HEAP_MAX)]);
         assert_eq!(walk.arenas[0].threads, vec![42]);
         assert!(!walk.arenas[0].main);
 
         // A thread stopped while holding the arena's lock: try again.
-        mem.put(h + HEAP_INFO, &1u32.to_le_bytes());
-        assert!(matches!(super::walk(&mem, &maps, &threads, false).unwrap(), Err(Busy::Arena(_))));
-        let forced = super::walk(&mem, &maps, &threads, true).unwrap().unwrap();
+        mem.put(h + l.heap_info, &1u32.to_le_bytes());
+        assert!(matches!(super::walk(&mem, &maps, &threads, l, false).unwrap(), Err(Busy::Arena(_))));
+        let forced = super::walk(&mem, &maps, &threads, l, true).unwrap().unwrap();
         assert!(forced.chunks.is_empty() && forced.skipped.len() == 1);
+    }
+
+    #[test]
+    fn a_thread_arena_is_walked_and_its_chunks_classified() {
+        walk_a_thread_arena(&L);
+    }
+
+    /// Older glibc: fast bins, 64 cache bins, a key that is a random value
+    /// (2.35) or the address of the cache structure, without safe-linking
+    /// (2.31).
+    #[test]
+    fn older_layouts_walk_their_fast_bins_and_caches() {
+        for v in ["2.31", "2.33", "2.35", "2.39", "2.41"] {
+            walk_a_thread_arena(&layout_for(v).unwrap());
+        }
+        assert_eq!(layout_for("2.43"), Some(GLIBC_2_43));
+        assert_eq!(layout_for("2.42"), None, "never checked");
+        assert_eq!(layout_for("2.29"), None);
     }
 
     #[test]
@@ -812,13 +980,13 @@ mod tests {
 
     #[test]
     fn tcache_bins_follow_glibc() {
-        assert_eq!(tcache_bin(0x20), Some(0));
-        assert_eq!(tcache_bin(0x410), Some(63));
-        assert_eq!(tcache_bin(0x420), Some(64));
-        assert_eq!(tcache_bin(0x7f0), Some(64));
-        assert_eq!(tcache_bin(0x800), Some(65));
-        assert_eq!(tcache_bin(0x3f_fff0), Some(75), "up to 4 MiB");
-        assert_eq!(tcache_bin(0x40_0000), None);
+        assert_eq!(tcache_bin(0x20, L.tcache_bins), Some(0));
+        assert_eq!(tcache_bin(0x410, L.tcache_bins), Some(63));
+        assert_eq!(tcache_bin(0x420, L.tcache_bins), Some(64));
+        assert_eq!(tcache_bin(0x7f0, L.tcache_bins), Some(64));
+        assert_eq!(tcache_bin(0x800, L.tcache_bins), Some(65));
+        assert_eq!(tcache_bin(0x3f_fff0, L.tcache_bins), Some(75), "up to 4 MiB");
+        assert_eq!(tcache_bin(0x40_0000, L.tcache_bins), None);
     }
 
     #[test]
