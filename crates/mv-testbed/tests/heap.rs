@@ -5,6 +5,11 @@
 //! Needs root (eBPF) and g++ (the program is built by this crate's build
 //! script). Without them the test says so and passes; run it with
 //! `cargo test -p mv-testbed --no-run` and the printed binary under sudo.
+//!
+//! With `MV_HEAP_CONTAINER=IMAGE`, the program runs in a container of IMAGE
+//! instead, started by rootless podman as the user who ran sudo, and the test
+//! attaches to it by its pid on this machine, from outside the container.
+//! `container-check.sh` builds such images.
 
 mod common;
 
@@ -49,13 +54,59 @@ fn measured(model: &Model) -> (BTreeMap<&'static str, Live>, BTreeMap<u32, Live>
 }
 
 /// Ends the testbed however the test ends, also when an assertion fails.
-struct Reap(std::process::Child);
+struct Reap(std::process::Child, Option<Container>);
 
 impl Drop for Reap {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // Killing the podman client leaves its container running.
+        if let Some(c) = &self.1 {
+            let _ =
+                c.podman().args(["rm", "-f", "-t", "0", &c.name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
     }
+}
+
+/// A rootless podman container, run as the user who ran sudo.
+#[derive(Clone)]
+struct Container {
+    name: String,
+    user: String,
+    uid: String,
+}
+
+impl Container {
+    fn from_sudo() -> Container {
+        let var = |v: &str| std::env::var(v).unwrap_or_else(|_| panic!("MV_HEAP_CONTAINER needs sudo's {v}"));
+        Container { name: format!("mv-heap-{}", std::process::id()), user: var("SUDO_USER"), uid: var("SUDO_UID") }
+    }
+
+    fn podman(&self) -> Command {
+        let mut c = Command::new("runuser");
+        c.args(["-u", &self.user, "--", "env", &format!("XDG_RUNTIME_DIR=/run/user/{}", self.uid), "podman"]);
+        c
+    }
+
+    /// The pid, on this machine, of the container's first process.
+    fn host_pid(&self) -> u32 {
+        let out = self.podman().args(["inspect", "--format", "{{.State.Pid}}", &self.name]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().expect("the container's pid")
+    }
+}
+
+/// The id on this machine of the thread of `pid` that its own pid
+/// namespace calls `ns_tid`: the first and last ids of its NSpid line.
+fn host_tid(pid: u32, ns_tid: u32) -> u32 {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+        let status = std::fs::read_to_string(task.path().join("status")).unwrap_or_default();
+        let Some(line) = status.lines().find_map(|l| l.strip_prefix("NSpid:")) else { continue };
+        let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if ids.last() == Some(&ns_tid) {
+            return ids[0];
+        }
+    }
+    panic!("no thread of {pid} is {ns_tid} in its pid namespace");
 }
 
 #[cfg(heap_workers)]
@@ -65,14 +116,19 @@ fn live_heap_matches_the_programs_own_accounting() {
         eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
         return;
     }
+    let container = std::env::var("MV_HEAP_CONTAINER").ok().map(|image| (image, Container::from_sudo()));
+    let mut command = match &container {
+        None => Command::new(env!("MV_HEAP_WORKERS")),
+        Some((image, c)) => {
+            let mut podman = c.podman();
+            podman.args(["run", "-i", "--rm", "--name", &c.name, image, "heap-workers"]);
+            podman
+        }
+    };
     let mut child = Reap(
-        Command::new(env!("MV_HEAP_WORKERS"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("starting heap-workers"),
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting heap-workers"),
+        container.as_ref().map(|(_, c)| c.clone()),
     );
-    let pid = child.0.id();
     let mut stdin = child.0.stdin.take().unwrap();
     let (line_tx, lines) = mpsc::channel::<String>();
     let stdout = child.0.stdout.take().unwrap();
@@ -83,6 +139,14 @@ fn live_heap_matches_the_programs_own_accounting() {
     });
     let next_line = || lines.recv_timeout(Duration::from_secs(60)).expect("heap-workers stopped talking");
     let early: usize = next_line().strip_prefix("early ").expect("early line").parse().unwrap();
+    let pid = match &container {
+        None => child.0.id(),
+        Some((image, c)) => {
+            let pid = c.host_pid();
+            eprintln!("heap-workers runs in a container of {image}, pid {pid} here");
+            pid
+        }
+    };
 
     // Attach after the early blocks were allocated: they are the blind spot.
     let (tx, rx) = mpsc::sync_channel(1 << 16);
@@ -113,7 +177,13 @@ fn live_heap_matches_the_programs_own_accounting() {
                     truth_sites.insert(name, (bytes.parse::<i64>().unwrap(), count.parse::<i64>().unwrap()));
                 }
                 ["thread", tid, bytes, count] => {
-                    truth_threads.insert(tid.parse::<u32>().unwrap(), (bytes.parse().unwrap(), count.parse().unwrap()));
+                    // In a container the program knows its threads by the
+                    // ids of its own pid namespace; mviewer by this machine's.
+                    let mut tid = tid.parse::<u32>().unwrap();
+                    if container.is_some() {
+                        tid = host_tid(pid, tid);
+                    }
+                    truth_threads.insert(tid, (bytes.parse().unwrap(), count.parse().unwrap()));
                 }
                 ["quiet", n] => {
                     assert_eq!(n.parse::<i32>().unwrap(), phase);
