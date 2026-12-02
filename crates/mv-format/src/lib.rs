@@ -14,6 +14,7 @@ pub mod biography;
 pub mod codec;
 pub mod export;
 pub mod file;
+pub mod flight;
 pub mod player;
 pub mod recorder;
 pub mod wire;

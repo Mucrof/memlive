@@ -17,7 +17,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -353,6 +353,17 @@ enum Job {
         keep: u64,
         reply: Sender<Result<Option<u64>>>,
     },
+    /// See [`Writer::forget_before`].
+    ForgetBefore {
+        ts: u64,
+        reply: Sender<Result<Option<u64>>>,
+    },
+    /// See [`Writer::save_copy`].
+    SaveCopy {
+        path: PathBuf,
+        owner: Option<(u32, u32)>,
+        reply: Sender<Result<SavedCopy>>,
+    },
     /// The summary of the recording, written as a chunk of its own.
     Summary(Vec<u8>),
     Finish(Sender<Result<()>>),
@@ -361,6 +372,8 @@ enum Job {
 /// The writing thread's side: the file and where it stands.
 struct Out {
     out: BufWriter<File>,
+    /// Where the first chunk starts: the file's header ends there.
+    header_len: u64,
     pos: u64,
     index: SharedIndex,
     /// Where the chunks still kept start, after [`Writer::forget_oldest`]
@@ -389,6 +402,18 @@ impl Out {
                 Job::Forget { keep, reply } => {
                     let _ =
                         reply.send(if failed { self.state.check().map(|_| None) } else { self.forget_oldest(keep) });
+                    Ok(())
+                }
+                Job::ForgetBefore { ts, reply } => {
+                    let _ = reply.send(if failed { self.state.check().map(|_| None) } else { self.forget_before(ts) });
+                    Ok(())
+                }
+                Job::SaveCopy { path, owner, reply } => {
+                    let _ = reply.send(if failed {
+                        self.state.check().map(|_| SavedCopy::default())
+                    } else {
+                        self.save_copy(&path, owner)
+                    });
                     Ok(())
                 }
                 Job::Finish(reply) => {
@@ -513,21 +538,43 @@ impl Out {
     /// See [`Writer::forget_oldest`].
     fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
         let at_least = self.pos.saturating_sub(keep);
+        let cut = {
+            let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
+            index.chunks.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied()
+        };
+        match cut {
+            Some(k) => self.forget_to(k),
+            None => Ok(None),
+        }
+    }
+
+    /// See [`Writer::forget_before`].
+    fn forget_before(&mut self, ts: u64) -> Result<Option<u64>> {
+        let cut = {
+            let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
+            index.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= ts).copied()
+        };
+        match cut {
+            Some(k) => self.forget_to(k),
+            None => Ok(None),
+        }
+    }
+
+    /// Gives back the space of every chunk before the keyframe `cut`, which
+    /// is where what is kept starts from then on; returns its time, or
+    /// `None` when it is kept from there already.
+    fn forget_to(&mut self, cut: ChunkMeta) -> Result<Option<u64>> {
+        if cut.offset <= self.kept_from {
+            return Ok(None);
+        }
         // The chunks before the cut, in write order, so by offset.
-        let (cut, taken) = {
+        let taken = {
             let mut index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
-            let Some(k) = index.chunks.iter().find(|c| c.kind == ChunkKind::Keyframe && c.offset >= at_least).copied()
-            else {
-                return Ok(None);
-            };
-            if k.offset <= self.kept_from {
-                return Ok(None);
-            }
-            let first = index.chunks.partition_point(|c| c.offset < k.offset);
+            let first = index.chunks.partition_point(|c| c.offset < cut.offset);
             let taken: Vec<ChunkMeta> = index.chunks.drain(..first).collect();
             let touches: Vec<_> =
                 taken.iter().filter_map(|c| index.touches.remove(&c.offset).map(|t| (c.offset, t))).collect();
-            (k, (taken, touches))
+            (taken, touches)
         };
         let len = cut.offset - self.kept_from;
         if let Err(e) = punch_hole(self.out.get_ref(), self.kept_from, len) {
@@ -543,6 +590,51 @@ impl Out {
         self.state.forgotten.store(self.forgotten, Ordering::Release);
         self.kept_from = cut.offset;
         Ok(Some(cut.t_last))
+    }
+
+    /// See [`Writer::save_copy`]: the file's header, then every chunk kept
+    /// (its bytes as they are: a chunk does not hold its own offset), then
+    /// what they touched and the index with their offsets moved back by
+    /// what was given back, and the footer.
+    fn save_copy(&mut self, path: &Path, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
+        self.out.flush()?;
+        let (chunks, touches) = {
+            let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
+            let chunks: Vec<ChunkMeta> = index.chunks.iter().filter(|c| c.offset >= self.kept_from).copied().collect();
+            let mut touches: Vec<(u64, Touches)> =
+                index.touches.iter().filter(|&(&o, _)| o >= self.kept_from).map(|(&o, t)| (o, (**t).clone())).collect();
+            touches.sort_unstable_by_key(|(o, _)| *o);
+            (chunks, touches)
+        };
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some((uid, gid)) = owner {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+                .with_context(|| format!("handing {} to user {uid}", path.display()))?;
+        }
+        let mut dst = BufWriter::new(file);
+        let src = self.out.get_ref();
+        copy_range(src, 0, self.header_len, &mut dst)?;
+        copy_range(src, self.kept_from, self.pos, &mut dst)?;
+        let shift = self.kept_from - self.header_len;
+        let moved: Vec<ChunkMeta> = chunks.iter().map(|c| ChunkMeta { offset: c.offset - shift, ..*c }).collect();
+        let touches: Vec<(u64, Touches)> = touches.into_iter().map(|(o, t)| (o - shift, t)).collect();
+        let bytes = write_tail(&mut dst, self.pos - shift, moved, &touches)?;
+        dst.flush()?;
+        let events = chunks.iter().filter(|c| c.kind == ChunkKind::Events);
+        Ok(SavedCopy {
+            bytes,
+            from_ns: chunks.iter().find(|c| c.kind == ChunkKind::Keyframe).map_or(0, |c| c.t_last),
+            to_ns: chunks.iter().map(|c| c.t_last).max().unwrap_or(0),
+            events: events.map(|c| u64::from(c.count)).sum(),
+        })
     }
 
     /// Writes the index and the footer.
@@ -605,7 +697,8 @@ impl Writer {
     /// contents can be captured).
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
         let mut opts = OpenOptions::new();
-        opts.write(true);
+        // Readable too, for a copy of what it keeps (`save_copy`).
+        opts.read(true).write(true);
         if cfg.exclusive {
             opts.create_new(true);
         } else {
@@ -632,8 +725,16 @@ impl Writer {
         let pos = 16 + header_bytes.len() as u64;
         let index: SharedIndex = Arc::new(Mutex::new(Index::default()));
         let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
-        let out =
-            Out { out, pos, index: index.clone(), kept_from: pos, forgotten: 0, bytes_raw: 0, state: state.clone() };
+        let out = Out {
+            out,
+            header_len: pos,
+            pos,
+            index: index.clone(),
+            kept_from: pos,
+            forgotten: 0,
+            bytes_raw: 0,
+            state: state.clone(),
+        };
         let (jobs, rx) = sync_channel(SINK_DEPTH);
         let thread = std::thread::Builder::new()
             .name("mv-writer".into())
@@ -720,6 +821,35 @@ impl Writer {
         let (tx, rx) = channel();
         self.send(Job::Forget { keep, reply: tx })?;
         rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
+    }
+
+    /// Gives back the space of every chunk before the latest keyframe at or
+    /// before `ts` (CLOCK_MONOTONIC), as [`Writer::forget_oldest`] does by
+    /// size: what is kept then starts at a keyframe and holds everything
+    /// since `ts`. Returns that keyframe's time, or `None` when nothing was
+    /// given back. For the flight recorder.
+    pub fn forget_before(&mut self, ts: u64) -> Result<Option<u64>> {
+        let (tx, rx) = channel();
+        self.send(Job::ForgetBefore { ts, reply: tx })?;
+        rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
+    }
+
+    /// Writes what the recording keeps now, from its first kept keyframe
+    /// to its latest event, to `path` as a recording of its own: compact
+    /// (the chunks copied with their offsets moved back, so that no hole
+    /// remains) and finished (index and footer). The recording goes on.
+    /// For the flight recorder.
+    pub fn save_copy(&mut self, path: &Path) -> Result<SavedCopy> {
+        self.flush_events()?;
+        let (tx, rx) = channel();
+        self.send(Job::SaveCopy { path: path.to_path_buf(), owner: self.cfg.owner, reply: tx })?;
+        rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
+    }
+
+    /// The model the writer keeps (empty when it takes keyframes from
+    /// outside, see [`Writer::keyframes_from_outside`]).
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     /// Bytes of payload before compression, for reporting the ratio.
@@ -1139,6 +1269,86 @@ impl Reader {
         let raw = self.read_payload(meta)?;
         codec::decode_capture(&raw)
     }
+}
+
+/// Whether a recording in directory `dir` can give back its oldest part
+/// (punch holes, see [`Writer::forget_oldest`]): tried on a small file of
+/// its own, which is removed. The flight recorder needs it.
+pub fn can_punch_holes(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".mviewer-probe-{}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&probe)?;
+        file.write_all(&[1u8; 3 * 4096])?;
+        file.flush()?;
+        punch_hole(&file, 0, 4096)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&probe);
+    result.with_context(|| format!("giving back part of a file in {}", dir.display()))
+}
+
+/// A recording [`Writer::save_copy`] wrote: its size, the time of its first
+/// keyframe and of its last chunk, and its events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedCopy {
+    pub bytes: u64,
+    pub from_ns: u64,
+    pub to_ns: u64,
+    pub events: u64,
+}
+
+/// Copies `[from, to)` of `src` to `dst`.
+fn copy_range(src: &File, from: u64, to: u64, dst: &mut impl Write) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = from;
+    while at < to {
+        let n = (to - at).min(buf.len() as u64) as usize;
+        src.read_exact_at(&mut buf[..n], at).context("reading the recording to copy it")?;
+        dst.write_all(&buf[..n])?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// Writes, at offset `pos` of `out`, what each event chunk touched, the
+/// index of `chunks` and the footer, as [`Writer::finish`] ends a
+/// recording; returns where the file then ends.
+fn write_tail(
+    out: &mut impl Write,
+    mut pos: u64,
+    mut chunks: Vec<ChunkMeta>,
+    touches: &[(u64, Touches)],
+) -> Result<u64> {
+    let put = |out: &mut dyn Write, kind: ChunkKind, count: usize, raw: &[u8], pos: u64| -> Result<ChunkMeta> {
+        let compressed = codec::compress(raw)?;
+        let meta = ChunkMeta {
+            offset: pos,
+            kind,
+            first_index: 0,
+            count: count as u32,
+            t_first: 0,
+            t_last: 0,
+            raw_len: raw.len() as u32,
+            comp_len: compressed.len() as u32,
+            crc: crc32fast::hash(&compressed),
+        };
+        out.write_all(&meta.encode_header())?;
+        out.write_all(&compressed)?;
+        Ok(meta)
+    };
+    if !touches.is_empty() {
+        let raw = postcard::to_stdvec(touches).context("encoding what the chunks touched")?;
+        let meta = put(out, ChunkKind::Touches, touches.len(), &raw, pos)?;
+        pos = meta.end();
+        chunks.push(meta);
+    }
+    let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
+    let index_offset = pos;
+    pos = put(out, ChunkKind::Index, chunks.len(), &raw, pos)?.end();
+    out.write_all(&index_offset.to_le_bytes())?;
+    out.write_all(FOOTER_MAGIC)?;
+    Ok(pos + 16)
 }
 
 /// Frees the disk space of `[offset, offset + len)` of `file`, keeping its

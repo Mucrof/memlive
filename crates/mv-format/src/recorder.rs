@@ -8,11 +8,11 @@
 //! forwarding, so a broken recording never breaks the live view.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mv_core::{Body, Event, Message, Model};
@@ -29,6 +29,7 @@ pub struct OutsideKeyframe {
 }
 
 use crate::file::{Header, SharedIndex, Writer, WriterConfig};
+use crate::flight::{Flight, FlightConfig, Save};
 
 /// Size counters the interface can show while recording.
 #[derive(Debug, Default)]
@@ -44,6 +45,24 @@ pub struct RecordingStats {
     /// that holds contents must say so.
     pub captures: AtomicU64,
     pub captured_bytes: AtomicU64,
+    /// What the flight recorder has to tell the user, oldest first: the caller
+    /// takes them ([`RecordingStats::take_notes`]).
+    pub notes: Mutex<Vec<String>>,
+    /// Recordings the flight recorder saved.
+    pub saves: AtomicU64,
+}
+
+impl RecordingStats {
+    fn note(&self, text: String) {
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.push(text);
+        }
+    }
+
+    /// The flight recorder's notes since the last call.
+    pub fn take_notes(&self) -> Vec<String> {
+        self.notes.lock().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default()
+    }
 }
 
 pub struct Recorder {
@@ -73,7 +92,22 @@ impl Recorder {
         limit: Option<u64>,
         initial: Option<Model>,
     ) -> Result<Recorder> {
-        Recorder::start(path, header, cfg, input, output, limit, initial, None)
+        Recorder::start(path, header, cfg, input, output, limit, initial, None, None)
+    }
+
+    /// As [`Recorder::spawn`], as a flight recorder: `path` keeps only the
+    /// latest `flight.keep`, and the window is saved to recordings of their own
+    /// when a trigger fires (see [`crate::flight`]). What it does is told in
+    /// the stats' notes.
+    pub fn spawn_flight(
+        path: &Path,
+        header: &Header,
+        cfg: WriterConfig,
+        input: Receiver<Message>,
+        output: SyncSender<Message>,
+        flight: FlightConfig,
+    ) -> Result<Recorder> {
+        Recorder::start(path, header, cfg, input, output, None, None, None, Some(flight))
     }
 
     /// As [`Recorder::spawn`], for a live session whose interface applies
@@ -90,7 +124,7 @@ impl Recorder {
         limit: Option<u64>,
         keyframes: Receiver<OutsideKeyframe>,
     ) -> Result<Recorder> {
-        Recorder::start(path, header, cfg, input, output, limit, None, Some(keyframes))
+        Recorder::start(path, header, cfg, input, output, limit, None, Some(keyframes), None)
     }
 
     #[allow(clippy::too_many_arguments, reason = "the two constructors' arguments, passed on")]
@@ -103,6 +137,7 @@ impl Recorder {
         limit: Option<u64>,
         initial: Option<Model>,
         outside: Option<Receiver<OutsideKeyframe>>,
+        flight: Option<FlightConfig>,
     ) -> Result<Recorder> {
         let exit_only = cfg.forward_exit_only;
         let mut writer = Writer::create(path, header, cfg)?;
@@ -117,7 +152,10 @@ impl Recorder {
         let thread_stats = stats.clone();
         let thread = thread::Builder::new()
             .name("mv-recorder".into())
-            .spawn(move || run(writer, input, output, &thread_stats, limit, exit_only, outside))
+            .spawn(move || {
+                let flight = flight.map(Flight::new);
+                run(writer, input, output, &thread_stats, limit, exit_only, outside, flight)
+            })
             .expect("spawning the recorder thread");
         Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
     }
@@ -144,6 +182,7 @@ impl Recorder {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut writer: Writer,
     input: Receiver<Message>,
@@ -152,6 +191,7 @@ fn run(
     limit: Option<u64>,
     exit_only: bool,
     outside: Option<Receiver<OutsideKeyframe>>,
+    mut flight: Option<Flight>,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
     // file has neither its last events nor its index.
@@ -159,6 +199,8 @@ fn run(
     let mut full = false;
     let mut said_rolling = false;
     let mut viewer_gone = false;
+    // When the flight recorder last gave back what is older than its window.
+    let mut window_kept = Instant::now();
     loop {
         let msg = match input.recv_timeout(Duration::from_millis(100)) {
             Ok(msg) => Some(msg),
@@ -185,6 +227,16 @@ fn run(
         if exit_only && let Some(Message::Events(events)) = &mut msg {
             let exit: Vec<Event> = events.iter().filter(|e| matches!(e.body, Body::Exit(_))).cloned().collect();
             kept = Some(std::mem::replace(events, exit));
+        }
+        // The flight recorder sees the marks and the program's end in every
+        // batch before it is recorded.
+        let mut fired = Vec::new();
+        if let Some(f) = flight.as_mut() {
+            match (&kept, &msg) {
+                (Some(batch), _) => fired = f.scan(batch),
+                (None, Some(Message::Events(batch))) => fired = f.scan(batch),
+                _ => {}
+            }
         }
         if failed.is_none() && !full {
             match (&kept, &msg) {
@@ -245,6 +297,31 @@ fn run(
             stats.captures.store(captures, Ordering::Relaxed);
             stats.captured_bytes.store(captured, Ordering::Relaxed);
         }
+        // The flight recorder: thresholds against the model, the window,
+        // and a save when one is due.
+        if let Some(f) = flight.as_mut()
+            && failed.is_none()
+            && result.is_ok()
+        {
+            fired.extend(f.check(writer.model()));
+            fired.extend(f.signalled());
+            if let Some(text) = f.fire(fired, Instant::now()) {
+                stats.note(text);
+            }
+            if window_kept.elapsed() >= WINDOW_EVERY {
+                window_kept = Instant::now();
+                match writer.forget_before(f.keep_from()) {
+                    Ok(Some(from)) => stats.kept_from_ns.store(from, Ordering::Relaxed),
+                    Ok(None) => {}
+                    Err(e) => {
+                        result = Err(e.context("the flight recorder could not give back what it no longer keeps"))
+                    }
+                }
+            }
+            if let Some(s) = f.due(Some(Instant::now())) {
+                save(&mut writer, stats, &s);
+            }
+        }
         if let Err(e) = result {
             let _ = output.send(Message::Warning(format!("recording stopped: {e:#}")));
             failed = Some(e);
@@ -267,8 +344,49 @@ fn run(
             viewer_gone = true;
         }
     }
+    // The end: a save that waits is made now; if none was ever made, the
+    // flight recorder says that it kept nothing.
+    if let Some(f) = flight.as_mut()
+        && failed.is_none()
+    {
+        if let Some(s) = f.due(None) {
+            save(&mut writer, stats, &s);
+        }
+        if f.saves() == 0 {
+            stats.note("flight recorder: nothing saved, no trigger fired".into());
+        }
+    }
     match failed {
         Some(e) => Err(e.context("recording stopped")),
         None => writer.finish(),
+    }
+}
+
+/// How often the flight recorder gives back what is older than its window.
+const WINDOW_EVERY: Duration = Duration::from_secs(1);
+
+/// Makes a save of the flight recorder: gives back what lies before its
+/// window, copies the rest, and tells the user what it holds and why it was
+/// made.
+fn save(writer: &mut Writer, stats: &RecordingStats, s: &Save) {
+    let (path, why) = (&s.path, &s.why);
+    if let Err(e) = writer.forget_before(s.from_ns) {
+        stats.note(format!("flight recorder: saving to {} failed: {e:#}", path.display()));
+        return;
+    }
+    match writer.save_copy(path) {
+        Ok(copy) => {
+            stats.saves.fetch_add(1, Ordering::Relaxed);
+            stats.note(format!(
+                "flight recorder: saved {:.1} s of recording ({} events, {}) to {}; replay with: mviewer replay {} ({})",
+                copy.to_ns.saturating_sub(copy.from_ns) as f64 / 1e9,
+                copy.events,
+                mv_core::units::format_size(copy.bytes),
+                path.display(),
+                path.display(),
+                why.join("; ")
+            ));
+        }
+        Err(e) => stats.note(format!("flight recorder: saving to {} failed: {e:#}", path.display())),
     }
 }

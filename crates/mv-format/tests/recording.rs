@@ -737,3 +737,118 @@ fn a_summary_is_stored_at_the_end() {
     assert_eq!(Reader::open(&path).unwrap().summary(), None);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// A session for the flight recorder: every tenth of a second the program's
+/// resident memory has grown by 128 KiB, and a mapping appeared.
+fn growing(seconds: u64, step: u64) -> Vec<Message> {
+    let s = 1_000_000_000u64;
+    (0..seconds * 10)
+        .map(|i| {
+            let ts = s + i * s / 10;
+            let rss = i * step;
+            let start = BASE + i * 0x10_0000;
+            Message::Events(vec![
+                Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss, ..Default::default() })),
+                Event::new(ts + 1, Source::ProcPoll, Body::map(vma(start, start + 0x1000, "rw-p"))),
+            ])
+        })
+        .collect()
+}
+
+/// The flight recorder keeps only its window, and saves it when the resident
+/// memory crosses its limit: a compact recording of its own (no hole, nothing
+/// before the window but the keyframe it starts from) that replays to the
+/// moment of the crossing. A run whose limit is never crossed keeps nothing.
+#[test]
+fn the_flight_recorder_saves_the_window_before_a_threshold() {
+    use mv_format::flight::{FlightConfig, Trigger};
+    static SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let s = 1_000_000_000u64;
+    let rolling = temp_path("flight-rolling");
+    let saved = temp_path("flight-saved");
+    let _ = std::fs::remove_file(&saved);
+    // A keyframe every second of the session (20 events).
+    let cfg =
+        WriterConfig { keyframe_every: Duration::from_millis(500), keyframe_every_events: 20, ..Default::default() };
+    let flight = FlightConfig {
+        keep: Duration::from_secs(3),
+        after: Duration::ZERO,
+        triggers: vec![Trigger::Rss(16 << 20)],
+        output: saved.clone(),
+        signal: &SIGNAL,
+    };
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, _out_rx) = mpsc::sync_channel(1 << 16);
+    let recorder = Recorder::spawn_flight(&rolling, &header(), cfg, in_rx, out_tx, flight).unwrap();
+    let stats = recorder.stats();
+    // 128 KiB a tenth of a second: above 16 MiB at the 129th, 13.9 s.
+    for m in growing(20, 128 << 10) {
+        in_tx.send(m).unwrap();
+    }
+    drop(in_tx);
+    recorder.finish().unwrap();
+    let notes = stats.take_notes();
+    assert_eq!(stats.saves.load(std::sync::atomic::Ordering::Relaxed), 1, "{notes:#?}");
+    assert!(notes.iter().any(|n| n.contains("resident memory at 16.1 MiB, above 16 MiB, at +12.9s")), "{notes:#?}");
+    let reader = Reader::open(&saved).unwrap();
+    let chunks = reader.chunks();
+    let first = chunks.iter().find(|c| c.kind == ChunkKind::Keyframe).expect("a keyframe");
+    assert_eq!(chunks[0].offset, first.offset, "the copy starts with its keyframe");
+    let trigger = 13 * s + 9 * s / 10;
+    assert!(first.t_last <= trigger - 3 * s && first.t_last >= trigger - 4 * s - s / 2, "window from {}", first.t_last);
+    let last = chunks.iter().map(|c| c.t_last).max().unwrap();
+    assert!((trigger..trigger + s).contains(&last), "it ends at the trigger: {last}");
+    let file_len = std::fs::metadata(&saved).unwrap().len();
+    let rolling_len = std::fs::metadata(&rolling).unwrap().len();
+    assert!(file_len < rolling_len / 2, "compact: {file_len} bytes, the rolling file {rolling_len}");
+    let mut player = Player::new(reader);
+    player.seek_time(last).unwrap();
+    assert!(player.model().counters().rss > 16 << 20, "it replays to the crossing");
+    std::fs::remove_file(&saved).unwrap();
+    std::fs::remove_file(&rolling).unwrap();
+
+    // A save that waits longer than the program runs is made at the end,
+    // and still holds the window before the trigger, and all after it.
+    let flight = FlightConfig {
+        keep: Duration::from_secs(3),
+        after: Duration::from_secs(3600),
+        triggers: vec![Trigger::Rss(16 << 20)],
+        output: saved.clone(),
+        signal: &SIGNAL,
+    };
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, _out_rx) = mpsc::sync_channel(1 << 16);
+    let recorder = Recorder::spawn_flight(&rolling, &header(), cfg, in_rx, out_tx, flight).unwrap();
+    for m in growing(20, 128 << 10) {
+        in_tx.send(m).unwrap();
+    }
+    drop(in_tx);
+    recorder.finish().unwrap();
+    let chunks = Reader::open(&saved).unwrap().chunks();
+    let first = chunks.iter().find(|c| c.kind == ChunkKind::Keyframe).expect("a keyframe");
+    assert!(first.t_last <= trigger - 3 * s, "the window before the trigger: from {}", first.t_last);
+    assert!(chunks.iter().map(|c| c.t_last).max().unwrap() >= 20 * s, "and everything after it");
+    std::fs::remove_file(&saved).unwrap();
+    std::fs::remove_file(&rolling).unwrap();
+
+    // Never crossed: nothing kept.
+    let flight = FlightConfig {
+        keep: Duration::from_secs(3),
+        after: Duration::ZERO,
+        triggers: vec![Trigger::Rss(64 << 20)],
+        output: saved.clone(),
+        signal: &SIGNAL,
+    };
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, _out_rx) = mpsc::sync_channel(1 << 16);
+    let recorder = Recorder::spawn_flight(&rolling, &header(), cfg, in_rx, out_tx, flight).unwrap();
+    let stats = recorder.stats();
+    for m in growing(10, 128 << 10) {
+        in_tx.send(m).unwrap();
+    }
+    drop(in_tx);
+    recorder.finish().unwrap();
+    assert_eq!(stats.take_notes(), vec!["flight recorder: nothing saved, no trigger fired".to_string()]);
+    assert!(!saved.exists());
+    std::fs::remove_file(&rolling).unwrap();
+}

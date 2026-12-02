@@ -118,6 +118,24 @@ enum Command {
         /// qualified name, else part of a name); repeat it for several.
         #[arg(long = "site", value_name = "FUNCTION")]
         sites: Vec<String>,
+        /// The flight recorder: keep only the latest DURATION (e.g. 10m), and
+        /// write a recording only when a trigger given with --save-on fires:
+        /// the DURATION before it and --after after it, to the file given
+        /// with -o (then NAME-2.mvr and so on, one per trigger).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
+        keep_last: Option<Duration>,
+        /// With --keep-last, what saves the recording (repeat for several):
+        /// rss>SIZE (the program's resident memory), heap>SIZE (its live heap),
+        /// site:NAME>SIZE (one site's live bytes, NAME as --site takes it),
+        /// mark or mark:LABEL (a mark the program sets), signal (SIGUSR1 to
+        /// mviewer), crash (the program ends by a signal), exit (it ends).
+        /// Without it: crash and signal. A limit fires when crossed upwards.
+        #[arg(long = "save-on", value_name = "TRIGGER", requires = "keep_last")]
+        save_on: Vec<String>,
+        /// With --keep-last, how long to go on recording after a trigger
+        /// before saving (default 5s).
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, requires = "keep_last")]
+        after: Option<Duration>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -556,6 +574,29 @@ struct RecordArgs<'a> {
     snapshots: Option<Duration>,
     /// At the filtered level, which blocks to keep.
     filter: Option<mv_core::filter::Filter>,
+    /// The flight recorder.
+    flight: Option<FlightArgs>,
+}
+
+/// What `--keep-last`, `--save-on` and `--after` asked for.
+struct FlightArgs {
+    keep: Duration,
+    after: Duration,
+    triggers: Vec<mv_format::flight::Trigger>,
+}
+
+/// Set by SIGUSR1, which saves the flight recorder's window.
+static FLIGHT_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn flight_signal(_: libc::c_int) {
+    FLIGHT_SIGNAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The flight recorder's rolling file: hidden, next to the first save, so
+/// that saves are copies within one file system.
+fn rolling_path(output: &Path) -> PathBuf {
+    let name = output.file_name().map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
+    output.with_file_name(format!(".{name}.rolling-{}", std::process::id()))
 }
 
 #[cfg(feature = "collect")]
@@ -566,18 +607,31 @@ fn record(
     launch: Option<Launch>,
     args: RecordArgs,
 ) -> Result<()> {
-    let RecordArgs { path, duration, snapshots, filter } = args;
+    let RecordArgs { path, duration, snapshots, filter, flight } = args;
     if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
         bail!("`mviewer record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
     }
     if poll.follow_forks {
         bail!("`mviewer record` records one process: follow children with `mviewer attach -f --record FILE`");
     }
-    // SAFETY: the handler only stores into an atomic, which is
+    // The flight recorder rolls in a file next to where it saves, which
+    // must be able to give back its oldest part.
+    let rolling = flight.as_ref().map(|_| rolling_path(path));
+    if let Some(rolling) = &rolling {
+        let dir = rolling.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        mv_format::file::can_punch_holes(dir).context(
+            "--keep-last rolls in a file whose oldest part is given back to the file system, which this one cannot \
+             do (ext4, XFS, Btrfs and tmpfs can)",
+        )?;
+    }
+    // SAFETY: the handlers only store into atomics, which is
     // async-signal-safe.
     unsafe {
         libc::signal(libc::SIGINT, stop_recording as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop_recording as *const () as libc::sighandler_t);
+        if flight.is_some() {
+            libc::signal(libc::SIGUSR1, flight_signal as *const () as libc::sighandler_t);
+        }
     }
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let collected = c.collected.take().expect("not taken yet");
@@ -614,14 +668,44 @@ fn record(
         owner: invoking_user(),
         snapshots_every: snapshots,
         forward_exit_only: true,
-        summarizer: Some(mv_tui::history::summarizer),
+        // A flight recorder's saves hold a window: a summary of the whole
+        // session would begin before it, and a replay makes its own.
+        summarizer: flight.is_none().then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory),
         ..WriterConfig::default()
     };
-    let recorder = Recorder::spawn(path, &header, cfg, collected, forward, None, None)
-        .with_context(|| format!("starting the recording at {}", path.display()))?;
+    let recorder = match (&flight, &rolling) {
+        (Some(f), Some(rolling)) => {
+            let config = mv_format::flight::FlightConfig {
+                keep: f.keep,
+                after: f.after,
+                triggers: f.triggers.clone(),
+                output: path.to_path_buf(),
+                signal: &FLIGHT_SIGNAL,
+            };
+            Recorder::spawn_flight(rolling, &header, cfg, collected, forward, config)
+        }
+        _ => Recorder::spawn(path, &header, cfg, collected, forward, None, None),
+    }
+    .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
     let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
-    eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events);
+    match &flight {
+        Some(f) => {
+            let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
+            eprintln!(
+                "flight recorder: pid {pid} ({what}), keeping the last {:.0?}; saving it to {} (then -2, -3...) on: {}; \
+                 events: {}",
+                f.keep,
+                path.display(),
+                triggers.join(", "),
+                target.events
+            );
+            if f.triggers.contains(&mv_format::flight::Trigger::Signal) {
+                eprintln!("  save now with: kill -USR1 {}", std::process::id());
+            }
+        }
+        None => eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
+    }
     let level = match (snapshots, &header.filter) {
         (Some(every), _) => format!(", a snapshot every {every:.0?}"),
         (None, Some(kept)) => format!(", keeping heap {kept}"),
@@ -646,6 +730,9 @@ fn record(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        for note in stats.take_notes() {
+            eprintln!("{note}");
+        }
         if exit.is_some()
             || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
             || duration.is_some_and(|d| started.elapsed() >= d)
@@ -667,7 +754,21 @@ fn record(
     // stop.
     drop(rx);
     c.stop();
-    let kept = finish_recording(Some(recorder), Some((path.to_path_buf(), true)));
+    let kept = match &rolling {
+        // The flight recorder's saves are made; its rolling file goes.
+        Some(rolling) => {
+            let finished = recorder.finish();
+            let _ = std::fs::remove_file(rolling);
+            for note in stats.take_notes() {
+                eprintln!("{note}");
+            }
+            if let Err(e) = finished {
+                eprintln!("the flight recorder stopped: {e:#}");
+            }
+            None
+        }
+        None => finish_recording(Some(recorder), Some((path.to_path_buf(), true))),
+    };
     match exit {
         Some(info) => eprintln!("the program {}", describe_exit(info)),
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
@@ -2045,11 +2146,25 @@ fn main() -> Result<()> {
             every,
             threads,
             sites,
+            keep_last,
+            save_on,
+            after,
             poll,
             launch,
             command,
         } => {
             poll.config()?;
+            let flight = match keep_last {
+                Some(keep) => {
+                    let mut triggers =
+                        save_on.iter().map(|s| mv_format::flight::Trigger::parse(s)).collect::<Result<Vec<_>>>()?;
+                    if triggers.is_empty() {
+                        triggers = vec![mv_format::flight::Trigger::Crash, mv_format::flight::Trigger::Signal];
+                    }
+                    Some(FlightArgs { keep, after: after.unwrap_or(Duration::from_secs(5)), triggers })
+                }
+                None => None,
+            };
             let snapshots = (level == Level::Snapshots).then_some(every);
             let filter = mv_core::filter::Filter { threads, sites, min_size: poll.min_alloc.unwrap_or(0) };
             let filter = match level {
@@ -2062,7 +2177,7 @@ fn main() -> Result<()> {
                 }
                 _ => None,
             };
-            let args = RecordArgs { path: &output, duration, snapshots, filter };
+            let args = RecordArgs { path: &output, duration, snapshots, filter, flight };
             match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;
