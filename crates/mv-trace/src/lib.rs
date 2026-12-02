@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod bpf_stack;
 pub mod calibrate;
+pub mod cfi;
 pub mod frameless;
 pub mod inherit;
 pub mod inspect;
@@ -38,7 +39,9 @@ use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
 use mv_core::{Body, Event, Message, Source};
-use mv_ebpf_common::{AllocRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss};
+use mv_ebpf_common::{
+    AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss,
+};
 
 use crate::inherit::InheritedProbes;
 use crate::symbols::Symbols;
@@ -415,6 +418,15 @@ fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
             break;
         }
     }
+    // Such a library has other functions without frame pointers between
+    // the program and operator new: allocations bring a window of the
+    // stack, for the reader to unwind them (see `cfi`).
+    if let Some(Ok(mut config)) = ebpf.map_mut("CONFIG").map(Array::<_, Config>::try_from)
+        && let Ok(mut c) = config.get(&0, 0)
+    {
+        c.stack_window = 1;
+        let _ = config.set(0, &c, 0);
+    }
 }
 
 /// A file, as the kernel tells files apart: uprobes are placed on one.
@@ -776,6 +788,8 @@ fn layout() -> Config {
         rss_size: get("kmem", "rss_stat", "size"),
         // `struct pt_regs`: on x86-64, sp is the 20th 8-byte register slot.
         pt_regs_sp: if cfg!(target_arch = "x86_64") { 19 * 8 } else { u32::MAX },
+        // And bp the 5th.
+        pt_regs_bp: if cfg!(target_arch = "x86_64") { 4 * 8 } else { u32::MAX },
         ..Config::default()
     }
 }
@@ -1039,6 +1053,7 @@ impl Tracer {
             frameless_files,
             unwinder_files,
             trampolines: Vec::new(),
+            unwinders: StdHashMap::new(),
             program_probed: true,
             verify_until,
             launch_exec,
@@ -1273,6 +1288,9 @@ struct Reader {
     unwinder_files: Vec<FileId>,
     /// The processes whose trampoline page is in the kernel side's `XOL`.
     trampolines: Vec<u32>,
+    /// Per process, the call frame information that unwinds allocation
+    /// stacks sent with a window (see `cfi`).
+    unwinders: StdHashMap<u32, cfi::Unwinder>,
     /// The allocators linked into the current program are probed: not yet
     /// after it executed another.
     program_probed: bool,
@@ -1347,7 +1365,26 @@ impl Reader {
                 // SAFETY (all reads): the kernel side writes whole records of
                 // the type its kind says; the ring gives no alignment
                 // guarantee, hence unaligned reads.
-                if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
+                if kind == kind::ALLOC && item.len() >= size_of::<AllocWindowRecord>() {
+                    let w: AllocWindowRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    p.calls.allocs += 1;
+                    let r = &w.a;
+                    let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
+                    let unwinder = self.unwinders.entry(r.tgid).or_insert_with(|| cfi::Unwinder::new(r.tgid));
+                    match unwinder.walk(frames, &w.window, w.bp) {
+                        Some(f) => p.translator.translate_alloc_parts(
+                            r.func,
+                            r.tid,
+                            r.entry_ns,
+                            r.ts_ns,
+                            r.args,
+                            r.ret,
+                            &f,
+                            &mut p.batch,
+                        ),
+                        None => p.translator.translate_alloc(r, &mut p.batch),
+                    }
+                } else if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.calls.allocs += 1;
                     p.translator.translate_alloc(&r, &mut p.batch);

@@ -3,17 +3,15 @@
 # this machine, to a program in a container.
 #
 # For each base image (by default Ubuntu 24.04, whose libraries sit at the
-# same paths as on an Ubuntu host but are other files: glibc 2.39), builds
+# same paths as on an Ubuntu host but are other files: glibc 2.39, and
+# Fedora 43: glibc 2.42, libraries under /usr/lib64, symbol tables partly
+# xz-compressed, a C++ library built without frame pointers), builds
 # an image holding the C++ testbed, compiled there as build.rs compiles it
 # here, and runs the root heap test with MV_HEAP_CONTAINER set: the testbed runs
 # in a rootless podman container, the test attaches to it from outside, through
 # eBPF and uprobes on the container's own C library, and checks the live heap
 # per site and per thread against the program's own accounting at three quiet
-# points. Exits with a failure if one image fails. Images use apt or dnf. Fedora
-# (registry.fedoraproject.org/fedora:43: glibc 2.42, libraries under /usr/lib64,
-# symbol tables partly xz-compressed) fails on one site, make_string, until the
-# agent walks stacks with call frame information: its C++ library keeps no frame
-# pointers, and std::string's constructor is out of line there.
+# points. Exits with a failure if one image fails. Images use apt or dnf.
 #
 # Needs podman (the containers run as this user), sudo, network access for
 # the compiler when an image is first built, and the test built first:
@@ -25,7 +23,7 @@ test=$(ls -t "$root"/target/release/build/mv-testbed/*/out/heap-* "$root"/target
     | grep -E '/heap-[0-9a-f]{16}$' | head -1)
 [ -n "$test" ] || { echo "build the test first: cargo test --release -p mv-testbed --test heap --no-run"; exit 2; }
 images=("$@")
-[ ${#images[@]} -eq 0 ] && images=(docker.io/library/ubuntu:24.04)
+[ ${#images[@]} -eq 0 ] && images=(docker.io/library/ubuntu:24.04 registry.fedoraproject.org/fedora:43)
 # On disk, not in /tmp, which may be memory.
 ctx=$(mktemp -d -p "${MATRIX_DIR:-$HOME}" mv-container-check.XXXXXX)
 trap 'rm -rf "$ctx"' EXIT

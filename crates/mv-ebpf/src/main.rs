@@ -25,7 +25,10 @@
 #![no_main]
 
 use aya_ebpf::EbpfContext;
-use aya_ebpf::helpers::generated::{bpf_get_current_task_btf, bpf_get_stack, bpf_probe_write_user, bpf_task_pt_regs};
+use aya_ebpf::helpers::generated::{
+    bpf_get_current_task_btf, bpf_get_stack, bpf_probe_read_user as gen_read_user, bpf_probe_write_user,
+    bpf_task_pt_regs,
+};
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     bpf_probe_read_user_str_bytes,
@@ -34,8 +37,8 @@ use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use mv_ebpf_common::{
-    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_FRAMES, LiveBlock, MapRecord,
-    NoteRecord, Record, func, kind, role, rss,
+    ALLOC_FRAMES, AllocRecord, AllocWindowRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_FRAMES, LiveBlock,
+    MapRecord, NoteRecord, Record, WINDOW_WORDS, func, kind, role, rss,
 };
 
 /// Thread group ids being watched, with their [`role`].
@@ -730,13 +733,50 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         live_update(&ctx, tid, st, addr, size, realloc);
         return 0;
     }
+    if cfg.stack_window != 0 {
+        let Some(mut entry) = EVENTS.reserve::<AllocWindowRecord>(0) else {
+            count_lost();
+            return 0;
+        };
+        let w = entry.as_mut_ptr();
+        let regs = ctx.as_ptr() as *const u8;
+        // SAFETY: `w` points to a reserved, writable record in the ring;
+        // the helpers read the saved registers and user memory, fail
+        // safely, and write at most the given number of bytes (zeros on a
+        // failure) into the record, never onto this program's stack.
+        unsafe {
+            fill_alloc(&ctx, st, addr, &mut (*w).a);
+            (*w).bp = if cfg.pt_regs_bp == u32::MAX {
+                0
+            } else {
+                bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_bp as usize) as *const u64).unwrap_or(0)
+            };
+            let sp = stack_pointer(regs);
+            let window = (*w).window.as_mut_ptr().cast();
+            if sp == 0 || gen_read_user(window, (8 * WINDOW_WORDS) as u32, sp as *const _) != 0 {
+                (*w).window[0] = 0;
+            }
+        }
+        entry.submit(wake_flags());
+        return 0;
+    }
     let Some(mut entry) = EVENTS.reserve::<AllocRecord>(0) else {
         count_lost();
         return 0;
     };
     let r = entry.as_mut_ptr();
-    // SAFETY: `r` points to a reserved, writable record in the ring, and
-    // `st` to this thread's own entry.
+    // SAFETY: `r` points to a reserved, writable record in the ring.
+    unsafe { fill_alloc(&ctx, st, addr, r) };
+    entry.submit(wake_flags());
+    0
+}
+
+/// Fills the record `r` of the allocation that returns `addr`, as
+/// `alloc_return` sends it.
+#[inline(always)]
+unsafe fn fill_alloc(ctx: &RetProbeContext, st: *const AllocState, addr: u64, r: *mut AllocRecord) {
+    // SAFETY: the caller's: `r` is a reserved record in the ring, and `st`
+    // this thread's own entry.
     unsafe {
         let id = bpf_get_current_pid_tgid();
         (*r).kind = kind::ALLOC;
@@ -755,10 +795,8 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         let n =
             bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
         (*r).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
-        (*r).caller = if n > 0 { frameless_caller(&ctx, (*r).frames[0]) } else { 0 };
+        (*r).caller = if n > 0 { frameless_caller(ctx, (*r).frames[0]) } else { 0 };
     }
-    entry.submit(wake_flags());
-    0
 }
 
 /// At the return of an allocation function into `ip`: if `ip` is inside an

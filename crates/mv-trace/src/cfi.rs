@@ -1,0 +1,301 @@
+//! Unwinding, after the fact, the frames that keep no frame pointer at the
+//! top of an allocation's stack.
+//!
+//! The kernel walks stacks through frame pointers. A library built without
+//! them (Fedora's libstdc++) breaks that walk between the code that
+//! allocated and malloc: `operator new` (see [`crate::frameless`]), and also
+//! functions such as std::string's out-of-line constructor, which call it.
+//! When such a library is mapped, the return probe sends, with each
+//! allocation, the stack above the stack pointer and the frame pointer
+//! register (`AllocWindowRecord`). This module unwinds those frames with the
+//! call frame information (`.eh_frame`) of the files mapped there: at each
+//! return address, where the function's return address is relative to the
+//! stack pointer, and where it saved its caller's frame pointer, if it did.
+//! Where the walk reaches a function that keeps a frame pointer, the
+//! kernel's chain takes over, if the frame pointer register still held that
+//! function's frame, which the saved value tells.
+
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gimli::{
+    BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection, X86_64,
+};
+use object::{Object, ObjectSection, ObjectSegment};
+
+/// How a function keeps its frame at one of its instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// No frame pointer: the canonical frame address (the stack pointer
+    /// before the call into the function) is the stack pointer plus `cfa`,
+    /// and the caller's frame pointer, if the function saved it, is at the
+    /// canonical frame address plus `rbp` (a negative number).
+    Frameless { cfa: i64, rbp: Option<i64> },
+    /// It keeps a frame pointer: the canonical frame address is the frame
+    /// pointer plus a constant.
+    Framed,
+    /// No call frame information for it.
+    Unknown,
+}
+
+/// The frames of an allocation's stack, from the kernel's walk (`frames`,
+/// the first being the return address into malloc's caller), the stack
+/// above the stack pointer at that return (`window`) and the frame pointer
+/// register then (`bp`), with `rule` telling how each function keeps its
+/// frame. None when the first function keeps a frame pointer, or nothing
+/// could be unwound: the kernel's walk stands.
+pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -> Rule) -> Option<Vec<u64>> {
+    let first = *frames.first()?;
+    let word = |pos: i64| -> Option<u64> {
+        if pos < 0 || pos % 8 != 0 {
+            return None;
+        }
+        window.get((pos / 8) as usize).copied()
+    };
+    let mut out = vec![first];
+    let (mut ip, mut sp, mut rbp) = (first, 0i64, bp);
+    let mut ended_framed = false;
+    for _ in 0..16 {
+        match rule(ip) {
+            Rule::Frameless { cfa, rbp: saved } => {
+                let cfa = sp + cfa;
+                if let Some(at) = saved
+                    && let Some(v) = word(cfa + at)
+                {
+                    rbp = v;
+                }
+                // The return address lies just below the canonical frame
+                // address; beyond the window, the walk stops there.
+                let Some(ret) = word(cfa - 8).filter(|&r| r != 0) else { break };
+                out.push(ret);
+                sp = cfa;
+                ip = ret;
+            }
+            Rule::Framed => {
+                ended_framed = true;
+                break;
+            }
+            Rule::Unknown => break,
+        }
+    }
+    if out.len() == 1 {
+        return None;
+    }
+    // Above, the kernel's chain holds if it started from the frame of the
+    // function reached: the frame pointer the frameless functions left
+    // untouched, or saved for it.
+    if ended_framed && rbp == bp {
+        out.extend_from_slice(&frames[1..]);
+    }
+    Some(out)
+}
+
+/// A file mapping of a process.
+#[derive(Clone, Debug)]
+struct Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    inode: u64,
+    path: String,
+}
+
+/// What a file's call frame information needs, kept for its lookups.
+struct FileCfi {
+    data: Vec<u8>,
+    /// `.eh_frame`'s place in `data` and its address.
+    eh_frame: (usize, usize, u64),
+    /// `.eh_frame_hdr`'s, with its sorted table of functions, if any.
+    eh_frame_hdr: Option<(usize, usize, u64)>,
+    text: u64,
+    /// Loaded segments: (address, file offset, size in the file).
+    segments: Vec<(u64, u64, u64)>,
+}
+
+impl FileCfi {
+    fn parse(data: Vec<u8>) -> Option<FileCfi> {
+        let file = object::File::parse(&*data).ok()?;
+        let place = |name: &str| {
+            let s = file.section_by_name(name)?;
+            let (off, size) = s.file_range()?;
+            Some((off as usize, size as usize, s.address()))
+        };
+        let eh_frame = place(".eh_frame")?;
+        let eh_frame_hdr = place(".eh_frame_hdr");
+        let text = file.section_by_name(".text").map_or(0, |s| s.address());
+        let segments = file.segments().map(|s| (s.address(), s.file_range().0, s.file_range().1)).collect();
+        Some(FileCfi { data, eh_frame, eh_frame_hdr, text, segments })
+    }
+
+    fn vaddr(&self, file_offset: u64) -> Option<u64> {
+        self.segments
+            .iter()
+            .find(|&&(_, off, size)| (off..off + size).contains(&file_offset))
+            .map(|&(addr, off, _)| file_offset - off + addr)
+    }
+
+    /// The rule at the address `at` of the file.
+    fn rule(&self, at: u64) -> Rule {
+        let (off, size, addr) = self.eh_frame;
+        let eh_frame = EhFrame::new(&self.data[off..off + size], LittleEndian);
+        let mut bases = BaseAddresses::default().set_eh_frame(addr).set_text(self.text);
+        let fde = match self.eh_frame_hdr {
+            Some((hoff, hsize, haddr)) => {
+                bases = bases.set_eh_frame_hdr(haddr);
+                let hdr = EhFrameHdr::new(&self.data[hoff..hoff + hsize], LittleEndian);
+                match hdr.parse(&bases, 8).ok().and_then(|h| {
+                    h.table().and_then(|t| t.fde_for_address(&eh_frame, &bases, at, EhFrame::cie_from_offset).ok())
+                }) {
+                    Some(fde) => Ok(fde),
+                    None => eh_frame.fde_for_address(&bases, at, EhFrame::cie_from_offset),
+                }
+            }
+            None => eh_frame.fde_for_address(&bases, at, EhFrame::cie_from_offset),
+        };
+        let Ok(fde) = fde else { return Rule::Unknown };
+        let mut ctx = Box::new(UnwindContext::new());
+        let Ok(row) = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at) else { return Rule::Unknown };
+        match *row.cfa() {
+            CfaRule::RegisterAndOffset { register, offset } if register == X86_64::RSP => {
+                let rbp = match row.register(X86_64::RBP) {
+                    Some(RegisterRule::Offset(o)) => Some(o),
+                    _ => None,
+                };
+                Rule::Frameless { cfa: offset, rbp }
+            }
+            CfaRule::RegisterAndOffset { register, .. } if register == X86_64::RBP => Rule::Framed,
+            _ => Rule::Unknown,
+        }
+    }
+}
+
+/// The rules of the functions of one process, from the files it maps.
+pub struct Unwinder {
+    pid: u32,
+    maps: Vec<Mapping>,
+    files: HashMap<(String, u64), Option<Arc<FileCfi>>>,
+    rules: HashMap<u64, Rule>,
+}
+
+impl Unwinder {
+    pub fn new(pid: u32) -> Unwinder {
+        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new() }
+    }
+
+    /// As [`walk`], with the rules of this process's files.
+    pub fn walk(&mut self, frames: &[u64], window: &[u64], bp: u64) -> Option<Vec<u64>> {
+        walk(frames, window, bp, |ip| self.rule(ip))
+    }
+
+    fn rule(&mut self, ip: u64) -> Rule {
+        if let Some(&r) = self.rules.get(&ip) {
+            return r;
+        }
+        let r = self.lookup(ip).unwrap_or(Rule::Unknown);
+        self.rules.insert(ip, r);
+        r
+    }
+
+    fn lookup(&mut self, ip: u64) -> Option<Rule> {
+        let m = match self.mapping(ip) {
+            Some(m) => m,
+            None => {
+                self.refresh();
+                self.mapping(ip)?
+            }
+        };
+        let key = (m.path.clone(), m.inode);
+        if !self.files.contains_key(&key) {
+            let cfi = self.open(&m).and_then(FileCfi::parse).map(Arc::new);
+            self.files.insert(key.clone(), cfi);
+        }
+        let cfi = self.files.get(&key)?.as_ref()?;
+        Some(cfi.rule(cfi.vaddr(ip - m.start + m.offset)?))
+    }
+
+    fn mapping(&self, ip: u64) -> Option<Mapping> {
+        self.maps.iter().find(|m| (m.start..m.end).contains(&ip)).cloned()
+    }
+
+    fn refresh(&mut self) {
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else { return };
+        self.maps = text
+            .lines()
+            .filter_map(|line| {
+                let mut f = line.split_whitespace();
+                let (range, _perms, offset, _dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+                let path = f.collect::<Vec<_>>().join(" ");
+                if inode == "0" || !path.starts_with('/') {
+                    return None;
+                }
+                let (s, e) = range.split_once('-')?;
+                Some(Mapping {
+                    start: u64::from_str_radix(s, 16).ok()?,
+                    end: u64::from_str_radix(e, 16).ok()?,
+                    offset: u64::from_str_radix(offset, 16).ok()?,
+                    inode: inode.parse().ok()?,
+                    path: path.trim_end_matches(" (deleted)").to_string(),
+                })
+            })
+            .collect();
+    }
+
+    /// The bytes of the file `m` maps, through the process's root (in a
+    /// container its paths name other files here), if its inode is the
+    /// mapping's.
+    fn open(&self, m: &Mapping) -> Option<Vec<u8>> {
+        [PathBuf::from(format!("/proc/{}/root{}", self.pid, m.path)), PathBuf::from(&m.path)]
+            .into_iter()
+            .find(|p| std::fs::metadata(p).is_ok_and(|md| md.ino() == m.inode))
+            .and_then(|p| std::fs::read(p).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stack: malloc returned into operator new at 0x100 (no frame
+    /// pointer: its return address 8 bytes up), which was called from
+    /// _M_construct at 0x200 (no frame pointer, 24 more bytes, its caller's
+    /// frame pointer saved 16 below its canonical frame address), called
+    /// from make_string at 0x300, which keeps a frame pointer.
+    fn rules(ip: u64) -> Rule {
+        match ip {
+            0x100 => Rule::Frameless { cfa: 16, rbp: None },
+            0x200 => Rule::Frameless { cfa: 32, rbp: Some(-16) },
+            0x300 => Rule::Framed,
+            _ => Rule::Unknown,
+        }
+    }
+
+    #[test]
+    fn frameless_frames_are_unwound_and_the_chain_goes_on_above() {
+        // Words above the stack pointer: [0] scratch, [1] return into
+        // _M_construct, [2..] _M_construct's frame: [4] the saved frame
+        // pointer (canonical frame address 16 + 32 = 48, minus 16 = 32),
+        // [5] its return into make_string.
+        let window = [7, 0x200, 0, 0, 0xbeef, 0x300, 0];
+        // The kernel's walk: operator new, then make_string's caller...
+        let frames = [0x100, 0x400, 0x500];
+        assert_eq!(walk(&frames, &window, 0xbeef, rules), Some(vec![0x100, 0x200, 0x300, 0x400, 0x500]));
+        // The frame pointer register was not make_string's any more: the
+        // kernel's chain started elsewhere, and is left out.
+        assert_eq!(walk(&frames, &window, 0xdead, rules), Some(vec![0x100, 0x200, 0x300]));
+    }
+
+    #[test]
+    fn a_first_function_with_a_frame_pointer_changes_nothing() {
+        assert_eq!(walk(&[0x300, 0x400], &[0; 4], 0, rules), None);
+        assert_eq!(walk(&[0x999], &[0; 4], 0, rules), None);
+    }
+
+    #[test]
+    fn a_walk_that_leaves_the_window_keeps_what_it_found() {
+        // _M_construct's return address would be beyond these four words.
+        let window = [7, 0x200, 0, 0];
+        assert_eq!(walk(&[0x100, 0x400], &window, 0, rules), Some(vec![0x100, 0x200]));
+    }
+}

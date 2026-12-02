@@ -139,6 +139,22 @@ pub struct AllocRecord {
     pub frames: [u64; ALLOC_FRAMES],
 }
 
+/// Words of stack an [`AllocWindowRecord`] carries.
+pub const WINDOW_WORDS: usize = 32;
+
+/// An allocation with the stack above the stack pointer at malloc's return
+/// and the frame pointer register, for the reader to unwind frames that
+/// keep no frame pointer with their call frame information: sent instead of an
+/// [`AllocRecord`] when the target maps a C++ library built without frame
+/// pointers (`Config::stack_window`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AllocWindowRecord {
+    pub a: AllocRecord,
+    pub bp: u64,
+    pub window: [u64; WINDOW_WORDS],
+}
+
 /// Bytes of a pool's name or a mark's label kept in a [`NoteRecord`].
 pub const NOTE_TEXT: usize = 64;
 
@@ -270,6 +286,12 @@ pub struct Config {
     pub rss_size: u32,
     /// Offset of the stack pointer in `struct pt_regs` (architecture ABI).
     pub pt_regs_sp: u32,
+    /// Offset of the frame pointer in `struct pt_regs`.
+    pub pt_regs_bp: u32,
+    /// 1: allocation records carry a window of the stack (see
+    /// [`AllocWindowRecord`]), because a C++ library the target maps keeps
+    /// no frame pointers.
+    pub stack_window: u32,
     /// Minimum time between two stack-pointer samples of one thread.
     pub sp_interval_ns: u64,
     /// Allocations smaller than this are not reported (0: all).
@@ -295,6 +317,8 @@ impl Default for Config {
             rss_member: u32::MAX,
             rss_size: u32::MAX,
             pt_regs_sp: u32::MAX,
+            pt_regs_bp: u32::MAX,
+            stack_window: 0,
             sp_interval_ns: 50_000_000,
             min_alloc: 0,
             alloc_state_mode: 0,
@@ -311,6 +335,7 @@ mod user {
     unsafe impl aya::Pod for super::Record {}
     unsafe impl aya::Pod for super::Config {}
     unsafe impl aya::Pod for super::AllocRecord {}
+    unsafe impl aya::Pod for super::AllocWindowRecord {}
     unsafe impl aya::Pod for super::LiveBlock {}
     unsafe impl aya::Pod for super::MapRecord {}
 }
