@@ -275,6 +275,11 @@ struct LaunchArgs {
     /// a microsecond more per call.
     #[arg(long, value_enum, default_value_t = Unwind::Fp)]
     unwind: Unwind,
+    /// Have the agent record the call stack of every free too, as of every
+    /// allocation. Hidden until the model uses those stacks; then they become
+    /// the default.
+    #[arg(long, hide = true)]
+    free_stacks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1082,6 +1087,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         let cfg = mv_trace::agent::AgentConfig {
             drop_when_full: args.on_full == OnFull::Drop,
             unwind: args.unwind == Unwind::Dwarf,
+            free_stacks: args.free_stacks,
             ..Default::default()
         };
         Some(mv_trace::agent::Agent::create(&cfg)?)

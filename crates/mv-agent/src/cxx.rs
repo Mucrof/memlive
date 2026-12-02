@@ -135,7 +135,7 @@ unsafe extern "C" fn operator(i: usize, a0: u64, a1: u64, a2: u64, fp: usize) ->
             if !p.is_null() {
                 // Before the block is released, as free does; a malloc
                 // library has no chunk header to read.
-                unsafe { record_free(t, p, 0) };
+                unsafe { record_free(t, fp, p, 0) };
             }
             // SAFETY: the next definition of this delete, which takes up to
             // three arguments and ignores the others.

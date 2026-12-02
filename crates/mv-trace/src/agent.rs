@@ -29,9 +29,9 @@ use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, MAGIC,
-    MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, VERSION,
-    ring_offset, total_bytes,
+    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
+    Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader,
+    RingHeader, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{Record, kind};
 
@@ -65,6 +65,8 @@ pub struct AgentConfig {
     /// Walk stacks with the C runtime's unwinder, for programs built
     /// without frame pointers (see [`FLAG_UNWIND`]).
     pub unwind: bool,
+    /// Record the call stack of every free too (see [`FLAG_FREE_STACKS`]).
+    pub free_stacks: bool,
 }
 
 impl Default for AgentConfig {
@@ -77,6 +79,7 @@ impl Default for AgentConfig {
             sample_every: 64,
             drop_when_full: false,
             unwind: false,
+            free_stacks: false,
         }
     }
 }
@@ -186,8 +189,9 @@ impl Agent {
             h.slots = cfg.slots;
             h.ring_bytes = cfg.ring_bytes;
             h.fallback_bytes = cfg.fallback_bytes;
-            h.flags =
-                if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 } | if cfg.unwind { FLAG_UNWIND } else { 0 };
+            h.flags = if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 }
+                | if cfg.unwind { FLAG_UNWIND } else { 0 }
+                | if cfg.free_stacks { FLAG_FREE_STACKS } else { 0 };
             h.max_frames = cfg.max_frames.min(MAX_FRAMES as u32);
             h.sample_every = cfg.sample_every.max(1);
         }

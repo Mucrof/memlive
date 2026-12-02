@@ -372,6 +372,11 @@ pub mod agent {
     /// a microsecond more per call.
     pub const FLAG_UNWIND: u32 = 8;
 
+    /// Bit in [`Header::flags`]: record the call stack of every free too,
+    /// as of every allocation, so that a double free can be shown with the
+    /// stacks of both frees.
+    pub const FLAG_FREE_STACKS: u32 = 16;
+
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
     pub const RING_OWNED: u32 = 1;

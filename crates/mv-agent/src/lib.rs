@@ -38,9 +38,9 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
-    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, MAGIC, MAX_FRAMES,
-    RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader, RingHeader, VERSION,
-    ring_offset, total_bytes,
+    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
+    MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader,
+    RingHeader, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
 
@@ -83,6 +83,8 @@ static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
 static DROP_WHEN_FULL: AtomicU32 = AtomicU32::new(0);
 static TRACE_MAPPINGS: AtomicU32 = AtomicU32::new(0);
 static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
+/// Whether frees carry their call stack (FLAG_FREE_STACKS).
+static FREE_STACKS: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
@@ -275,6 +277,7 @@ unsafe fn setup() -> bool {
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
     TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
+    FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
     let unwinder = UNWIND_BACKTRACE.load(Ordering::Acquire) != 0;
     UNWIND.store((flags & FLAG_UNWIND != 0 && unwinder) as u32, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
@@ -1031,6 +1034,7 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 /// dynamic linker, so they arrive here too.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
+    let fp = frame_pointer();
     if ptr.is_null() || !active() {
         return next::free(ptr);
     }
@@ -1041,7 +1045,7 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
             // blocks have one (the word before a malloc library's block
             // may not even be mapped).
             let chunk = if next::glibc() { *(ptr as *const u64).sub(1) } else { 0 };
-            record_free(t, ptr, chunk);
+            record_free(t, fp, ptr, chunk);
         }
         next::free(ptr);
     })
@@ -1051,7 +1055,10 @@ pub unsafe extern "C" fn free(ptr: *mut c_void) {
 /// before the block is released: until then no other thread can be given
 /// its address, so the free is in its ring before that thread's allocation
 /// is in another.
-unsafe fn record_free(t: &ThreadState, ptr: *mut c_void, chunk: u64) {
+/// Records a free of `ptr` (whose chunk header is `chunk`), called by the
+/// function whose frame pointer is `fp`: with its call stack when asked to
+/// (FLAG_FREE_STACKS).
+unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) {
     let Some(call) = begin(t) else {
         let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
         rec.h.entry_ns = now();
@@ -1064,7 +1071,11 @@ unsafe fn record_free(t: &ThreadState, ptr: *mut c_void, chunk: u64) {
     let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
     rec.h.entry_ns = at;
     rec.h.ts_ns = at;
-    rec.h.len = RECORD_HEADER_BYTES as u16;
+    if FREE_STACKS.load(Ordering::Relaxed) != 0 {
+        let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
+        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
+    }
+    rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
     call.finish(&mut rec, at, at, 1);
 }
 
