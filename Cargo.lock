@@ -1262,10 +1262,12 @@ dependencies = [
  "aya",
  "blazesym",
  "cpp_demangle",
+ "gimli",
  "libc",
  "mv-core",
  "mv-ebpf-common",
  "mv-proc",
+ "object 0.40.0",
  "rustc-demangle",
 ]
 

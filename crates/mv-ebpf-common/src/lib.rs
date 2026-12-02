@@ -99,6 +99,12 @@ pub mod func {
 /// and a container's growth function, then the code that wanted memory).
 pub const ALLOC_FRAMES: usize = 16;
 
+/// Entries of the `FRAMELESS` map: return addresses inside allocator
+/// functions that keep no frame pointer, each with how far above the stack
+/// pointer the function keeps its own return address (see `caller` in
+/// [`AllocRecord`]). C++'s eight operators new take a few hundred.
+pub const FRAMELESS_ENTRIES: u32 = 4096;
+
 /// Bit in [`Record::flags`]: the system call was made while the thread was
 /// inside an allocation function, so the mapping belongs to the allocator.
 pub const FLAG_IN_ALLOCATOR: u32 = 1;
@@ -123,6 +129,12 @@ pub struct AllocRecord {
     /// How many of `frames` are valid.
     pub nframes: u32,
     pub _pad: u32,
+    /// When malloc's caller is an allocator function that keeps no frame
+    /// pointer (one the user side put in `FRAMELESS`, such as C++'s
+    /// operator new in a library built without frame pointers), that
+    /// function's own return address, which the frame pointer chain skips:
+    /// it belongs right after the first frame. Otherwise 0.
+    pub caller: u64,
     /// Return addresses, innermost first, starting in malloc's caller.
     pub frames: [u64; ALLOC_FRAMES],
 }
@@ -159,6 +171,8 @@ pub struct LiveBlock {
     pub ts_ns: u64,
     pub tid: u32,
     pub nframes: u32,
+    /// As [`AllocRecord::caller`].
+    pub caller: u64,
     pub frames: [u64; LIVE_FRAMES],
 }
 

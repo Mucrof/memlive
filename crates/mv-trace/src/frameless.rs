@@ -1,0 +1,205 @@
+//! Allocator functions that keep no frame pointer.
+//!
+//! Stacks are walked through frame pointers: each function's frame holds
+//! its caller's frame pointer and its own return address. A function built
+//! without a frame pointer leaves the register as its caller set it, so the
+//! walk goes from that function straight to its caller's caller. For most
+//! frames this loses one name, but when the function is an allocator's,
+//! such as C++'s `operator new` in a C++ library built without frame
+//! pointers (Fedora's libstdc++ is), the frame lost is the one that matters
+//! most: the code that allocated, the allocation's site. Every C++ `new`
+//! would then be put on the site of its caller's caller.
+//!
+//! The probe on malloc's return sees the return address into `operator new`
+//! as the first frame. This module finds, from the library's call frame
+//! information (`.eh_frame`, which a C++ library always has, as exceptions
+//! need it), how far above the stack pointer `operator new` keeps its own
+//! return address at each of its instructions; the kernel side gets the
+//! table (`FRAMELESS`) and reads that one word at the return, and the
+//! translator puts it after the first frame.
+
+use anyhow::{Context, Result};
+use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, UnwindContext, UnwindSection};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
+
+/// C++'s operators new, which call malloc for the code that allocates.
+pub const OPERATORS_NEW: [&str; 8] = [
+    "_Znwm",
+    "_Znam",
+    "_ZnwmRKSt9nothrow_t",
+    "_ZnamRKSt9nothrow_t",
+    "_ZnwmSt11align_val_t",
+    "_ZnamSt11align_val_t",
+    "_ZnwmSt11align_val_tRKSt9nothrow_t",
+    "_ZnamSt11align_val_tRKSt9nothrow_t",
+];
+
+/// Whether `path` is a C++ library whose operators new call malloc: GNU's
+/// libstdc++ or LLVM's libc++, by name.
+pub fn is_cxx_library(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("libstdc++.so") || name.starts_with("libc++.so")
+}
+
+/// The operators new of the ELF file `data` that keep no frame pointer, as
+/// (file offset, distance) for each of their bytes: at an instruction there
+/// the function's own return address is `distance` bytes above the stack
+/// pointer. A function is left out if its call frame information uses the
+/// frame pointer anywhere: it keeps one, and the walk finds its caller.
+/// Only x86-64 is known; elsewhere the table is empty.
+pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(Vec::new());
+    }
+    let file = object::File::parse(data).context("not an ELF file")?;
+    let section = file.section_by_name(".eh_frame").context("no .eh_frame")?;
+    let eh_frame = EhFrame::new(section.data()?, LittleEndian);
+    let text = file.section_by_name(".text").map_or(0, |s| s.address());
+    let bases = BaseAddresses::default().set_eh_frame(section.address()).set_text(text);
+    let mut ctx = Box::new(UnwindContext::new());
+    let mut out = Vec::new();
+    for sym in file.dynamic_symbols() {
+        let Ok(name) = sym.name() else { continue };
+        if !OPERATORS_NEW.contains(&name) || sym.size() == 0 {
+            continue;
+        }
+        let (start, end) = (sym.address(), sym.address() + sym.size());
+        let Ok(fde) = eh_frame.fde_for_address(&bases, start, EhFrame::cie_from_offset) else { continue };
+        let mut rows = fde.rows(&eh_frame, &bases, &mut ctx)?;
+        let mut bytes = Vec::new();
+        let mut framed = false;
+        while let Some(row) = rows.next_row()? {
+            // The canonical frame address is the stack pointer before the
+            // call into the function: the return address is just below it.
+            match *row.cfa() {
+                CfaRule::RegisterAndOffset { register, offset } if register == gimli::X86_64::RSP && offset >= 8 => {
+                    for a in row.start_address().max(start)..row.end_address().min(end) {
+                        bytes.push((a, (offset - 8) as u32));
+                    }
+                }
+                _ => framed = true,
+            }
+        }
+        if !framed {
+            out.extend(bytes.into_iter().filter_map(|(a, d)| Some((file_offset(&file, a)?, d))));
+        }
+    }
+    Ok(out)
+}
+
+/// The file offset of the virtual address `vaddr`, through the segment
+/// that loads it.
+fn file_offset(file: &object::File, vaddr: u64) -> Option<u64> {
+    file.segments().find_map(|s| {
+        let (offset, size) = s.file_range();
+        (s.address()..s.address() + size).contains(&vaddr).then(|| vaddr - s.address() + offset)
+    })
+}
+
+/// A file mapping of a process: `[start, end)` maps `path` from `offset`.
+struct Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: String,
+}
+
+fn mappings(maps: &str) -> Vec<Mapping> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let (range, _perms, offset, _dev, _inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
+            let (s, e) = range.split_once('-')?;
+            Some(Mapping {
+                start: u64::from_str_radix(s, 16).ok()?,
+                end: u64::from_str_radix(e, 16).ok()?,
+                offset: u64::from_str_radix(offset, 16).ok()?,
+                path: f.collect::<Vec<_>>().join(" "),
+            })
+        })
+        .collect()
+}
+
+/// The entries for the C++ libraries `pid` maps, as addresses in it, for
+/// the files not in `done` (identified by `id`), which are added to it.
+pub fn entries<F: Eq>(pid: u32, done: &mut Vec<F>, id: impl Fn(&str) -> Option<F>) -> Vec<(u64, u32)> {
+    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { return Vec::new() };
+    let maps = mappings(&maps);
+    let mut out = Vec::new();
+    for m in &maps {
+        if !is_cxx_library(&m.path) {
+            continue;
+        }
+        // Through the process's root: in a container, its paths name other
+        // files here, or none.
+        let file = format!("/proc/{pid}/root{}", m.path);
+        let Some(fid) = id(&file) else { continue };
+        if done.contains(&fid) {
+            continue;
+        }
+        done.push(fid);
+        let Ok(table) = std::fs::read(&file).map_err(anyhow::Error::from).and_then(|data| table(&data)) else {
+            continue;
+        };
+        for (offset, distance) in table {
+            let at =
+                maps.iter().find(|n| n.path == m.path && (n.offset..n.offset + (n.end - n.start)).contains(&offset));
+            if let Some(n) = at {
+                out.push((n.start + offset - n.offset, distance));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cxx_libraries_are_known_by_name() {
+        assert!(is_cxx_library("/usr/lib64/libstdc++.so.6"));
+        assert!(is_cxx_library("/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.34"));
+        assert!(is_cxx_library("/usr/lib/libc++.so.1"));
+        assert!(!is_cxx_library("/usr/lib/x86_64-linux-gnu/libc.so.6"));
+        assert!(!is_cxx_library("/usr/lib/libstdc++fs.a"));
+    }
+
+    /// A shared library defining `operator new(size_t)` with malloc, built
+    /// with `flags`; None without gcc.
+    fn library(flags: &str) -> Option<Vec<u8>> {
+        let dir = std::env::temp_dir().join(format!("mv-frameless-{}-{}", std::process::id(), flags.len()));
+        std::fs::create_dir_all(&dir).ok()?;
+        let src = dir.join("new.c");
+        std::fs::write(
+            &src,
+            "#include <stdlib.h>\nvoid *_Znwm(unsigned long n) { void *p = malloc(n); if (!p) abort(); return p; }\n",
+        )
+        .ok()?;
+        let out = dir.join("libnew.so");
+        let ok = std::process::Command::new("gcc")
+            .args(["-O2", "-shared", "-fPIC", "-fasynchronous-unwind-tables", flags])
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .is_ok_and(|s| s.success());
+        let data = ok.then(|| std::fs::read(&out).ok()).flatten();
+        let _ = std::fs::remove_dir_all(&dir);
+        data
+    }
+
+    #[test]
+    fn only_operators_new_without_a_frame_pointer_have_entries() {
+        let (Some(without), Some(with)) = (library("-fomit-frame-pointer"), library("-fno-omit-frame-pointer")) else {
+            eprintln!("skipped: needs gcc");
+            return;
+        };
+        let t = table(&without).unwrap();
+        assert!(!t.is_empty(), "operator new without a frame pointer has no entries");
+        // The return address is a whole number of words above the stack
+        // pointer, within the small frame of this function.
+        assert!(t.iter().all(|&(_, d)| d % 8 == 0 && d < 64), "{t:?}");
+        assert!(table(&with).unwrap().is_empty(), "operator new keeps a frame pointer, yet has entries");
+    }
+}

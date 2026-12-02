@@ -34,8 +34,8 @@ use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use mv_ebpf_common::{
-    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, LIVE_FRAMES, LiveBlock, MapRecord, NoteRecord, Record, func,
-    kind, role, rss,
+    ALLOC_FRAMES, AllocRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_FRAMES, LiveBlock, MapRecord,
+    NoteRecord, Record, func, kind, role, rss,
 };
 
 /// Thread group ids being watched, with their [`role`].
@@ -492,6 +492,16 @@ static LIVE_SCRATCH: HashMap<u32, LiveBlock> = HashMap::with_max_entries(16384, 
 /// build the value on their stack.
 #[map]
 static ZERO_STATE: Array<AllocState> = Array::with_max_entries(1, 0);
+
+/// Return addresses inside allocator functions that keep no frame pointer
+/// (C++'s operators new in a library built without frame pointers), each
+/// with how far above the stack pointer the function keeps its own return
+/// address there. The frame pointer chain goes from such a function to its
+/// caller's caller, losing the code that allocated; the user side fills
+/// this from the library's call frame information, and `alloc_return`
+/// reads the missing return address.
+#[map]
+static FRAMELESS: HashMap<u64, u32> = HashMap::with_max_entries(FRAMELESS_ENTRIES, 0);
 #[map]
 static ZERO_BLOCK: Array<LiveBlock> = Array::with_max_entries(1, 0);
 
@@ -638,9 +648,33 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         let n =
             bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
         (*r).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
+        (*r).caller = if n > 0 { frameless_caller(&ctx, (*r).frames[0]) } else { 0 };
     }
     entry.submit(wake_flags());
     0
+}
+
+/// At the return of an allocation function into `ip`: if `ip` is inside an
+/// allocator function that keeps no frame pointer (`FRAMELESS`), that
+/// function's own return address, read where it keeps it above the stack
+/// pointer; else 0.
+#[inline(always)]
+fn frameless_caller(ctx: &RetProbeContext, ip: u64) -> u64 {
+    // SAFETY: a lookup in a map whose values are plain numbers.
+    let Some(&above) = (unsafe { FRAMELESS.get(&ip) }) else { return 0 };
+    let Some(cfg) = config() else { return 0 };
+    if cfg.pt_regs_sp == u32::MAX {
+        return 0;
+    }
+    let regs = ctx.as_ptr() as *const u8;
+    // SAFETY: reading the saved registers and user memory through the
+    // helpers, which fail safely.
+    let sp: u64 =
+        unsafe { bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_sp as usize) as *const u64) }.unwrap_or(0);
+    if sp == 0 {
+        return 0;
+    }
+    unsafe { bpf_probe_read_user(sp.wrapping_add(above as u64) as *const u64) }.unwrap_or(0)
 }
 
 /// State mode: forgets the block a realloc replaced and records the new
@@ -678,6 +712,7 @@ fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64
         let n =
             bpf_get_stack(ctx.as_ptr(), (*b).frames.as_mut_ptr().cast(), (8 * LIVE_FRAMES) as u32, BPF_F_USER_STACK);
         (*b).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
+        (*b).caller = if n > 0 { frameless_caller(ctx, (*b).frames[0]) } else { 0 };
         if LIVE.insert(&addr, &*b, 0).is_err() {
             count_lost();
         }

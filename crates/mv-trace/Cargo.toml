@@ -15,6 +15,10 @@ aya = "0.16"
 # compressed in `.gnu_debugdata`; without it blazesym fails on their libraries.
 blazesym = { version = "0.2", features = ["xz"] }
 cpp_demangle = "0.5"
+# The call frame information of C++ libraries (see src/frameless.rs); both
+# are in the build already, through blazesym and aya.
+gimli = "0.34"
+object = { version = "0.40", default-features = false, features = ["elf", "read_core"] }
 rustc-demangle = "0.1"
 
 [dev-dependencies]

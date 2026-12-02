@@ -112,6 +112,21 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
     (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
 }
 
+/// `frames` with `caller` put after the first frame: the kernel side read
+/// it because the first frame is in an allocator function that keeps no
+/// frame pointer (see `frameless`), which the walk skipped. None when there
+/// is nothing to add: no caller, or the walk has it already.
+pub fn with_caller(frames: &[u64], caller: u64) -> Option<Vec<u64>> {
+    if caller == 0 || frames.is_empty() || frames.get(1) == Some(&caller) {
+        return None;
+    }
+    let mut fixed = Vec::with_capacity(frames.len() + 1);
+    fixed.push(frames[0]);
+    fixed.push(caller);
+    fixed.extend_from_slice(&frames[1..]);
+    Some(fixed)
+}
+
 fn perms(prot: u64, shared: bool) -> Perms {
     Perms { read: prot & PROT_READ != 0, write: prot & PROT_WRITE != 0, exec: prot & PROT_EXEC != 0, shared }
 }
@@ -236,6 +251,8 @@ impl Translator {
 
     pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
         let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
+        let fixed = with_caller(frames, r.caller);
+        let frames = fixed.as_deref().unwrap_or(frames);
         self.translate_alloc_parts(r.func, r.tid, r.entry_ns, r.ts_ns, r.args, r.ret, frames, out);
     }
 
@@ -548,6 +565,7 @@ mod tests {
             ret,
             nframes: 3,
             _pad: 0,
+            caller: 0,
             frames,
         };
         let mut out = Vec::new();
@@ -568,6 +586,15 @@ mod tests {
         // A free of a block from before tracing: glibc's header gives 0x40 - 8.
         let f = run(&mut t, rec_free(0x7000, 0x41));
         assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38) });
+    }
+
+    #[test]
+    fn a_caller_the_walk_skipped_goes_after_the_first_frame() {
+        assert_eq!(with_caller(&[1, 3, 4], 2), Some(vec![1, 2, 3, 4]));
+        assert_eq!(with_caller(&[1, 2, 3], 2), None, "the walk has it");
+        assert_eq!(with_caller(&[1, 3], 0), None, "nothing read");
+        assert_eq!(with_caller(&[], 2), None);
+        assert_eq!(with_caller(&[1], 2), Some(vec![1, 2]));
     }
 
     fn rec_free(ptr: u64, header: u64) -> Record {
@@ -593,6 +620,7 @@ mod tests {
             ret: 0x7000,
             nframes: 0,
             _pad: 0,
+            caller: 0,
             frames: [0; mv_ebpf_common::ALLOC_FRAMES],
         };
         t.translate_alloc(&alloc, &mut out);

@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod bpf_stack;
 pub mod calibrate;
+pub mod frameless;
 pub mod inherit;
 pub mod inspect;
 pub mod symbols;
@@ -328,6 +329,24 @@ fn mapped_libc(pid: u32) -> Option<(String, FileId)> {
         let dev = (u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
         Some((l.path, FileId { dev, inode: l.inode.parse().ok()? }))
     })
+}
+
+/// Puts into the kernel side's `FRAMELESS` map the operators new of the C++
+/// libraries `pid` maps that keep no frame pointer (see [`frameless`]), for
+/// the files not in `done`.
+fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
+    let entries = frameless::entries(pid, done, FileId::of);
+    let Some(Ok(mut map)) =
+        (!entries.is_empty()).then(|| ebpf.map_mut("FRAMELESS")).flatten().map(HashMap::<_, u64, u32>::try_from)
+    else {
+        return;
+    };
+    for (at, distance) in entries {
+        // Full: the rest keep the walk's stacks.
+        if map.insert(&at, &distance, 0).is_err() {
+            break;
+        }
+    }
 }
 
 /// A file, as the kernel tells files apart: uprobes are placed on one.
@@ -844,6 +863,12 @@ impl Tracer {
         // or the static executable; and every file probed.
         let probed_files: Vec<FileId> =
             if allocator.is_ok() { files.iter().filter_map(|f| FileId::of(f)).collect() } else { Vec::new() };
+        // C++ libraries whose operators new keep no frame pointer: a
+        // launched program maps its own only later (`verify_allocator`).
+        let mut frameless_files = Vec::new();
+        if allocator.is_ok() {
+            fill_frameless(&mut ebpf, pid, &mut frameless_files);
+        }
         let probed = allocator
             .as_ref()
             .ok()
@@ -928,6 +953,7 @@ impl Tracer {
             pid,
             probed,
             probed_files,
+            frameless_files,
             program_probed: true,
             verify_until,
             launch_exec,
@@ -1155,6 +1181,9 @@ struct Reader {
     /// later (opened by the program, or missed when a launch was resolved)
     /// is probed when it shows up.
     probed_files: Vec<FileId>,
+    /// The C++ libraries whose operators new were looked at for frame
+    /// pointers (see [`frameless`]).
+    frameless_files: Vec<FileId>,
     /// The allocators linked into the current program are probed: not yet
     /// after it executed another.
     program_probed: bool,
@@ -1356,6 +1385,7 @@ impl Reader {
             return;
         };
         self.probe_new_malloc_libraries();
+        fill_frameless(&mut self.ebpf, self.pid, &mut self.frameless_files);
         let target = match mapped_libc(self.pid) {
             Some((_, file)) if file == probed.file => None,
             Some((path, _)) => Some(format!("/proc/{}/root{path}", self.pid)),
@@ -1474,6 +1504,8 @@ impl Reader {
         }
         for (addr, b) in fresh {
             let frames = &b.frames[..(b.nframes as usize).min(b.frames.len())];
+            let fixed = translate::with_caller(frames, b.caller);
+            let frames = fixed.as_deref().unwrap_or(frames);
             let stack = target.translator.intern(frames, b.ts_ns, batch);
             let mut e = Event::new(b.ts_ns, Source::Ebpf, Body::Alloc { addr, size: b.size, stack });
             e.tid = b.tid;
