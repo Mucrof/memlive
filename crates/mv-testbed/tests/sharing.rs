@@ -135,6 +135,7 @@ fn pages_copied_after_a_fork_become_private() {
         match rx.recv_timeout(left) {
             Ok(mv_core::Message::Events(batch)) => p.feed(batch, false),
             Ok(mv_core::Message::Warning(w)) => assert!(w.contains("needs root"), "{w}"),
+            Ok(mv_core::Message::KeyframeWanted(_)) => {}
             Err(_) => break,
         }
     }

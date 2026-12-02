@@ -465,4 +465,8 @@ pub enum Message {
     /// transient permission error after the target executed a setuid
     /// program). Shown to the user, never silently dropped.
     Warning(String),
+    /// From a recorder whose writer keeps no model: a keyframe is wanted from
+    /// whoever applies the events, covering at least this many of them, which
+    /// it has applied when it reads this.
+    KeyframeWanted(u64),
 }

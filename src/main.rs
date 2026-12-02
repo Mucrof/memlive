@@ -641,6 +641,8 @@ fn record(
                 }));
             }
             Ok(Message::Warning(w)) => eprintln!("warning: {w}"),
+            // Only a recorder without a model asks it, which this one has.
+            Ok(Message::KeyframeWanted(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -1762,11 +1764,27 @@ fn start_recording(
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
-    let recorder = Recorder::spawn(path, &recording_header(target), cfg, collected, to_ui, limit, initial)
-        .with_context(|| format!("starting the recording at {}", path.display()))?;
+    // The rewind buffer of a live session takes its keyframes from the
+    // interface's model rather than keep a model of its own: the interface
+    // applies every event anyway. A kept recording still keeps one, for its
+    // summary, and so does a forked child's, which starts from its parent's
+    // model.
+    let outside = !*kept && initial.is_none();
+    let (keyframes, outside_keyframes) = mpsc::channel();
+    let header = recording_header(target);
+    let recorder = if outside {
+        Recorder::spawn_live(path, &header, cfg, collected, to_ui, limit, outside_keyframes)
+    } else {
+        Recorder::spawn(path, &header, cfg, collected, to_ui, limit, initial)
+    }
+    .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
-    *app = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
+    let mut started = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
+    if outside {
+        started = started.with_keyframes(keyframes);
+    }
+    *app = started;
     Ok((rx, Some(recorder), limit))
 }
 

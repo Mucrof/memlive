@@ -342,6 +342,8 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
         let mut exit = None;
         let mut s = lock(&p.stream);
         let frame = match message {
+            // Only a recorder without a model asks it, which serve has not.
+            Message::KeyframeWanted(_) => continue,
             Message::Events(events) => {
                 for e in &events {
                     // A child collected from its fork starts from its

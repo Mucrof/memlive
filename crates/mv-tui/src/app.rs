@@ -443,6 +443,8 @@ pub struct App {
     status: Option<(String, Instant)>,
     /// The time of the latest wrong free said on the status line.
     error_announced_ns: u64,
+    /// Where keyframes go when the recorder keeps no model.
+    keyframes: Option<std::sync::mpsc::Sender<mv_format::OutsideKeyframe>>,
     pub last_warning: Option<String>,
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
@@ -610,6 +612,7 @@ impl App {
             prompt: None,
             status: None,
             error_announced_ns: 0,
+            keyframes: None,
             last_warning: None,
             mappings_selected: 0,
             mappings_sort: SortKey::Address,
@@ -1015,8 +1018,28 @@ impl App {
 
     // ----- incoming data -------------------------------------------------
 
+    /// Makes the recording's keyframes from this session's model, for a
+    /// recorder that keeps none.
+    pub fn with_keyframes(mut self, tx: std::sync::mpsc::Sender<mv_format::OutsideKeyframe>) -> App {
+        self.keyframes = Some(tx);
+        self
+    }
+
     pub fn ingest(&mut self, msg: Message) {
         match msg {
+            Message::KeyframeWanted(_) => {
+                if let Some(tx) = &self.keyframes
+                    && let Ok(raw) = mv_format::codec::encode_model(&self.live)
+                {
+                    let keyframe = mv_format::OutsideKeyframe {
+                        raw,
+                        applied: self.live.events_applied(),
+                        ts: self.live.last_ts_ns(),
+                        blocks: self.live.heap().len() as u64,
+                    };
+                    let _ = tx.send(keyframe);
+                }
+            }
             Message::Events(events) => {
                 for e in events {
                     self.timeline.observe(&e);

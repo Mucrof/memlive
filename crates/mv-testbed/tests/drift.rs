@@ -77,6 +77,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Message::Events(batch)) => p.feed(batch, false),
             Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
             // Quiet, and nothing more for a while: every record has been
             // read from the ring and processed. (Processing can lag far
             // behind the storm in a debug build.)
@@ -184,6 +185,7 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
                 p.feed(batch, false);
             }
             Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
             Err(_) => p.feed(Vec::new(), false),
         }
     }

@@ -103,6 +103,7 @@ impl Pipeline {
             match rx.recv_timeout(left) {
                 Ok(Message::Events(batch)) => self.feed(batch, false),
                 Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
+                Ok(Message::KeyframeWanted(_)) => {}
                 Err(_) => break,
             }
         }

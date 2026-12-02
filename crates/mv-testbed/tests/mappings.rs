@@ -88,6 +88,7 @@ fn every_change_of_the_address_space_is_seen_with_its_stack() {
                 p.feed(batch, false);
             }
             Ok(Message::Warning(w)) => panic!("warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
             Err(_) => p.feed(Vec::new(), false),
         }
     }

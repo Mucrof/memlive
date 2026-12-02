@@ -17,6 +17,17 @@ use std::time::Duration;
 use anyhow::Result;
 use mv_core::{Body, Event, Message, Model};
 
+/// A keyframe made outside the recorder, by whoever applies the events
+/// (the interface of a live session): the model encoded
+/// (`codec::encode_model`), the events it covers, its time and its heap blocks.
+#[derive(Debug)]
+pub struct OutsideKeyframe {
+    pub raw: Vec<u8>,
+    pub applied: u64,
+    pub ts: u64,
+    pub blocks: u64,
+}
+
 use crate::file::{Header, SharedIndex, Writer, WriterConfig};
 
 /// Size counters the interface can show while recording.
@@ -62,17 +73,51 @@ impl Recorder {
         limit: Option<u64>,
         initial: Option<Model>,
     ) -> Result<Recorder> {
+        Recorder::start(path, header, cfg, input, output, limit, initial, None)
+    }
+
+    /// As [`Recorder::spawn`], for a live session whose interface applies
+    /// every event to a model of its own: the writer keeps none, asks for
+    /// keyframes in the stream it passes on (`Message::KeyframeWanted`), and
+    /// takes them from `keyframes`. That channel must not be bounded: the
+    /// interface answers while this thread may be waiting to pass it events.
+    pub fn spawn_live(
+        path: &Path,
+        header: &Header,
+        cfg: WriterConfig,
+        input: Receiver<Message>,
+        output: SyncSender<Message>,
+        limit: Option<u64>,
+        keyframes: Receiver<OutsideKeyframe>,
+    ) -> Result<Recorder> {
+        Recorder::start(path, header, cfg, input, output, limit, None, Some(keyframes))
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the two constructors' arguments, passed on")]
+    fn start(
+        path: &Path,
+        header: &Header,
+        cfg: WriterConfig,
+        input: Receiver<Message>,
+        output: SyncSender<Message>,
+        limit: Option<u64>,
+        initial: Option<Model>,
+        outside: Option<Receiver<OutsideKeyframe>>,
+    ) -> Result<Recorder> {
         let exit_only = cfg.forward_exit_only;
         let mut writer = Writer::create(path, header, cfg)?;
         if let Some(model) = initial {
             writer.start_from(model)?;
+        }
+        if outside.is_some() {
+            writer.keyframes_from_outside();
         }
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
         let thread_stats = stats.clone();
         let thread = thread::Builder::new()
             .name("mv-recorder".into())
-            .spawn(move || run(writer, input, output, &thread_stats, limit, exit_only))
+            .spawn(move || run(writer, input, output, &thread_stats, limit, exit_only, outside))
             .expect("spawning the recorder thread");
         Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
     }
@@ -106,6 +151,7 @@ fn run(
     stats: &RecordingStats,
     limit: Option<u64>,
     exit_only: bool,
+    outside: Option<Receiver<OutsideKeyframe>>,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
     // file has neither its last events nor its index.
@@ -120,6 +166,18 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut result = Ok(());
+        // Keyframes the interface made, before the events after them.
+        if let Some(keyframes) = &outside
+            && failed.is_none()
+            && !full
+        {
+            while let Ok(k) = keyframes.try_recv() {
+                result = writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks);
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
         let mut msg = msg;
         // What the caller gets of the events: all of them, a copy each,
         // or only the program's exit, the others recorded without a copy.
@@ -196,6 +254,16 @@ fn run(
             && output.send(msg).is_err()
         {
             // The viewer quit; keep recording until the collectors stop.
+            viewer_gone = true;
+        }
+        // A keyframe asked for goes after the batch that made it due, so
+        // that the interface has applied those events when it reads this.
+        if outside.is_some()
+            && failed.is_none()
+            && let Some(at) = writer.keyframe_wanted()
+            && !viewer_gone
+            && output.send(Message::KeyframeWanted(at)).is_err()
+        {
             viewer_gone = true;
         }
     }

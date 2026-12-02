@@ -21,6 +21,7 @@ fn main() -> anyhow::Result<()> {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Message::Events(evs)) => evs.iter().for_each(|e| println!("{} {:>6} {:?}", e.ts_ns, e.tid, e.body)),
             Ok(Message::Warning(w)) => eprintln!("warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
             Err(_) => {}
         }
     }

@@ -85,8 +85,8 @@ fn run(
                 released.extend(events.into_iter().filter_map(|e| seq.push(e, now)));
                 false
             }
-            Ok(warning @ Message::Warning(_)) => {
-                if output.send(warning).is_err() {
+            Ok(passed @ (Message::Warning(_) | Message::KeyframeWanted(_))) => {
+                if output.send(passed).is_err() {
                     return;
                 }
                 false

@@ -45,6 +45,7 @@ fn main() -> anyhow::Result<()> {
     let mut names = 0;
     for m in rx.try_iter() {
         match m {
+            Message::KeyframeWanted(_) => {}
             Message::Events(evs) => {
                 for e in evs {
                     let k = match &e.body {
