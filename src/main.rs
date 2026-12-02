@@ -316,6 +316,7 @@ enum Unwind {
 /// Whether one of `objects` is a C++ library whose operator new keeps no
 /// frame pointer: walked by frame pointers, the stack of every `new` would lose
 /// the code that allocated.
+#[cfg(feature = "collect")]
 fn frameless_cxx_library(objects: &[(String, PathBuf)]) -> Option<PathBuf> {
     objects
         .iter()
