@@ -11,7 +11,9 @@ mv-ebpf-common = { path = "../mv-ebpf-common", features = ["user"] }
 anyhow.workspace = true
 libc.workspace = true
 aya = "0.16"
-blazesym = "0.2"
+# xz: the symbol tables some distributions (Fedora, RHEL, openSUSE) keep
+# compressed in `.gnu_debugdata`; without it blazesym fails on their libraries.
+blazesym = { version = "0.2", features = ["xz"] }
 cpp_demangle = "0.5"
 rustc-demangle = "0.1"
 
