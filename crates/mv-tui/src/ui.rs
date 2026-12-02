@@ -2456,7 +2456,10 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "/  n  N",
             "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",
         ),
-        key("M", "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM"),
+        key(
+            "M",
+            "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM",
+        ),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
         key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
         key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it"),

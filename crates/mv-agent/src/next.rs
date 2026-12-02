@@ -14,7 +14,9 @@
 use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use crate::{__libc_calloc, __libc_free, __libc_malloc, __libc_memalign, __libc_pvalloc, __libc_realloc, __libc_valloc};
+use crate::{
+    __libc_calloc, __libc_free, __libc_malloc, __libc_memalign, __libc_pvalloc, __libc_realloc, __libc_valloc,
+};
 
 pub const MALLOC: usize = 0;
 pub const CALLOC: usize = 1;
@@ -124,7 +126,9 @@ fn keep_apart(p: *mut c_void) -> *mut c_void {
 /// matters only when the program's allocator is another.
 #[inline(always)]
 fn kept_apart(p: *mut c_void) -> bool {
-    APART_COUNT.load(Ordering::Acquire) != 0 && !glibc() && APART.iter().any(|s| s.load(Ordering::Acquire) == p as usize)
+    APART_COUNT.load(Ordering::Acquire) != 0
+        && !glibc()
+        && APART.iter().any(|s| s.load(Ordering::Acquire) == p as usize)
 }
 
 fn forget_apart(p: *mut c_void) {

@@ -115,7 +115,9 @@ unsafe extern "C" fn operator(i: usize, a0: u64, a1: u64, a2: u64, fp: usize) ->
             let args = if align == 0 { [size, nt, 0] } else { [size, align, nt] };
             // SAFETY: the next definition of the nothrow form, which takes
             // (size, nothrow) or (size, alignment, nothrow).
-            let quiet = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64) -> *mut c_void>(next_of(nothrow(i))) };
+            let quiet = unsafe {
+                core::mem::transmute::<usize, unsafe extern "C" fn(u64, u64, u64) -> *mut c_void>(next_of(nothrow(i)))
+            };
             // The next operator's own malloc and free calls are not the
             // program's.
             t.in_operator.set(true);
@@ -124,7 +126,8 @@ unsafe extern "C" fn operator(i: usize, a0: u64, a1: u64, a2: u64, fp: usize) ->
             if p.is_null() {
                 return Then { ptr: p, jump: if nothrow(i) == i { 0 } else { f } };
             }
-            let (kind, args) = if align == 0 { (func::MALLOC, [size, 0, 0]) } else { (func::ALIGNED_ALLOC, [align, size, 0]) };
+            let (kind, args) =
+                if align == 0 { (func::MALLOC, [size, 0, 0]) } else { (func::ALIGNED_ALLOC, [align, size, 0]) };
             unsafe { allocation(fp, kind, args, || p) };
             Then { ptr: p, jump: 0 }
         } else {

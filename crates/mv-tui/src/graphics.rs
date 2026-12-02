@@ -34,7 +34,9 @@ use ratatui_image::protocol::sixel::Sixel;
 pub enum Images {
     /// kitty's graphics protocol, placed with its Unicode placeholders,
     /// compressed where the terminal takes compressed images.
-    Kitty { compress: bool },
+    Kitty {
+        compress: bool,
+    },
     Sixel,
 }
 
@@ -81,10 +83,8 @@ fn ask() -> Option<Graphics> {
     // a terminal started from inside tmux inherits it too, so the pane is
     // checked; TMUX and STY are gone under sudo, where TERM stays.
     let term = std::env::var("TERM").unwrap_or_default();
-    let multiplexer = (set("TMUX") && in_tmux_pane())
-        || set("STY")
-        || term.starts_with("tmux")
-        || term.starts_with("screen");
+    let multiplexer =
+        (set("TMUX") && in_tmux_pane()) || set("STY") || term.starts_with("tmux") || term.starts_with("screen");
     if multiplexer && !tmux_shows_sixel() {
         return None;
     }
@@ -189,7 +189,9 @@ fn in_tmux_pane() -> bool {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| std::path::Path::new(l) == tty))
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| std::path::Path::new(l) == tty)
+        })
 }
 
 /// Whether tmux, which draws sixel images itself, was built with them and
@@ -350,7 +352,9 @@ mod tests {
             let made = std::cell::Cell::new(0);
             let make = |w: u32, h: u32| {
                 made.set(made.get() + 1);
-                RgbImage::from_fn(w, h, |x, y| pixel(if (x / 7 + y / 5) % 3 == 0 { (240, 171, 127) } else { (30, 60, 90) }))
+                RgbImage::from_fn(w, h, |x, y| {
+                    pixel(if (x / 7 + y / 5) % 3 == 0 { (240, 171, 127) } else { (30, 60, 90) })
+                })
             };
             let t = Instant::now();
             let mut drawn = 0;

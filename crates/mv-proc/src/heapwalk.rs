@@ -1039,7 +1039,10 @@ mod tests {
         }
         expected.push((top, ChunkState::Top));
         assert_eq!(states, expected, "{l:?}");
-        assert_eq!(walk.regions, vec![(m, m + 0x10000), (m + 0x10000, m + 0x20000), (m + 0x20000, m + 0x30000), (h, h + HEAP_MAX)]);
+        assert_eq!(
+            walk.regions,
+            vec![(m, m + 0x10000), (m + 0x10000, m + 0x20000), (m + 0x20000, m + 0x30000), (h, h + HEAP_MAX)]
+        );
         assert_eq!(walk.arenas[0].threads, vec![42]);
         assert!(!walk.arenas[0].main);
 
