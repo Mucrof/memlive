@@ -604,3 +604,82 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     // that was not.
     insta::assert_snapshot!("hex_contents_kept", snapshot_rows(&mut app, 3..19));
 }
+
+/// A heap walk that read glibc's records: the main arena with a free chunk in
+/// the unsorted bin, small and large bins and what malloc_trim(0) would give
+/// back, a thread arena, a thread's cache, and malloc's parameters.
+fn with_malloc_report(app: &mut App) {
+    use mv_core::walk::{BinTally, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
+    let tally = |index, count, bytes, min, max| BinTally { index, count, bytes, min, max };
+    let main = WalkedArena {
+        heaps: vec![(HEAP, HEAP_END)],
+        threads: vec![100],
+        top: HEAP_END - 0x9000,
+        top_size: 0x9000,
+        system_mem: HEAP_END - HEAP,
+        max_system_mem: HEAP_END - HEAP + 0x10000,
+        bins: vec![tally(1, 2, 0x5000, 0x1000, 0x4000), tally(3, 5, 240, 48, 48), tally(70, 1, 1424, 1424, 1424)],
+        trim: vec![TrimRange { start: HEAP + 0x4000, end: HEAP + 0x8000, resident: 0x3000 }],
+        trim_known: true,
+        ..WalkedArena::new(LIBC + 0x1e0000, true)
+    };
+    let thread = WalkedArena {
+        heaps: vec![(ARENA, ARENA + 0x21000)],
+        threads: vec![101],
+        top: ARENA + 0x20000,
+        top_size: 0x1000,
+        system_mem: 0x21000,
+        max_system_mem: 0x21000,
+        bins: vec![tally(2, 3, 96, 32, 32)],
+        trim_known: true,
+        ..WalkedArena::new(ARENA + 0x30, false)
+    };
+    let cache =
+        WalkedCache { tid: 100, addr: HEAP + 0x10, bins: vec![tally(0, 7, 224, 32, 32), tally(2, 3, 192, 64, 64)] };
+    let params = MallocParams {
+        addr: LIBC + 0x1e1000,
+        mmap_threshold: 128 << 10,
+        dynamic_threshold: true,
+        trim_threshold: 128 << 10,
+        top_pad: 128 << 10,
+        mapped: 2,
+        mapped_peak: 3,
+        mapped_limit: 65536,
+        mapped_bytes: 512 << 10,
+        mapped_bytes_peak: 1 << 20,
+        arena_test: 8,
+        sbrk_base: HEAP,
+        tcache_bins: 64,
+        tcache_max_bytes: 1041,
+        tcache_count: 16,
+        ..MallocParams::default()
+    };
+    let walk = HeapWalk {
+        arenas: vec![thread, main],
+        caches: vec![cache],
+        params: Some(params),
+        glibc: "2.43".into(),
+        stopped_ns: 1_500_000,
+        ..HeapWalk::default()
+    };
+    app.ingest(Message::Events(vec![at(31 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+}
+
+/// The Malloc tab: malloc's parameters in words, the arenas with the main one
+/// first, the chosen arena's bins named by what they hold with a bar of their
+/// share, the threads' caches, and what each part is.
+#[test]
+fn the_malloc_tab_shows_what_glibcs_records_said() {
+    let mut app = process();
+    app.handle_key(KeyEvent::from(KeyCode::Char('7')));
+    insta::assert_snapshot!("malloc_tab_without_a_walk", snapshot_rows(&mut app, 3..12));
+    with_malloc_report(&mut app);
+    insta::assert_snapshot!("malloc_tab", snapshot(&mut app));
+    // The second arena's bins.
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    let Drawn { rows, .. } = draw(&mut app, true);
+    assert!(rows.iter().any(|r| r.contains("bins of the arena at 0x7f0000000000")), "{rows:#?}");
+    // The Stats tab: what malloc_trim(0) would give back, next to bloat.
+    app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+    insta::assert_snapshot!("stats_trim", snapshot_rows(&mut app, 3..8));
+}

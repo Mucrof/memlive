@@ -71,11 +71,14 @@ pub enum Tab {
     Threads,
     Events,
     Stats,
+    /// What glibc's records said at the latest heap walk.
+    Malloc,
     Help,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Help];
+    pub const ALL: [Tab; 8] =
+        [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Malloc, Tab::Help];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -85,6 +88,7 @@ impl Tab {
             Tab::Threads => "Threads",
             Tab::Events => "Events",
             Tab::Stats => "Stats",
+            Tab::Malloc => "Malloc",
             Tab::Help => "Help",
         }
     }
@@ -454,6 +458,8 @@ pub struct App {
     pub thread_arenas: std::cell::RefCell<Option<(Instant, heapview::ThreadArenas)>>,
     pub sites_selected: usize,
     pub sites_sort: SiteSort,
+    /// The arena whose bins the Malloc tab shows.
+    pub malloc_selected: usize,
     /// The site of the Sites tab opened into its call paths (`l`), by name.
     pub sites_open: Option<String>,
     /// The block of the cursor's cell whose call stack the inspector shows
@@ -620,6 +626,7 @@ impl App {
             thread_arenas: Default::default(),
             sites_selected: 0,
             sites_sort: SiteSort::Live,
+            malloc_selected: 0,
             sites_open: None,
             picked: None,
             events_filter: EventFilter::default(),
@@ -1431,7 +1438,7 @@ impl App {
                 self.status = None;
                 return true;
             }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?') => {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='8' | '?') => {
                 self.time_view = None;
                 return false;
             }
@@ -2615,7 +2622,7 @@ impl App {
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()],
             KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()],
-            KeyCode::Char(d @ '1'..='7') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
+            KeyCode::Char(d @ '1'..='8') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
             KeyCode::Char('?') => self.tab = Tab::Help,
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char(',') => self.step(false),
@@ -2700,6 +2707,10 @@ impl App {
                 Tab::Events => self.handle_events_key(key),
                 Tab::Help => self.handle_help_key(key),
                 Tab::Stats => {}
+                Tab::Malloc => {
+                    let n = self.view().heap().malloc.as_ref().map_or(0, |m| m.arenas.len());
+                    self.malloc_selected = list_nav(key, self.malloc_selected, n, self.grid.rows_visible as usize);
+                }
             },
         }
     }

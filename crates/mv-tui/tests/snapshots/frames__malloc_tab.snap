@@ -1,0 +1,166 @@
+---
+source: crates/mv-tui/tests/frames.rs
+expression: snapshot(&mut app)
+---
+styles, 24-bit:
+  1026 fg=green bg=-
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  35ba fg=#ff1e1e bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  e9f3 fg=yellow bg=-
+  fe34 fg=magenta bg=-
+styles, 256 colors:
+  1026 fg=green bg=-
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  e9f3 fg=yellow bg=-
+  eb55 fg=i196 bg=- bold
+  fe34 fg=magenta bg=-
+00| mviewer · pid 4242 · attach · ./demo --level 3                                                ● LIVE cell 16 KiB (fit)
+  24  31a5×8 7a69×23 d245×64 b6eb×7 7a69×18
+  256 31a5×8 7a69×23 d245×64 b6eb×7 7a69×18
+01| RSS 3M (anon 2M file 1M shmem 0B)  peak 0B  swap 0B  VSZ 76.3M  mappings 17  threads 3  color: kind  events: eBPF  heap
+  24  7a69×5 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×1 7a69×33
+  256 7a69×5 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×1 7a69×33
+02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
+  24  7a69×65 abf8×8 7a69×47
+  256 7a69×65 abf8×8 7a69×47
+03|┌ malloc · glibc 2.43 · walk at +30.0s, threads stopped 1.5 ms · W walks again ────────────────────────────────────────┐
+  24  50a4×120
+  256 50a4×120
+04|│ mmap threshold 128K: requests from it get a mapping of their own (it moves up to 32M as mapped blocks are freed)     │
+  24  50a4×1 d245×20 7a69×93 d245×5 50a4×1
+  256 50a4×1 d245×20 7a69×93 d245×5 50a4×1
+05|│ trim threshold 128K · top pad 128K · mapped on their own: 2 blocks, 512K (most 3, 1M; limit 65536)                   │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+06|│ arenas: 2 of up to 8 per core · thread caches: 64 sizes up to 1.0K, 16 chunks each                                   │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+07|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×120
+  256 50a4×120
+08|┌ arenas · ↑ ↓ choose the one whose bins are shown ────────────────────────────────────────────────────────────────────┐
+  24  50a4×120
+  256 50a4×120
+09|│arena                          threads     from system  most      top       in bins  bytes     fast bins     trim     │
+  24  50a4×1 82f8×118 50a4×1
+  256 50a4×1 82f8×118 50a4×1
+10|│main arena                     100         132K         196K      36K       8        21.6K     -             12K      │
+  24  50a4×1 bda7×118 50a4×1
+  256 50a4×1 bda7×118 50a4×1
+11|│arena at 0x7f0000000000        101         132K         132K      4K        3        96B       -             0B       │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+12|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×120
+  256 50a4×120
+13|┌ bins of the main arena: 21.6K free in them ──────────────┐┌ threads' caches (tcache): 1 ─────────────────────────────┐
+  24  50a4×120
+  256 50a4×120
+14|│bin                 chunks  bytes    sizes         share  ││thread   chunks  bytes    chunks per size                 │
+  24  50a4×1 82f8×58 50a4×2 82f8×58 50a4×1
+  256 50a4×1 82f8×58 50a4×2 82f8×58 50a4×1
+15|│unsorted            2       20K      4K–16K        ██████▌││100      10      416B     32B×7 64B×3                     │
+  24  50a4×1 d245×51 180e×7 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×51 180e×7 50a4×2 d245×58 50a4×1
+16|│small 48B           5       240B     48B           ▏      ││                                                          │
+  24  50a4×1 d245×51 180e×1 d245×6 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×51 180e×1 d245×6 50a4×2 d245×58 50a4×1
+17|│large 1408–1456B    1       1.4K     1.4K          ▌      ││                                                          │
+  24  50a4×1 d245×51 180e×1 d245×6 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×51 180e×1 d245×6 50a4×2 d245×58 50a4×1
+18|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+19|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+20|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+21|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+22|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+23|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+24|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+25|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+26|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+27|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+28|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+29|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+30|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+31|│                                                          ││                                                          │
+  24  50a4×1 d245×58 50a4×2 d245×58 50a4×1
+  256 50a4×1 d245×58 50a4×2 d245×58 50a4×1
+32|└──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
+  24  50a4×120
+  256 50a4×120
+33| bins: free chunks by size, to give out again · unsorted: freed lately · small: one size each · large: a range each
+  24  7a69×115 d245×5
+  256 7a69×115 d245×5
+34| fast bins (before glibc 2.43): small chunks kept unmerged · caches: chunks a thread keeps for itself, without a lock
+  24  7a69×117 d245×3
+  256 7a69×117 d245×3
+35| top: the arena's end, where new chunks are cut · from system: what it took with brk or mmap
+  24  7a69×92 d245×28
+  256 7a69×92 d245×28
+36| trim: what malloc_trim(0) would give back of what is in RAM: whole pages inside free chunks, and the top's end
+  24  7a69×111 d245×9
+  256 7a69×111 d245×9
+37|┌ timeline · ● LIVE +30.0s · session 30.0s · no recording (rewind off) · t: full screen · space ,. <> () ^$ m ' w ─────┐
+  24  50a4×120
+  256 50a4×120
+38|│RSS                                                                                                               ████│
+  24  50a4×1 4149×3 d245×111 4149×4 50a4×1
+  256 50a4×1 4149×3 d245×111 4149×4 50a4×1
+39|│heap         ▁▁▁▂▂▂▂▃▃▃▄▄▅▅▅▅▆▆▆▆▇▇███████████████████████████████████████████████████████████████████████████████████│
+  24  50a4×1 1026×4 d245×8 1026×106 50a4×1
+  256 50a4×1 1026×4 d245×8 1026×106 50a4×1
+40|│ev/s █  ▄   ▂▁▁▁▁▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁▁▁▂▁▁▁                                             ▁                         ▂   ▁  ▁│
+  24  50a4×1 fe34×4 d245×1 fe34×113 50a4×1
+  256 50a4×1 fe34×4 d245×1 fe34×113 50a4×1
+41|│                                                                                                                     ▲│
+  24  50a4×1 d245×117 35ba×1 50a4×1
+  256 50a4×1 d245×117 eb55×1 50a4×1
+42|└ peak RSS 3M · heap 77.3K · ev/s 79 ──────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
+  256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
+43| heap walk: 0 chunks, 0 blocks from before tracing found, 0 chunks free in threads' caches; threads stopped 1.5 ms
+  24  e9f3×114 d245×6
+  256 e9f3×114 d245×6

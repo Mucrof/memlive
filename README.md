@@ -32,9 +32,13 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   and braille everywhere else; `MVIEWER_GRAPHICS=off` keeps braille.
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
-  glibc's heap (glibc 2.30 to 2.43, a program in a container included).
-  Sites, threads and arenas get tabs and statistics (bloat,
-  fragmentation), and diffs between two moments. Per site: how long its
+  glibc's heap (glibc 2.30 to 2.43, linked dynamically or statically, a
+  program in a container included). Sites, threads and arenas get tabs and
+  statistics (bloat, fragmentation, and how much of the bloat
+  `malloc_trim(0)` would give back), and diffs between two moments. The
+  Malloc tab shows what glibc's own records said at the latest walk (`W`):
+  its thresholds, each arena's memory and free lists (bins), each thread's
+  cache. Per site: how long its
   blocks live, how many are temporary, and its live bytes over time, with
   the sites that only grow (the usual sign of a leak) ranked first.
 - **Wrong frees**: a program started by mviewer has every free checked: a

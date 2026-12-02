@@ -1,7 +1,7 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads]
+ *   heap-cases [scattered] [threads] [stay]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -18,7 +18,9 @@
  * RSS_AFTER", the program's resident anonymous bytes before and after
  * (from /proc/self/statm, read without malloc: resident less shared, so
  * that the pages of malloc_trim's own code, which the call may bring in,
- * do not count); the input closing ends the program.
+ * do not count); the input closing ends the program, unless "stay" was
+ * given: then it waits for a signal (for watching it under `mviewer run`,
+ * whose programs read an empty input).
  *
  * cc -O2 -pthread heap_cases.c -o heap-cases (and with -static) */
 #define _GNU_SOURCE
@@ -83,10 +85,11 @@ static long resident(void) {
 }
 
 int main(int argc, char **argv) {
-    int scattered = 0, threads = 0;
+    int scattered = 0, threads = 0, stay = 0;
     for (int i = 1; i < argc; i++) {
         scattered |= strcmp(argv[i], "scattered") == 0;
         threads |= strcmp(argv[i], "threads") == 0;
+        stay |= strcmp(argv[i], "stay") == 0;
     }
     /* stdout's buffer, before anything is measured. */
     printf("heap-cases%s%s\n", scattered ? " scattered" : "", threads ? " threads" : "");
@@ -137,5 +140,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
         }
     }
+    while (stay)
+        pause();
     return 0;
 }
