@@ -1088,18 +1088,30 @@ fn walk_arenas(
     // of a main arena whose memory is not contiguous. Each area is walked
     // block after block from its start; where nothing follows, the next is
     // looked for at the following pages, for a while.
-    let in_regions = |v: &Vma, regions: &[(u64, u64)]| regions.iter().any(|&(s, e)| v.start < e && v.end > s);
-    let areas: Vec<(u64, u64)> = maps
-        .iter()
-        .filter(|v| {
-            v.inode == 0
-                && v.perms.write
-                && !v.perms.shared
-                && (v.name.is_none() || scattered.is_some() && v.name.as_deref() == Some("[heap]"))
-                && !in_regions(v, &out.regions)
-        })
-        .map(|v| (v.start, v.end))
-        .collect();
+    // What is left of each anonymous mapping once the heaps walked so far
+    // are taken out: the kernel merges a thread arena's heap with an
+    // anonymous mapping that touches it, a part of the main arena or a
+    // block mapped on its own.
+    let mut walked = out.regions.clone();
+    walked.sort_unstable();
+    let mut areas: Vec<(u64, u64)> = Vec::new();
+    for v in maps.iter().filter(|v| {
+        v.inode == 0
+            && v.perms.write
+            && !v.perms.shared
+            && (v.name.is_none() || scattered.is_some() && v.name.as_deref() == Some("[heap]"))
+    }) {
+        let mut pos = v.start;
+        for &(s, e) in walked.iter().filter(|&&(s, e)| s < v.end && e > v.start) {
+            if s > pos {
+                areas.push((pos, s));
+            }
+            pos = pos.max(e);
+        }
+        if pos < v.end {
+            areas.push((pos, v.end));
+        }
+    }
     let mut segments: Vec<(u64, u64, Vec<Raw>)> = Vec::new();
     if let Some(sc) = &scattered
         && let Some(f) = sc.first
