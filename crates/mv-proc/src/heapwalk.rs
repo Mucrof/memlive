@@ -44,8 +44,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mv_core::memory::MemoryReader;
+use mv_core::pages::PageFlags;
 use mv_core::vma::Vma;
-use mv_core::walk::{Chunk, ChunkState, HeapWalk, MallocParams, WalkedArena};
+use mv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
 use mv_core::{Body, Event, Message, Source};
 
 use crate::stop::{Stopped, StoppedThread};
@@ -267,7 +268,10 @@ pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        let result = walk(&mem, &maps, stopped.threads(), glibc, tried >= retries);
+        let mut result = walk(&mem, &maps, stopped.threads(), glibc, tried >= retries);
+        if let Ok(Ok(walk)) = &mut result {
+            measure_trim(pid, walk);
+        }
         let stopped_ns = stopped.elapsed().as_nanos() as u64;
         drop(stopped);
         match result {
@@ -288,6 +292,32 @@ pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u
 /// How often a walk starts again while a stopped thread holds an arena's
 /// lock, 2 ms apart, before the locked arenas are left out.
 const RETRIES: u32 = 50;
+
+/// Reads which pages of the ranges `malloc_trim(0)` would give back are in
+/// RAM, while the threads are still stopped, so that the figure is of the same
+/// moment as the records. Pages of the kernel's shared zero page cost no RAM
+/// and are not counted.
+fn measure_trim(pid: u32, walk: &mut HeapWalk) {
+    let Ok(mut scanner) = crate::pagemap::PageScanner::open(pid) else { return };
+    let mut runs = Vec::new();
+    for arena in &mut walk.arenas {
+        let mut known = true;
+        for r in &mut arena.trim {
+            runs.clear();
+            match scanner.scan(r.start, r.end, 0, &mut runs) {
+                Ok(_) => {
+                    r.resident = runs
+                        .iter()
+                        .filter(|p| p.flags.has(PageFlags::PRESENT) && !p.flags.has(PageFlags::ZERO))
+                        .map(|p| p.end.min(r.end).saturating_sub(p.start.max(r.start)))
+                        .sum();
+                }
+                Err(_) => known = false,
+            }
+        }
+        arena.trim_known = known;
+    }
+}
 
 /// Walks the heap of a process in a thread of its own: once at the start
 /// if asked to, and whenever a request comes through [`HeapWalker::requester`].
@@ -406,6 +436,9 @@ struct State {
     flags: u32,
     top: u64,
     next: u64,
+    /// Memory the arena holds from the system, and the most it held.
+    system_mem: u64,
+    max_system_mem: u64,
     bins: Vec<(u64, u64)>,
     /// The fast bins' first chunks (glibc before 2.43).
     fastbins: Vec<u64>,
@@ -424,6 +457,8 @@ impl State {
             flags: u32::from_le_bytes(b[4..8].try_into().expect("4 bytes")),
             top: word(&b, l.state_top),
             next: word(&b, l.state_next),
+            system_mem: word(&b, l.state_next + 24),
+            max_system_mem: word(&b, l.state_next + 32),
             bins,
             fastbins,
             bins_at: l.state_bins,
@@ -962,7 +997,13 @@ pub fn walk(
     let Some((_, l, arenas)) = chosen else {
         return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
     };
-    Ok(Ok(walk_arenas(mem, &mut w, maps, &data, threads, l, arenas, glibc.is_static())))
+    let mut walk = walk_arenas(mem, &mut w, maps, &data, threads, l, arenas, glibc.is_static());
+    walk.glibc = match &glibc.version {
+        Some(v) => v.clone(),
+        None if glibc.is_static() => format!("linked statically, {}", l.versions),
+        None => l.versions.to_string(),
+    };
+    Ok(Ok(walk))
 }
 
 /// A main arena whose memory is not contiguous, whose segments are looked
@@ -995,10 +1036,20 @@ fn walk_arenas(
     let heap_vma = maps.iter().find(|v| v.name.as_deref() == Some("[heap]"));
     let sbrk_base = par.map(|p| p.sbrk_base).filter(|&b| b != 0);
     let mut raws: Vec<Raw> = Vec::new();
+    // Which chunks of `raws` each heap or segment holds, and whose arena it
+    // is (an index into the walk's arenas).
+    let mut segs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
     let mut scattered: Option<Scattered> = None;
     for s in &states {
         let main = is_main(s.addr, &heaps, data);
-        let mut arena = WalkedArena { state: s.addr, main, heaps: Vec::new(), threads: Vec::new() };
+        let mut arena = WalkedArena::new(s.addr, main);
+        arena.system_mem = s.system_mem;
+        arena.max_system_mem = s.max_system_mem;
+        arena.contiguous = s.contiguous();
+        if !s.unused() && s.mutex == 0 {
+            arena.top = s.top;
+            arena.top_size = w.u64(s.top + 8).map_or(0, |f| f & !SIZE_BITS);
+        }
         if s.mutex != 0 {
             out.skipped.push(format!("arena at {:#x}: a thread held its lock at every try; not walked", s.addr));
             out.arenas.push(arena);
@@ -1041,6 +1092,7 @@ fn walk_arenas(
                     };
                     match start.map(|start| (start, walk_chunks(w, start, top_end, Some(s.top)))) {
                         Some((start, Ok(chunks))) => {
+                            segs.push((out.arenas.len(), raws.len()..raws.len() + chunks.len()));
                             raws.extend(chunks);
                             out.regions.push((start, v.end));
                             arena.heaps.push((start, v.end));
@@ -1065,6 +1117,7 @@ fn walk_arenas(
                 };
                 match walk_chunks(w, start, h + size, top) {
                     Ok(chunks) => {
+                        segs.push((out.arenas.len(), raws.len()..raws.len() + chunks.len()));
                         raws.extend(chunks);
                         out.regions.push((h, h + HEAP_MAX));
                         arena.heaps.push((h, h + size));
@@ -1163,6 +1216,7 @@ fn walk_arenas(
         segments.sort_unstable_by_key(|s| s.0);
         let arena = &mut out.arenas[sc.arena];
         for (start, end, chunks) in segments {
+            segs.push((sc.arena, raws.len()..raws.len() + chunks.len()));
             raws.extend(chunks);
             out.regions.push((start, end));
             arena.heaps.push((start, end));
@@ -1275,9 +1329,188 @@ fn walk_arenas(
         };
         out.chunks.push(Chunk { addr: r.addr, size: r.size, state });
     }
+    // What glibc's records hold: each arena's bins along their lists, its fast
+    // bins, each thread's cache.
+    let limit = by_addr.len() as u32;
+    for (s, arena) in states.iter().zip(out.arenas.iter_mut()).filter(|(s, _)| s.mutex == 0) {
+        for (i, &(fd, _)) in s.bins.iter().enumerate() {
+            let mut tally = BinTally::new(i as u16 + 1);
+            let mut p = fd;
+            while p != s.bin_self(i) && tally.count <= limit {
+                // A list that leaves the chunks read (a part not walked)
+                // is cut there.
+                let Some(c) = by_addr.get(&p).filter(|c| !c.in_use && !c.top) else { break };
+                tally.add(c.size);
+                p = c.words[0];
+            }
+            if tally.count > 0 {
+                arena.bins.push(tally);
+            }
+        }
+        for (j, &head) in s.fastbins.iter().enumerate() {
+            let mut tally = BinTally::new(j as u16);
+            let mut p = head;
+            while let Some(c) = by_addr.get(&p).filter(|c| c.in_use && tally.count <= limit) {
+                tally.add(c.size);
+                let at = c.addr + CHUNK_HDR;
+                p = if l.safe_linking { (at >> 12) ^ c.words[0] } else { c.words[0] };
+            }
+            if tally.count > 0 {
+                arena.fast.push(tally);
+            }
+        }
+    }
+    for (&block, heads) in &structs {
+        let mut bins = Vec::new();
+        for &(i, head) in heads {
+            let mut tally = BinTally::new(i as u16);
+            let mut e = head;
+            while let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use && tally.count <= limit) {
+                tally.add(c.size);
+                e = if l.safe_linking { (e >> 12) ^ c.words[0] } else { c.words[0] };
+            }
+            if tally.count > 0 {
+                bins.push(tally);
+            }
+        }
+        bins.sort_unstable_by_key(|b| b.index);
+        out.caches.push(WalkedCache { tid: owner.get(&block).copied().unwrap_or(0), addr: block, bins });
+    }
+    out.caches.sort_unstable_by_key(|c| (c.tid, c.addr));
+    // What malloc_trim(0) would give back.
+    let trim = Trim {
+        threshold: par.map_or(DEFAULT_TRIM_THRESHOLD, |p| p.trim_threshold),
+        brk_page: match par.map_or(0, |p| p.thp_pagesize) {
+            0 => PAGE,
+            thp => thp,
+        },
+        heap_info: l.heap_info,
+        brk_end: heap_vma.map(|v| v.end),
+        heaps: &heaps,
+    };
+    let free = |r: &Raw| !r.top && (!r.in_use || fast.contains(&r.addr));
+    for (ai, (s, arena)) in states.iter().zip(out.arenas.iter_mut()).enumerate() {
+        if s.mutex != 0 || s.unused() {
+            continue;
+        }
+        let chunks = segs.iter().filter(|(a, _)| *a == ai).map(|(_, r)| &raws[r.clone()]);
+        arena.trim = trim.ranges(arena.main, chunks, &free);
+    }
+    out.params = par;
     out.chunks.sort_unstable_by_key(|c| c.addr);
     out.regions.sort_unstable();
     out
+}
+
+/// glibc's default trim threshold, used when `mp_` was not found.
+const DEFAULT_TRIM_THRESHOLD: u64 = 128 << 10;
+
+/// What `malloc_trim(0)` does, for computing what it would give back from the
+/// chunks a walk read.
+struct Trim<'a> {
+    /// A thread arena's top shrinks only when it is at least this large.
+    threshold: u64,
+    /// The unit in which brk moves back: a page, or a transparent huge page
+    /// when glibc is asked to use them.
+    brk_page: u64,
+    heap_info: u64,
+    /// Where the brk heap ends (the program break, rounded up to a page).
+    brk_end: Option<u64>,
+    /// The heaps of thread arenas: start -> (arena, previous heap, size).
+    heaps: &'a BTreeMap<u64, (u64, u64, u64)>,
+}
+
+impl Trim<'_> {
+    /// The page ranges `malloc_trim(0)` would give back of one arena, whose
+    /// heaps or segments hold `parts` (chunks in address order each),
+    /// merged and in address order. As glibc does: the fast bins' chunks
+    /// merge with their free neighbours first (`free` says which chunks
+    /// are free then); every free chunk then gives back the whole pages
+    /// past its first 48 bytes; then the top shrinks: the main arena's by
+    /// moving brk back, when brk still ends where the top does, to 33 bytes
+    /// (in whole pages); a thread arena's by unmapping its newest heaps
+    /// while they hold nothing but the top, then by the end of its top in
+    /// whole pages, when the top is at least the trim threshold.
+    fn ranges<'r>(
+        &self,
+        main: bool,
+        parts: impl Iterator<Item = &'r [Raw]>,
+        free: &dyn Fn(&Raw) -> bool,
+    ) -> Vec<TrimRange> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut top: Option<(u64, u64)> = None;
+        // Per thread heap, the free chunk that ends it, before its
+        // fenceposts: it becomes the top when a newer heap goes.
+        let mut tails: HashMap<u64, u64> = HashMap::new();
+        for chunks in parts {
+            let mut run: Option<(u64, u64)> = None;
+            for r in chunks {
+                if free(r) {
+                    run = Some(run.map_or((r.addr, r.size), |(p, n)| (p, n + r.size)));
+                } else if r.top {
+                    top = Some(run.take().map_or((r.addr, r.size), |(p, n)| (p, n + r.size)));
+                } else if let Some((p, n)) = run.take() {
+                    ranges.extend(free_pages(p, n));
+                }
+            }
+            if let Some((p, n)) = run {
+                ranges.extend(free_pages(p, n));
+                tails.insert(p & !(HEAP_MAX - 1), n);
+            }
+        }
+        if let Some((mut ts, mut tsz)) = top {
+            let end = (ts + tsz).next_multiple_of(PAGE);
+            if main {
+                let extra = tsz.saturating_sub(MINSIZE + 1) / self.brk_page * self.brk_page;
+                if self.brk_end == Some(end) && extra > 0 {
+                    ranges.push(((ts + tsz - extra).next_multiple_of(PAGE), end));
+                }
+            } else {
+                let mut h = ts & !(HEAP_MAX - 1);
+                while ts == h + self.heap_info {
+                    let Some(&(_, prev, size)) = self.heaps.get(&h) else { break };
+                    let Some(&(_, _, prev_size)) = self.heaps.get(&prev).filter(|_| prev != 0 && prev != h) else {
+                        break;
+                    };
+                    // The fencepost and the free chunk before it, if any,
+                    // become the top, when the older heap has room left.
+                    let tail = tails.get(&prev).copied().unwrap_or(0);
+                    let new_size = 2 * CHUNK_HDR + tail;
+                    if new_size + (HEAP_MAX - prev_size) < MINSIZE + PAGE {
+                        break;
+                    }
+                    ranges.push((h, h + size));
+                    (ts, tsz, h) = (prev + prev_size - new_size, new_size, prev);
+                }
+                let extra = tsz.saturating_sub(MINSIZE + 1) / PAGE * PAGE;
+                if tsz >= self.threshold && extra > 0 {
+                    ranges.push((ts + tsz - extra, ts + tsz));
+                }
+            }
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<TrimRange> = Vec::new();
+        for (start, end) in ranges {
+            match merged.last_mut() {
+                Some(last) if start <= last.end => last.end = last.end.max(end),
+                _ => merged.push(TrimRange { start, end, resident: 0 }),
+            }
+        }
+        merged
+    }
+}
+
+/// The whole pages `malloc_trim` gives back of a free chunk at `p` of
+/// `size` bytes: those past its first 48 bytes (its header and list
+/// links), if there is one.
+fn free_pages(p: u64, size: u64) -> Option<(u64, u64)> {
+    const KEPT: u64 = 48;
+    if size <= PAGE - 1 + KEPT {
+        return None;
+    }
+    let first = (p + KEPT).next_multiple_of(PAGE);
+    let rest = size - (first - p);
+    (rest >= PAGE).then(|| (first, first + rest / PAGE * PAGE))
 }
 
 /// Whether the caches' links are masked (safe-linking), as their chains

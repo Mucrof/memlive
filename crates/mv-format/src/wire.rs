@@ -79,8 +79,10 @@ pub struct Process {
 /// version 9, the model's heap keeps the blocks an unmap took whose free has
 /// not arrived yet; version 10, the lifetimes of each call stack's freed
 /// blocks and its temporary allocations; version 11, frees with their call
-/// stack and the heap's wrong frees.
-pub const VERSION: u32 = 11;
+/// stack and the heap's wrong frees; version 12, what a heap walk read of
+/// glibc's records (arenas, bins, caches, malloc's parameters, what malloc_trim
+/// would give back), in the walk and in the model.
+pub const VERSION: u32 = 12;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

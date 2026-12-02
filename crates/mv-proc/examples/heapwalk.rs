@@ -65,14 +65,38 @@ fn main() -> anyhow::Result<()> {
         for (k, (n, bytes)) in by {
             println!("  {k:<28} {n:>8} chunks {bytes:>12} bytes");
         }
-        for a in &walk.arenas {
+        println!("  glibc {}", walk.glibc);
+        if let Some(p) = &walk.params {
             println!(
-                "  arena {:#x}{}: heaps {:x?}, threads {:?}",
+                "  mmap threshold {}{}, trim threshold {}, top pad {}, {} blocks mapped ({} bytes), cache {} sizes of {} chunks",
+                p.mmap_threshold,
+                if p.dynamic_threshold { " (moves)" } else { "" },
+                p.trim_threshold,
+                p.top_pad,
+                p.mapped,
+                p.mapped_bytes,
+                p.tcache_bins,
+                p.tcache_count
+            );
+        }
+        for a in &walk.arenas {
+            let (n, bytes) = a.binned();
+            println!(
+                "  arena {:#x}{}: heaps {:x?}, threads {:?}; top {} bytes, system {} (most {}), {n} chunks in bins \
+                 ({bytes} bytes), malloc_trim(0) would give back {} bytes in RAM",
                 a.state,
                 if a.main { " (main)" } else { "" },
                 a.heaps,
-                a.threads
+                a.threads,
+                a.top_size,
+                a.system_mem,
+                a.max_system_mem,
+                a.trim_resident()
             );
+        }
+        for c in &walk.caches {
+            let (n, bytes) = c.bins.iter().fold((0, 0), |(n, b), t| (n + t.count, b + t.bytes));
+            println!("  cache of thread {}: {n} chunks, {bytes} bytes in {} sizes", c.tid, c.bins.len());
         }
         for s in &walk.skipped {
             println!("  skipped: {s}");

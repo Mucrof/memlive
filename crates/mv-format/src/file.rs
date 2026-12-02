@@ -55,10 +55,13 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// of the timeline and what each event chunk touched, at the end; version 20,
 /// how long the freed blocks of each call stack lived and how many were
 /// temporary, and the last block each thread allocated; version 21, frees that
-/// carry their call stack, and the wrong frees the heap found. Older files
-/// cannot be read: neither their keyframes nor their events decode with the
-/// newer model.
-pub const VERSION: u32 = 21;
+/// carry their call stack, and the wrong frees the heap found; version 22, what
+/// a heap walk read of glibc's records (each arena's top, memory from the
+/// system and bins, the threads' caches, malloc's parameters, what malloc_trim
+/// would give back), in walk events and, for the latest walk, in the model.
+/// Older files cannot be read: neither their keyframes nor their events decode
+/// with the newer model.
+pub const VERSION: u32 = 22;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

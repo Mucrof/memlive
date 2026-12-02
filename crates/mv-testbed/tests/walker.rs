@@ -9,7 +9,7 @@
 #![cfg(any(heap_cases, heap_cases_static))]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use mv_core::walk::{ChunkState, HeapWalk};
@@ -18,7 +18,7 @@ use mv_core::walk::{ChunkState, HeapWalk};
 /// it holds (address, usable size).
 struct Running {
     child: Child,
-    _out: BufReader<ChildStdout>,
+    out: BufReader<ChildStdout>,
     blocks: BTreeMap<u64, u64>,
 }
 
@@ -52,7 +52,7 @@ fn launch(program: &str, args: &[&str]) -> Running {
             _ => {}
         }
     }
-    Running { child, _out: out, blocks }
+    Running { child, out, blocks }
 }
 
 /// Every block held is a chunk in use of its usable size, nothing was left
@@ -115,4 +115,50 @@ fn a_static_program_is_walked() {
 #[test]
 fn a_static_program_whose_main_arena_is_not_contiguous_is_walked() {
     scattered(&walk_case(env!("MV_HEAP_CASES_STATIC"), &["scattered", "threads"]));
+}
+
+/// What a walk says `malloc_trim(0)` would give back is what the program's own
+/// call then gives back, its resident bytes before and after: free chunks in
+/// the main arena and two thread arenas, holding whole pages after the program
+/// freed a run of its blocks, and the tops.
+fn trim_case(program: &str) {
+    let mut running = launch(program, &["threads"]);
+    let (_, walk) = mv_proc::heapwalk::walk_process(running.child.id(), 50, mv_proc::clock::monotonic_ns)
+        .expect("walking the heap");
+    check(&walk, &running.blocks);
+    assert!(walk.arenas.iter().all(|a| a.trim_known), "residency of the ranges not read");
+    let estimate: u64 = walk.arenas.iter().map(|a| a.trim_resident()).sum();
+    for a in &walk.arenas {
+        eprintln!(
+            "arena {:#x}{}: top {} bytes, {} trim ranges, {} bytes in RAM",
+            a.state,
+            if a.main { " (main)" } else { "" },
+            a.top_size,
+            a.trim.len(),
+            a.trim_resident()
+        );
+    }
+    writeln!(running.child.stdin.as_mut().expect("piped"), "trim").expect("asking heap-cases to trim");
+    let mut line = String::new();
+    while !line.starts_with("trim ") {
+        line.clear();
+        assert!(running.out.read_line(&mut line).expect("reading heap-cases") > 0, "heap-cases ended");
+    }
+    let f: Vec<u64> = line.split_whitespace().skip(1).map(|w| w.parse().expect("a number")).collect();
+    let released = f[0].saturating_sub(f[1]);
+    eprintln!("estimate {estimate} bytes, malloc_trim(0) gave back {released} bytes");
+    assert!(estimate > 256 << 10, "the case should give back something: {estimate}");
+    assert_eq!(estimate, released, "the estimate against malloc_trim(0)");
+}
+
+#[cfg(heap_cases)]
+#[test]
+fn the_trim_estimate_is_what_malloc_trim_gives_back() {
+    trim_case(env!("MV_HEAP_CASES"));
+}
+
+#[cfg(heap_cases_static)]
+#[test]
+fn the_trim_estimate_is_what_malloc_trim_gives_back_in_a_static_program() {
+    trim_case(env!("MV_HEAP_CASES_STATIC"));
 }

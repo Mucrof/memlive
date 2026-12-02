@@ -22,7 +22,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::pages::{PAGE_SIZE, RangeSet};
-use crate::walk::{ChunkState, HeapWalk, WalkSummary};
+use crate::walk::{ChunkState, HeapWalk, MallocReport, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
 /// carry the id, and the frames come once, in a [`crate::Body::Stack`] event.
@@ -1052,6 +1052,8 @@ pub struct Heap {
     pools: HashMap<Arc<str>, Tally>,
     /// The latest heap walk.
     pub last_walk: Option<WalkSummary>,
+    /// What the latest heap walk read of glibc's records.
+    pub malloc: Option<Arc<MallocReport>>,
 }
 
 impl Heap {
@@ -1916,6 +1918,7 @@ impl Heap {
             summary.found += (stack == WALKED) as u64;
         }
         self.last_walk = Some(summary);
+        self.malloc = Some(Arc::new(MallocReport::of(walk, ts)));
     }
 
     /// Before the walk's chunk `[start, end)` is recorded: evicts the blocks
@@ -2175,6 +2178,8 @@ mod tests {
         let s = h.last_walk.unwrap();
         // The cache structure is glibc's own, not a block of the program.
         assert_eq!((s.chunks, s.in_use, s.found, s.stale, s.tcache_chunks), (6, 3, 1, 0, 1));
+        // What the walk read of glibc's records is kept for the Malloc tab.
+        assert_eq!(h.malloc.as_ref().map(|m| m.ts_ns), Some(20));
         // A block found by the walk is freed like any other, and the
         // tallies do not count it as an allocation seen.
         h.free(0x1010, None, 4, 30);

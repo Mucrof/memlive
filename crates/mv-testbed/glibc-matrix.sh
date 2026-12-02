@@ -12,7 +12,9 @@
 # are mapped on their own, aligned ones among them, and for heap_cases.c: with a
 # main arena that is not contiguous, and linked statically, where the walker
 # finds the layout by trying the ones it knows, also with a main arena that is
-# not contiguous. Exits with a failure if one image fails.
+# not contiguous; and, linked both ways, what the walk says malloc_trim(0) would
+# give back against what the program's own call gives back. Exits with a failure
+# if one image fails.
 #
 # Needs podman (the containers run as this user), sudo, network access for
 # the compiler, and the example built first:
@@ -60,6 +62,9 @@ for image in "${images[@]}"; do
             sleep 600 | /out/heap-cases scattered threads >/out/case-scattered.log &
             sleep 600 | /out/heap-cases-static threads >/out/case-static.log &
             sleep 600 | /out/heap-cases-static scattered threads >/out/case-static-scattered.log &
+            mkfifo /out/trim.in /out/trim-static.in
+            /out/heap-cases threads trim </out/trim.in >/out/case-trim.log &
+            /out/heap-cases-static threads trim </out/trim-static.in >/out/case-trim-static.log &
             (echo go; sleep 600) | MV_HEAP_BLOCKS=1 /out/heap-workers >/out/run.log' >/dev/null
     # The first quiet point: the program then waits for the next line.
     for _ in $(seq 1 600); do
@@ -103,6 +108,32 @@ for image in "${images[@]}"; do
         else
             echo "   $cmd, failed:"
             tail -16 "$out/case-$label.walk"
+            status=1
+        fi
+    done
+    # The trim estimate: the program starts once its input is opened here,
+    # and calls malloc_trim(0) when it reads "trim".
+    for case in "trim:heap-cases threads trim" "trim-static:heap-cases-static threads trim"; do
+        label=${case%%:*}
+        cmd=${case#*:}
+        exec 7>"$out/$label.in"
+        for _ in $(seq 1 30); do
+            grep -q '^ready' "$out/case-$label.log" 2>/dev/null && break
+            sleep 1
+        done
+        cpid=$(pgrep -nf "^/out/$cmd\$")
+        estimate=$(sudo "$walker" "$cpid" 1 2>&1 | grep -o 'give back [0-9]* bytes' | awk '{ s += $3 } END { print s + 0 }')
+        echo trim >&7
+        for _ in $(seq 1 30); do
+            grep -q '^trim' "$out/case-$label.log" 2>/dev/null && break
+            sleep 0.2
+        done
+        exec 7>&-
+        released=$(awk '/^trim/ { print $2 - $3 }' "$out/case-$label.log")
+        if [ -n "$released" ] && [ "$estimate" -gt 0 ] && [ "$estimate" = "$released" ]; then
+            echo "   $cmd: malloc_trim(0) gave back $released bytes, as the walk said"
+        else
+            echo "   $cmd, failed: the walk said $estimate bytes, malloc_trim(0) gave back ${released:-nothing}"
             status=1
         fi
     done
