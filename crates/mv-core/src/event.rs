@@ -233,10 +233,13 @@ pub enum Body {
     },
     /// free (stamped at the entry). `size` is the block's usable size when
     /// known: given to free_sized, or read from glibc's chunk header, which
-    /// is how blocks allocated before tracing still get a size.
+    /// is how blocks allocated before tracing still get a size. `stack` is
+    /// the free's call stack when the collector captured one (the preload
+    /// agent does), else `NO_STACK`.
     Free {
         addr: u64,
         size: Option<u64>,
+        stack: StackId,
     },
     /// realloc moved or resized `old` into `new` (stamped at the return;
     /// `begin_ns` is the entry, when `old` started to be released). Either
@@ -379,7 +382,7 @@ impl Body {
                 Some((*addr, addr.saturating_add((*size).max(1))))
             }
             Body::PoolFree { addr, .. } => Some((*addr, addr.saturating_add(1))),
-            Body::Free { addr, size } => Some((*addr, addr.saturating_add(size.unwrap_or(1).max(1)))),
+            Body::Free { addr, size, .. } => Some((*addr, addr.saturating_add(size.unwrap_or(1).max(1)))),
             Body::Realloc { old, new, size, .. } => {
                 let (a, b) = if *old == 0 {
                     (*new, *new)

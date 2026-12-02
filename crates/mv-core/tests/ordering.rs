@@ -474,7 +474,7 @@ impl Sim {
             }
             Op::Free { addr, block } => {
                 self.expected.free(&block.expect("effect done"), tid);
-                self.emit(entry, tid, Body::Free { addr, size: None });
+                self.emit(entry, tid, Body::Free { addr, size: None, stack: NO_STACK });
             }
             Op::Realloc { old, old_block, size, stack, new } => {
                 let new = new.expect("effect done");
@@ -714,6 +714,8 @@ proptest! {
         let (history, sim) = simulate(&steps);
         let m = apply_in_order(&history).map_err(TestCaseError::fail)?;
         same(&history, &state(&m), &truth(&sim), "in order vs the program")?;
+        // The program frees only what it allocated: no wrong free.
+        prop_assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
     }
 
     /// Out of order, with stragglers, it ends where it ends in order.
@@ -723,6 +725,9 @@ proptest! {
         let in_order = apply_in_order(&history).map_err(TestCaseError::fail)?;
         let (m, _) = deliver(&history, seed, straggle).map_err(TestCaseError::fail)?;
         same(&history, &state(&m), &state(&in_order), "out of order vs in order")?;
+        // Delivered out of order, a free may come before its allocation:
+        // it must not stay a wrong free.
+        prop_assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
     }
 }
 

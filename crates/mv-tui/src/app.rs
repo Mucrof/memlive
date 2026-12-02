@@ -441,6 +441,8 @@ pub struct App {
     pub flashes: Flashes,
     pub prompt: Option<Prompt>,
     status: Option<(String, Instant)>,
+    /// The time of the latest wrong free said on the status line.
+    error_announced_ns: u64,
     pub last_warning: Option<String>,
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
@@ -607,6 +609,7 @@ impl App {
             flashes: Flashes::default(),
             prompt: None,
             status: None,
+            error_announced_ns: 0,
             last_warning: None,
             mappings_selected: 0,
             mappings_sort: SortKey::Address,
@@ -1060,6 +1063,7 @@ impl App {
                         self.set_status(msg);
                     }
                 }
+                self.announce_errors();
             }
             Message::Warning(w) => {
                 // A mark asked for with `X` that will not come.
@@ -1501,7 +1505,24 @@ impl App {
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
         let read = self.poll_biography() | self.poll_findings() | self.poll_samples();
+        // A wrong free settles with time even when no event follows it, as
+        // when glibc ends the program on a double free.
+        self.announce_errors();
         self.tick_playback(elapsed) || read
+    }
+
+    /// The moment wrong frees are settled at: the present while the process
+    /// lives, which goes on with the clock when it stops reporting; once it has
+    /// exited, or at the end of a replay, no free can be taken back any more,
+    /// so all are.
+    pub fn errors_now(&self) -> u64 {
+        match &self.mode {
+            Mode::Live if self.live.exited().is_some() => u64::MAX,
+            Mode::Live => self.present(),
+            Mode::History { .. } if self.playhead() >= self.timeline.end => u64::MAX,
+            Mode::History { .. } => self.playhead(),
+            Mode::Frozen(m) => m.last_ts_ns(),
+        }
     }
 
     /// Takes the samples a replay's sampler sent; true if any.
@@ -2096,6 +2117,33 @@ impl App {
         }
     }
 
+    /// `E`: the latest wrong free on the map, where the inspector tells it with
+    /// the stacks of the frees.
+    fn show_latest_error(&mut self) {
+        let latest = heapview::settled_errors(self.view().heap(), self.errors_now()).last().map(|e| e.addr);
+        match latest {
+            Some(addr) => self.jump_to(addr),
+            None if self.view().heap().checks_frees() => self.set_status("no wrong free so far"),
+            None => self.set_status(
+                "frees are checked when the heap is traced from the program's start (launch) and nothing was lost",
+            ),
+        }
+    }
+
+    /// Says on the status line the wrong frees that settled since the last
+    /// one said.
+    fn announce_errors(&mut self) {
+        let now = if self.live.exited().is_some() { u64::MAX } else { self.present() };
+        let heap = self.live.heap();
+        let fresh: Vec<&mv_core::heap::HeapError> =
+            heapview::settled_errors(heap, now).filter(|e| e.ts_ns > self.error_announced_ns).collect();
+        let Some(last) = fresh.last() else { return };
+        let more = if fresh.len() > 1 { format!(" (and {} more)", fresh.len() - 1) } else { String::new() };
+        let text = format!("{}, thread {}{more} · E: show it", heapview::error_summary(last), last.tid);
+        self.error_announced_ns = last.ts_ns;
+        self.set_status(text);
+    }
+
     /// Puts the cursor on `addr` and shows the Map tab.
     pub fn jump_to(&mut self, addr: u64) {
         self.tab = Tab::Map;
@@ -2579,6 +2627,7 @@ impl App {
                 self.set_status(if self.minimap { "minimap on (M)" } else { "minimap off (M)" });
             }
             KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
+            KeyCode::Char('E') => self.show_latest_error(),
             KeyCode::Char('c') => {
                 let traced = self.view().heap().since_ns.is_some();
                 let calls = self.view().origins_in(0, u64::MAX).next().is_some();

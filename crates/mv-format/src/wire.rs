@@ -78,8 +78,9 @@ pub struct Process {
 /// connect after collection began, which start from the collector's model;
 /// version 9, the model's heap keeps the blocks an unmap took whose free has
 /// not arrived yet; version 10, the lifetimes of each call stack's freed
-/// blocks and its temporary allocations.
-pub const VERSION: u32 = 10;
+/// blocks and its temporary allocations; version 11, frees with their call
+/// stack and the heap's wrong frees.
+pub const VERSION: u32 = 11;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

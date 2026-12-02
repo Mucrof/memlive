@@ -142,6 +142,10 @@ fn every_allocation_is_captured_from_the_first_instruction() {
         assert_eq!(heap.frees_of_unknown, 0, "a free named a block whose allocation was not seen");
         assert_eq!(heap.inferred_frees, 0, "a free was missed");
         assert!(heap.all_known(), "tracing started with the program");
+        // Its threads free each other's blocks, whose allocations can come
+        // after the frees from another ring: no free may stay wrong.
+        assert!(heap.checks_frees(), "every free is checked");
+        assert_eq!(heap.error_count(), 0, "wrong frees in a right program: {:?}", heap.errors());
         assert_eq!(sites, truth_sites, "per-site live heap (bytes, blocks), phase {phase}");
         assert_eq!(threads, truth_threads, "per-thread live heap of the five sites, phase {phase}");
         writeln!(stdin).unwrap();

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use mv_core::Model;
 use mv_core::arena::ArenaId;
-use mv_core::heap::{Heap, Lifetimes, StackId};
+use mv_core::heap::{Heap, HeapError, HeapErrorKind, Lifetimes, StackId};
 
 use crate::history::Trend;
 use mv_core::pages::PAGE_SIZE;
@@ -93,6 +93,46 @@ pub struct SiteRow {
 
 /// The trend of every site at a moment, by name.
 pub type Trends = HashMap<String, Trend>;
+
+/// How long a wrong free waits before it is shown: one that came before
+/// its block's allocation (another thread's ring read later) is taken back
+/// by the heap within that time.
+pub const ERROR_SETTLE_NS: u64 = 1_000_000_000;
+
+/// The wrong frees of `heap` at least [`ERROR_SETTLE_NS`] older than `now`,
+/// oldest first.
+pub fn settled_errors(heap: &Heap, now: u64) -> impl Iterator<Item = &HeapError> {
+    heap.errors().iter().filter(move |e| e.ts_ns.saturating_add(ERROR_SETTLE_NS) <= now)
+}
+
+/// How many wrong frees `heap` found that are settled at `now`.
+pub fn settled_error_count(heap: &Heap, now: u64) -> u64 {
+    let pending = heap.errors().iter().filter(|e| e.ts_ns.saturating_add(ERROR_SETTLE_NS) > now).count();
+    heap.error_count().saturating_sub(pending as u64)
+}
+
+/// A wrong free in words.
+pub fn error_summary(e: &HeapError) -> String {
+    let call = if e.realloc { "realloc" } else { "free" };
+    match &e.kind {
+        HeapErrorKind::DoubleFree { .. } => format!("double free: {call}({:#x}) of a block freed before", e.addr),
+        HeapErrorKind::Inside { block, .. } => {
+            format!("invalid free: {call}({:#x}), {} bytes inside the block at {block:#x}", e.addr, e.addr - block)
+        }
+        HeapErrorKind::NotABlock => format!("invalid free: {call}({:#x}) of an address that is no block", e.addr),
+    }
+}
+
+/// A call stack in one line, innermost first: at most `n` names.
+pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
+    match heap.stack(stack) {
+        None => "(stack not captured)".to_string(),
+        Some(st) if st.names.is_empty() => {
+            st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
+        }
+        Some(st) => st.names.iter().take(n).map(|s| short_name(s)).collect::<Vec<_>>().join(" ← "),
+    }
+}
 
 /// Temporary allocations in percent of `allocs`, if there were any.
 pub fn temporary_percent(lifetimes: &Lifetimes, allocs: u64) -> Option<u64> {
@@ -586,7 +626,7 @@ mod tests {
         for (i, (stack, size)) in [(1, 100), (2, 50), (3, 1000), (3, 24), (4, 7)].into_iter().enumerate() {
             events.push((1, Body::Alloc { addr: 0x10_000 + 0x1000 * i as u64, size, stack }));
         }
-        events.push((1, Body::Free { addr: 0x11_000, size: None }));
+        events.push((1, Body::Free { addr: 0x11_000, size: None, stack: mv_core::heap::NO_STACK }));
         let m = traced(events);
         let heap = m.heap();
         let paths = site_paths(heap, None, "make_buffer(int)", SiteSort::Live);

@@ -57,7 +57,12 @@ fn main() {
         rng ^= rng << 17;
         let addr = base + (rng % live) * 64;
         ts += 500;
-        events.push(Event { ts_ns: ts, tid: 2, src: Source::Agent, body: Body::Free { addr, size: None } });
+        events.push(Event {
+            ts_ns: ts,
+            tid: 2,
+            src: Source::Agent,
+            body: Body::Free { addr, size: None, stack: mv_core::heap::NO_STACK },
+        });
         ts += 500;
         events.push(Event { ts_ns: ts, tid: 2, src: Source::Agent, body: Body::Alloc { addr, size: 48, stack: 3 } });
     }

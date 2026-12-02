@@ -43,7 +43,11 @@ fn events() -> Vec<Event> {
         let addr = base + (i % 3000) * 256;
         let body = match i % 5 {
             0..=2 => Body::Alloc { addr: addr + (i / 3000) * 64, size: 48 + i % 64, stack: 0 },
-            3 => Body::Free { addr: addr + ((i / 3000).saturating_sub(1)) * 64, size: None },
+            3 => Body::Free {
+                addr: addr + ((i / 3000).saturating_sub(1)) * 64,
+                size: None,
+                stack: mv_core::heap::NO_STACK,
+            },
             _ if i % 500 == 4 => Body::Mark { label: format!("phase {}", i / 500).into() },
             _ => Body::Counters(Counters { rss: 1 << 20 | i, ..Counters::default() }),
         };

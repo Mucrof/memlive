@@ -20,7 +20,7 @@ fn main() {
             // The four sources interleave in time; each batch is in order.
             let ts = 1_000_000 + ((i / 4) * batch + j) * 4 * gap + source * gap;
             let body = if j % 2 == 0 {
-                Body::Free { addr: j, size: None }
+                Body::Free { addr: j, size: None, stack: mv_core::heap::NO_STACK }
             } else {
                 Body::Alloc { addr: j, size: 32, stack: 1 }
             };

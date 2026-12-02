@@ -124,7 +124,7 @@ impl Flashes {
             Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => {
                 self.note(*addr, addr.saturating_add((*size).max(1)), ts, Change::Made)
             }
-            Body::Free { addr, size } => {
+            Body::Free { addr, size, .. } => {
                 let end = size.map_or_else(|| block_end(*addr), |s| addr.saturating_add(s.max(1)));
                 self.note(*addr, end, ts, Change::Freed)
             }
@@ -256,7 +256,7 @@ mod tests {
         model.apply(ev(S, Body::HeapTraced { from_start: true }));
         model.apply(ev(S, Body::Alloc { addr: 0x5000, size: 100, stack: 0 }));
         let mut f = Flashes::default();
-        let free = ev(2 * S, Body::Free { addr: 0x5000, size: None });
+        let free = ev(2 * S, Body::Free { addr: 0x5000, size: None, stack: mv_core::heap::NO_STACK });
         f.observe(&model, &free);
         let mut out = Vec::new();
         f.row(0x5000, Geometry::new(16, 16), 2 * S, &mut out);

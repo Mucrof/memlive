@@ -195,6 +195,47 @@ pub struct ThreadHeap {
     pub frees_done: u64,
 }
 
+/// A free that cannot be right, found when the heap is traced from the
+/// program's first instruction and nothing was lost: then every block is known,
+/// and a free of anything else is wrong.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeapError {
+    pub ts_ns: u64,
+    pub tid: u32,
+    /// The address given to free (or to realloc, with `realloc`).
+    pub addr: u64,
+    /// The call stack of the wrong free, if it was captured.
+    pub stack: StackId,
+    pub realloc: bool,
+    pub kind: HeapErrorKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeapErrorKind {
+    /// The address lies in memory that was freed and that nothing has been
+    /// allocated in since: a double free. `first` is the free before, while
+    /// it is among the latest frees the heap keeps (see `recent_frees`);
+    /// older, the address's biography still has it.
+    DoubleFree { first: Option<FirstFree> },
+    /// The address lies inside a live block, not at its start.
+    Inside { block: u64, size: u64, born_ns: u64, tid: u32, stack: StackId },
+    /// The address is in no block, nor in memory known to be free: not a
+    /// block malloc gave (stack, static data, another allocator's memory),
+    /// or one freed long ago whose memory was given back to the system.
+    NotABlock,
+}
+
+/// The free before a double free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstFree {
+    pub ts_ns: u64,
+    pub tid: u32,
+    pub stack: StackId,
+}
+
+/// Errors the heap keeps, the latest; all are counted.
+pub const MAX_HEAP_ERRORS: usize = 256;
+
 /// Buckets of block lifetimes: under 1 µs, then powers of two of
 /// nanoseconds from 2^10 (about 1 µs) on; the last holds everything from
 /// 2^40 ns (about 18 minutes) on.
@@ -911,6 +952,8 @@ struct RecentFree {
     addr: u64,
     ts: u64,
     tid: u32,
+    /// The free's call stack, when it was captured.
+    stack: StackId,
     /// No block was known at `addr` when the free came, so it was counted
     /// in `frees_of_unknown`, until its allocation turns up late.
     unknown: bool,
@@ -966,6 +1009,13 @@ pub struct Heap {
     pub frees_of_unknown: u64,
     /// Tracing started with the program itself: no block is unknown.
     all_known: bool,
+    /// Every free is checked: tracing started with the program and nothing was
+    /// lost since.
+    checking: bool,
+    /// The latest wrong frees, at most [`MAX_HEAP_ERRORS`], and how many
+    /// there were in all.
+    errors: VecDeque<HeapError>,
+    error_count: u64,
     /// Free chunks of the latest heap walks that nothing has been allocated
     /// in since, by the address of their block: `(end, state)`.
     walked_free: BTreeMap<u64, (u64, ChunkState)>,
@@ -993,7 +1043,7 @@ impl Heap {
     /// their ids stay valid.
     pub fn restart(&mut self, ts: u64) {
         let stacks = std::mem::take(&mut self.stacks);
-        *self = Heap { stacks, since_ns: Some(ts), all_known: true, ..Heap::default() };
+        *self = Heap { stacks, since_ns: Some(ts), all_known: true, checking: true, ..Heap::default() };
     }
 
     /// Whether tracing started with the program, so that nothing is unknown.
@@ -1015,6 +1065,27 @@ impl Heap {
 
     pub fn stacks(&self) -> &FastMap<StackId, Stack> {
         &self.stacks
+    }
+
+    /// Whether every free is checked (see [`HeapError`]).
+    pub fn checks_frees(&self) -> bool {
+        self.checking
+    }
+
+    /// Events were lost: from now on a free of an unknown block may be that
+    /// of a block whose allocation was lost, so frees are no longer checked.
+    pub fn stop_checks(&mut self) {
+        self.checking = false;
+    }
+
+    /// The latest wrong frees, oldest first.
+    pub fn errors(&self) -> &VecDeque<HeapError> {
+        &self.errors
+    }
+
+    /// Wrong frees found so far.
+    pub fn error_count(&self) -> u64 {
+        self.error_count
     }
 
     pub fn lifetimes(&self) -> &FastMap<StackId, Lifetimes> {
@@ -1421,8 +1492,14 @@ impl Heap {
         {
             if f.unknown {
                 f.unknown = false;
-                let freer = f.tid;
+                let (freer, freed_at) = (f.tid, f.ts);
                 self.frees_of_unknown -= 1;
+                // Not a wrong free after all: its block's allocation came
+                // late.
+                if let Some(i) = self.errors.iter().position(|e| e.addr == addr && e.ts_ns == freed_at) {
+                    self.errors.remove(i);
+                    self.error_count -= 1;
+                }
                 for t in [&mut self.total, self.sites.entry(stack).or_default()] {
                     t.add(size);
                     t.remove(size);
@@ -1524,6 +1601,13 @@ impl Heap {
     /// size glibc's chunk header gave, which matters for blocks allocated
     /// before tracing started.
     pub fn free(&mut self, addr: u64, size_hint: Option<u64>, tid: u32, ts: u64) {
+        self.free_with(addr, size_hint, tid, ts, NO_STACK, false);
+    }
+
+    /// As [`Heap::free`], from a call whose stack is `stack`, which was a
+    /// realloc's release of its old block with `realloc`: when every free
+    /// is checked, a wrong one is kept as a [`HeapError`].
+    pub fn free_with(&mut self, addr: u64, size_hint: Option<u64>, tid: u32, ts: u64, stack: StackId, realloc: bool) {
         self.start(ts);
         if addr == 0 {
             return;
@@ -1551,13 +1635,39 @@ impl Heap {
                 None => {
                     unknown = true;
                     self.frees_of_unknown += 1;
+                    if self.checking {
+                        self.check_free(addr, tid, ts, stack, realloc);
+                    }
                     if let Some(size) = size_hint {
                         self.insert_free(addr, addr + size);
                     }
                 }
             },
         }
-        self.recent_frees.push_back(RecentFree { addr, ts, tid, unknown });
+        self.recent_frees.push_back(RecentFree { addr, ts, tid, stack, unknown });
+    }
+
+    /// Keeps a free of `addr`, where no block starts, as an error: inside a
+    /// block, in memory freed before, or in none (see [`HeapErrorKind`]).
+    fn check_free(&mut self, addr: u64, tid: u32, ts: u64, stack: StackId, realloc: bool) {
+        let kind = if let Some((block, al)) = self.at(addr) {
+            HeapErrorKind::Inside { block, size: al.size, born_ns: al.born_ns, tid: al.tid, stack: al.stack }
+        } else if self.known_free_in(addr, addr + 1) == 1 {
+            let first = self
+                .recent_frees
+                .iter()
+                .rev()
+                .find(|f| f.addr == addr && f.ts <= ts && !f.unknown)
+                .map(|f| FirstFree { ts_ns: f.ts, tid: f.tid, stack: f.stack });
+            HeapErrorKind::DoubleFree { first }
+        } else {
+            HeapErrorKind::NotABlock
+        };
+        if self.errors.len() >= MAX_HEAP_ERRORS {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(HeapError { ts_ns: ts, tid, addr, stack, realloc, kind });
+        self.error_count += 1;
     }
 
     /// The usual free: of a block within one page, allocated at or before
@@ -1803,6 +1913,58 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrong_frees_are_told_when_every_block_is_known() {
+        let mut h = Heap::default();
+        // Traced from the program's first instruction.
+        h.restart(1);
+        assert!(h.checks_frees());
+        h.alloc(0x1000, 32, 1, 7, 10);
+        h.free_with(0x1000, None, 1, 20, 9, false);
+        // Freed again, by another thread: a double free.
+        h.free_with(0x1000, None, 2, 30, 11, false);
+        // The inside of a live block.
+        h.alloc(0x2000, 64, 1, 7, 40);
+        h.free_with(0x2010, None, 1, 50, 12, false);
+        // No block at all, given to realloc.
+        h.free_with(0x9000, None, 1, 60, 13, true);
+        assert_eq!(h.error_count(), 3);
+        let e: Vec<&HeapError> = h.errors().iter().collect();
+        assert_eq!(e[0].kind, HeapErrorKind::DoubleFree { first: Some(FirstFree { ts_ns: 20, tid: 1, stack: 9 }) });
+        assert_eq!((e[0].tid, e[0].stack, e[0].addr), (2, 11, 0x1000));
+        assert_eq!(e[1].kind, HeapErrorKind::Inside { block: 0x2000, size: 64, born_ns: 40, tid: 1, stack: 7 });
+        assert_eq!(e[2].kind, HeapErrorKind::NotABlock);
+        assert!(e[2].realloc && !e[1].realloc);
+        // The heap goes on: the live block is still there.
+        assert_eq!(h.total().live_bytes, 64);
+    }
+
+    #[test]
+    fn a_free_whose_allocation_comes_late_is_no_error() {
+        let mut h = Heap::default();
+        h.restart(1);
+        // Thread 2 frees a block thread 1 allocated; thread 1's events come
+        // later (a ring per thread).
+        h.free_with(0x3000, None, 2, 20, 5, false);
+        assert_eq!(h.error_count(), 1);
+        h.alloc(0x3000, 16, 1, 7, 15);
+        assert_eq!(h.error_count(), 0);
+        assert!(h.errors().is_empty());
+    }
+
+    #[test]
+    fn frees_are_not_checked_when_attached_or_after_a_loss() {
+        let mut h = Heap::default();
+        // Attached: blocks from before tracing are unknown, not wrong.
+        h.start(1);
+        h.free_with(0x4000, None, 1, 10, 5, false);
+        assert_eq!(h.error_count(), 0);
+        h.restart(20);
+        h.stop_checks();
+        h.free_with(0x5000, None, 1, 30, 5, false);
+        assert_eq!(h.error_count(), 0);
+    }
 
     #[test]
     fn lifetimes_are_counted_in_buckets_a_factor_of_two_wide() {

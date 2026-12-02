@@ -54,9 +54,11 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// blocks an unmap took whose free has not arrived yet; version 19, a summary
 /// of the timeline and what each event chunk touched, at the end; version 20,
 /// how long the freed blocks of each call stack lived and how many were
-/// temporary, and the last block each thread allocated. Older files cannot be
-/// read: neither their keyframes nor their events decode with the newer model.
-pub const VERSION: u32 = 20;
+/// temporary, and the last block each thread allocated; version 21, frees that
+/// carry their call stack, and the wrong frees the heap found. Older files
+/// cannot be read: neither their keyframes nor their events decode with the
+/// newer model.
+pub const VERSION: u32 = 21;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

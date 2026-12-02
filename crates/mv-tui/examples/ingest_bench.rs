@@ -26,7 +26,12 @@ fn churn(pairs: u64) -> Vec<Event> {
         ts += 150;
         let tid = t as u32 + 1;
         if slots[k] != 0 {
-            events.push(Event { ts_ns: ts, tid, src: Source::Agent, body: Body::Free { addr: slots[k], size: None } });
+            events.push(Event {
+                ts_ns: ts,
+                tid,
+                src: Source::Agent,
+                body: Body::Free { addr: slots[k], size: None, stack: mv_core::heap::NO_STACK },
+            });
         }
         next_addr += 256;
         slots[k] = next_addr;

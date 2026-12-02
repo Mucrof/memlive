@@ -79,7 +79,8 @@ impl Default for AgentConfig {
             sample_every: 64,
             drop_when_full: false,
             unwind: false,
-            free_stacks: false,
+            // They cost 7 to 12% of the agent.
+            free_stacks: true,
         }
     }
 }
@@ -738,7 +739,9 @@ impl Reader {
                 batch,
             ),
             kind::FREE => {
-                let body = Body::Free { addr: h.args[0], size: glibc_usable_size(h.args[1]) };
+                // With FLAG_FREE_STACKS the agent sends the free's stack.
+                let stack = p.translator.intern(frames, h.entry_ns, batch);
+                let body = Body::Free { addr: h.args[0], size: glibc_usable_size(h.args[1]), stack };
                 batch.push(Event { ts_ns: h.entry_ns, tid: h.tid, src: Source::Agent, body });
             }
             // The annotation API.

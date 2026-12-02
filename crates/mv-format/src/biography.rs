@@ -48,7 +48,7 @@ pub fn touches(e: &Event, start: u64, end: u64) -> bool {
         Body::ThreadStack { start: s, end: e, .. } => hit(*s, *e),
         Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => *addr != 0 && hit(*addr, addr + size),
         Body::PoolFree { addr, .. } => hit(*addr, addr + 1),
-        Body::Free { addr, size } => *addr != 0 && hit(*addr, addr + size.unwrap_or(1)),
+        Body::Free { addr, size, .. } => *addr != 0 && hit(*addr, addr + size.unwrap_or(1)),
         // The old block's size is not in the event: its first byte stands
         // for it.
         Body::Realloc { old, new, size, .. } => {
@@ -75,7 +75,7 @@ pub fn touched_ranges(e: &Event, mut f: impl FnMut(u64, u64)) {
             f(*addr, addr.saturating_add((*size).max(1)))
         }
         Body::PoolFree { addr, .. } => f(*addr, addr + 1),
-        Body::Free { addr, size } if *addr != 0 => f(*addr, addr.saturating_add(size.unwrap_or(1).max(1))),
+        Body::Free { addr, size, .. } if *addr != 0 => f(*addr, addr.saturating_add(size.unwrap_or(1).max(1))),
         Body::Realloc { old, new, size, .. } => {
             if *old != 0 {
                 f(*old, old + 1);
@@ -216,7 +216,7 @@ mod tests {
         let at = |body| Event::new(1, Source::Agent, body);
         assert!(touches(&at(Body::Alloc { addr: 0x1000, size: 0x20, stack: 1 }), 0x1010, 0x1011));
         assert!(!touches(&at(Body::Alloc { addr: 0x1000, size: 0x20, stack: 1 }), 0x1020, 0x1030));
-        assert!(touches(&at(Body::Free { addr: 0x1000, size: None }), 0x1000, 0x1001));
+        assert!(touches(&at(Body::Free { addr: 0x1000, size: None, stack: mv_core::heap::NO_STACK }), 0x1000, 0x1001));
         let realloc = at(Body::Realloc { old: 0x1000, new: 0x9000, size: 0x40, begin_ns: 0, stack: 1 });
         assert!(touches(&realloc, 0x9030, 0x9031) && touches(&realloc, 0x1000, 0x1010));
         assert!(!touches(&realloc, 0x2000, 0x8000), "not what lies between the two blocks");

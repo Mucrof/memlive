@@ -377,7 +377,7 @@ impl Translator {
                     0 => None,
                     size => Some(size),
                 };
-                push(r.entry_ns, Body::Free { addr: a[0], size });
+                push(r.entry_ns, Body::Free { addr: a[0], size, stack: mv_core::heap::NO_STACK });
             }
             kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]), stack }),
             kind::MREMAP => push(
@@ -585,7 +585,7 @@ mod tests {
         );
         // A free of a block from before tracing: glibc's header gives 0x40 - 8.
         let f = run(&mut t, rec_free(0x7000, 0x41));
-        assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38) });
+        assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38), stack: mv_core::heap::NO_STACK });
     }
 
     #[test]
@@ -639,7 +639,10 @@ mod tests {
         let mut out = Vec::new();
         t.translate_alloc(&alloc, &mut out);
         let sized = rec(kind::FREE, 9, 9, [0x7000, 0, 48, 0, 0, 0], 0);
-        assert_eq!(run(&mut t, sized)[0].body, Body::Free { addr: 0x7000, size: Some(48) });
+        assert_eq!(
+            run(&mut t, sized)[0].body,
+            Body::Free { addr: 0x7000, size: Some(48), stack: mv_core::heap::NO_STACK }
+        );
         assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
         assert_eq!(t.repeated_frees, 3);
     }

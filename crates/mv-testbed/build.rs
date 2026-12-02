@@ -36,6 +36,18 @@ fn main() {
         println!("cargo::rustc-env=MV_POINTERS={}", out.display());
         println!("cargo::rustc-cfg=pointers_program");
     }
+    println!("cargo::rustc-check-cfg=cfg(heap_errors_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("heap-errors");
+    let status = Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer"])
+        .arg("cpp/heap_errors.c")
+        .arg("-o")
+        .arg(&out)
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_HEAP_ERRORS={}", out.display());
+        println!("cargo::rustc-cfg=heap_errors_program");
+    }
     println!("cargo::rustc-check-cfg=cfg(threads_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("threads");
     let status = Command::new("gcc")

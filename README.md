@@ -34,7 +34,13 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   thread, and the blocks from before tracing started, found by walking
   glibc's heap (glibc 2.30 to 2.43, a program in a container included).
   Sites, threads and arenas get tabs and statistics (bloat,
-  fragmentation), and diffs between two moments.
+  fragmentation), and diffs between two moments. Per site: how long its
+  blocks live, how many are temporary, and its live bytes over time, with
+  the sites that only grow (the usual sign of a leak) ranked first.
+- **Wrong frees**: a program started by mviewer has every free checked: a
+  double free, or a free of the inside of a block or of no block at all,
+  is reported even when glibc then ends the program, and `E` shows the
+  latest with the call stacks of the frees.
 - **Contents**: a hex view (`x`) with pointer following, who points at a
   block (`p`), and a conservative leak scan (`R`). Contents are never
   recorded unless asked for: `X` keeps those of a range in the recording at

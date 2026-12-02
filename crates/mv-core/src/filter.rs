@@ -282,7 +282,14 @@ impl Filtering {
                     }
                     // The kept block was freed by moving it to a block that
                     // is not kept, or by realloc(p, 0).
-                    (true, false) if new != 0 => e.body = Body::Free { addr: old, size: None },
+                    (true, false) if new != 0 => {
+                        // The realloc's call stack is the free's.
+                        let stack = match e.body {
+                            Body::Realloc { stack, .. } => stack,
+                            _ => NO_STACK,
+                        };
+                        e.body = Body::Free { addr: old, size: None, stack };
+                    }
                     (true, false) => {}
                     (false, false) => return,
                 }
@@ -453,9 +460,9 @@ mod tests {
         let out = f.apply(vec![
             ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
             ev(2, Body::Alloc { addr: 0x20, size: 8, stack: 1 }),
-            ev(1, Body::Free { addr: 0x20, size: None }),
-            ev(2, Body::Free { addr: 0x10, size: None }),
-            ev(2, Body::Free { addr: 0x30, size: None }),
+            ev(1, Body::Free { addr: 0x20, size: None, stack: NO_STACK }),
+            ev(2, Body::Free { addr: 0x10, size: None, stack: NO_STACK }),
+            ev(2, Body::Free { addr: 0x30, size: None, stack: NO_STACK }),
         ]);
         assert_eq!(kinds(&out), ["alloc", "free"]);
         assert_eq!(f.dropped, Dropped { allocs: 1, frees: 2, walks: 0 });
@@ -569,7 +576,7 @@ mod tests {
             ev(1, Body::Realloc { old: 0x100, new: 0x400, size: 400, begin_ns: 0, stack: 1 }),
             // It shrinks below: it is freed, as far as the recording goes.
             ev(1, Body::Realloc { old: 0x400, new: 0x500, size: 50, begin_ns: 0, stack: 1 }),
-            ev(1, Body::Free { addr: 0x500, size: None }),
+            ev(1, Body::Free { addr: 0x500, size: None, stack: NO_STACK }),
         ]);
         assert_eq!(kinds(&out), ["realloc from nothing", "realloc", "free"]);
         assert_eq!(f.dropped, Dropped { allocs: 2, frees: 2, walks: 0 });

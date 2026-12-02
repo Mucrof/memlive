@@ -28,7 +28,7 @@ fn main() {
                 ts_ns: ts,
                 tid: t as u32 + 1,
                 src: Source::Agent,
-                body: Body::Free { addr: slots[k], size: None },
+                body: Body::Free { addr: slots[k], size: None, stack: mv_core::heap::NO_STACK },
             });
             free_list.push(slots[k]);
         }
@@ -74,7 +74,7 @@ fn heap_only(events: &[Event]) {
     for e in events {
         match e.body {
             Body::Alloc { addr, size, stack } => h.alloc(addr, size, e.tid, stack, e.ts_ns),
-            Body::Free { addr, size } => h.free(addr, size, e.tid, e.ts_ns),
+            Body::Free { addr, size, .. } => h.free(addr, size, e.tid, e.ts_ns),
             _ => {}
         }
     }

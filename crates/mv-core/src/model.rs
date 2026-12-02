@@ -499,6 +499,9 @@ impl Model {
             }
             Body::Lost { count } => {
                 self.lost += count;
+                if *count > 0 {
+                    self.heap.stop_checks();
+                }
                 true
             }
             Body::VmaSync { vmas, .. } => {
@@ -547,9 +550,9 @@ impl Model {
                 }
                 false
             }
-            Body::Free { addr, size } => {
+            Body::Free { addr, size, stack } => {
                 if !self.lean {
-                    self.heap.free(*addr, *size, event.tid, ts);
+                    self.heap.free_with(*addr, *size, event.tid, ts, *stack, false);
                 }
                 false
             }
@@ -557,7 +560,7 @@ impl Model {
                 if !self.lean {
                     // The old block is released when the call is entered,
                     // the new one exists when it returns.
-                    self.heap.free(*old, None, event.tid, *begin_ns);
+                    self.heap.free_with(*old, None, event.tid, *begin_ns, *stack, true);
                     self.heap.alloc(*new, *size, event.tid, *stack, ts);
                 }
                 false
@@ -1523,7 +1526,12 @@ mod tests {
         m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x9000, runs }));
         m.apply(at(
             12,
-            Body::Protect { start: 0x3000, len: 0x2000, perms: Perms::parse("---p").unwrap(), stack: NO_STACK },
+            Body::Protect {
+                start: 0x3000,
+                len: 0x2000,
+                perms: Perms::parse("---p").unwrap(),
+                stack: crate::heap::NO_STACK,
+            },
         ));
         assert_eq!(
             ranges(&m),
@@ -1725,7 +1733,12 @@ mod tests {
     }
 
     fn free(ts: u64, addr: u64) -> Event {
-        Event { ts_ns: ts, tid: 7, src: Source::Agent, body: Body::Free { addr, size: None } }
+        Event {
+            ts_ns: ts,
+            tid: 7,
+            src: Source::Agent,
+            body: Body::Free { addr, size: None, stack: crate::heap::NO_STACK },
+        }
     }
 
     #[test]

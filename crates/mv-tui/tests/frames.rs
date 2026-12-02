@@ -164,7 +164,11 @@ fn process_events() -> Vec<Event> {
     // Freed blocks of the arena: free memory still in RAM (bloat).
     for k in [2u64, 5, 9, 14] {
         t += S / 4;
-        events.push(by(t, 4243, Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None }));
+        events.push(by(
+            t,
+            4243,
+            Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None, stack: mv_core::heap::NO_STACK },
+        ));
     }
     // Recent writes: scans that find soft-dirty pages (one second ago, and
     // twenty seconds ago), with the same pages in RAM.
@@ -221,7 +225,11 @@ fn with_diff(app: &mut App) {
         events.push(by(31 * S + k, 4244, Body::Alloc { addr: ARENA + 0x1c010 + k * 0x400, size: 0x300, stack: 3 }));
     }
     for k in [0u64, 3, 7] {
-        events.push(by(31 * S + 10 + k, 4242, Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None }));
+        events.push(by(
+            31 * S + 10 + k,
+            4242,
+            Body::Free { addr: ARENA + 0x10 + k * 0x1000, size: None, stack: mv_core::heap::NO_STACK },
+        ));
     }
     app.ingest(Message::Events(events));
     app.handle_key(KeyEvent::from(KeyCode::Esc));
@@ -418,8 +426,8 @@ fn flashes_and_ghosts() {
     let block = |k: u64| HEAP + 0x8000 + k * 0x800;
     app.ingest(Message::Events(vec![
         by(30 * S + S / 5, 4242, Body::Alloc { addr: block(24), size: 0x200, stack: 1 }),
-        by(30 * S + S / 5, 4243, Body::Free { addr: block(1), size: None }),
-        by(30 * S + 9 * S / 10, 4243, Body::Free { addr: block(4), size: None }),
+        by(30 * S + S / 5, 4243, Body::Free { addr: block(1), size: None, stack: mv_core::heap::NO_STACK }),
+        by(30 * S + 9 * S / 10, 4243, Body::Free { addr: block(4), size: None, stack: mv_core::heap::NO_STACK }),
         by(30 * S + 9 * S / 10, 4242, Body::Alloc { addr: block(25), size: 0x200, stack: 2 }),
     ]));
     app.grid.fit = false;

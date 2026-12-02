@@ -1497,9 +1497,13 @@ impl Reader {
                 Some(&(_, reborn)) => batch.push(Event::new(
                     reborn.saturating_sub(1),
                     Source::Ebpf,
-                    Body::Free { addr, size: Some(size) },
+                    Body::Free { addr, size: Some(size), stack: mv_core::heap::NO_STACK },
                 )),
-                None => batch.push(Event::new(now, Source::Ebpf, Body::Free { addr, size: Some(size) })),
+                None => batch.push(Event::new(
+                    now,
+                    Source::Ebpf,
+                    Body::Free { addr, size: Some(size), stack: mv_core::heap::NO_STACK },
+                )),
             }
         }
         for (addr, b) in fresh {

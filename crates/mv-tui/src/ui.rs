@@ -2,7 +2,7 @@
 //! the grid's size and scroll position, through `App::prepare_grid`.
 
 use mv_core::cells::{CellSummary, summarize_row};
-use mv_core::heap::{Lifetimes, StackId, TCACHE_STRUCT, WALKED};
+use mv_core::heap::{HeapErrorKind, Lifetimes, StackId, TCACHE_STRUCT, WALKED};
 use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
@@ -20,8 +20,8 @@ use crate::app::{
 };
 use crate::flashes::{Change, Recent};
 use crate::heapview::{
-    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, lifetime_range,
-    short_name, site_name, temporary_percent,
+    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, error_summary,
+    lifetime_range, settled_error_count, settled_errors, short_name, site_name, stack_line, temporary_percent,
 };
 use crate::history::{Mode, Trend};
 use crate::legend;
@@ -1075,6 +1075,7 @@ fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
         if let Some(look) = &seen.cursor {
             lines.extend(look_lines(app, look));
         }
+        lines.extend(error_lines(app, cursor, cell_end, inner.width as usize));
         lines.extend(page_lines(app, cursor, cell_end));
         let blocks = block_lines(app, cursor, cell_end, inner.width as usize);
         let no_blocks = blocks.is_empty();
@@ -1766,9 +1767,54 @@ fn signed_size(v: i64) -> String {
 }
 
 /// Allocation sites by live bytes: every stack whose first frame outside the
-/// allocator is the same function, together. The trend column of a site: its
-/// live bytes over the 32 s ending at `playhead`, 16 cells of 2 s each, scaled
-/// to its own peak there, after `↗` when the site only grows.
+/// allocator is the same function, together. The latest wrong free at an
+/// address in `[start, end)`, with the stacks of the frees, for the inspector.
+fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
+    let heap = app.view().heap();
+    let Some(e) = settled_errors(heap, app.errors_now()).filter(|e| (start..end).contains(&e.addr)).last() else {
+        return Vec::new();
+    };
+    let red = Style::new().fg(Color::Indexed(203)).bold();
+    let n = 6;
+    let wrap = |s: String| -> String {
+        if s.chars().count() > width.saturating_sub(10) && width > 20 {
+            s.chars().take(width - 11).collect::<String>() + "…"
+        } else {
+            s
+        }
+    };
+    let mut lines = vec![
+        Line::styled(error_summary(e), red),
+        kv("by", format!("thread {} at +{:.3}s", e.tid, app.timeline.rel(e.ts_ns))),
+        kv("", wrap(stack_line(heap, e.stack, n))),
+    ];
+    match &e.kind {
+        HeapErrorKind::DoubleFree { first: Some(f) } => {
+            lines.push(kv("before", format!("thread {} at +{:.3}s", f.tid, app.timeline.rel(f.ts_ns))));
+            lines.push(kv("", wrap(stack_line(heap, f.stack, n))));
+        }
+        HeapErrorKind::DoubleFree { first: None } => {
+            lines.push(Line::styled(
+                "the free before is older than the heap keeps: B tells the address's history",
+                dim(),
+            ));
+        }
+        HeapErrorKind::Inside { block, size, born_ns, tid, stack } => {
+            lines.push(kv(
+                "block",
+                format!("{block:#x}, {} from thread {tid} at +{:.3}s", format_size(*size), app.timeline.rel(*born_ns)),
+            ));
+            lines.push(kv("", wrap(stack_line(heap, *stack, n))));
+        }
+        HeapErrorKind::NotABlock => {}
+    }
+    lines.push(Line::raw(""));
+    lines
+}
+
+/// The trend column of a site: its live bytes over the 32 s ending at
+/// `playhead`, 16 cells of 2 s each, scaled to its own peak there, after `↗`
+/// when the site only grows.
 fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend: Option<Trend>) -> Cell<'static> {
     let Some(series) = series else { return Cell::from("") };
     const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -2026,13 +2072,22 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(6),
     ];
     let t = heap.total();
+    // Traced from the start, a free of an unknown block is a wrong one;
+    // attached, one of a block from before tracing.
+    let unknown = if heap.checks_frees() || heap.error_count() > 0 {
+        match settled_error_count(heap, app.errors_now()) {
+            1 => "1 wrong free (E)".to_string(),
+            n => format!("{n} wrong frees (E)"),
+        }
+    } else {
+        format!("{} frees of blocks from before tracing", heap.frees_of_unknown)
+    };
     let title = format!(
-        " stats · {} live in {} blocks · {} allocations, {} frees · {} frees of blocks from before tracing · {} inferred frees ",
+        " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
         size(t.live_bytes),
         t.live_count,
         t.allocs,
         t.frees,
-        heap.frees_of_unknown,
         heap.inferred_frees
     );
     f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
@@ -2406,7 +2461,7 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line
         Body::Alloc { addr, size, stack } => {
             ("alloc ", Color::Green, format!("{addr:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)))
         }
-        Body::Free { addr, size } => {
+        Body::Free { addr, size, .. } => {
             ("free  ", Color::Red, format!("{addr:0aw$x} {:>7} {who}", size.map(format_size_short).unwrap_or_default()))
         }
         Body::PoolAlloc { pool, addr, size, stack } => (
@@ -2542,6 +2597,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
         ),
         key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+        key("E", "the latest wrong free (double or invalid), with the stacks of the frees: launch mode, nothing lost"),
         key(
             "/  n  N",
             "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",

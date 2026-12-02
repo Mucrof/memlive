@@ -134,7 +134,11 @@ fn stepping_back_far_lands_on_every_position_exactly() {
     for i in 0..4_000u64 {
         ts += 1_000;
         let addr = BASE + (i % 700) * 64;
-        let body = if i % 3 == 2 { Body::Free { addr, size: None } } else { Body::Alloc { addr, size: 48, stack: 1 } };
+        let body = if i % 3 == 2 {
+            Body::Free { addr, size: None, stack: mv_core::heap::NO_STACK }
+        } else {
+            Body::Alloc { addr, size: 48, stack: 1 }
+        };
         events.push(Event::new(ts, Source::Agent, body));
     }
     let path = temp_path("step-back");
@@ -551,7 +555,7 @@ fn a_recording_of_snapshots_moves_from_one_to_the_next() {
 fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
     let at = |ts: u64, body| Event { ts_ns: ts * 1_000_000, tid: 7, src: Source::Agent, body };
     let alloc = |ts, addr, size, stack| at(ts, Body::Alloc { addr, size, stack });
-    let free = |ts, addr| at(ts, Body::Free { addr, size: None });
+    let free = |ts, addr| at(ts, Body::Free { addr, size: None, stack: mv_core::heap::NO_STACK });
     let events = vec![
         at(1, Body::HeapTraced { from_start: true }),
         at(1, Body::Stack { id: 1, frames: vec![0x10] }),
@@ -616,7 +620,7 @@ fn heap_session(n: usize, seed: u64) -> Vec<Event> {
             Body::Alloc { addr, size: 48, stack: 0 }
         } else {
             let addr = live.swap_remove(rng.below(live.len() as u64) as usize);
-            Body::Free { addr, size: None }
+            Body::Free { addr, size: None, stack: mv_core::heap::NO_STACK }
         };
         events.push(Event::new(ts, Source::Agent, body));
     }

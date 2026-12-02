@@ -709,7 +709,12 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     fn free(ts: u64) -> Event {
-        Event { ts_ns: ts, tid: 1, src: Source::Agent, body: Body::Free { addr: 0x10, size: None } }
+        Event {
+            ts_ns: ts,
+            tid: 1,
+            src: Source::Agent,
+            body: Body::Free { addr: 0x10, size: None, stack: mv_core::heap::NO_STACK },
+        }
     }
 
     #[test]
@@ -833,9 +838,10 @@ mod tests {
         model.apply(ev(1, Body::map(vma)));
         model.apply(ev(2, Body::HeapTraced { from_start: true }));
         let mut watch = Watch::new(&model, 0x10000, 0x1000);
-        for (ts, body) in
-            [(3, Body::Alloc { addr: 0x10100, size: 64, stack: 0 }), (4, Body::Free { addr: 0x10100, size: None })]
-        {
+        for (ts, body) in [
+            (3, Body::Alloc { addr: 0x10100, size: 64, stack: 0 }),
+            (4, Body::Free { addr: 0x10100, size: None, stack: mv_core::heap::NO_STACK }),
+        ] {
             let e = ev(ts, body);
             model.apply(e.clone());
             assert!(watch.check(&model, &e), "{} changes the cell", describe(&e));

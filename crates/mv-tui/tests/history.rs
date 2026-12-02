@@ -327,7 +327,7 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
         at(1, 7, Body::HeapTraced { from_start: true }),
         at(2, 7, Body::Alloc { addr: 0x10100, size: 64, stack: 1 }),
         at(3, 8, Body::Alloc { addr: 0x18000, size: 64, stack: 1 }), // elsewhere
-        at(4, 9, Body::Free { addr: 0x10100, size: None }),
+        at(4, 9, Body::Free { addr: 0x10100, size: None, stack: mv_core::heap::NO_STACK }),
         at(5, 8, Body::Alloc { addr: 0x10100, size: 48, stack: 1 }),
     ];
     record(&path, &events);
