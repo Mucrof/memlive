@@ -36,15 +36,16 @@
 //! known structures there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mv_core::memory::MemoryReader;
 use mv_core::vma::Vma;
-use mv_core::walk::{Chunk, ChunkState, HeapWalk, WalkedArena};
+use mv_core::walk::{Chunk, ChunkState, HeapWalk, MallocParams, WalkedArena};
 use mv_core::{Body, Event, Message, Source};
 
 use crate::stop::{Stopped, StoppedThread};
@@ -60,6 +61,8 @@ const FASTBINS: usize = 10;
 const NONCONTIGUOUS: u32 = 2;
 const PREV_INUSE: u64 = 1;
 const IS_MMAPPED: u64 = 2;
+/// Set in the size field of the chunks of every arena but the main one.
+const NON_MAIN_ARENA: u64 = 4;
 const SIZE_BITS: u64 = 7;
 const CHUNK_HDR: u64 = 16;
 const MINSIZE: u64 = 32;
@@ -74,6 +77,8 @@ const WINDOW: u64 = 64 << 10;
 /// Where glibc keeps what the walker reads, in one version of its malloc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
+    /// The versions of glibc with this layout, as said to users.
+    pub versions: &'static str,
     /// `sizeof (heap_info)`: arena, previous heap, size, mprotected size,
     /// then (from glibc 2.35) the page size and padding.
     heap_info: u64,
@@ -97,11 +102,21 @@ pub struct Layout {
     /// The key that marks a cached chunk is the address of its thread's
     /// cache structure (glibc 2.29 to 2.33), not one random value.
     key_is_struct: bool,
+    /// `struct malloc_par`, the variable `mp_`: its size, and where its four
+    /// `int`s start (`n_mmaps`, `n_mmaps_max`, `max_n_mmaps`,
+    /// `no_dyn_threshold`). The fields after them follow 8-aligned:
+    /// `mmapped_mem`, `max_mmapped_mem`, `sbrk_base`, then the caches'
+    /// settings. Before them, glibc 2.35 added the sizes of huge pages
+    /// (`thp_pagesize` 20 bytes before the ints) and 2.43 the mode of
+    /// transparent huge pages.
+    par_size: usize,
+    par_ints: usize,
 }
 
 /// glibc 2.43: no fast bins, 76 cache bins (64 of one size each, 12 for
 /// larger chunks up to 4 MiB).
 const GLIBC_2_43: Layout = Layout {
+    versions: "2.43",
     heap_info: 0x30,
     heap_pagesize: true,
     state_size: 2112,
@@ -115,11 +130,14 @@ const GLIBC_2_43: Layout = Layout {
     tcache_struct_chunk: 0x300,
     safe_linking: true,
     key_is_struct: false,
+    par_size: 144,
+    par_ints: 68,
 };
 
 /// glibc 2.35 to 2.41: ten fast bins before the top chunk, 64 cache bins,
 /// a random key (checked on 2.35, 2.39 and 2.41).
 const GLIBC_2_35: Layout = Layout {
+    versions: "2.35 to 2.41",
     heap_info: 0x30,
     heap_pagesize: true,
     state_size: 2200,
@@ -133,7 +151,36 @@ const GLIBC_2_35: Layout = Layout {
     tcache_struct_chunk: 0x290,
     safe_linking: true,
     key_is_struct: false,
+    par_size: 136,
+    par_ints: 60,
 };
+
+/// glibc 2.42: the older arena, with its fast bins, and 2.43's cache of 76
+/// bins (checked on Fedora 43).
+const GLIBC_2_42: Layout = Layout {
+    versions: "2.42",
+    tcache_bins: GLIBC_2_43.tcache_bins,
+    tcache_entries: GLIBC_2_43.tcache_entries,
+    tcache_struct_bytes: GLIBC_2_43.tcache_struct_bytes,
+    tcache_struct_chunk: GLIBC_2_43.tcache_struct_chunk,
+    ..GLIBC_2_35
+};
+
+/// glibc 2.30 to 2.34: a `heap_info` without the page size, `mp_` without
+/// the huge page fields (checked on 2.31). Safe-linking came with 2.32 and
+/// the random key with 2.34; the values here are 2.34's.
+const GLIBC_2_30: Layout = Layout {
+    versions: "2.30 to 2.34",
+    heap_info: 0x20,
+    heap_pagesize: false,
+    par_size: 112,
+    par_ints: 40,
+    ..GLIBC_2_35
+};
+
+/// The layouts a program linked statically may have, newest first: such a
+/// program does not say which glibc it carries.
+const STATIC_LAYOUTS: [Layout; 4] = [GLIBC_2_43, GLIBC_2_42, GLIBC_2_35, GLIBC_2_30];
 
 /// The layout of glibc `version`'s malloc, if the walker knows it: 2.30 to
 /// 2.43. 2.32 to 2.34 differ from their neighbours only in fields known
@@ -148,27 +195,46 @@ pub fn layout_for(version: &str) -> Option<Layout> {
     }
     match minor {
         43 => Some(GLIBC_2_43),
-        42 => Some(Layout {
-            tcache_bins: GLIBC_2_43.tcache_bins,
-            tcache_entries: GLIBC_2_43.tcache_entries,
-            tcache_struct_bytes: GLIBC_2_43.tcache_struct_bytes,
-            tcache_struct_chunk: GLIBC_2_43.tcache_struct_chunk,
-            ..GLIBC_2_35
-        }),
+        42 => Some(GLIBC_2_42),
         35..=41 => Some(GLIBC_2_35),
-        30..=34 => Some(Layout {
-            heap_info: 0x20,
-            heap_pagesize: false,
-            safe_linking: minor >= 32,
-            key_is_struct: minor < 34,
-            ..GLIBC_2_35
-        }),
+        30..=34 => Some(Layout { safe_linking: minor >= 32, key_is_struct: minor < 34, ..GLIBC_2_30 }),
         _ => None,
     }
 }
 
 /// The versions of glibc whose layout the walker knows, as said to users.
 pub const GLIBC: &str = "2.30 to 2.43";
+
+/// glibc's malloc in a program: the file whose data holds its state, and
+/// the layouts it may have.
+#[derive(Clone, Debug)]
+pub struct Glibc {
+    /// The file whose writable data holds malloc's state, as the program's
+    /// memory map names it: the C library, or the program itself when it
+    /// is linked statically.
+    pub file: String,
+    /// The version the C library says it is. A program linked statically
+    /// does not carry glibc's version: each layout the walker knows is
+    /// tried, and the one its records fit is taken.
+    pub version: Option<String>,
+    layouts: Vec<Layout>,
+}
+
+impl Glibc {
+    /// A C library of a known layout (tests and tools).
+    pub fn with_layout(file: &str, layout: Layout) -> Glibc {
+        Glibc { file: file.to_string(), version: None, layouts: vec![layout] }
+    }
+
+    /// A program linked statically with glibc, whose layout is not known.
+    pub fn statically_linked(file: &str) -> Glibc {
+        Glibc { file: file.to_string(), version: None, layouts: STATIC_LAYOUTS.to_vec() }
+    }
+
+    fn is_static(&self) -> bool {
+        self.layouts.len() > 1
+    }
+}
 
 /// Why a walk could not be done now, but may succeed if tried again.
 #[derive(Debug)]
@@ -187,7 +253,12 @@ pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, 
     let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
         bail!("the process has exited");
     };
-    let layout = check_glibc(pid, &maps)?;
+    let glibc = check_glibc(pid, &maps)?;
+    walk_process_with(pid, &glibc, retries, clock)
+}
+
+/// [`walk_process`] for a program whose malloc is known already.
+pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
     let mut tried = 0;
     loop {
         let stopped = Stopped::all(pid, Duration::from_secs(2))?;
@@ -196,7 +267,7 @@ pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, 
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        let result = walk(&mem, &maps, stopped.threads(), &layout, tried >= retries);
+        let result = walk(&mem, &maps, stopped.threads(), glibc, tried >= retries);
         let stopped_ns = stopped.elapsed().as_nanos() as u64;
         drop(stopped);
         match result {
@@ -272,6 +343,8 @@ impl Drop for HeapWalker {
     }
 }
 
+/// One walk, with the C library checked again: the program may have
+/// executed another since the last.
 fn walk_once(pid: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
     walk_process(pid, RETRIES, clock)
 }
@@ -363,13 +436,27 @@ impl State {
         self.addr + self.bins_at as u64 + 16 * i as u64 - 16
     }
 
+    /// Whether this arena never had memory: its top is still the place of
+    /// its first bin (or not set yet, before malloc's first call).
+    fn unused(&self) -> bool {
+        self.top == self.bin_self(0) || self.top == 0
+    }
+
+    /// Whether its memory is one contiguous region: the main arena's is not
+    /// once brk could not grow and it took mappings instead.
+    fn contiguous(&self) -> bool {
+        self.flags & NONCONTIGUOUS == 0
+    }
+
     /// Whether this is an arena's state: every bin is empty (both its
     /// links point to the bin itself) or links chunks in `heaps`, and so
     /// does the top chunk (except in an arena never used, whose top is its
     /// first bin). How many bins are empty says nothing: in a busy arena
-    /// most small bins hold chunks.
-    fn check(&self, heaps: &[(u64, u64)]) -> Result<(), String> {
-        let chunk = |p: u64| p.is_multiple_of(16) && heaps.iter().any(|&(s, e)| (s..e).contains(&p));
+    /// most small bins hold chunks. A main arena whose memory is not
+    /// contiguous also has chunks in other anonymous memory, `anon`.
+    fn check(&self, heaps: &[(u64, u64)], anon: &[(u64, u64)]) -> Result<(), String> {
+        let inside = |ranges: &[(u64, u64)], p: u64| ranges.iter().any(|&(s, e)| (s..e).contains(&p));
+        let chunk = |p: u64| p.is_multiple_of(16) && (inside(heaps, p) || !self.contiguous() && inside(anon, p));
         for (i, &(fd, bk)) in self.bins.iter().enumerate() {
             let me = self.bin_self(i);
             if !(fd == me && bk == me || chunk(fd) && chunk(bk)) {
@@ -441,6 +528,66 @@ fn walk_chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result
     }
 }
 
+/// Walks a segment of a main arena whose memory is not contiguous, from
+/// `start`: chunks of the main arena (neither mapped on their own nor
+/// marked as another arena's, the first with the bit that says the chunk
+/// before it is in use) up to the top chunk at `top`, which must end by
+/// `end`, or up to the two fenceposts glibc leaves where a segment ends
+/// when the arena moves on to memory elsewhere (two headers of 16 bytes,
+/// the second saying the first is in use). Returns the chunks and where the
+/// segment ends.
+fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Result<(Vec<Raw>, u64), String> {
+    let mut out: Vec<Raw> = Vec::new();
+    let mut p = start;
+    loop {
+        let Some(field) = w.u64(p + 8) else { return Err(format!("unreadable chunk header at {p:#x}")) };
+        let size = field & !SIZE_BITS;
+        match out.last_mut() {
+            Some(last) => last.in_use = field & PREV_INUSE != 0,
+            None if field & PREV_INUSE == 0 => return Err(format!("no segment starts at {p:#x}")),
+            None => {}
+        }
+        if field & (IS_MMAPPED | NON_MAIN_ARENA) != 0 {
+            return Err(format!("chunk at {p:#x} is not the main arena's"));
+        }
+        if p == top {
+            if size < MINSIZE || !size.is_multiple_of(16) || p + size > end {
+                return Err(format!("the top chunk at {p:#x} does not fit before {end:#x}"));
+            }
+            out.push(Raw { addr: p, size, in_use: false, top: true, words: [0; 2] });
+            return Ok((out, p + size));
+        }
+        if size == CHUNK_HDR && !out.is_empty() && p + 2 * CHUNK_HDR <= end {
+            return match w.u64(p + CHUNK_HDR + 8) {
+                Some(next) if next == CHUNK_HDR | PREV_INUSE => Ok((out, p + 2 * CHUNK_HDR)),
+                _ => Err(format!("a fencepost at {p:#x} without its pair")),
+            };
+        }
+        if size < MINSIZE || !size.is_multiple_of(16) || p + size > end {
+            return Err(format!("chunk at {p:#x} has an impossible size field {field:#x}"));
+        }
+        let words = [w.u64(p + CHUNK_HDR).unwrap_or(0), w.u64(p + CHUNK_HDR + 8).unwrap_or(0)];
+        out.push(Raw { addr: p, size, in_use: true, top: false, words });
+        p += size;
+        if p >= end {
+            return Err(format!("the chunks from {start:#x} run past {end:#x}"));
+        }
+    }
+}
+
+/// Whether a chunk that starts an arena's memory can be at `at`: a header
+/// of a size glibc could have made, of the main arena, saying the (absent)
+/// chunk before it is in use.
+fn first_chunk(w: &mut Window, at: u64) -> bool {
+    w.u64(at + 8).is_some_and(|field| {
+        let size = field & !SIZE_BITS;
+        field & PREV_INUSE != 0
+            && field & (IS_MMAPPED | NON_MAIN_ARENA) == 0
+            && size >= MINSIZE
+            && size.is_multiple_of(16)
+    })
+}
+
 /// The tcache bin a chunk of `size` bytes goes to, of `bins`.
 fn tcache_bin(size: u64, bins: usize) -> Option<usize> {
     if size < MINSIZE {
@@ -456,15 +603,24 @@ fn tcache_bin(size: u64, bins: usize) -> Option<usize> {
     (i < bins).then_some(i)
 }
 
+/// Whether a chunk of `size` bytes can hold a thread's cache structure:
+/// one of the structure's own size, or 16 bytes more, when malloc gave a
+/// free chunk whole because splitting it would have left less than the
+/// smallest chunk (glibc 2.43 makes the main thread's cache only at its
+/// first small request, which a bin may serve).
+fn struct_sized(size: u64, l: &Layout) -> bool {
+    size == l.tcache_struct_chunk || size == l.tcache_struct_chunk + CHUNK_HDR
+}
+
+/// The list heads of a thread's cache with their bins, and how often each
+/// key was found in their chunks.
+type Heads = (Vec<(usize, u64)>, HashMap<u64, u32>);
+
 /// A thread's cache structure, if the chunk whose block is at `block`
 /// holds one: every non-empty list starts at a chunk of its bin's size,
-/// which looks in use. Returns the list heads and the key found in them.
-fn tcache_heads(
-    w: &mut Window,
-    block: u64,
-    chunks: &HashMap<u64, Raw>,
-    l: &Layout,
-) -> Option<(Vec<u64>, HashMap<u64, u32>)> {
+/// which looks in use. Returns the list heads with their bins, and the key
+/// found in them.
+fn tcache_heads(w: &mut Window, block: u64, chunks: &HashMap<u64, Raw>, l: &Layout) -> Option<Heads> {
     let b = w.bytes(block, l.tcache_struct_bytes)?;
     let mut heads = Vec::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
@@ -478,7 +634,7 @@ fn tcache_heads(
             return None;
         }
         *keys.entry(c.words[1]).or_default() += 1;
-        heads.push(e);
+        heads.push((i, e));
     }
     Some((heads, keys))
 }
@@ -488,18 +644,26 @@ fn tcache_heads(
 /// the C library are at the same offset in every thread.
 fn tls_offset(
     mem: &dyn MemoryReader,
+    maps: &[Vma],
     threads: &[StoppedThread],
     targets: &HashSet<u64>,
 ) -> Option<(u64, HashMap<u32, u64>)> {
     let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
-    // Per thread, the bytes just below its thread pointer. The main
-    // thread's storage was allocated by the dynamic loader and may start
-    // less than the whole window below it: then a smaller window is read.
+    // Per thread, the bytes just below its thread pointer, from where the
+    // mapping holding them starts if that is nearer than the window: the
+    // main thread's storage may start just below it (a static program's
+    // lies at the start of its brk heap, 0x3c0 bytes below with glibc
+    // 2.35); without the mapping, smaller windows are tried.
     let mut tls: HashMap<u32, Vec<u8>> = HashMap::new();
     for t in threads {
-        let Some(b) = (0..5)
-            .map(|k| TLS_WINDOW >> k)
-            .filter(|&w| t.fs_base > w)
+        let window = TLS_WINDOW.min(t.fs_base);
+        let start = maps
+            .iter()
+            .find(|v| v.start < t.fs_base && t.fs_base <= v.end)
+            .map_or(t.fs_base - window, |v| v.start.max(t.fs_base - window));
+        let Some(b) = std::iter::once(t.fs_base - start)
+            .chain((0..5).map(|k| TLS_WINDOW >> k))
+            .filter(|&w| w > 0 && t.fs_base > w)
             .find_map(|w| read_bytes(mem, t.fs_base - w, w as usize))
         else {
             continue;
@@ -522,42 +686,74 @@ fn tls_offset(
     Some((offset, held))
 }
 
-/// Finds the libc file mapping and the program's arenas, walks them, and
-/// classifies every chunk. `force` walks even arenas whose lock is held
-/// (they are then left out and reported); otherwise such an arena makes
-/// the walk return `Busy`.
-pub fn walk(
+/// Private writable anonymous memory, the brk heap included: where an
+/// arena's chunks can be.
+fn anonymous_areas(maps: &[Vma]) -> Vec<(u64, u64)> {
+    maps.iter()
+        .filter(|v| {
+            v.inode == 0
+                && v.perms.write
+                && !v.perms.shared
+                && (v.name.is_none() || v.name.as_deref() == Some("[heap]"))
+        })
+        .map(|v| (v.start, v.end))
+        .collect()
+}
+
+/// A program's arenas, found before their chunks are walked.
+struct Arenas {
+    /// The heaps of thread arenas: start -> (arena, previous heap, size).
+    heaps: BTreeMap<u64, (u64, u64, u64)>,
+    /// The arena states along their ring.
+    states: Vec<State>,
+    /// malloc's parameters (`mp_`), when found.
+    par: Option<MallocParams>,
+}
+
+/// Finds a program's arenas with layout `l`: thread arenas by their heaps,
+/// the ring of arena states from one of them or, without, from the main
+/// arena found by its shape in `data` (the writable data of the file that
+/// holds glibc's malloc), and malloc's parameters in `data`. `force` takes
+/// arenas whose lock is held as they are; otherwise such an arena makes
+/// this return `Busy`.
+fn find_arenas(
     mem: &dyn MemoryReader,
+    w: &mut Window,
     maps: &[Vma],
-    threads: &[StoppedThread],
+    data: &[(u64, u64)],
     l: &Layout,
     force: bool,
-) -> Result<Result<HeapWalk, Busy>> {
-    let mut out = HeapWalk::default();
+) -> Result<Result<Arenas, Busy>> {
     // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info.
-    let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new(); // start -> (arena, prev, size)
-    for v in maps.iter().filter(|v| v.start % HEAP_MAX == 0 && v.inode == 0 && v.name.is_none() && v.perms.write) {
-        let Some(h) = read_bytes(mem, v.start, 40) else { continue };
-        let (ar_ptr, prev, size, mprotect_size, pagesize) =
-            (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));
-        let sane = size <= HEAP_MAX
-            && size <= mprotect_size
-            && (!l.heap_pagesize || pagesize.is_power_of_two())
-            && prev % HEAP_MAX == 0;
-        if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
-            heaps.insert(v.start, (ar_ptr, prev, size));
+    // A heap's mapping may have been merged with an anonymous mapping just
+    // below it (a block mapped on its own, a part of a main arena that is
+    // not contiguous), so every boundary inside a mapping is looked at.
+    let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
+    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
+        for at in (v.start.next_multiple_of(HEAP_MAX)..v.end).step_by(HEAP_MAX as usize) {
+            let Some(h) = read_bytes(mem, at, 40) else { continue };
+            let (ar_ptr, prev, size, mprotect_size, pagesize) =
+                (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));
+            let sane = size <= HEAP_MAX
+                && size <= mprotect_size
+                && (!l.heap_pagesize || pagesize.is_power_of_two())
+                && prev % HEAP_MAX == 0;
+            if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
+                heaps.insert(at, (ar_ptr, prev, size));
+            }
         }
     }
-    // The ring of arena states, from any thread arena or, without one, the
-    // main arena found in the C library's data.
-    let libc = libc_data(maps);
     // Where chunks can be: the thread arenas' heaps and the brk heap.
     let mut heap_ranges: Vec<(u64, u64)> = heaps.keys().map(|&h| (h, h + HEAP_MAX)).collect();
     heap_ranges.extend(maps.iter().filter(|v| v.name.as_deref() == Some("[heap]")).map(|v| (v.start, v.end)));
+    let anon = anonymous_areas(maps);
+    // The ring of arena states, from any thread arena or, without one, the
+    // main arena found in glibc's data.
     let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - l.heap_info)));
     let first = match first {
         Some(a) => a,
-        None => find_main_arena(mem, &libc, &heap_ranges, l).context("no glibc arena found in the program's memory")?,
+        None => find_main_arena(mem, data, &heap_ranges, &anon, l)
+            .context("no glibc arena found in the program's memory")?,
     };
     let mut states: Vec<State> = Vec::new();
     let mut at = first;
@@ -570,7 +766,7 @@ pub fn walk(
             return Ok(Err(Busy::Arena(s.addr)));
         }
         if s.mutex == 0
-            && let Err(why) = s.check(&heap_ranges)
+            && let Err(why) = s.check(&heap_ranges, &anon)
         {
             bail!("the arena state at {at:#x} does not look like one: {why}");
         }
@@ -580,32 +776,280 @@ pub fn walk(
             bail!("the ring of arenas does not close");
         }
     }
-    let heap_vma = maps.iter().find(|v| v.name.as_deref() == Some("[heap]"));
-    // Walk every arena's heaps.
-    let mut raws: Vec<Raw> = Vec::new();
+    let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
+    let par = main.and_then(|m| find_par(mem, w, data, l, m));
+    Ok(Ok(Arenas { heaps, states, par }))
+}
+
+/// Whether the arena state at `addr` is the main arena's: it lies in
+/// glibc's data (with none known, outside every thread heap). A thread
+/// arena's state lies in its first heap.
+fn is_main(addr: u64, heaps: &BTreeMap<u64, (u64, u64, u64)>, data: &[(u64, u64)]) -> bool {
+    match data {
+        [] => !heaps.contains_key(&(addr & !(HEAP_MAX - 1))),
+        data => data.iter().any(|&(s, e)| (s..e).contains(&addr)),
+    }
+}
+
+/// The writable data of the file `name` (its read-write file mappings) and
+/// the anonymous mapping right after each (its zero-initialized data):
+/// where glibc's arena state and parameters are.
+fn writable_data(maps: &[Vma], name: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for (i, v) in maps.iter().enumerate() {
+        if v.name.as_deref() == Some(name) && v.perms.write {
+            out.push((v.start, v.end));
+            if let Some(n) = maps.get(i + 1).filter(|n| n.start == v.end && n.inode == 0 && n.name.is_none()) {
+                out.push((n.start, n.end));
+            }
+        }
+    }
+    out
+}
+
+/// The main arena's state, found by its shape in glibc's data: its `next`
+/// points to itself (there is no other arena), and its bins and top chunk
+/// point into the brk heap or to themselves (see `State::check`).
+fn find_main_arena(
+    mem: &dyn MemoryReader,
+    data: &[(u64, u64)],
+    heaps: &[(u64, u64)],
+    anon: &[(u64, u64)],
+    l: &Layout,
+) -> Option<u64> {
+    for &(start, end) in data {
+        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
+        for at in (0..b.len().saturating_sub(l.state_size as usize)).step_by(8) {
+            let addr = start + at as u64;
+            if word(&b, at + l.state_next) != addr {
+                continue;
+            }
+            if State::read(mem, addr, l).is_some_and(|s| s.check(heaps, anon).is_ok()) {
+                return Some(addr);
+            }
+        }
+    }
+    None
+}
+
+/// `mp_` read with layout `l` from `b`, if its fields agree with each
+/// other: counts and their peaks, a threshold glibc would accept (at most
+/// half a thread arena's heap), mapped bytes in whole pages, cache
+/// settings within the layout's.
+fn parse_par(b: &[u8], l: &Layout, addr: u64) -> Option<MallocParams> {
+    let int = |at: usize| i32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
+    let (n_mmaps, n_mmaps_max, max_n_mmaps, no_dyn) =
+        (int(l.par_ints), int(l.par_ints + 4), int(l.par_ints + 8), int(l.par_ints + 12));
+    let m = (l.par_ints + 16).next_multiple_of(8);
+    let p = MallocParams {
+        addr,
+        trim_threshold: word(b, 0),
+        top_pad: word(b, 8),
+        mmap_threshold: word(b, 16),
+        arena_test: word(b, 24),
+        arena_max: word(b, 32),
+        thp_pagesize: if l.par_ints >= 60 { word(b, l.par_ints - 20) } else { 0 },
+        mapped: n_mmaps.max(0) as u32,
+        mapped_limit: n_mmaps_max.max(0) as u32,
+        mapped_peak: max_n_mmaps.max(0) as u32,
+        dynamic_threshold: no_dyn == 0,
+        mapped_bytes: word(b, m),
+        mapped_bytes_peak: word(b, m + 8),
+        sbrk_base: word(b, m + 16),
+        tcache_bins: word(b, m + 24),
+        tcache_max_bytes: word(b, m + 32),
+        tcache_count: word(b, m + 40),
+    };
+    let plausible = n_mmaps >= 0
+        && n_mmaps_max >= 0
+        && max_n_mmaps >= n_mmaps
+        && (no_dyn == 0 || no_dyn == 1)
+        && p.mmap_threshold <= HEAP_MAX / 2
+        && p.mapped_bytes <= p.mapped_bytes_peak
+        && p.mapped_bytes.is_multiple_of(4096)
+        && p.mapped_bytes_peak.is_multiple_of(4096)
+        && (1..=l.tcache_bins as u64).contains(&p.tcache_bins)
+        && p.tcache_count <= u64::from(u16::MAX)
+        && p.arena_test >= 1
+        && (p.thp_pagesize == 0 || p.thp_pagesize.is_power_of_two());
+    plausible.then_some(p)
+}
+
+/// malloc's parameters, `mp_`, found by their shape in `data`, since the
+/// variable is not exported: fields that agree with each other (see
+/// [`parse_par`]) and a `sbrk_base` where the main arena's memory starts,
+/// a plausible first chunk, or nothing while the main arena has no memory.
+/// Of several candidates, the nearest to the main arena's state.
+fn find_par(
+    mem: &dyn MemoryReader,
+    w: &mut Window,
+    data: &[(u64, u64)],
+    l: &Layout,
+    main: &State,
+) -> Option<MallocParams> {
+    let mut best: Option<MallocParams> = None;
+    for &(start, end) in data {
+        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
+        for at in (0..=b.len().saturating_sub(l.par_size)).step_by(8) {
+            let Some(p) = parse_par(&b[at..at + l.par_size], l, start + at as u64) else { continue };
+            let base = match p.sbrk_base {
+                0 => main.unused(),
+                b => !main.unused() && first_chunk(w, b.next_multiple_of(16)),
+            };
+            if base && best.is_none_or(|b| p.addr.abs_diff(main.addr) < b.addr.abs_diff(main.addr)) {
+                best = Some(p);
+            }
+        }
+    }
+    best
+}
+
+/// How well the records of a program linked statically fit layout `l`
+/// (its arenas were found with it): 2 for finding malloc's parameters, 1
+/// more when the main arena's first chunk is a thread's cache structure of
+/// the layout's size (malloc makes the cache of the thread that calls it
+/// first before anything else), or of no layout's size.
+fn fit(w: &mut Window, l: &Layout, arenas: &Arenas) -> u32 {
+    let mut fit = 0;
+    if arenas.par.is_some() {
+        fit += 2;
+    }
+    let first = arenas.par.filter(|p| p.sbrk_base != 0).map(|p| p.sbrk_base.next_multiple_of(16));
+    match first.and_then(|c| w.u64(c + 8)).map(|f| f & !SIZE_BITS) {
+        Some(size) if struct_sized(size, l) => fit += 1,
+        Some(size) if STATIC_LAYOUTS.iter().any(|o| struct_sized(size, o)) => {}
+        _ => fit += 1,
+    }
+    fit
+}
+
+/// The best fit: malloc's parameters and a cache of the layout's size.
+const FIT_ALL: u32 = 3;
+
+/// Finds glibc's arenas in the program's memory, walks them, and classifies
+/// every chunk. `force` walks even arenas whose lock is held (they are then
+/// left out and reported); otherwise such an arena makes the walk return
+/// `Busy`. For a program linked statically, each layout the walker knows is
+/// tried, and the one its records fit best is walked.
+pub fn walk(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    glibc: &Glibc,
+    force: bool,
+) -> Result<Result<HeapWalk, Busy>> {
+    let data = writable_data(maps, &glibc.file);
     let mut w = Window::new(mem);
+    let mut chosen: Option<(u32, Layout, Arenas)> = None;
+    let mut first_error = None;
+    for l in &glibc.layouts {
+        match find_arenas(mem, &mut w, maps, &data, l, force) {
+            Ok(Err(busy)) => return Ok(Err(busy)),
+            Ok(Ok(arenas)) => {
+                let fit = if glibc.is_static() { fit(&mut w, l, &arenas) } else { FIT_ALL };
+                if chosen.as_ref().is_none_or(|c| fit > c.0) {
+                    chosen = Some((fit, *l, arenas));
+                }
+                if fit == FIT_ALL {
+                    break;
+                }
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    let Some((_, l, arenas)) = chosen else {
+        return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
+    };
+    Ok(Ok(walk_arenas(mem, &mut w, maps, &data, threads, l, arenas, glibc.is_static())))
+}
+
+/// A main arena whose memory is not contiguous, whose segments are looked
+/// for among the anonymous areas.
+struct Scattered {
+    /// Its index in the walk's arenas.
+    arena: usize,
+    /// Where its first segment starts (`sbrk_base`, aligned), when known.
+    first: Option<u64>,
+    top: u64,
+    /// Chunks its bins link to first and last: each lies in a segment.
+    binned: Vec<u64>,
+}
+
+/// Walks the chunks of every arena found and classifies them; then the
+/// blocks mapped on their own.
+#[allow(clippy::too_many_arguments)]
+fn walk_arenas(
+    mem: &dyn MemoryReader,
+    w: &mut Window,
+    maps: &[Vma],
+    data: &[(u64, u64)],
+    threads: &[StoppedThread],
+    mut l: Layout,
+    arenas: Arenas,
+    is_static: bool,
+) -> HeapWalk {
+    let mut out = HeapWalk::default();
+    let Arenas { heaps, states, par } = arenas;
+    let heap_vma = maps.iter().find(|v| v.name.as_deref() == Some("[heap]"));
+    let sbrk_base = par.map(|p| p.sbrk_base).filter(|&b| b != 0);
+    let mut raws: Vec<Raw> = Vec::new();
+    let mut scattered: Option<Scattered> = None;
     for s in &states {
-        let main = !heaps.contains_key(&(s.addr & !(HEAP_MAX - 1)));
+        let main = is_main(s.addr, &heaps, data);
         let mut arena = WalkedArena { state: s.addr, main, heaps: Vec::new(), threads: Vec::new() };
         if s.mutex != 0 {
             out.skipped.push(format!("arena at {:#x}: a thread held its lock at every try; not walked", s.addr));
             out.arenas.push(arena);
             continue;
         }
-        if main {
-            if s.flags & NONCONTIGUOUS != 0 {
-                out.skipped.push("main arena: its memory is not contiguous (brk failed); not walked".into());
-            } else if let Some(v) = heap_vma {
-                let top_end = s.top + (w.u64(s.top + 8).unwrap_or(0) & !SIZE_BITS);
-                match walk_chunks(&mut w, v.start, top_end, Some(s.top)) {
-                    Ok(chunks) if s.top < v.end => {
-                        raws.extend(chunks);
-                        out.regions.push((v.start, v.end));
-                        arena.heaps.push((v.start, v.end));
+        if main && s.unused() {
+            out.arenas.push(arena);
+            continue;
+        }
+        if main && !s.contiguous() {
+            // Its segments are found with the blocks mapped on their own,
+            // below.
+            let binned = s
+                .bins
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(fd, _))| fd != s.bin_self(i))
+                .flat_map(|(_, &(fd, bk))| [fd, bk]);
+            scattered = Some(Scattered {
+                arena: out.arenas.len(),
+                first: sbrk_base.map(|b| b.next_multiple_of(16)),
+                top: s.top,
+                binned: binned.collect(),
+            });
+        } else if main {
+            match heap_vma.filter(|v| (v.start..v.end).contains(&s.top)) {
+                Some(v) => {
+                    let top_end = s.top + (w.u64(s.top + 8).unwrap_or(0) & !SIZE_BITS);
+                    // The first chunk: where `sbrk_base` says, after the
+                    // thread-local storage a static program keeps at the
+                    // start of its brk heap; without `mp_`, at the heap's
+                    // start, or, in a static program, where a walk from it
+                    // reaches the top chunk.
+                    let start = match sbrk_base.filter(|b| (v.start..v.end).contains(b)) {
+                        Some(b) => Some(b.next_multiple_of(16)),
+                        None if !is_static => Some(v.start),
+                        None => (v.start..v.start.saturating_add(64 << 10).min(s.top))
+                            .step_by(16)
+                            .find(|&p| walk_chunks(w, p, top_end, Some(s.top)).is_ok()),
+                    };
+                    match start.map(|start| (start, walk_chunks(w, start, top_end, Some(s.top)))) {
+                        Some((start, Ok(chunks))) => {
+                            raws.extend(chunks);
+                            out.regions.push((start, v.end));
+                            arena.heaps.push((start, v.end));
+                        }
+                        Some((_, Err(why))) => out.skipped.push(format!("main arena: {why}")),
+                        None => out.skipped.push("main arena: its first chunk was not found".into()),
                     }
-                    Ok(_) => out.skipped.push(format!("main arena: its top chunk {:#x} is outside [heap]", s.top)),
-                    Err(why) => out.skipped.push(format!("main arena: {why}")),
                 }
+                None => out.skipped.push(format!("main arena: its top chunk {:#x} is outside [heap]", s.top)),
             }
         } else {
             // From the heap holding the top chunk back to the arena's first.
@@ -619,7 +1063,7 @@ pub fn walk(
                 } else {
                     h + l.heap_info
                 };
-                match walk_chunks(&mut w, start, h + size, top) {
+                match walk_chunks(w, start, h + size, top) {
                     Ok(chunks) => {
                         raws.extend(chunks);
                         out.regions.push((h, h + HEAP_MAX));
@@ -632,15 +1076,105 @@ pub fn walk(
                 }
                 (h, top) = (prev, None);
             }
+            if arena.heaps.is_empty() && !out.skipped.iter().any(|m| m.starts_with("heap at")) {
+                out.skipped.push(format!("arena at {:#x}: the heap holding its top chunk was not found", s.addr));
+            }
         }
         out.arenas.push(arena);
     }
+    // Anonymous areas outside the arenas walked so far: blocks too large
+    // for an arena, each in a mapping of its own, which the kernel merges
+    // with its neighbours into one area when they touch, and the segments
+    // of a main arena whose memory is not contiguous. Each area is walked
+    // block after block from its start; where nothing follows, the next is
+    // looked for at the following pages, for a while.
+    let in_regions = |v: &Vma, regions: &[(u64, u64)]| regions.iter().any(|&(s, e)| v.start < e && v.end > s);
+    let areas: Vec<(u64, u64)> = maps
+        .iter()
+        .filter(|v| {
+            v.inode == 0
+                && v.perms.write
+                && !v.perms.shared
+                && (v.name.is_none() || scattered.is_some() && v.name.as_deref() == Some("[heap]"))
+                && !in_regions(v, &out.regions)
+        })
+        .map(|v| (v.start, v.end))
+        .collect();
+    let mut segments: Vec<(u64, u64, Vec<Raw>)> = Vec::new();
+    if let Some(sc) = &scattered
+        && let Some(f) = sc.first
+        && let Some(&(_, end)) = areas.iter().find(|&&(s, e)| (s..e).contains(&f))
+        && let Ok((chunks, seg_end)) = walk_segment(w, f, end, sc.top)
+    {
+        segments.push((f, seg_end, chunks));
+    }
+    let mut budget = MAPPED_SCAN_PAGES;
+    for &(start, end) in &areas {
+        let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
+        while pos < end && search > 0 && budget > 0 {
+            if let Some(&(_, seg_end, _)) = segments.iter().find(|(s, e, _)| (*s..*e).contains(&pos)) {
+                (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
+                continue;
+            }
+            if let Some((chunk, usable, block_end)) = mapped_block(w, pos, end) {
+                out.chunks.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
+                out.regions.push((pos, block_end));
+                (pos, search) = (block_end, MAPPED_RESYNC_PAGES);
+                continue;
+            }
+            if let Some(sc) = &scattered
+                && let Ok((chunks, seg_end)) = walk_segment(w, pos, end, sc.top)
+            {
+                segments.push((pos, seg_end, chunks));
+                (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
+                continue;
+            }
+            pos = (pos & !(PAGE - 1)) + PAGE;
+            search -= 1;
+            budget -= 1;
+        }
+    }
+    if let Some(sc) = scattered {
+        // The segments holding the top chunk and the chunks of the bins,
+        // when the scan above did not reach them: each is looked for from
+        // below that chunk, down to where its area starts.
+        for seed in std::iter::once(sc.top).chain(sc.binned.iter().copied()) {
+            if segments.iter().any(|(s, e, _)| (*s..*e).contains(&seed)) {
+                continue;
+            }
+            let Some(&(start, end)) = areas.iter().find(|&&(s, e)| (s..e).contains(&seed)) else { continue };
+            if let Some(found) = segment_below(w, start, end, seed, sc.top) {
+                segments.retain(|(s, e, _)| *e <= found.0 || *s >= found.1);
+                segments.push(found);
+            }
+        }
+        segments.sort_unstable_by_key(|s| s.0);
+        let arena = &mut out.arenas[sc.arena];
+        for (start, end, chunks) in segments {
+            raws.extend(chunks);
+            out.regions.push((start, end));
+            arena.heaps.push((start, end));
+        }
+        if !arena.heaps.iter().any(|&(s, e)| (s..e).contains(&sc.top)) {
+            out.skipped.push(format!(
+                "main arena: its memory is not contiguous (brk could not grow), and the part holding its top chunk \
+                 {:#x} was not found",
+                sc.top
+            ));
+        }
+        let lost = sc.binned.iter().filter(|&&c| !arena.heaps.iter().any(|&(s, e)| (s..e).contains(&c))).count();
+        if lost > 0 {
+            out.skipped.push(format!(
+                "main arena: its memory is not contiguous, and {lost} free chunks its bins link to lie in parts not found"
+            ));
+        }
+    }
     let by_addr: HashMap<u64, Raw> = raws.iter().map(|r| (r.addr, *r)).collect();
     // Threads' cache structures, and the key that marks cached chunks.
-    let mut structs: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
-    for r in raws.iter().filter(|r| r.in_use && r.size == l.tcache_struct_chunk) {
-        if let Some((heads, k)) = tcache_heads(&mut w, r.addr + CHUNK_HDR, &by_addr, l)
+    for r in raws.iter().filter(|r| r.in_use && struct_sized(r.size, &l)) {
+        if let Some((heads, k)) = tcache_heads(w, r.addr + CHUNK_HDR, &by_addr, &l)
             && !heads.is_empty()
         {
             structs.insert(r.addr + CHUNK_HDR, heads);
@@ -650,18 +1184,27 @@ pub fn walk(
         }
     }
     let key = keys.into_iter().max_by_key(|&(_, n)| n).map(|(k, _)| k);
+    if is_static && l.versions == GLIBC_2_30.versions {
+        // glibc 2.30 to 2.34 do not all mask their links or use a random
+        // key, and a static program does not say which it is: its caches
+        // do.
+        l.key_is_struct = key.is_some_and(|k| structs.contains_key(&k));
+        if let Some(masked) = masked_links(&structs, &by_addr) {
+            l.safe_linking = masked;
+        }
+    }
     // Which thread owns which structure, and uses which arena.
     let mut owner: HashMap<u64, u32> = HashMap::new();
     let candidates: HashSet<u64> =
-        raws.iter().filter(|r| r.in_use && r.size == l.tcache_struct_chunk).map(|r| r.addr + CHUNK_HDR).collect();
+        raws.iter().filter(|r| r.in_use && struct_sized(r.size, &l)).map(|r| r.addr + CHUNK_HDR).collect();
     let known: HashSet<u64> = structs.keys().copied().collect();
-    if let Some((_, held)) = tls_offset(mem, threads, &known) {
+    if let Some((_, held)) = tls_offset(mem, maps, threads, &known) {
         for (tid, block) in held.into_iter().filter(|(_, b)| candidates.contains(b)) {
             owner.insert(block, tid);
         }
     }
     let state_addrs: HashSet<u64> = states.iter().map(|s| s.addr).collect();
-    if let Some((_, held)) = tls_offset(mem, threads, &state_addrs) {
+    if let Some((_, held)) = tls_offset(mem, maps, threads, &state_addrs) {
         for (tid, state) in held {
             if let Some(a) = out.arenas.iter_mut().find(|a| a.state == state) {
                 a.threads.push(tid);
@@ -675,7 +1218,7 @@ pub fn walk(
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
     for (block, heads) in &structs {
         let tid = owner.get(block).copied().unwrap_or(0);
-        for &head in heads {
+        for &(_, head) in heads {
             let mut e = head;
             while let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use) {
                 if cached_by.insert(c.addr, tid).is_some() {
@@ -720,38 +1263,48 @@ pub fn walk(
         };
         out.chunks.push(Chunk { addr: r.addr, size: r.size, state });
     }
-    // Blocks too large for an arena, each in a mapping of its own, which
-    // the kernel merges with its neighbours into one area when they touch:
-    // each anonymous area outside the arenas is walked block after block
-    // from its start. Where a block does not follow, the next is looked for
-    // at the following pages, for a while.
-    let in_regions = |v: &Vma| out.regions.iter().any(|&(s, e)| v.start < e && v.end > s);
-    let areas: Vec<(u64, u64)> = maps
-        .iter()
-        .filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write && !v.perms.shared && !in_regions(v))
-        .map(|v| (v.start, v.end))
-        .collect();
-    let mut budget = MAPPED_SCAN_PAGES;
-    for (start, end) in areas {
-        let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
-        while pos < end && search > 0 && budget > 0 {
-            match mapped_block(&mut w, pos, end) {
-                Some((chunk, usable, block_end)) => {
-                    out.chunks.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
-                    out.regions.push((pos, block_end));
-                    (pos, search) = (block_end, MAPPED_RESYNC_PAGES);
-                }
-                None => {
-                    pos += PAGE;
-                    search -= 1;
-                    budget -= 1;
-                }
-            }
-        }
-    }
     out.chunks.sort_unstable_by_key(|c| c.addr);
     out.regions.sort_unstable();
-    Ok(Ok(out))
+    out
+}
+
+/// Whether the caches' links are masked (safe-linking), as their chains
+/// say: each list's first chunk links to a cached chunk, or ends the list,
+/// either way or the other. `None` when no chain tells.
+fn masked_links(structs: &HashMap<u64, Vec<(usize, u64)>>, by_addr: &HashMap<u64, Raw>) -> Option<bool> {
+    let (mut masked, mut plain) = (0u32, 0u32);
+    let cached = |e: u64| by_addr.get(&e.wrapping_sub(CHUNK_HDR)).is_some_and(|c| c.in_use);
+    for &(_, e) in structs.values().flatten() {
+        let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)) else { continue };
+        let link = c.words[0];
+        masked += (link == e >> 12 || cached((e >> 12) ^ link)) as u32;
+        plain += (link == 0 || cached(link)) as u32;
+    }
+    (masked != plain).then_some(masked > plain)
+}
+
+/// The segment of a scattered main arena that holds `seed` (a chunk), in
+/// the area `[start, end)`: segments start at page boundaries, so the
+/// lowest page at or below `seed` from which a walk passes `seed` and ends
+/// at the top chunk or at a segment's fenceposts. A walk from a later page
+/// that happens to start a chunk succeeds too, which is why the lowest is
+/// taken.
+fn segment_below(w: &mut Window, start: u64, end: u64, seed: u64, top: u64) -> Option<(u64, u64, Vec<Raw>)> {
+    let mut found = None;
+    let mut pos = seed & !(PAGE - 1);
+    let lowest = start.max(seed.saturating_sub(HEAP_MAX));
+    while pos >= lowest {
+        if let Ok((chunks, seg_end)) = walk_segment(w, pos, end, top)
+            && seed < seg_end
+        {
+            found = Some((pos, seg_end, chunks));
+        }
+        if pos < PAGE {
+            break;
+        }
+        pos -= PAGE;
+    }
+    found
 }
 
 /// Pages looked at for blocks mapped on their own in one walk, and after
@@ -815,46 +1368,6 @@ fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<(u64, u64, u64)> {
     Some(plain)
 }
 
-/// The C library's writable data: its read-write file mapping and the
-/// anonymous mapping right after it (its zero-initialized data).
-fn libc_data(maps: &[Vma]) -> Vec<(u64, u64)> {
-    let is_libc = |v: &Vma| {
-        v.name
-            .as_deref()
-            .and_then(|n| n.rsplit('/').next())
-            .is_some_and(|f| f.starts_with("libc.so") || f.starts_with("libc-"))
-    };
-    let mut out = Vec::new();
-    for (i, v) in maps.iter().enumerate() {
-        if is_libc(v) && v.perms.write {
-            out.push((v.start, v.end));
-            if let Some(n) = maps.get(i + 1).filter(|n| n.start == v.end && n.inode == 0 && n.name.is_none()) {
-                out.push((n.start, n.end));
-            }
-        }
-    }
-    out
-}
-
-/// The main arena's state, found by its shape in the C library's data: its
-/// `next` points to itself (there is no other arena), and its bins and top
-/// chunk point into the brk heap or to themselves (see `State::check`).
-fn find_main_arena(mem: &dyn MemoryReader, libc: &[(u64, u64)], heaps: &[(u64, u64)], l: &Layout) -> Option<u64> {
-    for &(start, end) in libc {
-        let b = read_bytes(mem, start, (end - start) as usize)?;
-        for at in (0..b.len().saturating_sub(l.state_size as usize)).step_by(8) {
-            let addr = start + at as u64;
-            if word(&b, at + l.state_next) != addr {
-                continue;
-            }
-            if State::read(mem, addr, l).is_some_and(|s| s.check(heaps).is_ok()) {
-                return Some(addr);
-            }
-        }
-    }
-    None
-}
-
 /// The glibc version of a C library file, from the banner it carries
 /// ("... release version 2.43.").
 pub fn glibc_version(file: &[u8]) -> Option<String> {
@@ -865,24 +1378,73 @@ pub fn glibc_version(file: &[u8]) -> Option<String> {
     Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
 }
 
-/// The layout of `pid`'s malloc, if its heap can be walked: its C library
-/// is a glibc this walker knows. Reads the library through the process's
-/// root directory, so that a program in a container is checked against its
-/// own.
-pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Layout> {
-    let libc = maps
+/// Whether a file name is glibc's C library.
+fn is_libc(name: &str) -> bool {
+    name.rsplit('/').next().is_some_and(|f| f.starts_with("libc.so") || f.starts_with("libc-"))
+}
+
+/// A message of glibc's malloc, there since glibc 2.29, which every program
+/// that links glibc's malloc statically carries.
+const MALLOC_MESSAGE: &[u8] = b"malloc(): corrupted top size";
+
+/// Whether `reader` holds `needle`, read in pieces.
+fn holds(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut kept = 0;
+    loop {
+        let n = reader.read(&mut buf[kept..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let len = kept + n;
+        if buf[..len].windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        // Keep the end, where the needle may begin.
+        kept = (needle.len() - 1).min(len);
+        buf.copy_within(len - kept..len, 0);
+    }
+}
+
+/// How `pid`'s malloc can be walked: its C library is a glibc this walker
+/// knows, or it is linked statically with glibc's malloc. The C library is
+/// read through the process's root directory, so that a program in a
+/// container is checked against its own.
+pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
+    if let Some(libc) = maps.iter().filter_map(|v| v.name.as_deref()).find(|n| is_libc(n)) {
+        let file = std::fs::read(format!("/proc/{pid}/root{libc}")).with_context(|| format!("reading {libc}"))?;
+        return match glibc_version(&file) {
+            Some(v) => match layout_for(&v) {
+                Some(layout) => Ok(Glibc { file: libc.to_string(), version: Some(v), layouts: vec![layout] }),
+                None => {
+                    bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}")
+                }
+            },
+            None => bail!("{libc} does not say which glibc it is"),
+        };
+    }
+    // No shared C library: a program linked statically carries glibc's
+    // malloc itself (a dynamic loader mapped means another C library).
+    use std::os::unix::fs::MetadataExt;
+    let loader = maps
         .iter()
         .filter_map(|v| v.name.as_deref())
-        .find(|n| n.rsplit('/').next().is_some_and(|f| f.starts_with("libc.so") || f.starts_with("libc-")))
-        .context("the program has no shared C library (statically linked?); the heap walker reads glibc's")?;
-    let file = std::fs::read(format!("/proc/{pid}/root{libc}")).with_context(|| format!("reading {libc}"))?;
-    match glibc_version(&file) {
-        Some(v) => match layout_for(&v) {
-            Some(layout) => Ok(layout),
-            None => bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}"),
-        },
-        None => bail!("{libc} does not say which glibc it is"),
+        .any(|n| n.rsplit('/').next().is_some_and(|f| f.starts_with("ld-")));
+    if loader {
+        bail!("the program does not use glibc's C library; the heap walker reads glibc's malloc");
     }
+    let exe = format!("/proc/{pid}/exe");
+    let inode = std::fs::metadata(&exe).with_context(|| format!("reading {exe}"))?.ino();
+    let name = maps
+        .iter()
+        .find(|v| v.inode == inode && v.name.is_some())
+        .and_then(|v| v.name.as_deref())
+        .context("the program's own file is not in its memory map")?;
+    let file = std::fs::File::open(&exe).with_context(|| format!("reading {exe}"))?;
+    if !holds(file, MALLOC_MESSAGE).with_context(|| format!("reading {exe}"))? {
+        bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
+    }
+    Ok(Glibc::statically_linked(name))
 }
 
 #[cfg(test)]
@@ -1022,7 +1584,8 @@ mod tests {
         // The header memalign's first chunk left at the mapping's start.
         mem.put_u64(m + 0x20008, 0xfff0 | IS_MMAPPED);
 
-        let walk = walk(&mem, &maps, &threads, l, false).unwrap().unwrap();
+        let glibc = Glibc::with_layout("libc.so.6", *l);
+        let walk = walk(&mem, &maps, &threads, &glibc, false).unwrap().unwrap();
         let mapped: Vec<(u64, u64)> =
             walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).map(|c| (c.block(), c.usable())).collect();
         assert_eq!(mapped, vec![(m + 16, 0x10000 - 16), (m + 0x10010, 0xfff0 - 8), (aligned + 16, 0xf000 - 8)]);
@@ -1048,8 +1611,8 @@ mod tests {
 
         // A thread stopped while holding the arena's lock: try again.
         mem.put(h + l.heap_info, &1u32.to_le_bytes());
-        assert!(matches!(super::walk(&mem, &maps, &threads, l, false).unwrap(), Err(Busy::Arena(_))));
-        let forced = super::walk(&mem, &maps, &threads, l, true).unwrap().unwrap();
+        assert!(matches!(super::walk(&mem, &maps, &threads, &glibc, false).unwrap(), Err(Busy::Arena(_))));
+        let forced = super::walk(&mem, &maps, &threads, &glibc, true).unwrap().unwrap();
         assert!(forced.chunks.iter().all(|c| c.state == ChunkState::Mapped) && forced.skipped.len() == 1);
     }
 
@@ -1069,6 +1632,144 @@ mod tests {
         assert_eq!(layout_for("2.43"), Some(GLIBC_2_43));
         assert_eq!(layout_for("2.29"), None);
         assert_eq!(layout_for("2.44"), None, "not known yet");
+    }
+
+    /// A file mapping (glibc's data, or a static program's).
+    fn file(start: u64, end: u64, name: &str) -> Vma {
+        let perms = mv_core::vma::Perms::parse("rw-p").unwrap();
+        Vma {
+            start,
+            end,
+            perms,
+            offset: 0,
+            dev: (8, 1),
+            inode: 42,
+            name: Some(name.into()),
+            kind: mv_core::vma::classify(perms, 42, Some(name)),
+        }
+    }
+
+    fn named(mut v: Vma, name: &str) -> Vma {
+        v.name = Some(name.into());
+        v
+    }
+
+    /// A chunk header of the main arena: no flag but the previous chunk's.
+    fn main_header(mem: &Fake, at: u64, size: u64, prev_in_use: bool) {
+        mem.put_u64(at + 8, size | prev_in_use as u64);
+    }
+
+    /// `mp_` with glibc's defaults and `sbrk_base`, in layout `l`.
+    fn par(mem: &Fake, l: &Layout, at: u64, sbrk_base: u64) {
+        for (off, v) in [(0, 0x20000u64), (8, 0x20000), (16, 0x20000), (24, 8)] {
+            mem.put_u64(at + off, v);
+        }
+        mem.put(at + l.par_ints as u64 + 4, &65536i32.to_le_bytes());
+        let m = (l.par_ints as u64 + 16).next_multiple_of(8);
+        for (off, v) in [(16, sbrk_base), (24, 64), (32, 1032), (40, 7)] {
+            mem.put_u64(at + m + off, v);
+        }
+    }
+
+    #[test]
+    fn a_main_arena_that_is_not_contiguous_is_walked_through_its_parts() {
+        let l = GLIBC_2_43;
+        let mem = Fake::default();
+        // glibc's data: the main arena's state, and mp_ saying where the
+        // brk heap starts.
+        let data = 0x7f10_0000_0000u64;
+        mem.0.borrow_mut().insert(data, vec![0; 0x2000]);
+        let st = data + 0x100;
+        // The brk heap: a block, a free chunk in the unsorted bin, then the
+        // two fenceposts glibc left when brk could not grow.
+        let h = 0x5600_0000_0000u64;
+        mem.0.borrow_mut().insert(h, vec![0; 0x1000]);
+        main_header(&mem, h, 0x40, true);
+        main_header(&mem, h + 0x40, 0xfa0, true);
+        mem.put_u64(h + 0x40 + 16, st + l.state_bins as u64 - 16);
+        mem.put_u64(h + 0x40 + 24, st + l.state_bins as u64 - 16);
+        main_header(&mem, h + 0xfe0, CHUNK_HDR, false);
+        main_header(&mem, h + 0xff0, CHUNK_HDR, true);
+        // A mapping glibc took instead: a block, then the top chunk.
+        let m = 0x7e00_0010_0000u64;
+        mem.0.borrow_mut().insert(m, vec![0; 0x10_0000]);
+        main_header(&mem, m, 0x40, true);
+        main_header(&mem, m + 0x40, 0x10_0000 - 0x40, true);
+        state(&mem, &l, st, m + 0x40, st);
+        mem.put(st + 4, &NONCONTIGUOUS.to_le_bytes());
+        mem.put_u64(st + l.state_bins as u64, h + 0x40);
+        mem.put_u64(st + l.state_bins as u64 + 8, h + 0x40);
+        par(&mem, &l, data + 0x1000, h);
+        let maps = vec![
+            named(anon(h, h + 0x1000, "rw-p"), "[heap]"),
+            anon(m, m + 0x10_0000, "rw-p"),
+            file(data, data + 0x2000, "libc.so.6"),
+        ];
+        let walk = walk(&mem, &maps, &[], &Glibc::with_layout("libc.so.6", l), false).unwrap().unwrap();
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+        assert_eq!(walk.arenas[0].heaps, vec![(h, h + 0x1000), (m, m + 0x10_0000)]);
+        let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();
+        assert_eq!(
+            states,
+            vec![
+                (h, ChunkState::InUse),
+                (h + 0x40, ChunkState::Binned),
+                (m, ChunkState::InUse),
+                (m + 0x40, ChunkState::Top)
+            ]
+        );
+    }
+
+    /// A program linked statically with glibc 2.35 to 2.41: its arena has
+    /// 2.42's shape too, but its first chunk, the main thread's cache
+    /// structure, has 2.35's size, and the walk takes 2.35's layout. The
+    /// brk heap starts with the thread-local storage, before `sbrk_base`.
+    #[test]
+    fn a_static_program_gets_the_layout_its_records_fit() {
+        let l = GLIBC_2_35;
+        let mem = Fake::default();
+        let data = 0x4b_0000u64;
+        mem.0.borrow_mut().insert(data, vec![0; 0x2000]);
+        let st = data + 0x7c0;
+        let h = 0xd9_e000u64;
+        mem.0.borrow_mut().insert(h, vec![0; 0x2000]);
+        let tc = h + 0xd80;
+        let block = tc + l.tcache_struct_chunk;
+        let top = block + 0x40;
+        main_header(&mem, tc, l.tcache_struct_chunk, true);
+        main_header(&mem, block, 0x40, true);
+        main_header(&mem, top, h + 0x2000 - top, true);
+        // The block is cached: bin 2 of the main thread's cache.
+        mem.put_u64(tc + 16 + l.tcache_entries as u64 + 16, block + 16);
+        mem.put_u64(block + 16, (block + 16) >> 12);
+        mem.put_u64(block + 24, 0x1234_5678_9abc_def0);
+        state(&mem, &l, st, top, st);
+        par(&mem, &l, data + 0x720, tc);
+        // The main thread holds its cache in its thread-local storage.
+        let tp = h + 0xd00;
+        mem.put_u64(tp - 0x40, tc + 16);
+        let threads = [StoppedThread { tid: 7, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
+        let maps = vec![file(data, data + 0x2000, "/prog"), named(anon(h, h + 0x2000, "rw-p"), "[heap]")];
+        let walk = walk(&mem, &maps, &threads, &Glibc::statically_linked("/prog"), false).unwrap().unwrap();
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+        assert_eq!(walk.arenas[0].heaps, vec![(tc, h + 0x2000)]);
+        let states: Vec<ChunkState> = walk.chunks.iter().map(|c| c.state).collect();
+        assert_eq!(states, vec![ChunkState::TcacheStruct { tid: 7 }, ChunkState::Tcache { tid: 7 }, ChunkState::Top]);
+    }
+
+    /// `mp_` as a program linked statically with glibc 2.43 had it.
+    #[test]
+    fn malloc_parameters_are_read() {
+        let words: [u64; 18] =
+            [0x20000, 0x20000, 0x20000, 8, 0, 3, 0, 0, 0, 0x10000, 0, 0, 0, 0xd9ed80, 0x40, 0x411, 0x10, 0];
+        let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = parse_par(&b, &GLIBC_2_43, 0x4b0720).expect("plausible");
+        assert_eq!((p.mmap_threshold, p.trim_threshold, p.top_pad), (0x20000, 0x20000, 0x20000));
+        assert_eq!((p.mapped, p.mapped_limit, p.dynamic_threshold), (0, 65536, true));
+        assert_eq!((p.sbrk_base, p.tcache_bins, p.tcache_max_bytes, p.tcache_count), (0xd9ed80, 64, 0x411, 16));
+        // Read with 2.35's layout, the same bytes do not agree.
+        assert!(parse_par(&b[..136], &GLIBC_2_35, 0).is_none());
+        assert!(parse_par(&[0; 144], &GLIBC_2_43, 0).is_none(), "zeros are no mp_");
     }
 
     #[test]

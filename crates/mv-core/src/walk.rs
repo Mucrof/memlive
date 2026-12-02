@@ -107,12 +107,56 @@ pub struct HeapWalk {
 pub struct WalkedArena {
     /// Where its state (`struct malloc_state`) is in the program.
     pub state: u64,
-    /// The main arena, whose memory is the brk heap.
+    /// The main arena, whose memory is the brk heap (and, when brk could not
+    /// grow, mappings it took instead).
     pub main: bool,
     /// Its heaps, `[start, end)`.
     pub heaps: Vec<(u64, u64)>,
     /// Threads whose current arena it is, when known.
     pub threads: Vec<u32>,
+}
+
+/// glibc's malloc parameters and statistics, as its variable `mp_` holds
+/// them at a walk (`struct malloc_par`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MallocParams {
+    /// Where `mp_` is in the program.
+    pub addr: u64,
+    /// Requests of this size and more get a mapping of their own.
+    pub mmap_threshold: u64,
+    /// Whether glibc still moves the threshold: when a block mapped on its
+    /// own is freed, the threshold rises to its size (up to 32 MiB), and
+    /// the trim threshold to twice that. A program that sets either with
+    /// `mallopt` or a tunable stops it.
+    pub dynamic_threshold: bool,
+    /// When free leaves more than this at the top of the main arena, the
+    /// top is given back to the system; a thread arena's top only shrinks
+    /// when it is at least this large.
+    pub trim_threshold: u64,
+    /// Extra memory asked of the system whenever an arena grows.
+    pub top_pad: u64,
+    /// Blocks mapped on their own now, at most so far, and the limit.
+    pub mapped: u32,
+    pub mapped_peak: u32,
+    pub mapped_limit: u32,
+    /// Their bytes now and at most so far.
+    pub mapped_bytes: u64,
+    pub mapped_bytes_peak: u64,
+    /// How many arenas glibc makes before it checks the limit, and the
+    /// limit (0: eight per processor core).
+    pub arena_test: u64,
+    pub arena_max: u64,
+    /// Where the main arena's memory starts: the first address brk gave it
+    /// (or, when brk never could, the first mapping it took instead).
+    pub sbrk_base: u64,
+    /// The per-thread caches: how many sizes they keep, the largest
+    /// request they keep, and how many chunks of each size.
+    pub tcache_bins: u64,
+    pub tcache_max_bytes: u64,
+    pub tcache_count: u64,
+    /// The size transparent huge pages have when glibc is asked to use
+    /// them (0: it is not).
+    pub thp_pagesize: u64,
 }
 
 /// A short account of a walk, kept by the model for display.

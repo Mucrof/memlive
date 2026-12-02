@@ -85,6 +85,24 @@ fn main() {
         println!("cargo::rustc-env=MV_FORKS={}", out.display());
         println!("cargo::rustc-cfg=forks_program");
     }
+    // Heaps for the walker to read: linked dynamically, and statically where
+    // the system has glibc's static library.
+    for (name, flags) in [("heap_cases", &[][..]), ("heap_cases_static", &["-static"][..])] {
+        println!("cargo::rustc-check-cfg=cfg({name})");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(name.replace('_', "-"));
+        let status = Command::new("gcc")
+            .args(["-O2", "-pthread"])
+            .args(flags)
+            .arg("cpp/heap_cases.c")
+            .arg("-o")
+            .arg(&out)
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            println!("cargo::rustc-env=MV_{}={}", name.to_uppercase(), out.display());
+            println!("cargo::rustc-cfg={name}");
+        }
+    }
     // heap-workers on other allocators, where the system has them: jemalloc and
     // mimalloc as shared libraries, whose malloc takes over from the C
     // library's, and tcmalloc linked into the program, which then defines
