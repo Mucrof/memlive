@@ -109,6 +109,7 @@ record without the interface:
 mviewer record -o out.mvr --duration 10m -- cmd args
 mviewer record -p PID -o out.mvr --level snapshots --every 30s
 mviewer record -o out.mvr --level filtered --site make_buffer --thread TID --min-alloc 4K -- cmd
+mviewer record -o leak.mvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
 mviewer replay out.mvr [child.mvr ...]
 mviewer export out.mvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
@@ -118,7 +119,12 @@ clock, as they ran. The snapshots level keeps a model of the program every
 so often instead of every event, for programs watched for hours. The
 filtered level keeps only the heap blocks allocated through a function
 (`--site`), by a thread (`--thread`) or of a size (`--min-alloc`), with
-their frees and everything else the program did. A recording ends with a
+their frees and everything else the program did. The flight recorder
+(`--keep-last`) keeps only the latest minutes and writes a recording only
+when something worth keeping happens (`--save-on`): the resident memory,
+the heap or a site above a limit, a mark the program sets, `kill -USR1` to
+mviewer, the program's crash or end. It saves the minutes before and a few
+seconds after (`--after`), and goes on for the next time. A recording ends with a
 summary of its timeline and of what each part touched, so that a replay
 opens at once and the history of an address (`B`) reads only the parts
 that hold it. Recordings survive a crash up
