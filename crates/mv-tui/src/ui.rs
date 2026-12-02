@@ -2,7 +2,7 @@
 //! the grid's size and scroll position, through `App::prepare_grid`.
 
 use mv_core::cells::{CellSummary, summarize_row};
-use mv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
+use mv_core::heap::{Lifetimes, StackId, TCACHE_STRUCT, WALKED};
 use mv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
 use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::units::{addr_width, format_size, format_size_short};
@@ -20,8 +20,8 @@ use crate::app::{
 };
 use crate::flashes::{Change, Recent};
 use crate::heapview::{
-    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, short_name, site_name,
-    sites_lines,
+    BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, lifetime_range,
+    short_name, site_name, sites_lines, temporary_percent,
 };
 use crate::history::Mode;
 use crate::legend;
@@ -1766,8 +1766,45 @@ fn signed_size(v: i64) -> String {
 }
 
 /// Allocation sites by live bytes: every stack whose first frame outside the
-/// allocator is the same function, together.
+/// allocator is the same function, together. The histogram of `l` in one line,
+/// from its shortest lifetimes to its longest, with the median and the
+/// temporary allocations of `allocs`.
+fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
+    let Some(median) = l.median_bucket() else {
+        return Line::styled(" lifetimes: none of its blocks has been freed yet", dim());
+    };
+    let first = l.buckets.iter().position(|&b| b > 0).unwrap_or(0);
+    let last = l.buckets.iter().rposition(|&b| b > 0).unwrap_or(first);
+    let peak = l.buckets[first..=last].iter().copied().max().unwrap_or(1).max(1) as u64;
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let bars: String = l.buckets[first..=last]
+        .iter()
+        .map(|&b| if b == 0 { ' ' } else { BARS[((b as u64 * 8 - 1) / peak).min(7) as usize] })
+        .collect();
+    let temporary = temporary_percent(l, allocs).map(|p| format!(" · {p}% temporary")).unwrap_or_default();
+    if first == last {
+        return Line::from(vec![
+            Span::styled(" lifetimes ", dim()),
+            Span::raw(match l.count() {
+                1 => format!("its one freed block lived {}{temporary}", lifetime_range(first)),
+                n => format!("all {n} freed blocks lived {}{temporary}", lifetime_range(first)),
+            }),
+        ]);
+    }
+    Line::from(vec![
+        Span::styled(" lifetimes ", dim()),
+        Span::styled(lifetime_range(first), dim()),
+        Span::raw(" "),
+        Span::styled(bars, Style::new().fg(Color::Indexed(110))),
+        Span::raw(" "),
+        Span::styled(lifetime_range(last), dim()),
+        Span::raw(format!(" · median {} · {} freed{temporary}", lifetime_range(median), l.count())),
+    ])
+}
+
 fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
+    // The bottom line: the lifetimes of the selected site or path.
+    let [area, lifetimes_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
     let heap = app.view().heap();
@@ -1816,6 +1853,8 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Cell::from(r.allocs.to_string()),
                     Cell::from(r.frees.to_string()),
                     Cell::from(size(r.allocated_bytes)),
+                    Cell::from(temporary_percent(&r.lifetimes, r.allocs).map(|p| format!("{p}%")).unwrap_or_default()),
+                    Cell::from(r.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                     Cell::from(r.growth.map(signed_size).unwrap_or_default()),
                     Cell::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()),
                     Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])),
@@ -1838,6 +1877,10 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Cell::from(path.allocs.to_string()),
                     Cell::from(path.frees.to_string()),
                     Cell::from(size(path.allocated_bytes)),
+                    Cell::from(
+                        temporary_percent(&path.lifetimes, path.allocs).map(|p| format!("{p}%")).unwrap_or_default(),
+                    ),
+                    Cell::from(path.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                     Cell::from(path.growth.map(signed_size).unwrap_or_default()),
                     Cell::from(leaked_path(&path.stacks)),
                     Cell::from(Line::from(vec![
@@ -1859,6 +1902,8 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         "allocs",
         "frees",
         "total",
+        "temp",
+        "lifetime",
         "growth",
         "leaked",
         "site (first frame outside the allocator)",
@@ -1887,6 +1932,8 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Length(9),
+        Constraint::Length(5),
+        Constraint::Length(12),
         Constraint::Length(9),
         Constraint::Length(9),
         Constraint::Min(20),
@@ -1896,6 +1943,15 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         .block(table_block(title))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     f.render_stateful_widget(table, area, &mut state);
+    let selected = lines.get(app.sites_selected.min(lines.len().saturating_sub(1)));
+    let lifetimes = match selected {
+        Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),
+        Some(SitesLine::Path { path, .. }) => Some(lifetime_line(&path.lifetimes, path.allocs)),
+        None => None,
+    };
+    if let Some(line) = lifetimes {
+        f.render_widget(Paragraph::new(line), lifetimes_area);
+    }
 }
 
 /// Per arena: how much is live, free, resident, and how fragmented the

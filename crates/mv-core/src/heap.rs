@@ -195,6 +195,63 @@ pub struct ThreadHeap {
     pub frees_done: u64,
 }
 
+/// Buckets of block lifetimes: under 1 µs, then powers of two of
+/// nanoseconds from 2^10 (about 1 µs) on; the last holds everything from
+/// 2^40 ns (about 18 minutes) on.
+pub const LIFETIME_BUCKETS: usize = 32;
+
+/// How long the freed blocks of one stack lived, and how many of them were
+/// temporary: freed by their own thread before it allocated anything else,
+/// heaptrack's measure of needless churn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lifetimes {
+    pub buckets: [u32; LIFETIME_BUCKETS],
+    pub temporary: u64,
+}
+
+impl Lifetimes {
+    /// The bucket of a lifetime of `ns` nanoseconds.
+    pub fn bucket(ns: u64) -> usize {
+        if ns < 1 << 10 { 0 } else { (63 - ns.leading_zeros() as usize - 9).min(LIFETIME_BUCKETS - 1) }
+    }
+
+    /// The lifetimes bucket `i` holds, in nanoseconds: from, and up to
+    /// (excluded; None for the last, which has no end).
+    pub fn range(i: usize) -> (u64, Option<u64>) {
+        match i {
+            0 => (0, Some(1 << 10)),
+            i if i >= LIFETIME_BUCKETS - 1 => (1 << 40, None),
+            i => (1 << (9 + i), Some(1 << (10 + i))),
+        }
+    }
+
+    /// Blocks counted.
+    pub fn count(&self) -> u64 {
+        self.buckets.iter().map(|&b| b as u64).sum()
+    }
+
+    /// The bucket in which half of the blocks counted are reached.
+    pub fn median_bucket(&self) -> Option<usize> {
+        let half = self.count().div_ceil(2);
+        let mut seen = 0;
+        for (i, &b) in self.buckets.iter().enumerate() {
+            seen += b as u64;
+            if half > 0 && seen >= half {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Adds `other`'s blocks to these.
+    pub fn merge(&mut self, other: &Lifetimes) {
+        for (a, b) in self.buckets.iter_mut().zip(other.buckets) {
+            *a = a.saturating_add(b);
+        }
+        self.temporary += other.temporary;
+    }
+}
+
 /// A hash map with a fast hash, for the small integer keys of the tallies
 /// (call stacks, threads), which are looked up for every event.
 pub type FastMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
@@ -873,6 +930,12 @@ pub struct Heap {
     count: usize,
     stacks: FastMap<StackId, Stack>,
     sites: FastMap<StackId, Tally>,
+    /// How long the freed blocks of each stack lived.
+    lifetimes: FastMap<StackId, Lifetimes>,
+    /// The last block each thread allocated, until it is freed or the
+    /// thread allocates again: freed by that thread first, it was a
+    /// temporary allocation (see [`Lifetimes`]).
+    last_blocks: FastMap<u32, u64>,
     threads: FastMap<u32, ThreadHeap>,
     /// Memory mapped while allocations were traced: everything the allocator
     /// did there is known, so nothing in it is unknown.
@@ -952,6 +1015,10 @@ impl Heap {
 
     pub fn stacks(&self) -> &FastMap<StackId, Stack> {
         &self.stacks
+    }
+
+    pub fn lifetimes(&self) -> &FastMap<StackId, Lifetimes> {
+        &self.lifetimes
     }
 
     pub fn sites(&self) -> &FastMap<StackId, Tally> {
@@ -1388,6 +1455,7 @@ impl Heap {
         self.total.add(size);
         self.sites.entry(stack).or_default().add(size);
         self.threads.entry(tid).or_default().tally.add(size);
+        self.last_blocks.insert(tid, addr);
     }
 
     /// The usual allocation: a block within one page, where nothing lives.
@@ -1466,12 +1534,12 @@ impl Heap {
         }
         let mut unknown = false;
         match self.free_in_one_page(addr, ts) {
-            Some(al) => self.count_free(al, tid),
+            Some(al) => self.count_free(addr, al, tid, ts),
             None => match self.block(addr).map(|al| (al.born_ns, al.size)) {
                 Some((born, size)) if born <= ts => {
                     let al = self.remove_block(addr).expect("found above");
                     self.insert_free(addr, addr + size.max(1));
-                    self.count_free(al, tid);
+                    self.count_free(addr, al, tid, ts);
                 }
                 // This free belongs to an older block, which a newer one
                 // evicted, or an unmap took, before the free arrived: pair
@@ -1516,8 +1584,8 @@ impl Heap {
         Some(al)
     }
 
-    /// The tallies of a free by `tid` of the block `al`.
-    fn count_free(&mut self, al: Allocation, tid: u32) {
+    /// The tallies of a free by `tid` at `ts` of the block `al` at `addr`.
+    fn count_free(&mut self, addr: u64, al: Allocation, tid: u32, ts: u64) {
         self.total.remove(al.size);
         self.sites.entry(al.stack).or_default().remove(al.size);
         self.threads.entry(al.tid).or_default().tally.remove(al.size);
@@ -1525,6 +1593,19 @@ impl Heap {
             self.threads.entry(al.tid).or_default().freed_by_others += 1;
         }
         self.threads.entry(tid).or_default().frees_done += 1;
+        // Its thread's last allocation, freed by that thread before it
+        // allocated again.
+        let temporary = self.last_blocks.get(&tid) == Some(&addr);
+        if temporary {
+            self.last_blocks.remove(&tid);
+        }
+        // A block a heap walk found has no known allocation time.
+        if al.stack != WALKED {
+            let life = self.lifetimes.entry(al.stack).or_default();
+            let b = &mut life.buckets[Lifetimes::bucket(ts.saturating_sub(al.born_ns))];
+            *b = b.saturating_add(1);
+            life.temporary += temporary as u64;
+        }
     }
 
     /// Pairs a late free of `addr` at `ts` with the block it frees, if an
@@ -1722,6 +1803,58 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifetimes_are_counted_in_buckets_a_factor_of_two_wide() {
+        assert_eq!(Lifetimes::bucket(0), 0);
+        assert_eq!(Lifetimes::bucket(1023), 0);
+        assert_eq!(Lifetimes::bucket(1024), 1);
+        assert_eq!(Lifetimes::bucket(2047), 1);
+        assert_eq!(Lifetimes::bucket(2048), 2);
+        assert_eq!(Lifetimes::bucket((1 << 40) - 1), 30);
+        assert_eq!(Lifetimes::bucket(1 << 40), 31);
+        assert_eq!(Lifetimes::bucket(u64::MAX), 31);
+        for i in 0..LIFETIME_BUCKETS {
+            let (from, to) = Lifetimes::range(i);
+            assert_eq!(Lifetimes::bucket(from), i);
+            if let Some(to) = to {
+                assert_eq!(Lifetimes::bucket(to - 1), i);
+                assert_eq!(Lifetimes::bucket(to), i + 1);
+            }
+        }
+        let mut l = Lifetimes::default();
+        assert_eq!(l.median_bucket(), None);
+        l.buckets[3] = 2;
+        l.buckets[9] = 1;
+        assert_eq!(l.median_bucket(), Some(3), "two of three");
+        l.buckets[9] = 3;
+        assert_eq!(l.median_bucket(), Some(9), "half is three of five");
+    }
+
+    #[test]
+    fn freed_blocks_give_lifetimes_and_temporary_ones_are_counted() {
+        let mut h = Heap::default();
+        // Thread 1: a block freed before the thread allocated again.
+        h.alloc(0x1000, 16, 1, 7, 1_000);
+        h.free(0x1000, None, 1, 4_000);
+        // Then two blocks; the first is freed after the second was made.
+        h.alloc(0x1100, 16, 1, 7, 10_000);
+        h.alloc(0x1200, 16, 1, 8, 10_500);
+        h.free(0x1100, None, 1, 1_000_000);
+        // Thread 2 frees thread 1's latest block: not temporary.
+        h.free(0x1200, None, 2, 2_000_000);
+        let l = h.lifetimes()[&7];
+        assert_eq!(l.temporary, 1);
+        assert_eq!(l.count(), 2);
+        assert_eq!(l.buckets[Lifetimes::bucket(3_000)], 1);
+        assert_eq!(l.buckets[Lifetimes::bucket(990_000)], 1);
+        assert_eq!(h.lifetimes()[&8].temporary, 0);
+        assert_eq!(h.lifetimes()[&8].count(), 1);
+        // Blocks a heap walk found have no allocation time to measure from.
+        h.alloc(0x2000, 16, 1, WALKED, 3_000_000);
+        h.free(0x2000, None, 1, 4_000_000);
+        assert!(!h.lifetimes().contains_key(&WALKED));
+    }
 
     #[test]
     fn allocations_frees_and_tallies() {

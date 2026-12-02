@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use mv_core::Model;
 use mv_core::arena::ArenaId;
-use mv_core::heap::{Heap, StackId};
+use mv_core::heap::{Heap, Lifetimes, StackId};
 use mv_core::pages::PAGE_SIZE;
 
 /// What solo mode keeps: everything else is dimmed.
@@ -83,6 +83,37 @@ pub struct SiteRow {
     pub growth: Option<i64>,
     /// Stacks of this site, for the inspector.
     pub stacks: usize,
+    /// How long its freed blocks lived, and how many were temporary.
+    pub lifetimes: Lifetimes,
+}
+
+/// Temporary allocations in percent of `allocs`, if there were any.
+pub fn temporary_percent(lifetimes: &Lifetimes, allocs: u64) -> Option<u64> {
+    (allocs > 0).then(|| (lifetimes.temporary * 100).div_ceil(allocs).min(100))
+}
+
+/// A duration in nanoseconds, short: `850ns`, `1.0µs`, `524µs`, `8.4s`,
+/// `18min`.
+pub fn short_ns(ns: u64) -> String {
+    let f = ns as f64;
+    let (value, unit) = match ns {
+        0..1_000 => return format!("{ns}ns"),
+        1_000..1_000_000 => (f / 1e3, "µs"),
+        1_000_000..1_000_000_000 => (f / 1e6, "ms"),
+        1_000_000_000..60_000_000_000 => (f / 1e9, "s"),
+        _ => return format!("{:.0}min", f / 6e10),
+    };
+    if value < 10.0 { format!("{value:.1}{unit}") } else { format!("{value:.0}{unit}") }
+}
+
+/// The lifetimes a bucket of [`Lifetimes`] holds: `1.0µs–2.0µs`, `<1.0µs`
+/// or `≥18min`.
+pub fn lifetime_range(bucket: usize) -> String {
+    match Lifetimes::range(bucket) {
+        (0, Some(to)) => format!("<{}", short_ns(to)),
+        (from, None) => format!("≥{}", short_ns(from)),
+        (from, Some(to)) => format!("{}–{}", short_ns(from), short_ns(to)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +121,7 @@ pub enum SiteSort {
     Live,
     Count,
     Churn,
+    Temporary,
     Growth,
 }
 
@@ -98,7 +130,8 @@ impl SiteSort {
         match self {
             SiteSort::Live => SiteSort::Count,
             SiteSort::Count => SiteSort::Churn,
-            SiteSort::Churn => SiteSort::Growth,
+            SiteSort::Churn => SiteSort::Temporary,
+            SiteSort::Temporary => SiteSort::Growth,
             SiteSort::Growth => SiteSort::Live,
         }
     }
@@ -108,6 +141,7 @@ impl SiteSort {
             SiteSort::Live => "live bytes",
             SiteSort::Count => "live blocks",
             SiteSort::Churn => "allocations",
+            SiteSort::Temporary => "temporary allocations",
             SiteSort::Growth => "growth since baseline",
         }
     }
@@ -124,6 +158,9 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
         row.frees += t.frees;
         row.allocated_bytes += t.allocated_bytes;
         row.stacks += 1;
+        if let Some(l) = heap.lifetimes().get(&stack) {
+            row.lifetimes.merge(l);
+        }
     }
     if let Some(b) = baseline {
         let mut before: HashMap<String, u64> = HashMap::new();
@@ -149,6 +186,7 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
                 allocated_bytes: t.allocated_bytes,
                 growth: None,
                 stacks: 0,
+                lifetimes: Lifetimes::default(),
             },
         );
     }
@@ -159,6 +197,7 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
             SiteSort::Live => r.live_bytes as i64,
             SiteSort::Count => r.live_count as i64,
             SiteSort::Churn => r.allocs as i64,
+            SiteSort::Temporary => r.lifetimes.temporary as i64,
             SiteSort::Growth => r.growth.unwrap_or(0),
         };
         key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name))
@@ -395,6 +434,8 @@ pub struct PathRow {
     pub growth: Option<i64>,
     /// The call stacks of this path.
     pub stacks: Vec<StackId>,
+    /// As [`SiteRow::lifetimes`].
+    pub lifetimes: Lifetimes,
 }
 
 /// The call paths that reach `site`, by the same order as the site rows.
@@ -412,6 +453,9 @@ pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: Si
         row.frees += t.frees;
         row.allocated_bytes += t.allocated_bytes;
         row.stacks.push(stack);
+        if let Some(l) = heap.lifetimes().get(&stack) {
+            row.lifetimes.merge(l);
+        }
     }
     if let Some(b) = baseline {
         for row in rows.values_mut() {
@@ -428,6 +472,7 @@ pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: Si
             SiteSort::Live => r.live_bytes as i64,
             SiteSort::Count => r.live_count as i64,
             SiteSort::Churn => r.allocs as i64,
+            SiteSort::Temporary => r.lifetimes.temporary as i64,
             SiteSort::Growth => r.growth.unwrap_or(0),
         };
         key(b).cmp(&key(a)).then_with(|| a.callers.cmp(&b.callers))
