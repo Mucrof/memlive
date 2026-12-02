@@ -3,7 +3,9 @@ source: crates/mv-tui/tests/frames.rs
 expression: snapshot(&mut app)
 ---
 styles, 24-bit:
+  0374 fg=i209 bg=- bold
   1026 fg=green bg=-
+  180e fg=i110 bg=-
   31a5 fg=- bg=- bold
   35ba fg=#ff1e1e bg=- bold
   4149 fg=cyan bg=-
@@ -18,7 +20,9 @@ styles, 24-bit:
   d245 fg=- bg=-
   fe34 fg=magenta bg=-
 styles, 256 colors:
+  0374 fg=i209 bg=- bold
   1026 fg=green bg=-
+  180e fg=i110 bg=-
   31a5 fg=- bg=- bold
   4149 fg=cyan bg=-
   4299 fg=i244 bg=i237 bold
@@ -44,24 +48,24 @@ styles, 256 colors:
 03|┌ sites · 3 · 71.5K live in 48 blocks · by live bytes (s) · d: baseline · R: leak scan · l: call paths · Enter: on the ┐
   24  50a4×120
   256 50a4×120
-04|│live      share  blocks   allocs    frees     total     temp  lifetime     growth    leaked    site (first frame outsi│
+04|│live      share  trend              blocks   allocs    frees     total     temp  lifetime     site (first frame outsid│
   24  50a4×1 82f8×118 50a4×1
   256 50a4×1 82f8×118 50a4×1
-05|│29.7K     42%    14       17        3         32.9K     0%    4.3s–8.6s                        ▸ Image::decode()      │
-  24  50a4×1 d245×95 7a69×2 d245×21 50a4×1
-  256 50a4×1 d245×95 7a69×2 d245×21 50a4×1
-06|│23.9K     33%    16       16        0         23.9K     0%                                     ▸ Parser::token()      │
-  24  50a4×1 d245×95 7a69×2 d245×21 50a4×1
-  256 50a4×1 d245×95 7a69×2 d245×21 50a4×1
-07|│17.9K     25%    18       19        1         20.8K     0%    2.1s–4.3s                        ▾ Cache::grow()        │
-  24  50a4×1 d245×95 7a69×2 d245×21 50a4×1
-  256 50a4×1 d245×95 7a69×2 d245×21 50a4×1
-08|│17.6K     25%    16       17        1         20.5K     0%    2.1s–4.3s                          ├ ← Cache::insert ← L│
-  24  50a4×1 a936×95 4299×4 a936×19 50a4×1
-  256 50a4×1 a936×95 4299×4 a936×19 50a4×1
-09|│256B      0%     2        2         0         256B      0%                                       └ ← Cache::warm ← mai│
-  24  50a4×1 5bfc×95 7a69×4 5bfc×19 50a4×1
-  256 50a4×1 5bfc×95 7a69×4 5bfc×19 50a4×1
+05|│29.7K     42%       ▂▄▆████████████ 14       17        3         32.9K     0%    4.3s–8.6s    ▸ Image::decode()       │
+  24  50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+  256 50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+06|│23.9K     33%    ↗  ▄▆█████████████ 16       16        0         23.9K     0%                 ▸ Parser::token()       │
+  24  50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+  256 50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+07|│17.9K     25%       ▃▆█▇▇▇▇▇▇▇▇▇▇▇▇ 18       19        1         20.8K     0%    2.1s–4.3s    ▾ Cache::grow()         │
+  24  50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+  256 50a4×1 d245×17 0374×2 180e×16 d245×59 7a69×2 d245×22 50a4×1
+08|│17.6K     25%                       16       17        1         20.5K     0%    2.1s–4.3s      ├ ← Cache::insert ← Lo│
+  24  50a4×1 a936×94 4299×4 a936×20 50a4×1
+  256 50a4×1 a936×94 4299×4 a936×20 50a4×1
+09|│256B      0%                        2        2         0         256B      0%                   └ ← Cache::warm ← main│
+  24  50a4×1 5bfc×94 7a69×4 5bfc×20 50a4×1
+  256 50a4×1 5bfc×94 7a69×4 5bfc×20 50a4×1
 10|│                                                                                                                      │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1

@@ -74,6 +74,8 @@ pub struct Timeline {
     bucket: (u64, u64, usize),
     /// Per thread, its allocations and frees over time.
     pub threads: HashMap<u32, ThreadSeries>,
+    /// Per site, by name, its live bytes over time.
+    pub sites: HashMap<String, SiteSeries>,
     /// Recorded time of the next sample of the model.
     pub next_sample_ns: u64,
     pub marks: Vec<Mark>,
@@ -99,6 +101,7 @@ impl Default for Timeline {
             bucket_ns: FIRST_BUCKET_NS,
             bucket: (0, 0, 0),
             threads: HashMap::new(),
+            sites: HashMap::new(),
             next_sample_ns: 0,
             marks: Vec::new(),
             execs: Vec::new(),
@@ -182,6 +185,9 @@ pub struct Sample {
     /// changed it, from its start.
     pub heap: Vec<(u64, Extremes)>,
     pub threads: Vec<ThreadSample>,
+    /// Live bytes per site, by the Sites tab's names. Stacks not named yet are
+    /// left out until they are.
+    pub sites: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,9 +210,76 @@ impl Sample {
             .iter()
             .map(|(&tid, t)| ThreadSample { tid, allocs: t.tally.allocs, frees: t.frees_done })
             .collect();
-        Sample { ts_ns, heap: Vec::new(), threads }
+        let mut sites: HashMap<String, u64> = HashMap::new();
+        for (&stack, t) in heap.sites() {
+            // A placeholder name would leave a series of its own behind.
+            if heap.stack(stack).is_some_and(|st| !st.frames.is_empty() && st.names.is_empty()) {
+                continue;
+            }
+            *sites.entry(crate::heapview::site_name(heap, stack)).or_default() += t.live_bytes;
+        }
+        for (pool, t) in heap.pools() {
+            sites.insert(format!("pool: {pool}"), t.live_bytes);
+        }
+        Sample { ts_ns, heap: Vec::new(), threads, sites: sites.into_iter().collect() }
     }
 }
+
+/// A site's live bytes over time, at the moments they changed.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SiteSeries {
+    /// `(time, live bytes)`.
+    pub points: Vec<(u64, u64)>,
+}
+
+/// How a site's live bytes went over its history up to a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trend {
+    /// No point lies below the highest before it by more than a 64th of
+    /// that, and the last is higher than the first: the sign of a leak.
+    pub only_grows: bool,
+    /// Bytes a second, from the first point to the last.
+    pub rate: f64,
+}
+
+/// The least history a trend is told from.
+pub const TREND_MIN_NS: u64 = 10_000_000_000;
+
+impl SiteSeries {
+    /// The live bytes at `t`: those of the latest point not after it.
+    pub fn at(&self, t: u64) -> Option<u64> {
+        let i = self.points.partition_point(|p| p.0 <= t);
+        i.checked_sub(1).map(|i| self.points[i].1)
+    }
+
+    /// Its trend over the points up to `t`, if they span at least
+    /// [`TREND_MIN_NS`].
+    pub fn trend(&self, t: u64) -> Option<Trend> {
+        let upto = &self.points[..self.points.partition_point(|p| p.0 <= t)];
+        let (&(t0, first), &(_, last)) = (upto.first()?, upto.last()?);
+        let span = t.saturating_sub(t0);
+        if span < TREND_MIN_NS {
+            return None;
+        }
+        let mut high = 0u64;
+        let mut dips = false;
+        for &(_, v) in upto {
+            dips |= v < high - high / 64;
+            high = high.max(v);
+        }
+        Some(Trend { only_grows: !dips && last > first, rate: (last as f64 - first as f64) / (span as f64 / 1e9) })
+    }
+}
+
+impl Timeline {
+    /// The trend of every site with enough history at `t`, by name.
+    pub fn site_trends(&self, t: u64) -> HashMap<String, Trend> {
+        self.sites.iter().filter_map(|(name, series)| Some((name.clone(), series.trend(t)?))).collect()
+    }
+}
+
+/// Points a site's series keeps before it keeps every other one.
+const MAX_SITE_SAMPLES: usize = 2048;
 
 /// A thread's allocations and frees over time, as running totals at the
 /// moments they changed.
@@ -335,6 +408,20 @@ impl Timeline {
             if series.points.len() > MAX_SAMPLES {
                 // Running totals: dropping every other point only makes the
                 // rates coarser. The latest stays.
+                let last = *series.points.last().expect("not empty");
+                series.points = series.points.iter().step_by(2).copied().collect();
+                if series.points.last() != Some(&last) {
+                    series.points.push(last);
+                }
+            }
+        }
+        for (name, live) in sample.sites {
+            let series = self.sites.entry(name).or_default();
+            if series.points.last().is_some_and(|p| p.1 == live) {
+                continue;
+            }
+            series.points.push((ts, live));
+            if series.points.len() > MAX_SITE_SAMPLES {
                 let last = *series.points.last().expect("not empty");
                 series.points = series.points.iter().step_by(2).copied().collect();
                 if series.points.last() != Some(&last) {
@@ -494,7 +581,8 @@ pub struct TimelineSummary {
 
 /// The version of a stored summary: one of another version is not used
 /// (the replay then reads every event, as without one).
-const SUMMARY_VERSION: u32 = 1;
+/// Version 2: the site series.
+const SUMMARY_VERSION: u32 = 2;
 
 impl mv_format::Summarizer for TimelineSummary {
     fn observe(&mut self, model: &Model, e: &Event) {
@@ -689,12 +777,32 @@ mod tests {
     }
 
     #[test]
+    fn a_site_that_only_grows_is_told_from_one_that_also_shrinks() {
+        let s = |points: &[(u64, u64)]| SiteSeries {
+            points: points.iter().map(|&(t, v)| (t * 1_000_000_000, v)).collect(),
+        };
+        let leak = s(&[(0, 100), (4, 200), (8, 300), (12, 400)]);
+        let t = leak.trend(12_000_000_000).unwrap();
+        assert!(t.only_grows);
+        assert_eq!(t.rate, 25.0, "300 bytes in 12 s");
+        assert_eq!(leak.trend(8_000_000_000), None, "8 s of history is too little");
+        assert_eq!(leak.at(5_000_000_000), Some(200));
+        // A small dip (a temporary block) does not hide the pattern.
+        let jitter = s(&[(0, 6400), (4, 6350), (8, 7000), (12, 8000)]);
+        assert!(jitter.trend(12_000_000_000).unwrap().only_grows);
+        // A real drop does.
+        let cache = s(&[(0, 100), (4, 400), (8, 200), (12, 500)]);
+        assert!(!cache.trend(12_000_000_000).unwrap().only_grows);
+    }
+
+    #[test]
     fn a_threads_rates_come_from_its_running_totals() {
         let mut tl = Timeline::default();
         let s = |ts: u64, allocs, frees| Sample {
             ts_ns: ts * 250_000_000,
             heap: vec![(ts * 250_000_000, Extremes::point(ts))],
             threads: vec![ThreadSample { tid: 3, allocs, frees }],
+            sites: Vec::new(),
         };
         for (ts, allocs, frees) in [(0, 0, 0), (1, 100, 10), (2, 200, 20), (3, 200, 20), (4, 400, 40), (5, 400, 40)] {
             tl.add(s(ts, allocs, frees));

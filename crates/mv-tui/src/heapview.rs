@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use mv_core::Model;
 use mv_core::arena::ArenaId;
 use mv_core::heap::{Heap, Lifetimes, StackId};
+
+use crate::history::Trend;
 use mv_core::pages::PAGE_SIZE;
 
 /// What solo mode keeps: everything else is dimmed.
@@ -85,7 +87,12 @@ pub struct SiteRow {
     pub stacks: usize,
     /// How long its freed blocks lived, and how many were temporary.
     pub lifetimes: Lifetimes,
+    /// How its live bytes went up to the playhead, when known.
+    pub trend: Option<Trend>,
 }
+
+/// The trend of every site at a moment, by name.
+pub type Trends = HashMap<String, Trend>;
 
 /// Temporary allocations in percent of `allocs`, if there were any.
 pub fn temporary_percent(lifetimes: &Lifetimes, allocs: u64) -> Option<u64> {
@@ -123,6 +130,7 @@ pub enum SiteSort {
     Churn,
     Temporary,
     Growth,
+    GrowthRate,
 }
 
 impl SiteSort {
@@ -132,7 +140,8 @@ impl SiteSort {
             SiteSort::Count => SiteSort::Churn,
             SiteSort::Churn => SiteSort::Temporary,
             SiteSort::Temporary => SiteSort::Growth,
-            SiteSort::Growth => SiteSort::Live,
+            SiteSort::Growth => SiteSort::GrowthRate,
+            SiteSort::GrowthRate => SiteSort::Live,
         }
     }
 
@@ -143,11 +152,22 @@ impl SiteSort {
             SiteSort::Churn => "allocations",
             SiteSort::Temporary => "temporary allocations",
             SiteSort::Growth => "growth since baseline",
+            SiteSort::GrowthRate => "growth rate, sites that only grow first",
         }
     }
 }
 
 pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Vec<SiteRow> {
+    site_rows_with(heap, baseline, sort, None)
+}
+
+/// As [`site_rows`], with each site's trend from `trends`.
+pub fn site_rows_with(
+    heap: &Heap,
+    baseline: Option<&Baseline>,
+    sort: SiteSort,
+    trends: Option<&Trends>,
+) -> Vec<SiteRow> {
     let mut rows: HashMap<String, SiteRow> = HashMap::new();
     for (&stack, t) in heap.sites() {
         let name = site_name(heap, stack);
@@ -187,14 +207,25 @@ pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Ve
                 growth: None,
                 stacks: 0,
                 lifetimes: Lifetimes::default(),
+                trend: None,
             },
         );
     }
     // Blocks found by a heap walk are live without an allocation seen.
     let mut rows: Vec<SiteRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
+    if let Some(trends) = trends {
+        for r in rows.iter_mut() {
+            r.trend = trends.get(&r.name).copied();
+        }
+    }
     rows.sort_by(|a, b| {
+        if sort == SiteSort::GrowthRate {
+            let key = |r: &SiteRow| r.trend.map_or((false, f64::MIN), |t| (t.only_grows, t.rate));
+            let (ka, kb) = (key(a), key(b));
+            return kb.0.cmp(&ka.0).then(kb.1.total_cmp(&ka.1)).then_with(|| a.name.cmp(&b.name));
+        }
         let key = |r: &SiteRow| match sort {
-            SiteSort::Live => r.live_bytes as i64,
+            SiteSort::Live | SiteSort::GrowthRate => r.live_bytes as i64,
             SiteSort::Count => r.live_count as i64,
             SiteSort::Churn => r.allocs as i64,
             SiteSort::Temporary => r.lifetimes.temporary as i64,
@@ -468,8 +499,9 @@ pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: Si
         r.stacks.sort_unstable();
     }
     rows.sort_by(|a, b| {
+        // Call paths have no series of their own: by live bytes then.
         let key = |r: &PathRow| match sort {
-            SiteSort::Live => r.live_bytes as i64,
+            SiteSort::Live | SiteSort::GrowthRate => r.live_bytes as i64,
             SiteSort::Count => r.live_count as i64,
             SiteSort::Churn => r.allocs as i64,
             SiteSort::Temporary => r.lifetimes.temporary as i64,
@@ -491,8 +523,19 @@ pub enum SitesLine {
 /// The lines of the Sites tab: every site, and under the open one, if it
 /// is still there, its call paths.
 pub fn sites_lines(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort, open: Option<&str>) -> Vec<SitesLine> {
+    sites_lines_with(heap, baseline, sort, open, None)
+}
+
+/// As [`sites_lines`], with each site's trend from `trends`.
+pub fn sites_lines_with(
+    heap: &Heap,
+    baseline: Option<&Baseline>,
+    sort: SiteSort,
+    open: Option<&str>,
+    trends: Option<&Trends>,
+) -> Vec<SitesLine> {
     let mut out = Vec::new();
-    for row in site_rows(heap, baseline, sort) {
+    for row in site_rows_with(heap, baseline, sort, trends) {
         let opened = open == Some(row.name.as_str()) && row.stacks > 0;
         let name = row.name.clone();
         out.push(SitesLine::Site(row));

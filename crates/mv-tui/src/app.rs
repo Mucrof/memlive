@@ -2769,7 +2769,8 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => {
                 // Back to the site's own line, from one of its paths.
                 if let Some(open) = self.sites_open.take() {
-                    let at = heapview::sites_lines(self.view().heap(), self.diff.as_ref(), self.sites_sort, None)
+                    let at = self
+                        .sites_lines_open(None)
                         .iter()
                         .position(|l| matches!(l, SitesLine::Site(r) if r.name == open));
                     self.sites_selected = at.unwrap_or(0);
@@ -2831,7 +2832,14 @@ impl App {
 
     /// The lines of the Sites tab as they are drawn.
     pub fn sites_lines(&self) -> Vec<SitesLine> {
-        heapview::sites_lines(self.view().heap(), self.diff.as_ref(), self.sites_sort, self.sites_open.as_deref())
+        self.sites_lines_open(self.sites_open.as_deref())
+    }
+
+    /// The lines of the Sites tab with the site `open` open, each site with
+    /// its trend at the playhead.
+    fn sites_lines_open(&self, open: Option<&str>) -> Vec<SitesLine> {
+        let trends = self.timeline.site_trends(self.playhead());
+        heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites_sort, open, Some(&trends))
     }
 
     /// `i` and `I` on the map: the next or previous block of the cursor's

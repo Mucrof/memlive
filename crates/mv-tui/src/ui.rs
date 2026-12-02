@@ -21,9 +21,9 @@ use crate::app::{
 use crate::flashes::{Change, Recent};
 use crate::heapview::{
     BLOCK_LIST_MAX_CELL, CellBlock, SitesLine, Solo, arena_rows, call_site_name, cell_blocks, lifetime_range,
-    short_name, site_name, sites_lines, temporary_percent,
+    short_name, site_name, temporary_percent,
 };
-use crate::history::Mode;
+use crate::history::{Mode, Trend};
 use crate::legend;
 use crate::paint::{FillOf, Look, Painter, Seen};
 use crate::palette::{Hue, kind_rgb, mix, to_color};
@@ -1766,9 +1766,32 @@ fn signed_size(v: i64) -> String {
 }
 
 /// Allocation sites by live bytes: every stack whose first frame outside the
-/// allocator is the same function, together. The histogram of `l` in one line,
-/// from its shortest lifetimes to its longest, with the median and the
-/// temporary allocations of `allocs`.
+/// allocator is the same function, together. The trend column of a site: its
+/// live bytes over the 32 s ending at `playhead`, 16 cells of 2 s each, scaled
+/// to its own peak there, after `↗` when the site only grows.
+fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend: Option<Trend>) -> Cell<'static> {
+    let Some(series) = series else { return Cell::from("") };
+    const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let values: Vec<Option<u64>> = (0..SPARK_COLUMNS as u64)
+        .map(|i| series.at(playhead.saturating_sub((SPARK_COLUMNS as u64 - 1 - i) * SPARK_STEP_NS)))
+        .collect();
+    let peak = values.iter().flatten().copied().max().unwrap_or(0).max(1);
+    let line: String = values
+        .iter()
+        .map(|v| match v {
+            None | Some(0) => LEVELS[0],
+            Some(v) => LEVELS[((v * 8).div_ceil(peak) as usize).clamp(1, 8)],
+        })
+        .collect();
+    let grows = trend.is_some_and(|t| t.only_grows);
+    Cell::from(Line::from(vec![
+        Span::styled(if grows { "↗ " } else { "  " }, Style::new().fg(Color::Indexed(209)).bold()),
+        Span::styled(line, Style::new().fg(Color::Indexed(110))),
+    ]))
+}
+
+/// The histogram of `l` in one line, from its shortest lifetimes to its
+/// longest, with the median and the temporary allocations of `allocs`.
 fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
     let Some(median) = l.median_bucket() else {
         return Line::styled(" lifetimes: none of its blocks has been freed yet", dim());
@@ -1817,7 +1840,11 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         f.render_widget(Paragraph::new(text).block(table_block(" sites ".into())), area);
         return;
     }
-    let lines = sites_lines(heap, app.diff.as_ref(), app.sites_sort, app.sites_open.as_deref());
+    let lines = app.sites_lines();
+    let playhead = app.playhead();
+    // Columns that would be empty: growth without a baseline, leaked
+    // without a leak scan.
+    let (show_growth, show_leaked) = (app.diff.is_some(), app.leaks.is_some());
     let total = heap.total();
     let size = |b: u64| format_size_short(b);
     let share = |b: u64| if total.live_bytes > 0 { 100.0 * b as f64 / total.live_bytes as f64 } else { 0.0 };
@@ -1846,20 +1873,26 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Some(n) if n == r.name => "▾ ",
                     _ => "▸ ",
                 };
-                Row::new(vec![
+                let trend = trend_cell(app.timeline.sites.get(&r.name), playhead, r.trend);
+                let mut cells = vec![
                     Cell::from(size(r.live_bytes)),
                     Cell::from(format!("{:.0}%", share(r.live_bytes))),
+                    trend,
                     Cell::from(r.live_count.to_string()),
                     Cell::from(r.allocs.to_string()),
                     Cell::from(r.frees.to_string()),
                     Cell::from(size(r.allocated_bytes)),
                     Cell::from(temporary_percent(&r.lifetimes, r.allocs).map(|p| format!("{p}%")).unwrap_or_default()),
                     Cell::from(r.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
-                    Cell::from(r.growth.map(signed_size).unwrap_or_default()),
-                    Cell::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()),
-                    Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])),
-                ])
-                .style(style)
+                ];
+                if show_growth {
+                    cells.push(Cell::from(r.growth.map(signed_size).unwrap_or_default()));
+                }
+                if show_leaked {
+                    cells.push(Cell::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()));
+                }
+                cells.push(Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])));
+                Row::new(cells).style(style)
             }
             SitesLine::Path { path, last, .. } => {
                 let branch = if *last { "  └ " } else { "  ├ " };
@@ -1870,9 +1903,10 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 };
                 let stacks =
                     if path.stacks.len() > 1 { format!("  ({} stacks)", path.stacks.len()) } else { String::new() };
-                Row::new(vec![
+                let mut cells = vec![
                     Cell::from(size(path.live_bytes)),
                     Cell::from(format!("{:.0}%", share(path.live_bytes))),
+                    Cell::from(""),
                     Cell::from(path.live_count.to_string()),
                     Cell::from(path.allocs.to_string()),
                     Cell::from(path.frees.to_string()),
@@ -1881,34 +1915,47 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                         temporary_percent(&path.lifetimes, path.allocs).map(|p| format!("{p}%")).unwrap_or_default(),
                     ),
                     Cell::from(path.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
-                    Cell::from(path.growth.map(signed_size).unwrap_or_default()),
-                    Cell::from(leaked_path(&path.stacks)),
-                    Cell::from(Line::from(vec![
-                        Span::styled(branch, dim()),
-                        Span::raw(callers),
-                        Span::styled(stacks, dim()),
-                    ])),
-                ])
-                .style(Style::new().fg(Color::Indexed(250)))
+                ];
+                if show_growth {
+                    cells.push(Cell::from(path.growth.map(signed_size).unwrap_or_default()));
+                }
+                if show_leaked {
+                    cells.push(Cell::from(leaked_path(&path.stacks)));
+                }
+                cells.push(Cell::from(Line::from(vec![
+                    Span::styled(branch, dim()),
+                    Span::raw(callers),
+                    Span::styled(stacks, dim()),
+                ])));
+                Row::new(cells).style(Style::new().fg(Color::Indexed(250)))
             }
         })
         .collect();
     let n = lines.iter().filter(|l| matches!(l, SitesLine::Site(_))).count();
     let shown = table_rows.len();
-    let header = Row::new([
-        "live",
-        "share",
-        "blocks",
-        "allocs",
-        "frees",
-        "total",
-        "temp",
-        "lifetime",
-        "growth",
-        "leaked",
-        "site (first frame outside the allocator)",
-    ])
-    .style(dim().bold());
+    let mut header = vec!["live", "share", "trend", "blocks", "allocs", "frees", "total", "temp", "lifetime"];
+    let mut widths = vec![
+        Constraint::Length(9),
+        Constraint::Length(6),
+        Constraint::Length(18),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(5),
+        Constraint::Length(12),
+    ];
+    if show_growth {
+        header.push("growth");
+        widths.push(Constraint::Length(9));
+    }
+    if show_leaked {
+        header.push("leaked");
+        widths.push(Constraint::Length(9));
+    }
+    header.push("site (first frame outside the allocator)");
+    widths.push(Constraint::Min(20));
+    let header = Row::new(header).style(dim().bold());
     let diff = match &app.diff {
         Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
         None => " · d: baseline".into(),
@@ -1925,19 +1972,6 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     );
     let mut state = TableState::default().with_selected(Some(app.sites_selected.min(shown.saturating_sub(1))));
     *state.offset_mut() = app.sites_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
-    let widths = [
-        Constraint::Length(9),
-        Constraint::Length(6),
-        Constraint::Length(8),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(5),
-        Constraint::Length(12),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Min(20),
-    ];
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(table_block(title))
