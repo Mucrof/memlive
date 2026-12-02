@@ -185,6 +185,10 @@ static UNWIND_BACKTRACE: AtomicUsize = AtomicUsize::new(0);
 static UNWIND_GET_IP: AtomicUsize = AtomicUsize::new(0);
 /// Whether stacks are unwound with them (FLAG_UNWIND, and both found).
 static UNWIND: AtomicU32 = AtomicU32::new(0);
+/// Whether mviewer asked for it (FLAG_UNWIND): the agent may start before
+/// the unwinder is looked up, when a library allocates in its own
+/// constructor (libstdc++ does), and it is turned on once found.
+static UNWIND_ASKED: AtomicU32 = AtomicU32::new(0);
 
 unsafe fn find_unwinder() {
     let backtrace = libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_Backtrace".as_ptr());
@@ -192,6 +196,9 @@ unsafe fn find_unwinder() {
     if !backtrace.is_null() && !get_ip.is_null() {
         UNWIND_GET_IP.store(get_ip as usize, Ordering::Relaxed);
         UNWIND_BACKTRACE.store(backtrace as usize, Ordering::Release);
+        if UNWIND_ASKED.load(Ordering::Relaxed) != 0 {
+            UNWIND.store(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -278,6 +285,7 @@ unsafe fn setup() -> bool {
     TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
     FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
+    UNWIND_ASKED.store(flags & FLAG_UNWIND, Ordering::Relaxed);
     let unwinder = UNWIND_BACKTRACE.load(Ordering::Acquire) != 0;
     UNWIND.store((flags & FLAG_UNWIND != 0 && unwinder) as u32, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);

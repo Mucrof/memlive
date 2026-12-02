@@ -82,7 +82,9 @@ Call stacks are walked through frame pointers. A program built without
 them (plain `gcc -O2`, Rust by default) keeps the frame that names each
 site but loses the ones above it; `--unwind dwarf` on a program mviewer
 starts walks them with the program's unwind tables instead, for under a
-microsecond more per call. Programs on a malloc library such as jemalloc
+microsecond more per call. It does so by itself when the program's C++
+library keeps no frame pointers (Fedora's), where frame pointers would
+put each `new` on the wrong site. Programs on a malloc library such as jemalloc
 or mimalloc are traced too, their C++ operators new and delete included:
 without root the preload agent calls their allocator after recording each
 call. As root, uprobes also follow an allocator linked into the program

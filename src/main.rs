@@ -272,8 +272,9 @@ struct LaunchArgs {
     /// How the agent walks call stacks: by frame pointers (fast), or with
     /// the unwind tables (`dwarf`), which also see through code built
     /// without frame pointers (plain `gcc -O2`, Rust by default), for about
-    /// a microsecond more per call.
-    #[arg(long, value_enum, default_value_t = Unwind::Fp)]
+    /// a microsecond more per call; `auto` takes the unwind tables only when
+    /// the program's C++ library keeps no frame pointers.
+    #[arg(long, value_enum, default_value_t = Unwind::Auto)]
     unwind: Unwind,
     /// Do not record the call stack of each free. They are recorded so that
     /// a double free shows the stacks of both frees; leaving them out saves
@@ -284,10 +285,31 @@ struct LaunchArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Unwind {
+    /// Frame pointers, unless the program's C++ library keeps none (as
+    /// Fedora's libstdc++), which would put each `new` on the wrong site:
+    /// then the unwind tables.
+    Auto,
     /// Frame pointers.
     Fp,
     /// The program's unwind tables (.eh_frame), through libgcc's unwinder.
     Dwarf,
+}
+
+/// Whether one of `objects` is a C++ library whose operator new keeps no
+/// frame pointer: walked by frame pointers, the stack of every `new` would lose
+/// the code that allocated.
+fn frameless_cxx_library(objects: &[(String, PathBuf)]) -> Option<PathBuf> {
+    objects
+        .iter()
+        .map(|(_, p)| p)
+        .find(|p| {
+            mv_trace::frameless::is_cxx_library(&p.to_string_lossy())
+                && std::fs::read(p)
+                    .ok()
+                    .and_then(|data| mv_trace::frameless::table(&data).ok())
+                    .is_some_and(|t| !t.is_empty())
+        })
+        .cloned()
 }
 
 /// What `mviewer record` keeps.
@@ -1084,9 +1106,24 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     }
     let agent = if use_agent {
+        let unwind = match args.unwind {
+            Unwind::Fp => false,
+            Unwind::Dwarf => true,
+            Unwind::Auto => match frameless_cxx_library(&objects) {
+                Some(lib) => {
+                    notes.push(format!(
+                        "stacks are walked with the unwind tables: {} keeps no frame pointers (--unwind fp walks them \
+                         by frame pointers, faster but losing the code that called new)",
+                        lib.display()
+                    ));
+                    true
+                }
+                None => false,
+            },
+        };
         let cfg = mv_trace::agent::AgentConfig {
             drop_when_full: args.on_full == OnFull::Drop,
-            unwind: args.unwind == Unwind::Dwarf,
+            unwind,
             free_stacks: !args.no_free_stacks,
             ..Default::default()
         };

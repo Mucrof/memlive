@@ -63,19 +63,40 @@ fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 3]) {
     (used.iter().filter_map(|s| frames.get(s).cloned()).collect(), [f[0], f[1], f[2]])
 }
 
+/// C++'s library allocates in its own constructor, which can run before
+/// the agent's: the agent then starts before it has looked up the
+/// unwinder, and must still unwind once it has (this was missed at
+/// first: every C++ program was walked by frame pointers).
+const CXX_PART: &str = r#"
+#include <string>
+std::string *kept = new std::string(64, 'x');
+"#;
+
 #[test]
 fn stacks_of_code_without_frame_pointers_are_whole_with_unwind_tables() {
+    check_unwinding("gcc", "chain.c", PROGRAM);
+}
+
+#[test]
+fn stacks_of_a_cxx_program_are_whole_with_unwind_tables() {
+    check_unwinding("g++", "chain.cpp", &format!("{CXX_PART}{PROGRAM}"));
+}
+
+/// Builds `source` with `compiler`, without frame pointers, and checks the
+/// stacks of its allocations through leaf, middle and outer, with and
+/// without the unwind tables.
+fn check_unwinding(compiler: &str, file: &str, source: &str) {
     if !mv_trace::agent::built_in() {
         eprintln!("skipped: mviewer was built without the preload agent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("mv-unwind-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mv-unwind-{}-{file}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (src, exe) = (dir.join("chain.c"), dir.join("chain"));
-    std::fs::write(&src, PROGRAM).unwrap();
-    let built = Command::new("gcc").args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
+    let (src, exe) = (dir.join(file), dir.join("chain"));
+    std::fs::write(&src, source).unwrap();
+    let built = Command::new(compiler).args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: gcc could not build the program");
+        eprintln!("skipped: {compiler} could not build the program");
         return;
     }
     // A return address lies in the function after its start, and before
