@@ -25,7 +25,7 @@
 #![no_main]
 
 use aya_ebpf::EbpfContext;
-use aya_ebpf::helpers::generated::{bpf_get_current_task_btf, bpf_get_stack, bpf_task_pt_regs};
+use aya_ebpf::helpers::generated::{bpf_get_current_task_btf, bpf_get_stack, bpf_probe_write_user, bpf_task_pt_regs};
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     bpf_probe_read_user_str_bytes,
@@ -467,6 +467,12 @@ struct AllocState {
     func: u32,
     entry_ns: u64,
     args: [u64; 3],
+    /// For a C++ operator new whose return is probed: where its return
+    /// address is on the stack (the stack pointer at its entry), else 0;
+    /// and that return address, before the kernel replaced it with its
+    /// return trampoline (see `exception_raised`).
+    ret_slot: u64,
+    ret_addr: u64,
 }
 
 #[map]
@@ -519,12 +525,25 @@ fn in_allocator(tid: u32) -> u32 {
 
 #[inline(always)]
 fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
+    alloc_enter_with(ctx, f, nargs, false);
+}
+
+/// As `alloc_enter`, keeping with `slot` where the call's return address is
+/// (the stack pointer at the entry) and its value: this runs before the
+/// kernel replaces it to probe the return.
+#[inline(always)]
+fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
     let Some((tid, _, _)) = tracked() else { return };
     let st = match ALLOC_STATE.get_ptr_mut(&tid) {
         Some(st) => {
             // SAFETY: this thread's own entry; nothing else writes it.
             unsafe {
-                if (*st).depth > 0 {
+                // A call inside the pending one is nested. One at or above
+                // the pending operator's return address means that its frame
+                // is gone (an exception or a longjmp left it): this call is
+                // the outermost.
+                let gone = (*st).ret_slot != 0 && stack_pointer(ctx.as_ptr() as *const u8) >= (*st).ret_slot;
+                if (*st).depth > 0 && !gone {
                     (*st).depth += 1;
                     return;
                 }
@@ -541,6 +560,7 @@ fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
         }
     };
     let arg = |i: usize| if i < nargs { ctx.arg::<u64>(i).unwrap_or(0) } else { 0 };
+    let (ret_slot, ret_addr) = if slot { return_slot(ctx.as_ptr() as *const u8) } else { (0, 0) };
     // SAFETY: as above.
     unsafe {
         (*st).depth = 1;
@@ -549,7 +569,94 @@ fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
         (*st).args[0] = arg(0);
         (*st).args[1] = arg(1);
         (*st).args[2] = arg(2);
+        (*st).ret_slot = ret_slot;
+        (*st).ret_addr = ret_addr;
     }
+}
+
+/// The stack pointer in the saved registers `regs`, 0 if unknown.
+#[inline(always)]
+fn stack_pointer(regs: *const u8) -> u64 {
+    let Some(cfg) = config() else { return 0 };
+    if cfg.pt_regs_sp == u32::MAX {
+        return 0;
+    }
+    // SAFETY: reading the saved registers through the helper, which fails
+    // safely.
+    unsafe { bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_sp as usize) as *const u64) }.unwrap_or(0)
+}
+
+/// At a function's entry: where its return address is, and the address.
+#[inline(always)]
+fn return_slot(regs: *const u8) -> (u64, u64) {
+    let sp = stack_pointer(regs);
+    if sp == 0 {
+        return (0, 0);
+    }
+    // SAFETY: reading user memory through the helper, which fails safely.
+    match unsafe { bpf_probe_read_user(sp as *const u64) } {
+        Ok(ret) => (sp, ret),
+        Err(_) => (0, 0),
+    }
+}
+
+/// The C++ operators new of a malloc library, whose returns are probed
+/// (entry, as `malloc_enter`, keeping where the return address is).
+#[uprobe]
+pub fn operator_new_enter(ctx: ProbeContext) -> u32 {
+    alloc_enter_with(&ctx, func::MALLOC, 1, true);
+    0
+}
+
+/// The page of each process that holds the kernel's return trampoline for
+/// uprobes (`[uprobes]` in its maps), `[start, end)`, as the user side
+/// finds it.
+#[map]
+static XOL: HashMap<u32, [u64; 2]> = HashMap::with_max_entries(1024, 0);
+
+/// On `_Unwind_RaiseException`, through which every C++ exception starts to
+/// unwind. To probe a function's return the kernel replaces its return address
+/// on the stack with a trampoline of its own, which has no unwind information:
+/// an exception thrown inside an operator new whose return is probed
+/// (std::bad_alloc) would stop there and end the program in std::terminate. The
+/// return address goes back where it was, so that the exception unwinds through
+/// the operator as it would without mviewer, and the allocation is given up. It
+/// is written only while the operator's frame is still on the stack (above the
+/// stack pointer) and only over the trampoline's address, nothing else.
+#[uprobe]
+pub fn exception_raised(ctx: ProbeContext) -> u32 {
+    let Some((tid, tgid, _)) = tracked() else { return 0 };
+    let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
+    // SAFETY: this thread's own entry; nothing else writes it.
+    let (slot, ret) = unsafe {
+        if (*st).depth == 0 {
+            return 0;
+        }
+        let pending = ((*st).ret_slot, (*st).ret_addr);
+        (*st).depth = 0;
+        (*st).ret_slot = 0;
+        pending
+    };
+    if slot == 0 {
+        return 0;
+    }
+    let sp = stack_pointer(ctx.as_ptr() as *const u8);
+    if sp == 0 || sp >= slot {
+        return 0;
+    }
+    // SAFETY: a lookup in a map of plain integers; reading user memory
+    // through the helper, which fails safely.
+    let Some(xol) = (unsafe { XOL.get(&tgid) }) else { return 0 };
+    let (start, end) = (xol[0], xol[1]);
+    let Ok(now) = (unsafe { bpf_probe_read_user(slot as *const u64) }) else { return 0 };
+    if now < start || now >= end {
+        return 0;
+    }
+    // SAFETY: the slot is this thread's own stack, below a frame that is
+    // still live, and holds the kernel's trampoline address, which this
+    // puts back as it was: the helper fails safely.
+    unsafe { bpf_probe_write_user(slot as *mut _, &ret as *const u64 as *const _, 8) };
+    0
 }
 
 macro_rules! alloc_entry {

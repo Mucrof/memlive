@@ -110,5 +110,20 @@ fn main() {
             println!("cargo::rustc-env=MV_HEAP_WORKERS_{}={}", name.to_uppercase(), out.display());
             println!("cargo::rustc-cfg=heap_workers_{name}");
         }
+        // A program that catches std::bad_alloc from operator new.
+        println!("cargo::rustc-check-cfg=cfg(throwing_{name})");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(format!("throwing-{name}"));
+        let status = Command::new("g++")
+            .args(["-O2", "-g", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
+            .arg("cpp/throwing.cpp")
+            .arg("-o")
+            .arg(&out)
+            .args(flags)
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            println!("cargo::rustc-env=MV_THROWING_{}={}", name.to_uppercase(), out.display());
+            println!("cargo::rustc-cfg=throwing_{name}");
+        }
     }
 }
