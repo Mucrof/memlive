@@ -483,7 +483,7 @@ impl IdlePages {
 /// Time between two rounds, which makes the resolution of the heat.
 const PERIOD: Duration = Duration::from_secs(1);
 /// Pages in RAM looked at per round at most (256 MiB). A round costs about
-/// a microsecond per page, in the kernel (access heat).
+/// a microsecond per page, in the kernel.
 pub const MAX_PAGES: u64 = 1 << 16;
 
 /// The thread collecting access heat while it is shown: a round over the
