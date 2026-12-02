@@ -125,6 +125,40 @@ fn replay_reaches_any_position_in_any_order() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A live session's writer keeps no model and takes keyframes from the
+/// interface, which answers each request where it stands, after the batch that
+/// made it due. The recording replays as one whose writer made its own.
+#[test]
+fn keyframes_from_outside_replay_like_the_writers_own() {
+    let events = session(20_000, 9);
+    let path = temp_path("outside");
+    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    w.keyframes_from_outside();
+    let mut model = Model::default();
+    for batch in events.chunks(97) {
+        for e in batch {
+            model.apply_ref(e);
+            w.push(e.clone()).unwrap();
+        }
+        if let Some(at) = w.keyframe_wanted() {
+            assert!(model.events_applied() >= at);
+            let raw = mv_format::codec::encode_model(&model).unwrap();
+            w.add_keyframe(raw, model.events_applied(), model.last_ts_ns(), model.heap().len() as u64).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let keyframes = reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe).count();
+    assert!(keyframes >= 3, "several keyframes over the session: {keyframes}");
+    let mut player = Player::new(reader);
+    assert_eq!(player.total_events(), events.len() as u64);
+    for n in [5_000usize, 1_234, 19_999, 0, 12_345, 12_346, 12_344, 20_000] {
+        player.seek_index(n as u64).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "position {n}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn stepping_back_far_lands_on_every_position_exactly() {
     // Heap blocks too, whose model the fingerprint sums up.

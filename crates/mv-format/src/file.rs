@@ -279,6 +279,16 @@ pub struct Writer {
     pending_since: Option<Instant>,
     written_events: u64,
     last_keyframe: Option<(u64, u64)>,
+    /// Keyframes come from outside: the interface of a live session applies
+    /// every event to its own model, so this one keeps none and asks it for
+    /// keyframes instead.
+    external: bool,
+    /// The position a keyframe was asked for at, until it comes, and
+    /// whether the request was handed out.
+    asked: Option<u64>,
+    told: bool,
+    /// Heap blocks in the latest keyframe from outside, for the rule.
+    external_blocks: u64,
     /// Captures of memory contents written, and the bytes they copied.
     captures: (u64, u64),
     /// Keeps the summary written at the end, if asked for.
@@ -635,6 +645,10 @@ impl Writer {
             pending_since: None,
             written_events: 0,
             last_keyframe: None,
+            external: false,
+            asked: None,
+            told: false,
+            external_blocks: 0,
             captures: (0, 0),
             summary: cfg.summarizer.map(|make| make()),
         })
@@ -724,6 +738,42 @@ impl Writer {
         self.captures
     }
 
+    /// Takes keyframes from outside from now on (see [`Writer::add_keyframe`])
+    /// instead of applying events to a model of its own: for a live session
+    /// whose interface applies them anyway. Not for the snapshots level, which
+    /// writes nothing but keyframes.
+    pub fn keyframes_from_outside(&mut self) {
+        if self.cfg.snapshots_every.is_none() {
+            self.external = true;
+        }
+    }
+
+    /// The position at which a keyframe is wanted from outside, once: the
+    /// one who applies the events answers with [`Writer::add_keyframe`]
+    /// when it has applied exactly that many.
+    pub fn keyframe_wanted(&mut self) -> Option<u64> {
+        if self.told {
+            return None;
+        }
+        self.told = self.asked.is_some();
+        self.asked
+    }
+
+    /// A keyframe from outside: the model `raw` encodes (see
+    /// `codec::encode_model`), after `applied` events, at `ts`, holding
+    /// `blocks` heap blocks.
+    pub fn add_keyframe(&mut self, raw: Vec<u8>, applied: u64, ts: u64, blocks: u64) -> Result<()> {
+        self.flush_events()?;
+        self.send(Job::Keyframe { raw, applied, ts })?;
+        self.last_keyframe = Some((ts, applied));
+        self.external_blocks = blocks;
+        if self.asked.is_some_and(|a| a <= applied) {
+            self.asked = None;
+            self.told = false;
+        }
+        Ok(())
+    }
+
     /// Records one event. The bytes of a capture of memory contents go
     /// into a chunk of their own, after the events before it, and the
     /// stream keeps its description.
@@ -755,7 +805,9 @@ impl Writer {
             }
             return Ok(());
         }
-        self.model.apply_ref(&event);
+        if !self.external {
+            self.model.apply_ref(&event);
+        }
         if let Some(s) = &mut self.summary {
             s.observe(&self.model, &event);
         }
@@ -766,7 +818,8 @@ impl Writer {
         if self.pending.len() >= self.cfg.chunk_events {
             self.flush_events()?;
         }
-        let applied = self.model.events_applied();
+        let applied =
+            if self.external { self.written_events + self.pending.len() as u64 } else { self.model.events_applied() };
         let due = match self.last_keyframe {
             None => true,
             Some((t, n)) => {
@@ -783,10 +836,16 @@ impl Writer {
                 // events in such a heap. (Counting events, not the bytes the
                 // writer thread has compressed so far, keeps it the same
                 // from one run to the next.)
-                let many = self.cfg.keyframe_every_events.max(self.model.heap().len() as u64 / 4);
+                let blocks = if self.external { self.external_blocks } else { self.model.heap().len() as u64 };
+                let many = self.cfg.keyframe_every_events.max(blocks / 4);
                 (waited && worth_it) || applied - n >= many
             }
         };
+        if due && self.external {
+            // Asked once; the answer comes after the events it covers.
+            self.asked.get_or_insert(applied);
+            return Ok(());
+        }
         if due {
             self.flush_events()?;
             self.write_keyframe(self.model.last_ts_ns())?;
