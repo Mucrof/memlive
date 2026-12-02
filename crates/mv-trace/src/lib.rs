@@ -404,24 +404,32 @@ fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
 
 /// Puts into the kernel side's `FRAMELESS` map the operators new of the C++
 /// libraries `pid` maps that keep no frame pointer (see [`frameless`]), for
-/// the files not in `done`.
+/// the files not in `done`; and asks for windows of the stack with each
+/// allocation where frames without frame pointers are to be unwound (see
+/// `cfi`): such a library, or a program built without frame pointers.
 fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
     let entries = frameless::entries(pid, done, FileId::of);
-    let Some(Ok(mut map)) =
-        (!entries.is_empty()).then(|| ebpf.map_mut("FRAMELESS")).flatten().map(HashMap::<_, u64, u32>::try_from)
-    else {
-        return;
-    };
-    for (at, distance) in entries {
-        // Full: the rest keep the walk's stacks.
-        if map.insert(&at, &distance, 0).is_err() {
-            break;
+    // The program's own code, once per executable file.
+    let exe = format!("/proc/{pid}/exe");
+    let program = FileId::of(&exe).filter(|id| !done.contains(id)).is_some_and(|id| {
+        done.push(id);
+        std::fs::read(&exe).is_ok_and(|data| frameless::keeps_no_frame_pointers(&data))
+    });
+    if !entries.is_empty()
+        && let Some(Ok(mut map)) = ebpf.map_mut("FRAMELESS").map(HashMap::<_, u64, u32>::try_from)
+    {
+        for &(at, distance) in &entries {
+            // Full: the rest keep the walk's stacks.
+            if map.insert(&at, &distance, 0).is_err() {
+                break;
+            }
         }
     }
-    // Such a library has other functions without frame pointers between
-    // the program and operator new: allocations bring a window of the
-    // stack, for the reader to unwind them (see `cfi`).
-    if let Some(Ok(mut config)) = ebpf.map_mut("CONFIG").map(Array::<_, Config>::try_from)
+    // A C++ library without frame pointers has other such functions
+    // between the program and operator new; a program built so has them
+    // all the way up.
+    if (!entries.is_empty() || program)
+        && let Some(Ok(mut config)) = ebpf.map_mut("CONFIG").map(Array::<_, Config>::try_from)
         && let Ok(mut c) = config.get(&0, 0)
     {
         c.stack_window = 1;

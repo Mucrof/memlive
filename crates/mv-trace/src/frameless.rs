@@ -87,6 +87,43 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
     Ok(out)
 }
 
+/// Whether the code of the ELF file `data` keeps no frame pointers: fewer
+/// than half of its functions with call frame information set one up (the
+/// canonical frame address is the frame pointer plus a constant somewhere
+/// in them). Then stacks walked by frame pointers lose every frame above
+/// the one that called malloc, and follow whatever the program keeps in
+/// the register.
+pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
+    if !cfg!(target_arch = "x86_64") {
+        return false;
+    }
+    let Ok(file) = object::File::parse(data) else { return false };
+    let Some(section) = file.section_by_name(".eh_frame") else { return false };
+    let Ok(bytes) = section.data() else { return false };
+    let eh_frame = EhFrame::new(bytes, LittleEndian);
+    let text = file.section_by_name(".text").map_or(0, |s| s.address());
+    let bases = BaseAddresses::default().set_eh_frame(section.address()).set_text(text);
+    let mut ctx = Box::new(UnwindContext::new());
+    let (mut functions, mut framed) = (0u32, 0u32);
+    let mut entries = eh_frame.entries(&bases);
+    while let Ok(Some(entry)) = entries.next() {
+        let gimli::CieOrFde::Fde(partial) = entry else { continue };
+        let Ok(fde) = partial.parse(EhFrame::cie_from_offset) else { continue };
+        let Ok(mut rows) = fde.rows(&eh_frame, &bases, &mut ctx) else { continue };
+        let mut uses_fp = false;
+        while let Ok(Some(row)) = rows.next_row() {
+            if let CfaRule::RegisterAndOffset { register, .. } = *row.cfa()
+                && register == gimli::X86_64::RBP
+            {
+                uses_fp = true;
+            }
+        }
+        functions += 1;
+        framed += uses_fp as u32;
+    }
+    functions > 0 && framed * 2 < functions
+}
+
 /// The file offset of the virtual address `vaddr`, through the segment
 /// that loads it.
 fn file_offset(file: &object::File, vaddr: u64) -> Option<u64> {
