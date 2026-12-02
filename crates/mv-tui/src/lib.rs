@@ -13,6 +13,7 @@ pub mod history;
 pub mod legend;
 pub mod paint;
 pub mod palette;
+pub mod picker;
 pub mod sessions;
 pub mod timeview;
 pub mod ui;

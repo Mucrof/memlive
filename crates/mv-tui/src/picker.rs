@@ -1,0 +1,355 @@
+//! The process picker: `mviewer top`, and `mviewer attach` given no pid.
+//!
+//! It lists the processes mviewer may watch (the user's own, or all of them
+//! as root) with their resident memory and how much it grew over the last
+//! ten seconds, read from /proc once a second without root or ptrace, and
+//! gives back the one chosen. It runs before the session, on a terminal of
+//! its own, which it restores before returning.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use mv_core::units::format_size_short;
+use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::{DefaultTerminal, Frame};
+
+/// How far back growth is measured.
+const GROWTH_OVER: Duration = Duration::from_secs(10);
+/// How often /proc is read again.
+const REFRESH: Duration = Duration::from_secs(1);
+
+/// A process as one read of /proc saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    /// Start time in clock ticks since boot (`stat` field 22): with the pid,
+    /// it tells a process from a later one given the same pid.
+    pub start: u64,
+    pub uid: u32,
+    pub rss: u64,
+    pub threads: u32,
+    pub command: String,
+}
+
+/// The fields of `/proc/PID/status` the list needs: (real uid, RSS in
+/// bytes, threads, name). None for a kernel thread, which has no RSS line
+/// (and no memory map to watch).
+pub fn parse_status(text: &str) -> Option<(u32, u64, u32, String)> {
+    let mut uid = None;
+    let mut rss = None;
+    let mut threads = 1;
+    let mut name = String::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        match key {
+            "Name" => name = value.to_string(),
+            "Uid" => uid = value.split_whitespace().next().and_then(|u| u.parse().ok()),
+            "VmRSS" => rss = value.strip_suffix("kB").and_then(|k| k.trim().parse::<u64>().ok()).map(|k| k * 1024),
+            "Threads" => threads = value.parse().unwrap_or(1),
+            _ => {}
+        }
+    }
+    Some((uid?, rss?, threads, name))
+}
+
+/// The start time (field 22) of a `/proc/PID/stat` line. The name, field
+/// 2, is in parentheses and may hold spaces and parentheses itself, so the
+/// fields are counted from after the last `)`.
+pub fn parse_start(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // Field 3 is the first after the name: field 22 is the twentieth.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// A command line from `/proc/PID/cmdline` (arguments separated by zero
+/// bytes), or the name in brackets when it is empty.
+pub fn command_line(raw: &[u8], name: &str) -> String {
+    let args: Vec<String> =
+        raw.split(|&b| b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    if args.is_empty() { format!("[{name}]") } else { args.join(" ") }
+}
+
+/// The processes `uid` may watch (every one for root), except `own`.
+fn read_processes(uid: u32, own: u32) -> Vec<Proc> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in dir.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid == own {
+            continue;
+        }
+        let base = entry.path();
+        let Some((owner, rss, threads, name)) =
+            std::fs::read_to_string(base.join("status")).ok().as_deref().and_then(parse_status)
+        else {
+            continue;
+        };
+        if uid != 0 && owner != uid {
+            continue;
+        }
+        let Some(start) = std::fs::read_to_string(base.join("stat")).ok().as_deref().and_then(parse_start) else {
+            continue;
+        };
+        let command = command_line(&std::fs::read(base.join("cmdline")).unwrap_or_default(), &name);
+        out.push(Proc { pid, start, uid: owner, rss, threads, command });
+    }
+    out
+}
+
+/// RSS samples per process, to tell growth.
+#[derive(Default)]
+pub struct Growth {
+    samples: HashMap<(u32, u64), VecDeque<(Instant, u64)>>,
+}
+
+impl Growth {
+    /// Adds the processes of one read taken at `now`, and forgets those
+    /// that are gone.
+    pub fn add(&mut self, procs: &[Proc], now: Instant) {
+        let alive: std::collections::HashSet<(u32, u64)> = procs.iter().map(|p| (p.pid, p.start)).collect();
+        self.samples.retain(|k, _| alive.contains(k));
+        for p in procs {
+            let ring = self.samples.entry((p.pid, p.start)).or_default();
+            ring.push_back((now, p.rss));
+            // Keep the newest sample at least GROWTH_OVER old, as the base.
+            while ring.len() > 2 && ring[1].0 + GROWTH_OVER <= now {
+                ring.pop_front();
+            }
+        }
+    }
+
+    /// How much `p`'s RSS grew, and whether over the whole ten seconds
+    /// (false: since it was first seen, more recently).
+    pub fn of(&self, p: &Proc) -> (i64, bool) {
+        let Some(ring) = self.samples.get(&(p.pid, p.start)) else { return (0, false) };
+        let (Some(&(first, base)), Some(&(last, now))) = (ring.front(), ring.back()) else { return (0, false) };
+        (now as i64 - base as i64, last.duration_since(first) >= GROWTH_OVER)
+    }
+}
+
+/// Sorting of the list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Memory,
+    Growth,
+}
+
+struct Picker {
+    procs: Vec<Proc>,
+    growth: Growth,
+    order: Order,
+    filter: String,
+    typing: bool,
+    state: TableState,
+    /// The pid selected, kept across refreshes, which reorder the rows.
+    selected: Option<u32>,
+}
+
+impl Picker {
+    /// The rows shown, in order.
+    fn shown(&self) -> Vec<&Proc> {
+        let mut rows: Vec<&Proc> = self.procs.iter().filter(|p| p.command.contains(self.filter.as_str())).collect();
+        match self.order {
+            Order::Memory => rows.sort_by_key(|p| (std::cmp::Reverse(p.rss), p.pid)),
+            Order::Growth => rows.sort_by_key(|p| (std::cmp::Reverse(self.growth.of(p).0), p.pid)),
+        }
+        rows
+    }
+
+    fn refresh(&mut self, uid: u32) {
+        self.procs = read_processes(uid, std::process::id());
+        self.growth.add(&self.procs, Instant::now());
+    }
+
+    /// Puts the cursor on the selected pid, or on the first row.
+    fn place(&mut self) {
+        let shown = self.shown();
+        let at = self.selected.and_then(|pid| shown.iter().position(|p| p.pid == pid));
+        let at = at.or((!shown.is_empty()).then_some(0));
+        self.selected = at.map(|i| shown[i].pid);
+        self.state.select(at);
+    }
+
+    fn step(&mut self, by: isize) {
+        let shown = self.shown();
+        if shown.is_empty() {
+            return;
+        }
+        let at = self.state.selected().unwrap_or(0) as isize;
+        let to = (at + by).clamp(0, shown.len() as isize - 1) as usize;
+        self.selected = Some(shown[to].pid);
+        self.state.select(Some(to));
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [list, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
+        let shown = self.shown();
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        let dim = Style::default().add_modifier(Modifier::DIM);
+        let rows: Vec<Row> = shown
+            .iter()
+            .map(|p| {
+                let (grew, whole) = self.growth.of(p);
+                let text = match grew {
+                    0 => "0".to_string(),
+                    g if g > 0 => format!("+{}", format_size_short(g as u64)),
+                    g => format!("-{}", format_size_short(g.unsigned_abs())),
+                };
+                Row::new(vec![
+                    Cell::from(p.pid.to_string()),
+                    Cell::from(format_size_short(p.rss)),
+                    Cell::from(Span::styled(text, if whole { Style::default() } else { dim })),
+                    Cell::from(p.threads.to_string()),
+                    Cell::from(p.command.clone()),
+                ])
+            })
+            .collect();
+        let header = Row::new(vec!["pid", "RSS", "growth 10s", "thr", "command"]).style(bold);
+        let order = match self.order {
+            Order::Memory => "by memory",
+            Order::Growth => "by growth",
+        };
+        let title = format!(" mviewer top · {} processes · {order} ", shown.len());
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(11),
+                Constraint::Length(4),
+                Constraint::Min(10),
+            ],
+        )
+        .header(header)
+        .block(ratatui::widgets::Block::bordered().title(title))
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        f.render_stateful_widget(table, list, &mut self.state);
+        let help = if self.typing {
+            Line::from(vec![Span::styled(" filter: ", bold), Span::raw(self.filter.clone()), Span::raw("▏")])
+        } else {
+            Line::from(Span::styled(
+                " ↑↓ jk move  Enter watch  s by memory / by growth  / filter  q quit  · growth dim: seen under 10 s",
+                dim,
+            ))
+        };
+        f.render_widget(Paragraph::new(help), foot);
+    }
+}
+
+/// Runs the picker on its own terminal: the pid chosen, or None if the
+/// user left. `uid` is whose processes are listed (0: everyone's).
+pub fn pick(uid: u32) -> Result<Option<u32>> {
+    let mut terminal = ratatui::init();
+    let chosen = run(&mut terminal, uid);
+    ratatui::restore();
+    chosen
+}
+
+fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
+    let mut p = Picker {
+        procs: Vec::new(),
+        growth: Growth::default(),
+        order: Order::Memory,
+        filter: String::new(),
+        typing: false,
+        state: TableState::default(),
+        selected: None,
+    };
+    p.refresh(uid);
+    p.place();
+    let mut last = Instant::now();
+    loop {
+        terminal.draw(|f| p.draw(f))?;
+        let wait = REFRESH.saturating_sub(last.elapsed());
+        if event::poll(wait)? {
+            let TermEvent::Key(key) = event::read()? else { continue };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if p.typing {
+                match key.code {
+                    KeyCode::Enter | KeyCode::Esc => p.typing = false,
+                    KeyCode::Backspace => drop(p.filter.pop()),
+                    KeyCode::Char(c) => p.filter.push(c),
+                    _ => {}
+                }
+                p.place();
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                KeyCode::Enter => return Ok(p.selected),
+                KeyCode::Down | KeyCode::Char('j') => p.step(1),
+                KeyCode::Up | KeyCode::Char('k') => p.step(-1),
+                KeyCode::PageDown => p.step(20),
+                KeyCode::PageUp => p.step(-20),
+                KeyCode::Home | KeyCode::Char('g') => p.step(isize::MIN / 2),
+                KeyCode::End | KeyCode::Char('G') => p.step(isize::MAX / 2),
+                KeyCode::Char('s') => {
+                    p.order = if p.order == Order::Memory { Order::Growth } else { Order::Memory };
+                    p.place();
+                }
+                KeyCode::Char('/') => p.typing = true,
+                _ => {}
+            }
+        }
+        if last.elapsed() >= REFRESH {
+            last = Instant::now();
+            p.refresh(uid);
+            p.place();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_gives_owner_memory_and_threads() {
+        let text = "Name:\tbash\nUmask:\t0002\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n\
+                    VmRSS:\t    5120 kB\nThreads:\t3\n";
+        assert_eq!(parse_status(text), Some((1000, 5120 * 1024, 3, "bash".to_string())));
+        let kernel = "Name:\tkworker/0:1\nUid:\t0\t0\t0\t0\nThreads:\t1\n";
+        assert_eq!(parse_status(kernel), None, "a kernel thread has no RSS");
+    }
+
+    #[test]
+    fn the_start_time_is_found_after_a_name_with_spaces_and_parentheses() {
+        let stat = "4242 (a (b) c) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000000 250";
+        assert_eq!(parse_start(stat), Some(987654));
+    }
+
+    #[test]
+    fn command_lines_are_joined_and_kernel_names_bracketed() {
+        assert_eq!(command_line(b"python3\0-m\0http.server\0", "python3"), "python3 -m http.server");
+        assert_eq!(command_line(b"", "kthreadd"), "[kthreadd]");
+    }
+
+    #[test]
+    fn growth_is_measured_over_ten_seconds_and_restarts_for_a_reused_pid() {
+        let t0 = Instant::now();
+        let p = |rss, start| Proc { pid: 7, start, uid: 1, rss, threads: 1, command: "x".into() };
+        let mut g = Growth::default();
+        g.add(&[p(100, 1)], t0);
+        g.add(&[p(150, 1)], t0 + Duration::from_secs(4));
+        assert_eq!(g.of(&p(150, 1)), (50, false), "seen for 4 s only");
+        for s in 5..=14 {
+            g.add(&[p(100 + 10 * s, 1)], t0 + Duration::from_secs(s));
+        }
+        // Base: the newest sample at least 10 s old (at 4 s: 150).
+        let (grew, whole) = g.of(&p(240, 1));
+        assert!(whole);
+        assert_eq!(grew, 240 - 150);
+        // The same pid, started again: no history.
+        g.add(&[p(10, 2)], t0 + Duration::from_secs(15));
+        assert_eq!(g.of(&p(10, 2)), (0, false));
+    }
+}

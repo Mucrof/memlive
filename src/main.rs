@@ -46,8 +46,18 @@ enum Command {
     /// Works without root for processes of the same user: the address-space
     /// map comes from /proc/<pid>/maps, which needs only read access.
     Attach {
-        /// Process id to watch.
-        pid: u32,
+        /// Process id to watch; without one, pick it from a list, as `top`.
+        pid: Option<u32>,
+        #[command(flatten)]
+        poll: PollArgs,
+    },
+    #[cfg(feature = "collect")]
+    /// Pick a process to watch from a list, by memory or by growth.
+    ///
+    /// Lists your processes (every process as root) with their resident
+    /// memory and its growth over the last ten seconds; Enter watches the
+    /// one selected, as `attach` would, with the options given here.
+    Top {
         #[command(flatten)]
         poll: PollArgs,
     },
@@ -1928,6 +1938,15 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     ("eBPF tracing".into(), checks)
 }
 
+/// The process the user picks from a list of those mviewer may watch (all
+/// of them as root), or None if they leave.
+#[cfg(feature = "collect")]
+fn pick_process() -> Result<Option<u32>> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    mv_tui::picker::pick(uid)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "collect")]
@@ -1937,6 +1956,14 @@ fn main() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Attach { pid, poll } => {
             poll.config()?;
+            let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(()) };
+            let info = target::inspect(pid)?;
+            watch(pid, &poll, summary(&info, false), None)
+        }
+        #[cfg(feature = "collect")]
+        Command::Top { poll } => {
+            poll.config()?;
+            let Some(pid) = pick_process()? else { return Ok(()) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, summary(&info, false), None)
         }

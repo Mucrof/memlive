@@ -8,6 +8,7 @@ while they run, and replayed later.
 
 ```
 mviewer attach PID          # watch a running process
+mviewer top                 # pick one from a list, by memory or by growth
 mviewer run -- cmd args     # start a program and watch it from its first instruction
 ```
 
