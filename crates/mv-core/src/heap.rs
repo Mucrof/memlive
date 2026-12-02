@@ -795,7 +795,16 @@ impl Page {
             (lo, hi) = (lo.min(free[last].0), hi.max(free[last].1));
             last += 1;
         }
-        free.splice(first..last, [(lo, hi)]);
+        // The usual cases (a range alone, or grown by one beside it) without
+        // a splice, which costs several times as much for one element.
+        match last - first {
+            0 => free.insert(first, (lo, hi)),
+            1 => free[first] = (lo, hi),
+            _ => {
+                free[first] = (lo, hi);
+                free.drain(first + 1..last);
+            }
+        }
     }
 
     /// `[lo, hi)` of the page is no longer known to be free.
@@ -810,11 +819,28 @@ impl Page {
             return;
         }
         let (s, e) = (free[first].0, free[last - 1].1);
+        // What is left of the pieces `[first, last)`: the part of the first
+        // before `lo`, and of the last after `hi`. In place where it can be.
         match (s < lo, e > hi) {
+            (false, false) if last == first + 1 => drop(free.remove(first)),
             (false, false) => drop(free.drain(first..last)),
-            (true, false) => drop(free.splice(first..last, [(s, lo)])),
-            (false, true) => drop(free.splice(first..last, [(hi, e)])),
-            (true, true) => drop(free.splice(first..last, [(s, lo), (hi, e)])),
+            (true, false) => {
+                free[first] = (s, lo);
+                free.drain(first + 1..last);
+            }
+            (false, true) => {
+                free[last - 1] = (hi, e);
+                free.drain(first..last - 1);
+            }
+            (true, true) if last == first + 1 => {
+                free[first] = (s, lo);
+                free.insert(first + 1, (hi, e));
+            }
+            (true, true) => {
+                free[first] = (s, lo);
+                free[last - 1] = (hi, e);
+                free.drain(first + 1..last - 1);
+            }
         }
         self.tidy();
     }
