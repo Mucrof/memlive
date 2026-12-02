@@ -36,6 +36,9 @@ const INPUT_POLL: Duration = Duration::from_millis(33);
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
 /// Redraw at least this often, so that transient messages expire on time.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
+/// Shortest time between two frames drawn for new data alone (input
+/// redraws at once): about 30 frames per second.
+const FRAME: Duration = Duration::from_millis(33);
 
 /// Runs the interface, configured by the caller, until the user quits. The terminal is restored even
 /// when drawing fails (and, through ratatui's panic hook, on panics).
@@ -83,7 +86,7 @@ fn event_loop(terminal: &mut DefaultTerminal, mut procs: Processes, mut follow: 
         // frame's time: under a flood of events the picture still updates
         // and keys still work, and the stages before wait (the channel is
         // bounded) rather than pile up events.
-        procs.ingest(Instant::now() + APPLY_BUDGET);
+        let flowing = procs.ingest(Instant::now() + APPLY_BUDGET);
         let before = procs.list.len();
         procs.follow_children(follow.as_deref_mut());
         dirty |= procs.list.len() != before;
@@ -93,13 +96,17 @@ fn event_loop(terminal: &mut DefaultTerminal, mut procs: Processes, mut follow: 
         }
         last_tick = now;
         let shown = (procs.active, procs.shown().view().generation());
-        if dirty || drawn != Some(shown) || last_draw.elapsed() >= IDLE_REDRAW {
+        let since = last_draw.elapsed();
+        if dirty || (drawn != Some(shown) && since >= FRAME) || since >= IDLE_REDRAW {
             terminal.draw(|f| procs.draw(f))?;
             drawn = Some((procs.active, procs.shown().view().generation()));
             last_draw = Instant::now();
             dirty = false;
         }
-        if event::poll(INPUT_POLL)? {
+        // While events flow, input is only looked at, not waited for: the
+        // stages before wait on this one (the channels are bounded), and a
+        // wait here would hold up the program being watched.
+        if event::poll(if flowing { Duration::ZERO } else { INPUT_POLL })? {
             // Handle every queued input event before the next frame, so that
             // held-down keys do not lag behind.
             loop {

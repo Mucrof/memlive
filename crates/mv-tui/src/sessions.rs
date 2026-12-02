@@ -147,8 +147,9 @@ impl Processes {
     /// Applies the messages that arrived, until `deadline`: one message of
     /// each process in turn, the one shown first, so that a busy process
     /// does not keep the others' collectors waiting.
-    pub fn ingest(&mut self, deadline: Instant) {
+    pub fn ingest(&mut self, deadline: Instant) -> bool {
         let n = self.list.len();
+        let mut applied = false;
         loop {
             let mut any = false;
             for k in 0..n {
@@ -160,6 +161,7 @@ impl Processes {
                     Ok(msg) => {
                         p.app.ingest(msg);
                         any = true;
+                        applied = true;
                     }
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
@@ -168,11 +170,11 @@ impl Processes {
                     }
                 }
                 if Instant::now() >= deadline {
-                    return;
+                    return applied;
                 }
             }
             if !any {
-                return;
+                return applied;
             }
         }
     }
