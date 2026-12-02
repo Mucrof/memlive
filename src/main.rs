@@ -565,8 +565,6 @@ extern "C" fn stop_recording(_: libc::c_int) {
     STOP_RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Records `pid` into `path` without the interface (`mviewer record`), until
-/// the program exits, `duration` is over, or the user interrupts.
 /// What `mviewer record` was asked for.
 struct RecordArgs<'a> {
     path: &'a Path,
@@ -600,6 +598,26 @@ fn rolling_path(output: &Path) -> PathBuf {
     output.with_file_name(format!(".{name}.rolling-{}", std::process::id()))
 }
 
+/// Deletes the rolling files that flight recorders killed before they could
+/// clean up left next to `output`: those whose mviewer is gone.
+fn remove_stale_rolling_files(output: &Path) {
+    let name = output.file_name().map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
+    let prefix = format!(".{name}.rolling-");
+    let dir = output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(Ok(owner)) = file.strip_prefix(&prefix).map(str::parse::<u32>) else { continue };
+        let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
+        if owner != std::process::id() && comm.unwrap_or_default().trim() != "mviewer" {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Records `pid` into `path` without the interface (`mviewer record`), until
+/// the program exits, `duration` is over, or the user interrupts; with
+/// `--keep-last`, as a flight recorder.
 #[cfg(feature = "collect")]
 fn record(
     pid: u32,
@@ -619,6 +637,7 @@ fn record(
     // must be able to give back its oldest part.
     let rolling = flight.as_ref().map(|_| rolling_path(path));
     if let Some(rolling) = &rolling {
+        remove_stale_rolling_files(path);
         let dir = rolling.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         mv_format::file::can_punch_holes(dir).context(
             "--keep-last rolls in a file whose oldest part is given back to the file system, which this one cannot \
