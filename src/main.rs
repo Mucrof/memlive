@@ -289,9 +289,11 @@ struct LaunchArgs {
     on_full: OnFull,
     /// How the agent walks call stacks: by frame pointers (fast), or with
     /// the unwind tables (`dwarf`), which also see through code built
-    /// without frame pointers (plain `gcc -O2`, Rust by default), for about
-    /// a microsecond more per call; `auto` takes the unwind tables only when
-    /// the program's C++ library keeps no frame pointers.
+    /// without frame pointers (plain `gcc -O2`, Rust by default), for a
+    /// microsecond or more per call; `auto` walks by frame pointers, and
+    /// where the program's C++ library keeps none, sends a copy of the
+    /// stack above each call, which mviewer unwinds with the library's
+    /// call frame information.
     #[arg(long, value_enum, default_value_t = Unwind::Auto)]
     unwind: Unwind,
     /// Do not record the call stack of each free. They are recorded so that
@@ -1229,24 +1231,17 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     }
     let agent = if use_agent {
-        let unwind = match args.unwind {
-            Unwind::Fp => false,
-            Unwind::Dwarf => true,
-            Unwind::Auto => match frameless_cxx_library(&objects) {
-                Some(lib) => {
-                    notes.push(format!(
-                        "stacks are walked with the unwind tables: {} keeps no frame pointers (--unwind fp walks them \
-                         by frame pointers, faster but losing the code that called new)",
-                        lib.display()
-                    ));
-                    true
-                }
-                None => false,
-            },
+        // Auto: by frame pointers, with a window of the stack where the C++
+        // library loses frames.
+        let (unwind, windows) = match args.unwind {
+            Unwind::Fp => (false, false),
+            Unwind::Dwarf => (true, false),
+            Unwind::Auto => (false, frameless_cxx_library(&objects).is_some()),
         };
         let cfg = mv_trace::agent::AgentConfig {
             drop_when_full: args.on_full == OnFull::Drop,
             unwind,
+            windows,
             free_stacks: !args.no_free_stacks,
             ..Default::default()
         };

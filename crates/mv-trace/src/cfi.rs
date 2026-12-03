@@ -221,6 +221,15 @@ impl Unwinder {
         Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new() }
     }
 
+    /// As [`Unwinder::new`], with the process's mappings read now, while it
+    /// runs: its stacks can then be unwound after it has ended, from the
+    /// files themselves.
+    pub fn with_maps(pid: u32) -> Unwinder {
+        let mut u = Unwinder::new(pid);
+        u.refresh();
+        u
+    }
+
     /// As [`walk`], with the rules of this process's files.
     pub fn walk(&mut self, frames: &[u64], window: &[u64], bp: u64) -> Option<Vec<u64>> {
         walk(frames, window, bp, |ip| self.rule(ip))

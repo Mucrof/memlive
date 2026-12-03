@@ -369,8 +369,9 @@ pub mod agent {
     /// mviewer build stays inactive rather than misreading the memory.
     /// Version 2 adds the calls that change the address space; version 3
     /// the process of each ring and record, for children followed from
-    /// their fork.
-    pub const VERSION: u32 = 4;
+    /// their fork; version 5 the window of the stack after the frames of
+    /// an allocation or a free ([`FLAG_WINDOW`]).
+    pub const VERSION: u32 = 5;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -401,6 +402,18 @@ pub mod agent {
     /// as of every allocation, so that a double free can be shown with the
     /// stacks of both frees.
     pub const FLAG_FREE_STACKS: u32 = 16;
+
+    /// Bit in [`Header::flags`]: after the frames of an allocation or a
+    /// free, add the frame pointer register as the caller left it and the
+    /// [`super::WINDOW_WORDS`] words of stack above the caller's stack
+    /// pointer ([`WINDOW_PAYLOAD`] bytes), from which mviewer unwinds the
+    /// frames of a C++ library that keeps no frame pointer in them, as it
+    /// does for eBPF's windows. Set on x86-64 only.
+    pub const FLAG_WINDOW: u32 = 32;
+
+    /// Bytes of a window after the frames: the frame pointer register, then
+    /// the stack.
+    pub const WINDOW_PAYLOAD: usize = (1 + super::WINDOW_WORDS) * 8;
 
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
@@ -479,7 +492,13 @@ pub mod agent {
         pub _writer_pad: u32,
         /// Bytes read so far (reader).
         pub tail: AtomicU64,
-        pub _reader_pad: [u64; 7],
+        /// With [`FLAG_WINDOW`]: the ring's position after the latest
+        /// record of a program starting (`kind::IMAGE`) for which mviewer
+        /// has read the program's mappings (reader). The agent waits for it
+        /// (at most 200 ms) before the program runs, so that the windows
+        /// of even a short program's stacks can be unwound.
+        pub image_read: AtomicU64,
+        pub _reader_pad: [u64; 6],
     }
 
     /// Size of [`Header`], rounded up so that rings start on a cache line.
@@ -512,8 +531,10 @@ pub mod agent {
         pub args: [u64; 3],
         pub ret: u64,
         pub nframes: u16,
-        /// Bytes of text (a pool's name, a mark's label) after the frames,
-        /// padded to a multiple of 8 in the record.
+        /// Bytes after the frames: text for annotations and names (a pool's
+        /// name, a mark's label), padded to a multiple of 8 in the record;
+        /// for an allocation or a free with [`FLAG_WINDOW`], a window of
+        /// the stack ([`WINDOW_PAYLOAD`] bytes).
         pub payload: u16,
         /// The process of the thread that made the call: the threads of
         /// several processes share the fallback ring.

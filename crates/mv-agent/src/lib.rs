@@ -38,11 +38,11 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
-    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
-    MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader,
-    RingHeader, VERSION, ring_offset, total_bytes,
+    FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, FLAG_WINDOW,
+    HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
+    RING_RETIRED, RecordHeader, RingHeader, VERSION, WINDOW_PAYLOAD, ring_offset, total_bytes,
 };
-use mv_ebpf_common::{func, kind};
+use mv_ebpf_common::{WINDOW_WORDS, func, kind};
 
 mod cxx;
 mod next;
@@ -85,6 +85,8 @@ static TRACE_MAPPINGS: AtomicU32 = AtomicU32::new(0);
 static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
 /// Whether frees carry their call stack (FLAG_FREE_STACKS).
 static FREE_STACKS: AtomicU32 = AtomicU32::new(0);
+/// FLAG_WINDOW: a window of the stack after the frames (x86-64 only).
+static WINDOW: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
@@ -285,6 +287,7 @@ unsafe fn setup() -> bool {
     TRACE_MAPPINGS.store(flags & FLAG_TRACE_MAPPINGS, Ordering::Relaxed);
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
     FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
+    WINDOW.store(if cfg!(target_arch = "x86_64") { flags & FLAG_WINDOW } else { 0 }, Ordering::Relaxed);
     UNWIND_ASKED.store(flags & FLAG_UNWIND, Ordering::Relaxed);
     let unwinder = UNWIND_BACKTRACE.load(Ordering::Acquire) != 0;
     UNWIND.store((flags & FLAG_UNWIND != 0 && unwinder) as u32, Ordering::Relaxed);
@@ -345,7 +348,37 @@ unsafe fn setup() -> bool {
         with_name(&mut rec, 0);
         write_now(t, &mut rec);
     });
+    // mviewer reads the program's mappings when it sees this record, to
+    // unwind the windows of its stacks later, even after a short program
+    // has ended: it is woken for it, and the program waits for it.
+    if WINDOW.load(Ordering::Relaxed) != 0 {
+        wake_reader();
+        let _ = THREAD.try_with(|t| wait_for_maps(t));
+    }
     true
+}
+
+/// Waits until mviewer has read the program's mappings, which it does on
+/// reading the record of its start just written into the thread's ring
+/// (`RingHeader::image_read`, FLAG_WINDOW): at most 200 ms, only while
+/// mviewer reads the rings, and not for a record in the shared fallback
+/// ring.
+unsafe fn wait_for_maps(t: &ThreadState) {
+    let ring = t.ring.get();
+    if ring == FALLBACK || ring == NO_RING_YET {
+        return;
+    }
+    let r = ring_header(ring - 1);
+    let written = r.head.load(Ordering::Relaxed);
+    let start = now();
+    while r.image_read.load(Ordering::Acquire) < written {
+        let t = now();
+        let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
+        if !alive || t - start > 200_000_000 {
+            return;
+        }
+        sleep_us(50);
+    }
 }
 
 /// Puts the calling thread's name after `frames` frames of `rec`, and sets
@@ -517,11 +550,14 @@ unsafe fn claim(tid: u32) -> u32 {
     FALLBACK
 }
 
-/// A record and its stack, laid out as it is written.
+/// A record and its stack, laid out as it is written; `spare` makes room
+/// for what follows the frames (a name, or a window of the stack).
 #[repr(C)]
 struct Local {
     h: RecordHeader,
     frames: [u64; MAX_FRAMES],
+    /// Not initialized: written before it is part of the record.
+    spare: core::mem::MaybeUninit<[u64; WINDOW_PAYLOAD / 8]>,
 }
 
 /// Copies `rec` into ring `index` (size `size`), waiting for room or
@@ -982,7 +1018,29 @@ fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
     Local {
         h: RecordHeader { len: 0, kind: kind_ as u8, func: func_ as u8, args, ..Default::default() },
         frames: [0; MAX_FRAMES],
+        spare: core::mem::MaybeUninit::uninit(),
     }
+}
+
+/// Adds to `rec`, after its frames, the frame pointer register as the
+/// hook's caller left it and the stack above the caller's stack pointer,
+/// as far as the stack's top (`top`, 0 when unknown: zeros), from which
+/// mviewer unwinds the frames of a C++ library without frame pointers
+/// (FLAG_WINDOW). The hook's frame record is at `fp`: on x86-64 it holds the
+/// caller's frame pointer, and the caller's stack pointer is 16 bytes above it,
+/// past the return address.
+#[inline(always)]
+unsafe fn add_window(rec: &mut Local, fp: usize, top: usize) {
+    let start = fp + 16;
+    let words = if top > start { ((top - start) / 8).min(WINDOW_WORDS) } else { 0 };
+    // From the whole record, whose bytes the window may run into past
+    // the frames.
+    let at = (rec as *mut Local as *mut u8).add(RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as *mut u64;
+    at.write_unaligned(*(fp as *const u64));
+    core::ptr::copy_nonoverlapping(start as *const u64, at.add(1), words);
+    core::ptr::write_bytes(at.add(1 + words), 0, WINDOW_WORDS - words);
+    rec.h.payload = WINDOW_PAYLOAD as u16;
+    rec.h.len += WINDOW_PAYLOAD as u16;
 }
 
 /// An allocation function: `real` makes the call and returns the block.
@@ -1016,6 +1074,9 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
         rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
+        if WINDOW.load(Ordering::Relaxed) != 0 {
+            add_window(&mut rec, fp, t.stack_top.get());
+        }
         call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
         ret
     })
@@ -1135,11 +1196,15 @@ unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) 
     let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
     rec.h.entry_ns = at;
     rec.h.ts_ns = at;
-    if FREE_STACKS.load(Ordering::Relaxed) != 0 {
+    let stacks = FREE_STACKS.load(Ordering::Relaxed) != 0;
+    if stacks {
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
         rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
     }
     rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
+    if stacks && WINDOW.load(Ordering::Relaxed) != 0 {
+        add_window(&mut rec, fp, t.stack_top.get());
+    }
     call.finish(&mut rec, at, at, 1);
 }
 

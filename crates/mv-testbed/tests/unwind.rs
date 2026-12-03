@@ -32,9 +32,24 @@ int main(void) {
 /// The stacks of the program's allocations of 32 bytes or more, and the
 /// addresses of leaf, middle and outer.
 fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 3]) {
-    let agent = Agent::create(&AgentConfig { unwind, ..AgentConfig::default() }).expect("creating the agent");
+    let (stacks, f) = stacks_with(AgentConfig { unwind, ..AgentConfig::default() }, exe, None);
+    (stacks.into_iter().map(|(_, s)| s).collect(), [f[0], f[1], f[2]])
+}
+
+/// The sizes and stacks of the allocations of 32 bytes or more of `exe`,
+/// run with the agent configured so and its libraries first looked for in
+/// `libraries`, and the numbers its first line prints.
+fn stacks_with(
+    cfg: AgentConfig,
+    exe: &std::path::Path,
+    libraries: Option<&std::path::Path>,
+) -> (Vec<(u64, Vec<u64>)>, Vec<u64>) {
+    let agent = Agent::create(&cfg).expect("creating the agent");
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    if let Some(dir) = libraries {
+        cmd.env("LD_LIBRARY_PATH", dir);
+    }
     for (k, v) in agent.env() {
         cmd.env(k, v);
     }
@@ -55,14 +70,102 @@ fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 3]) {
             for e in events {
                 match e.body {
                     Body::Stack { id, frames: fr } => drop(frames.insert(id, fr)),
-                    Body::Alloc { size, stack, .. } if size >= 32 => used.push(stack),
+                    Body::Alloc { size, stack, .. } if size >= 32 => used.push((size, stack)),
                     _ => {}
                 }
             }
         }
     }
     drop(reader);
-    (used.iter().filter_map(|s| frames.get(s).cloned()).collect(), [f[0], f[1], f[2]])
+    (used.iter().filter_map(|&(size, s)| Some((size, frames.get(&s)?.clone()))).collect(), f)
+}
+
+/// An operator new without a frame pointer, as Fedora's libstdc++ has: made
+/// with malloc, built without frame pointers into a file named as libstdc++ is.
+const FRAMELESS_NEW: &str = r#"
+#include <stdlib.h>
+void *_Znwm(unsigned long n) { void *p = malloc(n); if (!p) abort(); __asm__ volatile("" : : "r"(p) : "memory"); return p; }
+"#;
+
+/// A program with frame pointers that allocates through that operator new
+/// from two functions, its sites: 32 to 39 bytes from site_a, 48 to 55
+/// from site_b. It ends within a millisecond: the agent makes it wait at
+/// its start until the reader has read its mappings.
+const THROUGH_NEW: &str = r#"
+#include <stdio.h>
+void *_Znwm(unsigned long n);
+__attribute__((noinline)) void *site_a(unsigned long n) { void *p = _Znwm(32 + n); __asm__ volatile("" ::: "memory"); return p; }
+__attribute__((noinline)) void *site_b(unsigned long n) { void *p = _Znwm(48 + n); __asm__ volatile("" ::: "memory"); return p; }
+int main(void) {
+    printf("%lu %lu %lu\n", (unsigned long)site_a, (unsigned long)site_b, (unsigned long)main);
+    fflush(stdout);
+    void *keep[200];
+    for (int i = 0; i < 200; i++) keep[i] = (i & 1) ? site_b(i & 7) : site_a(i & 7);
+    __asm__ volatile("" : : "r"(keep) : "memory");
+    return 0;
+}
+"#;
+
+/// Where the C++ library's operator new keeps no frame pointer, a walk by
+/// frame pointers skips the code that called new; with the agent's window
+/// of the stack, which the reader unwinds with the library's call frame
+/// information, that code is found again.
+#[test]
+fn the_callers_of_a_frameless_operator_new_are_found_from_a_window() {
+    if !mv_trace::agent::built_in() || !cfg!(target_arch = "x86_64") {
+        eprintln!("skipped: needs the preload agent on x86-64");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mv-unwind-{}-window", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (lib_src, src, lib, exe) =
+        (dir.join("new.c"), dir.join("through.c"), dir.join("libstdc++.so.6"), dir.join("through"));
+    std::fs::write(&lib_src, FRAMELESS_NEW).unwrap();
+    std::fs::write(&src, THROUGH_NEW).unwrap();
+    let built = Command::new("gcc")
+        .args(["-O2", "-fomit-frame-pointer", "-fasynchronous-unwind-tables", "-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&lib_src)
+        .status()
+        .is_ok_and(|s| s.success())
+        && Command::new("gcc")
+            .args(["-O2", "-fno-omit-frame-pointer", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .arg("-L")
+            .arg(&dir)
+            .arg("-l:libstdc++.so.6")
+            .status()
+            .is_ok_and(|s| s.success());
+    if !built {
+        eprintln!("skipped: gcc could not build the library and the program");
+        return;
+    }
+    let data = std::fs::read(&lib).unwrap();
+    assert!(!mv_trace::frameless::table(&data).unwrap().is_empty(), "the library's operator new should lose frames");
+    // A return address lies just after its function's start.
+    let within = |a: u64, f: u64| a > f && a < f + 0x80;
+    // The second frame of each allocation through operator new, the first
+    // being in operator new itself.
+    let callers = |windows: bool| {
+        let (all, f) = stacks_with(AgentConfig { windows, ..AgentConfig::default() }, &exe, Some(&dir));
+        let through: Vec<(u64, u64)> =
+            all.into_iter().filter(|(size, s)| *size < 64 && s.len() >= 2).map(|(size, s)| (size, s[1])).collect();
+        (through, f)
+    };
+    let (found, f) = callers(true);
+    assert!(found.len() >= 150, "allocations through operator new seen: {}", found.len());
+    for &(size, ret) in &found {
+        let site = if size < 48 { f[0] } else { f[1] };
+        assert!(within(ret, site), "{size} bytes: caller {ret:#x}, site at {site:#x} ({f:x?})");
+    }
+    let (lost, f) = callers(false);
+    assert!(lost.len() >= 150, "allocations through operator new seen without windows: {}", lost.len());
+    assert!(
+        lost.iter().all(|&(_, ret)| !within(ret, f[0]) && !within(ret, f[1])),
+        "frame pointers alone found the sites: the test shows nothing"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// C++'s library allocates in its own constructor, which can run before
