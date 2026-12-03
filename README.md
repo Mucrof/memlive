@@ -149,8 +149,23 @@ builds `target/release/mviewer` with stable Rust (1.88 or later: edition
 2024 with let chains), including the preload agent. The eBPF programs need a nightly
 toolchain with `rust-src` and `bpf-linker` (see `crates/mv-ebpf/README.md`);
 without them the build warns and mviewer polls /proc instead.
-`MVIEWER_NO_EBPF=1` skips them on purpose. Linux on x86-64 only, glibc for
-the allocator layer.
+`MVIEWER_NO_EBPF=1` skips them on purpose. Linux on x86-64 or 64-bit ARM
+(aarch64), glibc for the allocator layer.
+
+On an ARM machine the same command builds for it. From an x86-64 machine,
+with Debian's or Ubuntu's `gcc-aarch64-linux-gnu` installed (and
+`rustup target add aarch64-unknown-linux-gnu`),
+
+```
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+builds `target/aarch64-unknown-linux-gnu/release/mviewer`, with its agent and
+eBPF programs. Two things differ on ARM: write heat needs the kernel's
+soft-dirty bits, which arm64 kernels do not keep so far, so `c` skips it
+there (`mviewer doctor` says whether a kernel keeps them); and mviewer
+counts memory in pages of 4 KiB, so it does not watch programs on kernels
+built with pages of 16 or 64 KiB (it says so; replaying works anywhere).
 
 ```
 cargo build --release --no-default-features
@@ -178,10 +193,13 @@ cd crates/mv-testbed
 sudo ../../target/release/build/mv-testbed/*/out/heap-[0-9a-f]* --test-threads=1   # and drift, walk, access, ...
 ```
 
-Two scripts there run what a single machine cannot: `glibc-matrix.sh`
+Three scripts there run what a single machine cannot: `glibc-matrix.sh`
 walks the heap of the C++ testbed built in containers of other
-distributions (podman), and `kernel-matrix.sh` runs the root tests on other
-kernels in virtual machines (virtme-ng).
+distributions (podman), `kernel-matrix.sh` runs the root tests on other
+kernels in virtual machines (virtme-ng), and `arm64-machine.sh` runs every
+test, root tests included, in an emulated 64-bit ARM machine (QEMU) booting
+Ubuntu's arm64 kernel, for an x86-64 machine (see the script for how it is
+set up and what the tests are built with).
 
 `cargo run --release -p mv-core --example apply_bench` and `sequence_bench`
 measure the model and the sequencer.
