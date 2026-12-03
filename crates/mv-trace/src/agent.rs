@@ -96,6 +96,9 @@ struct Shared {
     slots: u32,
     ring_bytes: u32,
     fallback_bytes: u32,
+    /// When the memory was made, in clock ticks since boot: a process the
+    /// agent reports as forked or started since started after it.
+    made: u64,
 }
 
 // SAFETY: the memory is only accessed through atomics (control fields) or
@@ -265,6 +268,7 @@ impl Agent {
             slots: cfg.slots,
             ring_bytes: cfg.ring_bytes,
             fallback_bytes: cfg.fallback_bytes,
+            made: boot_ticks(),
         };
         // SAFETY: the file is new, zero-filled and at least a header long;
         // nobody else maps it yet.
@@ -406,6 +410,10 @@ impl Agent {
             shared: self.shared,
             procs: FastMap::from_iter([(pid, target)]),
             ignored: FastMap::default(),
+            refused: FastMap::default(),
+            refusals: Vec::new(),
+            refused_records: 0,
+            owner: kin(pid).and_then(|k| k.owner),
             streams,
             clock,
             pid,
@@ -865,14 +873,51 @@ impl Proc {
 /// When process `pid` started, in clock ticks since boot (field 22 of its
 /// stat file), and whether it still runs (it is neither a zombie nor gone).
 fn process_state(pid: u32) -> Option<(u64, bool)> {
+    kin(pid).map(|k| (k.started, k.running))
+}
+
+/// What the kernel says of a process, to confirm one the agent's memory
+/// names (see [`Reader::unconfirmed`]).
+struct Kin {
+    /// Its parent now.
+    parent: u32,
+    /// When it started, in clock ticks since boot (field 22 of its stat
+    /// file).
+    started: u64,
+    /// Whether it still runs: it is neither a zombie nor gone.
+    running: bool,
+    /// Who owns its files in /proc: its effective user while it may be
+    /// read by that user, root once it is not dumpable (it executed a
+    /// setuid or setgid program, or a program with file capabilities, or
+    /// said so itself), or the root of its user namespace there. A zombie,
+    /// which has no memory left, by its effective user (the owner of its
+    /// directory).
+    owner: Option<u32>,
+}
+
+fn kin(pid: u32) -> Option<Kin> {
+    use std::os::unix::fs::MetadataExt;
     let stat = crate::read_text(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the command name, which is in parentheses and may hold
     // spaces: field 3 (the state) is the first one after ")".
     let rest = stat.rsplit_once(')')?.1;
-    let mut f = rest.split_whitespace();
-    let state = f.next()?;
-    let started = f.nth(22 - 4)?.parse().ok()?;
-    Some((started, !matches!(state, "Z" | "X")))
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let (state, parent, started) = (*f.first()?, f.get(1)?.parse().ok()?, f.get(22 - 3)?.parse().ok()?);
+    let running = !matches!(state, "Z" | "X");
+    let file = if running { format!("/proc/{pid}/stat") } else { format!("/proc/{pid}") };
+    let owner = std::fs::metadata(file).ok().map(|md| md.uid());
+    Some(Kin { parent, started, running, owner })
+}
+
+/// Clock ticks since boot now, the unit of a process's start time in its
+/// stat file.
+fn boot_ticks() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    // SAFETY: sysconf has no preconditions.
+    let hz = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as u64;
+    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / (1_000_000_000 / hz).max(1)
 }
 
 struct Reader {
@@ -882,6 +927,17 @@ struct Reader {
     /// Children that are not followed, whose records are dropped, with
     /// when each started, to tell it from a later process with its pid.
     ignored: FastMap<u32, Option<u64>>,
+    /// Processes the agent's memory named as children that the kernel did
+    /// not confirm (see [`Reader::unconfirmed`]), with when each started:
+    /// their records are dropped and counted lost.
+    refused: FastMap<u32, Option<u64>>,
+    /// The processes refused since the last report, and why, for its
+    /// warning; and the records of refused processes dropped since.
+    refusals: Vec<(u32, String)>,
+    refused_records: u64,
+    /// Who owned the target's files in /proc when reading began (see
+    /// [`Kin::owner`]).
+    owner: Option<u32>,
     /// Where the events of child processes go, when they are followed.
     streams: Option<Arc<dyn crate::Streams>>,
     clock: fn() -> u64,
@@ -1242,11 +1298,19 @@ impl Reader {
             _ => {}
         }
         if !self.procs.contains_key(&pid) {
+            if self.is_refused(pid) {
+                self.refused_records += 1;
+                return;
+            }
             if self.ignored.contains_key(&pid) {
                 return;
             }
             if !self.adopt(pid, ring) {
-                self.unknown += 1;
+                if self.is_refused(pid) {
+                    self.refused_records += 1;
+                } else {
+                    self.unknown += 1;
+                }
                 return;
             }
         }
@@ -1327,10 +1391,17 @@ impl Reader {
         if self.procs.contains_key(&child) {
             return;
         }
-        let Some(p) = self.procs.get_mut(&parent) else {
-            self.ignore(child);
-            return;
-        };
+        if self.is_refused(parent) {
+            return self.refuse(child, format!("its parent, process {parent}, was not followed either"));
+        }
+        if !self.procs.contains_key(&parent) {
+            return self.ignore(child);
+        }
+        if let Some(why) = self.unconfirmed(child, parent, h.pid) {
+            return self.refuse(child, why);
+        }
+        self.refused.remove(&child);
+        let Some(p) = self.procs.get_mut(&parent) else { return };
         let fork = Body::Fork { child, name: name.into() };
         p.held.push(Event { ts_ns: h.ts_ns, tid: forking, src: Source::Agent, body: fork });
         let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, child, true, Source::Agent)) else {
@@ -1366,10 +1437,17 @@ impl Reader {
             return;
         }
         self.ignored.remove(&pid);
-        let Some(p) = self.procs.get_mut(&parent) else {
-            self.ignore(pid);
-            return;
-        };
+        if self.is_refused(parent) {
+            return self.refuse(pid, format!("its parent, process {parent}, was not followed either"));
+        }
+        if !self.procs.contains_key(&parent) {
+            return self.ignore(pid);
+        }
+        if let Some(why) = self.unconfirmed(pid, parent, h.pid) {
+            return self.refuse(pid, why);
+        }
+        self.refused.remove(&pid);
+        let Some(p) = self.procs.get_mut(&parent) else { return };
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::Fork { child: pid, name: name.into() }));
         let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, pid, false, Source::Agent)) else {
             self.ignore(pid);
@@ -1383,6 +1461,64 @@ impl Reader {
         p.images = 1;
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
         self.procs.insert(pid, p);
+    }
+
+    /// Why process `child`, which a record of the agent's memory says
+    /// process `parent` forked or started, and which process `writer` wrote,
+    /// is not to be followed; `None` if the kernel confirms it as the
+    /// program's. Following a process means reading its files in /proc and the
+    /// files it maps, and stopping its threads to read its memory when asked,
+    /// as mviewer, which may be root; and the memory is the program's to write,
+    /// so a record could name the init process, a process of another user or
+    /// one that started before the program. A child is confirmed when it wrote
+    /// the record itself; it still exists (a zombie too); its parent in the
+    /// kernel's eyes is `parent`, which mviewer follows and which still runs as
+    /// the process followed; it started after the agent's memory was made, as
+    /// every process the agent reports since does; and its files in /proc are
+    /// owned as the target's were when reading began, unless the target's were
+    /// root's. That owner is the process's effective user while that user may
+    /// read it, and root once it may not (it executed a setuid program, say):
+    /// mviewer never follows a process its program could not read itself. A
+    /// child whose parent ended before mviewer read its first record has
+    /// another parent by then, and is refused too.
+    fn unconfirmed(&self, child: u32, parent: u32, writer: u32) -> Option<String> {
+        if writer != child {
+            return Some(format!("the record that names it is process {writer}'s"));
+        }
+        let Some(kin) = kin(child) else { return Some("there is no such process".into()) };
+        if kin.parent != parent {
+            return Some(format!("its parent is process {}, not {parent}", kin.parent));
+        }
+        if !self.alive(parent) {
+            return Some(format!("its parent, process {parent}, is not the process followed"));
+        }
+        if kin.started < self.shared.made {
+            return Some("it started before the program's agent".into());
+        }
+        match (self.owner, kin.owner) {
+            (Some(0), _) => None,
+            (Some(program), Some(owner)) if owner == program => None,
+            (Some(program), Some(owner)) => Some(format!("it is user {owner}'s, the program user {program}'s")),
+            _ => Some("who owns it is not known".into()),
+        }
+    }
+
+    /// Follows process `pid` not, for `why`: its records, this one first,
+    /// are dropped and counted lost.
+    fn refuse(&mut self, pid: u32, why: String) {
+        self.refused.insert(pid, process_state(pid).map(|(t, _)| t));
+        self.refused_records += 1;
+        self.refusals.push((pid, why));
+    }
+
+    /// Whether `pid` is a process refused, rather than a later process
+    /// with its pid.
+    fn is_refused(&self, pid: u32) -> bool {
+        match self.refused.get(&pid) {
+            None => false,
+            Some(None) => true,
+            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
+        }
     }
 
     /// Whether `pid` still runs, as the process followed under that pid.
@@ -1529,6 +1665,40 @@ impl Reader {
                 "the agent wrote {count} records of processes mviewer did not know, which were dropped"
             )));
         }
+        self.report_refused();
+    }
+
+    /// Reports the processes refused since the last report (see
+    /// [`Reader::unconfirmed`]), and the records dropped with them, as
+    /// losses of the target.
+    fn report_refused(&mut self) {
+        if self.refused_records == 0 && self.refusals.is_empty() {
+            return;
+        }
+        let count = std::mem::take(&mut self.refused_records);
+        let refusals = std::mem::take(&mut self.refusals);
+        let now = (self.clock)();
+        let Some(target) = self.procs.get_mut(&self.pid) else { return };
+        if count > 0 {
+            target.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
+        }
+        // Each by its pid and why, up to a few.
+        const NAMED: usize = 8;
+        let mut named: Vec<String> = refusals.iter().take(NAMED).map(|(pid, why)| format!("{pid} ({why})")).collect();
+        if refusals.len() > NAMED {
+            named.push(format!("{} more", refusals.len() - NAMED));
+        }
+        let warning = if refusals.is_empty() {
+            format!("mviewer dropped {count} more records of processes it did not follow")
+        } else {
+            format!(
+                "mviewer did not follow processes that the program's records named as its children: {}; it dropped \
+                 their {count} records. It follows such a process only once the kernel shows it to be the \
+                 program's, since the program can write anything into the agent's memory",
+                named.join(", ")
+            )
+        };
+        send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock);
     }
 }
 
