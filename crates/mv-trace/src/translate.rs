@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 
 use mv_core::heap::StackId;
 use mv_core::vma::classify;
-use mv_core::{Body, Event, Perms, Source, Vma, VmaKind};
+use mv_core::{Body, Event, Loss, Perms, Source, Vma, VmaKind};
 use mv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
 const PAGE: u64 = 4096;
@@ -89,11 +89,15 @@ pub struct Translator {
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
     /// Who the events come from.
     source: Source,
-    /// Per thread, the address it freed last, while nothing else of that
-    /// thread came after it: a repeat is the same free reported twice (see
-    /// `translate_with_stack`), and is dropped.
-    /// Looked up for every allocation and free: a fast hash of the thread.
-    last_free: mv_core::heap::FastMap<u32, u64>,
+    /// Per thread, the address it freed last, the size the call gave (0 if
+    /// none) and whether it was the thread's first free, while nothing else
+    /// of that thread came after it: a repeat is the same free reported
+    /// twice (see `translate_with_stack`), and is dropped. Looked up for
+    /// every allocation and free: a fast hash of the thread.
+    last_free: mv_core::heap::FastMap<u32, (u64, u64, bool)>,
+    /// Under eBPF, the threads seen freeing, until they end: the kernel
+    /// reports a thread's first free twice.
+    freeing: mv_core::heap::FastMap<u32, ()>,
     /// Frees reported twice, whose repeat was dropped.
     pub repeated_frees: u64,
     /// The allocator probed is glibc's, whose chunk header before each
@@ -168,6 +172,7 @@ impl Translator {
             symbolize: None,
             source: Source::Ebpf,
             last_free: Default::default(),
+            freeing: Default::default(),
             repeated_frees: 0,
             glibc_headers: true,
         }
@@ -221,6 +226,7 @@ impl Translator {
             symbolize,
             source: self.source,
             last_free: Default::default(),
+            freeing: Default::default(),
             repeated_frees: 0,
             glibc_headers: self.glibc_headers,
         }
@@ -336,9 +342,24 @@ impl Translator {
         // of its stack pointer when it is preempted there); no other thread can
         // be given the block before the inner free has released it. (Freeing a
         // block twice in a row is a double free, which allocators stop the
-        // program for.)
-        if r.kind == kind::FREE && self.last_free.insert(r.tid, a[0]) == Some(a[0]) {
+        // program for.) An allocation whose state the eBPF programs lost comes
+        // between too (`kind::ALLOC_LOST`); one the agent dropped is not seen.
+        // A repeat that is not a sized free's inner call is counted and shown,
+        // since a double free in a row looks the same: as the kernel's second
+        // report if it repeats the thread's first free under eBPF, which is
+        // expected, and as a repeated free otherwise. A third report is a
+        // repeated free.
+        let first = r.kind == kind::FREE && self.source == Source::Ebpf && self.freeing.insert(r.tid, ()).is_none();
+        if r.kind == kind::FREE
+            && let Some((addr, given, was_first)) = self.last_free.insert(r.tid, (a[0], a[2], first))
+            && addr == a[0]
+        {
             self.repeated_frees += 1;
+            if !(given != 0 && a[2] == 0) {
+                let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
+                let body = Body::Lost { loss, count: 1 };
+                out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: self.source, body });
+            }
             return;
         }
         let src = self.source;
@@ -464,7 +485,12 @@ impl Translator {
                 }
                 push(r.ts_ns, Body::ThreadStart { tid: child, name: n });
             }
-            kind::TASK_EXIT => push(r.ts_ns, Body::ThreadExit { tid: a[0] as u32 }),
+            kind::TASK_EXIT => {
+                let tid = a[0] as u32;
+                self.freeing.remove(&tid);
+                self.last_free.remove(&tid);
+                push(r.ts_ns, Body::ThreadExit { tid });
+            }
             kind::TASK_RENAME => push(r.ts_ns, Body::ThreadRename { tid: a[0] as u32, name: name([a[1], a[2]]) }),
             kind::EXEC => {
                 if a[1] != 0 {
@@ -484,6 +510,12 @@ impl Translator {
                 }
             }
             kind::STACK_POINTER => push(r.ts_ns, Body::StackPointer { tid: r.tid, sp: a[0] }),
+            // An allocation of the thread whose state the eBPF programs
+            // lost (they counted it): it came between the thread's last
+            // free and its next, which is then no repeat.
+            kind::ALLOC_LOST => {
+                self.last_free.remove(&r.tid);
+            }
             _ => {}
         }
     }
@@ -618,8 +650,15 @@ mod tests {
     fn a_free_the_probe_reported_twice_is_taken_once() {
         let mut t = Translator::new(None, |_, _| None);
         assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
-        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty(), "the same free, nothing in between");
-        assert_eq!(t.repeated_frees, 1);
+        // The same free, nothing in between: dropped, and counted, since a
+        // double free in a row looks the same. The thread's first free
+        // repeated is the kernel's second report; a third is a repeat.
+        let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
+        let repeat = Body::Lost { loss: Loss::RepeatedFree, count: 1 };
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [twice.clone()]);
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [repeat.clone()]);
+        assert_eq!(t.repeated_frees, 2);
         // Allocated again and freed again: two frees.
         let mut out = Vec::new();
         let alloc = AllocRecord {
@@ -645,8 +684,8 @@ mod tests {
         // Something else of the thread in between (a system call, a sample
         // of its stack pointer) does not make it a second free.
         run(&mut t, rec(kind::MADVISE, 1, 1, [0x9000, 4096, 4, 0, 0, 0], 0));
-        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
-        assert_eq!(t.repeated_frees, 2);
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [repeat]);
+        assert_eq!(t.repeated_frees, 3);
         // A sized free calling the free that is probed too (mimalloc's
         // sized operator delete): the first, with its size, is kept.
         let mut out = Vec::new();
@@ -656,8 +695,25 @@ mod tests {
             run(&mut t, sized)[0].body,
             Body::Free { addr: 0x7000, size: Some(48), stack: mv_core::heap::NO_STACK }
         );
+        // That one is the same call, not a repeat: nothing is counted.
         assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
-        assert_eq!(t.repeated_frees, 3);
+        assert_eq!(t.repeated_frees, 4);
+        // Another thread's first free, reported twice, after a thread that
+        // ended had its id: the kernel's second report again.
+        let mut exit = rec(kind::TASK_EXIT, 9, 9, [12, 0, 0, 0, 0, 0], 0);
+        exit.tid = 12;
+        run(&mut t, exit);
+        let mut other = rec_free(0x8000, 0x41);
+        other.tid = 12;
+        assert_eq!(run(&mut t, other).len(), 1);
+        assert_eq!(bodies(run(&mut t, other)), [twice]);
+        // An allocation whose state the eBPF programs lost came between:
+        // the free of its block, at the same address, is its own.
+        run(&mut t, rec(kind::ALLOC_LOST, 0, 9, [0; 6], 0));
+        assert_eq!(
+            bodies(run(&mut t, rec_free(0x7000, 0x41))),
+            [Body::Free { addr: 0x7000, size: Some(0x38), stack: mv_core::heap::NO_STACK }]
+        );
     }
 
     #[test]

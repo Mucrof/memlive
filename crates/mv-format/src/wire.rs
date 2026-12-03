@@ -88,10 +88,12 @@ pub struct Process {
 /// glibc's records (arenas, bins, caches, malloc's parameters, what malloc_trim
 /// would give back), in the walk and in the model; version 13, the collector's
 /// architecture and page size in each process's description, for the header of
-/// the viewer's recording. New fields go into [`Process`], which comes after
-/// the version is checked, not into [`Hello`], whose fields an older or newer
-/// viewer must still decode to find the version.
-pub const VERSION: u32 = 13;
+/// the viewer's recording; version 14, losses by kind, collectors' warnings and
+/// failures and the collection method as events, and the ledger they make in
+/// the model. New fields go into [`Process`], which comes after the version is
+/// checked, not into [`Hello`], whose fields an older or newer viewer must
+/// still decode to find the version.
+pub const VERSION: u32 = 14;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

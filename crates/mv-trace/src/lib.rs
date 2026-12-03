@@ -38,9 +38,9 @@ use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
-use mv_core::{Body, Event, Message, Source};
+use mv_core::{Body, Event, Layer, Loss, Message, Source};
 use mv_ebpf_common::{
-    AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss,
+    AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, lost, role, rss,
 };
 
 use mv_proc::mapped;
@@ -194,6 +194,10 @@ pub struct TraceConfig {
     /// with uprobes, since its calls to the annotation API were bound at its
     /// start, to nothing.
     pub agent_allocs: bool,
+    /// Entries of the eBPF programs' table of allocation calls in progress
+    /// (`ALLOC_STATE`, 16384 by default): set smaller only to test that the
+    /// calls it loses are counted.
+    pub alloc_state_entries: Option<u32>,
 }
 
 impl Default for TraceConfig {
@@ -209,6 +213,7 @@ impl Default for TraceConfig {
             program: None,
             from_start: false,
             agent_allocs: false,
+            alloc_state_entries: None,
         }
     }
 }
@@ -897,14 +902,15 @@ fn load(cfg: &TraceConfig) -> Result<Ebpf> {
     if !built_in() {
         bail!("this mviewer was built without eBPF support (see crates/mv-ebpf/README.md)");
     }
-    let ebpf = EbpfLoader::new()
-        .map_max_entries("EVENTS", cfg.ring_bytes)
-        .map_max_entries("LIVE", cfg.live_capacity)
-        .load(OBJECT)
-        .map_err(|e| {
-            let hint = if unsafe { libc::geteuid() } != 0 { " (eBPF needs root: run mviewer with sudo)" } else { "" };
-            anyhow::anyhow!("loading the eBPF programs: {e}{hint}")
-        })?;
+    let mut loader = EbpfLoader::new();
+    loader.map_max_entries("EVENTS", cfg.ring_bytes).map_max_entries("LIVE", cfg.live_capacity);
+    if let Some(entries) = cfg.alloc_state_entries {
+        loader.map_max_entries("ALLOC_STATE", entries);
+    }
+    let ebpf = loader.load(OBJECT).map_err(|e| {
+        let hint = if unsafe { libc::geteuid() } != 0 { " (eBPF needs root: run mviewer with sudo)" } else { "" };
+        anyhow::anyhow!("loading the eBPF programs: {e}{hint}")
+    })?;
     Ok(ebpf)
 }
 
@@ -1395,7 +1401,7 @@ impl Reader {
         let mut last_cost = Instant::now();
         let mut last_verify = Instant::now();
         let mut rss_updates = 0u64;
-        let mut lost_seen = 0u64;
+        let mut lost_seen = [0u64; lost::SLOTS as usize];
         while !stop.load(Ordering::Relaxed) {
             let mut pfd = libc::pollfd { fd: self.ring.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
@@ -1528,6 +1534,9 @@ impl Reader {
                 return;
             }
         }
+        // What was lost since the last reading.
+        self.read_counters(&mut rss_updates, &mut lost_seen);
+        self.send();
     }
 
     fn target(&mut self) -> &mut Proc {
@@ -1753,9 +1762,10 @@ impl Reader {
         self.known = seen;
     }
 
-    /// The target's memory counters, and the records lost: those may have
-    /// been of any process followed, so each is told.
-    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut u64) {
+    /// The target's memory counters, and the losses of each kind (see
+    /// `mv_ebpf_common::lost`): those may have been of any process
+    /// followed, so each is told, at the time of the latest loss.
+    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut [u64; lost::SLOTS as usize]) {
         let now = mv_core_clock();
         let get = |i| self.rss.get(&i, 0).unwrap_or(0);
         let updates = get(rss::UPDATES);
@@ -1765,19 +1775,40 @@ impl Reader {
                 Body::Rss { file: get(rss::FILE), anon: get(rss::ANON), swap: get(rss::SWAP), shmem: get(rss::SHMEM) };
             self.target().batch.push(Event::new(now, Source::Ebpf, body));
         }
-        let lost: u64 = self.lost.get(&0, 0).map(|v| v.iter().sum()).unwrap_or(0);
-        if lost > *lost_seen {
-            let count = lost - *lost_seen;
-            *lost_seen = lost;
-            self.stats.lost.store(lost, Ordering::Relaxed);
+        for slot in 0..lost::SLOTS {
+            let total: u64 = self.lost.get(&slot, 0).map(|v| v.iter().sum()).unwrap_or(0);
+            let seen = &mut lost_seen[slot as usize];
+            if total <= *seen {
+                continue;
+            }
+            let count = total - *seen;
+            *seen = total;
+            self.stats.lost.fetch_add(count, Ordering::Relaxed);
+            let at = self.lost.get(&(lost::SLOTS + slot), 0).ok().and_then(|v| v.iter().copied().max());
+            let ts = at.filter(|&t| t > 0 && t <= now).unwrap_or(now);
+            let loss = ebpf_loss(slot);
             for p in self.followed.procs.values_mut() {
-                p.batch.push(Event::new(now, Source::Ebpf, Body::Lost { count }));
-                let _ = p.tx.send(Message::Warning(format!(
-                    "the eBPF ring buffer overflowed: {count} events lost; the map is corrected by the next /proc \
-                     snapshot"
-                )));
+                p.batch.push(Event::new(ts, Source::Ebpf, Body::Lost { loss, count }));
             }
         }
+    }
+}
+
+/// The kind of loss the eBPF programs count in `slot`.
+fn ebpf_loss(slot: u32) -> Loss {
+    match slot {
+        lost::RING_MAPS => Loss::EbpfRing(Layer::Mappings),
+        lost::RING_THREADS => Loss::EbpfRing(Layer::Threads),
+        lost::RING_HEAP => Loss::EbpfRing(Layer::Heap),
+        lost::STATE_MAPS => Loss::EbpfState(Layer::Mappings),
+        lost::STATE_THREADS => Loss::EbpfState(Layer::Threads),
+        lost::STATE_HEAP => Loss::EbpfState(Layer::Heap),
+        lost::FLIGHT_MAPS => Loss::EbpfInFlight(Layer::Mappings),
+        lost::FLIGHT_THREADS => Loss::EbpfInFlight(Layer::Threads),
+        lost::FLIGHT_HEAP => Loss::EbpfInFlight(Layer::Heap),
+        lost::LIVE => Loss::EbpfLive,
+        lost::CHILDREN => Loss::ChildNotFollowed,
+        _ => Loss::EbpfUnmarked,
     }
 }
 

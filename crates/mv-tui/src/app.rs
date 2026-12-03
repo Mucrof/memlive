@@ -379,6 +379,10 @@ pub struct App {
     pub recording: Option<RecordingInfo>,
     /// Where marks set by the user go, so that they are recorded too.
     pub marks_tx: Option<SyncSender<Message>>,
+    /// What the interface itself found (children not followed) and has not
+    /// sent through `marks_tx` yet, which was full: the interface never
+    /// waits for room there (see [`App::report`]).
+    outbox: Vec<Event>,
     /// Asks the heap walker for a walk, when this session has one.
     pub walker: Option<SyncSender<()>>,
     /// Asks the collectors to keep the contents of a range at a mark
@@ -598,6 +602,7 @@ impl App {
             player: None,
             recording: None,
             marks_tx: None,
+            outbox: Vec::new(),
             walker: None,
             capturer: None,
             marks_pending: 0,
@@ -1430,6 +1435,33 @@ impl App {
         }
     }
 
+    /// Puts `body`, something the interface itself found (a child not
+    /// followed), into the session's stream, so that the recording keeps it as
+    /// it keeps marks; without a stream, into the model shown.
+    pub fn report(&mut self, body: Body) {
+        let ev = Event::new(self.live.last_ts_ns(), mv_core::Source::Launcher, body);
+        if self.marks_tx.is_none() {
+            self.live.apply(ev);
+            return;
+        }
+        self.outbox.push(ev);
+        self.flush_outbox();
+    }
+
+    /// Sends what [`App::report`] keeps, if there is room now.
+    fn flush_outbox(&mut self) {
+        if self.outbox.is_empty() {
+            return;
+        }
+        let Some(tx) = &self.marks_tx else { return };
+        match tx.try_send(Message::Events(std::mem::take(&mut self.outbox))) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(Message::Events(events))) => self.outbox = events,
+            // The collectors are gone: nothing will be recorded any more.
+            Err(_) => {}
+        }
+    }
+
     fn set_mark(&mut self) {
         // Numbered among the user's own marks: the program's (MV_MARK) can
         // be many.
@@ -1578,6 +1610,7 @@ impl App {
     /// Advances playback by `elapsed` wall time. Returns true if the view
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
+        self.flush_outbox();
         let read = self.poll_biography() | self.poll_findings() | self.poll_samples();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.

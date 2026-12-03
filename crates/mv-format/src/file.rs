@@ -68,11 +68,13 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// would give back), in walk events and, for the latest walk, in the model;
 /// version 23, the prefix every build reads, after the version: who wrote the
 /// file (the tool, its commit), the machine's architecture and page size, and
-/// how changes were collected. Older files cannot be read: neither their
-/// keyframes nor their events decode with the newer model. From version 23 on,
-/// a build that cannot read a file still reads its prefix, and its refusal
-/// names the build that wrote the file.
-pub const VERSION: u32 = 23;
+/// how changes were collected; version 24, losses by kind, collectors' warnings
+/// and failures and the collection method as events, and the ledger they make
+/// in the model, which keyframes carry. Older files cannot be read: neither
+/// their keyframes nor their events decode with the newer model. From version
+/// 23 on, a build that cannot read a file still reads its prefix, and its
+/// refusal names the build that wrote the file.
+pub const VERSION: u32 = 24;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

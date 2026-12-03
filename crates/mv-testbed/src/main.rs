@@ -10,8 +10,16 @@
 //! prints how many of each call succeeded (`calls mmap N munmap N mprotect N
 //! mremap N madvise N`), then `quiet`, on stdout, and sleeps until it is
 //! killed, leaving its mappings in place for comparison with /proc/<pid>/maps.
+//!
+//! `mv-testbed alloc-threads THREADS ROUNDS` runs THREADS threads that each
+//! allocate a 64-byte block with malloc and free it at once, ROUNDS times,
+//! all at the same time, to test how mviewer counts the allocation calls it
+//! loses. Each block is freed by the thread that allocated it, before its next
+//! one. Then the program prints `allocs N` (the calls made) and `done`, waits
+//! for a line on its input, and ends without its threads ending first, so that
+//! glibc does not free their caches' blocks on the way out.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -180,6 +188,41 @@ fn mmap_storm(threads: usize, seconds: f64) {
     }
 }
 
+/// See the crate's documentation.
+fn alloc_threads(threads: usize, rounds: u64) {
+    let finished = Arc::new(AtomicU64::new(0));
+    let start = Arc::new(std::sync::Barrier::new(threads));
+    for _ in 0..threads {
+        let (finished, start) = (finished.clone(), start.clone());
+        thread::spawn(move || {
+            start.wait();
+            for _ in 0..rounds {
+                // SAFETY: a block of 64 bytes, freed once, by this thread.
+                unsafe {
+                    let p = std::hint::black_box(libc::malloc(64));
+                    libc::free(p);
+                }
+            }
+            finished.fetch_add(1, Ordering::AcqRel);
+            // Stays: a thread that ends has glibc free its cache's blocks.
+            loop {
+                thread::park();
+            }
+        });
+    }
+    while finished.load(Ordering::Acquire) < threads as u64 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "allocs {}", threads as u64 * rounds);
+    let _ = writeln!(out, "done");
+    let _ = out.flush();
+    drop(out);
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -188,8 +231,13 @@ fn main() {
             let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3.0);
             mmap_storm(threads, seconds);
         }
+        Some("alloc-threads") => {
+            let threads = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(16);
+            let rounds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10_000);
+            alloc_threads(threads, rounds);
+        }
         _ => {
-            eprintln!("usage: mv-testbed mmap-storm [THREADS] [SECONDS]");
+            eprintln!("usage: mv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS]");
             std::process::exit(2);
         }
     }

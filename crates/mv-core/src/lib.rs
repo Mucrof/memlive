@@ -13,6 +13,7 @@ pub mod filter;
 pub mod focus;
 pub mod heap;
 pub mod layout;
+pub mod ledger;
 pub mod memory;
 pub mod model;
 pub mod pages;
@@ -26,5 +27,6 @@ pub mod vma;
 pub mod walk;
 
 pub use event::{Body, Counters, Event, ExitInfo, MAX_BATCH, Message, PIPELINE_DEPTH, Source, VmaUsage, pipeline};
+pub use ledger::{Collector, Layer, Layers, Ledger, Loss};
 pub use model::{ChildProcess, Model};
 pub use vma::{Perms, Vma, VmaKind};

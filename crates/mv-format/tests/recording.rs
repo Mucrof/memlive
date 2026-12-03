@@ -128,7 +128,56 @@ fn replay_reaches_any_position_in_any_order() {
 
 /// A live session's writer keeps no model and takes keyframes from the
 /// interface, which answers each request where it stands, after the batch that
-/// made it due. The recording replays as one whose writer made its own.
+/// made it due. The recording replays as one whose writer made its own. Losses,
+/// collectors' failures and messages, and the collection method, make the
+/// model's ledger, which keyframes carry: a replay shows at every position the
+/// ledger the session had there, healed layers and collapsed messages included.
+#[test]
+fn the_ledger_replays_through_keyframes() {
+    use mv_core::{Collector, Layer, Layers, Loss};
+    let mut events = session(20_000, 11);
+    for (i, e) in events.iter_mut().enumerate() {
+        e.body = match i % 1000 {
+            100 => Body::Lost { loss: Loss::EbpfState(Layer::Mappings), count: 1 + i as u64 % 7 },
+            200 => Body::Lost { loss: Loss::AgentRing, count: 3 },
+            300 => Body::Warning { from: Collector::Poller, text: format!("warning {}", i / 3000).into() },
+            400 => Body::Synced { drift_bytes: 0, started_ns: e.ts_ns - 1 },
+            500 if i == 12_500 => Body::Fault {
+                from: Collector::Pages,
+                stops: Layers::of(&[Layer::Pages]),
+                text: "the page scanner panicked".into(),
+            },
+            600 => Body::Collection { method: if i < 10_000 { "eBPF" } else { "polling /proc 10 Hz" }.into() },
+            _ => continue,
+        };
+    }
+    let path = temp_path("ledger");
+    write(&path, &events);
+    let reader = Reader::open(&path).unwrap();
+    let keyframes = reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe).count();
+    assert!(keyframes >= 3, "several keyframes over the session: {keyframes}");
+    let mut player = Player::new(reader);
+    for n in [0usize, 150, 5_150, 12_499, 12_501, 19_999, 20_000, 7_777] {
+        player.seek_index(n as u64).unwrap();
+        let mut m = Model::default();
+        events[..n].iter().cloned().for_each(|e| m.apply(e));
+        assert_eq!(player.model().ledger(), m.ledger(), "position {n}");
+    }
+    player.seek_index(20_000).unwrap();
+    let ledger = player.model().ledger();
+    assert_eq!(ledger.count(Loss::AgentRing), 60);
+    assert_eq!(ledger.method().map(|(_, m)| m), Some("polling /proc 10 Hz"));
+    // The mappings healed at the comparison after their last loss; the heap
+    // waits for a heap walk; the page scanner's failure stops its layer.
+    assert!(!ledger.layer(Layer::Mappings).unwrap().is_marked());
+    assert!(ledger.layer(Layer::Heap).unwrap().degraded_since.is_some());
+    assert_eq!(ledger.layer(Layer::Pages).unwrap().stopped.map(|(_, c)| c), Some(Collector::Pages));
+    // Seven distinct warnings, each kept once with its count.
+    let warnings = ledger.notes().iter().filter(|n| n.text.starts_with("warning")).count();
+    assert_eq!(warnings, 7);
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn keyframes_from_outside_replay_like_the_writers_own() {
     let events = session(20_000, 9);

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 mod common;
 
 use common::{Pipeline, snapshot};
-use mv_core::{Message, Model};
+use mv_core::{Layer, Loss, Message, Model};
 use mv_proc::target::{MapsRead, read_maps};
 use mv_trace::{AllocMode, TraceConfig, Tracer};
 
@@ -98,9 +98,19 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     let _ = child.wait();
     drop(tracer);
 
-    eprintln!("{events} events, {lost} lost, drift {} bytes, {} syncs", model.drift_bytes(), model.syncs());
+    // Calls in flight when tracing started on the running storm are counted
+    // as such: the snapshot taken after the attach holds what they did. Nothing
+    // else may be lost.
+    let ledger = model.ledger();
+    let in_flight: u64 = [Layer::Mappings, Layer::Threads].map(|l| ledger.count(Loss::EbpfInFlight(l))).iter().sum();
+    eprintln!(
+        "{events} events, {lost} lost ({}), drift {} bytes, {} syncs",
+        ledger.summary(),
+        model.drift_bytes(),
+        model.syncs()
+    );
     assert!(events > 10_000, "the storm produced only {events} events");
-    assert_eq!(lost, 0, "events were lost, so drift would be expected");
+    assert_eq!(lost - in_flight, 0, "events were lost, so drift would be expected: {}", ledger.summary());
     let truth = coverage(truth.iter());
     if before != truth {
         let only_model: Vec<_> = before.iter().filter(|r| !truth.contains(r)).take(10).collect();

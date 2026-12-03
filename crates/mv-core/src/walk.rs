@@ -110,6 +110,15 @@ pub struct HeapWalk {
     pub caches: Vec<WalkedCache>,
 }
 
+impl HeapWalk {
+    /// Whether the walk read the whole heap, so that it heals a degraded
+    /// heap: it left nothing out, neither an arena whose lock a thread held nor
+    /// a part damaged or beyond its time budget, which `skipped` names.
+    pub fn complete(&self) -> bool {
+        self.skipped.is_empty()
+    }
+}
+
 /// One arena as the walk found it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkedArena {

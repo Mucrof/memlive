@@ -325,7 +325,7 @@ impl Reconciler {
                     self.shadow.apply(e.clone());
                     out.push(e);
                 }
-                let done = at(Body::Synced { drift_bytes: r.drift_bytes });
+                let done = at(Body::Synced { drift_bytes: r.drift_bytes, started_ns });
                 self.shadow.apply(done.clone());
                 out.push(done);
             }
@@ -456,6 +456,6 @@ mod reconcile_tests {
         rec.pass(traced(20, Body::unmap(0x1000, 0x2000)), &mut out);
         out.clear();
         rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
-        assert!(matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0 }, .. }]), "{out:?}");
+        assert!(matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0, .. }, .. }]), "{out:?}");
     }
 }

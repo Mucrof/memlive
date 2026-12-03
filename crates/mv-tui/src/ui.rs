@@ -295,20 +295,42 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             dim(),
         ),
     ]);
-    // Lost events make the map possibly wrong until the next /proc
-    // snapshot corrects it: say so where it is seen.
-    let lost = app.view().lost_events();
-    let line = if lost > 0 {
-        let mut spans = vec![Span::styled(
-            format!(" DEGRADED: {lost} events lost "),
-            Style::new().fg(Color::Black).bg(Color::Red).bold(),
-        )];
-        spans.extend(line.spans);
-        Line::from(spans)
-    } else {
-        line
-    };
-    f.render_widget(Paragraph::new(line), line2);
+    // A loss makes its layer possibly wrong until it heals, and a collector
+    // that failed stops the layers only it fed: say so where it is seen, layer
+    // by layer.
+    let mut spans = marked_layers(app);
+    spans.extend(line.spans);
+    f.render_widget(Paragraph::new(Line::from(spans)), line2);
+}
+
+/// The header's badges for the layers of the model shown that a loss made
+/// possibly wrong ("DEGRADED heap: 1204 lost · W heals"), and for those a
+/// collector's failure stopped ("FAILED heap: the agent"). Empty when all
+/// is whole.
+fn marked_layers(app: &App) -> Vec<Span<'static>> {
+    let ledger = app.view().ledger();
+    let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
+    let mut degraded = Vec::new();
+    let mut failed = Vec::new();
+    for (layer, st) in ledger.marked() {
+        if let Some((_, by)) = st.stopped {
+            failed.push(format!("{} ({})", layer.name(), by.describe()));
+        } else if st.degraded_since.is_some() {
+            let heals = match layer {
+                mv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W heals",
+                _ => "",
+            };
+            degraded.push(format!("{}: {} lost{heals}", layer.name(), st.lost));
+        }
+    }
+    let mut spans = Vec::new();
+    if !failed.is_empty() {
+        spans.push(Span::styled(format!(" FAILED {} ", failed.join(" · ")), badge));
+    }
+    if !degraded.is_empty() {
+        spans.push(Span::styled(format!(" DEGRADED {} ", degraded.join(" · ")), badge));
+    }
+    spans
 }
 
 /// What tracing allocations costs the program: as measured by the agent,
@@ -2056,7 +2078,17 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
 /// stays resident is bloat.
 fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let heap = app.view().heap();
-    let [table_area, notes] = Layout::vertical([Constraint::Min(5), Constraint::Length(9)]).areas(area);
+    // What collection lost, at the moment shown.
+    let losses = loss_lines(app);
+    let losses_height = (losses.len() as u16 + 2).min(area.height / 3).max(3);
+    let [table_area, losses_area, notes] =
+        Layout::vertical([Constraint::Min(5), Constraint::Length(losses_height), Constraint::Length(9)]).areas(area);
+    f.render_widget(
+        Paragraph::new(losses)
+            .wrap(Wrap { trim: false })
+            .block(table_block(" losses, and the layers they touched ".into())),
+        losses_area,
+    );
     let rows = arena_rows(app.view());
     let size = |b: u64| format_size_short(b);
     let malloc = heap.malloc.clone();
@@ -2151,6 +2183,48 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Line::styled("   until they are freed, so live is too low and free too high there", dim()),
     ];
     f.render_widget(Paragraph::new(text), notes);
+}
+
+/// The losses of the model shown, kind by kind, then the state of each layer
+/// they touched.
+fn loss_lines(app: &App) -> Vec<Line<'static>> {
+    let ledger = app.view().ledger();
+    let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
+    let mut lines = Vec::new();
+    for (loss, t) in ledger.losses() {
+        let when = if t.first_ns == t.last_ns {
+            format!("at {}", rel(t.first_ns))
+        } else {
+            format!("{} to {}, {} reports", rel(t.first_ns), rel(t.last_ns), t.reports)
+        };
+        let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} {} ", t.count, loss.unit()), style.bold()),
+            Span::raw(loss.describe()),
+            Span::styled(format!("  ({when})"), dim()),
+        ]));
+    }
+    for (layer, st) in ledger.layers() {
+        let state = match (st.stopped, st.degraded_since, st.healed) {
+            (Some((at, by)), _, _) => format!("stopped at {}: {} failed", rel(at), by.describe()),
+            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), st.lost),
+            (None, None, Some((at, how))) => format!(
+                "healed at {} by {}",
+                rel(at),
+                match how {
+                    mv_core::ledger::Heal::Synced => "a comparison with /proc",
+                    mv_core::ledger::Heal::Walked => "a complete heap walk",
+                }
+            ),
+            (None, None, None) => "whole".to_string(),
+        };
+        let style = if st.is_marked() { Style::new().fg(Color::Red) } else { dim() };
+        lines.push(Line::styled(format!(" {}: {state}", layer.name()), style));
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled(" nothing lost so far", dim()));
+    }
+    lines
 }
 
 /// The name of an arena's bin: what it holds.
@@ -2471,12 +2545,15 @@ fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
             Color::Cyan,
             format!("{start:0aw$x}-{end:0aw$x} {:>12} for thread {tid}", format_size_short(end - start)),
         ),
-        Body::Lost { count } if e.src == mv_core::Source::Agent => (
-            "LOST  ",
-            Color::Red,
-            format!("{count} allocator calls lost by the agent (a full ring, or one the program damaged)"),
-        ),
-        Body::Lost { count } => ("LOST  ", Color::Red, format!("{count} events lost by the eBPF ring buffer")),
+        // The kernel's expected second report of a first free is listed,
+        // but not in the color of a loss.
+        Body::Lost { loss, count } if !loss.noted() => {
+            ("lost  ", Color::DarkGray, format!("{count} {}", loss.describe()))
+        }
+        Body::Lost { loss, count } => ("LOST  ", Color::Red, format!("{count} {}", loss.describe())),
+        Body::Warning { from, text } => ("warn  ", Color::Yellow, format!("{}: {text}", from.describe())),
+        Body::Fault { from, text, .. } => ("FAILED", Color::Red, format!("{} stopped: {text}", from.describe())),
+        Body::Collection { method } => ("method", Color::Yellow, format!("collection now: {method}")),
         Body::Usage(_)
         | Body::Counters(_)
         | Body::PageRuns { .. }

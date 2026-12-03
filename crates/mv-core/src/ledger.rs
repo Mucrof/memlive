@@ -1,0 +1,716 @@
+//! What collection lost, which collectors failed, and what they said.
+//!
+//! Every loss, every collector's failure and every warning is an event
+//! with its source and its time ([`Body::Lost`], [`Body::Fault`],
+//! [`Body::Warning`], and [`Body::Collection`] for the collection method in
+//! force). The model applies them to its [`Ledger`], which keyframes carry,
+//! so that a replay shows at every moment what the live session showed then.
+//!
+//! The ledger also says which layer of the model each loss made wrong, and
+//! when that layer healed: the address space and the threads at a comparison
+//! with /proc begun after their last loss, the heap at a complete heap walk
+//! after its last loss. A layer whose only collector failed stays marked until
+//! the end.
+//!
+//! [`Body::Lost`]: crate::Body::Lost
+//! [`Body::Fault`]: crate::Body::Fault
+//! [`Body::Warning`]: crate::Body::Warning
+//! [`Body::Collection`]: crate::Body::Collection
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::event::Source;
+
+/// The parts of the model a loss can make wrong, or a failure stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Layer {
+    /// The mappings of the address space.
+    Mappings,
+    /// The threads.
+    Threads,
+    /// The allocator layer: blocks, frees and pools.
+    Heap,
+    /// Which pages are in RAM (residency).
+    Pages,
+    /// Access heat.
+    Access,
+    /// Copy-on-write sharing.
+    Sharing,
+    /// The names of the code on call stacks.
+    Names,
+    /// Memory contents captured at marks.
+    Contents,
+}
+
+impl Layer {
+    pub const ALL: [Layer; 8] = [
+        Layer::Mappings,
+        Layer::Threads,
+        Layer::Heap,
+        Layer::Pages,
+        Layer::Access,
+        Layer::Sharing,
+        Layer::Names,
+        Layer::Contents,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::Mappings => "mappings",
+            Layer::Threads => "threads",
+            Layer::Heap => "heap",
+            Layer::Pages => "pages",
+            Layer::Access => "access",
+            Layer::Sharing => "sharing",
+            Layer::Names => "names",
+            Layer::Contents => "contents",
+        }
+    }
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// A set of layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Layers(u16);
+
+impl Layers {
+    pub const NONE: Layers = Layers(0);
+
+    pub fn of(layers: &[Layer]) -> Layers {
+        Layers(layers.iter().fold(0, |bits, l| bits | l.bit()))
+    }
+
+    pub fn with(self, layer: Layer) -> Layers {
+        Layers(self.0 | layer.bit())
+    }
+
+    pub fn contains(self, layer: Layer) -> bool {
+        self.0 & layer.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Layer> {
+        Layer::ALL.into_iter().filter(move |l| self.contains(*l))
+    }
+}
+
+/// What collects: where a message or a failure comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Collector {
+    /// mviewer setting collection up: what it could not start, and why.
+    Setup,
+    /// Polling /proc: mappings, threads, memory counters, the exit.
+    Poller,
+    /// The page scanner: which pages are in RAM.
+    Pages,
+    /// Access heat.
+    Access,
+    /// Copy-on-write sharing.
+    Sharing,
+    /// The eBPF programs and their reader.
+    Ebpf,
+    /// The preload agent and its reader.
+    Agent,
+    /// The names of the code on call stacks.
+    Symbols,
+    /// The heap walker.
+    Walker,
+    /// Copies of memory contents at marks.
+    Capture,
+    /// The sequencer, which puts events in order.
+    Sequencer,
+    /// The recorder.
+    Recorder,
+    /// The interface.
+    Interface,
+}
+
+impl Collector {
+    pub const ALL: [Collector; 13] = [
+        Collector::Setup,
+        Collector::Poller,
+        Collector::Pages,
+        Collector::Access,
+        Collector::Sharing,
+        Collector::Ebpf,
+        Collector::Agent,
+        Collector::Symbols,
+        Collector::Walker,
+        Collector::Capture,
+        Collector::Sequencer,
+        Collector::Recorder,
+        Collector::Interface,
+    ];
+
+    /// Its name in one word, as `MVIEWER_PANIC` takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Collector::Setup => "setup",
+            Collector::Poller => "poller",
+            Collector::Pages => "pages",
+            Collector::Access => "access",
+            Collector::Sharing => "sharing",
+            Collector::Ebpf => "ebpf",
+            Collector::Agent => "agent",
+            Collector::Symbols => "symbols",
+            Collector::Walker => "walker",
+            Collector::Capture => "capture",
+            Collector::Sequencer => "sequencer",
+            Collector::Recorder => "recorder",
+            Collector::Interface => "interface",
+        }
+    }
+
+    /// What it is, in a few words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Collector::Setup => "setting up",
+            Collector::Poller => "polling /proc",
+            Collector::Pages => "the page scanner",
+            Collector::Access => "access heat",
+            Collector::Sharing => "the sharing scanner",
+            Collector::Ebpf => "eBPF",
+            Collector::Agent => "the agent",
+            Collector::Symbols => "the symbol reader",
+            Collector::Walker => "the heap walker",
+            Collector::Capture => "captures",
+            Collector::Sequencer => "the sequencer",
+            Collector::Recorder => "the recorder",
+            Collector::Interface => "the interface",
+        }
+    }
+
+    /// The source its events carry.
+    pub fn source(self) -> Source {
+        match self {
+            Collector::Poller => Source::ProcPoll,
+            Collector::Pages | Collector::Access | Collector::Sharing => Source::PageScan,
+            Collector::Ebpf => Source::Ebpf,
+            Collector::Agent => Source::Agent,
+            Collector::Walker | Collector::Capture => Source::Walker,
+            Collector::Sequencer => Source::Reconcile,
+            Collector::Setup | Collector::Symbols | Collector::Recorder | Collector::Interface => Source::Launcher,
+        }
+    }
+
+    /// The collector named `name` (see [`Collector::name`]).
+    pub fn named(name: &str) -> Option<Collector> {
+        Collector::ALL.into_iter().find(|c| c.name() == name.trim())
+    }
+}
+
+/// A kind of loss, each counted on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Loss {
+    /// The eBPF ring buffer was full: records of this layer did not fit.
+    EbpfRing(Layer),
+    /// An eBPF program lost a call's state between its entry and its return
+    /// (its map was full or the entry was evicted), or had no room to watch
+    /// a process that shares the target's memory.
+    EbpfState(Layer),
+    /// A call in flight when tracing started on the running program: its
+    /// return came without the state of its entry. The snapshot or heap
+    /// walk taken at the attach may not hold what it did.
+    EbpfInFlight(Layer),
+    /// State mode: the table of live blocks was full.
+    EbpfLive,
+    /// Calls of threads the eBPF programs had no room to mark (`ENTERED`
+    /// full): their losses may be counted as calls in flight at the attach,
+    /// or the other way round.
+    EbpfUnmarked,
+    /// The agent's rings were full under `--on-full drop`: records dropped.
+    AgentRing,
+    /// Agent records found damaged: a record that did not add up, or a head or
+    /// tail no writer leaves, made the reader skip what the ring held, counted
+    /// as one record.
+    AgentDamaged,
+    /// Agent records of a ring two writers wrote (`RING_BROKEN`): a process
+    /// forked without the fork handlers wrote into its parent's ring, which is
+    /// read no more; its records are counted.
+    AgentBroken,
+    /// Records of a process the agent's reader did not know.
+    AgentUnknown,
+    /// Frees dropped because they repeat the same thread's previous free,
+    /// with no allocation of that thread between: a double free in a row,
+    /// which allocators stop the program for, looks so, and so does the
+    /// free of a block whose allocation the agent dropped.
+    RepeatedFree,
+    /// Frees dropped as the kernel's second report of a thread's first
+    /// free, which it gives under uprobes when return probes are in use.
+    /// Expected, so it is no message; counted, because a double free right
+    /// after a thread's first free would look the same.
+    FirstFreeTwice,
+    /// Children of the target not followed, for lack of room.
+    ChildNotFollowed,
+}
+
+impl Loss {
+    /// The layer of the model it makes wrong, if any.
+    pub fn layer(self) -> Option<Layer> {
+        match self {
+            Loss::EbpfRing(l) | Loss::EbpfState(l) | Loss::EbpfInFlight(l) => Some(l),
+            Loss::EbpfLive | Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken => Some(Layer::Heap),
+            Loss::EbpfUnmarked
+            | Loss::AgentUnknown
+            | Loss::RepeatedFree
+            | Loss::FirstFreeTwice
+            | Loss::ChildNotFollowed => None,
+        }
+    }
+
+    /// What its count counts.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Loss::EbpfRing(_) | Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown => {
+                "records"
+            }
+            Loss::EbpfState(_) | Loss::EbpfInFlight(_) | Loss::EbpfUnmarked => "calls",
+            Loss::EbpfLive => "blocks",
+            Loss::RepeatedFree | Loss::FirstFreeTwice => "frees",
+            Loss::ChildNotFollowed => "children",
+        }
+    }
+
+    /// What happened, in a sentence without its count.
+    pub fn describe(self) -> String {
+        let of = |l: Layer| match l {
+            Layer::Mappings => "the address space",
+            Layer::Threads => "threads",
+            Layer::Heap => "the heap",
+            other => other.name(),
+        };
+        match self {
+            Loss::EbpfRing(l) => format!("records of {} did not fit in the eBPF ring buffer", of(l)),
+            Loss::EbpfState(l) => {
+                format!("calls of {} lost between entry and return: the eBPF programs' state map was full", of(l))
+            }
+            Loss::EbpfInFlight(l) => {
+                format!("calls of {} in flight when tracing started, seen only at their return", of(l))
+            }
+            Loss::EbpfLive => "blocks not kept: the eBPF table of live blocks was full".into(),
+            Loss::EbpfUnmarked => {
+                "calls of threads the eBPF programs had no room to mark: their losses are not told from calls in \
+                 flight at the start"
+                    .into()
+            }
+            Loss::AgentRing => {
+                "allocator calls dropped by the agent: a ring was full (--on-full drop, or mviewer read nothing for \
+                 over a second)"
+                    .into()
+            }
+            Loss::AgentDamaged => {
+                "agent records dropped as damaged: the program wrote over its rings (one for each place the reader \
+                 skipped to the ring's end)"
+                    .into()
+            }
+            Loss::AgentBroken => {
+                "agent records dropped from rings two writers wrote: a process forked without the fork handlers wrote \
+                 into its parent's"
+                    .into()
+            }
+            Loss::AgentUnknown => "agent records of a process mviewer did not know".into(),
+            Loss::RepeatedFree => {
+                "frees dropped because they repeat the thread's previous free (a double free in a row looks so, and \
+                 so does the free of a block whose allocation the agent dropped)"
+                    .into()
+            }
+            Loss::FirstFreeTwice => {
+                "frees dropped as the kernel's second report of a thread's first free (a double free right after it \
+                 would look the same)"
+                    .into()
+            }
+            Loss::ChildNotFollowed => "child processes not followed, for lack of room".into(),
+        }
+    }
+
+    /// Whether its first loss is a message. The kernel's second report of a
+    /// thread's first free comes in every session traced with uprobes: it
+    /// is counted and listed with the losses, but tells nothing new.
+    pub fn noted(self) -> bool {
+        self != Loss::FirstFreeTwice
+    }
+}
+
+/// How much of one kind was lost, and when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub count: u64,
+    /// The events that reported it.
+    pub reports: u64,
+    pub first_ns: u64,
+    pub last_ns: u64,
+}
+
+/// How a layer healed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Heal {
+    /// A comparison with /proc made the model agree with it.
+    Synced,
+    /// A complete heap walk corrected every block.
+    Walked,
+}
+
+/// The state of one layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerState {
+    /// Degraded since this time: its first loss since it was last whole.
+    pub degraded_since: Option<u64>,
+    /// Lost since then, in the units of the kinds that made it wrong.
+    pub lost: u64,
+    /// The time of its latest loss.
+    pub last_loss_ns: u64,
+    /// When it last healed, and how.
+    pub healed: Option<(u64, Heal)>,
+    /// The failure of the collector that fed it: when, and which.
+    pub stopped: Option<(u64, Collector)>,
+}
+
+impl LayerState {
+    /// Whether it may be wrong now: degraded, or stopped.
+    pub fn is_marked(&self) -> bool {
+        self.degraded_since.is_some() || self.stopped.is_some()
+    }
+}
+
+/// What a message is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteKind {
+    Warning(Collector),
+    Fault(Collector),
+    /// The first loss of a kind.
+    Loss(Loss),
+    /// The collection method changed.
+    Collection,
+}
+
+impl NoteKind {
+    /// Where it comes from, in a few words.
+    pub fn source(self) -> &'static str {
+        match self {
+            NoteKind::Warning(c) | NoteKind::Fault(c) => c.describe(),
+            NoteKind::Loss(Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown) => {
+                "the agent"
+            }
+            NoteKind::Loss(Loss::RepeatedFree | Loss::FirstFreeTwice) => "the translator",
+            NoteKind::Loss(Loss::ChildNotFollowed) => "the interface",
+            NoteKind::Loss(_) => "eBPF",
+            NoteKind::Collection => "collection",
+        }
+    }
+}
+
+/// A message, kept once however often it came.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub kind: NoteKind,
+    pub text: Arc<str>,
+    pub first_ns: u64,
+    pub last_ns: u64,
+    /// How many times it came.
+    pub count: u64,
+}
+
+/// The most distinct messages a ledger keeps; those beyond are counted.
+pub const MAX_NOTES: usize = 256;
+
+/// Losses, failures and messages so far (see the module's documentation).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ledger {
+    /// Each kind of loss seen, in the order of its first loss.
+    losses: Vec<(Loss, Tally)>,
+    /// Each layer that lost something or was stopped, in the order of the
+    /// first time.
+    layers: Vec<(Layer, LayerState)>,
+    /// Distinct messages, oldest first.
+    notes: Vec<Note>,
+    /// Messages beyond [`MAX_NOTES`], counted but not kept, and the time of
+    /// the latest.
+    more: u64,
+    more_last_ns: u64,
+    /// The collection method in force, and since when.
+    method: Option<(u64, Arc<str>)>,
+}
+
+impl Ledger {
+    /// `count` of `loss` at `ts_ns`.
+    pub fn lost(&mut self, ts_ns: u64, loss: Loss, count: u64) {
+        if count == 0 {
+            return;
+        }
+        match self.losses.iter_mut().find(|(l, _)| *l == loss) {
+            Some((_, t)) => {
+                t.count += count;
+                t.reports += 1;
+                t.first_ns = t.first_ns.min(ts_ns);
+                t.last_ns = t.last_ns.max(ts_ns);
+            }
+            None => {
+                self.losses.push((loss, Tally { count, reports: 1, first_ns: ts_ns, last_ns: ts_ns }));
+                if loss.noted() {
+                    self.note(ts_ns, NoteKind::Loss(loss), loss.describe().into());
+                }
+            }
+        }
+        if let Some(layer) = loss.layer() {
+            let st = self.layer_mut(layer);
+            if st.degraded_since.is_none() {
+                st.degraded_since = Some(ts_ns);
+                st.lost = 0;
+            }
+            st.lost += count;
+            st.last_loss_ns = st.last_loss_ns.max(ts_ns);
+        }
+    }
+
+    /// A collector's message.
+    pub fn warning(&mut self, ts_ns: u64, from: Collector, text: Arc<str>) {
+        self.note(ts_ns, NoteKind::Warning(from), text);
+    }
+
+    /// A collector failed; `stops` are the layers only it fed.
+    pub fn fault(&mut self, ts_ns: u64, from: Collector, stops: Layers, text: Arc<str>) {
+        self.note(ts_ns, NoteKind::Fault(from), text);
+        for layer in stops.iter() {
+            let st = self.layer_mut(layer);
+            if st.stopped.is_none() {
+                st.stopped = Some((ts_ns, from));
+            }
+        }
+    }
+
+    /// Changes are collected by `method` from `ts_ns` on. Only a change is
+    /// a message: the first method is the session's.
+    pub fn collection(&mut self, ts_ns: u64, method: Arc<str>) {
+        if self.method.as_ref().is_some_and(|(_, m)| *m == method) {
+            return;
+        }
+        if self.method.is_some() {
+            self.note(ts_ns, NoteKind::Collection, format!("collection now: {method}").into());
+        }
+        self.method = Some((ts_ns, method));
+    }
+
+    /// A comparison with /proc begun at `started_ns` made the model agree
+    /// with it, at `ts_ns`: the mappings and the threads heal if their last
+    /// loss came before the comparison began. The poller lists threads in
+    /// the same pass as the mappings.
+    pub fn synced(&mut self, ts_ns: u64, started_ns: u64) {
+        self.heal(Layer::Mappings, started_ns, ts_ns, Heal::Synced);
+        self.heal(Layer::Threads, started_ns, ts_ns, Heal::Synced);
+    }
+
+    /// A complete heap walk of the moment `ts_ns` corrected every block: the
+    /// heap heals if its last loss came before.
+    pub fn walked(&mut self, ts_ns: u64) {
+        self.heal(Layer::Heap, ts_ns, ts_ns, Heal::Walked);
+    }
+
+    fn heal(&mut self, layer: Layer, from_ns: u64, ts_ns: u64, how: Heal) {
+        if let Some((_, st)) = self.layers.iter_mut().find(|(l, _)| *l == layer)
+            && st.degraded_since.is_some()
+            && from_ns > st.last_loss_ns
+        {
+            st.degraded_since = None;
+            st.lost = 0;
+            st.healed = Some((ts_ns, how));
+        }
+    }
+
+    fn layer_mut(&mut self, layer: Layer) -> &mut LayerState {
+        let i = match self.layers.iter().position(|(l, _)| *l == layer) {
+            Some(i) => i,
+            None => {
+                self.layers.push((layer, LayerState::default()));
+                self.layers.len() - 1
+            }
+        };
+        &mut self.layers[i].1
+    }
+
+    fn note(&mut self, ts_ns: u64, kind: NoteKind, text: Arc<str>) {
+        if let Some(n) = self.notes.iter_mut().find(|n| n.kind == kind && n.text == text) {
+            n.count += 1;
+            n.first_ns = n.first_ns.min(ts_ns);
+            n.last_ns = n.last_ns.max(ts_ns);
+            return;
+        }
+        if self.notes.len() >= MAX_NOTES {
+            self.more += 1;
+            self.more_last_ns = self.more_last_ns.max(ts_ns);
+            return;
+        }
+        self.notes.push(Note { kind, text, first_ns: ts_ns, last_ns: ts_ns, count: 1 });
+    }
+
+    /// Each kind of loss seen, in the order of its first loss.
+    pub fn losses(&self) -> &[(Loss, Tally)] {
+        &self.losses
+    }
+
+    /// How much of `loss` was lost.
+    pub fn count(&self, loss: Loss) -> u64 {
+        self.losses.iter().find(|(l, _)| *l == loss).map_or(0, |(_, t)| t.count)
+    }
+
+    /// Losses that made a layer of the model wrong, in their units.
+    pub fn layer_losses(&self) -> u64 {
+        self.losses.iter().filter(|(l, _)| l.layer().is_some()).map(|(_, t)| t.count).sum()
+    }
+
+    /// Each layer that lost something or was stopped.
+    pub fn layers(&self) -> impl Iterator<Item = (Layer, &LayerState)> {
+        self.layers.iter().map(|(l, st)| (*l, st))
+    }
+
+    pub fn layer(&self, layer: Layer) -> Option<&LayerState> {
+        self.layers.iter().find(|(l, _)| *l == layer).map(|(_, st)| st)
+    }
+
+    /// The layers that may be wrong now: degraded, or stopped.
+    pub fn marked(&self) -> impl Iterator<Item = (Layer, &LayerState)> {
+        self.layers().filter(|(_, st)| st.is_marked())
+    }
+
+    /// Distinct messages, oldest first.
+    pub fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    /// Messages beyond those kept, and the time of the latest.
+    pub fn more(&self) -> (u64, u64) {
+        (self.more, self.more_last_ns)
+    }
+
+    /// Every message so far, repeats and those not kept included.
+    pub fn message_count(&self) -> u64 {
+        self.notes.iter().map(|n| n.count).sum::<u64>() + self.more
+    }
+
+    /// The collection method in force, and since when.
+    pub fn method(&self) -> Option<(u64, &str)> {
+        self.method.as_ref().map(|(t, m)| (*t, &**m))
+    }
+
+    /// Nothing lost, failed or said.
+    pub fn is_empty(&self) -> bool {
+        self.losses.is_empty() && self.layers.is_empty() && self.notes.is_empty() && self.more == 0
+    }
+
+    /// The losses in a line, for reports ("3 records of the heap did not
+    /// fit…; …"), empty without any.
+    pub fn summary(&self) -> String {
+        self.losses
+            .iter()
+            .map(|(l, t)| format!("{} {}: {}", t.count, l.unit(), l.describe()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_counts_on_its_own_and_only_kinds_with_a_layer_degrade_it() {
+        let mut l = Ledger::default();
+        l.lost(10, Loss::EbpfRing(Layer::Heap), 3);
+        l.lost(20, Loss::EbpfRing(Layer::Heap), 2);
+        l.lost(30, Loss::EbpfState(Layer::Mappings), 1);
+        l.lost(40, Loss::RepeatedFree, 4);
+        l.lost(45, Loss::FirstFreeTwice, 2);
+        l.lost(50, Loss::AgentUnknown, 0);
+        assert_eq!(l.count(Loss::EbpfRing(Layer::Heap)), 5);
+        assert_eq!(l.losses()[0].1, Tally { count: 5, reports: 2, first_ns: 10, last_ns: 20 });
+        assert_eq!((l.count(Loss::RepeatedFree), l.count(Loss::AgentUnknown)), (4, 0));
+        assert_eq!(l.layer_losses(), 6);
+        let marked: Vec<(Layer, u64)> = l.marked().map(|(layer, st)| (layer, st.lost)).collect();
+        assert_eq!(marked, [(Layer::Heap, 5), (Layer::Mappings, 1)]);
+        // The first loss of each kind is a message, once; the kernel's
+        // second report of a thread's first free is none.
+        assert_eq!(l.count(Loss::FirstFreeTwice), 2);
+        assert_eq!(l.notes().len(), 3);
+        assert_eq!(l.message_count(), 3);
+    }
+
+    #[test]
+    fn layers_heal_only_after_their_last_loss() {
+        let mut l = Ledger::default();
+        l.lost(100, Loss::EbpfState(Layer::Mappings), 1);
+        l.lost(100, Loss::EbpfInFlight(Layer::Threads), 1);
+        l.lost(100, Loss::AgentRing, 7);
+        // A comparison begun before the loss heals nothing.
+        l.synced(150, 100);
+        assert!(l.layer(Layer::Mappings).unwrap().is_marked());
+        l.synced(250, 101);
+        let st = *l.layer(Layer::Mappings).unwrap();
+        assert_eq!((st.degraded_since, st.lost, st.healed), (None, 0, Some((250, Heal::Synced))));
+        assert!(!l.layer(Layer::Threads).unwrap().is_marked());
+        // The heap heals at a walk after its last loss only.
+        assert!(l.layer(Layer::Heap).unwrap().is_marked());
+        l.walked(100);
+        assert!(l.layer(Layer::Heap).unwrap().is_marked());
+        l.walked(101);
+        assert_eq!(l.layer(Layer::Heap).unwrap().healed, Some((101, Heal::Walked)));
+        // A loss after healing degrades it again, counting from there.
+        l.lost(300, Loss::AgentRing, 2);
+        let st = *l.layer(Layer::Heap).unwrap();
+        assert_eq!((st.degraded_since, st.lost), (Some(300), 2));
+        assert_eq!(l.count(Loss::AgentRing), 9);
+    }
+
+    #[test]
+    fn a_fault_stops_its_layers_for_good() {
+        let mut l = Ledger::default();
+        l.fault(5, Collector::Agent, Layers::of(&[Layer::Heap]), "the agent's reader panicked".into());
+        l.walked(10);
+        let st = *l.layer(Layer::Heap).unwrap();
+        assert_eq!(st.stopped, Some((5, Collector::Agent)));
+        assert!(st.is_marked());
+        assert!(matches!(l.notes(), [Note { kind: NoteKind::Fault(Collector::Agent), .. }]));
+    }
+
+    #[test]
+    fn messages_collapse_and_are_capped_with_a_count() {
+        let mut l = Ledger::default();
+        for t in 0..3 {
+            l.warning(t, Collector::Poller, "the same".into());
+        }
+        assert_eq!(l.notes().len(), 1);
+        let n = &l.notes()[0];
+        assert_eq!((n.count, n.first_ns, n.last_ns), (3, 0, 2));
+        for i in 0..MAX_NOTES + 10 {
+            l.warning(100 + i as u64, Collector::Walker, format!("message {i}").into());
+        }
+        assert_eq!(l.notes().len(), MAX_NOTES);
+        assert_eq!(l.more(), (11, 100 + MAX_NOTES as u64 + 9));
+        assert_eq!(l.message_count(), 3 + MAX_NOTES as u64 + 10);
+    }
+
+    #[test]
+    fn only_a_change_of_method_is_a_message() {
+        let mut l = Ledger::default();
+        l.collection(1, "eBPF + malloc + /proc each 1s".into());
+        l.collection(2, "eBPF + malloc + /proc each 1s".into());
+        assert!(l.notes().is_empty());
+        l.collection(3, "polling /proc 10 Hz".into());
+        assert_eq!(l.method(), Some((3, "polling /proc 10 Hz")));
+        assert_eq!(&*l.notes()[0].text, "collection now: polling /proc 10 Hz");
+    }
+
+    #[test]
+    fn every_collector_is_found_by_its_name() {
+        for c in Collector::ALL {
+            assert_eq!(Collector::named(c.name()), Some(c));
+        }
+        assert_eq!(Collector::named("nothing"), None);
+    }
+}

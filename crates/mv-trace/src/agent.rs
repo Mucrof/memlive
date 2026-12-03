@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
-use mv_core::{Body, Event, Message, Source};
+use mv_core::{Body, Event, Loss, Message, Source};
 use mv_ebpf_common::agent::{
     ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
     Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_RETIRED,
@@ -831,10 +831,11 @@ struct Proc {
     /// Counters of its rings that were given back (their thread exited).
     retired: Totals,
     reported_lost: u64,
-    /// Records of its rings found damaged, which the reader dropped, and how
-    /// many of them were reported.
+    /// Records of its rings lost to damage, not reported yet: records that did
+    /// not add up, or a head or tail no writer leaves; and the records of rings
+    /// two writers wrote.
     damaged: u64,
-    reported_damaged: u64,
+    broken: u64,
     /// Program images it started the agent in; the target's first is its
     /// start, any later one a program it executed.
     images: u32,
@@ -854,7 +855,7 @@ impl Proc {
             retired: Totals::default(),
             reported_lost: 0,
             damaged: 0,
-            reported_damaged: 0,
+            broken: 0,
             images: 0,
             started,
             symbols,
@@ -1141,7 +1142,7 @@ impl Reader {
                 // Cannot happen with a well-behaved program; if it scribbled
                 // over the ring, skip what is there rather than misread it.
                 r.tail.store(head, Ordering::Release);
-                self.lose(r.pid.load(Ordering::Relaxed), 1);
+                self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentDamaged, 1);
                 break;
             };
             let len = len as usize;
@@ -1191,15 +1192,17 @@ impl Reader {
             }
         }
         r.tail.store(head, Ordering::Release);
-        self.lose(r.pid.load(Ordering::Relaxed), lost.max(1));
+        self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentBroken, lost.max(1));
     }
 
-    /// Counts `count` records lost to damage in the rings: process `pid`'s,
-    /// as the ring says, or the target's when the reader does not know it.
-    fn lose(&mut self, pid: u32, count: u64) {
+    /// Counts `count` records lost as `loss` (damage in a ring, or a ring
+    /// two writers wrote): process `pid`'s, as the ring says, or the
+    /// target's when the reader does not know it.
+    fn lose(&mut self, pid: u32, loss: Loss, count: u64) {
         let pid = if self.procs.contains_key(&pid) { pid } else { self.pid };
         if let Some(p) = self.procs.get_mut(&pid) {
-            p.damaged = p.damaged.saturating_add(count);
+            let n = if loss == Loss::AgentBroken { &mut p.broken } else { &mut p.damaged };
+            *n = n.saturating_add(count);
         }
     }
 
@@ -1486,22 +1489,16 @@ impl Reader {
         if t.lost > p.reported_lost {
             let count = t.lost - p.reported_lost;
             p.reported_lost = t.lost;
-            p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
-            let warning = format!(
-                "the agent dropped {count} allocator calls because a ring was full (--on-full drop, or mviewer \
-                 read nothing for over a second)"
-            );
-            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+            p.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentRing, count }));
         }
-        if p.damaged > p.reported_damaged {
-            let count = p.damaged - p.reported_damaged;
-            p.reported_damaged = p.damaged;
-            p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
-            let warning = format!(
-                "mviewer dropped {count} records of the agent that it found damaged: the program wrote over its \
-                 rings, or a process it forked without the fork handlers wrote into its parent's"
-            );
-            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+        // Each kind is a message of the ledger at its first loss, which
+        // says what happened.
+        for (loss, count) in
+            [(Loss::AgentDamaged, std::mem::take(&mut p.damaged)), (Loss::AgentBroken, std::mem::take(&mut p.broken))]
+        {
+            if count > 0 {
+                p.held.push(Event::new(now, Source::Agent, Body::Lost { loss, count }));
+            }
         }
     }
 
@@ -1525,9 +1522,10 @@ impl Reader {
         }
         if self.unknown > 0 {
             let count = std::mem::take(&mut self.unknown);
-            let _ = target.tx.send(Message::Warning(format!(
-                "the agent wrote {count} records of processes mviewer did not know, which were dropped"
-            )));
+            let now = (self.clock)();
+            if let Some(p) = self.procs.get_mut(&self.pid) {
+                p.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentUnknown, count }));
+            }
         }
     }
 }

@@ -3,6 +3,7 @@
 //! The collection pipeline mviewer runs, in-process, for the tests that
 //! trace a testbed program with eBPF (they need root).
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -35,6 +36,9 @@ pub struct Pipeline {
     pub snapshot_forks: bool,
     /// Those copies, by child.
     pub forks: Vec<(u32, Model)>,
+    /// Where what reaches the model is recorded too, if asked (see
+    /// [`Pipeline::record`]).
+    recording: Option<(PathBuf, mv_format::Writer)>,
 }
 
 impl Pipeline {
@@ -52,7 +56,39 @@ impl Pipeline {
             events: 0,
             snapshot_forks: false,
             forks: Vec::new(),
+            recording: None,
         }
+    }
+
+    /// Records from now on what reaches the model, as mviewer's recorder
+    /// does, with keyframes every few hundred events, so that a test can
+    /// compare a replay with what it saw live.
+    pub fn record(&mut self, name: &str) {
+        let path = std::env::temp_dir().join(format!("mviewer-test-{}-{name}.mvr", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let header = mv_format::Header { version: mv_format::file::VERSION, ..Default::default() };
+        let cfg = mv_format::WriterConfig {
+            keyframe_every: Duration::from_millis(1),
+            keyframe_every_events: 500,
+            ..mv_format::WriterConfig::default()
+        };
+        assert_eq!(self.model.events_applied(), 0, "a recording starts with the session");
+        let writer = mv_format::Writer::create(&path, &header, cfg).expect("creating the recording");
+        self.recording = Some((path, writer));
+    }
+
+    /// The model a replay of the recording shows at its end, and the
+    /// keyframes the replay could start from.
+    pub fn replayed(&mut self) -> (Model, usize) {
+        let (path, writer) = self.recording.take().expect("recording");
+        writer.finish().expect("closing the recording");
+        let reader = mv_format::Reader::open(&path).expect("opening the recording");
+        let keyframes = reader.chunks().iter().filter(|c| c.kind == mv_format::ChunkKind::Keyframe).count();
+        let mut player = mv_format::Player::new(reader);
+        player.seek_index(player.total_events()).expect("replaying to the end");
+        let model = player.model().clone();
+        let _ = std::fs::remove_file(&path);
+        (model, keyframes)
     }
 
     pub fn feed(&mut self, events: Vec<Event>, flush: bool) {
@@ -78,6 +114,9 @@ impl Pipeline {
                 _ => None,
             };
             let (tid, ts) = (e.tid, e.ts_ns);
+            if let Some((_, w)) = &mut self.recording {
+                w.push(e.clone()).expect("recording an event");
+            }
             self.model.apply(e);
             if let Some(child) = fork {
                 self.forks.push((child, self.model.inherit(child, tid, ts)));

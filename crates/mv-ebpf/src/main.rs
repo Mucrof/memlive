@@ -23,6 +23,9 @@
 //! in mv-trace (`bpf_stack`) checks the compiled programs.
 #![no_std]
 #![no_main]
+// The 64-bit atomic add of the loss counters (see `count_lost`).
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
 
 use aya_ebpf::EbpfContext;
 use aya_ebpf::helpers::generated::{
@@ -36,9 +39,10 @@ use aya_ebpf::helpers::{
 use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
+use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use mv_ebpf_common::{
     ALLOC_FRAMES, AllocRecord, AllocWindowRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_FRAMES, LiveBlock,
-    MapRecord, NoteRecord, Record, WINDOW_WORDS, func, kind, role, rss,
+    MapRecord, NoteRecord, Record, WINDOW_WORDS, entered, func, kind, lost, role, rss,
 };
 
 /// Thread group ids being watched, with their [`role`].
@@ -57,9 +61,18 @@ static LAST_SP: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
-/// Records that did not fit in `EVENTS`.
+/// Losses by kind, and the time of the latest of each (see
+/// `mv_ebpf_common::lost`).
 #[map]
-static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(2 * lost::SLOTS, 0);
+
+/// What each thread of the watched processes was seen entering since
+/// tracing started (`mv_ebpf_common::entered`): a return without its
+/// call's state from a thread not marked so was in flight when tracing
+/// started, rather than lost. Not preallocated (flag 1); a thread's entry
+/// goes when it exits.
+#[map]
+static ENTERED: HashMap<u32, u32> = HashMap::with_max_entries(1 << 16, 1);
 
 /// The target's memory counters, latest values (see `mv_ebpf_common::rss`).
 /// They change on almost every page fault, far too often to send each
@@ -115,22 +128,94 @@ fn wake_flags() -> u64 {
     if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_NO_WAKEUP }
 }
 
-/// Counts a record that could not be stored.
+/// Counts a loss of the kind `slot` (see `mv_ebpf_common::lost`), with its
+/// time.
 #[inline(always)]
-fn count_lost() {
-    if let Some(n) = LOST.get_ptr_mut(0) {
-        // SAFETY: a per-CPU slot. Only a uprobe program preempted between
-        // reading and writing it, while another run on the same CPU counts
-        // a loss too, can lose one count. The BPF target has no 64-bit
-        // atomics in Rust without unstable features.
-        unsafe { *n += 1 };
+fn count_lost(slot: u32) {
+    if let Some(n) = LOST.get_ptr_mut(slot) {
+        // SAFETY: a slot of this CPU's copy. The add is atomic: a uprobe
+        // program preempted between reading and writing it, while another
+        // run on this CPU counts a loss too, would otherwise lose a count.
+        // Its result is not used, so the BPF target's plain atomic add does
+        // it, which every kernel with BPF ring buffers has.
+        unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(n, 1) };
+    }
+    if let Some(t) = LOST.get_ptr_mut(lost::SLOTS + slot) {
+        // SAFETY: as above. Two programs on this CPU can only race to store
+        // two times a moment apart.
+        unsafe { *t = bpf_ktime_get_ns() };
     }
 }
 
+/// Marks the current thread as seen entering `what` (see `ENTERED`).
 #[inline(always)]
-fn emit(r: &Record) {
+fn mark_entered(tid: u32, what: u32) {
+    match ENTERED.get_ptr_mut(&tid) {
+        Some(v) => {
+            // SAFETY: this thread's own entry; only the thread itself writes
+            // it, and its exit removes it.
+            unsafe {
+                if *v & what == 0 {
+                    *v |= what;
+                }
+            }
+        }
+        None => {
+            if ENTERED.insert(&tid, &what, 0).is_err() {
+                count_lost(lost::UNMARKED);
+            }
+        }
+    }
+}
+
+/// Whether the current thread was seen entering `what` since tracing
+/// started.
+#[inline(always)]
+fn has_entered(tid: u32, what: u32) -> bool {
+    // SAFETY: reading a map of plain integers.
+    unsafe { ENTERED.get(&tid) }.is_some_and(|v| *v & what != 0)
+}
+
+/// The slot that counts a lost system call of `kind`: of threads for a
+/// clone, of the address space otherwise; `in_flight` if the thread was not
+/// seen entering one since tracing started.
+#[inline(always)]
+fn syscall_slot(kind: u32, in_flight: bool) -> u32 {
+    match (matches!(kind, kind::CLONE | kind::CLONE3), in_flight) {
+        (true, false) => lost::STATE_THREADS,
+        (true, true) => lost::FLIGHT_THREADS,
+        (false, false) => lost::STATE_MAPS,
+        (false, true) => lost::FLIGHT_MAPS,
+    }
+}
+
+/// Tells the translator that thread `tid` returned from an allocation call
+/// whose state was lost (`kind::ALLOC_LOST`), so that the free of its block
+/// is not taken for a repeat of the thread's previous free. Nothing is
+/// counted when the ring has no room for it: the call itself is counted.
+#[inline(always)]
+fn allocation_lost(tid: u32, tgid: u32) {
+    let Some(mut entry) = EVENTS.reserve::<Record>(0) else { return };
+    let r = entry.as_mut_ptr();
+    // SAFETY: `r` points to a reserved, writable record in the ring.
+    unsafe {
+        (*r).kind = kind::ALLOC_LOST;
+        (*r).tid = tid;
+        (*r).tgid = tgid;
+        (*r).flags = 0;
+        (*r).entry_ns = 0;
+        (*r).ts_ns = bpf_ktime_get_ns();
+        (*r).args = [0; 6];
+        (*r).ret = 0;
+    }
+    entry.submit(wake_flags());
+}
+
+/// Writes `r` to the ring, or counts it lost in `slot`.
+#[inline(always)]
+fn emit(r: &Record, slot: u32) {
     if EVENTS.output(r, wake_flags()).is_err() {
-        count_lost();
+        count_lost(slot);
     }
 }
 
@@ -143,6 +228,7 @@ fn arg(ctx: &TracePointContext, i: usize) -> u64 {
 #[inline(always)]
 fn enter(ctx: &TracePointContext, kind: u32, nargs: usize) {
     let Some((tid, _, _)) = tracked() else { return };
+    mark_entered(tid, entered::SYSCALL);
     let mut s = Stash { kind, flags: in_allocator(tid), entry_ns: unsafe { bpf_ktime_get_ns() }, args: [0; 6] };
     let mut i = 0;
     while i < nargs && i < 6 {
@@ -155,27 +241,46 @@ fn enter(ctx: &TracePointContext, kind: u32, nargs: usize) {
 #[inline(always)]
 fn exit(ctx: &TracePointContext, kind: u32) {
     let Some((tid, tgid, _)) = tracked() else { return };
-    // SAFETY: reading a stash written by `enter` for this thread.
-    let Some(s) = (unsafe { STASH.get(&tid) }).copied() else { return };
-    let _ = STASH.remove(&tid);
-    if s.kind != kind {
-        return;
-    }
     // SAFETY: the result follows the common header in sys_exit records.
     let ret: i64 = unsafe { ctx.read_at(SYSCALL_ARGS).unwrap_or(-1) };
     // Errors are -4095..-1. Everything else (an address, a tid, 0) is success.
-    if (-4095..0).contains(&ret) {
+    let failed = (-4095..0).contains(&ret);
+    // SAFETY: reading a stash written by `enter` for this thread.
+    let stash = (unsafe { STASH.get(&tid) }).copied();
+    if stash.is_some() {
+        let _ = STASH.remove(&tid);
+    }
+    let s = match stash {
+        Some(s) if s.kind == kind => s,
+        other => {
+            // Another call's state: that call's exit was never seen, and
+            // the call is lost.
+            if let Some(s) = other {
+                count_lost(syscall_slot(s.kind, false));
+            }
+            // No state for this call. A failed call changed nothing; only
+            // some advice of madvise is stashed; and a clone's child
+            // returns from a call it never entered.
+            let unstashed = kind == kind::MADVISE || (matches!(kind, kind::CLONE | kind::CLONE3) && ret == 0);
+            if !failed && !unstashed {
+                count_lost(syscall_slot(kind, !has_entered(tid, entered::SYSCALL)));
+            }
+            return;
+        }
+    };
+    if failed {
         return;
     }
     let ts_ns = unsafe { bpf_ktime_get_ns() };
     if matches!(kind, kind::CLONE | kind::CLONE3) {
-        emit(&Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret });
+        let r = Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret };
+        emit(&r, lost::RING_THREADS);
         return;
     }
     // A change of the address space, with the stack of the code that made
     // it, written in place in the ring.
     let Some(mut entry) = EVENTS.reserve::<MapRecord>(0) else {
-        count_lost();
+        count_lost(lost::RING_MAPS);
         return;
     };
     let m = entry.as_mut_ptr();
@@ -313,6 +418,7 @@ pub fn exit_madvise(ctx: TracePointContext) -> u32 {
 #[tracepoint]
 pub fn enter_clone3(ctx: TracePointContext) -> u32 {
     let Some((tid, _, _)) = tracked() else { return 0 };
+    mark_entered(tid, entered::SYSCALL);
     // clone3 takes a pointer to `struct clone_args` in user memory: flags
     // at offset 0, stack at 40, stack_size at 48, tls at 56.
     let uargs = arg(&ctx, 0) as *const u64;
@@ -369,14 +475,19 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
         } else {
             role::SHARES_MEMORY
         };
-        let _ = TARGETS.insert(&(child as u32), &shares, 0);
+        // Its changes to the target's memory would be missed.
+        if TARGETS.insert(&(child as u32), &shares, 0).is_err() {
+            count_lost(lost::STATE_MAPS);
+        }
     } else if flags & CLONE_THREAD == 0 && cfg.follow_forks != 0 {
         // A forked process, with an address space of its own: watched when
         // children are followed, reported as a child in any case.
-        let _ = TARGETS.insert(&(child as u32), &role::FORKED, 0);
+        if TARGETS.insert(&(child as u32), &role::FORKED, 0).is_err() {
+            count_lost(lost::CHILDREN);
+        }
     }
     let [c0, c1] = comm(&ctx, cfg.newtask_comm);
-    emit(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]));
+    emit(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]), lost::RING_THREADS);
     0
 }
 
@@ -391,7 +502,10 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     }
     let _ = LAST_SP.remove(&tid);
     let _ = LIVE_SCRATCH.remove(&tid);
-    emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]));
+    let _ = ENTERED.remove(&tid);
+    let _ = STASH.remove(&tid);
+    let _ = ALLOC_STATE.remove(&tid);
+    emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]), lost::RING_THREADS);
     0
 }
 
@@ -403,7 +517,9 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
         // It has its own, new address space now: a child process, watched
         // from here on when children are followed.
         if config().is_some_and(|c| c.follow_forks != 0) {
-            let _ = TARGETS.insert(&tgid, &role::FORKED, 0);
+            if TARGETS.insert(&tgid, &role::FORKED, 0).is_err() {
+                count_lost(lost::CHILDREN);
+            }
         } else {
             let _ = TARGETS.remove(&tgid);
         }
@@ -412,7 +528,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let name = bpf_get_current_comm().unwrap_or_default();
     let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
     let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
-    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]));
+    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]), lost::RING_THREADS);
     0
 }
 
@@ -424,7 +540,7 @@ pub fn task_rename(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let renamed: i32 = field(&ctx, cfg.rename_pid);
     let [c0, c1] = comm(&ctx, cfg.rename_newcomm);
-    emit(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]));
+    emit(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]), lost::RING_THREADS);
     0
 }
 
@@ -456,7 +572,7 @@ pub fn sched_switch(_ctx: TracePointContext) -> u32 {
     if sp != 0 {
         let mut r = simple(kind::STACK_POINTER, tid, tgid, [sp, 0, 0, 0, 0, 0]);
         r.ts_ns = now;
-        emit(&r);
+        emit(&r, lost::RING_THREADS);
     }
     0
 }
@@ -568,6 +684,7 @@ fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
 #[inline(always)]
 fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
     let Some((tid, _, _)) = tracked() else { return };
+    mark_entered(tid, entered::ALLOC);
     let st = match ALLOC_STATE.get_ptr_mut(&tid) {
         Some(st) => {
             // SAFETY: this thread's own entry; nothing else writes it.
@@ -585,6 +702,8 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
             st
         }
         None => {
+            // A state that cannot be made is counted at the return, which
+            // finds none: each lost call is counted once.
             let Some(zero) = ZERO_STATE.get(0) else { return };
             if ALLOC_STATE.insert(&tid, zero, 0).is_err() {
                 return;
@@ -786,11 +905,22 @@ fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
 /// Attached to the return of every allocation function.
 #[uretprobe]
 pub fn alloc_return(ctx: RetProbeContext) -> u32 {
-    let Some((tid, _, _)) = tracked() else { return 0 };
-    let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
+    let Some((tid, tgid, _)) = tracked() else { return 0 };
+    let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else {
+        // The call's state is gone: evicted, or never made, since its
+        // entry; or the call was in flight when tracing started, which a
+        // thread never seen entering one shows.
+        count_lost(if has_entered(tid, entered::ALLOC) { lost::STATE_HEAP } else { lost::FLIGHT_HEAP });
+        allocation_lost(tid, tgid);
+        return 0;
+    };
     // SAFETY: this thread's own entry; nothing else writes it.
     unsafe {
         if (*st).depth == 0 {
+            // A return no entry accounts for: its state was given up (see
+            // `exception_raised`) or made again since.
+            count_lost(lost::STATE_HEAP);
+            allocation_lost(tid, tgid);
             return 0;
         }
         (*st).depth -= 1;
@@ -815,7 +945,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
     }
     if cfg.stack_window != 0 {
         let Some(mut entry) = EVENTS.reserve::<AllocWindowRecord>(0) else {
-            count_lost();
+            count_lost(lost::RING_HEAP);
             return 0;
         };
         let w = entry.as_mut_ptr();
@@ -841,7 +971,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         return 0;
     }
     let Some(mut entry) = EVENTS.reserve::<AllocRecord>(0) else {
-        count_lost();
+        count_lost(lost::RING_HEAP);
         return 0;
     };
     let r = entry.as_mut_ptr();
@@ -922,7 +1052,7 @@ fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64
             let Some(zero) = ZERO_BLOCK.get(0) else { return };
             let _ = LIVE_SCRATCH.insert(&tid, zero, 0);
             let Some(b) = LIVE_SCRATCH.get_ptr_mut(&tid) else {
-                count_lost();
+                count_lost(lost::LIVE);
                 return;
             };
             b
@@ -939,7 +1069,7 @@ fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64
         (*b).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*b).caller = if n > 0 { frameless_caller(ctx, (*b).frames[0]) } else { 0 };
         if LIVE.insert(&addr, &*b, 0).is_err() {
-            count_lost();
+            count_lost(lost::LIVE);
         }
     }
 }
@@ -963,7 +1093,7 @@ fn free_enter(ptr: u64, given: u64) {
         return;
     }
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else {
-        count_lost();
+        count_lost(lost::RING_HEAP);
         return;
     };
     let r = entry.as_mut_ptr();
@@ -1016,7 +1146,7 @@ pub fn free_aligned_sized_entry(ctx: ProbeContext) -> u32 {
 fn note(ctx: &ProbeContext, k: u32) {
     let Some((tid, tgid, _)) = tracked() else { return };
     let Some(mut entry) = EVENTS.reserve::<NoteRecord>(0) else {
-        count_lost();
+        count_lost(lost::RING_HEAP);
         return;
     };
     let r = entry.as_mut_ptr();

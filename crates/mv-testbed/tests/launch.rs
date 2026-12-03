@@ -170,6 +170,98 @@ fn every_allocation_is_captured_from_the_first_instruction() {
     let _ = Source::Agent;
 }
 
+/// With rings of 4 KiB that drop records when full (`--on-full drop`), the busy
+/// testbed loses records. They are counted, the heap is marked degraded until a
+/// complete heap walk after the last loss heals it, and a replay of the
+/// session's recording shows the same ledger.
+#[cfg(heap_workers)]
+#[test]
+fn records_full_rings_dropped_are_counted_live_and_in_replay() {
+    use mv_core::ledger::Heal;
+    use mv_core::{Layer, Loss};
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let cfg = AgentConfig {
+        slots: 2,
+        ring_bytes: 4096,
+        fallback_bytes: 4096,
+        drop_when_full: true,
+        ..AgentConfig::default()
+    };
+    let agent = Agent::create(&cfg).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_HEAP_WORKERS"));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking heap-workers");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mv_core::pipeline();
+    let walker = mv_proc::heapwalk::HeapWalker::spawn(pid, false, tx.clone(), mv_proc::clock::monotonic_ns);
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting heap-workers"));
+    let mut stdin = child.0.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = child.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let mut p = Pipeline::new();
+    p.record("dropped");
+    writeln!(stdin, "go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_snapshot = Instant::now();
+    loop {
+        assert!(Instant::now() < deadline, "phase 1 never went quiet");
+        p.pump(&rx, Duration::from_millis(5));
+        if last_snapshot.elapsed() >= Duration::from_millis(100) {
+            last_snapshot = Instant::now();
+            p.feed(vec![common::snapshot(pid)], false);
+        }
+        if lines.try_recv().is_ok_and(|l| l == "quiet 1") {
+            break;
+        }
+    }
+    // The agent's reader reports its losses once a second.
+    p.settle(&rx, Duration::from_millis(1500));
+    let dropped = p.model.ledger().count(Loss::AgentRing);
+    let heap = p.model.heap();
+    eprintln!(
+        "{dropped} records dropped; {} inferred frees, {} frees of blocks never seen; ledger: {}",
+        heap.inferred_frees,
+        heap.frees_of_unknown,
+        p.model.ledger().summary()
+    );
+    assert!(dropped > 0, "rings of 4 KiB that drop when full lost nothing");
+    let st = *p.model.ledger().layer(Layer::Heap).expect("the heap lost records");
+    assert!(st.degraded_since.is_some(), "the heap is degraded: {st:?}");
+    assert_eq!(st.lost, dropped);
+    assert!(!heap.checks_frees(), "the checks of frees stop once records are lost");
+    // A complete walk of the quiet program, after the last loss, heals it.
+    walker.requester().send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while p.model.heap().last_walk.is_none() {
+        assert!(Instant::now() < deadline, "no heap walk came");
+        p.pump(&rx, Duration::from_millis(20));
+    }
+    p.settle(&rx, Duration::from_millis(100));
+    let st = *p.model.ledger().layer(Layer::Heap).unwrap();
+    assert_eq!((st.degraded_since, st.healed.map(|(_, how)| how)), (None, Some(Heal::Walked)), "{st:?}");
+    drop(stdin);
+    let _ = child.0.wait();
+    drop(reader);
+    drop(walker);
+    p.settle(&rx, Duration::from_millis(100));
+    let (replayed, keyframes) = p.replayed();
+    assert!(keyframes > 0, "the replay starts from a keyframe");
+    assert_eq!(replayed.ledger(), p.model.ledger(), "the replay shows the same losses and healing");
+}
+
 #[cfg(not(heap_workers))]
 #[test]
 fn every_allocation_is_captured_from_the_first_instruction() {

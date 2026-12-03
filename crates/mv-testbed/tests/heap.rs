@@ -240,3 +240,148 @@ fn live_heap_matches_the_programs_own_accounting() {
 fn live_heap_matches_the_programs_own_accounting() {
     eprintln!("skipped: g++ was not available to build heap-workers");
 }
+
+/// Starts `program` with `args` held before it runs, traced by eBPF from
+/// its first instruction with uprobes on its C library, and with the
+/// tracer's configuration changed by `cfg`.
+fn launch_traced(
+    program: &str,
+    args: &[&str],
+    cfg: impl FnOnce(TraceConfig) -> TraceConfig,
+) -> (std::process::Child, Tracer, mpsc::Receiver<mv_core::Message>) {
+    let objects = mv_proc::launch::loaded_objects(std::path::Path::new(program));
+    let libc = objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let held = mv_proc::launch::spawn_held(cmd, Vec::new()).expect("forking the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let base = TraceConfig {
+        allocator_objects: libc.into_iter().collect(),
+        program: Some(program.to_string()),
+        from_start: true,
+        ..TraceConfig::default()
+    };
+    let tracer = Tracer::start(held.pid(), cfg(base), tx, None).expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    (held.release().expect("starting the program"), tracer, rx)
+}
+
+/// With the eBPF programs' table of allocation calls in progress
+/// (`ALLOC_STATE`) shrunk to 4 entries, 16 threads allocating at once lose the
+/// state of calls between their entry and their return, and each lost call is
+/// counted. The program is traced from its start and frees every block it
+/// allocates, so each allocation lost shows as a free of a block never seen:
+/// the two counts are equal, live and in a replay of the session's recording.
+#[test]
+fn allocation_calls_that_lost_their_state_are_counted() {
+    use mv_core::{Layer, Loss};
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let (mut child, tracer, rx) =
+        launch_traced(env!("CARGO_BIN_EXE_mv-testbed"), &["alloc-threads", "16", "20000"], |cfg| TraceConfig {
+            alloc_state_entries: Some(4),
+            ring_bytes: 64 << 20,
+            ..cfg
+        });
+    let mut stdin = child.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let mut p = Pipeline::new();
+    p.record("lost-states");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut allocs = 0u64;
+    loop {
+        assert!(Instant::now() < deadline, "alloc-threads never finished");
+        p.pump(&rx, Duration::from_millis(5));
+        match lines.try_recv().as_deref().map(str::split_whitespace).map(Iterator::collect::<Vec<_>>).as_deref() {
+            Ok(["allocs", n]) => allocs = n.parse().unwrap(),
+            Ok(["done"]) => break,
+            _ => {}
+        }
+    }
+    // The reader reads the loss counters every 50 ms.
+    p.settle(&rx, Duration::from_millis(1000));
+    let ledger = p.model.ledger().clone();
+    let lost = ledger.count(Loss::EbpfState(Layer::Heap));
+    let heap = p.model.heap();
+    eprintln!(
+        "{allocs} calls, {} allocations seen, {lost} lost with their state, {} frees of blocks never seen, {} \
+         inferred frees; ledger: {}",
+        heap.total().allocs,
+        heap.frees_of_unknown,
+        heap.inferred_frees,
+        ledger.summary()
+    );
+    assert_eq!(ledger.count(Loss::EbpfRing(Layer::Heap)), 0, "the ring lost records: nothing to compare then");
+    assert_eq!(ledger.count(Loss::EbpfInFlight(Layer::Heap)), 0, "a launched program has nothing in flight");
+    assert_eq!(ledger.count(Loss::EbpfUnmarked), 0);
+    // The free of a block whose allocation was lost comes after another
+    // free of the same address, by the same thread: told apart from a
+    // repeated free (`kind::ALLOC_LOST`).
+    assert_eq!(ledger.count(Loss::RepeatedFree), 0, "frees of lost allocations taken for repeats");
+    assert!(lost > 0, "4 entries for 16 threads lost no state");
+    assert_eq!(lost, heap.frees_of_unknown, "each allocation lost shows as a free of a block never seen");
+    assert!(ledger.layer(Layer::Heap).is_some_and(|st| st.degraded_since.is_some()), "the heap is degraded");
+    assert_eq!(tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed), lost);
+    writeln!(stdin).unwrap();
+    let _ = child.wait();
+    drop(tracer);
+    p.settle(&rx, Duration::from_millis(100));
+    let (replayed, keyframes) = p.replayed();
+    assert!(keyframes > 0, "the replay starts from a keyframe");
+    assert_eq!(replayed.ledger(), p.model.ledger(), "the replay shows the same losses");
+    assert_eq!(replayed.heap().frees_of_unknown, p.model.heap().frees_of_unknown);
+}
+
+/// A block freed twice in a row by the same thread, which glibc stops the
+/// program for, looks like the probe's own repeated report of one free, which
+/// the translator drops: the dropped free is counted, live and in a replay of
+/// the session's recording. The kernel's second report of a thread's first free
+/// is counted apart, and comes in a right program as well.
+#[cfg(heap_errors_program)]
+#[test]
+fn a_free_repeated_at_once_is_counted() {
+    use mv_core::{Loss, Model};
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let run = |mode: &str| -> (Model, Model) {
+        let (mut child, tracer, rx) = launch_traced(env!("MV_HEAP_ERRORS"), &[mode], |cfg| cfg);
+        let mut p = Pipeline::new();
+        p.record(&format!("free-{mode}"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().expect("waiting for heap_errors").is_none() {
+            assert!(Instant::now() < deadline, "heap_errors did not end");
+            p.pump(&rx, Duration::from_millis(20));
+        }
+        p.settle(&rx, Duration::from_millis(500));
+        drop(tracer);
+        p.settle(&rx, Duration::from_millis(100));
+        let (replayed, _) = p.replayed();
+        (p.model, replayed)
+    };
+    let (right, right_replayed) = run("ok");
+    let (wrong, wrong_replayed) = run("again");
+    let counts = |m: &Model| (m.ledger().count(Loss::RepeatedFree), m.ledger().count(Loss::FirstFreeTwice));
+    eprintln!(
+        "(repeated frees, first frees reported twice): right program {:?}, freeing twice in a row {:?}",
+        counts(&right),
+        counts(&wrong)
+    );
+    assert_eq!(counts(&right).0, 0, "a right program repeats no free");
+    assert_eq!(counts(&wrong).0, 1, "the second free in a row was dropped without a count");
+    assert_eq!(counts(&wrong).1, counts(&right).1, "the kernel's second reports of first frees");
+    assert!(wrong.ledger().marked().next().is_none(), "a repeat makes no layer wrong");
+    // Only the repeated free is a message: the kernel's report is expected.
+    assert_eq!(wrong.ledger().notes().len(), 1, "{:?}", wrong.ledger().notes());
+    assert_eq!(right_replayed.ledger(), right.ledger(), "the replay shows the same counts");
+    assert_eq!(wrong_replayed.ledger(), wrong.ledger(), "the replay shows the same counts");
+}

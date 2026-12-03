@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use mv_core::{Body, Message, Source};
+use mv_core::{Body, Loss, Message, Source};
 use mv_proc::mapped::{self, Mapping};
 use mv_trace::agent::{Agent, AgentConfig, AgentReader};
 
@@ -69,8 +69,10 @@ fn lines_of(child: &mut Child) -> Receiver<String> {
 struct Seen {
     /// The program's lines, from the first after "waiting".
     said: Vec<String>,
-    /// Records counted lost by the agent's reader.
+    /// Records counted lost by the agent's reader, and the kinds they were
+    /// counted as, each a message of the ledger.
     lost: u64,
+    kinds: Vec<Loss>,
     warnings: Vec<String>,
     /// Allocations of the marker's size.
     markers: usize,
@@ -85,7 +87,7 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
     let mut seen = Seen::default();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut done = false;
-    let said = |seen: &Seen| seen.warnings.iter().any(|w| w.contains("damaged"));
+    let said = |seen: &Seen| seen.kinds.iter().any(|k| matches!(k, Loss::AgentDamaged | Loss::AgentBroken));
     while !(done && seen.markers >= 10 && seen.lost >= 3 && said(&seen)) {
         assert!(Instant::now() < deadline, "the program or the reader stopped short: {seen:?}");
         while let Ok(line) = lines.try_recv() {
@@ -97,7 +99,10 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
             Ok(Message::Events(events)) => {
                 for e in events.into_iter().filter(|e| e.src == Source::Agent) {
                     match e.body {
-                        Body::Lost { count } => seen.lost += count,
+                        Body::Lost { loss, count } => {
+                            seen.lost += count;
+                            seen.kinds.push(loss);
+                        }
                         Body::Alloc { size: MARKER, .. } => seen.markers += 1,
                         _ => {}
                     }

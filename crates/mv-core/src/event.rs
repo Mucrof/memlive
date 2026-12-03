@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contents::Capture;
 use crate::heap::{NO_STACK, StackId};
+use crate::ledger::{Collector, Layers, Loss};
 use crate::pages::PageRun;
 use crate::vma::{Perms, Vma};
 use crate::walk::HeapWalk;
@@ -193,10 +194,33 @@ pub enum Body {
         swap: u64,
         shmem: u64,
     },
-    /// A collector lost `count` events (an overflowing buffer). The model
-    /// may be wrong until periodic reconciliation corrects it.
+    /// A collector lost `count` of something, in the units of the kind of
+    /// loss: records that did not fit in a ring, calls whose state was lost,
+    /// bytes of a damaged ring. Stamped with the time of the latest loss where
+    /// the collector knows it, else when it counted them. The layer the kind
+    /// makes wrong is degraded until it heals (see `ledger`).
     Lost {
+        loss: Loss,
         count: u64,
+    },
+    /// A collector's message: something it could not do or collect, and
+    /// why. Kept in the model's ledger and the recording.
+    Warning {
+        from: Collector,
+        text: Arc<str>,
+    },
+    /// A collector failed and stopped: `text` says how, and where in mviewer's
+    /// code. `stops` are the layers no other collector feeds, which stay marked
+    /// from now on.
+    Fault {
+        from: Collector,
+        stops: Layers,
+        text: Arc<str>,
+    },
+    /// How changes are collected from now on: at the start, and whenever that
+    /// changes, as when polling takes over from a failed eBPF reader.
+    Collection {
+        method: Arc<str>,
     },
     /// A complete `/proc/<pid>/maps` snapshot, read between `started_ns` and
     /// the event's timestamp. It is not applied as such: it is compared with
@@ -212,9 +236,11 @@ pub enum Body {
     /// mapping or permissions were wrong while the address space was being
     /// traced, which should not happen (names filled in later and growth of
     /// the main stack, which the kernel does without a system call, do not
-    /// count).
+    /// count). `started_ns` is when reading the snapshot began: losses
+    /// before then are corrected (see `ledger`).
     Synced {
         drift_bytes: u64,
+        started_ns: u64,
     },
     /// Allocation tracing started now. When attaching, blocks allocated
     /// before are not known until they are freed (or the heap is walked).
@@ -438,6 +464,11 @@ impl Event {
     pub fn new(ts_ns: u64, src: Source, body: Body) -> Event {
         Event { ts_ns, tid: 0, src, body }
     }
+
+    /// A collector's message at `ts_ns` (see [`Body::Warning`]).
+    pub fn warning(ts_ns: u64, from: Collector, text: impl Into<Arc<str>>) -> Event {
+        Event::new(ts_ns, from.source(), Body::Warning { from, text: text.into() })
+    }
 }
 
 /// How many messages each stage of the pipeline (collectors, sequencer,
@@ -461,12 +492,22 @@ pub fn pipeline() -> (std::sync::mpsc::SyncSender<Message>, std::sync::mpsc::Rec
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Events(Vec<Event>),
-    /// Something went wrong but collection continues (for example, a
-    /// transient permission error after the target executed a setuid
-    /// program). Shown to the user, never silently dropped.
+    /// Something about mviewer's own pipeline, not about the program, that
+    /// cannot go into the recording: the recorder's failures, a link to
+    /// `serve` that went away, the answer to a capture refused. Shown to
+    /// the user, never silently dropped. A collector's warning about the
+    /// program is an event instead ([`Body::Warning`]), so that the
+    /// recording keeps it.
     Warning(String),
     /// From a recorder whose writer keeps no model: a keyframe is wanted from
     /// whoever applies the events, covering at least this many of them, which
     /// it has applied when it reads this.
     KeyframeWanted(u64),
+}
+
+impl Message {
+    /// A collector's message at `ts_ns`, as an event (see [`Body::Warning`]).
+    pub fn warning(ts_ns: u64, from: Collector, text: impl Into<Arc<str>>) -> Message {
+        Message::Events(vec![Event::warning(ts_ns, from, text)])
+    }
 }

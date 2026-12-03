@@ -3,6 +3,9 @@
  *   double  a block freed twice (glibc then usually ends the program),
  *   inside  a free of an address inside a live block,
  *   none    a free of an address on the stack, no block at all,
+ *   again   a block freed twice in a row, with nothing in between
+ *           (eBPF's translator drops the second as
+ *           a repeated report of the first, and counts it),
  *   ok      every block freed once.
  * It pauses before the wrong free so that mviewer reads its memory map
  * while it runs: glibc ends it at once afterwards. */
@@ -28,6 +31,11 @@ int main(int argc, char **argv) {
         second_free(p);
     } else if (strcmp(mode, "inside") == 0) {
         free_inside(keep);
+    } else if (strcmp(mode, "again") == 0) {
+        first_free(keep);
+        second_free(keep);
+        puts("done");
+        return 0;
     } else if (strcmp(mode, "none") == 0) {
         long on_stack[4] = {0};
         second_free(&on_stack[2]);

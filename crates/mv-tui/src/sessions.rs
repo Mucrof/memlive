@@ -14,7 +14,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use mv_core::{Message, Model};
+use mv_core::{Body, Message, Model};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
@@ -246,6 +246,9 @@ impl Processes {
                 || (self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow))
             {
                 follow.decline(p.child);
+                // Counted in the parent's stream, and so in its recording.
+                let parent = self.list.iter().position(|q| q.app.target.pid == p.parent).unwrap_or(0);
+                self.list[parent].app.report(Body::Lost { loss: mv_core::Loss::ChildNotFollowed, count: 1 });
                 if !self.told_limit {
                     self.told_limit = true;
                     let text = format!(

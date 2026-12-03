@@ -437,7 +437,7 @@ mod tests {
 
     /// The first comparison of the mappings with /proc.
     fn synced() -> Event {
-        ev(0, Body::Synced { drift_bytes: 0 })
+        ev(0, Body::Synced { drift_bytes: 0, started_ns: 0 })
     }
 
     fn kinds(events: &[Event]) -> Vec<&'static str> {

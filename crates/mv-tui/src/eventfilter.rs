@@ -26,6 +26,9 @@ pub enum Kind {
     Pool,
     Walk,
     Contents,
+    /// Collectors' warnings and failures, and changes of the collection
+    /// method.
+    Message,
 }
 
 /// The words that name kinds, alone or in groups.
@@ -51,6 +54,12 @@ const WORDS: &[(&str, &[Kind])] = &[
     ("mark", &[Kind::Mark]),
     ("marks", &[Kind::Mark]),
     ("lost", &[Kind::Lost]),
+    ("losses", &[Kind::Lost]),
+    ("warning", &[Kind::Message]),
+    ("warnings", &[Kind::Message]),
+    ("messages", &[Kind::Message]),
+    ("fault", &[Kind::Message]),
+    ("faults", &[Kind::Message]),
     ("tracing", &[Kind::Tracing]),
     ("alloc", &[Kind::Alloc]),
     ("allocs", &[Kind::Alloc]),
@@ -85,6 +94,7 @@ impl Kind {
             Body::Fork { .. } | Body::Exec { .. } | Body::Exit(_) => Kind::Process,
             Body::Mark { .. } => Kind::Mark,
             Body::Lost { .. } => Kind::Lost,
+            Body::Warning { .. } | Body::Fault { .. } | Body::Collection { .. } => Kind::Message,
             Body::HeapTraced { .. } => Kind::Tracing,
             Body::Alloc { .. } => Kind::Alloc,
             Body::Free { .. } => Kind::Free,

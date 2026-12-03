@@ -69,6 +69,11 @@ pub mod kind {
     /// target's first is its start; another means that a followed process
     /// executed a program, or that a child started one of its own.
     pub const IMAGE: u32 = 26;
+    /// An allocation function returned without the state of its entry
+    /// (eBPF only): the call is counted lost, and this record tells the
+    /// translator that an allocation of the thread came between its last free
+    /// and its next, which is then no repeat. No args.
+    pub const ALLOC_LOST: u32 = 27;
 }
 
 /// Allocation functions, in [`AllocRecord::func`].
@@ -248,6 +253,51 @@ pub mod rss {
     /// Number of counter updates seen so far, to notice a change cheaply.
     pub const UPDATES: u32 = 4;
     pub const SLOTS: u32 = 5;
+}
+
+/// Slots of the `LOST` per-CPU array map, one per kind of loss: slot `k` counts
+/// losses of that kind, and slot `SLOTS + k` holds the time of the latest
+/// (`bpf_ktime_get_ns`). A call is counted once, where it ends.
+pub mod lost {
+    /// A record of the address space did not fit in the ring buffer.
+    pub const RING_MAPS: u32 = 0;
+    /// A record of threads (start, exit, exec, name, stack pointer).
+    pub const RING_THREADS: u32 = 1;
+    /// A record of the heap: an allocation, a free, an annotation.
+    pub const RING_HEAP: u32 = 2;
+    /// A system call that changes the address space lost its state
+    /// (`STASH`) between its entry and its exit; also a process sharing the
+    /// target's memory the programs had no room to watch (`TARGETS`).
+    pub const STATE_MAPS: u32 = 3;
+    /// A clone lost its state between its entry and its exit.
+    pub const STATE_THREADS: u32 = 4;
+    /// An allocation call lost its state (`ALLOC_STATE`) between its entry
+    /// and its return.
+    pub const STATE_HEAP: u32 = 5;
+    /// A system call of the address space in flight when tracing started:
+    /// its exit came from a thread not yet seen entering one (`ENTERED`).
+    pub const FLIGHT_MAPS: u32 = 6;
+    /// A clone in flight when tracing started.
+    pub const FLIGHT_THREADS: u32 = 7;
+    /// An allocation call in flight when tracing started.
+    pub const FLIGHT_HEAP: u32 = 8;
+    /// State mode: a block the table of live blocks had no room for.
+    pub const LIVE: u32 = 9;
+    /// A child process the programs had no room to watch (`TARGETS` full).
+    pub const CHILDREN: u32 = 10;
+    /// A call of a thread `ENTERED` had no room to mark.
+    pub const UNMARKED: u32 = 11;
+    pub const SLOTS: u32 = 12;
+}
+
+/// Bits of the `ENTERED` map's value: what a thread was seen entering since
+/// tracing started, to tell a call in flight then from a call whose state
+/// was lost (see [`lost`]).
+pub mod entered {
+    /// A system call the programs trace.
+    pub const SYSCALL: u32 = 1;
+    /// An allocation function.
+    pub const ALLOC: u32 = 2;
 }
 
 /// Roles in the `TARGETS` map.

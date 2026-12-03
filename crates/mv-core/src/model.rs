@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::contents::Capture;
 use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
+use crate::ledger::{Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
@@ -188,8 +189,8 @@ pub struct Model {
     /// Where the memory comes from, where a tracer saw the call that made
     /// it, by start address (see [`Origin`]). The ranges never overlap.
     origins: BTreeMap<u64, Origin>,
-    /// Events lost by collectors so far.
-    lost: u64,
+    /// What collection lost, which collectors failed and what they said.
+    ledger: Ledger,
     /// Whether any event came from eBPF, which makes the address space
     /// event-driven rather than polled.
     traced: bool,
@@ -497,26 +498,42 @@ impl Model {
                 }
                 false
             }
-            Body::Lost { count } => {
-                self.lost += count;
-                if *count > 0 {
+            Body::Lost { loss, count } => {
+                self.ledger.lost(ts, *loss, *count);
+                // Blocks or frees the heap did not see make its checks of
+                // frees unreliable.
+                if *count > 0 && loss.layer() == Some(Layer::Heap) {
                     self.heap.stop_checks();
                 }
                 true
             }
-            Body::VmaSync { vmas, .. } => {
+            Body::Warning { from, text } => {
+                self.ledger.warning(ts, *from, text.clone());
+                true
+            }
+            Body::Fault { from, stops, text } => {
+                self.ledger.fault(ts, *from, *stops, text.clone());
+                true
+            }
+            Body::Collection { method } => {
+                self.ledger.collection(ts, method.clone());
+                true
+            }
+            Body::VmaSync { vmas, started_ns } => {
                 // Normally converted by the reconciler before it gets here;
                 // a model fed directly by a poller converts it itself.
                 let r = crate::reconcile::reconcile(self, vmas, &[]);
                 for body in r.bodies {
                     self.apply(Event { ts_ns: ts, tid: 0, src: Source::Reconcile, body });
                 }
-                self.apply(Event::new(ts, Source::Reconcile, Body::Synced { drift_bytes: r.drift_bytes }));
+                let synced = Body::Synced { drift_bytes: r.drift_bytes, started_ns: *started_ns };
+                self.apply(Event::new(ts, Source::Reconcile, synced));
                 false
             }
-            Body::Synced { drift_bytes } => {
+            Body::Synced { drift_bytes, started_ns } => {
                 self.syncs += 1;
                 self.drift_bytes += drift_bytes;
+                self.ledger.synced(ts, *started_ns);
                 false
             }
             Body::HeapTraced { from_start } => {
@@ -576,6 +593,9 @@ impl Model {
             Body::HeapWalk(walk) => {
                 if !self.lean {
                     self.heap.apply_walk(walk, ts);
+                }
+                if walk.complete() {
+                    self.ledger.walked(ts);
                 }
                 false
             }
@@ -1185,9 +1205,15 @@ impl Model {
         })
     }
 
-    /// Events lost by collectors so far.
+    /// Losses so far that made a layer of the model wrong, in their units
+    /// (see [`Ledger::layer_losses`]).
     pub fn lost_events(&self) -> u64 {
-        self.lost
+        self.ledger.layer_losses()
+    }
+
+    /// What collection lost, which collectors failed and what they said.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
     }
 
     /// Whether the address space is followed through eBPF events.
@@ -1678,7 +1704,7 @@ mod tests {
         m.apply(Event { tid: 7, ..at(13, Body::Stack { id: 3, frames: vec![0x401000] }) });
         m.apply(Event { tid: 7, ..at(13, Body::Alloc { addr: 0x40010, size: 100, stack: 3 }) });
         m.apply(at(14, Body::Fork { child: 90, name: "server".into() }));
-        m.apply(at(15, Body::Synced { drift_bytes: 0 }));
+        m.apply(at(15, Body::Synced { drift_bytes: 0, started_ns: 15 }));
         // The worker forks: in the child it is the main thread, pid 91.
         let c = m.inherit(91, 7, 16);
         assert_eq!(c.vmas().count(), 2);
