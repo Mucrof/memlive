@@ -656,8 +656,8 @@ mod tests {
         let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
         let repeat = Body::Lost { loss: Loss::RepeatedFree, count: 1 };
         let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
-        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [twice.clone()]);
-        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [repeat.clone()]);
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), std::slice::from_ref(&twice));
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), std::slice::from_ref(&repeat));
         assert_eq!(t.repeated_frees, 2);
         // Allocated again and freed again: two frees.
         let mut out = Vec::new();

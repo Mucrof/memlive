@@ -319,7 +319,7 @@ pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
     f.read_exact(&mut phdrs)?;
     const PT_INTERP: u32 = 3;
     let dynamic =
-        phdrs.chunks_exact(PHDR_SIZE).any(|ph| u32::from_le_bytes(ph[..4].try_into().expect("4 bytes")) == PT_INTERP);
+        phdrs.as_chunks::<PHDR_SIZE>().0.iter().any(|ph| u32::from_le_bytes([ph[0], ph[1], ph[2], ph[3]]) == PT_INTERP);
     Ok(ProgramFile { dynamic, privileged, script: false })
 }
 
