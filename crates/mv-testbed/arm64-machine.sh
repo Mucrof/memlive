@@ -139,10 +139,10 @@ stage() {
         echo '#!/bin/sh'
         echo 'cd /home/ubuntu/mviewer'
         # Snapshot tests find their files without cargo; limits made for a
-        # real processor get the emulated one's time, storms run six times
-        # as long, and the sequencer holds events past the emulated
-        # processors' stalls (up to about 160 ms).
-        echo 'export INSTA_WORKSPACE_ROOT=/home/ubuntu/mviewer MV_WALK_LIMIT_MS=60000 MV_STORM_SCALE=6 MVIEWER_REORDER_MS=500'
+        # real processor get the emulated one's time, and storms run six
+        # times as long. The default reorder window does, despite the
+        # emulated processors' stalls.
+        echo 'export INSTA_WORKSPACE_ROOT=/home/ubuntu/mviewer MV_WALK_LIMIT_MS=60000 MV_STORM_SCALE=6'
         echo 'mkdir -p /tmp/user && chown 1000:1000 /tmp/user'
         case $1 in
         user)
