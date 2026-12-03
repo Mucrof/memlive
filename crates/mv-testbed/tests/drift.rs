@@ -44,7 +44,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         return;
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_mv-testbed"))
-        .args(["mmap-storm", &std::env::var("MV_DRIFT_THREADS").unwrap_or("8".into()), "3"])
+        .args(["mmap-storm", &std::env::var("MV_DRIFT_THREADS").unwrap_or("8".into()), &common::storm_seconds(3)])
         .stdout(Stdio::piped())
         .spawn()
         .expect("starting the testbed");
@@ -144,7 +144,7 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
         return;
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_mv-testbed"))
-        .args(["mmap-storm", "2", "1"])
+        .args(["mmap-storm", "2", &common::storm_seconds(1)])
         .stdout(Stdio::piped())
         .spawn()
         .expect("starting the testbed");

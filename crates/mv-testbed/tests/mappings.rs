@@ -42,7 +42,7 @@ fn every_change_of_the_address_space_is_seen_with_its_stack() {
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
     agent.report_mappings();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mv-testbed"));
-    cmd.args(["mmap-storm", "4", "2"]).stdin(Stdio::null()).stdout(Stdio::piped());
+    cmd.args(["mmap-storm", "4", &common::storm_seconds(2)]).stdin(Stdio::null()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
     }

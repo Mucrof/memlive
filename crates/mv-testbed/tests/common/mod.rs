@@ -110,3 +110,12 @@ impl Pipeline {
         self.feed(Vec::new(), false);
     }
 }
+
+/// How long a storm of the testbed runs: `seconds`, times MV_STORM_SCALE
+/// on a slow machine (the emulated arm64 one runs it about a tenth as fast,
+/// and starts eBPF tracing in seconds).
+#[allow(dead_code, reason = "not every test that includes this module runs a storm")]
+pub fn storm_seconds(seconds: u64) -> String {
+    let scale = std::env::var("MV_STORM_SCALE").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1).max(1);
+    (seconds * scale).to_string()
+}
