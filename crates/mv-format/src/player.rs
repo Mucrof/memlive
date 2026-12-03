@@ -24,6 +24,12 @@ use crate::file::{ChunkKind, ChunkMeta, Reader};
 pub struct Player {
     reader: Reader,
     chunks: Vec<ChunkMeta>,
+    /// Where the chunks of events are in `chunks`. They are in the order of
+    /// their events, but the other chunks need not be: a keyframe made
+    /// outside the writer can follow chunks of later events, and the summary
+    /// and the touches written at the end hold none, so a search by position
+    /// looks at these alone.
+    events: Vec<usize>,
     model: Model,
     /// Decoded events of the chunk read last: (its offset, the index of
     /// its first event, events).
@@ -73,9 +79,11 @@ impl Player {
     pub fn new(reader: Reader) -> Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
+        let events = event_chunks(&chunks);
         Player {
             reader,
             chunks,
+            events,
             model: Model::default(),
             cached: None,
             stepping: None,
@@ -92,6 +100,7 @@ impl Player {
     /// Picks up chunks a live writer has added since the last call.
     pub fn refresh(&mut self) {
         self.chunks = self.reader.chunks();
+        self.events = event_chunks(&self.chunks);
     }
 
     pub fn model(&self) -> &Model {
@@ -106,8 +115,8 @@ impl Player {
         self.playhead
     }
 
-    fn event_chunks(&self) -> impl Iterator<Item = (usize, &ChunkMeta)> {
-        self.chunks.iter().enumerate().filter(|(_, c)| c.kind == ChunkKind::Events)
+    fn event_chunks(&self) -> impl DoubleEndedIterator<Item = &ChunkMeta> {
+        self.events.iter().map(|&i| &self.chunks[i])
     }
 
     /// A recording of snapshots only: keyframes and no events, moved through
@@ -123,8 +132,8 @@ impl Player {
     /// Total number of events available (for snapshots, seen by the last
     /// one).
     pub fn total_events(&self) -> u64 {
-        match self.event_chunks().last() {
-            Some((_, c)) => c.first_index + c.count as u64,
+        match self.event_chunks().next_back() {
+            Some(c) => c.first_index + c.count as u64,
             None => self.keyframes().map(|k| k.first_index).max().unwrap_or(0),
         }
     }
@@ -144,7 +153,7 @@ impl Player {
     pub fn time_range(&self) -> Option<(u64, u64)> {
         let first = match self.earliest() {
             Some(k) => k.t_last,
-            None => self.event_chunks().next().map(|(_, c)| c.t_first)?,
+            None => self.event_chunks().next().map(|c| c.t_first)?,
         };
         let last = self.chunks.iter().filter(|c| c.kind != ChunkKind::Index).map(|c| c.t_last).max()?;
         Some((first, last))
@@ -199,11 +208,11 @@ impl Player {
         {
             return Ok(events.get((index - first) as usize).cloned());
         }
-        // Chunks are in the order of their events: the last that starts at
-        // or before `index` is the only one that can hold it.
-        let i = self.chunks.partition_point(|c| c.first_index <= index);
-        let found = self.chunks[..i].iter().rev().find(|c| c.kind == ChunkKind::Events);
-        let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64).copied() else { return Ok(None) };
+        // The chunks of events are in the order of their events: the last
+        // that starts at or before `index` is the only one that can hold it.
+        let i = self.events.partition_point(|&k| self.chunks[k].first_index <= index);
+        let found = i.checked_sub(1).map(|i| self.chunks[self.events[i]]);
+        let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64) else { return Ok(None) };
         if self.cached.as_ref().is_none_or(|(at, _, _)| *at != meta.offset) {
             let events = match self.reader.read_events(&meta) {
                 Ok(events) => events,
@@ -441,7 +450,7 @@ impl Player {
     /// Decodes every event chunk once and hands each event to `f`. Used to
     /// build the timeline of a whole recording.
     pub fn for_each_event(&mut self, mut f: impl FnMut(&Event)) -> Result<()> {
-        let metas: Vec<ChunkMeta> = self.event_chunks().map(|(_, c)| *c).collect();
+        let metas: Vec<ChunkMeta> = self.event_chunks().copied().collect();
         for meta in metas {
             match self.reader.read_events(&meta) {
                 Ok(events) => events.iter().for_each(&mut f),
@@ -452,4 +461,9 @@ impl Player {
         }
         Ok(())
     }
+}
+
+/// Where the chunks of events are among `chunks`.
+fn event_chunks(chunks: &[ChunkMeta]) -> Vec<usize> {
+    chunks.iter().enumerate().filter(|(_, c)| c.kind == ChunkKind::Events).map(|(i, _)| i).collect()
 }

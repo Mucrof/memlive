@@ -159,6 +159,54 @@ fn keyframes_from_outside_replay_like_the_writers_own() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// The interface answers a keyframe request where it stands, but the recorder
+/// may have written chunks of later events by the time the answer comes, so the
+/// keyframe follows them in the file. Every position still replays exactly.
+#[test]
+fn keyframes_that_come_late_replay_exactly() {
+    let events = session(30_000, 17);
+    let path = temp_path("late");
+    let cfg = WriterConfig { chunk_events: 512, ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    w.keyframes_from_outside();
+    let mut model = Model::default();
+    // Answers made, each sent 2 000 events (four chunks) after it was made.
+    let mut answers = std::collections::VecDeque::new();
+    for (i, e) in events.iter().enumerate() {
+        model.apply_ref(e);
+        w.push(e.clone()).unwrap();
+        if w.keyframe_wanted().is_some() {
+            let raw = mv_format::codec::encode_model(&model).unwrap();
+            answers.push_back((i + 2_000, raw, model.events_applied(), model.last_ts_ns()));
+        }
+        if let Some((_, raw, applied, ts)) = answers.pop_front_if(|a| a.0 == i) {
+            w.add_keyframe(raw, applied, ts, 0).unwrap();
+        }
+    }
+    w.finish().unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let chunks = reader.chunks();
+    let late = chunks
+        .iter()
+        .enumerate()
+        .filter(|(i, k)| {
+            k.kind == ChunkKind::Keyframe
+                && chunks[..*i].iter().any(|c| c.kind == ChunkKind::Events && c.first_index > k.first_index)
+        })
+        .count();
+    assert!(late >= 3, "keyframes after chunks of later events: {late}");
+    let mut player = Player::new(reader);
+    let mut rng = Rng(5);
+    for _ in 0..60 {
+        let n = rng.below(30_001) as usize;
+        player.seek_index(n as u64).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "position {n}");
+    }
+    player.seek_index(30_000).unwrap();
+    assert_eq!(player.position(), 30_000);
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn stepping_back_far_lands_on_every_position_exactly() {
     // Heap blocks too, whose model the fingerprint sums up.
@@ -736,6 +784,35 @@ fn a_summary_is_stored_at_the_end() {
     write(&path, &events);
     assert_eq!(Reader::open(&path).unwrap().summary(), None);
     std::fs::remove_file(&path).unwrap();
+}
+
+/// A finished recording ends with chunks that hold no events (its summary
+/// and what each chunk touched): every position is reached still, the
+/// last ones too, whatever the number of chunks. (A search by position
+/// over all the chunks once skipped the last ones for about half of the
+/// possible numbers.)
+#[test]
+fn the_last_events_of_a_finished_recording_are_reached() {
+    let events = session(3_000, 6);
+    let path = temp_path("ends");
+    for chunk_events in [64, 96, 128, 160, 192, 256] {
+        let cfg = WriterConfig { summarizer: Some(|| Box::new(Counting(0))), chunk_events, ..WriterConfig::default() };
+        let mut w = Writer::create(&path, &header(), cfg).unwrap();
+        for e in &events {
+            w.push(e.clone()).unwrap();
+        }
+        w.finish().unwrap();
+        let reader = Reader::open(&path).unwrap();
+        let kinds: Vec<ChunkKind> = reader.chunks().iter().rev().take(2).map(|c| c.kind).collect();
+        assert_eq!(kinds, [ChunkKind::Touches, ChunkKind::Summary]);
+        let mut player = Player::new(reader);
+        for n in (2_400..=3_000).chain([0, 3_000]) {
+            player.seek_index(n).unwrap();
+            assert_eq!(player.position(), n, "{chunk_events} events a chunk");
+        }
+        assert_eq!(fingerprint(player.model()), reference(&events, 3_000));
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// A session for the flight recorder: every tenth of a second the program's
