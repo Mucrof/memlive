@@ -239,6 +239,7 @@ impl Picker {
             ))
         };
         f.render_widget(Paragraph::new(help), foot);
+        crate::ui::scrub(f.buffer_mut());
     }
 }
 
@@ -311,6 +312,30 @@ fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command line holding escape sequences and bidirectional-text
+    /// controls reaches no cell with them.
+    #[test]
+    fn commands_are_drawn_without_what_a_terminal_acts_on() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let command = "./x \u{1b}]0;title\u{7} \u{1b}]52;c;cHduZWQ=\u{7} \u{202e}txt.exe \u{2067}y";
+        let mut p = Picker {
+            procs: vec![Proc { pid: 7, start: 1, uid: 1000, rss: 1 << 20, threads: 1, command: command.into() }],
+            growth: Growth::default(),
+            order: Order::Memory,
+            filter: String::new(),
+            typing: false,
+            state: TableState::default(),
+            selected: None,
+        };
+        p.place();
+        let mut term = Terminal::new(TestBackend::new(100, 6)).unwrap();
+        term.draw(|f| p.draw(f)).unwrap();
+        let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("txt.exe"), "{screen}");
+        assert!(!screen.chars().any(mv_core::text::is_unsafe), "{screen:?}");
+    }
 
     #[test]
     fn status_gives_owner_memory_and_threads() {

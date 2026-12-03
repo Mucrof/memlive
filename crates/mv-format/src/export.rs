@@ -12,6 +12,7 @@
 //!   per thread and the marks, for the Perfetto UI or chrome://tracing.
 //! - CSV: the mappings and the live blocks at a moment, one per line.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write;
@@ -459,11 +460,23 @@ pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> R
 
 // ----- CSV ---------------------------------------------------------------------
 
-fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+/// A field of the CSV export. Quoted when it holds a separator, a quote or
+/// a line break, a carriage return included, which spreadsheets also break
+/// lines at. A field that would start a formula (with `=`, `+`, `-` or `@`,
+/// or a tab or a carriage return, which some spreadsheets skip before one)
+/// is written after a `'`, which makes spreadsheets read it as text: a name
+/// the program chose cannot run when the file is opened.
+fn csv_field(s: &str) -> Cow<'_, str> {
+    let formula = s.starts_with(['=', '+', '-', '@', '\t', '\r']);
+    if formula || s.contains([',', '"', '\n', '\r']) {
+        Cow::Owned(format!("\"{}{}\"", if formula { "'" } else { "" }, s.replace('"', "\"\"")))
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
-/// Mappings and live blocks, one per line, written as they are made.
+/// Mappings and live blocks, one per line, written as they are made. Names
+/// that would start a formula are written after a `'` (see `csv_field`).
 pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
     out.write_all(b"type,start,end,size,perms,kind,name,tid,site\n")?;
     for v in model.vmas() {
@@ -720,6 +733,46 @@ mod tests {
         let mut f = Vec::new();
         int_field(&mut f, 1, 150);
         assert_eq!(f, [0x08, 0x96, 0x01]);
+    }
+
+    /// CSV that spreadsheets cannot run: a field that would start a formula is
+    /// text, and a carriage return is quoted.
+    #[test]
+    fn csv_fields_start_no_formula_and_break_no_line() {
+        assert_eq!(csv_field("make_thing"), "make_thing");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("operator-"), "operator-");
+        for formula in ["=HYPERLINK(\"http://x\";\"y\")", "+1+1", "-2+3", "@SUM(A1:A2)", "\t=1", "\r=1"] {
+            let field = csv_field(formula);
+            assert!(field.starts_with("\"'") && field.ends_with('"'), "{formula:?} as {field}");
+        }
+        // Through the export: a mapping and a site named as formulas.
+        let mut m = Model::default();
+        let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Ebpf, body };
+        let perms = mv_core::Perms::parse("rw-p").unwrap();
+        let name = Some("=1+2\r".into());
+        let vma = mv_core::Vma {
+            start: 0x1000,
+            end: 0x2000,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            kind: mv_core::VmaKind::Anon,
+            name,
+        };
+        m.apply(ev(Body::map(vma)));
+        m.apply(ev(Body::HeapTraced { from_start: false }));
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000] }));
+        m.apply(ev(Body::StackNames { id: 1, names: vec!["=cmd|'/C calc'!A0".into()] }));
+        m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
+        let mut out = Vec::new();
+        csv(&m, &mut out).unwrap();
+        let csv = String::from_utf8(out).unwrap();
+        assert!(csv.contains(",\"'=1+2\r\",,\n"), "{csv:?}");
+        assert!(csv.contains("block,0x10,0x74,100,,,,9,\"'=cmd|'/C calc'!A0\"\n"), "{csv:?}");
     }
 
     #[test]

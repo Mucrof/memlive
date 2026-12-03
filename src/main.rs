@@ -736,7 +736,8 @@ fn record(
     }
     .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
-    let what = if target.cmdline.is_empty() { &target.name } else { &target.cmdline };
+    // The program's own text, which may hold escape sequences.
+    let what = mv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
     match &flight {
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
@@ -772,14 +773,14 @@ fn record(
                     _ => None,
                 }));
             }
-            Ok(Message::Warning(w)) => eprintln!("warning: {w}"),
+            Ok(Message::Warning(w)) => eprintln!("warning: {}", mv_core::text::printable_lines(&w)),
             // Only a recorder without a model asks it, which this one has.
             Ok(Message::KeyframeWanted(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         for note in stats.take_notes() {
-            eprintln!("{note}");
+            eprintln!("{}", mv_core::text::printable_lines(&note));
         }
         if exit.is_some()
             || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
@@ -808,7 +809,7 @@ fn record(
             let finished = recorder.finish();
             let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
-                eprintln!("{note}");
+                eprintln!("{}", mv_core::text::printable_lines(&note));
             }
             if let Err(e) = finished {
                 eprintln!("the flight recorder stopped: {e:#}");
@@ -2256,7 +2257,21 @@ fn pick_process() -> Result<Option<u32>> {
     mv_tui::picker::pick(uid)
 }
 
-fn main() -> Result<()> {
+/// Runs the command, and prints its error as Rust prints one returned by
+/// `main`, through [`mv_core::text::printable_lines`]: an error's context
+/// may hold the program's text, such as its name or a file it maps, whose
+/// escape sequences the terminal would act on.
+fn main() -> std::process::ExitCode {
+    match run_command() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_command() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(feature = "collect")]
     launch::raise_open_files_limit();

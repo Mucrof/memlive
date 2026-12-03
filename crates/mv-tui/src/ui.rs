@@ -65,6 +65,22 @@ pub(crate) fn faint() -> Style {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     draw_in(f, f.area(), app);
+    scrub(f.buffer_mut());
+}
+
+/// Takes out of a frame what the terminal would act on instead of showing.
+/// Ratatui drops control characters, but when it draws a line or a table it
+/// keeps a character without width in the cell before it, and the
+/// bidirectional-text controls have none: text from the program (its name, a
+/// path, a function, a mark) could reorder what follows it on screen. Run on
+/// each frame once it is drawn.
+pub fn scrub(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().any(mv_core::text::is_unsafe) {
+            let kept: String = cell.symbol().chars().filter(|&c| !mv_core::text::is_unsafe(c)).collect();
+            cell.set_symbol(if kept.is_empty() { " " } else { &kept });
+        }
+    }
 }
 
 /// Draws `app` into `area` of the frame (all of it but the process bar,

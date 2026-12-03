@@ -572,3 +572,49 @@ fn true_scale_draws_unmapped_memory_at_its_size() {
     let layout = app.layout();
     assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(mv_core::layout::Line::Row { .. }))));
 }
+
+/// Text from the program reaches no cell with what a terminal would act on:
+/// escape sequences lose their control characters, which ratatui drops, and the
+/// bidirectional-text controls, which it keeps in the cell before them, are
+/// taken out; on every tab.
+#[test]
+fn text_from_the_program_cannot_drive_the_terminal() {
+    let hostile = "x\u{1b}]0;title\u{7}\u{202e}txt.exe\u{2066}\u{1b}]52;c;cHduZWQ=\u{7}\u{9b}2Jy";
+    let mut app = App::new(TargetSummary {
+        pid: 4242,
+        name: hostile.into(),
+        cmdline: format!("./{hostile} --level {hostile}"),
+        launched: true,
+        residency: "PAGEMAP_SCAN".into(),
+        events: "polling /proc 10 Hz".into(),
+        parent: None,
+        ..TargetSummary::default()
+    });
+    app.truecolor = true;
+    let path = format!("/tmp/{hostile}.so");
+    app.ingest(Message::Events(vec![
+        vma(0x5555_5555_4000, 0x5555_5555_6000, "r-xp", 11, Some(&path)),
+        vma(0x5555_5557_0000, 0x5555_5559_1000, "rw-p", 0, Some("[heap]")),
+        vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
+        Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: hostile.into() }),
+        Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }),
+        Event::new(2, Source::Agent, Body::Stack { id: 1, frames: vec![0x5555_5555_4100, 0x5555_5555_4200] }),
+        Event::new(2, Source::Agent, Body::StackNames { id: 1, names: vec![hostile.into(), hostile.into()] }),
+        Event::new(3, Source::Agent, Body::Alloc { addr: 0x5555_5557_0010, size: 64, stack: 1 }),
+        Event::new(4, Source::Agent, Body::Mark { label: hostile.into() }),
+        Event::new(4, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+    ]));
+    let mut shown = 0;
+    for tab in Tab::ALL {
+        app.tab = tab;
+        let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let acted_on: Vec<char> =
+            cells.iter().flat_map(|c| c.symbol().chars()).filter(|&c| mv_core::text::is_unsafe(c)).collect();
+        assert!(acted_on.is_empty(), "{tab:?} drew {acted_on:?}");
+        let screen: String = cells.iter().map(|c| c.symbol()).collect();
+        shown += screen.matches("txt.exe").count();
+    }
+    assert!(shown > 0, "the text is shown, without what was taken out");
+}

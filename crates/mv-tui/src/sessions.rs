@@ -440,12 +440,13 @@ impl Processes {
         let area = f.area();
         if self.list.len() < 2 {
             ui::draw_in(f, area, &mut self.list[self.active].app);
-            return;
+        } else {
+            let bar = Rect { height: 1, ..area };
+            let rest = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
+            f.render_widget(Paragraph::new(self.bar_line(area.width as usize)), bar);
+            ui::draw_in(f, rest, &mut self.list[self.active].app);
         }
-        let bar = Rect { height: 1, ..area };
-        let rest = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
-        f.render_widget(Paragraph::new(self.bar_line(area.width as usize)), bar);
-        ui::draw_in(f, rest, &mut self.list[self.active].app);
+        ui::scrub(f.buffer_mut());
     }
 
     /// The process bar: each process with its state, the one shown

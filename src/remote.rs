@@ -460,7 +460,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                     _ => "ended".to_string(),
                 };
                 let until = if server.stay { "Ctrl-C here" } else { "the last viewer quits (or Ctrl-C here)" };
-                eprintln!("{} {how}; mviewer serve goes on until {until}", p.target.name);
+                eprintln!("{} {how}; mviewer serve goes on until {until}", mv_core::text::printable(&p.target.name));
             }
         }
     }
@@ -716,7 +716,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
         eprintln!(
             "mviewer serves {}: it starts once a viewer connects, and keeps this terminal. From another one:\n  \
              mviewer view {}",
-            target.name,
+            mv_core::text::printable(&target.name),
             path.display()
         );
     } else {
@@ -760,7 +760,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     });
     let main = Process::spawn(&server, c, target.clone(), Model::default(), false)?;
     if let Err(e) = server.welcome(first) {
-        eprintln!("{e:#}");
+        eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.
     listener.set_nonblocking(true)?;
@@ -775,7 +775,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
                         if let Err(why) = admitted(&stream) {
                             eprintln!("{why}");
                         } else if let Err(e) = server.welcome(stream) {
-                            eprintln!("{e:#}");
+                            eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -831,7 +831,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     }
     match (INTERRUPTED.load(Ordering::Relaxed), running) {
         (true, _) => eprintln!("interrupted; collection stopped"),
-        (false, true) => eprintln!("the last viewer went away; {} was stopped, and collection with it", target.name),
+        (false, true) => {
+            let name = mv_core::text::printable(&target.name);
+            eprintln!("the last viewer went away; {name} was stopped, and collection with it")
+        }
         (false, false) => eprintln!("the last viewer went away; collection stopped"),
     }
     Ok(())

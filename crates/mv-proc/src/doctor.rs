@@ -8,6 +8,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use mv_core::text::{printable, printable_lines};
+
 use crate::target;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +165,9 @@ pub fn run(pid: Option<u32>) -> Report {
                 if cmdline.chars().count() > 100 {
                     cmdline = cmdline.chars().take(100).collect::<String>() + "…";
                 }
-                checks.push(check("process", Status::Info, format!("{} ({cmdline})", info.name)));
+                // The program's own text, which may hold escape sequences.
+                let (name, cmdline) = (printable(&info.name), printable(&cmdline));
+                checks.push(check("process", Status::Info, format!("{name} ({cmdline})")));
                 checks.push(check("maps / threads readable", Status::Yes, "the address-space map works"));
                 match target::can_read_memory(pid) {
                     Ok(()) => checks.push(check("memory contents readable", Status::Yes, "hex view works")),
@@ -174,7 +178,11 @@ pub fn run(pid: Option<u32>) -> Report {
                     )),
                 }
             }
-            Err(e) => checks.push(check("/proc/PID/maps readable", Status::No, format!("{e:#}"))),
+            Err(e) => checks.push(check(
+                "/proc/PID/maps readable",
+                Status::No,
+                printable_lines(&format!("{e:#}")).into_owned(),
+            )),
         }
         report.sections.push((format!("Target {pid}"), checks));
     }
