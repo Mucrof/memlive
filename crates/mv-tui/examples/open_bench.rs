@@ -24,6 +24,7 @@ fn main() {
         residency: String::new(),
         events: String::new(),
         parent: None,
+        ..TargetSummary::default()
     };
 
     let t = Instant::now();

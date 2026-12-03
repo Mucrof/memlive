@@ -3,6 +3,8 @@
 //! - [`file`]: the on-disk layout, the [`Writer`] and the [`Reader`],
 //!   including recovery of files whose writer crashed;
 //! - [`codec`]: how events and keyframes are encoded and compressed;
+//! - [`origin`]: who wrote a recording, which every build reads whatever
+//!   the format version;
 //! - [`player`]: reconstructing the model at any time of a recording;
 //! - [`recorder`]: the thread that records a live session while passing
 //!   everything on to the viewer.
@@ -15,6 +17,7 @@ pub mod codec;
 pub mod export;
 pub mod file;
 pub mod flight;
+pub mod origin;
 pub mod player;
 pub mod recorder;
 pub mod wire;
@@ -22,5 +25,6 @@ pub mod wire;
 pub use file::{
     ChunkKind, ChunkMeta, Header, Index, Reader, SharedIndex, Summarizer, SummarizerFactory, Writer, WriterConfig,
 };
+pub use origin::Origin;
 pub use player::{Player, Stop};
 pub use recorder::{FromViewer, OutsideKeyframe, Recorder, RecordingStats};

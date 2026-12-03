@@ -7,7 +7,7 @@ use std::time::Duration;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::vma::classify;
 use mv_core::{Body, Counters, Event, Message, Model, Perms, Source, Vma};
-use mv_format::{ChunkKind, Header, Player, Reader, Recorder, Stop, Writer, WriterConfig};
+use mv_format::{ChunkKind, Header, Origin, Player, Reader, Recorder, Stop, Writer, WriterConfig};
 
 /// A small deterministic pseudo-random generator (no dependencies needed).
 struct Rng(u64);
@@ -94,7 +94,8 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 fn header() -> Header {
-    Header { version: mv_format::file::VERSION, tool: "test".into(), target_pid: 42, ..Default::default() }
+    let origin = Origin { tool: "test".into(), ..Default::default() };
+    Header { version: mv_format::file::VERSION, origin, target_pid: 42, ..Default::default() }
 }
 
 fn write(path: &Path, events: &[Event]) {

@@ -848,7 +848,16 @@ fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
         residency: String::new(),
         events: String::new(),
         parent: None,
+        arch: std::env::consts::ARCH.into(),
+        page_size: page_size(),
     }
+}
+
+/// This machine's page size, for the header of recordings.
+#[cfg(feature = "collect")]
+fn page_size() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
 }
 
 /// While eBPF reports every change, /proc snapshots only fill in what
@@ -989,7 +998,16 @@ fn recording_header(target: &TargetSummary) -> Header {
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     Header {
         version: mv_format::file::VERSION,
-        tool: format!("mviewer {}", env!("CARGO_PKG_VERSION")),
+        // Who wrote it, which every build reads: this build, with the commit
+        // build.rs found, the machine of the target, and how its changes were
+        // collected.
+        origin: mv_format::Origin {
+            tool: format!("mviewer {}", env!("CARGO_PKG_VERSION")),
+            commit: env!("MVIEWER_COMMIT").into(),
+            arch: target.arch.clone(),
+            page_size: target.page_size,
+            collection: target.events.clone(),
+        },
         created_unix_ms: now.as_millis() as u64,
         monotonic_at_creation_ns: monotonic_ns(),
         host: format!("Linux {} {}", release.trim(), std::env::consts::ARCH),
@@ -1203,6 +1221,8 @@ fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
         residency: String::new(),
         events: String::new(),
         parent: None,
+        arch: std::env::consts::ARCH.into(),
+        page_size: page_size(),
     }
 }
 
@@ -2026,6 +2046,11 @@ fn replay(files: &[PathBuf]) -> Result<()> {
         let (recovered, unread) = (reader.was_recovered(), reader.unread_bytes());
         let h = reader.header().clone();
         boots.push(boot_time_ns(&h));
+        // How changes were collected, from the header.
+        let recorded = match h.origin.collection.as_str() {
+            "" => "recorded".to_string(),
+            how => format!("recorded with {how}"),
+        };
         let target = TargetSummary {
             pid: h.target_pid,
             name: h.target_name.clone(),
@@ -2033,10 +2058,12 @@ fn replay(files: &[PathBuf]) -> Result<()> {
             launched: h.launched,
             residency: format!("recorded with {}", h.residency),
             events: match &h.filter {
-                Some(kept) => format!("recorded, filtered: heap {kept} only"),
-                None => "recorded".into(),
+                Some(kept) => format!("{recorded}, filtered: heap {kept} only"),
+                None => recorded,
             },
             parent: h.parent_pid,
+            arch: h.origin.arch.clone(),
+            page_size: h.origin.page_size,
         };
         // The program's files are read where the recording says they were.
         let app = App::new(target);
@@ -2268,17 +2295,7 @@ fn main() -> Result<()> {
                 None => {
                     let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
                     let pid = held.held.pid();
-                    let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
-                    let target = TargetSummary {
-                        pid,
-                        name,
-                        cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
-                        launched: true,
-                        residency: String::new(),
-                        events: String::new(),
-                        parent: None,
-                    };
-                    record(pid, &poll, target, Some(held), args)
+                    record(pid, &poll, launched_summary(pid, &command), Some(held), args)
                 }
             }
         }

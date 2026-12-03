@@ -53,6 +53,11 @@ pub struct Process {
     /// How residency and events are collected, for the header.
     pub residency: String,
     pub events: String,
+    /// The architecture and page size of the collector's machine, for the
+    /// header of the viewer's recording: a viewer on another machine, or a
+    /// replay-only build of it on another system, has its own.
+    pub arch: String,
+    pub page_size: u64,
     /// What the collector can do for the viewer.
     pub memory: bool,
     pub walker: bool,
@@ -81,8 +86,12 @@ pub struct Process {
 /// blocks and its temporary allocations; version 11, frees with their call
 /// stack and the heap's wrong frees; version 12, what a heap walk read of
 /// glibc's records (arenas, bins, caches, malloc's parameters, what malloc_trim
-/// would give back), in the walk and in the model.
-pub const VERSION: u32 = 12;
+/// would give back), in the walk and in the model; version 13, the collector's
+/// architecture and page size in each process's description, for the header of
+/// the viewer's recording. New fields go into [`Process`], which comes after
+/// the version is checked, not into [`Hello`], whose fields an older or newer
+/// viewer must still decode to find the version.
+pub const VERSION: u32 = 13;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

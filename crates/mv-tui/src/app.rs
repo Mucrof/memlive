@@ -61,6 +61,11 @@ pub struct TargetSummary {
     /// For a child process followed with `-f`: the process that started
     /// it.
     pub parent: Option<u32>,
+    /// The architecture of the machine the process runs on, as Rust names
+    /// it ("x86_64"), and its page size in bytes: this machine's, or what
+    /// `serve` or the recording says, for the header of recordings.
+    pub arch: String,
+    pub page_size: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

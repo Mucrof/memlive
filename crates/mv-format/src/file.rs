@@ -1,7 +1,8 @@
 //! The `.mvr` file: layout, writer and reader.
 //!
 //! ```text
-//! "MVREC\0\0\0"  u32 version  u32 header length  header (postcard)
+//! "MVREC\0\0\0"  u32 version  u32 prefix length  prefix (lines of key=value)
+//!                u32 header length  header (postcard)
 //! chunk*         48-byte chunk header + zstd payload: events, a keyframe,
 //!                or the bytes of a capture of memory contents
 //! index chunk    the list of all chunks (postcard), written on close
@@ -14,6 +15,10 @@
 //! index by walking the chunks from the start and stops at the first one
 //! that is incomplete or damaged. Everything written before that point is
 //! recovered.
+//!
+//! The prefix says who wrote the file ([`Origin`]) in a form that never
+//! changes, so that every build reads it whatever the version; the header after
+//! it is read only by builds of the same version.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -31,8 +36,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::biography::Touches;
 use crate::codec;
+use crate::origin::{self, Origin};
 
-const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
+pub(crate) const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MVCK";
 const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// Version 2 stores signed timestamp steps and the model of the address space
@@ -58,10 +64,14 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// carry their call stack, and the wrong frees the heap found; version 22, what
 /// a heap walk read of glibc's records (each arena's top, memory from the
 /// system and bins, the threads' caches, malloc's parameters, what malloc_trim
-/// would give back), in walk events and, for the latest walk, in the model.
-/// Older files cannot be read: neither their keyframes nor their events decode
-/// with the newer model.
-pub const VERSION: u32 = 22;
+/// would give back), in walk events and, for the latest walk, in the model;
+/// version 23, the prefix every build reads, after the version: who wrote the
+/// file (the tool, its commit), the machine's architecture and page size, and
+/// how changes were collected. Older files cannot be read: neither their
+/// keyframes nor their events decode with the newer model. From version 23 on,
+/// a build that cannot read a file still reads its prefix, and its refusal
+/// names the build that wrote the file.
+pub const VERSION: u32 = 23;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -71,8 +81,11 @@ const MAX_CHUNK_BYTES: u32 = 1 << 30;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Header {
     pub version: u32,
-    /// Program that wrote the file, e.g. "mviewer 0.1.0".
-    pub tool: String,
+    /// Who wrote the file, on which machine, and how changes were
+    /// collected: stored apart, before the rest of the header, in the
+    /// prefix every build reads.
+    #[serde(skip)]
+    pub origin: Origin,
     /// Wall-clock time at the start, in milliseconds since 1970.
     pub created_unix_ms: u64,
     /// The same instant on CLOCK_MONOTONIC, which all event timestamps use,
@@ -716,13 +729,7 @@ impl Writer {
                 .with_context(|| format!("handing {} to user {uid}", path.display()))?;
         }
         let mut out = BufWriter::new(file);
-        let header_bytes = postcard::to_stdvec(header).context("encoding the header")?;
-        out.write_all(FILE_MAGIC)?;
-        out.write_all(&VERSION.to_le_bytes())?;
-        out.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
-        out.write_all(&header_bytes)?;
-        out.flush()?;
-        let pos = 16 + header_bytes.len() as u64;
+        let pos = write_header(&mut out, header)?;
         let index: SharedIndex = Arc::new(Mutex::new(Index::default()));
         let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
         let out = Out {
@@ -1095,24 +1102,40 @@ pub struct Reader {
     unread_bytes: u64,
 }
 
+/// Writes the start of a recording: the magic number, the version, who
+/// wrote it (the prefix every build reads) and the rest of the header;
+/// returns where the first chunk starts.
+fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
+    let rest = postcard::to_stdvec(header).context("encoding the header")?;
+    out.write_all(FILE_MAGIC)?;
+    out.write_all(&VERSION.to_le_bytes())?;
+    let prefix = origin::write(out, &header.origin)?;
+    out.write_all(&(rest.len() as u32).to_le_bytes())?;
+    out.write_all(&rest)?;
+    out.flush()?;
+    Ok(12 + prefix + 4 + rest.len() as u64)
+}
+
 fn read_header(file: &mut File) -> Result<(Header, u64)> {
-    let mut start = [0u8; 16];
-    file.read_exact(&mut start).context("reading the file header")?;
-    if &start[0..8] != FILE_MAGIC {
-        bail!("not an mviewer recording (bad magic number)");
-    }
-    let version = u32::from_le_bytes(start[8..12].try_into().expect("4 bytes"));
+    // What every build reads, whatever the version: a version this build
+    // does not read is refused, naming the build that wrote the file.
+    let (version, prefix) = origin::read_start(file)?;
+    let Some((origin, prefix)) = prefix else {
+        bail!(origin::refusal_before_prefix(version, file));
+    };
     if version != VERSION {
-        bail!("recording format version {version} is not supported (this build reads version {VERSION})");
+        bail!(origin::refusal(version, &origin));
     }
-    let len = u32::from_le_bytes(start[12..16].try_into().expect("4 bytes"));
+    let mut len = [0u8; 4];
+    file.read_exact(&mut len).context("reading the file header")?;
+    let len = u32::from_le_bytes(len);
     if len > MAX_CHUNK_BYTES {
         bail!("damaged file header");
     }
     let mut raw = vec![0u8; len as usize];
     file.read_exact(&mut raw).context("reading the file header")?;
-    let header = postcard::from_bytes(&raw).context("decoding the file header")?;
-    Ok((header, 16 + len as u64))
+    let header: Header = postcard::from_bytes(&raw).context("decoding the file header")?;
+    Ok((Header { origin, ..header }, 12 + prefix + 4 + len as u64))
 }
 
 impl Reader {

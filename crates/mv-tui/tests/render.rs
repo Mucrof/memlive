@@ -29,6 +29,7 @@ fn sample_app() -> App {
         residency: "PAGEMAP_SCAN".into(),
         events: "polling /proc 10 Hz".into(),
         parent: None,
+        ..TargetSummary::default()
     });
     app.truecolor = true;
     app.ingest(Message::Events(vec![
@@ -127,6 +128,7 @@ fn terminals_a_row_or_two_tall_do_not_panic() {
                 residency: String::new(),
                 events: String::new(),
                 parent: None,
+                ..TargetSummary::default()
             });
             render(&mut empty, w, h);
         }

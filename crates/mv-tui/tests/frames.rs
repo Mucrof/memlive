@@ -77,6 +77,7 @@ fn target() -> TargetSummary {
         residency: "PAGEMAP_SCAN".into(),
         events: "eBPF".into(),
         parent: None,
+        ..TargetSummary::default()
     }
 }
 
@@ -586,7 +587,8 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
         at(33 * S, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, ..Default::default() })),
     ]);
     let path = std::env::temp_dir().join(format!("mviewer-frames-{}-contents.mvr", std::process::id()));
-    let header = Header { version: mv_format::file::VERSION, tool: "test".into(), ..Default::default() };
+    let origin = mv_format::Origin { tool: "test".into(), ..Default::default() };
+    let header = Header { version: mv_format::file::VERSION, origin, ..Default::default() };
     let mut w = Writer::create(&path, &header, WriterConfig::default()).unwrap();
     for e in events {
         w.push(e).unwrap();

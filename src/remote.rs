@@ -229,6 +229,8 @@ impl Process {
             launched: t.launched,
             residency: t.residency.clone(),
             events: t.events.clone(),
+            arch: t.arch.clone(),
+            page_size: t.page_size,
             memory: true,
             walker: self.can.0,
             pointers: self.can.1,
@@ -852,6 +854,9 @@ impl ViewContext {
             residency: p.residency.clone(),
             events: format!("{} · served", p.events),
             parent: p.parent,
+            // The collector's machine, which the recording describes.
+            arch: p.arch.clone(),
+            page_size: p.page_size,
         };
         let model = match p.model.is_empty() {
             true => None,
@@ -1212,6 +1217,8 @@ mod tests {
         let (hello, processes) = greeting(&mut reader);
         assert_eq!((hello.version, hello.follows, processes.len()), (wire::VERSION, false, 1));
         assert_eq!((processes[0].pid, processes[0].memory), (pid, true));
+        // The facts of the collector's machine, for the viewer's recording.
+        assert_eq!((processes[0].arch.as_str(), processes[0].page_size), (std::env::consts::ARCH, 4096));
         assert!(processes[0].model.is_empty(), "nothing collected before the first viewer");
         // The stream: the first snapshot of the mappings, among others.
         let stack = stack_of(&mut reader);

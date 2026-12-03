@@ -3,7 +3,7 @@
 //! of the same events.
 
 use mv_core::{Body, Counters, Event, Message, Perms, Source, Vma, VmaKind};
-use mv_format::{ChunkKind, Header, Player, Reader, Recorder, Writer, WriterConfig};
+use mv_format::{ChunkKind, Header, Origin, Player, Reader, Recorder, Writer, WriterConfig};
 use mv_tui::history::{Mark, RecordingInfo, Timeline};
 use mv_tui::{App, TargetSummary};
 
@@ -19,6 +19,7 @@ fn target() -> TargetSummary {
         residency: String::new(),
         events: String::new(),
         parent: None,
+        ..TargetSummary::default()
     }
 }
 
@@ -61,7 +62,8 @@ fn events() -> Vec<Event> {
 fn a_replay_starts_from_the_summary_of_what_was_shown_live() {
     let events = events();
     let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-summary.mvr", std::process::id()));
-    let header = Header { version: mv_format::file::VERSION, tool: "test".into(), target_pid: 7, ..Default::default() };
+    let origin = Origin { tool: "test".into(), ..Default::default() };
+    let header = Header { version: mv_format::file::VERSION, origin, target_pid: 7, ..Default::default() };
     let cfg = WriterConfig { summarizer: Some(mv_tui::history::summarizer), ..WriterConfig::default() };
     let mut w = Writer::create(&path, &header, cfg).unwrap();
     for e in &events {
@@ -103,7 +105,8 @@ fn same_timeline(r: &Timeline, l: &Timeline) {
 fn a_kept_recording_goes_on_from_the_interfaces_model_after_it_leaves() {
     let events = events();
     let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-handover.mvr", std::process::id()));
-    let header = Header { version: mv_format::file::VERSION, tool: "test".into(), target_pid: 7, ..Default::default() };
+    let origin = Origin { tool: "test".into(), ..Default::default() };
+    let header = Header { version: mv_format::file::VERSION, origin, target_pid: 7, ..Default::default() };
     let (in_tx, in_rx) = std::sync::mpsc::channel();
     let (to_ui, rx) = mv_core::pipeline();
     let (keyframes, outside) = std::sync::mpsc::channel();
