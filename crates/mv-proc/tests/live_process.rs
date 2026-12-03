@@ -128,12 +128,16 @@ fn poller_builds_the_model_and_reports_exit() {
         MapsRead::Live(v) => v.iter().map(|v| (v.start, v.end)).collect::<Vec<_>>(),
         MapsRead::Gone => panic!("child is gone"),
     };
-    while (ranges(&model) != truth() || !model.has_usage()) && Instant::now() < deadline {
+    // Compared with one reading of /proc at a time: a program still
+    // starting can map more between two readings (it did, under load).
+    let mut now = truth();
+    while (ranges(&model) != now || !model.has_usage()) && Instant::now() < deadline {
         if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(100)) {
             evs.into_iter().for_each(|e| model.apply(e));
         }
+        now = truth();
     }
-    assert_eq!(ranges(&model), truth());
+    assert_eq!(ranges(&model), now);
     assert!(model.has_usage());
     assert!(model.counters().rss > 0);
 
