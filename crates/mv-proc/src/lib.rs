@@ -11,6 +11,9 @@ pub mod clock;
 pub mod doctor;
 pub mod heapwalk;
 pub mod idle;
+/// Calls made by a thread of a running program.
+#[cfg(target_arch = "x86_64")]
+pub mod inject;
 pub mod launch;
 pub mod memory;
 pub mod pagemap;
