@@ -45,6 +45,8 @@ use mv_ebpf_common::agent::{
 use mv_ebpf_common::{WINDOW_WORDS, func, kind};
 
 mod cxx;
+#[cfg(target_arch = "x86_64")]
+mod got;
 mod next;
 
 unsafe extern "C" {
@@ -247,6 +249,11 @@ unsafe fn env_fd() -> Option<c_int> {
 
 unsafe fn setup() -> bool {
     let Some(fd) = env_fd() else { return false };
+    setup_fd(fd)
+}
+
+/// Sets the agent up from the memory file `fd`, which mviewer initialized.
+unsafe fn setup_fd(fd: c_int) -> bool {
     // Look at the header read-only first: the descriptor may not be ours in
     // a process that merely inherited the environment.
     let peek = sys_mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
@@ -1652,6 +1659,43 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
         mapping_call(fp, kind::BRK, 0, [new, old as u64, 0], new, entry);
     }
     old
+}
+
+// ----- loaded into a running program -------------------
+
+/// mviewer, as root, loaded the agent into the running program and calls
+/// this from one of its threads: the agent is set up from the memory file
+/// `fd` the program made, which mviewer has initialized, and the program's
+/// global offset tables are pointed at it. Returns how many slots were
+/// written, or -1 if the agent could not start (or had already).
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int) -> c_int {
+    // Loaded with dlopen, the agent found no descriptor in the
+    // environment and stayed off.
+    if STATE.compare_exchange(OFF, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
+        && STATE.compare_exchange(UNINIT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
+    {
+        return -1;
+    }
+    next::look_up_in_program();
+    let ok = setup_fd(fd);
+    STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
+    if !ok {
+        return -1;
+    }
+    got::attach() as c_int
+}
+
+/// mviewer detaches: the program's slots get their old values back, and no
+/// call reaches the agent any more; it stays loaded, since a thread may
+/// still be inside it. Returns how many slots were restored.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mviewer_agent_detach() -> c_int {
+    let n = got::detach();
+    STATE.store(OFF, Ordering::Release);
+    n as c_int
 }
 
 #[cfg(test)]

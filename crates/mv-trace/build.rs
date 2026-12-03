@@ -45,7 +45,12 @@ fn clean_env(cmd: &mut Command) {
 ///
 /// - frame pointers, because the agent walks the program's stack starting
 ///   from its own frame;
-/// - `panic=abort`, because nothing may unwind out of a malloc.
+/// - `panic=abort`, because nothing may unwind out of a malloc;
+/// - `-Bsymbolic-functions`, so that the agent's references to its own
+///   functions (the addresses it writes into a program's global offset
+///   tables when loaded into a running program) bind to them: loaded late, with
+///   `RTLD_LOCAL`, its `malloc` would otherwise resolve to the program's.
+///   Preloaded, it is the program's anyway.
 ///
 /// If that build fails, mviewer still builds, with an empty library, and
 /// launch mode falls back to polling (or to uprobes as root).
@@ -76,7 +81,10 @@ fn build_agent() {
     }
     clean_env(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", &target_dir);
-    cmd.env("CARGO_ENCODED_RUSTFLAGS", "-Cforce-frame-pointers=yes\x1f-Cpanic=abort");
+    cmd.env(
+        "CARGO_ENCODED_RUSTFLAGS",
+        "-Cforce-frame-pointers=yes\x1f-Cpanic=abort\x1f-Clink-arg=-Wl,-Bsymbolic-functions",
+    );
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => return skip(&format!("could not run cargo ({e})")),
