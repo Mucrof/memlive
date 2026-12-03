@@ -82,16 +82,16 @@ collecting for a viewer to come back; `mviewer view --record FILE` records
 what it shows. `mviewer doctor [PID]` reports what this machine allows and
 what tracing costs on it.
 
-Call stacks are walked through frame pointers. A program built without
-them (plain `gcc -O2`, Rust by default) keeps the frame that names each
-site but loses the ones above it; `--unwind dwarf` on a program mviewer
-starts walks them with the program's unwind tables instead, for a
-microsecond or more per call. Where the program's C++ library keeps no
-frame pointers (Fedora's), frame pointers would put each `new` on the
-wrong site: there the agent also sends a copy of the stack above each
-call, which mviewer unwinds with the library's call frame information:
-about 0.2 µs a call on a C++ test program, where the unwind tables take
-3.2 µs. Programs on a malloc library such as jemalloc
+Call stacks of a program mviewer starts, or attaches to through the
+agent, are walked with the call frame information that compilers emit
+for every function, so they are whole whether or not the program keeps
+frame pointers (plain `gcc -O2` and Rust's release builds do not): about
+0.1 to 0.25 µs a call, its rules found once per return address and kept.
+`--unwind fp` walks frame pointers alone, a little cheaper, and exact
+only where every function on the stack keeps one. Attached as root
+through uprobes, stacks follow frame pointers, and mviewer unwinds the
+frames of code without them from a copy of the stack above each call, as
+far as it reaches. Programs on a malloc library such as jemalloc
 or mimalloc are traced too, their C++ operators new and delete included:
 without root the preload agent calls their allocator after recording each
 call. As root, uprobes also follow an allocator linked into the program
