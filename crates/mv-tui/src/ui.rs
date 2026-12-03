@@ -227,6 +227,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold())
         }
     };
+    // Once the user quit, until the collectors have stopped and the
+    // recording is closed.
+    let state =
+        if app.stopping { Span::styled("◌ stopping… ", Style::new().fg(Color::Yellow).bold()) } else { state };
     let zoom = format!("cell {}{} ", format_size(app.grid.bytes_per_cell), if app.grid.fit { " (fit)" } else { "" });
     let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
     let right_width = (right.width() as u16).min(line1.width);
@@ -258,10 +262,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             n => Span::styled(format!("  children started {n}"), dim()),
         },
         Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
-        Span::styled(
-            if app.target.events.is_empty() { String::new() } else { format!("  events: {}", app.target.events) },
-            dim(),
-        ),
+        // How changes are collected at the moment shown: what the session
+        // started with, or what took over.
+        {
+            let method = app.view().ledger().method().map_or(app.target.events.as_str(), |(_, m)| m);
+            Span::styled(if method.is_empty() { String::new() } else { format!("  events: {method}") }, dim())
+        },
         // While allocations are traced: the live heap.
         if app.view().heap().since_ns.is_some() {
             let t = app.view().heap().total();
@@ -298,9 +304,82 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     // A loss makes its layer possibly wrong until it heals, and a collector
     // that failed stops the layers only it fed: say so where it is seen, layer
     // by layer.
-    let mut spans = marked_layers(app);
+    let mut spans = unread_badge(app);
+    spans.extend(marked_layers(app));
     spans.extend(line.spans);
     f.render_widget(Paragraph::new(Line::from(spans)), line2);
+}
+
+/// "⚠ N": the session's messages not read yet, which opening Help reads.
+fn unread_badge(app: &App) -> Vec<Span<'static>> {
+    match app.unread() {
+        0 => Vec::new(),
+        n => vec![Span::styled(format!(" ⚠ {n} "), Style::new().fg(Color::Black).bg(Color::Yellow).bold())],
+    }
+}
+
+/// Help's first section: how each layer is collected, or why it is not; each
+/// layer's state; the losses; and the messages, with their time and source.
+/// Live, the present's; in a replay, the recording's as of its end.
+fn session_lines(app: &App) -> Vec<Line<'static>> {
+    let ledger = app.session_ledger();
+    let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
+    let field = |name: &str, value: String| {
+        Line::from(vec![Span::styled(format!("  {name:<15}"), Style::new().fg(Color::Cyan)), Span::raw(value)])
+    };
+    let title = if app.replay { "This session (the recording, as of its end)" } else { "This session" };
+    let mut lines = vec![Line::styled(title.to_string(), Style::new().fg(Color::White).bold())];
+    let method = match ledger.method() {
+        Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
+            format!("{m} (since {}; at the start: {})", rel(since), app.target.events)
+        }
+        Some((_, m)) => m.to_string(),
+        None if app.target.events.is_empty() => "unknown".to_string(),
+        None => app.target.events.clone(),
+    };
+    lines.push(field("collection", method));
+    if !app.target.residency.is_empty() {
+        lines.push(field("page residency", app.target.residency.clone()));
+    }
+    let heap = app.view().heap();
+    lines.push(field(
+        "allocations",
+        match heap.since_ns {
+            Some(since) => format!("traced since {}", rel(since)),
+            None => "not traced (see the messages)".to_string(),
+        },
+    ));
+    let mut states: Vec<String> = Vec::new();
+    for (layer, st) in ledger.layers() {
+        states.push(match (st.stopped, st.degraded_since, st.healed) {
+            (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
+            (None, Some(since), _) => format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), st.lost),
+            (None, None, Some((at, _))) => format!("{}: healed at {}", layer.name(), rel(at)),
+            (None, None, None) => format!("{}: whole", layer.name()),
+        });
+    }
+    lines.push(field("layers", if states.is_empty() { "all whole".to_string() } else { states.join(" · ") }));
+    if ledger.losses().is_empty() {
+        lines.push(field("losses", "none".to_string()));
+    }
+    for (i, (loss, t)) in ledger.losses().iter().enumerate() {
+        let what = format!("{} {}: {}", t.count, loss.unit(), loss.describe());
+        lines.push(field(if i == 0 { "losses" } else { "" }, what));
+    }
+    if ledger.notes().is_empty() {
+        lines.push(field("messages", "none".to_string()));
+    }
+    for (i, n) in ledger.notes().iter().enumerate() {
+        let times = if n.count > 1 { format!(" (×{}, last at {})", n.count, rel(n.last_ns)) } else { String::new() };
+        let what = format!("{} {}: {}{times}", rel(n.first_ns), n.kind.source(), n.text);
+        lines.push(field(if i == 0 { "messages" } else { "" }, what));
+    }
+    let (more, last) = ledger.more();
+    if more > 0 {
+        lines.push(field("", format!("and {more} more, not kept (the last at {})", rel(last))));
+    }
+    lines.push(Line::raw(""));
+    lines
 }
 
 /// The header's badges for the layers of the model shown that a loss made
@@ -2881,6 +2960,9 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line
 /// The help tab: how to read the map first, then the keys. It scrolls, since
 /// it is taller than most terminals.
 fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
+    // Opening Help reads the session's messages.
+    app.messages_read = app.session_ledger().message_count();
+    let session = session_lines(app);
     let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
     let key = |k: &str, what: &str| {
         Line::from(vec![Span::styled(format!("  {k:<22}"), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
@@ -3050,6 +3132,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
     ]);
+    let text = Text::from(session.into_iter().chain(text.lines).collect::<Vec<_>>());
     let total = text.lines.len() as u16;
     let last = total.saturating_sub(area.height.saturating_sub(2));
     app.help_scroll = app.help_scroll.min(last);

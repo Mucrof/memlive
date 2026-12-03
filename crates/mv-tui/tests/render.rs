@@ -461,6 +461,40 @@ fn a_failed_collector_is_named_in_the_header() {
     assert!(screen.contains("the page scanner stopped: panicked at crates/x.rs:1:1: MVIEWER_PANIC=pages"), "{screen}");
 }
 
+/// Two warnings given at start are counted unread in the header ("⚠ 2"), and
+/// listed in Help's "This session", with the method of collection; opening Help
+/// reads them.
+#[test]
+fn warnings_given_at_start_are_listed_in_help() {
+    use mv_core::Collector;
+    let mut app = sample_app();
+    let start = 1_000_000_000;
+    app.ingest(Message::Events(vec![
+        Event::new(start, Source::Launcher, Body::Collection { method: "agent (malloc) + polling /proc 10 Hz".into() }),
+        Event::warning(
+            start,
+            Collector::Setup,
+            "--alloc state needs eBPF (root); the agent reports every call instead",
+        ),
+        Event::warning(start, Collector::Setup, "the agent reports every call: --min-alloc applies to eBPF"),
+    ]));
+    assert_eq!(app.unread(), 2);
+    let screen = render(&mut app, 220, 40);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" ⚠ 2 "), "{header}");
+    assert!(header.contains("events: agent (malloc) + polling /proc 10 Hz"), "{header}");
+    app.tab = Tab::Help;
+    let screen = render(&mut app, 220, 40);
+    assert!(screen.contains("This session"), "{screen}");
+    assert!(screen.contains("collection     agent (malloc) + polling /proc 10 Hz"), "{screen}");
+    assert!(screen.contains("setting up: --alloc state needs eBPF (root); the agent reports every call instead"));
+    assert!(screen.contains("setting up: the agent reports every call: --min-alloc applies to eBPF"), "{screen}");
+    assert_eq!(app.unread(), 0, "opening Help read them");
+    app.tab = Tab::Map;
+    let screen = render(&mut app, 220, 40);
+    assert!(!screen.lines().nth(1).unwrap_or_default().contains('⚠'));
+}
+
 /// A mapping a traced call made says which code made it, in the inspector, the
 /// Mappings tab and the Events tab, and the site mode colors it by that code.
 #[test]

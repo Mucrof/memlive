@@ -289,10 +289,22 @@ fn run(
         }
         let mut msg = msg;
         // What the caller gets of the events: all of them, a copy each,
-        // or only the program's exit, the others recorded without a copy.
+        // or only the program's exit and what collection says (losses,
+        // warnings, failures, the collection method), the others recorded
+        // without a copy.
         let mut kept = None;
         if exit_only && let Some(Message::Events(events)) = &mut msg {
-            let exit: Vec<Event> = events.iter().filter(|e| matches!(e.body, Body::Exit(_))).cloned().collect();
+            let said = |b: &Body| {
+                matches!(
+                    b,
+                    Body::Exit(_)
+                        | Body::Lost { .. }
+                        | Body::Warning { .. }
+                        | Body::Fault { .. }
+                        | Body::Collection { .. }
+                )
+            };
+            let exit: Vec<Event> = events.iter().filter(|e| said(&e.body)).cloned().collect();
             kept = Some(std::mem::replace(events, exit));
         }
         // The flight recorder sees the marks and the program's end in every

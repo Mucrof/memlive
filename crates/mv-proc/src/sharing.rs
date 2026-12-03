@@ -202,7 +202,7 @@ fn watch_sharing(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Mes
     let mut said = false;
     // What was sent last, to send nothing when nothing changed.
     let mut sent: Option<((u64, u64), Runs)> = None;
-    let warn = |text: String| tx.send(Message::Warning(text)).is_ok();
+    let warn = |text: String| tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Sharing, text)).is_ok();
     while !stop.load(Ordering::Relaxed) {
         if !focus.sharing() {
             (last, said, sent) = (None, false, None);

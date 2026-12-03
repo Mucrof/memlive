@@ -1601,9 +1601,10 @@ impl Reader {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "another program".into());
         if let Some(p) = self.procs.get(&self.pid) {
-            let _ = p.tx.send(Message::Warning(format!(
+            let text = format!(
                 "the program executed {program} without the agent loaded into it: its allocations are no longer traced"
-            )));
+            );
+            let _ = p.tx.send(Message::warning((self.clock)(), Collector::Agent, text));
         }
     }
 
@@ -1661,10 +1662,11 @@ impl Reader {
             self.warned_absent = true;
             let alive = std::path::Path::new(&format!("/proc/{}", self.pid)).exists();
             if alive && self.shared.header().images.load(Ordering::Relaxed) == 0 {
-                let _ = target.tx.send(Message::Warning(
+                let _ = target.tx.send(Message::warning(
+                    (self.clock)(),
+                    Collector::Agent,
                     "the preload agent has not started in the program: it may not use the C library's malloc yet, \
-                     or ignore LD_PRELOAD (setuid programs do)"
-                        .into(),
+                     or ignore LD_PRELOAD (setuid programs do)",
                 ));
             }
         }
@@ -1708,7 +1710,7 @@ impl Reader {
                 named.join(", ")
             )
         };
-        send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock);
+        send_waiting(&target.tx, Message::warning(now, Collector::Agent, warning), &self.shared, self.clock);
     }
 }
 

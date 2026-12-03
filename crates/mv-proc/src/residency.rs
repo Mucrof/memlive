@@ -182,7 +182,8 @@ impl Heat {
             Ok(()) => self.last_clear = Some(Instant::now()),
             Err(e) => {
                 self.failed = true;
-                let _ = tx.send(Message::Warning(format!("write heat is not available: {}: {e}", self.path)));
+                let text = format!("write heat is not available: {}: {e}", self.path);
+                let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Pages, text));
             }
         }
     }

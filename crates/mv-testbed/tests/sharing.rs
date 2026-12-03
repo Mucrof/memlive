@@ -133,8 +133,13 @@ fn pages_copied_after_a_fork_become_private() {
     let deadline = std::time::Instant::now() + Duration::from_millis(1200);
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
         match rx.recv_timeout(left) {
-            Ok(mv_core::Message::Events(batch)) => p.feed(batch, false),
-            Ok(mv_core::Message::Warning(w)) => assert!(w.contains("needs root"), "{w}"),
+            Ok(mv_core::Message::Events(batch)) => {
+                if let Some(w) = common::said(&batch) {
+                    assert!(w.contains("needs root"), "{w}");
+                }
+                p.feed(batch, false)
+            }
+            Ok(mv_core::Message::Warning(w)) => panic!("warning: {w}"),
             Ok(mv_core::Message::KeyframeWanted(_)) => {}
             Err(_) => break,
         }

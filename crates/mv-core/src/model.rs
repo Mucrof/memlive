@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::contents::Capture;
 use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
-use crate::ledger::{Layer, Ledger};
+use crate::ledger::{Collector, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
@@ -596,6 +596,10 @@ impl Model {
                 }
                 if walk.complete() {
                     self.ledger.walked(ts);
+                }
+                // What it left out, and why, is a message of the walker's.
+                for part in &walk.skipped {
+                    self.ledger.warning(ts, Collector::Walker, format!("the heap walk left out {part}").into());
                 }
                 false
             }

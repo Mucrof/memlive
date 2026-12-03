@@ -417,8 +417,11 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut said = None;
     while said.is_none() && Instant::now() < deadline {
-        if let Ok(Message::Warning(w)) = rx.recv_timeout(Duration::from_millis(50)) {
-            said = Some(w);
+        if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
+            said = events.into_iter().find_map(|e| match e.body {
+                Body::Warning { text, .. } => Some(text.to_string()),
+                _ => None,
+            });
         }
     }
     let said = said.expect("nothing said about the program executed without the agent");

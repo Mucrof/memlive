@@ -85,6 +85,9 @@ fn every_change_of_the_address_space_is_seen_with_its_stack() {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Message::Events(batch)) => {
                 seen.extend(batch.iter().filter(|e| e.src == Source::Agent && kind(e).is_some()).cloned());
+                if let Some(w) = common::said(&batch) {
+                    panic!("warning: {w}");
+                }
                 p.feed(batch, false);
             }
             Ok(Message::Warning(w)) => panic!("warning: {w}"),

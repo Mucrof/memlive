@@ -11,6 +11,7 @@ pub mod graphics;
 pub mod heapview;
 pub mod history;
 pub mod legend;
+pub mod messages;
 pub mod paint;
 pub mod palette;
 pub mod picker;
@@ -58,7 +59,40 @@ pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn F
 /// Runs the interface on processes set up by the caller. The mouse is the
 /// interface's unless `MVIEWER_NO_MOUSE` is set: most terminals then select
 /// text with Shift held.
-pub fn run_with(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
+pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
+    let mut stopping = run_holding(procs, follow)?;
+    stopping.result.take().unwrap_or(Ok(()))
+}
+
+/// The terminal after the user quit, kept showing "stopping…" while the
+/// caller stops the collectors and closes the recordings: given back when
+/// dropped. It holds the interface's result and what each session's ledger said
+/// at the end.
+pub struct Stopping {
+    hook: Option<Arc<Hook>>,
+    mouse: bool,
+    pub result: Option<Result<()>>,
+    pub ends: Vec<messages::SessionEnd>,
+}
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        if self.mouse {
+            let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        }
+        graphics::forget();
+        ratatui::restore();
+        if let Some(hook) = self.hook.take() {
+            give_back_hook(hook);
+        }
+    }
+}
+
+/// As [`run_with`], keeping the terminal once the user quits: the
+/// sessions show "stopping…" and hand their models over to the recordings
+/// that are kept, and the terminal is given back when the [`Stopping`]
+/// returned is dropped.
+pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Result<Stopping> {
     let (mut terminal, hook) = take_terminal()?;
     // Whether the terminal shows images (the pixel minimap), asked before
     // its input is read; a terminal that knows none of the questions may
@@ -70,16 +104,14 @@ pub fn run_with(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Result
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
     let result = event_loop(&mut terminal, &mut procs, follow);
-    if mouse {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-    }
-    graphics::forget();
-    ratatui::restore();
-    give_back_hook(hook);
+    let mut stopping = Stopping { hook: Some(hook), mouse, result: Some(result), ends: Vec::new() };
+    procs.stopping();
+    let _ = terminal.draw(|f| procs.draw(f));
     // Recordings that are kept go on until the collectors stop, from the
     // interface's models.
     procs.leave();
-    result
+    stopping.ends = procs.ends();
+    Ok(stopping)
 }
 
 /// A panic hook.

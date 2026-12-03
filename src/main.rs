@@ -538,10 +538,24 @@ struct PollArgs {
     /// on request in any case.
     #[arg(long)]
     no_heap_walk: bool,
+    /// Append each message of the session to this file as it comes, with
+    /// the time and the process: what collection lost, the collectors'
+    /// warnings and failures, and changes of the collection method. Not
+    /// for serve, whose viewers show its messages.
+    #[arg(long, value_name = "FILE")]
+    log: Option<PathBuf>,
 }
 
 #[cfg(feature = "collect")]
 impl PollArgs {
+    /// The file of `--log`, opened to append, for the user mviewer works for.
+    fn message_log(&self) -> Result<Option<mv_tui::messages::MessageLog>> {
+        let Some(path) = &self.log else { return Ok(None) };
+        let file = mv_format::output::open(path, mv_format::output::Existing::Append, invoking_user())
+            .with_context(|| format!("opening the log {}", path.display()))?;
+        Ok(Some(mv_tui::messages::MessageLog::new(file, monotonic_ns)))
+    }
+
     fn config(&self) -> Result<PollConfig> {
         if !(1..=100).contains(&self.hz) {
             bail!("--hz must be between 1 and 100");
@@ -766,6 +780,10 @@ fn record(
     let mut last_report = started;
     let mut exit = None;
     let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    // What collection says, printed as it comes: each message once, the
+    // losses at the end.
+    let mut said = mv_core::Ledger::default();
+    let log = poll.message_log()?;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Message::Events(events)) => {
@@ -773,6 +791,14 @@ fn record(
                     mv_core::Body::Exit(info) => Some(info),
                     _ => None,
                 }));
+                for e in &events {
+                    if let Some(text) = record_says(&mut said, e) {
+                        eprintln!("{}", mv_core::text::printable_lines(&text));
+                        if let Some(log) = &log {
+                            log.write(e, pid, &target.name, &text);
+                        }
+                    }
+                }
             }
             Ok(Message::Warning(w)) => eprintln!("warning: {}", mv_core::text::printable_lines(&w)),
             // Only a recorder without a model asks it, which this one has.
@@ -819,6 +845,9 @@ fn record(
         }
         None => finish_recording(Some(recorder), Some((path.to_path_buf(), true))),
     };
+    if !said.losses().is_empty() {
+        eprintln!("lost: {}", said.summary());
+    }
     match exit {
         Some(info) => eprintln!("the program {}", describe_exit(info)),
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
@@ -929,9 +958,9 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         return None;
     }
     let warn = |why: String| {
-        let _ = tx.send(Message::Warning(format!(
-            "the agent could not be loaded into the program ({why}): its allocations are traced with uprobes"
-        )));
+        let text =
+            format!("the agent could not be loaded into the program ({why}): its allocations are traced with uprobes");
+        let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
     };
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         if poll.alloc_via == AllocVia::Agent {
@@ -1013,20 +1042,51 @@ fn start_tracer(
                 && poll.alloc != Alloc::Off
                 && !agent
             {
-                let _ = tx.send(Message::Warning(format!("allocations are not traced: {why}")));
+                let _ = tx.send(Message::warning(
+                    monotonic_ns(),
+                    mv_core::Collector::Setup,
+                    format!("allocations are not traced: {why}"),
+                ));
             }
             if !t.missing.is_empty() {
-                let _ =
-                    tx.send(Message::Warning(format!("eBPF: some detail is unavailable: {}", t.missing.join("; "))));
+                let text = format!("eBPF: some detail is unavailable: {}", t.missing.join("; "));
+                let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
             }
             Ok((Some(t), String::new()))
         }
         Err(e) if via == Via::Auto => {
-            let _ = tx.send(Message::Warning(format!("eBPF unavailable, polling /proc instead: {e:#}")));
+            // The fall back is a warning, not a loss: each poll reads the
+            // address space whole.
+            let text = format!("eBPF unavailable, polling /proc instead: {e:#}");
+            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
             Ok((None, "eBPF failed, see doctor".into()))
         }
         Err(e) => Err(e),
     }
+}
+
+/// What `record` prints of `e` as it comes: a message the ledger `said` did not
+/// hold yet, which it now holds. A kind of loss is said once, as it starts;
+/// `record` prints the totals at the end.
+#[cfg(feature = "collect")]
+fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String> {
+    use mv_core::Body;
+    use mv_core::ledger::NoteKind;
+    let before = said.notes().len();
+    match &e.body {
+        Body::Lost { loss, count } => said.lost(e.ts_ns, *loss, *count),
+        Body::Warning { from, text } => said.warning(e.ts_ns, *from, text.clone()),
+        Body::Fault { from, stops, text } => said.fault(e.ts_ns, *from, *stops, text.clone()),
+        Body::Collection { method } => said.collection(e.ts_ns, method.clone()),
+        _ => return None,
+    }
+    let n = said.notes().get(before)?;
+    Some(match n.kind {
+        NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
+        NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
+        NoteKind::Loss(_) => format!("lost: {}", n.text),
+        NoteKind::Collection => n.text.to_string(),
+    })
 }
 
 /// CLOCK_MONOTONIC, the clock of every event (mv-proc's, without needing
@@ -1525,7 +1585,7 @@ impl Collectors {
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
-                    let _ = tx.send(Message::Warning(note));
+                    let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, note));
                 }
                 Some(l.held.release()?)
             }
@@ -1566,6 +1626,10 @@ impl Collectors {
                 sources.iter().map(|s| format!("{s} + ")).collect::<String>()
             ),
         };
+        // How changes are collected, from the start: the ledger keeps it,
+        // and a change later.
+        let method = mv_core::Body::Collection { method: target.events.as_str().into() };
+        let _ = tx.send(Message::Events(vec![mv_core::Event::new(monotonic_ns(), mv_core::Source::Launcher, method)]));
         let focus = Arc::new(Focus::default());
         let maps = Arc::new(SharedMaps::default());
         // Residency first: it opens pagemap now, so a permission problem is
@@ -1680,11 +1744,15 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     let collected = c.collected.take().expect("not taken yet");
     let record_path = record_path(poll, pid, None);
+    let log = poll.message_log()?;
     let mut app = App::new(target.clone())
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
         .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+    if let Some(log) = &log {
+        app = app.with_log(log.clone());
+    }
     if !mv_proc::pagemap::soft_dirty_supported() {
         app = app.without_write_heat();
     }
@@ -1705,9 +1773,17 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     }
     let mut follower = family.clone().map(|family| {
         let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
-        Follower::new(poll, launched, buffers, family)
+        Follower::new(poll, launched, buffers, family, log.clone())
     });
-    let result = mv_tui::run_processes(vec![(app, rx)], follower.as_mut().map(|f| f as &mut dyn mv_tui::Follow));
+    // The interface keeps the terminal, saying "stopping…", until the
+    // collectors have stopped and the recordings are closed; what
+    // collection said is printed after.
+    let procs = mv_tui::Processes::new(vec![(app, rx)]);
+    let (result, mut stopping) =
+        match mv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mv_tui::Follow)) {
+            Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
+            Err(e) => (Err(e), None),
+        };
     // No new child from here on, and no reader waits for one nobody reads.
     if let Some(f) = &family {
         f.close_all();
@@ -1721,6 +1797,9 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     if let Some(children) = children {
         kept.extend(children.join().unwrap_or_default());
     }
+    let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or_default();
+    drop(stopping);
+    eprint!("{}", mv_tui::messages::exit_report(&ends));
     for k in &kept {
         eprintln!("{}", k.report);
     }
@@ -1777,6 +1856,8 @@ struct Follower {
     /// Children no longer shown, being stopped; each thread returns the
     /// recording it kept.
     finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
+    /// `--log`, which the children's sessions write too.
+    log: Option<mv_tui::messages::MessageLog>,
 }
 
 /// A child's collectors, started for the child, with its target summary
@@ -1831,6 +1912,7 @@ impl Follower {
         descendants: bool,
         buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
         family: Arc<Family>,
+        log: Option<mv_tui::messages::MessageLog>,
     ) -> Self {
         let (started_tx, started_rx) = mpsc::channel();
         Follower {
@@ -1842,6 +1924,7 @@ impl Follower {
             started_rx,
             children: Vec::new(),
             finishing: Vec::new(),
+            log,
         }
     }
 
@@ -1868,6 +1951,9 @@ impl Follower {
             .with_memory(Box::new(ProcessMemory::new(child)))
             .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)))
             .with_fork_snapshots(move |grandchild| family.copies(grandchild));
+        if let Some(log) = &self.log {
+            app = app.with_log(log.clone());
+        }
         if !mv_proc::pagemap::soft_dirty_supported() {
             app = app.without_write_heat();
         }
@@ -2383,6 +2469,9 @@ fn run_command() -> Result<()> {
             poll.config()?;
             if poll.record.is_some() {
                 bail!("--record belongs to `mviewer view`, which records what it shows");
+            }
+            if poll.log.is_some() {
+                bail!("--log belongs to `attach`, `run`, `top` and `record`: serve shows nothing, its viewers do");
             }
             match pid {
                 Some(pid) => {

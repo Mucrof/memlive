@@ -75,7 +75,12 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         assert!(Instant::now() < deadline, "the testbed never went quiet");
         quiet = quiet || quiet_rx.try_recv().is_ok();
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Message::Events(batch)) => p.feed(batch, false),
+            Ok(Message::Events(batch)) => {
+                if let Some(w) = common::said(&batch) {
+                    panic!("tracer warning: {w}");
+                }
+                p.feed(batch, false)
+            }
             Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
             Ok(Message::KeyframeWanted(_)) => {}
             // Quiet, and nothing more for a while: every record has been
@@ -191,6 +196,9 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
                     {
                         brief.insert(*tid);
                     }
+                }
+                if let Some(w) = common::said(&batch) {
+                    panic!("tracer warning: {w}");
                 }
                 p.feed(batch, false);
             }

@@ -322,6 +322,18 @@ impl Processes {
     /// on hands its model over to the recorder (see [`App::leave`]), every
     /// one told first and then each one drained, so that it takes about as
     /// long as the slowest.
+    /// The user quit: every session says "stopping…".
+    pub fn stopping(&mut self) {
+        for p in &mut self.list {
+            p.app.stopping = true;
+        }
+    }
+
+    /// What each session's ledger said at the end, after [`Processes::leave`].
+    pub fn ends(&self) -> Vec<crate::messages::SessionEnd> {
+        self.list.iter().map(|p| p.app.end()).collect()
+    }
+
     pub fn leave(&mut self) {
         let leaving: Vec<bool> = self.list.iter_mut().map(|p| p.app.leave()).collect();
         for (p, left) in self.list.iter_mut().zip(leaving) {

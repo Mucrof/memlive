@@ -140,7 +140,12 @@ impl Pipeline {
         let end = std::time::Instant::now() + time;
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
             match rx.recv_timeout(left) {
-                Ok(Message::Events(batch)) => self.feed(batch, false),
+                Ok(Message::Events(batch)) => {
+                    if let Some(w) = said(&batch) {
+                        panic!("tracer warning: {w}");
+                    }
+                    self.feed(batch, false)
+                }
                 Ok(Message::Warning(w)) => panic!("tracer warning: {w}"),
                 Ok(Message::KeyframeWanted(_)) => {}
                 Err(_) => break,
@@ -148,6 +153,15 @@ impl Pipeline {
         }
         self.feed(Vec::new(), false);
     }
+}
+
+/// What a collector said in `batch`, a warning or its failure, which a test
+/// takes for a failure unless it expects it.
+pub fn said(batch: &[Event]) -> Option<String> {
+    batch.iter().find_map(|e| match &e.body {
+        Body::Warning { text, .. } | Body::Fault { text, .. } => Some(text.to_string()),
+        _ => None,
+    })
 }
 
 /// How long a storm of the testbed runs: `seconds`, times MV_STORM_SCALE

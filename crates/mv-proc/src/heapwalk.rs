@@ -351,7 +351,11 @@ impl HeapWalker {
                             Ok((ts, walk)) => {
                                 Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
                             }
-                            Err(e) => Message::Warning(format!("the heap could not be walked: {e:#}")),
+                            Err(e) => Message::warning(
+                                clock(),
+                                mv_core::Collector::Walker,
+                                format!("the heap could not be walked: {e:#}"),
+                            ),
                         };
                         if out.send(message).is_err() {
                             return;

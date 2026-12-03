@@ -220,7 +220,7 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
         match tick(pid, &cfg, child, &mut st) {
             Tick::Continue(events, warning) => {
                 if let Some(w) = warning
-                    && tx.send(Message::Warning(w)).is_err()
+                    && tx.send(Message::warning(monotonic_ns(), Collector::Poller, w)).is_err()
                 {
                     break false;
                 }
@@ -249,7 +249,7 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
                 1.0 / st.avg_period,
                 MAX_DUTY_CYCLE * 100.0
             );
-            if tx.send(Message::Warning(msg)).is_err() {
+            if tx.send(Message::warning(monotonic_ns(), Collector::Poller, msg)).is_err() {
                 break false;
             }
         }

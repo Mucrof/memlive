@@ -1021,7 +1021,7 @@ impl Tracer {
         if allocator.is_ok() {
             fill_frameless(&mut ebpf, pid, &mut frameless_files);
             if let Some(w) = probe_exceptions(&mut ebpf, pid, &mut unwinder_files, inherited.as_mut()) {
-                let _ = tx.send(Message::Warning(w));
+                let _ = tx.send(Message::warning(mv_core_clock(), Collector::Ebpf, w));
             }
         }
         let probed = allocator
@@ -1641,18 +1641,19 @@ impl Reader {
         self.probe_new_malloc_libraries();
         fill_frameless(&mut self.ebpf, self.pid, &mut self.frameless_files);
         if let Some(w) = probe_exceptions(&mut self.ebpf, self.pid, &mut self.unwinder_files, self.inherited.as_mut()) {
-            let _ = self.tx.send(Message::Warning(w));
+            let _ = self.tx.send(Message::warning(mv_core_clock(), Collector::Ebpf, w));
         }
         let target = match mapped_libc(self.pid) {
             Some((_, file)) if file == probed.file => None,
             Some((m, _)) => {
                 let path = probe_path(self.pid, &m);
                 if path.is_none() {
-                    let _ = self.tx.send(Message::Warning(format!(
+                    let text = format!(
                         "the program's C library, {}, cannot be confirmed as the file it maps: its allocations are \
                          not traced",
                         m.name()
-                    )));
+                    );
+                    let _ = self.tx.send(Message::warning(mv_core_clock(), Collector::Ebpf, text));
                 }
                 path
             }
@@ -1694,7 +1695,7 @@ impl Reader {
             }
             Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
         };
-        let _ = self.tx.send(Message::Warning(text));
+        let _ = self.tx.send(Message::warning(mv_core_clock(), Collector::Ebpf, text));
     }
 
     /// Probes the malloc libraries the program maps that no probe is on
@@ -1732,7 +1733,7 @@ impl Reader {
                     format!("allocations through {shown}, a malloc library the program maps, are not traced ({why})")
                 }
             };
-            let _ = self.tx.send(Message::Warning(text));
+            let _ = self.tx.send(Message::warning(mv_core_clock(), Collector::Ebpf, text));
         }
     }
 

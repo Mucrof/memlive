@@ -107,11 +107,11 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
                             seen.kinds.push(loss);
                         }
                         Body::Alloc { size: MARKER, .. } => seen.markers += 1,
+                        Body::Warning { text, .. } => seen.warnings.push(text.to_string()),
                         _ => {}
                     }
                 }
             }
-            Ok(Message::Warning(w)) => seen.warnings.push(w),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the reader stopped: {seen:?}"),
         }
@@ -321,11 +321,11 @@ fn forged_children(load: Load) {
                     match e.body {
                         Body::Lost { loss: Loss::AgentRefused, count } => lost += count,
                         Body::Alloc { size: MARKER, .. } => markers += 1,
+                        Body::Warning { text, .. } => warnings.push(text.to_string()),
                         _ => {}
                     }
                 }
             }
-            Ok(Message::Warning(w)) => warnings.push(w),
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the reader stopped"),
         }

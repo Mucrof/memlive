@@ -52,7 +52,14 @@ fn a_collector_that_panics_is_a_fault_of_the_recording() {
         .unwrap();
     let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(out.status.success(), "{printed}");
-    assert!(!printed.contains("panicked at"), "a collector's panic is not printed as Rust prints it:\n{printed}");
+    // Rust prints a panic as "thread '<name>' (<id>) panicked at …";
+    // `record` prints the fault as it comes.
+    let rust = printed.lines().any(|l| l.starts_with("thread '") && l.contains(" panicked at "));
+    assert!(!rust, "a collector's panic is not printed as Rust prints it:\n{printed}");
+    assert!(
+        printed.contains("the page scanner failed: panicked at crates/mv-core/src/fault.rs:"),
+        "record prints the fault:\n{printed}"
+    );
     let model = replayed(&path);
     let ledger = model.ledger();
     let stopped = ledger.layer(Layer::Pages).and_then(|st| st.stopped);

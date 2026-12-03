@@ -527,7 +527,7 @@ fn watch_accesses(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Me
     let mut failed = false;
     let mut last: Option<Instant> = None;
     let mut said_capped = false;
-    let warn = |text: String| tx.send(Message::Warning(text)).is_ok();
+    let warn = |text: String| tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Access, text)).is_ok();
     while !stop.load(Ordering::Relaxed) {
         if !focus.access_heat() {
             if let Some(i) = idle.as_mut() {

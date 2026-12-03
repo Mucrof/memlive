@@ -462,7 +462,18 @@ pub struct App {
     /// Where keyframes go when the recorder keeps no model, and the model when
     /// the session ends, for a recording that is kept.
     keyframes: Option<std::sync::mpsc::Sender<mv_format::FromViewer>>,
-    pub last_warning: Option<String>,
+    /// The messages of the session's ledger read so far: opening Help reads
+    /// them.
+    pub messages_read: u64,
+    /// In a replay, the recording's ledger as of its end.
+    end_ledger: Option<mv_core::Ledger>,
+    /// The session's ledger when its model was handed over to the
+    /// recording, at the end.
+    exit_ledger: Option<mv_core::Ledger>,
+    /// Where each message goes as it comes (`--log FILE`).
+    log: Option<crate::messages::MessageLog>,
+    /// The user quit: the collectors are stopping.
+    pub stopping: bool,
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
     pub threads_selected: usize,
@@ -634,7 +645,11 @@ impl App {
             status: None,
             error_announced_ns: 0,
             keyframes: None,
-            last_warning: None,
+            messages_read: 0,
+            end_ledger: None,
+            exit_ledger: None,
+            log: None,
+            stopping: false,
             mappings_selected: 0,
             mappings_sort: SortKey::Address,
             threads_selected: 0,
@@ -706,6 +721,12 @@ impl App {
     }
 
     /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
+    /// Each message goes to `log` too, as it comes (`--log FILE`).
+    pub fn with_log(mut self, log: crate::messages::MessageLog) -> App {
+        self.log = Some(log);
+        self
+    }
+
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
         self.clock = Some(Box::new(clock));
         self
@@ -926,6 +947,7 @@ impl App {
         if let Err(e) = player.seek_index(end) {
             self.set_status(format!("reading the recording: {e:#}"));
         }
+        self.end_ledger = Some(player.model().ledger().clone());
         self.timeline = timeline;
         self.player = Some(player);
         self.replay = true;
@@ -1077,6 +1099,7 @@ impl App {
         // which a replay sets for itself.
         timeline.marks.retain(|m| !m.session);
         timeline.origin = None;
+        self.exit_ledger = Some(self.live.ledger().clone());
         let model = Box::new(std::mem::take(&mut self.live));
         let _ = tx.send(mv_format::FromViewer::Model(model, crate::history::summarizer_from(timeline)));
     }
@@ -1113,7 +1136,14 @@ impl App {
                     if self.grid.flashes && self.following() {
                         self.flashes.observe(&self.live, &e);
                     }
+                    let said = self.message_of(&e);
                     self.live.apply_ref(&e);
+                    if let Some(text) = said {
+                        if let Some(log) = &self.log {
+                            log.write(&e, self.target.pid, &self.target.name, &text);
+                        }
+                        self.set_status(text);
+                    }
                     if let Some(child) = fork {
                         self.forks.push((child, self.live.inherit(child, e.tid, e.ts_ns)));
                     }
@@ -1150,7 +1180,6 @@ impl App {
                     self.marks_pending = self.marks_pending.saturating_sub(1);
                 }
                 self.set_status(format!("warning: {w}"));
-                self.last_warning = Some(w);
             }
         }
         self.announce_walk();
@@ -1908,6 +1937,48 @@ impl App {
     }
 
     // ----- status line ---------------------------------------------------
+
+    /// What `e` says as a message of the session, before it is applied: a
+    /// collector's warning or failure, a change of the collection method,
+    /// or the first loss of a kind.
+    fn message_of(&self, e: &Event) -> Option<String> {
+        let ledger = self.live.ledger();
+        match &e.body {
+            Body::Warning { from, text } => Some(format!("warning: {}: {text}", from.describe())),
+            Body::Fault { from, text, .. } => Some(format!("{} failed: {text}", from.describe())),
+            Body::Collection { method } if ledger.method().is_some_and(|(_, m)| m != &**method) => {
+                Some(format!("collection now: {method}"))
+            }
+            Body::Lost { loss, count } if loss.noted() && ledger.count(*loss) == 0 => {
+                Some(format!("lost: {count} {}", loss.describe()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The session's ledger, for Help and the report after exit: the
+    /// present's, or in a replay the recording's as of its end.
+    pub fn session_ledger(&self) -> &mv_core::Ledger {
+        match &self.end_ledger {
+            Some(l) if self.replay => l,
+            _ => self.exit_ledger.as_ref().unwrap_or_else(|| self.live.ledger()),
+        }
+    }
+
+    /// Messages of the session not read yet (see [`App::messages_read`]).
+    pub fn unread(&self) -> u64 {
+        self.session_ledger().message_count().saturating_sub(self.messages_read)
+    }
+
+    /// What the session's ledger said at the end.
+    pub fn end(&self) -> crate::messages::SessionEnd {
+        crate::messages::SessionEnd {
+            pid: self.target.pid,
+            name: if self.target.cmdline.is_empty() { self.target.name.clone() } else { self.target.cmdline.clone() },
+            ledger: self.session_ledger().clone(),
+            start_ns: self.timeline.start.unwrap_or(0),
+        }
+    }
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
