@@ -82,36 +82,55 @@ impl Thread {
     fn wait_stop(&mut self, limit: Duration) -> Result<()> {
         let start = std::time::Instant::now();
         loop {
-            let status = self.wait(limit.saturating_sub(start.elapsed()))?;
-            if status >> 16 == libc::PTRACE_EVENT_STOP {
+            let (signal, interrupt) = self.wait(limit.saturating_sub(start.elapsed()))?;
+            if interrupt {
                 return Ok(());
             }
             // A signal on its way to the thread: kept, the thread goes on
             // to the stop.
-            self.signal = libc::WSTOPSIG(status);
-            // SAFETY: the thread is in a signal-delivery stop.
+            if signal != 0 {
+                self.signal = signal;
+            }
+            // SAFETY: the thread is in a ptrace stop.
             unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
         }
     }
 
-    /// The next stop of the thread, as `waitpid` gives it, within `limit`.
-    fn wait(&self, limit: Duration) -> Result<i32> {
+    /// The next stop of the thread, within `limit`: its signal, and whether
+    /// it is the stop `PTRACE_INTERRUPT` asked for. Only stops are collected
+    /// (`waitid` with `WSTOPPED`): an exit status, which belongs to whoever
+    /// started the program, never is, as in `stop`.
+    fn wait(&self, limit: Duration) -> Result<(i32, bool)> {
         let start = std::time::Instant::now();
+        let tid = self.tid;
         loop {
-            let mut status = 0;
-            // SAFETY: waits for this traced thread only, without blocking.
-            let got = unsafe { libc::waitpid(self.tid as libc::pid_t, &mut status, libc::__WALL | libc::WNOHANG) };
-            if got == self.tid as libc::pid_t {
-                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                    bail!("thread {} ended", self.tid);
-                }
-                return Ok(status);
+            // SAFETY: plain data, filled by waitid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out-parameter; stopped threads only.
+            let r = unsafe {
+                libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::__WALL)
+            };
+            // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
+            if r == 0 && unsafe { info.si_pid() } != 0 {
+                // SAFETY: plain data, filled by the request below.
+                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // A group stop has no signal information: neither a signal
+                // nor the interrupt.
+                // SAFETY: the thread is in a ptrace stop; a valid out-parameter.
+                unsafe {
+                    libc::ptrace(libc::PTRACE_GETSIGINFO, tid as libc::pid_t, 0, &mut si as *mut libc::siginfo_t)
+                };
+                let interrupt = si.si_signo == libc::SIGTRAP && (si.si_code >> 8) == libc::PTRACE_EVENT_STOP;
+                return Ok((if interrupt { 0 } else { si.si_signo }, interrupt));
             }
-            if got < 0 {
-                bail!("waiting for thread {}: {}", self.tid, std::io::Error::last_os_error());
+            if r != 0 {
+                bail!("waiting for thread {tid}: {}", std::io::Error::last_os_error());
+            }
+            if !std::path::Path::new(&format!("/proc/{}/task/{tid}", self.pid)).exists() {
+                bail!("thread {tid} ended");
             }
             if start.elapsed() >= limit {
-                bail!("thread {} did not stop", self.tid);
+                bail!("thread {tid} did not stop");
             }
             std::thread::sleep(Duration::from_micros(100));
         }
@@ -218,11 +237,11 @@ impl Thread {
         // SAFETY: as above.
         unsafe { libc::ptrace(libc::PTRACE_CONT, tid, 0, 0) };
         let result = loop {
-            let status = match self.wait(Duration::from_secs(10)) {
-                Ok(s) => s,
+            let (sig, interrupt) = match self.wait(Duration::from_secs(10)) {
+                Ok(stop) => stop,
                 Err(e) => return Err(e).context("the call into the program did not return"),
             };
-            let sig = libc::WSTOPSIG(status);
+            // SAFETY: plain data, filled by the request below.
             let mut now: libc::user_regs_struct = unsafe { std::mem::zeroed() };
             // SAFETY: as above.
             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0, &mut now as *mut libc::user_regs_struct) };
@@ -233,8 +252,8 @@ impl Thread {
                 self.restore();
                 bail!("the call into the program faulted at {:#x}", now.rip);
             }
-            // Another signal (or a stop): kept for later, the call goes on.
-            if status >> 16 == 0 {
+            // Another signal: kept for later, the call goes on.
+            if !interrupt && sig != 0 {
                 self.signal = sig;
             }
             // SAFETY: as above.

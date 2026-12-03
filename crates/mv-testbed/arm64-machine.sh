@@ -155,7 +155,7 @@ stage() {
             ;;
         root)
             echo 'cd crates/mv-testbed'
-            for t in ${TESTS:-access allocators annotations drift exceptions forks heap launch mappings pointers sharing threads unwind walk}; do
+            for t in ${TESTS:-access allocators annotations drift exceptions forks heap inject launch mappings pointers sharing threads unwind walk}; do
                 b=$(echo "$tests" | grep -E "/$t-[0-9a-f]{16}$" | head -1)
                 [ -n "$b" ] || continue
                 echo "timeout 1800 /home/ubuntu/mviewer/$b --test-threads=1 >/tmp/out 2>&1 </dev/null"

@@ -261,10 +261,12 @@ enum AllocVia {
     /// The preload agent when the program is dynamically linked, else
     /// uprobes when running as root.
     Auto,
-    /// The preload agent (LD_PRELOAD): no root needed, about 50 ns per call.
+    /// The preload agent: put into a program mviewer starts (LD_PRELOAD,
+    /// no root needed), or loaded into a running program attached as root
+    /// (x86-64): tens to hundreds of nanoseconds per call.
     Agent,
-    /// eBPF uprobes, as when attaching: needs root, a few microseconds per
-    /// call, but works for statically linked programs too.
+    /// eBPF uprobes: needs root, a few microseconds per call, but works for
+    /// statically linked programs too.
     Uprobes,
 }
 
@@ -281,9 +283,6 @@ enum OnFull {
 
 #[derive(Args)]
 struct LaunchArgs {
-    /// How to trace the program's allocations.
-    #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
-    alloc_via: AllocVia,
     /// When the agent's ring of a thread is full: wait or drop.
     #[arg(long, value_enum, default_value_t = OnFull::Block)]
     on_full: OnFull,
@@ -463,6 +462,11 @@ struct PollArgs {
     /// How to follow changes to the address space and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
+    /// How to trace the program's allocations: through the preload agent,
+    /// put into a program mviewer starts, or, attaching as root, loaded
+    /// into the running program; or with eBPF uprobes.
+    #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
+    alloc_via: AllocVia,
     /// How to trace allocations (malloc and free).
     #[arg(long, value_enum, default_value_t = Alloc::Events)]
     alloc: Alloc,
@@ -875,11 +879,73 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// tracer, or why it is not used (for the header). For a launched program,
 /// which has not started yet, allocations are left to the agent if it is
 /// used, and the allocator of a static executable is probed in the file.
+/// Loads the preload agent into running process `pid` when attaching as
+/// root, unless uprobes were asked for, or allocations are not traced, or the
+/// program cannot take it: a statically linked one, or one on another malloc
+/// library, stays with uprobes. Says why when the agent was asked for, or when
+/// loading it failed.
+#[cfg(feature = "collect")]
+fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root
+        || matches!(poll.alloc, Alloc::Off | Alloc::State)
+        || poll.alloc_via == AllocVia::Uprobes
+        || !mv_trace::agent::built_in()
+    {
+        return None;
+    }
+    let warn = |why: String| {
+        let _ = tx.send(Message::Warning(format!(
+            "the agent could not be loaded into the program ({why}): its allocations are traced with uprobes"
+        )));
+    };
+    if !cfg!(target_arch = "x86_64") {
+        if poll.alloc_via == AllocVia::Agent {
+            warn("only on x86-64 so far".into());
+        }
+        return None;
+    }
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    let files: Vec<&str> = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).collect();
+    let blocker = if !files.iter().any(|f| f.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so"))) {
+        Some("it is statically linked")
+    } else if files.iter().any(|f| mv_trace::is_malloc_library(f)) {
+        Some("it uses another malloc library")
+    } else {
+        None
+    };
+    if let Some(why) = blocker {
+        if poll.alloc_via == AllocVia::Agent {
+            warn(why.into());
+        }
+        return None;
+    }
+    // Where the program's C++ library loses frames, the agent sends
+    // windows of the stack.
+    let windows = files.iter().any(|f| {
+        mv_trace::frameless::is_cxx_library(f)
+            && std::fs::read(format!("/proc/{pid}/root{f}"))
+                .ok()
+                .and_then(|data| mv_trace::frameless::table(&data).ok())
+                .is_some_and(|t| !t.is_empty())
+    });
+    let cfg = mv_trace::agent::AgentConfig { windows, ..Default::default() };
+    #[cfg(target_arch = "x86_64")]
+    match mv_trace::agent::Agent::inject(pid, &cfg) {
+        Ok(agent) => return Some(agent),
+        Err(e) => warn(format!("{e:#}")),
+    }
+    let _ = cfg;
+    None
+}
+
 #[cfg(feature = "collect")]
 fn start_tracer(
     pid: u32,
     poll: &PollArgs,
     launch: Option<&Launch>,
+    injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
@@ -891,7 +957,7 @@ fn start_tracer(
         Via::Auto if !mv_trace::built_in() => return Ok((None, "built without eBPF".into())),
         _ => {}
     }
-    let agent = launch.is_some_and(|l| l.agent.is_some());
+    let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
     let cfg = mv_trace::TraceConfig {
         alloc: match poll.alloc {
             _ if agent => mv_trace::AllocMode::Off,
@@ -903,6 +969,7 @@ fn start_tracer(
         allocator_objects: launch.map(|l| l.allocator_objects.clone()).unwrap_or_default(),
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
+        agent_allocs: injected,
         ..Default::default()
     };
     // Children are followed from their fork: by the tracer, and for a
@@ -1206,7 +1273,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         Some(_) => None,
     };
     let use_agent = poll.alloc != Alloc::Off
-        && match args.alloc_via {
+        && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
                 Some(why) => bail!("cannot use the preload agent: {why}"),
                 None => true,
@@ -1359,9 +1426,16 @@ impl Collectors {
         // eBPF first, so that nothing the target does from the first /proc
         // snapshot on is missed. A child followed from its fork is traced
         // by its parent's tracer and agent already.
+        // Attached as root, the agent loaded into the running program takes
+        // the allocations, eBPF the rest.
+        let injected = match (&launch, fed) {
+            (None, None) => inject_agent(pid, poll, &tx),
+            _ => None,
+        };
+        let agent_injected = injected.is_some();
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), &tx, family)?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family)?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks
@@ -1387,6 +1461,15 @@ impl Collectors {
         }
         // Then the agent, and only then is a launched program let go.
         let mut agent_reader = None;
+        if let Some(agent) = injected {
+            if let Some(f) = family {
+                agent.follow_forks();
+                f.set_streaming();
+            }
+            let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+            agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+            sources.push("agent (malloc), loaded into the program".to_string());
+        }
         let mut child = ChildGuard(match launch {
             Some(mut l) => {
                 if let Some(agent) = l.agent.take() {
@@ -1472,7 +1555,8 @@ impl Collectors {
         // SAFETY: geteuid has no preconditions.
         let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant;
         let walker = can_stop.then(|| {
-            let traced = tracer.as_ref().is_some_and(|t| t.allocator.is_ok()) && poll.alloc != Alloc::Off;
+            let traced =
+                (agent_injected || tracer.as_ref().is_some_and(|t| t.allocator.is_ok())) && poll.alloc != Alloc::Off;
             let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
             mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
         });

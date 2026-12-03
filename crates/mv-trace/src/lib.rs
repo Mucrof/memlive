@@ -187,6 +187,11 @@ pub struct TraceConfig {
     /// The target has not started yet (it is launched): tracing covers it
     /// from its first instruction.
     pub from_start: bool,
+    /// The preload agent, loaded into the running program, traces its
+    /// allocations: `alloc` is off, but the program's annotations are traced as
+    /// with uprobes, since its calls to the annotation API were bound at its
+    /// start, to nothing.
+    pub agent_allocs: bool,
 }
 
 impl Default for TraceConfig {
@@ -201,6 +206,7 @@ impl Default for TraceConfig {
             allocator_objects: Vec::new(),
             program: None,
             from_start: false,
+            agent_allocs: false,
         }
     }
 }
@@ -1012,7 +1018,11 @@ impl Tracer {
         // The program's own annotations, where they are USDT probes in the
         // files it has mapped. A launched program has not mapped its own yet:
         // it gets the preload agent instead.
-        let annotations = if allocator.is_ok() && !cfg.from_start { attach_annotations(&mut ebpf, pid) } else { 0 };
+        let annotations = if (allocator.is_ok() || cfg.agent_allocs) && !cfg.from_start {
+            attach_annotations(&mut ebpf, pid)
+        } else {
+            0
+        };
         // What each traced call will cost the program. State mode reports
         // no calls, so their cost cannot be added up.
         let uprobe_cost = match (&allocator, cfg.alloc) {

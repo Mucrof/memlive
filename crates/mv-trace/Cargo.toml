@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 mv-core.workspace = true
+# Calls made by a thread of a running program, for loading the agent into
+# it (src/agent.rs).
+mv-proc.workspace = true
 mv-ebpf-common = { path = "../mv-ebpf-common", features = ["user"] }
 anyhow.workspace = true
 libc.workspace = true
