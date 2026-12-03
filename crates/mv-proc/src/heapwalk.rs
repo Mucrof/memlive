@@ -674,38 +674,60 @@ fn tcache_heads(w: &mut Window, block: u64, chunks: &HashMap<u64, Raw>, l: &Layo
     Some((heads, keys))
 }
 
-/// The offset below the thread pointer at which most threads hold one of
-/// `targets`, and what each thread holds there. Thread-local variables of
-/// the C library are at the same offset in every thread.
+/// Whether the static thread-local blocks lie below the thread pointer, as
+/// on x86-64 (the ELF standard's variant II), or above it, after a header
+/// of 16 bytes, as on aarch64 (variant I).
+const TLS_BELOW: bool = cfg!(not(target_arch = "aarch64"));
+
+/// The bytes next to a thread pointer `tp` where the static thread-local
+/// blocks are (see [`TLS_BELOW`]), at most [`TLS_WINDOW`] of them, cut
+/// where the mapping holding them ends if that is nearer: the main
+/// thread's storage may end there (a static program's lies at the start of
+/// its brk heap, 0x3c0 bytes below the pointer with glibc 2.35 on x86-64).
+/// Without the mapping, smaller windows are tried.
+fn tls_window(mem: &dyn MemoryReader, maps: &[Vma], tp: u64) -> Option<Vec<u8>> {
+    let mapping = maps.iter().find(|v| v.start <= tp && tp <= v.end);
+    if TLS_BELOW {
+        let window = TLS_WINDOW.min(tp);
+        let start = mapping.map_or(tp - window, |v| v.start.max(tp - window));
+        std::iter::once(tp - start)
+            .chain((0..5).map(|k| TLS_WINDOW >> k))
+            .filter(|&w| w > 0 && tp > w)
+            .find_map(|w| read_bytes(mem, tp - w, w as usize))
+    } else {
+        let end = mapping.map_or(tp.saturating_add(TLS_WINDOW), |v| v.end.min(tp.saturating_add(TLS_WINDOW)));
+        std::iter::once(end - tp)
+            .chain((0..5).map(|k| TLS_WINDOW >> k))
+            .filter(|&w| w > 0)
+            .find_map(|w| read_bytes(mem, tp, w as usize))
+    }
+}
+
+/// The distance from the thread pointer (below it or above it, see
+/// [`TLS_BELOW`]) at which most threads hold one of `targets`, and what
+/// each thread holds there. Thread-local variables of the C library are at
+/// the same distance in every thread.
 fn tls_offset(
     mem: &dyn MemoryReader,
     maps: &[Vma],
     threads: &[StoppedThread],
     targets: &HashSet<u64>,
 ) -> Option<(u64, HashMap<u32, u64>)> {
+    // The word `offset` bytes from the thread pointer, in a thread's window.
+    let at = |b: &[u8], offset: u64| -> Option<usize> {
+        match TLS_BELOW {
+            true => (b.len() as u64 >= offset).then(|| b.len() - offset as usize),
+            false => (b.len() as u64 >= offset + 8).then_some(offset as usize),
+        }
+    };
     let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
-    // Per thread, the bytes just below its thread pointer, from where the
-    // mapping holding them starts if that is nearer than the window: the
-    // main thread's storage may start just below it (a static program's
-    // lies at the start of its brk heap, 0x3c0 bytes below with glibc
-    // 2.35); without the mapping, smaller windows are tried.
     let mut tls: HashMap<u32, Vec<u8>> = HashMap::new();
     for t in threads {
-        let window = TLS_WINDOW.min(t.fs_base);
-        let start = maps
-            .iter()
-            .find(|v| v.start < t.fs_base && t.fs_base <= v.end)
-            .map_or(t.fs_base - window, |v| v.start.max(t.fs_base - window));
-        let Some(b) = std::iter::once(t.fs_base - start)
-            .chain((0..5).map(|k| TLS_WINDOW >> k))
-            .filter(|&w| w > 0 && t.fs_base > w)
-            .find_map(|w| read_bytes(mem, t.fs_base - w, w as usize))
-        else {
-            continue;
-        };
-        for at in (0..b.len()).step_by(8) {
-            if targets.contains(&word(&b, at)) {
-                *votes.entry((b.len() - at) as u64).or_default() += 1;
+        let Some(b) = tls_window(mem, maps, t.tp) else { continue };
+        for i in (0..b.len()).step_by(8) {
+            if targets.contains(&word(&b, i)) {
+                let offset = if TLS_BELOW { b.len() - i } else { i };
+                *votes.entry(offset as u64).or_default() += 1;
             }
         }
         tls.insert(t.tid, b);
@@ -713,11 +735,7 @@ fn tls_offset(
     // The most threads; among equals, the nearest to the thread pointer,
     // where the C library's variables are.
     let (&offset, _) = votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))?;
-    let held = tls
-        .iter()
-        .filter(|(_, b)| b.len() as u64 >= offset)
-        .map(|(&tid, b)| (tid, word(b, b.len() - offset as usize)))
-        .collect();
+    let held = tls.iter().filter_map(|(&tid, b)| Some((tid, word(b, at(b, offset)?)))).collect();
     Some((offset, held))
 }
 
@@ -1715,6 +1733,14 @@ mod tests {
     const L: Layout = GLIBC_2_43;
     use std::cell::RefCell;
 
+    use crate::stop::REGISTER_NAMES;
+
+    /// Where a thread-local variable `offset` bytes from the thread pointer
+    /// `tp` is: below it on x86-64, above it on aarch64 (see [`TLS_BELOW`]).
+    fn tls_at(tp: u64, offset: u64) -> u64 {
+        if TLS_BELOW { tp - offset } else { tp + offset }
+    }
+
     /// Memory made of a few byte ranges.
     #[derive(Default)]
     struct Fake(RefCell<BTreeMap<u64, Vec<u8>>>);
@@ -1823,13 +1849,13 @@ mod tests {
         mem.put_u64(tc + 16 + l.tcache_entries as u64 + 8, cached + 16);
         mem.put_u64(cached + 16, if l.safe_linking { (cached + 16) >> 12 } else { 0 }); // last in its chain
         mem.put_u64(cached + 24, key);
-        // Thread 42 holds its cache at 0x40 below its thread pointer, and
-        // its arena at 0x48 below.
+        // Thread 42 holds its cache 0x40 bytes from its thread pointer, and
+        // its arena 0x48 bytes from it.
         let tp = 0x7e00_0000_8000u64;
-        mem.0.borrow_mut().insert(tp - TLS_WINDOW, vec![0; TLS_WINDOW as usize]);
-        mem.put_u64(tp - 0x40, tc + 16);
-        mem.put_u64(tp - 0x48, h + l.heap_info);
-        let threads = [StoppedThread { tid: 42, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
+        mem.0.borrow_mut().insert(if TLS_BELOW { tp - TLS_WINDOW } else { tp }, vec![0; TLS_WINDOW as usize]);
+        mem.put_u64(tls_at(tp, 0x40), tc + 16);
+        mem.put_u64(tls_at(tp, 0x48), h + l.heap_info);
+        let threads = [StoppedThread { tid: 42, tp, ip: 0, regs: [0; REGISTER_NAMES.len()], signal: 0 }];
         // Blocks mapped on their own, in one area (their mappings touch):
         // one whose mapping ends with its chunk, one whose mapping ends 16
         // bytes after it (glibc 2.43), one aligned to 4 KiB by memalign;
@@ -2008,8 +2034,8 @@ mod tests {
         par(&mem, &l, data + 0x720, tc);
         // The main thread holds its cache in its thread-local storage.
         let tp = h + 0xd00;
-        mem.put_u64(tp - 0x40, tc + 16);
-        let threads = [StoppedThread { tid: 7, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
+        mem.put_u64(tls_at(tp, 0x40), tc + 16);
+        let threads = [StoppedThread { tid: 7, tp, ip: 0, regs: [0; REGISTER_NAMES.len()], signal: 0 }];
         let one = vec![file(data, data + 0x2000, "/prog"), named(anon(h, h + 0x2000, "rw-p"), "[heap]")];
         // The kernel can show the brk heap as two mappings that touch (on
         // arm64 it split one at a 2 MiB boundary): the top chunk lies in the

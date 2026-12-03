@@ -34,13 +34,14 @@ pub fn wait_lock() -> MutexGuard<'static, ()> {
 #[derive(Clone, Copy, Debug)]
 pub struct StoppedThread {
     pub tid: u32,
-    /// Its thread pointer (the base of the `fs` segment), from which its
-    /// thread-local variables are found.
-    pub fs_base: u64,
+    /// Its thread pointer (on x86-64 the base of the `fs` segment, on
+    /// aarch64 `tpidr_el0`), from which its thread-local variables are
+    /// found.
+    pub tp: u64,
     pub ip: u64,
-    /// The general registers, in the order of [`REGISTER_NAMES`]; `rsp`,
-    /// the stack pointer, is the eighth.
-    pub regs: [u64; 16],
+    /// The general registers, in the order of [`REGISTER_NAMES`], the stack
+    /// pointer among them.
+    pub regs: [u64; REGISTER_NAMES.len()],
     /// A signal that arrived for it while it was being stopped, to deliver
     /// when it resumes.
     pub(crate) signal: i32,
@@ -51,7 +52,7 @@ pub use mv_core::pointers::REGISTER_NAMES;
 
 impl StoppedThread {
     pub fn sp(&self) -> u64 {
-        self.regs[7]
+        self.regs[mv_core::pointers::STACK_POINTER]
     }
 }
 
@@ -170,16 +171,53 @@ fn wait_stopped(tid: u32, deadline: Instant) -> Result<Option<StoppedThread>> {
     }
 }
 
-/// The registers of a stopped thread, and the signal it stopped for if it
-/// was a signal rather than the interrupt.
-fn read_thread(tid: u32) -> StoppedThread {
-    // SAFETY: plain data, filled by the requests below.
+/// The general registers of a stopped thread, its instruction pointer and
+/// its thread pointer.
+#[cfg(target_arch = "x86_64")]
+fn read_registers(tid: u32) -> ([u64; REGISTER_NAMES.len()], u64, u64) {
+    // SAFETY: plain data, filled by the request below.
     let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: the thread is stopped under our ptrace; valid out-parameters.
+    // SAFETY: the thread is stopped under our ptrace; a valid out-parameter.
     unsafe {
         libc::ptrace(libc::PTRACE_GETREGS, tid as libc::pid_t, 0, &mut regs as *mut libc::user_regs_struct);
     }
+    let r = &regs;
+    let gprs =
+        [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
+    (gprs, r.rip, r.fs_base)
+}
+
+/// The general registers of a stopped thread, its instruction pointer and
+/// its thread pointer: the registers in the kernel's `user_pt_regs` (x0 to
+/// x30, sp, pc, pstate), the thread pointer in its own set.
+#[cfg(target_arch = "aarch64")]
+fn read_registers(tid: u32) -> ([u64; REGISTER_NAMES.len()], u64, u64) {
+    /// The register set of `tpidr_el0` (the kernel's `NT_ARM_TLS`).
+    const NT_ARM_TLS: usize = 0x401;
+    let mut regs = [0u64; 34];
+    let mut tp = 0u64;
+    for (set, data, len) in [
+        (libc::NT_PRSTATUS as usize, regs.as_mut_ptr(), std::mem::size_of_val(&regs)),
+        (NT_ARM_TLS, &mut tp as *mut u64, 8),
+    ] {
+        let mut iov = libc::iovec { iov_base: data.cast(), iov_len: len };
+        // SAFETY: the thread is stopped under our ptrace; the vector names
+        // a buffer of its length, which the kernel fills at most.
+        unsafe {
+            libc::ptrace(libc::PTRACE_GETREGSET, tid as libc::pid_t, set, &mut iov as *mut libc::iovec);
+        }
+    }
+    let mut gprs = [0u64; REGISTER_NAMES.len()];
+    gprs.copy_from_slice(&regs[..32]);
+    (gprs, regs[32], tp)
+}
+
+/// The registers of a stopped thread, and the signal it stopped for if it
+/// was a signal rather than the interrupt.
+fn read_thread(tid: u32) -> StoppedThread {
+    let (regs, ip, tp) = read_registers(tid);
+    // SAFETY: plain data, filled by the request below.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // A stop for the interrupt reports SIGTRAP with PTRACE_EVENT_STOP in
     // the code; a group stop (someone sent SIGSTOP) has no signal
     // information at all. Anything else is a signal on its way to the
@@ -189,8 +227,5 @@ fn read_thread(tid: u32) -> StoppedThread {
         unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid as libc::pid_t, 0, &mut info as *mut libc::siginfo_t) };
     let interrupt = info.si_signo == libc::SIGTRAP && (info.si_code >> 8) == libc::PTRACE_EVENT_STOP;
     let signal = if got == 0 && !interrupt { info.si_signo } else { 0 };
-    let r = &regs;
-    let gprs =
-        [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
-    StoppedThread { tid, fs_base: regs.fs_base, ip: regs.rip, regs: gprs, signal }
+    StoppedThread { tid, tp, ip, regs, signal }
 }
