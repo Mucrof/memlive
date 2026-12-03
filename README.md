@@ -122,6 +122,11 @@ link), is refused; a program's output may also go to a terminal,
 is. The socket of `serve` is that user's
 alone, mode 0600: only that user and root are served, a viewer can put
 only marks into the stream, and its pointer scans run one at a time.
+But every process of that user is served, not only `mviewer view`: any
+program they run can connect, read the watched program's memory and walk
+its heap through serve, even where Yama's `ptrace_scope` would keep it
+from tracing the program itself. Serve ends with its last viewer unless
+`--stay` keeps it.
 
 Until mviewer gives up root where it does not need it, never `sudo mviewer run`
 a program you do not trust: it runs as root. Under `sudo mviewer attach` the
