@@ -62,15 +62,16 @@ struct FileMapping {
 }
 
 impl FileMapping {
-    /// A path that opens the very file mapped: through the process's own
+    /// The paths that open the very file mapped: through the process's own
     /// root while it runs (in a container, its paths name other files here,
-    /// or none), else the path itself; either only if the file there has the
+    /// or none), then the path itself; each only if the file there has the
     /// mapping's inode, so that a file replaced since, or another machine's
-    /// file at the same path, never names a frame.
-    fn file(&self, pid: u32) -> Option<PathBuf> {
+    /// file at the same path, never names a frame. Each is checked when the
+    /// one before could not be read.
+    fn files(&self, pid: u32) -> impl Iterator<Item = PathBuf> + '_ {
         [PathBuf::from(format!("/proc/{pid}/root{}", self.path)), PathBuf::from(&self.path)]
             .into_iter()
-            .find(|p| std::fs::metadata(p).is_ok_and(|md| md.ino() == self.inode))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|md| md.ino() == self.inode))
     }
 }
 
@@ -126,14 +127,27 @@ fn names_from_files(symbolizer: &Symbolizer, pid: u32, maps: &[FileMapping], fra
         }
         let addr = a.saturating_sub(1);
         let Some(m) = maps.iter().find(|m| (m.start..m.end).contains(&addr)) else { continue };
-        let Some(path) = m.file(pid) else { continue };
-        let src = Source::Elf(Elf::new(&path));
-        if let Ok(Symbolized::Sym(sym)) =
-            symbolizer.symbolize_single(&src, Input::FileOffset(addr - m.start + m.offset))
-        {
-            names[i] = Arc::from(&*sym.name);
+        if let Some(name) = name_at(symbolizer, m.files(pid), addr - m.start + m.offset) {
+            names[i] = name;
         }
     }
+}
+
+/// The name of the function at `offset` in the first of `files` that can be
+/// read. A process that is ending loses its mappings before its root (the
+/// kernel's `exit_mm` comes before `exit_fs`): a file found through the root
+/// while it was there can be gone when it is read, and is then read through
+/// the next path.
+fn name_at(symbolizer: &Symbolizer, files: impl Iterator<Item = PathBuf>, offset: u64) -> Option<Arc<str>> {
+    for path in files {
+        match symbolizer.symbolize_single(&Source::Elf(Elf::new(&path)), Input::FileOffset(offset)) {
+            Ok(Symbolized::Sym(sym)) => return Some(Arc::from(&*sym.name)),
+            // The same file, through another path, has no name there either.
+            Ok(Symbolized::Unknown(_)) => return None,
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, clock: fn() -> u64, source: EventSource) {
@@ -218,6 +232,18 @@ mod tests {
         // As a return address: one byte past the start of the function.
         names_from_files(&symbolizer, std::process::id(), &maps, &[here + 1], &mut n);
         assert!(n[0].contains("functions_of_this_test_binary"), "{}", n[0]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_gives_way_to_the_next_path() {
+        // As when an ending process's root went away between the check of a
+        // path through it and the reading of the file.
+        let maps = file_mappings(&std::fs::read_to_string("/proc/self/maps").unwrap());
+        let here = a_file_that_cannot_be_read_gives_way_to_the_next_path as fn() as usize as u64;
+        let m = maps.iter().find(|m| (m.start..m.end).contains(&here)).expect("this test's own code");
+        let paths = [PathBuf::from("/proc/self/root/nonexistent/mviewer-test"), PathBuf::from(&m.path)];
+        let name = name_at(&Symbolizer::new(), paths.into_iter(), here - m.start + m.offset);
+        assert!(name.as_deref().is_some_and(|n| n.contains("gives_way_to_the_next_path")), "{name:?}");
     }
 
     #[test]
