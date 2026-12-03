@@ -30,6 +30,8 @@ use crate::family::{Family, Feed};
 #[cfg(feature = "collect")]
 mod family;
 mod remote;
+#[cfg(feature = "collect")]
+mod signals;
 
 #[derive(Parser)]
 #[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
@@ -585,7 +587,7 @@ fn parse_duration_arg(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(secs))
 }
 
-/// Set by SIGINT or SIGTERM while recording without the interface.
+/// Set by SIGINT, SIGTERM or SIGHUP while recording without the interface.
 static STOP_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn stop_recording(_: libc::c_int) {
@@ -675,11 +677,12 @@ fn record(
     // async-signal-safe.
     unsafe {
         libc::signal(libc::SIGINT, stop_recording as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, stop_recording as *const () as libc::sighandler_t);
         if flight.is_some() {
             libc::signal(libc::SIGUSR1, flight_signal as *const () as libc::sighandler_t);
         }
     }
+    // A closed terminal stops the recording too.
+    signals::leave_on(&STOP_RECORDING, &[libc::SIGTERM, libc::SIGHUP]);
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let collected = c.collected.take().expect("not taken yet");
     // At the filtered level, a thread between the sequencer and the
@@ -1469,6 +1472,19 @@ impl Collectors {
             _ => None,
         };
         let agent_injected = injected.is_some();
+        // Its rings are read from now on, before eBPF starts: the agent
+        // records from its loading, and stops by itself if mviewer's
+        // heartbeat stands still for a few seconds. Should starting the rest
+        // fail, dropping the reader detaches it.
+        let mut agent_reader = None;
+        if let Some(agent) = injected {
+            if let Some(f) = family {
+                agent.follow_forks();
+                f.set_streaming();
+            }
+            let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+            agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+        }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
             None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family)?,
@@ -1496,14 +1512,7 @@ impl Collectors {
             }
         }
         // Then the agent, and only then is a launched program let go.
-        let mut agent_reader = None;
-        if let Some(agent) = injected {
-            if let Some(f) = family {
-                agent.follow_forks();
-                f.set_streaming();
-            }
-            let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-            agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+        if agent_injected {
             sources.push("agent (malloc), loaded into the program".to_string());
         }
         let mut child = ChildGuard(match launch {
@@ -1665,6 +1674,10 @@ impl Collectors {
 #[cfg(feature = "collect")]
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
     let launched = launch.is_some();
+    // Told to stop, or its terminal closed, mviewer leaves as when the user
+    // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
+    // comes from elsewhere, or during the start.
+    signals::leave_on(&mv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     // With -f, the tracer and the agent follow children from their fork.
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;

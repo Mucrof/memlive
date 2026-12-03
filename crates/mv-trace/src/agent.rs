@@ -29,9 +29,9 @@ use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
-    Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_RETIRED,
-    RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND,
+    HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES,
+    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{Record, kind};
 
@@ -403,11 +403,14 @@ impl Agent {
         // program has not run yet; loaded into it, from now on.
         let from_start = self.injected.is_none();
         let _ = tx.send(Message::Events(vec![Event::new(clock(), Source::Agent, Body::HeapTraced { from_start })]));
+        // mviewer is there from now on, before the reader's first round.
+        self.shared.header().heartbeat_ns.store(clock(), Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         let shared = self.shared.clone();
         let target = Proc::new(tx, translator, None, None);
         let reader = Reader {
             shared: self.shared,
+            stop: stop.clone(),
             procs: FastMap::from_iter([(pid, target)]),
             ignored: FastMap::default(),
             refused: FastMap::default(),
@@ -425,10 +428,9 @@ impl Agent {
             round: 0,
             unknown: 0,
         };
-        let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-agent".into())
-            .spawn(move || reader.run(&flag))
+            .spawn(move || reader.run())
             .context("spawning the agent reader thread")?;
         Ok(AgentReader {
             stop,
@@ -725,28 +727,48 @@ fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
 }
 
 /// Detaches an agent loaded into a running program: its old slots back
-/// (`mviewer_agent_detach`, called by a thread at a safe point), then the
-/// rings' pages freed, of which the program keeps only an empty mapping.
+/// (`mviewer_agent_detach`, called by a thread at a safe point). The agent
+/// gives the rings' pages back then, of which the program keeps only an
+/// empty mapping (see [`release_rings`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn detach(i: &Injected, rings: &OwnedFd, avoid: &[(u64, u64)]) -> Result<()> {
+fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     let mut t = safe_thread(i.pid, avoid)?;
     t.call(i.detach, &[])?;
-    drop(t);
-    // SAFETY: punches the whole of our own memory file.
-    unsafe {
-        let len = libc::lseek(rings.as_raw_fd(), 0, libc::SEEK_END);
-        libc::fallocate(rings.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, len);
-    }
     Ok(())
+}
+
+/// Gives the pages of the rings back to the system, for every process that maps
+/// them: punched out of the memory file, all but the first page, whose header
+/// keeps the stop word, which an agent preloaded into a program the target
+/// executed, or into a child that outlives mviewer, reads at its next call
+/// before it stops too.
+fn release_rings(rings: &OwnedFd) {
+    // SAFETY: punches our own memory file; the result does not matter.
+    unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096);
+        let len = libc::lseek(rings.as_raw_fd(), 0, libc::SEEK_END);
+        if len > page {
+            libc::fallocate(
+                rings.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                page,
+                len - page,
+            );
+        }
+    }
 }
 
 /// Reads the agent's rings until dropped; then reads them one last time,
 /// and detaches an agent loaded into a running program.
+///
+/// Drop it only while what it sends into is read, or gone: its thread, and
+/// the symbolizer's, wait for room in a full pipeline, and the drop waits
+/// for them. Its own thread gives up [`STOP_WAIT`] after the drop asked it
+/// to stop; the symbolizer's does not.
 pub struct AgentReader {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
-    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     rings: OwnedFd,
     _library: OwnedFd,
     #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
@@ -770,13 +792,17 @@ impl Drop for AgentReader {
         }
         // Every agent of these rings stops recording: one loaded into the
         // program, and one preloaded into a program it executed, whose
-        // slots cannot be written back.
-        self.shared.header().detached.store(1, Ordering::Release);
+        // slots cannot be written back. Unless they stopped by themselves
+        // already, mviewer having been silent: then the one loaded into the
+        // program has written its slots back.
+        #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
+        let stopped = self.shared.header().detached.compare_exchange(0, DETACHED, Ordering::AcqRel, Ordering::Acquire);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         // A program that has ended (a zombie included) has nothing to
         // detach, nor one that executed another since: the agent loaded is
         // gone with its image.
         if let Some(i) = self.injected.take()
+            && stopped != Err(SILENT)
             && process_state(i.pid).is_some_and(|(_, alive)| alive)
             && agent_mapped_at(i.pid, i.detach)
         {
@@ -785,8 +811,11 @@ impl Drop for AgentReader {
                 .unwrap_or_default();
             let mut avoid = avoid;
             avoid.extend(loader_code(i.pid));
-            let _ = detach(&i, &self.rings, &avoid);
+            // If no thread can make the call, the agent sees the stop word
+            // at the program's next call into it, and detaches by itself.
+            let _ = detach(&i, &avoid);
         }
+        release_rings(&self.rings);
     }
 }
 
@@ -922,6 +951,9 @@ fn boot_ticks() -> u64 {
 
 struct Reader {
     shared: Arc<Shared>,
+    /// Set when the [`AgentReader`] is dropped: one last round, then the
+    /// thread ends.
+    stop: Arc<AtomicBool>,
     /// The processes followed, by pid: the target and its children.
     procs: FastMap<u32, Proc>,
     /// Children that are not followed, whose records are dropped, with
@@ -956,18 +988,33 @@ struct Reader {
     unknown: u64,
 }
 
-/// Sends `msg`, waiting while the pipeline is full; false if it is gone.
-/// While it waits, the heartbeat goes on: the program's threads wait for
-/// room in their rings only while mviewer shows it is there, and a full
-/// pipeline is mviewer asking them to wait (precision first), not mviewer
-/// gone.
-fn send_waiting(tx: &SyncSender<Message>, mut msg: Message, shared: &Shared, clock: fn() -> u64) -> bool {
+/// How long the reader waits for room in a full pipeline once asked to
+/// stop: what reads it took nothing for that long, and the drop that waits
+/// for the reader must not wait for ever (see [`AgentReader`]).
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// Sends `msg`, waiting while the pipeline is full; false if it is gone,
+/// or still full [`STOP_WAIT`] after `stop` was set. While it waits, the
+/// heartbeat goes on: the program's threads wait for room in their rings
+/// only while mviewer shows it is there, and a full pipeline is mviewer
+/// asking them to wait (precision first), not mviewer gone.
+fn send_waiting(
+    tx: &SyncSender<Message>,
+    mut msg: Message,
+    shared: &Shared,
+    clock: fn() -> u64,
+    stop: &AtomicBool,
+) -> bool {
+    let mut stopping: Option<Instant> = None;
     loop {
         match tx.try_send(msg) {
             Ok(()) => return true,
             Err(TrySendError::Disconnected(_)) => return false,
             Err(TrySendError::Full(m)) => {
                 msg = m;
+                if stop.load(Ordering::Relaxed) && stopping.get_or_insert_with(Instant::now).elapsed() >= STOP_WAIT {
+                    return false;
+                }
                 shared.header().heartbeat_ns.store(clock(), Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(1));
             }
@@ -981,10 +1028,15 @@ const SLEEP: Duration = Duration::from_millis(2);
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
 impl Reader {
-    fn run(mut self, stop: &AtomicBool) {
+    fn run(mut self) {
         let mut last_report = Instant::now();
         loop {
-            let stopping = stop.load(Ordering::Relaxed);
+            // The agent stopped by itself: its rings are gone.
+            if self.shared.header().detached.load(Ordering::Acquire) == SILENT {
+                self.agent_stopped();
+                return;
+            }
+            let stopping = self.stop.load(Ordering::Relaxed);
             let wake = self.shared.header().wake.load(Ordering::Acquire);
             self.shared.header().heartbeat_ns.store((self.clock)(), Ordering::Relaxed);
             self.round = 0;
@@ -1006,6 +1058,34 @@ impl Reader {
                 self.sleep(wake, if records == 0 { IDLE_SLEEP } else { SLEEP });
             }
         }
+    }
+
+    /// The agent stopped by itself, mviewer's heartbeat having stood still
+    /// for [`SILENT_NS`]: mviewer was stopped, or starved of processor time.
+    /// Calls pass straight on in the program since, and the rings' pages, with
+    /// what they held, went back to the system. Sends what was read before,
+    /// then the losses the agent left in the header (records never read, and
+    /// drops not reported yet), and says that allocations are no longer traced.
+    fn agent_stopped(&mut self) {
+        self.send(true);
+        let h = self.shared.header();
+        let (unread, ring_lost) = (h.unread.load(Ordering::Relaxed), h.ring_lost.load(Ordering::Relaxed));
+        // Drops reported so far that the rings in use still counted.
+        let reported: i128 = self.procs.values().map(|p| p.reported_lost as i128 - p.retired.lost as i128).sum();
+        let count = (unread as i128 + ring_lost as i128 - reported).max(0) as u64;
+        let (clock, shared, stop) = (self.clock, self.shared.clone(), self.stop.clone());
+        let Some(p) = self.procs.get_mut(&self.pid) else { return };
+        if count > 0 {
+            p.reported_lost += count;
+            let lost = vec![Event::new(clock(), Source::Agent, Body::Lost { count })];
+            send_waiting(&p.tx, Message::Events(lost), &shared, clock, &stop);
+        }
+        let warning = format!(
+            "the agent stopped recording by itself: mviewer read nothing for over {} s (it was stopped, or short of \
+             processor time); {count} allocator calls it had recorded were lost, and allocations are no longer traced",
+            SILENT_NS / 1_000_000_000
+        );
+        send_waiting(&p.tx, Message::Warning(warning), &shared, clock, &stop);
     }
 
     /// Sends what each process has read, up to the oldest record still
@@ -1030,7 +1110,7 @@ impl Reader {
                     std::mem::replace(&mut p.held, Vec::with_capacity(room))
                 }
             };
-            if ready.is_empty() || send_waiting(&p.tx, Message::Events(ready), &self.shared, self.clock) {
+            if ready.is_empty() || send_waiting(&p.tx, Message::Events(ready), &self.shared, self.clock, &self.stop) {
                 continue;
             }
             if pid == self.pid {
@@ -1562,7 +1642,7 @@ impl Reader {
             let p = self.procs.get_mut(&pid).expect("listed");
             let rest = std::mem::take(&mut p.held);
             if !rest.is_empty() {
-                let _ = p.tx.send(Message::Events(rest));
+                send_waiting(&p.tx, Message::Events(rest), &self.shared, self.clock, &self.stop);
             }
             self.unfollow(pid);
         }
@@ -1586,9 +1666,10 @@ impl Reader {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "another program".into());
         if let Some(p) = self.procs.get(&self.pid) {
-            let _ = p.tx.send(Message::Warning(format!(
+            let warning = format!(
                 "the program executed {program} without the agent loaded into it: its allocations are no longer traced"
-            )));
+            );
+            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
         }
     }
 
@@ -1627,7 +1708,7 @@ impl Reader {
                 "the agent dropped {count} allocator calls because a ring was full (--on-full drop, or mviewer \
                  read nothing for over a second)"
             );
-            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
         }
         if p.damaged > p.reported_damaged {
             let count = p.damaged - p.reported_damaged;
@@ -1637,7 +1718,7 @@ impl Reader {
                 "mviewer dropped {count} records of the agent that it found damaged: the program wrote over its \
                  rings, or a process it forked without the fork handlers wrote into its parent's"
             );
-            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
         }
     }
 
@@ -1652,18 +1733,16 @@ impl Reader {
             self.warned_absent = true;
             let alive = std::path::Path::new(&format!("/proc/{}", self.pid)).exists();
             if alive && self.shared.header().images.load(Ordering::Relaxed) == 0 {
-                let _ = target.tx.send(Message::Warning(
-                    "the preload agent has not started in the program: it may not use the C library's malloc yet, \
-                     or ignore LD_PRELOAD (setuid programs do)"
-                        .into(),
-                ));
+                let warning = "the preload agent has not started in the program: it may not use the C library's \
+                               malloc yet, or ignore LD_PRELOAD (setuid programs do)";
+                send_waiting(&target.tx, Message::Warning(warning.into()), &self.shared, self.clock, &self.stop);
             }
         }
         if self.unknown > 0 {
             let count = std::mem::take(&mut self.unknown);
-            let _ = target.tx.send(Message::Warning(format!(
-                "the agent wrote {count} records of processes mviewer did not know, which were dropped"
-            )));
+            let warning =
+                format!("the agent wrote {count} records of processes mviewer did not know, which were dropped");
+            send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
         }
         self.report_refused();
     }
@@ -1698,7 +1777,7 @@ impl Reader {
                 named.join(", ")
             )
         };
-        send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock);
+        send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
     }
 }
 

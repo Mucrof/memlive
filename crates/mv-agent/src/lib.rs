@@ -36,12 +36,12 @@
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
     FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
     MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED,
-    RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
+    RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
 
@@ -73,6 +73,14 @@ const ACTIVE: u8 = 2;
 /// Not recording: not the launched process, no shared memory, or a child
 /// after fork.
 const OFF: u8 = 3;
+/// Not recording any more: mviewer left, or its heartbeat stood still. One
+/// thread stops the agent (`STOPPING`), calls passing straight on from then;
+/// once it is done (`INERT`), the pages of the shared memory are given back,
+/// and nothing touches them again. Only mviewer attaching again starts it anew:
+/// a program the agent was loaded into keeps the library, which `dlopen` then
+/// gives back (see [`mviewer_agent_attach`]).
+const STOPPING: u8 = 4;
+const INERT: u8 = 5;
 
 static STATE: AtomicU8 = AtomicU8::new(UNINIT);
 /// The shared memory, its layout, and our process id. Written once before
@@ -89,12 +97,24 @@ static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
 /// Whether frees carry their call stack (FLAG_FREE_STACKS).
 static FREE_STACKS: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
+/// The recording session, counted from 1: each start of the agent from a
+/// memory file (`setup_fd`) begins one. A program the agent was loaded
+/// into and detached from can be attached again, to new rings, and its
+/// threads then still name the rings they had (see `ThreadState::session`).
+static SESSION: AtomicU32 = AtomicU32::new(0);
+/// Whether the thread-specific keys and the fork handlers are made: once
+/// for the library's life, however many sessions it has.
+static KEYS_MADE: AtomicBool = AtomicBool::new(false);
 static CLOCK_NS: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor gives a thread's ring back.
 static KEY: AtomicU32 = AtomicU32::new(0);
 /// The thread-specific key whose destructor says that a thread started
 /// through [`pthread_create`] exits (`u32::MAX` until made).
 static EXIT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
+/// mviewer's heartbeat as last seen, and when (by this process's clock) it
+/// was seen to move (see [`check_heartbeat`]).
+static BEAT_SEEN: AtomicU64 = AtomicU64::new(0);
+static BEAT_MOVED_NS: AtomicU64 = AtomicU64::new(0);
 
 /// `ThreadState::ring` before the thread has a ring.
 const NO_RING_YET: u32 = 0;
@@ -105,6 +125,9 @@ const FALLBACK: u32 = u32::MAX;
 struct ThreadState {
     /// Index of the thread's ring plus one, or one of the values above.
     ring: Cell<u32>,
+    /// The session (`SESSION`) `ring` belongs to: a ring of an earlier one
+    /// lies in other rings, and the thread claims one anew.
+    session: Cell<u32>,
     tid: Cell<u32>,
     /// Inside the agent right now: a call arriving now comes from a signal
     /// handler.
@@ -133,6 +156,7 @@ thread_local! {
     static THREAD: ThreadState = const {
         ThreadState {
             ring: Cell::new(NO_RING_YET),
+            session: Cell::new(0),
             tid: Cell::new(0),
             busy: Cell::new(false),
             stack_top: Cell::new(0),
@@ -164,11 +188,19 @@ fn now() -> u64 {
 #[inline(always)]
 fn active() -> bool {
     match STATE.load(Ordering::Acquire) {
-        // Once mviewer has left, calls pass on unrecorded.
-        ACTIVE => header().detached.load(Ordering::Relaxed) == 0,
+        // Once mviewer has left, calls pass on unrecorded, and the agent stops.
+        ACTIVE => header().detached.load(Ordering::Relaxed) == 0 || left(),
         UNINIT => start(),
         _ => false,
     }
+}
+
+/// mviewer has left: the agent stops (see [`stop`]). Returns false.
+#[cold]
+fn left() -> bool {
+    // SAFETY: the agent was active, so the shared memory is mapped.
+    unsafe { stop(false) };
+    false
 }
 
 /// Starts the agent when the library is loaded, before the program's own
@@ -246,8 +278,14 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     let (magic, version, slots, ring_bytes, fallback_bytes, target) =
         (h.magic, h.version, h.slots, h.ring_bytes, h.fallback_bytes, h.target_pid);
     let (flags, frames, sample_every) = (h.flags, h.max_frames, h.sample_every);
+    let (left, beat) = (h.detached.load(Ordering::Relaxed), h.heartbeat_ns.load(Ordering::Relaxed));
     sys_munmap(peek, HEADER_BYTES);
     if magic != MAGIC || version != VERSION {
+        return false;
+    }
+    // mviewer has left, or an agent of these rings stopped by itself: a program
+    // started since is not recorded.
+    if left != 0 {
         return false;
     }
     let pid = libc::getpid() as u32;
@@ -278,20 +316,31 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
     UNWIND.store((flags & FLAG_UNWIND != 0 && unwind::init()) as u32, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
+    // mviewer's silence is counted from now.
+    BEAT_MOVED_NS.store(now(), Ordering::Relaxed);
+    BEAT_SEEN.store(beat, Ordering::Release);
 
-    // The key that says when a thread exits is made first: glibc calls the
-    // destructors of a thread's keys in the order of the keys, and a
-    // thread must still own its ring to say that it exits.
-    let mut exit_key: libc::pthread_key_t = 0;
-    if libc::pthread_key_create(&mut exit_key, Some(thread_exiting)) == 0 {
-        EXIT_KEY.store(exit_key, Ordering::Relaxed);
+    // Made once, for every session: a key made again would leave the
+    // earlier one's value in each thread (and keys run out), and fork
+    // handlers registered again would run again in each child.
+    if !KEYS_MADE.load(Ordering::Relaxed) {
+        // The key that says when a thread exits is made first: glibc calls
+        // the destructors of a thread's keys in the order of the keys, and
+        // a thread must still own its ring to say that it exits.
+        let mut exit_key: libc::pthread_key_t = 0;
+        if libc::pthread_key_create(&mut exit_key, Some(thread_exiting)) == 0 {
+            EXIT_KEY.store(exit_key, Ordering::Relaxed);
+        }
+        let mut key: libc::pthread_key_t = 0;
+        if libc::pthread_key_create(&mut key, Some(thread_exit)) != 0 {
+            return false;
+        }
+        KEY.store(key, Ordering::Relaxed);
+        libc::pthread_atfork(Some(before_fork), None, Some(after_fork_in_child));
+        KEYS_MADE.store(true, Ordering::Relaxed);
     }
-    let mut key: libc::pthread_key_t = 0;
-    if libc::pthread_key_create(&mut key, Some(thread_exit)) != 0 {
-        return false;
-    }
-    KEY.store(key, Ordering::Relaxed);
-    libc::pthread_atfork(Some(before_fork), None, Some(after_fork_in_child));
+    // A new session: rings the threads claimed before are another file's.
+    SESSION.fetch_add(1, Ordering::Relaxed);
 
     // The cost of reading the clock, to take out of cost measurements.
     let t0 = now();
@@ -391,8 +440,14 @@ extern "C" fn before_fork() {
 /// were starting do not exist here, and the child's first record says that it
 /// was forked, and when.
 extern "C" fn after_fork_in_child() {
-    if STATE.load(Ordering::Acquire) != ACTIVE || FOLLOW_FORKS.load(Ordering::Relaxed) == 0 {
-        STATE.store(OFF, Ordering::Release);
+    let state = STATE.load(Ordering::Acquire);
+    if state != ACTIVE || FOLLOW_FORKS.load(Ordering::Relaxed) == 0 {
+        // An agent that stopped stays so (or, being stopped by
+        // another thread of the parent, which does not exist here, passes
+        // calls on as it does meanwhile).
+        if !matches!(state, STOPPING | INERT) {
+            STATE.store(OFF, Ordering::Release);
+        }
         return;
     }
     // SAFETY: plain system calls.
@@ -467,10 +522,19 @@ extern "C" fn thread_exit(value: *mut c_void) {
     if index == 0 || STATE.load(Ordering::Acquire) != ACTIVE {
         return;
     }
+    // A ring claimed in an earlier session (the agent was attached again
+    // since, to other rings) is not this one's to give back.
+    let current = THREAD
+        .try_with(|t| t.session.get() == SESSION.load(Ordering::Relaxed) && t.ring.get() as usize == index)
+        .unwrap_or(false);
+    if !current {
+        return;
+    }
     // SAFETY: the value was set from a valid ring index plus one.
     let ring = unsafe { ring_header(index as u32 - 1) };
     // A ring two writers wrote stays stopped.
     let _ = ring.state.compare_exchange(RING_OWNED, RING_RETIRED, Ordering::Release, Ordering::Relaxed);
+    after_writing();
     let _ = THREAD.try_with(|t| t.ring.set(FALLBACK));
 }
 
@@ -561,13 +625,13 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
             break;
         }
         // Full. Wait while mviewer is reading (it looked in the last
-        // second), unless told to drop. The reader was woken when the ring
-        // passed half full; it is woken again once per wait, in case it
-        // went back to sleep, but not per dropped record: a system call
-        // per call would cost more than the call.
+        // second), unless told to drop, or the agent stops. The reader was
+        // woken when the ring passed half full; it is woken again once per
+        // wait, in case it went back to sleep, but not per dropped record:
+        // a system call per call would cost more than the call.
         let t = now();
         let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
-        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive {
+        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive || STATE.load(Ordering::Relaxed) != ACTIVE {
             r.lost.fetch_add(1, Ordering::Relaxed);
             let waited = if waited_since != 0 { t - waited_since } else { 0 };
             r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
@@ -870,15 +934,18 @@ impl Call<'_> {
         rec.h.tid = t.tid.get();
         rec.h.pid = PID.load(Ordering::Relaxed);
         let mut ring = t.ring.get();
-        if ring == NO_RING_YET {
+        let session = SESSION.load(Ordering::Relaxed);
+        if ring == NO_RING_YET || t.session.get() != session {
             ring = claim(rec.h.tid);
             t.ring.set(ring);
+            t.session.set(session);
             t.tail_seen.set(0);
         } else if ring != FALLBACK {
             let r = ring_header(ring - 1);
             if r.head.load(Ordering::Relaxed) != t.head_seen.get() || r.state.load(Ordering::Relaxed) != RING_OWNED {
                 if !another_writer(t, ring - 1) {
                     t.busy.set(false);
+                    after_writing();
                     return;
                 }
                 ring = t.ring.get();
@@ -901,6 +968,9 @@ impl Call<'_> {
             t.head_seen.set(r.head.load(Ordering::Relaxed));
         }
         if self.sample_start != 0 {
+            // mviewer's heartbeat is looked at as calls are measured (one in
+            // `sample_every`), read before the clock (see check_heartbeat).
+            let beat = header().heartbeat_ns.load(Ordering::Relaxed);
             let end = now();
             // Time in the agent: before the real call and after it, less the
             // measurement's own clock readings (about one per interval),
@@ -912,8 +982,27 @@ impl Call<'_> {
             let cost = (spent + clocks * clock).saturating_sub(2 * clock);
             r.sampled.fetch_add(1, Ordering::Relaxed);
             r.sampled_ns.fetch_add(cost, Ordering::Relaxed);
+            check_heartbeat(beat, end);
         }
         t.busy.set(false);
+        after_writing();
+    }
+}
+
+/// Looks at mviewer's heartbeat `beat`, read at time `now` or just before.
+/// mviewer's reader moves it at every round; if it stood still for
+/// [`SILENT_NS`], mviewer is gone (killed, or its terminal closed) or stopped,
+/// and the agent stops by itself. The heartbeat is compared with what the agent
+/// saw of it before rather than with the agent's clock, which in another time
+/// namespace may be offset from mviewer's. The time is stored before the value:
+/// a thread that sees the value sees when it moved, or later.
+#[inline(always)]
+unsafe fn check_heartbeat(beat: u64, now: u64) {
+    if beat != BEAT_SEEN.load(Ordering::Acquire) {
+        BEAT_MOVED_NS.store(now, Ordering::Relaxed);
+        BEAT_SEEN.store(beat, Ordering::Release);
+    } else if now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed)) > SILENT_NS {
+        stop(true);
     }
 }
 
@@ -958,6 +1047,7 @@ unsafe fn record_nested(mut rec: Local) {
     rec.h.nframes = 0;
     rec.h.len = RECORD_HEADER_BYTES as u16;
     write_fallback(&mut rec, false);
+    after_writing();
 }
 
 fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
@@ -1613,12 +1703,18 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
 /// program's descriptor of the agent's library, which a program it
 /// executes preloads. Returns how many slots were written, or -1 if the
 /// agent could not start (or had already).
+///
+/// The library may have been loaded before, by an mviewer that detached
+/// or died since: it stays in the program, and `dlopen` of a path it was opened
+/// by gives it back, stopped (`INERT`). It starts anew then, a new session to
+/// the new rings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int {
     // Loaded with dlopen, the agent found no descriptor in the
-    // environment and stayed off.
+    // environment and stayed off; or it stopped, in an earlier session.
     if STATE.compare_exchange(OFF, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
         && STATE.compare_exchange(UNINIT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
+        && STATE.compare_exchange(INERT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
     {
         return -1;
     }
@@ -1634,12 +1730,142 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
 
 /// mviewer detaches: the program's slots get their old values back, and no
 /// call reaches the agent any more; it stays loaded, since a thread may
-/// still be inside it. Returns how many slots were restored.
+/// still be inside it, but gives the rings' pages back (see [`stop`]).
+/// Returns how many slots were restored (none if the agent had stopped
+/// already, by itself).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mviewer_agent_detach() -> c_int {
-    let n = got::detach();
-    STATE.store(OFF, Ordering::Release);
-    n as c_int
+    stop(false) as c_int
+}
+
+// ----- stopping ----------------------------------------
+
+/// Stops the agent, until mviewer attaches again (see
+/// [`mviewer_agent_attach`]): mviewer left (it set `detached`), or, when
+/// `silent`, its heartbeat stood still for [`SILENT_NS`]. One thread does
+/// it, and calls pass straight on from the moment it starts. Loaded into
+/// the running program, the agent writes the program's slots back, so that
+/// calls no longer reach it at all; preloaded, it passes them on (see
+/// [`active`]). Stopped by itself, it leaves in the header what was lost,
+/// for an mviewer that comes back (see [`summarize`]). Then it gives the
+/// pages of the shared memory back. Returns how many slots were written
+/// back.
+#[cold]
+unsafe fn stop(silent: bool) -> usize {
+    if STATE.compare_exchange(ACTIVE, STOPPING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // Stopped already, or being stopped by another thread: this one's
+        // access to the shared memory may have brought a page back.
+        released_meanwhile();
+        return 0;
+    }
+    let restored = if got::attached() { got::detach() } else { 0 };
+    if silent {
+        summarize();
+    }
+    STATE.store(INERT, Ordering::Release);
+    release();
+    restored
+}
+
+/// Leaves in the header, for an mviewer that comes back, what goes with the
+/// rings' pages: the records written and never read, and the rings' counts
+/// of records dropped for want of room; then says that the agent stopped by
+/// itself. A call in progress in another thread at this moment may add a
+/// record that is not counted (at most one per thread).
+#[cold]
+unsafe fn summarize() {
+    let h = header();
+    let slots = SLOTS.load(Ordering::Relaxed);
+    let used = h.slots_used.load(Ordering::Acquire).min(slots);
+    let (mut unread, mut lost) = (0u64, 0u64);
+    for i in (0..used).chain(core::iter::once(slots)) {
+        let r = ring_header(i);
+        if i < slots && r.state.load(Ordering::Acquire) == RING_FREE {
+            continue;
+        }
+        lost += r.lost.load(Ordering::Relaxed);
+        unread += unread_records(i, r);
+    }
+    h.stopped_ns.store(now(), Ordering::Relaxed);
+    h.unread.store(unread, Ordering::Relaxed);
+    h.ring_lost.store(lost, Ordering::Relaxed);
+    let _ = h.detached.compare_exchange(0, SILENT, Ordering::Release, Ordering::Relaxed);
+}
+
+/// How many records ring `i` holds that mviewer has not read: from its tail
+/// to its head, by their lengths. A record's length, its first two bytes,
+/// never wraps: records are multiples of 8 bytes, in rings whose size is a
+/// power of two.
+unsafe fn unread_records(i: u32, r: &RingHeader) -> u64 {
+    let size = if i == SLOTS.load(Ordering::Relaxed) { &FALLBACK_BYTES } else { &RING_BYTES };
+    let size = size.load(Ordering::Relaxed) as u64;
+    let head = r.head.load(Ordering::Acquire);
+    let mut at = r.tail.load(Ordering::Acquire);
+    if head < at || head - at > size {
+        return 0;
+    }
+    let data = ring_data(i);
+    let mut n = 0;
+    while at < head {
+        let len = core::ptr::read_unaligned(data.add((at & (size - 1)) as usize) as *const u16) as u64;
+        if len < RECORD_HEADER_BYTES as u64 || !len.is_multiple_of(8) {
+            break;
+        }
+        at += len;
+        n += 1;
+    }
+    n
+}
+
+/// Gives the pages of the shared memory back. Those of the rings are
+/// punched out of the file, for every process that maps it; the first page,
+/// with the header, which keeps the stop word and the summary for an
+/// mviewer that comes back, is only dropped from this process's mapping.
+/// The mapping itself stays: a thread still inside a call may write into
+/// it, and then gives back what that brought back (see [`after_writing`]).
+#[cold]
+unsafe fn release() {
+    let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
+    let base = BASE.load(Ordering::Relaxed);
+    let len = total_bytes(
+        SLOTS.load(Ordering::Relaxed),
+        RING_BYTES.load(Ordering::Relaxed),
+        FALLBACK_BYTES.load(Ordering::Relaxed),
+    );
+    // The system calls themselves: the C library's madvise is the agent's.
+    if len > page {
+        sys(libc::SYS_madvise, [(base + page) as u64, (len - page) as u64, libc::MADV_REMOVE as u64, 0, 0, 0]);
+    }
+    sys(libc::SYS_madvise, [base as u64, page as u64, libc::MADV_DONTNEED as u64, 0, 0, 0]);
+}
+
+/// After a call's last access to the shared memory: if the agent stopped
+/// meanwhile, that access may have brought back a page the stop gave back,
+/// which goes back again. The stop clears the page tables before the pages
+/// go: an access that found its page gone faulted, and so sees the stop;
+/// one that found it there wrote into the page that went.
+#[inline(always)]
+fn after_writing() {
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if STATE.load(Ordering::Relaxed) != ACTIVE {
+        // SAFETY: an agent that stopped has its shared memory mapped.
+        unsafe { released_meanwhile() };
+    }
+}
+
+/// See [`after_writing`]: while another thread still stops the agent, that
+/// thread gives the pages back after this access.
+#[cold]
+unsafe fn released_meanwhile() {
+    if STATE.load(Ordering::Acquire) == INERT {
+        release();
+    }
+}
+
+/// Whether the agent records (for module `got`, whose exec wrappers pass
+/// the agent on only then).
+fn recording() -> bool {
+    STATE.load(Ordering::Acquire) == ACTIVE
 }
 
 #[cfg(test)]

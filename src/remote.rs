@@ -844,6 +844,8 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
             libc::signal(libc::SIGQUIT, on_interrupt as *const () as libc::sighandler_t);
         }
     }
+    // Told to stop, or its terminal closed, serve stops in any case.
+    crate::signals::leave_on(&INTERRUPTED, &[libc::SIGTERM, libc::SIGHUP]);
     // The terminal's settings, to put back once the program is gone: an
     // interactive one stopped while it reads a line leaves it raw.
     let terminal = started.then(saved_terminal).flatten();
