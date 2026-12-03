@@ -45,8 +45,12 @@ pub fn is_cxx_library(path: &str) -> bool {
 /// (file offset, distance) for each of their bytes: at an instruction there
 /// the function's own return address is `distance` bytes above the stack
 /// pointer. A function is left out if its call frame information uses the
-/// frame pointer anywhere: it keeps one, and the walk finds its caller.
-/// Only x86-64 is known; elsewhere the table is empty.
+/// frame pointer anywhere: it keeps one, and the walk finds its caller. So
+/// is one that never moves the stack pointer: a function must move it
+/// before it calls anything (the stack is aligned to 16 bytes at every
+/// call), so it only jumps on, as Ubuntu's `operator new[]` does to
+/// `operator new`, or calls nothing, and hides no frame from the walk. Only
+/// x86-64 is known; elsewhere the table is empty.
 pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
     if !cfg!(target_arch = "x86_64") {
         return Ok(Vec::new());
@@ -67,7 +71,7 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
         let Ok(fde) = eh_frame.fde_for_address(&bases, start, EhFrame::cie_from_offset) else { continue };
         let mut rows = fde.rows(&eh_frame, &bases, &mut ctx)?;
         let mut bytes = Vec::new();
-        let mut framed = false;
+        let (mut framed, mut moves) = (false, false);
         let ra_register = fde.cie().return_address_register();
         while let Some(row) = rows.next_row()? {
             // The canonical frame address is the stack pointer before the
@@ -82,6 +86,10 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
                 (&CfaRule::RegisterAndOffset { register, offset }, Some(ra))
                     if register == crate::cfi::STACK_POINTER && offset + ra >= 0 =>
                 {
+                    // At a function's first instruction the canonical frame
+                    // address is the stack pointer plus 8: the call pushed
+                    // the return address.
+                    moves |= offset > 8;
                     for a in row.start_address().max(start)..row.end_address().min(end) {
                         bytes.push((a, (offset + ra) as u32));
                     }
@@ -92,7 +100,7 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
                 _ => framed = true,
             }
         }
-        if !framed {
+        if !framed && moves {
             out.extend(bytes.into_iter().filter_map(|(a, d)| Some((file_offset(&file, a)?, d))));
         }
     }
@@ -214,17 +222,28 @@ mod tests {
         assert!(!is_cxx_library("/usr/lib/libstdc++fs.a"));
     }
 
+    /// `operator new(size_t)` made with malloc.
+    const OPERATOR_NEW: &str =
+        "#include <stdlib.h>\nvoid *_Znwm(unsigned long n) { void *p = malloc(n); if (!p) abort(); return p; }\n";
+
+    /// `operator new[](size_t)` as Ubuntu 26.04's libstdc++ has it: a jump
+    /// to `operator new`.
+    const ARRAY_NEW_STUB: &str = "void *_Znwm(unsigned long n);\nvoid *_Znam(unsigned long n) { return _Znwm(n); }\n";
+
     /// A shared library defining `operator new(size_t)` with malloc, built
     /// with `flags`; None without gcc.
     fn library(flags: &str) -> Option<Vec<u8>> {
-        let dir = std::env::temp_dir().join(format!("mv-frameless-{}-{}", std::process::id(), flags.len()));
+        build(OPERATOR_NEW, flags)
+    }
+
+    /// A shared library built from the C source `code` with `flags`; None
+    /// without gcc.
+    fn build(code: &str, flags: &str) -> Option<Vec<u8>> {
+        let tag = format!("{}-{}-{}", std::process::id(), flags.len(), code.len());
+        let dir = std::env::temp_dir().join(format!("mv-frameless-{tag}"));
         std::fs::create_dir_all(&dir).ok()?;
         let src = dir.join("new.c");
-        std::fs::write(
-            &src,
-            "#include <stdlib.h>\nvoid *_Znwm(unsigned long n) { void *p = malloc(n); if (!p) abort(); return p; }\n",
-        )
-        .ok()?;
+        std::fs::write(&src, code).ok()?;
         let out = dir.join("libnew.so");
         let ok = std::process::Command::new("gcc")
             .args(["-O2", "-shared", "-fPIC", "-fasynchronous-unwind-tables", flags])
@@ -250,5 +269,20 @@ mod tests {
         // pointer, within the small frame of this function.
         assert!(t.iter().all(|&(_, d)| d % 8 == 0 && d < 64), "{t:?}");
         assert!(table(&with).unwrap().is_empty(), "operator new keeps a frame pointer, yet has entries");
+    }
+
+    /// A stub that only jumps on to `operator new` keeps no frame pointer,
+    /// but hides no frame from a walk by frame pointers: it has no entries,
+    /// and does not make the agent walk C++ programs with the unwind tables.
+    #[test]
+    fn operators_new_that_only_jump_on_have_no_entries() {
+        let Some(stub) = build(ARRAY_NEW_STUB, "-fomit-frame-pointer") else {
+            eprintln!("skipped: needs gcc");
+            return;
+        };
+        let elf = object::File::parse(&*stub).unwrap();
+        let size = elf.dynamic_symbols().find(|s| s.name().ok() == Some("_Znam")).map(|s| s.size()).unwrap();
+        assert!(size <= 16, "_Znam is {size} bytes: gcc did not make it a jump");
+        assert!(table(&stub).unwrap().is_empty(), "a stub that jumps on has entries");
     }
 }
