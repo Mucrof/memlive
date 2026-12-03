@@ -70,16 +70,25 @@ fn able() -> bool {
 }
 
 /// A program with piped input and output, its output read line by line.
+/// Both standard output and standard error go to the channel, so a marker
+/// the injector prints to standard error (`MV_INJECT_PAUSE`) is seen.
 fn spawn(mut cmd: Command) -> (Reap, std::process::ChildStdin, Receiver<String>) {
-    let mut child = Reap(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting the program"));
+    let mut child = Reap(
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("starting the program"),
+    );
     let stdin = child.0.stdin.take().unwrap();
     let (line_tx, lines) = mpsc::channel::<String>();
-    let stdout = child.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = line_tx.send(line);
-        }
-    });
+    for stream in [
+        Box::new(child.0.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(child.0.stderr.take().unwrap()),
+    ] {
+        let tx = line_tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
     (child, stdin, lines)
 }
 
@@ -170,13 +179,13 @@ fn check(name: &str, program: &str) {
     // A malloc linked into the executable (tcmalloc's here) is refused:
     // uprobes trace such a program (`allocators.rs`).
     if mv_trace::agent::defines_malloc(pid) {
-        let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
+        let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
         assert_eq!(refused.as_deref(), Some(mv_trace::agent::OWN_MALLOC), "{name}");
         eprintln!("{name}: refused, {}", mv_trace::agent::OWN_MALLOC);
         return;
     }
     let started = Instant::now();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     eprintln!("{name}: the agent was loaded in {:?}", started.elapsed());
     assert_eq!(agent_files(pid), 2, "{name}: the program keeps the agent's two memory files while attached");
     let (tx, rx) = mv_core::pipeline();
@@ -278,7 +287,7 @@ fn a_program_executed_after_loading_is_traced_from_its_start() {
     let (mut child, mut stdin, lines) = spawn(cmd);
     assert_eq!(next_line(&lines), "waiting");
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut p = Pipeline::new();
@@ -336,7 +345,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
     let pid = child.0.id();
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     assert!(!maps.contains("UTF-16.so"), "the module is loaded already");
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -410,7 +419,7 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     let (_child, mut stdin, lines) = spawn(Command::new(&exe));
     assert_eq!(next_line(&lines), "waiting");
     let pid = _child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -496,7 +505,7 @@ fn stand_in_for_mviewer() {
     let clock = mv_proc::clock::monotonic_ns;
     let (reader, pid) = if mode == "inject" {
         let pid = arg.parse().expect("a pid");
-        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+        let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
         (agent.start(pid, tx, clock, None).expect("starting the agent reader"), pid)
     } else {
         let agent = Agent::create(&AgentConfig::default()).expect("making the agent");
@@ -691,4 +700,213 @@ fn kill_and_wait(helper: &mut Reap, pid: u32, page: u64) -> f64 {
         assert!(runs(pid), "the program ended");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Builds the C program `source` with `flags` besides `-O2` (full RELRO,
+/// say): the executable's path, or `None` if gcc could not build it.
+fn build_with(name: &str, source: &str, flags: &[&str]) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (src, exe) = (dir.join(format!("{name}.c")), dir.join(name));
+    std::fs::write(&src, source).ok()?;
+    Command::new("gcc").args(["-O2", "-o"]).arg(&exe).arg(&src).args(flags).status().ok()?.success().then_some(exe)
+}
+
+/// Installs a seccomp filter that kills the process if it ever calls
+/// `memfd_create` (as systemd's `SystemCallFilter=` kills by default),
+/// then loops allocating. Says "ready" once the filter is on.
+const SECCOMP_KILL_MEMFD: &str = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#if defined(__x86_64__)
+#define ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define ARCH AUDIT_ARCH_AARCH64
+#else
+#define ARCH 0
+#endif
+int main(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = sizeof f / sizeof f[0], .filter = f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { perror("no_new_privs"); return 1; }
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) { perror("seccomp"); return 1; }
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) { void *p = malloc(64); if (p) free(p); usleep(1000); }
+}
+"#;
+
+/// A program under a seccomp filter that kills on `memfd_create` is left
+/// alone: the agent refuses it (the injected `memfd_create` would be the
+/// program's death) rather than inject, and the program runs on. The user
+/// can still force the agent with `--alloc-via agent`, which this does not.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_seccomp_filtered_program_is_left_alone() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("seccomp", SECCOMP_KILL_MEMFD) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    // The default path refuses, naming seccomp, and does not touch the
+    // program (no injected call, so the kill-on-memfd never fires).
+    let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("seccomp")),
+        "the agent did not refuse a seccomp-filtered program: {refused:?}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(runs(pid), "the program was killed rather than left alone");
+}
+
+/// Seals (`mseal`) every read-only mapping of its own executable, the one
+/// holding the global offset table under full RELRO among them, so that
+/// `mprotect` can no longer make it writable; then loops allocating, through
+/// a volatile, since `-O2` drops a `malloc` whose block is only freed, and
+/// with it the program's own `malloc` and `free` slots. Says "ready" once
+/// sealed.
+const SEAL_RELRO: &str = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifndef SYS_mseal
+#define SYS_mseal 462
+#endif
+static void *volatile kept;
+int main(void) {
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return 1;
+    self[n] = 0;
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return 1;
+    char line[4096];
+    int sealed = 0;
+    while (fgets(line, sizeof line, m)) {
+        unsigned long lo, hi;
+        char perms[8], path[4096];
+        path[0] = 0;
+        if (sscanf(line, "%lx-%lx %7s %*x %*x:%*x %*u %4095[^\n]", &lo, &hi, perms, path) < 4) continue;
+        char *p = path;
+        while (*p == ' ') p++;
+        if (strcmp(perms, "r--p") == 0 && strcmp(p, self) == 0) {
+            if (syscall(SYS_mseal, lo, hi - lo, 0) == 0) sealed++;
+        }
+    }
+    fclose(m);
+    printf("ready %d\n", sealed);
+    fflush(stdout);
+    for (;;) { kept = malloc(64); free(kept); usleep(1000); }
+}
+"#;
+
+/// A program whose RELRO (its read-only global offset table) is sealed
+/// against `mprotect` is not crashed by an injection: the agent, finding it
+/// cannot make those slots writable, leaves them alone and counts them,
+/// rather than write through a read-only page and fault. It loads through
+/// the C library's own slots, and the reader reports the sealed ones as
+/// lost, with a warning; the program runs on.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_program_with_sealed_relro_survives_an_injection() {
+    if !able() {
+        return;
+    }
+    // Frame pointers kept, so that the safe-point walk can follow the main
+    // thread's stack: it refuses a chain it cannot follow, which `-O2`
+    // alone makes of this `main`, and the agent would never load.
+    let Some(exe) = build_with("seal", SEAL_RELRO, &["-fno-omit-frame-pointer", "-Wl,-z,relro,-z,now"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let sealed = wait_for(&lines, "ready");
+    if sealed == 0 {
+        eprintln!("skipped: the program could not seal its RELRO (mseal may be unsupported)");
+        return;
+    }
+    // The C library's own slots are writable: the agent loads through them,
+    // without faulting on the program's sealed ones, which are reported as
+    // lost, and a warning names them.
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent past the sealed slots");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let (mut lost, mut warned) = (0u64, None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (lost == 0 || warned.is_none()) && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Events(batch)) => {
+                lost += batch.iter().map(|e| if let Body::Lost { count } = e.body { count } else { 0 }).sum::<u64>();
+            }
+            Ok(Message::Warning(w)) if w.contains("sealed") => warned = Some(w),
+            _ => {}
+        }
+    }
+    eprintln!("sealed RELRO: {sealed} mappings sealed, {lost} reported lost; {warned:?}");
+    assert!(lost > 0, "the sealed slots were not reported as lost");
+    assert!(warned.is_some(), "no warning named the sealed slots");
+    // No longer read: the reader's last sends fail at once.
+    drop(rx);
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(runs(pid), "the program was crashed by the injection into sealed memory");
+}
+
+/// mviewer killed (`kill -9`) while an injected call is in flight leaves the
+/// program alive: the hijacked thread is parked in the trampoline, where it
+/// stays for ever rather than fault at address 0. A stand-in injects with
+/// `MV_INJECT_PAUSE` set, so it hangs with a call parked; this test kills it at
+/// that moment.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn mviewer_killed_mid_injection_leaves_the_program() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("churn", CHURN) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    // The program is up and allocating before the injection.
+    let _ = pair_ns(&lines, 2);
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"])
+        .env(STAND_IN, format!("inject {pid}"))
+        .env("MV_INJECT_PAUSE", "1");
+    let (mut helper, _stdin, said) = spawn(cmd);
+    // Wait until a call is parked (the injector prints it), then kill
+    // mviewer at that instant.
+    wait_for(&said, "parked");
+    helper.0.kill().unwrap();
+    helper.0.wait().unwrap();
+    // The program lives on and keeps allocating (one thread may be parked).
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(runs(pid), "the program died when mviewer was killed mid-injection");
+    assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
 }

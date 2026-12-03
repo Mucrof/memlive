@@ -114,6 +114,18 @@ static SYM_OLD: [AtomicUsize; MAX_SYMS] = [const { AtomicUsize::new(0) }; MAX_SY
 static SYM_PROT: [AtomicI32; MAX_SYMS] = [const { AtomicI32::new(0) }; MAX_SYMS];
 static SYMS: AtomicUsize = AtomicUsize::new(0);
 
+/// What the agent could not point at itself, the pages read-only and
+/// sealed against `mprotect` (`mseal`): the slots the latest pass over the
+/// loaded objects left (every pass sees all of them), and the symbols its
+/// attach left. Their sum goes to the shared header after each pass, so a slot
+/// counts once however many libraries the program opens.
+static SKIPPED_SLOTS: AtomicU32 = AtomicU32::new(0);
+static SKIPPED_SYMS: AtomicU32 = AtomicU32::new(0);
+
+fn publish_skipped() {
+    crate::set_skipped_slots(SKIPPED_SLOTS.load(Ordering::Relaxed) + SKIPPED_SYMS.load(Ordering::Relaxed));
+}
+
 /// Runs `f` with the dynamic loader's lock of its list of objects held: it
 /// is called back by `dl_iterate_phdr`, for the first object only.
 unsafe fn locked(f: &mut dyn FnMut()) {
@@ -141,8 +153,12 @@ pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     RINGS_FD.store(rings_fd, Ordering::Relaxed);
     LIB_FD.store(lib_fd, Ordering::Relaxed);
     ATTACHED.store(1, Ordering::Release);
+    SKIPPED_SYMS.store(0, Ordering::Relaxed);
     let n = patch();
-    locked(&mut || each_name(|name| bind(name)));
+    locked(&mut || {
+        each_name(|name| bind(name));
+        publish_skipped();
+    });
     n
 }
 
@@ -154,7 +170,10 @@ pub unsafe fn detach() -> usize {
         ATTACHED.store(0, Ordering::Release);
         for k in 0..SYMS.load(Ordering::Relaxed) {
             let at = SYM_AT[k].load(Ordering::Relaxed);
-            write(at as *mut usize, SYM_OLD[k].load(Ordering::Relaxed), Some(SYM_PROT[k].load(Ordering::Relaxed)));
+            // Registered only once written, its page could be made
+            // writable then; nothing else to do if it cannot now.
+            let _ =
+                write(at as *mut usize, SYM_OLD[k].load(Ordering::Relaxed), Some(SYM_PROT[k].load(Ordering::Relaxed)));
         }
         SYMS.store(0, Ordering::Relaxed);
         libc::dl_iterate_phdr(Some(restore_object), &mut restored as *mut usize as *mut c_void);
@@ -171,13 +190,25 @@ pub unsafe fn detach() -> usize {
 /// Points the slots of every loaded object at the agent, while it is
 /// attached (it may have detached since the caller looked).
 unsafe fn patch() -> usize {
-    let mut n = 0usize;
+    let mut pass = Pass::default();
     locked(&mut || {
         if ATTACHED.load(Ordering::Acquire) != 0 {
-            libc::dl_iterate_phdr(Some(patch_object), &mut n as *mut usize as *mut c_void);
+            libc::dl_iterate_phdr(Some(patch_object), &mut pass as *mut Pass as *mut c_void);
+            // Every object was visited: the slots it left are all those
+            // sealed now.
+            SKIPPED_SLOTS.store(pass.skipped, Ordering::Relaxed);
+            publish_skipped();
         }
     });
-    n
+    pass.written
+}
+
+/// What a pass of [`patch_object`] over the loaded objects counts: the
+/// slots it pointed at the agent, and those it could not, sealed.
+#[derive(Default)]
+struct Pass {
+    written: usize,
+    skipped: u32,
 }
 
 unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_void {
@@ -424,7 +455,7 @@ unsafe fn each_slot(d: &Dynamic, mut f: impl FnMut(*mut usize, &[u8])) {
 
 unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
     let Some(d) = dynamic(&*info) else { return 0 };
-    let count = &mut *(data as *mut usize);
+    let pass = &mut *(data as *mut Pass);
     each_slot(&d, |at, name| {
         let Some((target, real)) = hook(name) else { return };
         let old = *at;
@@ -432,8 +463,11 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
             return;
         }
         let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
-        write(at, target, in_relro.then_some(libc::PROT_READ));
-        *count += 1;
+        if write(at, target, in_relro.then_some(libc::PROT_READ)) {
+            pass.written += 1;
+        } else {
+            pass.skipped += 1;
+        }
     });
     0
 }
@@ -445,8 +479,9 @@ unsafe extern "C" fn restore_object(info: *mut libc::dl_phdr_info, _: usize, dat
         let Some((ours, real)) = hook(name) else { return };
         if real != 0 && *at == ours {
             let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
-            write(at, real, in_relro.then_some(libc::PROT_READ));
-            *count += 1;
+            if write(at, real, in_relro.then_some(libc::PROT_READ)) {
+                *count += 1;
+            }
         }
     });
     0
@@ -504,11 +539,18 @@ unsafe extern "C" fn bind_object(info: *mut libc::dl_phdr_info, _: usize, data: 
             return;
         }
         let prot = prot_of(p.p_flags);
-        SYM_AT[k].store(value as usize, Ordering::Relaxed);
-        SYM_OLD[k].store(*value as usize, Ordering::Relaxed);
-        SYM_PROT[k].store(prot, Ordering::Relaxed);
-        SYMS.store(k + 1, Ordering::Relaxed);
-        write(value.cast(), (want.ours as u64).wrapping_sub(base as u64) as usize, Some(prot));
+        let old = *value as usize;
+        // Registered for the detach to undo only once it is actually
+        // redirected: a sealed, read-only symbol is counted as skipped and
+        // left pointing at the program's own definition.
+        if write(value.cast(), (want.ours as u64).wrapping_sub(base as u64) as usize, Some(prot)) {
+            SYM_AT[k].store(value as usize, Ordering::Relaxed);
+            SYM_OLD[k].store(old, Ordering::Relaxed);
+            SYM_PROT[k].store(prot, Ordering::Relaxed);
+            SYMS.store(k + 1, Ordering::Relaxed);
+        } else {
+            SKIPPED_SYMS.fetch_add(1, Ordering::Relaxed);
+        }
     });
     1
 }
@@ -608,16 +650,24 @@ unsafe fn is_loader(name: *const c_char) -> bool {
 /// writable already). Through the system call itself: the C library's
 /// mprotect is the agent's wrapper, which may stop the agent, and so
 /// detach, from inside a detach.
-unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) {
+///
+/// Whether the word was written: a read-only page that `mprotect` cannot
+/// make writable, because it is sealed (`mseal`), is left alone (writing it
+/// would fault and kill the program); false then, and the caller counts it.
+#[must_use]
+unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
     let page = 4096usize;
     let start = (at as usize) & !(page - 1);
-    if let Some(p) = prot {
-        sys_mprotect(start, page, p | libc::PROT_WRITE);
+    if let Some(p) = prot
+        && sys_mprotect(start, page, p | libc::PROT_WRITE) != 0
+    {
+        return false;
     }
     core::ptr::write_volatile(at, value);
     if let Some(p) = prot {
         sys_mprotect(start, page, p);
     }
+    true
 }
 
 unsafe fn sys_mprotect(start: usize, len: usize, prot: c_int) -> libc::c_long {

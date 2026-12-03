@@ -184,7 +184,7 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let seen = watch(&lines, &rx);
@@ -259,7 +259,7 @@ fn forged_children(load: Load) {
             let mut child = Reap(cmd.spawn().expect("starting the program"));
             let lines = lines_of(&mut child.0);
             assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
-            let agent = Agent::inject(child.0.id(), &AgentConfig::default()).expect("loading the agent");
+            let agent = Agent::inject(child.0.id(), &AgentConfig::default(), false).expect("loading the agent");
             agent.follow_forks();
             let reader = agent
                 .start(child.0.id(), tx, mv_proc::clock::monotonic_ns, streams)
@@ -577,7 +577,7 @@ fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_w
     assert!(m.path().starts_with(&dir), "the program maps {}, not the copy", m.name());
     std::fs::rename(&other, &library).expect("replacing the C library");
     let map_files = std::fs::metadata(format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end)).is_ok();
-    match Agent::inject(pid, &AgentConfig::default()) {
+    match Agent::inject(pid, &AgentConfig::default(), false) {
         Ok(agent) => {
             let (tx, rx) = mv_core::pipeline();
             let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
@@ -626,7 +626,7 @@ fn the_agent_is_loaded_through_the_c_library_of_the_programs_own_namespace() {
         .filter(|m| m.is_file() && m.offset == 0 && mapped::is_libc(m.file_name()))
         .count();
     assert_eq!(loads, 2, "two C libraries mapped");
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     assert_eq!(markers_seen(&mut stdin, &lines, Some(&rx)), 10, "the program's blocks through the agent");

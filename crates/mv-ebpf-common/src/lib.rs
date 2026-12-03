@@ -375,7 +375,8 @@ pub mod agent {
     /// the call frame information itself ([`FLAG_UNWIND`]); version 8 adds
     /// the state of a ring two writers wrote ([`RING_BROKEN`]); version 9
     /// has the agent stop by itself when mviewer is silent ([`SILENT`]),
-    /// with the header's summary of what was lost then.
+    /// with the header's summary of what was lost then, and counts the
+    /// slots it could not redirect past a seal ([`Header::skipped_slots`]).
     pub const VERSION: u32 = 9;
 
     /// Environment variable that gives the agent the memory file's descriptor.
@@ -497,6 +498,15 @@ pub mod agent {
         /// ([`RingHeader::lost`]), summed over the rings in use then: the
         /// counters went with the pages too.
         pub ring_lost: AtomicU64,
+
+        // Written by an agent loaded into a running program.
+        /// Global-offset-table slots and symbols the agent could not point
+        /// at itself, their pages read-only and sealed (`mseal`) against
+        /// `mprotect`: calls through them are not traced. How many there
+        /// are now, set after each pass over the loaded objects (falling
+        /// when the program closes a library that held some); mviewer
+        /// reports a rise as a loss.
+        pub skipped_slots: AtomicU32,
     }
 
     /// The control block of a ring, followed by its data. Fields written by

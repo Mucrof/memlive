@@ -222,6 +222,9 @@ struct Injected {
     pid: u32,
     /// The address of `mviewer_agent_detach` in the program.
     detach: u64,
+    /// The program's `mmap`, `pause` and `munmap`, with which a thread is
+    /// prepared for calls (see `mv_proc::inject`).
+    park: (u64, u64, u64),
 }
 
 impl Agent {
@@ -296,19 +299,42 @@ impl Agent {
     /// point, which points the program's global offset tables at it. The rings
     /// are read with [`Agent::start`] as for a launched program; dropping the
     /// reader detaches the agent.
+    ///
+    /// Each call into the program returns into a parking trampoline, so
+    /// that the program lives even if mviewer dies mid-injection. A program
+    /// under a seccomp filter is refused unless `force`, since an injected
+    /// system call it forbids might kill it.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
+    pub fn inject(pid: u32, cfg: &AgentConfig, force: bool) -> Result<Agent> {
         use mv_proc::inject::Arg;
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
         }
+        if let Some(mode) = seccomp_filter(pid)
+            && !force
+        {
+            bail!(
+                "the program runs under a seccomp filter (Seccomp: {mode}); a system call the injection makes could \
+                 be killed. Use --alloc-via agent to load the agent anyway"
+            );
+        }
         let c = ProgramLibrary::find(pid, "libc.so").context("finding the program's C library")?;
         let need = |name: &str| c.symbol(name).with_context(|| format!("the program's C library has no {name}"));
-        let calls = LoadCalls { dlopen: need("dlopen")?, dlsym: need("dlsym")?, dlerror: need("dlerror")? };
+        let calls = LoadCalls {
+            dlopen: need("dlopen")?,
+            dlsym: need("dlsym")?,
+            dlerror: need("dlerror")?,
+            // For the parking trampoline (`mv_proc::inject`): the page's
+            // call, its return address while the page is being made, and
+            // its freeing.
+            park: (need("mmap")?, need("pause")?, need("munmap")?),
+        };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
+        let (mmap, pause, munmap) = calls.park;
+        thread.prepare(mmap, pause, munmap).context("preparing a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
         // agent from them. Sealed once sized.
         let sealing = libc::MFD_ALLOW_SEALING as u64;
@@ -424,6 +450,7 @@ impl Agent {
             warned_absent: false,
             injected: self.injected.is_some(),
             warned_exec: false,
+            skipped_seen: 0,
             first_ring: 0,
             round: 0,
             unknown: 0,
@@ -610,12 +637,14 @@ pub fn defines_malloc(pid: u32) -> bool {
     file.dynamic_symbols().any(|s| s.is_definition() && s.name() == Ok("malloc"))
 }
 
-/// The program's functions that open the agent.
+/// The program's functions that open the agent, and those that prepare a
+/// thread for calls (`Injected::park`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct LoadCalls {
     dlopen: u64,
     dlsym: u64,
     dlerror: u64,
+    park: (u64, u64, u64),
 }
 
 /// With `thread` stopped in process `pid`, which made the memory files
@@ -650,7 +679,7 @@ fn load(
         0 => bail!("the agent found no calls of the program's allocator to take over"),
         _ => {}
     }
-    agent.injected = Some(Injected { pid, detach });
+    agent.injected = Some(Injected { pid, detach, park: calls.park });
     Ok(agent)
 }
 
@@ -682,6 +711,16 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// The program's seccomp mode, if it runs under a filter: 0 none, 1 strict, 2 a
+/// filter. Read from `/proc/PID/status`; a filter can kill a system call the
+/// injection makes.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn seccomp_filter(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mode: u32 = status.lines().find_map(|l| l.strip_prefix("Seccomp:"))?.trim().parse().ok()?;
+    (mode != 0).then_some(mode)
+}
+
 /// A thread of `pid` stopped at a safe point (see `mv_proc::inject`): each
 /// thread in turn, the main one first, then all again a few milliseconds
 /// later, for at most a second.
@@ -696,12 +735,13 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
         for tid in tids {
             if let Ok(t) = mv_proc::inject::Thread::stop(pid, tid)
                 && t.at_safe_point(avoid)
+                && t.has_stack_room()
             {
                 return Ok(t);
             }
         }
         if Instant::now() >= deadline {
-            bail!("no thread of the program was at a safe point to load the agent");
+            bail!("no thread of the program was at a safe point, with stack to spare, to load the agent");
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -733,6 +773,8 @@ fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     let mut t = safe_thread(i.pid, avoid)?;
+    let (mmap, pause, munmap) = i.park;
+    t.prepare(mmap, pause, munmap)?;
     t.call(i.detach, &[])?;
     Ok(())
 }
@@ -980,6 +1022,9 @@ struct Reader {
     /// was found to have executed another without it.
     injected: bool,
     warned_exec: bool,
+    /// Slots the agent reported it could not redirect (sealed), as last
+    /// seen: the rise is reported as a loss.
+    skipped_seen: u32,
     /// The ring read first in the current round.
     first_ring: u32,
     /// Records read in the current round, against `MAX_BATCH`.
@@ -1743,6 +1788,27 @@ impl Reader {
             let warning =
                 format!("the agent wrote {count} records of processes mviewer did not know, which were dropped");
             send_waiting(&target.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
+        }
+        // Slots the agent could not point at itself, sealed read-only: calls
+        // through them are not traced. The rise since last time is reported as
+        // a loss, in time order with the target's events; the count falls when
+        // the program closes a library that held some.
+        let skipped = self.shared.header().skipped_slots.load(Ordering::Relaxed);
+        if skipped < self.skipped_seen {
+            self.skipped_seen = skipped;
+        }
+        if skipped > self.skipped_seen {
+            let count = (skipped - self.skipped_seen) as u64;
+            self.skipped_seen = skipped;
+            let now = (self.clock)();
+            if let Some(p) = self.procs.get_mut(&self.pid) {
+                p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
+                let warning = format!(
+                    "{skipped} of the program's allocator entry points are sealed (mseal) and could not be \
+                     redirected to the agent: calls through them are not traced"
+                );
+                send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock, &self.stop);
+            }
         }
         self.report_refused();
     }
