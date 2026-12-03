@@ -20,8 +20,9 @@
 //! An event that arrives after later events have already been released (a
 //! straggler) is released immediately with its true timestamp. It is not
 //! re-stamped: the model needs the true time to apply it without undoing
-//! newer changes (guarded apply, see `Model::apply`). Stragglers are
-//! counted, so that a window that is too short shows up.
+//! newer changes (guarded apply, see `Model::apply`). The stragglers of one
+//! batch go out in time order, not in the collector's order (see
+//! [`Sequencer::push_batch`]). Stragglers are counted.
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
@@ -51,6 +52,11 @@ pub fn window_ns() -> u64 {
 
 /// Release order: by time, then removals first, then arrival.
 type Key = (u64, bool, u64);
+
+/// An event's place in the release order but for its arrival.
+fn order(event: &Event) -> (u64, bool) {
+    (event.ts_ns, !event.body.is_removal())
+}
 
 struct Held {
     key: Key,
@@ -116,7 +122,8 @@ impl Sequencer {
             return Some(event);
         }
         self.arrivals += 1;
-        let key = (event.ts_ns, !event.body.is_removal(), self.arrivals);
+        let (ts, not_removal) = order(&event);
+        let key = (ts, not_removal, self.arrivals);
         let due_ns = now_ns.max(event.ts_ns).saturating_add(self.window_ns);
         let held = Held { key, due_ns, event };
         self.held += 1;
@@ -137,6 +144,25 @@ impl Sequencer {
         self.heads.push(Reverse((key, r)));
         self.open = Some(r);
         None
+    }
+
+    /// Takes a batch of events that arrive together at `now_ns`, as a
+    /// collector delivers them: what is not late is held as by
+    /// [`Sequencer::push`], and the stragglers are appended to `late` in
+    /// the order they would have gone in, by time with removals first.
+    ///
+    /// A batch is in the collector's order, which is not time order: the
+    /// preload agent's reader takes one thread's ring after another. Within
+    /// the window that does not matter. But a collector that fell behind by
+    /// more than the window while another kept time (the reader held off
+    /// its processor while the /proc poller went on) delivers a batch that
+    /// is all stragglers, and in the batch's order one thread's free of a
+    /// block could come before another thread's allocation of it.
+    pub fn push_batch(&mut self, events: impl IntoIterator<Item = Event>, now_ns: u64, late: &mut Vec<Event>) {
+        let start = late.len();
+        late.extend(events.into_iter().filter_map(|e| self.push(e, now_ns)));
+        // Stable: on equal keys, the order of arrival.
+        late[start..].sort_by_key(order);
     }
 
     /// Releases, in order, every event that has been held for its window by
@@ -236,6 +262,28 @@ mod tests {
         assert_eq!(times(&out), vec![300], "only what is a window old");
         s.release(600, &mut out);
         assert_eq!(times(&out), vec![300, 350, 400, 500]);
+    }
+
+    /// A collector that fell behind while another kept time delivers a
+    /// batch whose events are stragglers, in its own order (one thread's
+    /// ring after another's): they go out in time order, removals first.
+    #[test]
+    fn the_stragglers_of_a_batch_go_out_in_time_order() {
+        let mut s = Sequencer::new(10);
+        let mut out = Vec::new();
+        assert!(s.push(mark(500), 500).is_none());
+        s.release(1000, &mut out);
+        assert_eq!(times(&out), vec![500]);
+        // Two rings, each in order; the second ring's records are older than
+        // the first ring's last one, and one is not late at all.
+        let ring_a = [mark(100), mark(300), mark(400)];
+        let ring_b = [Event::new(300, Source::Agent, Body::unmap(0, 4096)), mark(200), mark(600)];
+        let mut late = vec![mark(1)];
+        s.push_batch(ring_a.into_iter().chain(ring_b), 1000, &mut late);
+        assert_eq!(times(&late), vec![1, 100, 200, 300, 300, 400], "after what `late` held");
+        assert!(late[3].body.is_removal(), "a removal goes first at equal times");
+        assert_eq!(s.stragglers(), 5);
+        assert_eq!(s.held(), 1, "600 was not late: held for its window");
     }
 
     #[test]

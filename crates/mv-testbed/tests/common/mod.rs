@@ -57,8 +57,8 @@ impl Pipeline {
 
     pub fn feed(&mut self, events: Vec<Event>, flush: bool) {
         self.events += events.len();
-        let now = monotonic_ns();
-        let mut released: Vec<Event> = events.into_iter().filter_map(|e| self.seq.push(e, now)).collect();
+        let mut released = Vec::new();
+        self.seq.push_batch(events, monotonic_ns(), &mut released);
         if flush {
             self.seq.flush(&mut released);
         } else {

@@ -165,6 +165,10 @@ struct Sim {
     blocks: BTreeMap<u64, Block>,
     calls: Vec<Option<Call>>,
     events: Vec<Event>,
+    /// When each event was written, by its time (every event has a time of
+    /// its own): when its call returned, after the time for a removal,
+    /// which is stamped at its call's entry.
+    written: BTreeMap<u64, u64>,
     expected: Expected,
     /// Rotates where free memory is looked for first.
     cursor: u64,
@@ -178,6 +182,7 @@ impl Sim {
             blocks: BTreeMap::new(),
             calls: (0..THREADS).map(|_| None).collect(),
             events: Vec::new(),
+            written: BTreeMap::new(),
             expected: Expected::default(),
             cursor: 0,
         };
@@ -202,6 +207,7 @@ impl Sim {
 
     fn emit(&mut self, ts: u64, tid: u32, body: Body) {
         self.events.push(Event { ts_ns: ts, tid, src: Source::Ebpf, body });
+        self.written.insert(ts, self.now.max(ts));
     }
 
     fn vma(&self, start: usize, len: usize, p: usize) -> Vma {
@@ -604,7 +610,8 @@ fn apply_in_order(history: &[Event]) -> Result<Model, String> {
 /// is stamped when it returns, as it is reported, and comes in order with
 /// the other events of its collector. A collector that falls behind as a
 /// whole makes all its events late, which the window, counted from arrival,
-/// puts back in order.
+/// puts back in order, unless another collector's newer events were
+/// released meanwhile: see [`deliver_lagging`].
 fn deliver(history: &[Event], seed: u64, straggle: u64) -> Result<(Model, u64), String> {
     let mut rng = seed | 1;
     let mut next = move || {
@@ -642,6 +649,82 @@ fn deliver(history: &[Event], seed: u64, straggle: u64) -> Result<(Model, u64), 
         }
         if let Some(late) = seq.push(history[i].clone(), now) {
             apply(&mut m, late)?;
+        }
+    }
+    seq.flush(&mut out);
+    for e in out.drain(..) {
+        apply(&mut m, e)?;
+    }
+    Ok((m, seq.stragglers()))
+}
+
+/// Delivers the history as the preload agent's reader delivers it when it
+/// falls behind while another collector keeps time.
+///
+/// Every `ROUND_NS` the reader takes what was written since its previous
+/// round (an event is written when its call returns), one thread's events
+/// after another's, as it reads one ring after another, from another ring
+/// each round. One round in eight it is first held off its processor for
+/// `stall_ns` or more. Meanwhile the /proc poller delivers an event of its
+/// own every `TICK_NS`, on time, so the sequencer goes on releasing newer
+/// events: what the reader brings after a stall is late by more than the
+/// window, stragglers, in the order of the rings. Returns the model and
+/// how many events were stragglers.
+fn deliver_lagging(
+    history: &[Event],
+    written: &BTreeMap<u64, u64>,
+    seed: u64,
+    stall_ns: u64,
+) -> Result<(Model, u64), String> {
+    const ROUND_NS: u64 = 2 * STEP_NS;
+    const TICK_NS: u64 = 5 * STEP_NS;
+    let mut rng = seed | 1;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut by_writing: Vec<(u64, &Event)> = history.iter().map(|e| (written[&e.ts_ns], e)).collect();
+    by_writing.sort_by_key(|&(at, e)| (at, e.ts_ns));
+    // The reader's rounds: when each delivers, and what. Threads are
+    // numbered from 1; a round's first ring is that of thread `first + 1`.
+    let mut arrivals: Vec<(u64, Vec<Event>)> = Vec::new();
+    let (mut now, mut taken, mut first) = (0, 0, 0);
+    while taken < by_writing.len() {
+        now += ROUND_NS;
+        if next() % 8 == 0 {
+            now += stall_ns + next() % stall_ns.max(1);
+        }
+        let upto = taken + by_writing[taken..].partition_point(|&(at, _)| at <= now);
+        let mut batch: Vec<Event> = by_writing[taken..upto].iter().map(|&(_, e)| e.clone()).collect();
+        taken = upto;
+        first = (first + 1) % THREADS;
+        batch.sort_by_key(|e| (e.tid + THREADS - 1 - first) % THREADS);
+        arrivals.push((now, batch));
+    }
+    // The poller's events, on time, between the program's.
+    for k in 1..=now / TICK_NS {
+        let ts = k * TICK_NS + STEP_NS / 2;
+        arrivals.push((ts, vec![Event::new(ts, Source::ProcPoll, Body::Mark { label: "poll".into() })]));
+    }
+    arrivals.sort_by_key(|(at, _)| *at);
+    let mut seq = Sequencer::new(WINDOW_NS);
+    let mut m = Model::default();
+    let (mut out, mut late) = (Vec::new(), Vec::new());
+    let apply = |m: &mut Model, e: Event| -> Result<(), String> {
+        let what = format!("{e:?}");
+        m.apply(e);
+        check_invariants(m).map_err(|why| format!("lagging, after {what}: {why}"))
+    };
+    for (at, batch) in arrivals {
+        seq.release(at, &mut out);
+        for e in out.drain(..) {
+            apply(&mut m, e)?;
+        }
+        seq.push_batch(batch, at, &mut late);
+        for e in late.drain(..) {
+            apply(&mut m, e)?;
         }
     }
     seq.flush(&mut out);
@@ -729,6 +812,17 @@ proptest! {
         // it must not stay a wrong free.
         prop_assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
     }
+
+    /// Read ring after ring by a reader that falls behind while the poller
+    /// keeps time, it ends where it ends in order.
+    #[test]
+    fn behind_another_collector_the_model_ends_as_in_order(steps in script(), seed in any::<u64>()) {
+        let (history, sim) = simulate(&steps);
+        let in_order = apply_in_order(&history).map_err(TestCaseError::fail)?;
+        let (m, _) = deliver_lagging(&history, &sim.written, seed, 3 * WINDOW_NS).map_err(TestCaseError::fail)?;
+        same(&history, &state(&m), &state(&in_order), "lagging vs in order")?;
+        prop_assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
+    }
 }
 
 /// The deliveries do produce stragglers, so the property above is not
@@ -741,4 +835,36 @@ fn deliveries_produce_stragglers() {
     assert!(history.len() > 100, "{} events", history.len());
     let (_, stragglers) = deliver(&history, 42, 30).unwrap();
     assert!(stragglers > 5, "{stragglers} stragglers");
+}
+
+/// A reader held off its processor for many windows at a time, while the
+/// poller keeps time, delivers batches of thousands of frees in the order
+/// of the rings: more than the model can pair with allocations that come
+/// after them (it keeps the latest 4 096 frees). This is what happened in
+/// a live session with mviewer's agent reader stopped for 200 ms a hundred
+/// times (9 986 wrong frees), and in the emulated arm64 machine. The stragglers
+/// of a batch go out in time order, so the model needs no pairing and ends as
+/// in order.
+#[test]
+fn a_reader_far_behind_still_ends_as_in_order() {
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let steps: Vec<(u8, u8, u16, u16)> = (0..250_000)
+        .map(|_| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng as u8, (rng >> 8) as u8, (rng >> 16) as u16, (rng >> 32) as u16)
+        })
+        .collect();
+    let (history, sim) = simulate(&steps);
+    let frees = history.iter().filter(|e| matches!(e.body, Body::Free { .. })).count();
+    let in_order = apply_in_order(&history).unwrap();
+    let (m, stragglers) = deliver_lagging(&history, &sim.written, 7, 2_000 * WINDOW_NS).unwrap();
+    eprintln!("{} events, {frees} frees, {stragglers} stragglers", history.len());
+    assert!(frees > 3 * 4096, "{frees} frees: too few to need more than the model's pairing");
+    assert!(stragglers * 10 > history.len() as u64 * 9, "{stragglers} stragglers: the reader did not fall far behind");
+    if let Err(e) = same(&history, &state(&m), &state(&in_order), "far behind vs in order") {
+        panic!("{e}");
+    }
+    assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
 }

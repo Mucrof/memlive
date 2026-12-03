@@ -80,9 +80,9 @@ fn run(
         let received = if seq.held() >= MAX_HELD { Err(RecvTimeoutError::Timeout) } else { input.recv_timeout(TICK) };
         let done = match received {
             Ok(Message::Events(events)) => {
-                // Stragglers go out right away, before anything held.
-                let now = monotonic_ns();
-                released.extend(events.into_iter().filter_map(|e| seq.push(e, now)));
+                // Stragglers go out right away, before anything held, in
+                // time order rather than the collector's.
+                seq.push_batch(events, monotonic_ns(), &mut released);
                 false
             }
             Ok(passed @ (Message::Warning(_) | Message::KeyframeWanted(_))) => {
