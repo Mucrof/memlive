@@ -15,9 +15,10 @@
 //! allocate a 64-byte block with malloc and free it at once, ROUNDS times,
 //! all at the same time, to test how mviewer counts the allocation calls it
 //! loses. Each block is freed by the thread that allocated it, before its next
-//! one. Then the program prints `allocs N` (the calls made) and `done`, waits
-//! for a line on its input, and ends without its threads ending first, so that
-//! glibc does not free their caches' blocks on the way out.
+//! one. The threads are started one at a time, and start allocating together.
+//! Then the program prints `allocs N` (the calls made) and `done`, waits for a
+//! line on its input, and ends without its threads ending first, so that glibc
+//! does not free their caches' blocks on the way out.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -191,10 +192,12 @@ fn mmap_storm(threads: usize, seconds: f64) {
 /// See the crate's documentation.
 fn alloc_threads(threads: usize, rounds: u64) {
     let finished = Arc::new(AtomicU64::new(0));
+    let ready = Arc::new(AtomicU64::new(0));
     let start = Arc::new(std::sync::Barrier::new(threads));
-    for _ in 0..threads {
-        let (finished, start) = (finished.clone(), start.clone());
+    for started in 1..=threads as u64 {
+        let (finished, up, start) = (finished.clone(), ready.clone(), start.clone());
         thread::spawn(move || {
+            up.fetch_add(1, Ordering::AcqRel);
             start.wait();
             for _ in 0..rounds {
                 // SAFETY: a block of 64 bytes, freed once, by this thread.
@@ -209,6 +212,16 @@ fn alloc_threads(threads: usize, rounds: u64) {
                 thread::park();
             }
         });
+        // One thread at a time: what starting a thread allocates, and
+        // never frees while the thread lives (its handle, its result's
+        // place, the C library's thread data), is allocated while no other
+        // thread allocates, so that none of it loses its state when the
+        // eBPF programs' table of calls in progress is small: a block never
+        // freed whose allocation was lost would never show as the free of a
+        // block never seen, which the test compares with the calls lost.
+        while ready.load(Ordering::Acquire) < started {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     while finished.load(Ordering::Acquire) < threads as u64 {
         thread::sleep(Duration::from_millis(10));

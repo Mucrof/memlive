@@ -272,6 +272,9 @@ fn launch_traced(
 /// counted. The program is traced from its start and frees every block it
 /// allocates, so each allocation lost shows as a free of a block never seen:
 /// the two counts are equal, live and in a replay of the session's recording.
+/// What the program never frees, which starting each thread allocates, is
+/// allocated before the threads allocate at once (a block never freed whose
+/// allocation was lost would show as no free at all).
 #[test]
 fn allocation_calls_that_lost_their_state_are_counted() {
     use mv_core::{Layer, Loss};
