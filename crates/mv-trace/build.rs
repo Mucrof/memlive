@@ -67,6 +67,13 @@ fn build_agent() {
     let target_dir = out_dir.join("agent-target");
     let mut cmd = Command::new(cargo);
     cmd.args(["build", "--release", "--package", "mv-agent", "--manifest-path"]).arg(manifest.join("../../Cargo.toml"));
+    // Built for another machine, mviewer embeds an agent built for that machine
+    // too.
+    let target = env::var("TARGET").expect("set by cargo");
+    let cross = env::var("HOST").is_ok_and(|host| host != target);
+    if cross {
+        cmd.args(["--target", &target]);
+    }
     clean_env(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", &target_dir);
     cmd.env("CARGO_ENCODED_RUSTFLAGS", "-Cforce-frame-pointers=yes\x1f-Cpanic=abort");
@@ -81,7 +88,10 @@ fn build_agent() {
         }
         return skip("the agent build failed");
     }
-    let built = target_dir.join("release/libmv_agent.so");
+    let built = match cross {
+        true => target_dir.join(&target).join("release/libmv_agent.so"),
+        false => target_dir.join("release/libmv_agent.so"),
+    };
     if let Err(e) = fs::copy(&built, &library) {
         return skip(&format!("copying {}: {e}", built.display()));
     }
@@ -115,6 +125,9 @@ fn build_ebpf() {
     let mut cmd = Command::new("rustup");
     cmd.args(["run", "nightly", "cargo", "build", "--release"]).current_dir(&ebpf);
     clean_env(&mut cmd);
+    // The programs read saved registers, whose layout is the machine's that
+    // mviewer is built for (aya's `bpf_target_arch`).
+    cmd.env("AYA_BPF_TARGET_ARCH", env::var("CARGO_CFG_TARGET_ARCH").expect("set by cargo"));
     cmd.env("CARGO_TARGET_DIR", &target_dir);
     let output = match cmd.output() {
         Ok(o) => o,

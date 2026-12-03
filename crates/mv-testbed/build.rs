@@ -6,11 +6,32 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The C compiler, or the C++ one, for the machine the tests are built for:
+/// the system's own (gcc, g++) for this machine, else Debian's and
+/// Ubuntu's cross compiler for the target (aarch64-linux-gnu-gcc for
+/// aarch64-unknown-linux-gnu). MV_TESTBED_SYSROOT names a root file system of
+/// the target to compile and link against, where the other allocators'
+/// libraries are installed.
+fn compiler(cxx: bool) -> Command {
+    let name = if cxx { "g++" } else { "gcc" };
+    let target = env::var("TARGET").expect("set by cargo");
+    let cross = env::var("HOST").is_ok_and(|host| host != target);
+    let mut cmd = match target.split_once("-unknown-") {
+        Some((arch, os)) if cross => Command::new(format!("{arch}-{os}-{name}")),
+        _ => Command::new(name),
+    };
+    if let Some(root) = env::var_os("MV_TESTBED_SYSROOT") {
+        cmd.arg("--sysroot").arg(root);
+    }
+    cmd
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=cpp");
+    println!("cargo::rerun-if-env-changed=MV_TESTBED_SYSROOT");
     println!("cargo::rustc-check-cfg=cfg(heap_workers)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("heap-workers");
-    let status = Command::new("g++")
+    let status = compiler(true)
         .args(["-O2", "-g", "-std=c++17", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
         .arg("-I../../include")
         .arg("cpp/heap_workers.cpp")
@@ -26,7 +47,7 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(pointers_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pointers");
-    let status = Command::new("gcc")
+    let status = compiler(false)
         .args(["-O0", "-g", "-fno-omit-frame-pointer"])
         .arg("cpp/pointers.c")
         .arg("-o")
@@ -38,7 +59,7 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(heap_errors_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("heap-errors");
-    let status = Command::new("gcc")
+    let status = compiler(false)
         .args(["-O0", "-g", "-fno-omit-frame-pointer"])
         .arg("cpp/heap_errors.c")
         .arg("-o")
@@ -50,7 +71,7 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(threads_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("threads");
-    let status = Command::new("gcc")
+    let status = compiler(false)
         .args(["-O2", "-pthread", "-fno-omit-frame-pointer"])
         .arg("cpp/threads.c")
         .arg("-o")
@@ -63,7 +84,7 @@ fn main() {
     println!("cargo::rerun-if-changed=../../include");
     println!("cargo::rustc-check-cfg=cfg(pools_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pools");
-    let status = Command::new("gcc")
+    let status = compiler(false)
         .args(["-O2", "-fno-omit-frame-pointer", "-I../../include"])
         .arg("cpp/pools.c")
         .arg("-o")
@@ -75,7 +96,7 @@ fn main() {
     }
     println!("cargo::rustc-check-cfg=cfg(forks_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("forks");
-    let status = Command::new("gcc")
+    let status = compiler(false)
         .args(["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
         .arg("cpp/forks.c")
         .arg("-o")
@@ -90,7 +111,7 @@ fn main() {
     for (name, flags) in [("heap_cases", &[][..]), ("heap_cases_static", &["-static"][..])] {
         println!("cargo::rustc-check-cfg=cfg({name})");
         let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(name.replace('_', "-"));
-        let status = Command::new("gcc")
+        let status = compiler(false)
             .args(["-O2", "-pthread"])
             .args(flags)
             .arg("cpp/heap_cases.c")
@@ -115,7 +136,7 @@ fn main() {
     for (name, flags) in allocators {
         println!("cargo::rustc-check-cfg=cfg(heap_workers_{name})");
         let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(format!("heap-workers-{name}"));
-        let status = Command::new("g++")
+        let status = compiler(true)
             .args(["-O2", "-g", "-std=c++17", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
             .arg("-I../../include")
             .arg("cpp/heap_workers.cpp")
@@ -131,7 +152,7 @@ fn main() {
         // A program that catches std::bad_alloc from operator new.
         println!("cargo::rustc-check-cfg=cfg(throwing_{name})");
         let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join(format!("throwing-{name}"));
-        let status = Command::new("g++")
+        let status = compiler(true)
             .args(["-O2", "-g", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"])
             .arg("cpp/throwing.cpp")
             .arg("-o")
