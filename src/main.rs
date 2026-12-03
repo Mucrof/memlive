@@ -363,6 +363,7 @@ fn export(
     range: Option<(Option<f64>, Option<f64>)>,
     output: Option<PathBuf>,
 ) -> Result<()> {
+    use std::io::Write as _;
     let mut player = Player::new(Reader::open(file)?);
     let (first, last) = player.time_range().context("the recording is empty")?;
     let moment = |s: f64| (first + (s.max(0.0) * 1e9) as u64).min(last);
@@ -380,41 +381,62 @@ fn export(
         ExportFormat::Jsonl => "jsonl",
     };
     let out = output.unwrap_or_else(|| file.with_extension(ext));
+    if same_file(file, &out) {
+        bail!("{} is the recording exported: name another file with -o", out.display());
+    }
     // The recording's times count from the machine's boot; pprof wants
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());
     let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
     let no_heap = "this recording has no allocations (traced with eBPF as root, or by `mviewer run`)";
-    let bytes = match (format, window) {
+    // A profile is small and made first; the other formats grow with the
+    // recording or the heap, and are written as they are made, once nothing can
+    // refuse them any more.
+    let profile = match (format, window) {
         (ExportFormat::Pprof, None) => {
             player.seek_time(t)?;
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            mv_format::export::pprof(player.model(), unix_ns(t))?
+            Some(mv_format::export::pprof(player.model(), unix_ns(t))?)
         }
         (ExportFormat::Pprof, Some((from, to))) => {
             let w = mv_format::export::window(&mut player, from, to)?;
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            mv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?
+            Some(mv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?)
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
-            mv_format::export::csv(player.model()).into_bytes()
+            None
         }
-        (ExportFormat::Chrome, _) => mv_format::export::chrome_trace(&mut player, 100_000_000)?.into_bytes(),
-        (ExportFormat::Jsonl, w) => {
-            let (from, to) = w.unwrap_or((first.saturating_sub(1), last));
-            let mut buf = Vec::new();
-            mv_format::export::jsonl(&mut player, from, to, &mut buf)?;
-            buf
-        }
+        _ => None,
     };
     // Replaced if it is a file of the user's; under sudo, written as them.
-    let mut file = mv_format::output::open(&out, mv_format::output::Existing::Replace, invoking_user())?;
-    std::io::Write::write_all(&mut file, &bytes).with_context(|| format!("writing {}", out.display()))?;
+    let owner = invoking_user();
+    let opened = mv_format::output::open(&out, mv_format::output::Existing::Replace, owner)?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, opened);
+    let mut events = None;
+    let written = (|| -> Result<()> {
+        match (format, window) {
+            (ExportFormat::Pprof, _) => writer.write_all(profile.as_deref().unwrap_or_default())?,
+            (ExportFormat::Csv, _) => mv_format::export::csv(player.model(), &mut writer)?,
+            (ExportFormat::Chrome, _) => mv_format::export::chrome_trace(&mut player, 100_000_000, &mut writer)?,
+            (ExportFormat::Jsonl, w) => {
+                let (from, to) = w.unwrap_or((first.saturating_sub(1), last));
+                events = Some(mv_format::export::jsonl(&mut player, from, to, &mut writer)?);
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        // Part of an export would pass for all of it.
+        let _ = mv_format::output::as_owner(owner, || std::fs::remove_file(&out));
+        return Err(e).with_context(|| format!("writing {} (removed)", out.display()));
+    }
+    let bytes = writer.get_ref().metadata().map_or(0, |m| m.len());
     let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
@@ -422,8 +444,21 @@ fn export(
         (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
         _ => format!(" at +{:.1}s", rel(t)),
     };
-    eprintln!("wrote {} ({}){when}", out.display(), mv_core::units::format_size(bytes.len() as u64));
+    let size = mv_core::units::format_size(bytes);
+    match events {
+        Some(n) => eprintln!("wrote {} ({size}, {n} events){when}", out.display()),
+        None => eprintln!("wrote {} ({size}){when}", out.display()),
+    }
     Ok(())
+}
+
+/// Whether `a` and `b` name the same file (both exist, and are one).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 /// How allocations are traced: by eBPF when attaching (needs root), by the

@@ -252,65 +252,199 @@ pub fn pprof(model: &Model, unix_ns: u64) -> Result<Vec<u8>> {
 
 /// One event as a JSON object on one line: `t` (seconds from `first`),
 /// `ts_ns`, `tid`, `src`, `kind` (the event's name, as `Alloc` or `Map`) and
-/// the event's own fields, by the names of mv-core's `Body`.
+/// the event's own fields, by the names of mv-core's `Body` (see
+/// [`JsonLines`]).
 pub fn json_line(e: &Event, first: u64) -> Result<String> {
-    use serde_json::{Map, Value};
-    let mut obj = Map::new();
-    obj.insert("t".into(), Value::from(e.ts_ns.saturating_sub(first) as f64 / 1e9));
-    obj.insert("ts_ns".into(), Value::from(e.ts_ns));
-    obj.insert("tid".into(), Value::from(e.tid));
-    obj.insert("src".into(), serde_json::to_value(e.src)?);
-    // Serde writes an enum as {"Variant": fields}, or "Variant" alone.
-    match serde_json::to_value(&e.body)? {
-        Value::String(kind) => {
-            obj.insert("kind".into(), Value::String(kind));
+    let mut line = Vec::new();
+    JsonLines::default().write(&mut line, e, first)?;
+    line.pop();
+    Ok(String::from_utf8(line)?)
+}
+
+/// Writes events as lines of JSON (see [`json_line`]), each ended by a new
+/// line, without building a `serde_json::Value`: the body is written by serde
+/// into a buffer kept from one event to the next, and its members follow the
+/// event's own. A member of the body named as one of the event's own (`tid` in
+/// `ThreadStart`) takes its place; a body that is a value but not an object is
+/// the line's `value`.
+#[derive(Default)]
+pub struct JsonLines {
+    scratch: Vec<u8>,
+    /// For each kind of body met, which of the event's own members
+    /// ([`OWN`], one bit each) it has itself. Found once per kind: serde
+    /// writes every member of a kind of body, always the same ones.
+    kinds: Vec<(Box<[u8]>, u8)>,
+}
+
+/// The event's own members of a line, which come before the body's.
+const OWN: [&[u8]; 5] = [b"t", b"ts_ns", b"tid", b"src", b"kind"];
+
+impl JsonLines {
+    /// Writes `e` as a line, `t` counted from `first`.
+    pub fn write(&mut self, out: &mut impl Write, e: &Event, first: u64) -> Result<()> {
+        let JsonLines { scratch, kinds } = self;
+        scratch.clear();
+        serde_json::to_writer(&mut *scratch, &e.body)?;
+        // Serde writes an enum as "Variant", or as {"Variant":VALUE}; a
+        // variant's name holds no quote.
+        let (kind, members) = match scratch.first() {
+            Some(b'{') => {
+                let name_end = 2 + scratch[2..].iter().position(|&b| b == b'"').context("a variant's name")?;
+                let value = &scratch[name_end + 2..scratch.len() - 1];
+                let members = match value.first() {
+                    Some(b'{') => Members::Object(&value[1..value.len() - 1]),
+                    _ => Members::Value(value),
+                };
+                (&scratch[1..=name_end], members)
+            }
+            _ => (&scratch[..], Members::Object(&[])),
+        };
+        let shadowed = match kinds.iter().find(|(k, _)| **k == *kind) {
+            Some(&(_, bits)) => bits,
+            None => {
+                let bits = match members {
+                    Members::Object(m) => own_members(m),
+                    Members::Value(_) => 0,
+                };
+                kinds.push((kind.into(), bits));
+                bits
+            }
+        };
+        let mut opened = false;
+        if shadowed & 1 == 0 {
+            json_key(out, &mut opened, OWN[0])?;
+            serde_json::to_writer(&mut *out, &(e.ts_ns.saturating_sub(first) as f64 / 1e9))?;
         }
-        Value::Object(outer) => {
-            for (kind, fields) in outer {
-                obj.insert("kind".into(), Value::String(kind));
-                match fields {
-                    Value::Object(fields) => obj.extend(fields),
-                    other => {
-                        obj.insert("value".into(), other);
-                    }
+        if shadowed & 2 == 0 {
+            json_key(out, &mut opened, OWN[1])?;
+            serde_json::to_writer(&mut *out, &e.ts_ns)?;
+        }
+        if shadowed & 4 == 0 {
+            json_key(out, &mut opened, OWN[2])?;
+            serde_json::to_writer(&mut *out, &e.tid)?;
+        }
+        if shadowed & 8 == 0 {
+            json_key(out, &mut opened, OWN[3])?;
+            serde_json::to_writer(&mut *out, &e.src)?;
+        }
+        if shadowed & 16 == 0 {
+            json_key(out, &mut opened, OWN[4])?;
+            out.write_all(kind)?;
+        }
+        match members {
+            Members::Object([]) => {}
+            Members::Object(m) => {
+                out.write_all(if std::mem::replace(&mut opened, true) { b"," } else { b"{" })?;
+                out.write_all(m)?;
+            }
+            Members::Value(v) => {
+                json_key(out, &mut opened, b"value")?;
+                out.write_all(v)?;
+            }
+        }
+        out.write_all(if opened { b"}\n" } else { b"{}\n" })?;
+        Ok(())
+    }
+}
+
+/// Writes the key of the next member of a line: after the brace that
+/// opens it, or after a comma.
+fn json_key(out: &mut impl Write, opened: &mut bool, key: &[u8]) -> std::io::Result<()> {
+    out.write_all(if std::mem::replace(opened, true) { b",\"" } else { b"{\"" })?;
+    out.write_all(key)?;
+    out.write_all(b"\":")
+}
+
+/// What a body holds besides its kind, as serde_json wrote it.
+#[derive(Clone, Copy)]
+enum Members<'a> {
+    /// The members of an object, without its braces.
+    Object(&'a [u8]),
+    /// Any other value.
+    Value(&'a [u8]),
+}
+
+/// Which of the event's own members ([`OWN`], one bit each) the members of
+/// a JSON object as serde_json writes them (without the braces) have, at
+/// their own level.
+fn own_members(members: &[u8]) -> u8 {
+    let mut bits = 0;
+    let mut i = 0;
+    while i < members.len() {
+        let end = skip_string(members, i);
+        if let Some(key) = members.get(i + 1..end.saturating_sub(1)) {
+            for (bit, own) in OWN.iter().enumerate() {
+                if key == *own {
+                    bits |= 1 << bit;
                 }
             }
         }
-        other => {
-            obj.insert("value".into(), other);
+        i = skip_value(members, end + 1) + 1;
+    }
+    bits
+}
+
+/// Where the string that starts at `i` (a quote) ends: after its closing
+/// quote.
+fn skip_string(s: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < s.len() {
+        match s[j] {
+            b'\\' => j += 2,
+            b'"' => return j + 1,
+            _ => j += 1,
         }
     }
-    Ok(Value::Object(obj).to_string())
+    s.len()
+}
+
+/// Where the value that starts at `i` ends: at the comma after it, or at
+/// the end.
+fn skip_value(s: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < s.len() {
+        match s[i] {
+            b'"' => {
+                i = skip_string(s, i);
+                continue;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    s.len()
 }
 
 /// The events of `(from, to]` as JSON lines, after the call stacks known at
 /// `from` (as `Stack` and `StackNames` lines), so that every stack the
 /// window's allocations name is in the output. Residency scans and other
-/// observations are events too, and come along.
+/// observations are events too, and come along. Each line is written as
+/// it is made, and the window's events are read without being applied to
+/// the model; returns how many events were written.
 pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> Result<u64> {
     let (first, _) = player.time_range().context("the recording is empty")?;
     player.seek_time(from)?;
     let mut n = 0u64;
+    let mut lines = JsonLines::default();
     let mut stacks: Vec<_> = player.model().heap().stacks().iter().map(|(id, st)| (*id, st.clone())).collect();
     stacks.sort_by_key(|(id, _)| *id);
     for (id, st) in stacks {
         let at =
             Event { ts_ns: from, tid: 0, src: mv_core::Source::Launcher, body: Body::Stack { id, frames: st.frames } };
-        writeln!(out, "{}", json_line(&at, first)?)?;
+        lines.write(out, &at, first)?;
         if !st.names.is_empty() {
             let names = Event { body: Body::StackNames { id, names: st.names }, ..at };
-            writeln!(out, "{}", json_line(&names, first)?)?;
+            lines.write(out, &names, first)?;
         }
     }
     let mut failed = None;
-    player.advance_to(to, |_, e| match json_line(e, first).map(|l| writeln!(out, "{l}")) {
-        Ok(Ok(())) => {
+    player.read_ahead(to, |e| match lines.write(out, e, first) {
+        Ok(()) => {
             n += 1;
             false
-        }
-        Ok(Err(err)) => {
-            failed = Some(anyhow::Error::from(err));
-            true
         }
         Err(err) => {
             failed = Some(err);
@@ -329,11 +463,11 @@ fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
 }
 
-/// Mappings and live blocks, one per line.
-pub fn csv(model: &Model) -> String {
-    let mut out = String::from("type,start,end,size,perms,kind,name,tid,site\n");
+/// Mappings and live blocks, one per line, written as they are made.
+pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
+    out.write_all(b"type,start,end,size,perms,kind,name,tid,site\n")?;
     for v in model.vmas() {
-        let _ = writeln!(
+        writeln!(
             out,
             "mapping,{:#x},{:#x},{},{},{},{},,",
             v.start,
@@ -342,14 +476,14 @@ pub fn csv(model: &Model) -> String {
             v.perms,
             v.kind.label(),
             csv_field(v.display_name())
-        );
+        )?;
     }
     let heap = model.heap();
     for (a, al) in heap.allocations() {
         let site = heap.stack(al.stack).and_then(|s| s.site()).unwrap_or("");
-        let _ = writeln!(out, "block,{a:#x},{:#x},{},,,,{},{}", a + al.size, al.size, al.tid, csv_field(site));
+        writeln!(out, "block,{a:#x},{:#x},{},,,,{},{}", a + al.size, al.size, al.tid, csv_field(site))?;
     }
-    out
+    Ok(())
 }
 
 // ----- Chrome trace JSON -----------------------------------------------------------
@@ -371,97 +505,212 @@ fn json_str(s: &str) -> String {
     out
 }
 
+/// Writes the elements of a JSON array, a comma and a new line between two.
+struct Elements<'a, W: Write> {
+    out: &'a mut W,
+    first: bool,
+}
+
+impl<W: Write> Elements<'_, W> {
+    fn push(&mut self, element: std::fmt::Arguments) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.first) {
+            self.out.write_all(b",\n")?;
+        }
+        self.out.write_fmt(element)
+    }
+}
+
 /// The whole recording as a Chrome trace: RSS and live heap counters
 /// (sampled every `step_ns` of recorded time), a track per thread from its
-/// start to its exit, and the marks.
-pub fn chrome_trace(player: &mut Player, step_ns: u64) -> Result<String> {
+/// start to its exit, and the marks. Written as it is made.
+pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> Result<()> {
     let (first, last) = player.time_range().context("the recording is empty")?;
     let us = |t: u64| t.saturating_sub(first) as f64 / 1000.0;
-    let mut events: Vec<String> = Vec::new();
     let pid = 1;
     let mut thread_start: HashMap<u32, (u64, String)> = HashMap::new();
     player.seek_index(0)?;
+    out.write_all(b"{\"traceEvents\":[\n")?;
+    let mut events = Elements { out, first: true };
     let mut t = first;
     loop {
-        let mut seen = Vec::new();
+        let mut failed = None;
         player.advance_to(t, |_, e| {
-            seen.push(e.clone());
-            false
-        })?;
-        for e in seen {
-            match &e.body {
+            let written = match &e.body {
                 Body::ThreadStart { tid, name } => {
                     thread_start.entry(*tid).or_insert((e.ts_ns, name.to_string()));
+                    Ok(())
                 }
                 Body::ThreadRename { tid, name } => {
                     if let Some(s) = thread_start.get_mut(tid) {
                         s.1 = name.to_string();
                     }
+                    Ok(())
                 }
-                Body::ThreadExit { tid } => {
-                    if let Some((start, name)) = thread_start.remove(tid) {
-                        events.push(format!(
-                            r#"{{"name":{},"ph":"X","pid":{pid},"tid":{tid},"ts":{:.3},"dur":{:.3}}}"#,
-                            json_str(&name),
-                            us(start),
-                            us(e.ts_ns) - us(start)
-                        ));
-                    }
-                }
-                Body::Mark { label } => events.push(format!(
+                Body::ThreadExit { tid } => match thread_start.remove(tid) {
+                    Some((start, name)) => events.push(format_args!(
+                        r#"{{"name":{},"ph":"X","pid":{pid},"tid":{tid},"ts":{:.3},"dur":{:.3}}}"#,
+                        json_str(&name),
+                        us(start),
+                        us(e.ts_ns) - us(start)
+                    )),
+                    None => Ok(()),
+                },
+                Body::Mark { label } => events.push(format_args!(
                     r#"{{"name":{},"ph":"i","s":"g","pid":{pid},"tid":0,"ts":{:.3}}}"#,
                     json_str(label),
                     us(e.ts_ns)
                 )),
-                Body::Fork { child, name } => events.push(format!(
+                Body::Fork { child, name } => events.push(format_args!(
                     r#"{{"name":{},"ph":"i","s":"p","pid":{pid},"tid":{},"ts":{:.3}}}"#,
                     json_str(&format!("child process {child} ({name})")),
                     e.tid,
                     us(e.ts_ns)
                 )),
-                _ => {}
+                _ => Ok(()),
+            };
+            match written {
+                Ok(()) => false,
+                Err(err) => {
+                    failed = Some(err);
+                    true
+                }
             }
+        })?;
+        if let Some(e) = failed {
+            return Err(e.into());
         }
         let m = player.model();
         let c = m.counters();
-        events.push(format!(
+        events.push(format_args!(
             r#"{{"name":"memory","ph":"C","pid":{pid},"ts":{:.3},"args":{{"rss":{},"anon":{},"file":{},"swap":{}}}}}"#,
             us(t),
             c.rss,
             c.rss_anon,
             c.rss_file,
             c.swap
-        ));
+        ))?;
         if m.heap().since_ns.is_some() {
             let h = m.heap().total();
-            events.push(format!(
+            events.push(format_args!(
                 r#"{{"name":"heap","ph":"C","pid":{pid},"ts":{:.3},"args":{{"live bytes":{},"live blocks":{}}}}}"#,
                 us(t),
                 h.live_bytes,
                 h.live_count
-            ));
+            ))?;
         }
         if t >= last {
             break;
         }
         t = (t + step_ns).min(last);
     }
-    // Threads still running at the end.
-    for (tid, (start, name)) in thread_start {
-        events.push(format!(
+    // Threads still running at the end, by their start (a map's order
+    // would change from one export to the next).
+    let mut running: Vec<_> = thread_start.into_iter().collect();
+    running.sort_by_key(|(tid, (start, _))| (*start, *tid));
+    for (tid, (start, name)) in running {
+        events.push(format_args!(
             r#"{{"name":{},"ph":"X","pid":{pid},"tid":{tid},"ts":{:.3},"dur":{:.3}}}"#,
             json_str(&name),
             us(start),
             us(last) - us(start)
-        ));
+        ))?;
     }
-    Ok(format!("{{\"traceEvents\":[\n{}\n]}}\n", events.join(",\n")))
+    events.out.write_all(b"\n]}\n")?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use mv_core::{Event, Source};
+
+    /// The line `json_line` made before exports were streamed, through a
+    /// `serde_json::Value` per event: the reference the streamed lines must
+    /// equal.
+    fn value_line(e: &Event, first: u64) -> serde_json::Value {
+        use serde_json::{Map, Value};
+        let mut obj = Map::new();
+        obj.insert("t".into(), Value::from(e.ts_ns.saturating_sub(first) as f64 / 1e9));
+        obj.insert("ts_ns".into(), Value::from(e.ts_ns));
+        obj.insert("tid".into(), Value::from(e.tid));
+        obj.insert("src".into(), serde_json::to_value(e.src).unwrap());
+        match serde_json::to_value(&e.body).unwrap() {
+            Value::String(kind) => {
+                obj.insert("kind".into(), Value::String(kind));
+            }
+            Value::Object(outer) => {
+                for (kind, fields) in outer {
+                    obj.insert("kind".into(), Value::String(kind));
+                    match fields {
+                        Value::Object(fields) => obj.extend(fields),
+                        other => {
+                            obj.insert("value".into(), other);
+                        }
+                    }
+                }
+            }
+            other => {
+                obj.insert("value".into(), other);
+            }
+        }
+        Value::Object(obj)
+    }
+
+    /// Lines written as they are made hold what the lines built as values held,
+    /// for events of every shape: fields, a nested structure, a newtype around
+    /// a structure or a list, a field named as one of the event's own (which
+    /// takes its place), and strings that look like keys.
+    #[test]
+    fn streamed_json_lines_hold_what_values_held() {
+        let vma = mv_core::Vma {
+            start: 0x1000,
+            end: 0x3000,
+            perms: mv_core::Perms::parse("rw-p").unwrap(),
+            offset: 0,
+            dev: (8, 1),
+            inode: 7,
+            kind: mv_core::VmaKind::Heap,
+            name: Some("[heap]".into()),
+        };
+        let bodies = vec![
+            Body::Alloc { addr: 0x10, size: 100, stack: 1 },
+            Body::Free { addr: 0x10, size: None, stack: 2 },
+            Body::Realloc { old: 0x10, new: 0x20, size: 60, begin_ns: 4, stack: 1 },
+            Body::ThreadStart { tid: 77, name: "worker \"one\"".into() },
+            Body::ThreadExit { tid: 77 },
+            Body::Exit(mv_core::ExitInfo { code: Some(3), signal: None }),
+            Body::Mark { label: "a\",\"tid\":5,\"x\":{\"y\":[1,{\"z\":\"\\\"}]}\u{1b}]0;t\u{7}".into() },
+            Body::HeapTraced { from_start: true },
+            Body::Stack { id: 3, frames: vec![0x10, 0x20] },
+            Body::StackNames { id: 3, names: vec!["make_a".into(), "main".into()] },
+            Body::Usage(Vec::new()),
+            Body::Counters(mv_core::Counters { rss: 5, ..Default::default() }),
+            Body::map(vma),
+            Body::Fork { child: 9, name: "child".into() },
+        ];
+        // One writer for all, each kind met twice: the second time, what it
+        // shadows is known already.
+        let mut lines = JsonLines::default();
+        let mut out = Vec::new();
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, body)| {
+                let e = Event { ts_ns: 1_500_000_000 + i as u64, tid: 4242, src: Source::Agent, body };
+                [e.clone(), Event { ts_ns: e.ts_ns + 7, ..e }]
+            })
+            .collect();
+        for e in &events {
+            lines.write(&mut out, e, 1_000_000_000).unwrap();
+        }
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), events.len());
+        for (line, e) in text.lines().zip(&events) {
+            let streamed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(streamed, value_line(e, 1_000_000_000), "{line}");
+            assert_eq!(json_line(e, 1_000_000_000).unwrap(), line);
+        }
+    }
 
     #[test]
     fn varints_and_fields_follow_the_protobuf_encoding() {
@@ -489,7 +738,9 @@ mod tests {
         let mut values = Vec::new();
         packed_field(&mut values, 2, &[2, 150]);
         assert!(p.windows(values.len()).any(|w| w == values), "2 blocks, 150 bytes");
-        let csv = csv(&m);
+        let mut csv_out = Vec::new();
+        csv(&m, &mut csv_out).unwrap();
+        let csv = String::from_utf8(csv_out).unwrap();
         assert!(csv.contains("block,0x10,0x74,100,,,,9,make_thing"), "{csv}");
     }
 }

@@ -447,6 +447,32 @@ impl Player {
         Ok(())
     }
 
+    /// Calls `on_event` with each event after the position, in order, up to
+    /// time `t`, without applying it: the model stays where it is. For
+    /// exports, which need a window's events but not the model after each.
+    /// Stops early if `on_event` returns true.
+    pub fn read_ahead(&mut self, t: u64, mut on_event: impl FnMut(&Event) -> bool) -> Result<Stop> {
+        let mut index = self.position();
+        loop {
+            let i = self.events.partition_point(|&k| self.chunks[k].first_index <= index);
+            let found = i.checked_sub(1).map(|i| self.chunks[self.events[i]]);
+            let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64) else { return Ok(Stop::End) };
+            let events = self.reader.read_events(&meta)?;
+            if events.len() != meta.count as usize {
+                bail!("chunk at {} holds {} events instead of {}", meta.offset, events.len(), meta.count);
+            }
+            for e in &events[(index - meta.first_index) as usize..] {
+                if e.ts_ns > t {
+                    return Ok(Stop::Target);
+                }
+                if on_event(e) {
+                    return Ok(Stop::Callback);
+                }
+            }
+            index = meta.first_index + meta.count as u64;
+        }
+    }
+
     /// Decodes every event chunk once and hands each event to `f`. Used to
     /// build the timeline of a whole recording.
     pub fn for_each_event(&mut self, mut f: impl FnMut(&Event)) -> Result<()> {

@@ -977,3 +977,45 @@ fn the_flight_recorder_saves_the_window_before_a_threshold() {
     assert!(!saved.exists());
     std::fs::remove_file(&rolling).unwrap();
 }
+
+/// The Chrome trace, written as it is made: one JSON object whose events are a
+/// track for each thread from its start to its exit (or to the end), the marks,
+/// the forks, and counters of memory and heap at every step of recorded time.
+#[test]
+fn a_chrome_trace_holds_threads_marks_and_counters() {
+    let at = |ts_ms: u64, tid: u32, body| Event { ts_ns: ts_ms * 1_000_000, tid, src: Source::Ebpf, body };
+    let events = vec![
+        at(1, 1, Body::HeapTraced { from_start: true }),
+        at(1, 1, Body::Counters(Counters { rss: 4096, ..Default::default() })),
+        at(2, 1, Body::ThreadStart { tid: 7, name: "worker".into() }),
+        at(3, 7, Body::Alloc { addr: 0x1000, size: 64, stack: 0 }),
+        at(5, 1, Body::ThreadRename { tid: 7, name: "worker \"two\"".into() }),
+        at(6, 1, Body::Mark { label: "loaded".into() }),
+        at(7, 1, Body::Fork { child: 99, name: "child".into() }),
+        at(8, 1, Body::ThreadExit { tid: 7 }),
+        at(9, 1, Body::ThreadStart { tid: 8, name: "late".into() }),
+        at(250, 1, Body::Counters(Counters { rss: 8192, ..Default::default() })),
+    ];
+    let path = temp_path("chrome");
+    write(&path, &events);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    let mut out = Vec::new();
+    mv_format::export::chrome_trace(&mut player, 100_000_000, &mut out).unwrap();
+    let trace: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let all = trace["traceEvents"].as_array().unwrap();
+    let named = |name: &str| all.iter().filter(|e| e["name"] == name).collect::<Vec<_>>();
+    let worker = named("worker \"two\"");
+    assert_eq!(worker.len(), 1, "one track, under its last name");
+    assert_eq!(
+        (&worker[0]["ph"], worker[0]["ts"].as_f64(), worker[0]["dur"].as_f64()),
+        (&"X".into(), Some(1000.0), Some(6000.0))
+    );
+    assert_eq!(named("late")[0]["dur"].as_f64(), Some(249_000.0 - 8000.0), "running to the end");
+    assert_eq!(named("loaded")[0]["ph"], "i");
+    assert_eq!(named("child process 99 (child)").len(), 1);
+    let memory = named("memory");
+    assert_eq!(memory.len(), 4, "every 100 ms from the start, and the end: {memory:?}");
+    assert_eq!(memory.last().unwrap()["args"]["rss"], 8192);
+    assert_eq!(named("heap").last().unwrap()["args"]["live bytes"], 64);
+    let _ = std::fs::remove_file(&path);
+}
