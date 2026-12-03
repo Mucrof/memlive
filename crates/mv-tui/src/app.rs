@@ -1140,8 +1140,9 @@ impl App {
                 self.announce_errors();
             }
             Message::Warning(w) => {
-                // A mark asked for with `X` that will not come.
-                if w.starts_with(mv_core::contents::NOT_KEPT) {
+                // A mark asked for with `X`, or one serve could not take,
+                // that will not come.
+                if w.starts_with(mv_core::contents::NOT_KEPT) || w.starts_with(mv_core::MARK_NOT_SET) {
                     self.marks_pending = self.marks_pending.saturating_sub(1);
                 }
                 self.set_status(format!("warning: {w}"));

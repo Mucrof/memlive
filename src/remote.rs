@@ -112,9 +112,13 @@ struct Viewer {
     scans: Mutex<Option<mpsc::SyncSender<Scan>>>,
 }
 
-/// A scan a viewer asked for, which makes the reply sent to it.
+/// A scan a viewer asked for: what makes its reply, and what makes the
+/// reply that says why it was not made.
 #[cfg(feature = "collect")]
-type Scan = Box<dyn FnOnce() -> ToViewer + Send>;
+struct Scan {
+    make: Box<dyn FnOnce() -> ToViewer + Send>,
+    not_made: Box<dyn FnOnce(&str) -> ToViewer + Send>,
+}
 
 /// Scans of one viewer that may wait while one is made: a viewer asks for
 /// one at a time, and more are refused at once rather than kept.
@@ -135,31 +139,57 @@ impl Viewer {
     }
 
     /// Makes `scan` in this viewer's scan thread, after the scans asked
-    /// before it; sends `busy` instead when [`SCANS_WAITING`] wait already.
-    /// A scan stops the program and reads all of its memory: a thread per
-    /// request would let a viewer start any number at once.
-    fn scan(self: &Arc<Viewer>, scan: Scan, busy: ToViewer) {
+    /// before it. A scan stops the program and reads all of its memory: a
+    /// thread per request would let a viewer start any number at once.
+    /// Every scan is answered, with its result or with why it was not
+    /// made: [`SCANS_WAITING`] wait already, the scan failed. Only the
+    /// scans of a viewer that went are dropped.
+    fn scan(self: &Arc<Viewer>, scan: Scan) {
         let mut scans = lock(&self.scans);
         if scans.is_none() {
             let (tx, rx) = mpsc::sync_channel::<Scan>(SCANS_WAITING);
             let viewer = self.clone();
             // Ends when the viewer goes, which drops the sender.
             let started = std::thread::Builder::new().name("mv-serve-scan".into()).spawn(move || {
-                for scan in rx {
+                for Scan { make, not_made } in rx {
                     // Not for a viewer that went: a scan stops the program.
-                    if !viewer.gone.load(Ordering::Relaxed) {
-                        viewer.send(&scan());
+                    if viewer.gone.load(Ordering::Relaxed) {
+                        continue;
                     }
+                    // A scan that panics is answered all the same, and
+                    // the scans after it are still made.
+                    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|panic| {
+                        let what = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        not_made(&format!("the scan failed: {what}"))
+                    });
+                    viewer.send(&reply);
                 }
             });
-            if started.is_ok() {
-                *scans = Some(tx);
+            match started {
+                Ok(_) => *scans = Some(tx),
+                Err(e) => {
+                    drop(scans);
+                    self.send(&(scan.not_made)(&format!("serve could not start a thread for scans: {e}")));
+                    return;
+                }
             }
         }
-        let queued = scans.as_ref().is_some_and(|tx| tx.try_send(scan).is_ok());
+        let refused = match scans.as_ref().map(|tx| tx.try_send(scan)) {
+            Some(Err(mpsc::TrySendError::Full(scan))) => Some((scan, SCANS_BUSY)),
+            // Its thread ended: the next scan starts another.
+            Some(Err(mpsc::TrySendError::Disconnected(scan))) => {
+                *scans = None;
+                Some((scan, "serve's thread for scans had ended: ask again"))
+            }
+            _ => None,
+        };
         drop(scans);
-        if !queued {
-            self.send(&busy);
+        if let Some((scan, why)) = refused {
+            self.send(&(scan.not_made)(why));
         }
     }
 }
@@ -291,10 +321,15 @@ impl Process {
         Some(s.forks.swap_remove(i).1)
     }
 
-    /// Answers a request of a viewer.
+    /// Answers a request of a viewer: every request that waits for an
+    /// answer gets one, its result or why it was not made.
     fn handle(&self, viewer: &Arc<Viewer>, request: Request) {
         let handles = lock(&self.handles);
-        let Some(h) = handles.as_ref() else { return };
+        let Some(h) = handles.as_ref() else {
+            drop(handles);
+            refuse(viewer, self.pid, request, "serve no longer collects from this process");
+            return;
+        };
         match request {
             Request::Focus { start, end } => h.focus.set(start, end),
             Request::Heat { writes, accesses } => {
@@ -302,19 +337,38 @@ impl Process {
                 h.focus.set_access_heat(accesses);
             }
             Request::Sharing(on) => h.focus.set_sharing(on),
+            // The walk, or why it failed, comes in the stream; one asked for
+            // while another waits to start is made by that one.
             Request::Walk => {
-                if let Some(w) = &h.walker {
-                    let _ = w.try_send(());
+                let why = match h.walker.as_ref().map(|w| w.try_send(())) {
+                    Some(Ok(()) | Err(mpsc::TrySendError::Full(()))) => None,
+                    Some(Err(mpsc::TrySendError::Disconnected(()))) => Some("the heap walker has stopped"),
+                    None => Some("this collector cannot stop the program"),
+                };
+                if let Some(why) = why {
+                    refuse(viewer, self.pid, Request::Walk, why);
                 }
             }
-            Request::Mark(e) => match mark_from_viewer(e) {
-                Ok(mark) => {
-                    let _ = h.marks.try_send(Message::Events(vec![mark]));
+            // The mark comes back in the stream, or why it was not set. It
+            // is never waited for: the stream may have no room while the
+            // collectors catch up, and the interface refuses a mark then
+            // too.
+            Request::Mark(e) => {
+                let why = match mark_from_viewer(e) {
+                    Ok(mark) => match h.marks.try_send(Message::Events(vec![mark])) {
+                        Ok(()) => None,
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            Some("serve is busy catching up with the program: set it again in a moment".to_string())
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => Some("the process's stream has ended".into()),
+                    },
+                    Err(why) => Some(why),
+                };
+                if let Some(why) = why {
+                    viewer
+                        .send(&ToViewer::Warning { pid: self.pid, text: format!("{}: {why}", mv_core::MARK_NOT_SET) });
                 }
-                Err(why) => {
-                    viewer.send(&ToViewer::Warning { pid: self.pid, text: why });
-                }
-            },
+            }
             Request::Capture(req) => {
                 let refused = match &h.capturer {
                     Some(k) => k.try_send(req.clone()).err().map(|_| "still copying the one asked for before"),
@@ -322,7 +376,15 @@ impl Process {
                 };
                 if let Some(why) = refused {
                     let note = format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, req.label);
-                    let _ = h.marks.try_send(Message::Warning(note));
+                    // In the stream, to be recorded with it; to the viewer
+                    // alone if the stream has no room.
+                    if let Err(
+                        mpsc::TrySendError::Full(Message::Warning(note))
+                        | mpsc::TrySendError::Disconnected(Message::Warning(note)),
+                    ) = h.marks.try_send(Message::Warning(note))
+                    {
+                        viewer.send(&ToViewer::Warning { pid: self.pid, text: note });
+                    }
                 }
             }
             Request::Read { id, addr, len } => {
@@ -336,26 +398,30 @@ impl Process {
             // Scans take a while: in the viewer's scan thread, so that focus
             // and reads go on meanwhile.
             Request::WhoPoints { id, start, end, limit } => {
-                let pointers = h.pointers.clone();
-                let scan = move || {
-                    let hits = match &pointers {
-                        Some(p) => p.who_points(start, end, limit as usize),
-                        None => Err("this collector cannot stop the program".into()),
-                    };
-                    ToViewer::Reply { id, reply: Reply::Pointers(hits) }
-                };
-                viewer.scan(Box::new(scan), ToViewer::Reply { id, reply: Reply::Pointers(Err(SCANS_BUSY.into())) });
+                let (pid, pointers) = (self.pid, h.pointers.clone());
+                viewer.scan(Scan {
+                    make: Box::new(move || {
+                        let hits = scanned(pid, || match &pointers {
+                            Some(p) => p.who_points(start, end, limit as usize),
+                            None => Err("this collector cannot stop the program".into()),
+                        });
+                        ToViewer::Reply { id, reply: Reply::Pointers(hits) }
+                    }),
+                    not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) }),
+                });
             }
             Request::Reach { id, blocks } => {
-                let pointers = h.pointers.clone();
-                let scan = move || {
-                    let reach = match &pointers {
-                        Some(p) => p.reachability(&blocks),
-                        None => Err("this collector cannot stop the program".into()),
-                    };
-                    ToViewer::Reply { id, reply: Reply::Reach(reach) }
-                };
-                viewer.scan(Box::new(scan), ToViewer::Reply { id, reply: Reply::Reach(Err(SCANS_BUSY.into())) });
+                let (pid, pointers) = (self.pid, h.pointers.clone());
+                viewer.scan(Scan {
+                    make: Box::new(move || {
+                        let reach = scanned(pid, || match &pointers {
+                            Some(p) => p.reachability(&blocks),
+                            None => Err("this collector cannot stop the program".into()),
+                        });
+                        ToViewer::Reply { id, reply: Reply::Reach(reach) }
+                    }),
+                    not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) }),
+                });
             }
         }
     }
@@ -386,6 +452,42 @@ impl Process {
 /// Why a scan was refused (see [`Viewer::scan`]).
 #[cfg(feature = "collect")]
 const SCANS_BUSY: &str = "still making the scans asked for before: ask again once they are done";
+
+/// Why a scan of a program that ended fails.
+#[cfg(feature = "collect")]
+const ENDED: &str = "the program has ended";
+
+/// The result of `scan` of `pid`, which is not made once the program has
+/// ended (gone, or a zombie not reaped yet); one that fails as it ends
+/// says so, rather than how stopping a process that is gone failed.
+#[cfg(feature = "collect")]
+fn scanned<T>(pid: u32, scan: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if !target::is_alive(pid) {
+        return Err(ENDED.into());
+    }
+    scan().map_err(|why| if target::is_alive(pid) { why } else { ENDED.into() })
+}
+
+/// Answers `request` of `viewer` about `pid` with why it is not made: a
+/// reply with the error to a request that waits for one, a warning to one
+/// whose answer would come in the stream. Settings of what is shown need
+/// none.
+#[cfg(feature = "collect")]
+fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
+    let frame = match request {
+        Request::Read { id, .. } => ToViewer::Reply { id, reply: Reply::Memory(Err(why.into())) },
+        Request::WhoPoints { id, .. } => ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) },
+        Request::Reach { id, .. } => ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) },
+        Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mv_core::MARK_NOT_SET) },
+        // As the walker says when a walk fails.
+        Request::Walk => ToViewer::Warning { pid, text: format!("the heap could not be walked: {why}") },
+        Request::Capture(req) => {
+            ToViewer::Warning { pid, text: format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, req.label) }
+        }
+        Request::Focus { .. } | Request::Heat { .. } | Request::Sharing(_) => return,
+    };
+    viewer.send(&frame);
+}
 
 /// The longest label a viewer's mark may have: the interface's are "mark N".
 #[cfg(feature = "collect")]
@@ -531,11 +633,10 @@ impl Server {
 
     fn handle(self: &Arc<Server>, viewer: &Arc<Viewer>, request: ToServer) {
         match request {
-            ToServer::For { pid, request } => {
-                if let Some(p) = self.find(pid) {
-                    p.handle(viewer, request);
-                }
-            }
+            ToServer::For { pid, request } => match self.find(pid) {
+                Some(p) => p.handle(viewer, request),
+                None => refuse(viewer, pid, request, "serve does not serve this process (any more)"),
+            },
             ToServer::Follow { child, parent } => self.follow(viewer, child, parent),
             ToServer::Decline(child) => {
                 if self.find(child).is_none() && !lock(&self.pending).contains_key(&child) {
@@ -847,7 +948,9 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
 struct Client {
     writer: Mutex<UnixStream>,
     next: AtomicU64,
-    waiting: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+    /// The callers waiting for a reply, by request; `None` once the
+    /// connection closed, when no reply can come any more.
+    waiting: Mutex<Option<HashMap<u64, mpsc::Sender<Reply>>>>,
 }
 
 impl Client {
@@ -859,28 +962,44 @@ impl Client {
         self.send(&ToServer::For { pid, request })
     }
 
-    /// Sends the request `make(id)` about `pid` and waits for its reply.
+    /// Sends the request `make(id)` about `pid` and waits for its reply,
+    /// at most `timeout`, and no longer than the connection lasts.
     fn call(&self, pid: u32, make: impl FnOnce(u64) -> Request, timeout: Duration) -> Result<Reply, String> {
+        const GONE: &str = "the collector is gone";
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        lock(&self.waiting).insert(id, tx);
+        match lock(&self.waiting).as_mut() {
+            Some(waiting) => waiting.insert(id, tx),
+            None => return Err(GONE.into()),
+        };
         let forget = || {
-            lock(&self.waiting).remove(&id);
+            if let Some(waiting) = lock(&self.waiting).as_mut() {
+                waiting.remove(&id);
+            }
         };
         if !self.ask(pid, make(id)) {
             forget();
-            return Err("the collector is gone".into());
+            return Err(GONE.into());
         }
-        rx.recv_timeout(timeout).map_err(|_| {
+        rx.recv_timeout(timeout).map_err(|e| {
             forget();
-            "the collector did not answer in time".to_string()
+            match e {
+                mpsc::RecvTimeoutError::Timeout => "the collector did not answer in time".to_string(),
+                mpsc::RecvTimeoutError::Disconnected => GONE.to_string(),
+            }
         })
     }
 
     fn deliver(&self, id: u64, reply: Reply) {
-        if let Some(tx) = lock(&self.waiting).remove(&id) {
+        if let Some(tx) = lock(&self.waiting).as_mut().and_then(|waiting| waiting.remove(&id)) {
             let _ = tx.send(reply);
         }
+    }
+
+    /// The connection closed: every caller waiting for a reply is told at
+    /// once, and later ones without asking.
+    fn closed(&self) {
+        lock(&self.waiting).take();
     }
 }
 
@@ -1155,7 +1274,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let client = Arc::new(Client {
         writer: Mutex::new(stream.try_clone()?),
         next: AtomicU64::new(1),
-        waiting: Mutex::new(HashMap::new()),
+        waiting: Mutex::new(Some(HashMap::new())),
     });
     // What arrives: each process's stream for its session, the children
     // asked for, and replies for their callers.
@@ -1191,7 +1310,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
             }
             // The collector closed the connection (or this viewer is
             // quitting, and nobody reads this any more): what is shown is
-            // all there will be, which a live view would not otherwise say.
+            // all there will be, which a live view would not otherwise say,
+            // and no reply will come.
+            client.closed();
             for tx in lock(&routes).values() {
                 let _ = tx.try_send(Message::Warning("mviewer serve went away: nothing more will come".into()));
             }
@@ -1280,36 +1401,76 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// How long a test waits for serve, to listen or to send a frame: a
+    /// test that fails then fails, rather than waiting for ever.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// The next frame from serve.
+    fn frame(reader: &mut UnixStream) -> ToViewer {
+        wire::read_frame::<ToViewer>(reader).expect("a frame from serve in time")
+    }
+
     /// Reads frames until `f` finds what it looks for.
     fn wait_for<T>(reader: &mut UnixStream, mut f: impl FnMut(ToViewer) -> Option<T>) -> T {
         loop {
-            if let Some(t) = f(wire::read_frame::<ToViewer>(reader).unwrap()) {
+            if let Some(t) = f(frame(reader)) {
                 return t;
             }
         }
     }
 
+    /// A viewer's connection, whose reads give up after [`PATIENCE`].
     fn connect(socket: &Path) -> UnixStream {
-        (0..100)
-            .find_map(|_| {
-                std::thread::sleep(Duration::from_millis(20));
-                UnixStream::connect(socket).ok()
-            })
-            .expect("the server listens")
+        let deadline = std::time::Instant::now() + PATIENCE;
+        let stream = loop {
+            std::thread::sleep(Duration::from_millis(20));
+            if let Ok(stream) = UnixStream::connect(socket) {
+                break stream;
+            }
+            assert!(std::time::Instant::now() < deadline, "the server listens");
+        };
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream
     }
 
     /// The greeting and the processes served, as a viewer reads them.
     fn greeting(reader: &mut UnixStream) -> (Hello, Vec<wire::Process>) {
-        let ToViewer::Hello(hello) = wire::read_frame::<ToViewer>(reader).unwrap() else {
+        let ToViewer::Hello(hello) = frame(reader) else {
             panic!("no greeting first");
         };
         let processes = (0..hello.processes)
-            .map(|_| match wire::read_frame::<ToViewer>(reader).unwrap() {
+            .map(|_| match frame(reader) {
                 ToViewer::Process(p) => p,
                 other => panic!("not a process: {other:?}"),
             })
             .collect();
         (hello, processes)
+    }
+
+    /// Held by the tests that ask for scans: one counts the threads named
+    /// for scans in this process, which another such test would add to.
+    static SCANS: Mutex<()> = Mutex::new(());
+
+    /// A program a test starts, which outlives the test: killed and reaped
+    /// when dropped, also when the test fails.
+    struct Program(std::process::Child);
+
+    impl Program {
+        /// `sleep`, for longer than any test takes.
+        fn sleep() -> Program {
+            Program(std::process::Command::new("sleep").arg("1000").spawn().expect("starting sleep"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// The top of the stack, once the first snapshot of the mappings came.
@@ -1339,8 +1500,8 @@ mod tests {
     /// kept, and the first going away does not end serve while it stays.
     #[test]
     fn viewers_are_served_the_stream_and_their_requests() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep");
-        let pid = child.id();
+        let program = Program::sleep();
+        let pid = program.pid();
         let socket = std::env::temp_dir().join(format!("mviewer-test-{}.sock", std::process::id()));
         let args = ["mviewer", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (pid, path, poll, _, _, stay) = serve_args(&args);
@@ -1376,7 +1537,7 @@ mod tests {
         });
         assert!(refused.contains("mark 1") && refused.contains("cannot stop"), "{refused}");
         // A second viewer starts from what serve kept: the mappings.
-        let second = UnixStream::connect(&socket).unwrap();
+        let second = connect(&socket);
         let mut second_reader = second.try_clone().unwrap();
         let (_, processes) = greeting(&mut second_reader);
         let model = wire::decode_model(&processes[0].model).unwrap();
@@ -1393,8 +1554,6 @@ mod tests {
         assert!(matches!(reply, (1, Reply::Memory(Ok(ref bytes))) if bytes.len() == 16), "{reply:?}");
         drop((second, second_reader));
         server.join().unwrap().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     /// `serve -- PROGRAM`: the program starts once a viewer connects, traced
@@ -1403,10 +1562,10 @@ mod tests {
     #[test]
     fn a_program_serve_starts_waits_for_the_viewer_and_ends_with_it() {
         let socket = std::env::temp_dir().join(format!("mviewer-test-{}-started.sock", std::process::id()));
-        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "30"];
+        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
         let (pid, path, poll, launch, command, stay) = serve_args(&args);
         assert!(pid.is_none());
-        assert_eq!(command, ["sleep", "30"]);
+        assert_eq!(command, ["sleep", "1000"]);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
@@ -1418,7 +1577,7 @@ mod tests {
         // Traced from its start, and its stack is there to copy.
         let (mut from_start, mut stack) = (false, None);
         while !from_start || stack.is_none() {
-            if let ToViewer::Events { events, .. } = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+            if let ToViewer::Events { events, .. } = frame(&mut reader) {
                 for e in &events {
                     match &e.body {
                         Body::HeapTraced { from_start: true } => from_start = true,
@@ -1453,10 +1612,13 @@ mod tests {
     #[test]
     fn serve_follows_a_forked_child_from_its_fork_for_the_viewer() {
         let socket = std::env::temp_dir().join(format!("mviewer-test-{}-forks.sock", std::process::id()));
-        // Python forks a child, which allocates and sleeps. (A child that
-        // executes a program, as one a shell starts, is not a copy.)
-        let script = "import os, time\nx = bytearray(300000)\npid = os.fork()\nif pid == 0:\n    y = [bytearray(5000) \
-                      for _ in range(100)]\n    time.sleep(3)\n    os._exit(0)\nos.waitpid(pid, 0)";
+        // Python forks a child, which allocates and sleeps, for longer
+        // than the test takes: it ends with its parent, which serve stops
+        // at the end. (A child that executes a program, as one a shell
+        // starts, is not a copy.)
+        let script = "import ctypes, os, time\nlibc = ctypes.CDLL(None)\nx = bytearray(300000)\npid = os.fork()\nif \
+                      pid == 0:\n    libc.prctl(1, 9)\n    y = [bytearray(5000) for _ in range(100)]\n    \
+                      time.sleep(1000)\n    os._exit(0)\nos.waitpid(pid, 0)";
         let args = ["mviewer", "serve", "-f", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", script];
         let (_, path, poll, launch, command, stay) = serve_args(&args);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
@@ -1488,7 +1650,7 @@ mod tests {
         // The child's own allocations, in its own stream.
         let mut bytes = 0;
         while bytes < 100 * 5000 {
-            if let ToViewer::Events { pid, events } = wire::read_frame::<ToViewer>(&mut reader).unwrap()
+            if let ToViewer::Events { pid, events } = frame(&mut reader)
                 && pid == child
             {
                 for e in &events {
@@ -1506,14 +1668,14 @@ mod tests {
 
     /// Serve against a child of the test, at a socket in a directory of its
     /// own that any user may enter: the server's thread and the socket.
-    fn serve_sleep(what: &str) -> (std::process::Child, u32, PathBuf, std::thread::JoinHandle<Result<()>>) {
+    fn serve_sleep(what: &str) -> (Program, u32, PathBuf, std::thread::JoinHandle<Result<()>>) {
         use std::os::unix::fs::PermissionsExt;
-        let child = std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep");
+        let child = Program::sleep();
         let dir = std::env::temp_dir().join(format!("mviewer-test-{}-{what}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let socket = dir.join("serve.sock");
-        let pid = child.id().to_string();
+        let pid = child.pid().to_string();
         let args = ["mviewer", "serve", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (pid, path, poll, _, _, stay) = serve_args(&args);
         let pid = pid.expect("a pid");
@@ -1531,7 +1693,7 @@ mod tests {
     #[test]
     fn only_the_user_and_root_may_view() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (mut child, pid, socket, server) = serve_sleep("peers");
+        let (_program, pid, socket, server) = serve_sleep("peers");
         let stream = connect(&socket);
         let m = std::fs::symlink_metadata(&socket).unwrap();
         // SAFETY: geteuid has no preconditions.
@@ -1565,8 +1727,6 @@ mod tests {
         assert!(matches!(reply, (3, Reply::Memory(Ok(ref bytes))) if bytes.len() == 32), "{reply:?}");
         drop((stream, reader));
         server.join().unwrap().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 
@@ -1577,7 +1737,8 @@ mod tests {
     /// requests are all answered, by one thread.
     #[test]
     fn a_viewer_sends_only_marks_and_its_scans_take_one_thread() {
-        let (mut child, pid, socket, server) = serve_sleep("requests");
+        let _alone = lock(&SCANS);
+        let (_program, pid, socket, server) = serve_sleep("requests");
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
         greeting(&mut reader);
@@ -1591,15 +1752,25 @@ mod tests {
         };
         assert!(ask(Request::Mark(forged)));
         let asked = monotonic_ns();
-        assert!(ask(Request::Mark(mv_core::Event::new(
-            1,
-            mv_core::Source::Agent,
-            Body::Mark { label: "mark 1".into() }
-        ))));
-        let (mut refused, mut marked) = (None, None);
+        let mark =
+            || Request::Mark(mv_core::Event::new(1, mv_core::Source::Agent, Body::Mark { label: "mark 1".into() }));
+        assert!(ask(mark()));
+        // Serve answers a mark it cannot take while the collectors catch up
+        // (their channel is full): the test asks again, as the user would.
+        let (mut refused, mut marked, mut busy) = (None, None, 0);
         while refused.is_none() || marked.is_none() {
-            match wire::read_frame::<ToViewer>(&mut reader).unwrap() {
-                ToViewer::Warning { text, .. } if text.contains("not one") => refused = Some(text),
+            match frame(&mut reader) {
+                ToViewer::Warning { text, .. } if text.contains("not one") => {
+                    assert!(text.starts_with(mv_core::MARK_NOT_SET), "{text}");
+                    refused = Some(text);
+                }
+                ToViewer::Warning { text, .. } if text.starts_with(mv_core::MARK_NOT_SET) => {
+                    assert!(text.contains("busy"), "{text}");
+                    busy += 1;
+                    assert!(busy < 1000, "serve stays too busy for a mark");
+                    std::thread::sleep(Duration::from_millis(10));
+                    assert!(ask(mark()));
+                }
                 ToViewer::Events { events, .. } => {
                     for e in events {
                         match &e.body {
@@ -1611,6 +1782,9 @@ mod tests {
                 }
                 _ => {}
             }
+        }
+        if busy > 0 {
+            eprintln!("serve was busy: the mark was asked for {} times", busy + 1);
         }
         let marked = marked.unwrap();
         assert!(marked.ts_ns >= asked && marked.src == mv_core::Source::Launcher, "stamped by serve: {marked:?}");
@@ -1628,23 +1802,140 @@ mod tests {
                 })
                 .collect()
         };
+        // Not one of a test that ran before and is still ending.
+        let earlier: std::collections::BTreeSet<u32> = scan_threads().into_iter().collect();
         let mut seen = std::collections::BTreeSet::new();
+        let mut look = || seen.extend(scan_threads().into_iter().filter(|t| !earlier.contains(t)));
         for id in 0..100 {
             assert!(ask(Request::Reach { id, blocks: vec![(0x1000, 16)] }));
-            seen.extend(scan_threads());
+            look();
         }
         let mut answered = std::collections::BTreeSet::new();
         while answered.len() < 100 {
-            if let ToViewer::Reply { id, reply: Reply::Reach(_) } = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+            if let ToViewer::Reply { id, reply: Reply::Reach(_) } = frame(&mut reader) {
                 answered.insert(id);
             }
-            seen.extend(scan_threads());
+            look();
         }
         assert_eq!(seen.len(), 1, "one thread made the scans: {seen:?}");
         drop((stream, reader, writer));
         server.join().unwrap().unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    /// Every request a viewer makes is answered: scans that wait when the
+    /// program ends get an answer each, and so do requests made once it has
+    /// ended, or about a process serve does not serve. Serve reaps the program
+    /// it started, and says how it ended.
+    #[test]
+    fn requests_are_answered_when_the_program_ends() {
+        let _alone = lock(&SCANS);
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-ends.sock", std::process::id()));
+        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
+        let (_, path, poll, launch, command, stay) = serve_args(&args);
+        let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+        let stream = connect(&socket);
+        let mut reader = stream.try_clone().unwrap();
+        let (_, processes) = greeting(&mut reader);
+        let pid = processes[0].pid;
+        assert!(processes[0].pointers, "serve may stop a program it started");
+        let writer = Mutex::new(stream.try_clone().unwrap());
+        let ask = |pid, request| wire::write_frame(&mut *lock(&writer), &ToServer::For { pid, request }).is_ok();
+        let reach = |id| Request::Reach { id, blocks: vec![(0x1000, 16)] };
+        // The scans wait while the test holds the lock that stopping a
+        // program takes, and the program is killed meanwhile: one waits
+        // for the lock in the scan thread, up to SCANS_WAITING behind it,
+        // and the rest are refused at once.
+        let scans = SCANS_WAITING as u64 + 2;
+        {
+            let _stopping = mv_proc::stop::wait_lock();
+            for id in 0..scans {
+                assert!(ask(pid, reach(id)));
+            }
+            // SAFETY: plain signal delivery to the program serve started.
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
+        }
+        // Each is answered, and none could stop the program.
+        let (mut answered, mut exit) = (std::collections::BTreeMap::new(), None);
+        while answered.len() < scans as usize || exit.is_none() {
+            match frame(&mut reader) {
+                ToViewer::Reply { id, reply: Reply::Reach(r) } => {
+                    assert!(r.is_err(), "{id}: {r:?}");
+                    assert!(answered.insert(id, r).is_none(), "{id} answered twice");
+                }
+                ToViewer::Events { events, .. } => {
+                    exit = exit.or(events.iter().find_map(|e| match e.body {
+                        Body::Exit(info) => Some(info),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        assert!(answered.keys().copied().eq(0..scans), "{answered:?}");
+        // Serve reaped the program it started, and says how it ended.
+        assert_eq!(exit.unwrap().signal, Some(libc::SIGKILL), "{exit:?}");
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program was reaped");
+        // Requests once it has ended: a scan, a read, and requests about a
+        // process serve does not serve.
+        assert!(ask(pid, reach(100)));
+        assert!(ask(pid, Request::Read { id: 101, addr: 0x1000, len: 16 }));
+        assert!(ask(u32::MAX, reach(102)));
+        assert!(ask(
+            u32::MAX,
+            Request::Mark(mv_core::Event::new(0, mv_core::Source::Agent, Body::Mark { label: "m".into() }))
+        ));
+        let mut replies = std::collections::BTreeMap::new();
+        let mut refused = None;
+        while replies.len() < 3 || refused.is_none() {
+            match frame(&mut reader) {
+                ToViewer::Reply { id, reply } => {
+                    replies.insert(id, reply);
+                }
+                ToViewer::Warning { pid: u32::MAX, text } => refused = Some(text),
+                _ => {}
+            }
+        }
+        assert_eq!(replies[&100], Reply::Reach(Err(ENDED.into())));
+        assert!(matches!(replies[&101], Reply::Memory(Err(_))), "{:?}", replies[&101]);
+        assert!(matches!(&replies[&102], Reply::Reach(Err(e)) if e.contains("does not serve")), "{:?}", replies[&102]);
+        assert!(refused.as_ref().is_some_and(|t| t.starts_with(mv_core::MARK_NOT_SET)), "{refused:?}");
+        drop((stream, reader, writer));
+        server.join().unwrap().unwrap();
+    }
+
+    /// The viewer's side never waits for a reply that cannot come: a
+    /// caller returns once the connection closes, well before its time
+    /// limit, and a later one at once.
+    #[test]
+    fn a_call_ends_when_the_connection_closes() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let client = Arc::new(Client {
+            writer: Mutex::new(ours.try_clone().unwrap()),
+            next: AtomicU64::new(1),
+            waiting: Mutex::new(Some(HashMap::new())),
+        });
+        // The viewer's reader, as in `view`: it reads until the connection
+        // closes.
+        let reader = {
+            let (client, mut ours) = (client.clone(), ours);
+            std::thread::spawn(move || {
+                while wire::read_frame::<ToViewer>(&mut ours).is_ok() {}
+                client.closed();
+            })
+        };
+        // A collector that reads the request and goes away without an
+        // answer.
+        let collector = std::thread::spawn(move || {
+            let mut theirs = theirs;
+            wire::read_frame::<ToServer>(&mut theirs).unwrap()
+        });
+        let read = |id| Request::Read { id, addr: 0x1000, len: 16 };
+        let asked = std::time::Instant::now();
+        assert_eq!(client.call(7, read, PATIENCE), Err("the collector is gone".to_string()));
+        assert!(asked.elapsed() < PATIENCE / 2, "waited {:?}", asked.elapsed());
+        assert!(matches!(collector.join().unwrap(), ToServer::For { pid: 7, request: Request::Read { .. } }));
+        reader.join().unwrap();
+        assert_eq!(client.call(7, read, PATIENCE), Err("the collector is gone".to_string()));
     }
 }
