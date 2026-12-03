@@ -1,15 +1,18 @@
 //! Calls made by a thread of a running program, for loading the preload
-//! agent into it. x86-64 only.
+//! agent into it, on x86-64 and aarch64.
 //!
 //! One thread is stopped with ptrace (`PTRACE_SEIZE`, then
 //! `PTRACE_INTERRUPT`); the others go on, so that locks they hold are
 //! released as they run. Its registers are saved, then set for a call of a
-//! function whose return address is 0: when the function returns, the
-//! thread faults there, the SIGSEGV stops it, and the result is read from
-//! its registers. The saved registers are put back when it is let go. A
-//! thread stopped inside a system call has `orig_rax` set to -1 for the
-//! call, so that the kernel restarts nothing in it; with its own registers
-//! back, its system call restarts as it would have.
+//! function whose return address is 0 (pushed on x86-64, in the link
+//! register x30 on aarch64): when the function returns, the thread faults
+//! there, the SIGSEGV stops it, and the result is read from its registers.
+//! The saved registers are put back when it is let go. A thread stopped
+//! inside a system call has, on x86-64, `orig_rax` set to -1 for the call,
+//! so that the kernel restarts nothing in it; on aarch64 the kernel has
+//! already rewound it to the system call's instruction, with its first
+//! argument back in x0, before the stop. With its own registers back, its
+//! system call restarts as it would have.
 //!
 //! The thread must be at a safe point. `dlopen` allocates and takes the
 //! dynamic loader's lock: a thread stopped inside malloc, or holding that
@@ -35,7 +38,7 @@ pub enum Arg<'a> {
 pub struct Thread {
     pid: u32,
     tid: u32,
-    saved: libc::user_regs_struct,
+    saved: regs::Regs,
     /// A signal that came for the thread while it was stopped or calling,
     /// delivered when it is let go.
     signal: i32,
@@ -64,12 +67,9 @@ impl Thread {
                 bail!("cannot stop thread {tid}: {e}");
             }
         }
-        let mut thread = Thread { pid, tid, saved: unsafe { std::mem::zeroed() }, signal: 0, _lock: lock };
+        let mut thread = Thread { pid, tid, saved: regs::zero(), signal: 0, _lock: lock };
         thread.wait_stop(Duration::from_secs(2))?;
-        // SAFETY: the thread is stopped under our ptrace; a valid out-parameter.
-        if unsafe { libc::ptrace(libc::PTRACE_GETREGS, t, 0, &mut thread.saved as *mut libc::user_regs_struct) } != 0 {
-            bail!("cannot read the registers of thread {tid}");
-        }
+        thread.saved = regs::get(tid).with_context(|| format!("reading the registers of thread {tid}"))?;
         Ok(thread)
     }
 
@@ -142,11 +142,14 @@ impl Thread {
     /// stack. False when the chain cannot be followed.
     pub fn at_safe_point(&self, avoid: &[(u64, u64)]) -> bool {
         let inside = |a: u64| avoid.iter().any(|&(s, e)| (s..e).contains(&a));
-        if inside(self.saved.rip) {
+        let r = &self.saved;
+        // On aarch64 a function that has not saved its link register yet
+        // returns to the address it holds.
+        if inside(regs::pc(r)) || regs::lr(r).is_some_and(|a| inside(regs::strip(a))) {
             return false;
         }
-        let sp = self.saved.rsp;
-        let mut fp = self.saved.rbp;
+        let sp = regs::sp(r);
+        let mut fp = regs::fp(r);
         for _ in 0..256 {
             // The chain ends at a zero frame pointer (the program's start,
             // or a thread's), as the C library sets it up.
@@ -159,6 +162,7 @@ impl Thread {
                 return false;
             }
             let Some([next, ret]) = self.read_words(fp) else { return false };
+            let ret = regs::strip(ret);
             if ret != 0 && inside(ret) {
                 return false;
             }
@@ -203,8 +207,8 @@ impl Thread {
     }
 
     /// Calls the function at `func` with up to six arguments in the
-    /// thread, and returns what it returned (rax). The thread's own
-    /// registers are put back after.
+    /// thread, and returns what it returned. The thread's own registers are
+    /// put back after.
     pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<u64> {
         if args.len() > 6 {
             bail!("at most six arguments");
@@ -213,7 +217,7 @@ impl Thread {
         let mut r = self.saved;
         // Bytes go below the red zone, the call's stack below them, aligned
         // to 16 bytes at the call, with 0 as the return address.
-        let mut sp = (self.saved.rsp - BELOW_STACK) & !15;
+        let mut sp = (regs::sp(&self.saved) - BELOW_STACK) & !15;
         let mut values = [0u64; 6];
         for (v, a) in values.iter_mut().zip(args) {
             *v = match a {
@@ -225,13 +229,12 @@ impl Thread {
                 }
             };
         }
-        sp -= 8;
-        self.write(sp, &0u64.to_ne_bytes())?;
-        (r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9) = (values[0], values[1], values[2], values[3], values[4], values[5]);
-        (r.rsp, r.rip, r.rax, r.orig_rax) = (sp, func, 0, u64::MAX);
-        // SAFETY: the thread is stopped under our ptrace; the registers are
-        // a copy of its own with the call's changes.
-        if unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid, 0, &r as *const libc::user_regs_struct) } != 0 {
+        if regs::PUSHES_RETURN {
+            sp -= 8;
+            self.write(sp, &0u64.to_ne_bytes())?;
+        }
+        regs::set_call(&mut r, func, values, sp);
+        if !regs::set(self.tid, &r) {
             bail!("cannot set the registers of thread {}", self.tid);
         }
         // SAFETY: as above.
@@ -241,16 +244,13 @@ impl Thread {
                 Ok(stop) => stop,
                 Err(e) => return Err(e).context("the call into the program did not return"),
             };
-            // SAFETY: plain data, filled by the request below.
-            let mut now: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-            // SAFETY: as above.
-            unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0, &mut now as *mut libc::user_regs_struct) };
-            if sig == libc::SIGSEGV && now.rip == 0 {
-                break now.rax;
+            let now = regs::get(self.tid).context("reading the registers after the call")?;
+            if sig == libc::SIGSEGV && regs::pc(&now) == 0 {
+                break regs::result(&now);
             }
             if sig == libc::SIGSEGV {
                 self.restore();
-                bail!("the call into the program faulted at {:#x}", now.rip);
+                bail!("the call into the program faulted at {:#x}", regs::pc(&now));
             }
             // Another signal: kept for later, the call goes on.
             if !interrupt && sig != 0 {
@@ -264,10 +264,146 @@ impl Thread {
     }
 
     fn restore(&self) {
-        // SAFETY: the thread is stopped under our ptrace; its own registers.
+        regs::set(self.tid, &self.saved);
+    }
+}
+
+/// The registers, as each machine has them.
+#[cfg(target_arch = "x86_64")]
+mod regs {
+    pub type Regs = libc::user_regs_struct;
+
+    /// Whether a call's return address goes on the stack.
+    pub const PUSHES_RETURN: bool = true;
+
+    pub fn zero() -> Regs {
+        // SAFETY: plain integers, for which zero is valid.
+        unsafe { std::mem::zeroed() }
+    }
+
+    pub fn get(tid: u32) -> Option<Regs> {
+        // SAFETY: plain data, filled by the request below.
+        let mut r: Regs = unsafe { std::mem::zeroed() };
+        // SAFETY: the thread is stopped under our ptrace; a valid out-parameter.
+        let ok = unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid as libc::pid_t, 0, &mut r as *mut Regs) } == 0;
+        ok.then_some(r)
+    }
+
+    pub fn set(tid: u32, r: &Regs) -> bool {
+        // SAFETY: the thread is stopped under our ptrace; a full set of
+        // registers.
+        unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid as libc::pid_t, 0, r as *const Regs) == 0 }
+    }
+
+    pub fn pc(r: &Regs) -> u64 {
+        r.rip
+    }
+
+    pub fn sp(r: &Regs) -> u64 {
+        r.rsp
+    }
+
+    pub fn fp(r: &Regs) -> u64 {
+        r.rbp
+    }
+
+    pub fn lr(_: &Regs) -> Option<u64> {
+        None
+    }
+
+    pub fn strip(a: u64) -> u64 {
+        a
+    }
+
+    pub fn result(r: &Regs) -> u64 {
+        r.rax
+    }
+
+    /// `r` set for a call of `func` with `args`, the stack at `sp`, which
+    /// holds the return address; not in a system call any more.
+    pub fn set_call(r: &mut Regs, func: u64, args: [u64; 6], sp: u64) {
+        (r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9) = (args[0], args[1], args[2], args[3], args[4], args[5]);
+        (r.rsp, r.rip, r.rax, r.orig_rax) = (sp, func, 0, u64::MAX);
+    }
+}
+
+/// The registers, as each machine has them: on aarch64 the kernel's
+/// `user_pt_regs` (x0 to x30, sp, pc, pstate) through `PTRACE_GETREGSET`.
+#[cfg(target_arch = "aarch64")]
+mod regs {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct Regs {
+        pub x: [u64; 31],
+        pub sp: u64,
+        pub pc: u64,
+        pub pstate: u64,
+    }
+
+    /// Whether a call's return address goes on the stack: in x30 here.
+    pub const PUSHES_RETURN: bool = false;
+
+    pub fn zero() -> Regs {
+        Regs::default()
+    }
+
+    pub fn get(tid: u32) -> Option<Regs> {
+        let mut r = Regs::default();
+        let mut iov = libc::iovec { iov_base: (&mut r as *mut Regs).cast(), iov_len: size_of::<Regs>() };
+        // SAFETY: the thread is stopped under our ptrace; the vector names
+        // a buffer of its length.
+        let ok = unsafe {
+            libc::ptrace(libc::PTRACE_GETREGSET, tid as libc::pid_t, libc::NT_PRSTATUS, &mut iov as *mut libc::iovec)
+        } == 0;
+        ok.then_some(r)
+    }
+
+    pub fn set(tid: u32, r: &Regs) -> bool {
+        let mut iov = libc::iovec { iov_base: (r as *const Regs).cast_mut().cast(), iov_len: size_of::<Regs>() };
+        // SAFETY: as above.
         unsafe {
-            libc::ptrace(libc::PTRACE_SETREGS, self.tid as libc::pid_t, 0, &self.saved as *const libc::user_regs_struct)
+            libc::ptrace(libc::PTRACE_SETREGSET, tid as libc::pid_t, libc::NT_PRSTATUS, &mut iov as *mut libc::iovec)
+                == 0
+        }
+    }
+
+    pub fn pc(r: &Regs) -> u64 {
+        r.pc
+    }
+
+    pub fn sp(r: &Regs) -> u64 {
+        r.sp
+    }
+
+    pub fn fp(r: &Regs) -> u64 {
+        r.x[29]
+    }
+
+    pub fn lr(r: &Regs) -> Option<u64> {
+        Some(r.x[30])
+    }
+
+    /// A return address without the signature pointer authentication puts
+    /// in its top bits (as `mv_trace::cfi::strip_signature`).
+    pub fn strip(a: u64) -> u64 {
+        let stripped: u64;
+        // SAFETY: moves a value through x30, which is declared clobbered.
+        unsafe {
+            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) a, s = out(reg) stripped,
+                out("x30") _, options(nomem, nostack, preserves_flags))
         };
+        stripped
+    }
+
+    pub fn result(r: &Regs) -> u64 {
+        r.x[0]
+    }
+
+    /// `r` set for a call of `func` with `args`, the stack at `sp`, and 0 in
+    /// the link register as its return address.
+    pub fn set_call(r: &mut Regs, func: u64, args: [u64; 6], sp: u64) {
+        r.x[..6].copy_from_slice(&args);
+        (r.x[30], r.sp, r.pc) = (0, sp, func);
     }
 }
 
