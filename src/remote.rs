@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,7 +107,19 @@ struct Viewer {
     writer: Mutex<UnixStream>,
     /// Its connection closed: nothing more is sent to it.
     gone: AtomicBool,
+    /// Where its pointer scans wait for the one thread that makes them,
+    /// one after the other (started at its first scan).
+    scans: Mutex<Option<mpsc::SyncSender<Scan>>>,
 }
+
+/// A scan a viewer asked for, which makes the reply sent to it.
+#[cfg(feature = "collect")]
+type Scan = Box<dyn FnOnce() -> ToViewer + Send>;
+
+/// Scans of one viewer that may wait while one is made: a viewer asks for
+/// one at a time, and more are refused at once rather than kept.
+#[cfg(feature = "collect")]
+const SCANS_WAITING: usize = 4;
 
 #[cfg(feature = "collect")]
 impl Viewer {
@@ -120,6 +132,35 @@ impl Viewer {
             self.gone.store(true, Ordering::Relaxed);
         }
         sent
+    }
+
+    /// Makes `scan` in this viewer's scan thread, after the scans asked
+    /// before it; sends `busy` instead when [`SCANS_WAITING`] wait already.
+    /// A scan stops the program and reads all of its memory: a thread per
+    /// request would let a viewer start any number at once.
+    fn scan(self: &Arc<Viewer>, scan: Scan, busy: ToViewer) {
+        let mut scans = lock(&self.scans);
+        if scans.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Scan>(SCANS_WAITING);
+            let viewer = self.clone();
+            // Ends when the viewer goes, which drops the sender.
+            let started = std::thread::Builder::new().name("mv-serve-scan".into()).spawn(move || {
+                for scan in rx {
+                    // Not for a viewer that went: a scan stops the program.
+                    if !viewer.gone.load(Ordering::Relaxed) {
+                        viewer.send(&scan());
+                    }
+                }
+            });
+            if started.is_ok() {
+                *scans = Some(tx);
+            }
+        }
+        let queued = scans.as_ref().is_some_and(|tx| tx.try_send(scan).is_ok());
+        drop(scans);
+        if !queued {
+            self.send(&busy);
+        }
     }
 }
 
@@ -266,9 +307,14 @@ impl Process {
                     let _ = w.try_send(());
                 }
             }
-            Request::Mark(e) => {
-                let _ = h.marks.try_send(Message::Events(vec![e]));
-            }
+            Request::Mark(e) => match mark_from_viewer(e) {
+                Ok(mark) => {
+                    let _ = h.marks.try_send(Message::Events(vec![mark]));
+                }
+                Err(why) => {
+                    viewer.send(&ToViewer::Warning { pid: self.pid, text: why });
+                }
+            },
             Request::Capture(req) => {
                 let refused = match &h.capturer {
                     Some(k) => k.try_send(req.clone()).err().map(|_| "still copying the one asked for before"),
@@ -287,27 +333,29 @@ impl Process {
                 });
                 viewer.send(&ToViewer::Reply { id, reply: Reply::Memory(read) });
             }
-            // Scans take a while: in threads of their own, so that focus
+            // Scans take a while: in the viewer's scan thread, so that focus
             // and reads go on meanwhile.
             Request::WhoPoints { id, start, end, limit } => {
-                let (viewer, pointers) = (viewer.clone(), h.pointers.clone());
-                std::thread::spawn(move || {
+                let pointers = h.pointers.clone();
+                let scan = move || {
                     let hits = match &pointers {
                         Some(p) => p.who_points(start, end, limit as usize),
                         None => Err("this collector cannot stop the program".into()),
                     };
-                    viewer.send(&ToViewer::Reply { id, reply: Reply::Pointers(hits) });
-                });
+                    ToViewer::Reply { id, reply: Reply::Pointers(hits) }
+                };
+                viewer.scan(Box::new(scan), ToViewer::Reply { id, reply: Reply::Pointers(Err(SCANS_BUSY.into())) });
             }
             Request::Reach { id, blocks } => {
-                let (viewer, pointers) = (viewer.clone(), h.pointers.clone());
-                std::thread::spawn(move || {
+                let pointers = h.pointers.clone();
+                let scan = move || {
                     let reach = match &pointers {
                         Some(p) => p.reachability(&blocks),
                         None => Err("this collector cannot stop the program".into()),
                     };
-                    viewer.send(&ToViewer::Reply { id, reply: Reply::Reach(reach) });
-                });
+                    ToViewer::Reply { id, reply: Reply::Reach(reach) }
+                };
+                viewer.scan(Box::new(scan), ToViewer::Reply { id, reply: Reply::Reach(Err(SCANS_BUSY.into())) });
             }
         }
     }
@@ -332,6 +380,30 @@ impl Process {
         if let Some(f) = lock(&self.forwarder).take() {
             let _ = f.join();
         }
+    }
+}
+
+/// Why a scan was refused (see [`Viewer::scan`]).
+#[cfg(feature = "collect")]
+const SCANS_BUSY: &str = "still making the scans asked for before: ask again once they are done";
+
+/// The longest label a viewer's mark may have: the interface's are "mark N".
+#[cfg(feature = "collect")]
+const MARK_LABEL_MAX: usize = 256;
+
+/// The mark a viewer asked for, as serve puts it into the stream, or why
+/// it is refused. Only a mark: any other event would enter the stream, and
+/// its recordings, as if collected from the program. Stamped by serve's
+/// clock when it arrives, from the interface (`Source::Launcher`), as the
+/// interface stamps its marks without serve.
+#[cfg(feature = "collect")]
+fn mark_from_viewer(e: mv_core::Event) -> Result<mv_core::Event, String> {
+    match e.body {
+        Body::Mark { label } if label.len() <= MARK_LABEL_MAX => {
+            Ok(mv_core::Event::new(monotonic_ns(), mv_core::Source::Launcher, Body::Mark { label }))
+        }
+        Body::Mark { label } => Err(format!("serve refused a mark of {} bytes: at most {MARK_LABEL_MAX}", label.len())),
+        _ => Err("serve refused an event sent as a mark that was not one".into()),
     }
 }
 
@@ -419,7 +491,11 @@ impl Server {
 
     /// Greets a viewer that connected and adds it to every stream.
     fn welcome(self: &Arc<Server>, stream: UnixStream) -> Result<()> {
-        let viewer = Arc::new(Viewer { writer: Mutex::new(stream.try_clone()?), gone: AtomicBool::new(false) });
+        let viewer = Arc::new(Viewer {
+            writer: Mutex::new(stream.try_clone()?),
+            gone: AtomicBool::new(false),
+            scans: Mutex::new(None),
+        });
         let processes = lock(&self.processes).clone();
         let hello = Hello {
             version: wire::VERSION,
@@ -441,6 +517,8 @@ impl Server {
                 server.handle(&viewer, request);
             }
             viewer.gone.store(true, Ordering::Relaxed);
+            // Its scan thread ends once the scan it makes, if any, is done.
+            drop(lock(&viewer.scans).take());
             lock(&server.viewers).retain(|v| !Arc::ptr_eq(v, &viewer));
             // Children only this viewer showed and that ended can go.
             let ended: Vec<u32> = lock(&server.processes).iter().map(|p| p.pid).collect();
@@ -558,6 +636,63 @@ impl Server {
     }
 }
 
+/// Listens at `path`, for the user mviewer works for: under sudo the socket
+/// is made with that user's file-system identity, so that it is theirs and
+/// made only where they may write, and with a umask that leaves it readable and
+/// writable by its owner alone from the start, with no `chmod` after `bind`,
+/// which a link put at the path meanwhile would redirect. A socket left by an
+/// earlier `serve` is replaced; nothing else is.
+#[cfg(feature = "collect")]
+fn listen(path: &Path) -> std::io::Result<UnixListener> {
+    mv_format::output::as_owner(invoking_user(), || {
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            if !m.file_type().is_socket() {
+                return Err(std::io::Error::other(format!("{} exists and is not a socket", path.display())));
+            }
+            std::fs::remove_file(path)?;
+        }
+        // SAFETY: umask only swaps the process's mask, put back at once.
+        // Files other threads make meanwhile are private too.
+        let mask = unsafe { libc::umask(0o177) };
+        let bound = UnixListener::bind(path);
+        // SAFETY: as above.
+        unsafe { libc::umask(mask) };
+        bound
+    })
+}
+
+/// Whether the peer of `stream` may view: the user mviewer works for (who
+/// ran sudo, or who runs serve) and root, by the user ID the kernel gives
+/// for the process that connected (`SO_PEERCRED`). The socket is theirs
+/// alone already; this holds even if its mode were changed.
+#[cfg(feature = "collect")]
+fn admitted(stream: &UnixStream) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: ucred is plain data, which getsockopt fills.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: our own socket, an out-parameter of the size given.
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(format!("refused a viewer: who it is is unknown ({})", std::io::Error::last_os_error()));
+    }
+    // SAFETY: geteuid has no preconditions.
+    let user = invoking_user().map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
+    if cred.uid == user || cred.uid == 0 {
+        Ok(())
+    } else {
+        Err(format!("refused a viewer run by user {} (pid {}): only user {user} and root may view", cred.uid, cred.pid))
+    }
+}
+
 /// `mviewer serve`: collects for the viewers that connect to `socket`, from
 /// the first one until the last goes away (with `stay`, until Ctrl-C). A
 /// program to start is held before it executes until the first viewer
@@ -576,20 +711,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     };
     let started = launch.is_some();
     let path = socket.unwrap_or_else(|| default_socket(pid));
-    // A socket left by an earlier `serve` is replaced; nothing else is.
-    if let Ok(m) = std::fs::symlink_metadata(&path) {
-        if !m.file_type().is_socket() {
-            bail!("{} exists and is not a socket", path.display());
-        }
-        std::fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-    // Only the user mviewer works for (and root) may connect: the socket is
-    // theirs, and readable and writable by them alone.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    if let Some((uid, gid)) = invoking_user() {
-        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
-    }
+    let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
     if started {
         eprintln!(
             "mviewer serves {}: it starts once a viewer connects, and keeps this terminal. From another one:\n  \
@@ -600,7 +722,13 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     } else {
         eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
     }
-    let (first, _) = listener.accept().context("waiting for a viewer")?;
+    let first = loop {
+        let (stream, _) = listener.accept().context("waiting for a viewer")?;
+        match admitted(&stream) {
+            Ok(()) => break stream,
+            Err(why) => eprintln!("{why}"),
+        }
+    };
 
     if started {
         PROGRAM_RUNS.store(true, Ordering::Relaxed);
@@ -644,7 +772,9 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        if let Err(e) = server.welcome(stream) {
+                        if let Err(why) = admitted(&stream) {
+                            eprintln!("{why}");
+                        } else if let Err(e) = server.welcome(stream) {
                             eprintln!("{e:#}");
                         }
                     }
@@ -673,7 +803,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     }
     accepting.store(false, Ordering::Relaxed);
     let _ = acceptor.join();
-    let _ = std::fs::remove_file(&path);
+    let _ = mv_format::output::as_owner(invoking_user(), || std::fs::remove_file(&path));
     for v in lock(&server.viewers).drain(..) {
         v.gone.store(true, Ordering::Relaxed);
         let _ = lock(&v.writer).shutdown(std::net::Shutdown::Both);
@@ -992,7 +1122,9 @@ impl mv_tui::Follow for RemoteFollow<'_> {
 pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
     let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
     let mut reader = stream.try_clone()?;
-    let hello = match wire::read_frame::<ToViewer>(&mut reader).context("reading the collector's greeting")? {
+    let greeting = wire::read_frame::<ToViewer>(&mut reader)
+        .context("reading the collector's greeting (serve admits only the user who started it, and root)")?;
+    let hello = match greeting {
         ToViewer::Hello(h) => h,
         _ => bail!("the collector did not greet first"),
     };
@@ -1367,5 +1499,149 @@ mod tests {
         }
         drop((stream, reader));
         server.join().unwrap().unwrap();
+    }
+
+    /// Serve against a child of the test, at a socket in a directory of its
+    /// own that any user may enter: the server's thread and the socket.
+    fn serve_sleep(what: &str) -> (std::process::Child, u32, PathBuf, std::thread::JoinHandle<Result<()>>) {
+        use std::os::unix::fs::PermissionsExt;
+        let child = std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep");
+        let dir = std::env::temp_dir().join(format!("mviewer-test-{}-{what}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.join("serve.sock");
+        let pid = child.id().to_string();
+        let args = ["mviewer", "serve", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let (pid, path, poll, _, _, stay) = serve_args(&args);
+        let pid = pid.expect("a pid");
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+        (child, pid, socket, server)
+    }
+
+    /// The socket is its owner's alone from the start (made with a umask,
+    /// mode 0600), and a process of another user that connects all the
+    /// same, once the mode was opened to all, is refused by the credentials
+    /// the kernel gives for it, before any greeting, while the user's
+    /// viewer is served on. The other user is `nobody`, through sudo when it
+    /// needs no password.
+    #[test]
+    fn only_the_user_and_root_may_view() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (mut child, pid, socket, server) = serve_sleep("peers");
+        let stream = connect(&socket);
+        let m = std::fs::symlink_metadata(&socket).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        assert_eq!((m.mode() & 0o777, m.uid()), (0o600, unsafe { libc::geteuid() }));
+        let mut reader = stream.try_clone().unwrap();
+        greeting(&mut reader);
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let as_nobody = |args: &[&str]| {
+            std::process::Command::new("sudo").args(["-n", "-u", "nobody"]).args(args).current_dir("/").output()
+        };
+        if as_nobody(&["true"]).is_ok_and(|out| out.status.success()) {
+            let script = format!(
+                "import socket\ns = socket.socket(socket.AF_UNIX)\ns.connect({:?})\nprint('read', len(s.recv(65536)))",
+                socket.to_str().unwrap()
+            );
+            let out = as_nobody(&["python3", "-I", "-c", &script]).unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(said.trim(), "read 0", "nobody is refused before the greeting");
+        } else {
+            eprintln!("skipped the other user: sudo asks for a password");
+        }
+        // The user's viewer is served on.
+        let stack = stack_of(&mut reader);
+        let read = ToServer::For { pid, request: Request::Read { id: 3, addr: stack, len: 32 } };
+        assert!(wire::write_frame(&mut stream.try_clone().unwrap(), &read).is_ok());
+        let reply = wait_for(&mut reader, |frame| match frame {
+            ToViewer::Reply { id, reply } => Some((id, reply)),
+            _ => None,
+        });
+        assert!(matches!(reply, (3, Reply::Memory(Ok(ref bytes))) if bytes.len() == 32), "{reply:?}");
+        drop((stream, reader));
+        server.join().unwrap().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    /// A viewer's marks are marks only: an allocation sent as one is
+    /// refused with a warning and never enters the stream, and a mark is
+    /// stamped by serve when it arrives. A viewer's pointer scans are made
+    /// one after the other in one thread of its own: a hundred `Reach`
+    /// requests are all answered, by one thread.
+    #[test]
+    fn a_viewer_sends_only_marks_and_its_scans_take_one_thread() {
+        let (mut child, pid, socket, server) = serve_sleep("requests");
+        let stream = connect(&socket);
+        let mut reader = stream.try_clone().unwrap();
+        greeting(&mut reader);
+        let writer = Mutex::new(stream.try_clone().unwrap());
+        let ask = |request| wire::write_frame(&mut *lock(&writer), &ToServer::For { pid, request }).is_ok();
+        let forged = mv_core::Event {
+            ts_ns: 1,
+            tid: 4242,
+            src: mv_core::Source::Agent,
+            body: Body::Alloc { addr: 0xdead_0000, size: 77, stack: 0 },
+        };
+        assert!(ask(Request::Mark(forged)));
+        let asked = monotonic_ns();
+        assert!(ask(Request::Mark(mv_core::Event::new(
+            1,
+            mv_core::Source::Agent,
+            Body::Mark { label: "mark 1".into() }
+        ))));
+        let (mut refused, mut marked) = (None, None);
+        while refused.is_none() || marked.is_none() {
+            match wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                ToViewer::Warning { text, .. } if text.contains("not one") => refused = Some(text),
+                ToViewer::Events { events, .. } => {
+                    for e in events {
+                        match &e.body {
+                            Body::Alloc { addr: 0xdead_0000, .. } => panic!("the forged allocation entered the stream"),
+                            Body::Mark { label } if &**label == "mark 1" => marked = Some(e),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let marked = marked.unwrap();
+        assert!(marked.ts_ns >= asked && marked.src == mv_core::Source::Launcher, "stamped by serve: {marked:?}");
+        // The threads named for scans, by thread ID.
+        let scan_threads = || -> Vec<u32> {
+            let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+            tasks
+                .filter_map(|t| {
+                    let t = t.ok()?;
+                    let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
+                    if comm.trim() != "mv-serve-scan" {
+                        return None;
+                    }
+                    t.file_name().to_str()?.parse().ok()
+                })
+                .collect()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for id in 0..100 {
+            assert!(ask(Request::Reach { id, blocks: vec![(0x1000, 16)] }));
+            seen.extend(scan_threads());
+        }
+        let mut answered = std::collections::BTreeSet::new();
+        while answered.len() < 100 {
+            if let ToViewer::Reply { id, reply: Reply::Reach(_) } = wire::read_frame::<ToViewer>(&mut reader).unwrap() {
+                answered.insert(id);
+            }
+            seen.extend(scan_threads());
+        }
+        assert_eq!(seen.len(), 1, "one thread made the scans: {seen:?}");
+        drop((stream, reader, writer));
+        server.join().unwrap().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
     }
 }
