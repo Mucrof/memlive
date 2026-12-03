@@ -29,11 +29,11 @@ use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
-    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, FLAG_WINDOW,
-    HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED,
-    RecordHeader, RingHeader, VERSION, WINDOW_PAYLOAD, ring_offset, total_bytes,
+    ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
+    Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader,
+    RingHeader, VERSION, ring_offset, total_bytes,
 };
-use mv_ebpf_common::{Record, WINDOW_WORDS, kind};
+use mv_ebpf_common::{Record, kind};
 
 use crate::symbols::Symbols;
 use crate::translate::{Translator, glibc_usable_size};
@@ -68,11 +68,6 @@ pub struct AgentConfig {
     pub unwind: bool,
     /// Record the call stack of every free too (see [`FLAG_FREE_STACKS`]).
     pub free_stacks: bool,
-    /// Send a window of the stack with each stack, from which the reader
-    /// unwinds the frames of a C++ library without frame pointers (see
-    /// [`FLAG_WINDOW`]). No option asks for it any more: the walk with the call
-    /// frame information goes through those frames.
-    pub windows: bool,
 }
 
 impl Default for AgentConfig {
@@ -88,7 +83,6 @@ impl Default for AgentConfig {
             unwind: true,
             // They cost 7 to 12% of the agent.
             free_stacks: true,
-            windows: false,
         }
     }
 }
@@ -213,8 +207,7 @@ impl Agent {
             h.fallback_bytes = cfg.fallback_bytes;
             h.flags = if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 }
                 | if cfg.unwind { FLAG_UNWIND } else { 0 }
-                | if cfg.free_stacks { FLAG_FREE_STACKS } else { 0 }
-                | if cfg.windows { FLAG_WINDOW } else { 0 };
+                | if cfg.free_stacks { FLAG_FREE_STACKS } else { 0 };
             h.max_frames = cfg.max_frames.min(MAX_FRAMES as u32);
             h.sample_every = cfg.sample_every.max(1);
         }
@@ -690,9 +683,6 @@ struct Proc {
     started: Option<u64>,
     /// A child's own symbolizer; the target's belongs to the reader.
     symbols: Option<Symbols>,
-    /// The call frame information of its files, for the windows of the
-    /// stack the agent sends (FLAG_WINDOW), made on the first.
-    unwinder: Option<crate::cfi::Unwinder>,
 }
 
 impl Proc {
@@ -706,7 +696,6 @@ impl Proc {
             images: 0,
             started,
             symbols,
-            unwinder: None,
         }
     }
 }
@@ -950,7 +939,7 @@ impl Reader {
         if let Some(p) = self.procs.get_mut(&r.pid.load(Ordering::Relaxed)) {
             p.retired.add_ring(r);
         }
-        for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail, &r.image_read] {
+        for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail] {
             c.store(0, Ordering::Relaxed);
         }
         r.tid.store(0, Ordering::Relaxed);
@@ -965,7 +954,7 @@ impl Reader {
         let r = shared.ring(i);
         let head = r.head.load(Ordering::Acquire);
         let mut records = 0;
-        let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8 + WINDOW_PAYLOAD];
+        let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
         while self.round < quota {
             let tail = r.tail.load(Ordering::Relaxed);
             if tail >= head {
@@ -979,7 +968,7 @@ impl Reader {
             // Annotations and names carry text after their frames.
             let text = h.payload as usize;
             let body = frames * 8 + text.next_multiple_of(8);
-            if len != RECORD_HEADER_BYTES + body || body > MAX_FRAMES * 8 + WINDOW_PAYLOAD || tail + len as u64 > head {
+            if len != RECORD_HEADER_BYTES + body || body > MAX_FRAMES * 8 || tail + len as u64 > head {
                 // Cannot happen with a well-behaved program; if it scribbled
                 // over the ring, skip what is there rather than misread it.
                 r.lost.fetch_add(1, Ordering::Relaxed);
@@ -995,22 +984,11 @@ impl Reader {
                 let at = RECORD_HEADER_BYTES + k * 8;
                 *f = u64::from_ne_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
             }
+            // After the frames: text for annotations and names.
             let at = RECORD_HEADER_BYTES + frames * 8;
-            // After the frames: a window of the stack for allocations and
-            // frees (FLAG_WINDOW), text for annotations and names.
-            let windowed = matches!(h.kind as u32, kind::ALLOC | kind::FREE) && text == WINDOW_PAYLOAD;
-            let mut window = [0u64; 1 + WINDOW_WORDS];
-            if windowed {
-                for (k, w) in window.iter_mut().enumerate() {
-                    *w = u64::from_ne_bytes(raw[at + k * 8..at + k * 8 + 8].try_into().expect("8 bytes"));
-                }
-            }
-            let text = if text == 0 || windowed {
-                String::new()
-            } else {
-                String::from_utf8_lossy(&raw[at..at + text]).into_owned()
-            };
-            self.translate(i, &h, &stack[..frames], windowed.then_some(&window), &text);
+            let text =
+                if text == 0 { String::new() } else { String::from_utf8_lossy(&raw[at..at + text]).into_owned() };
+            self.translate(i, &h, &stack[..frames], &text);
             self.round += 1;
             records += 1;
         }
@@ -1047,16 +1025,8 @@ impl Reader {
         self.procs.contains_key(&pid)
     }
 
-    /// Turns one record into events. `window` is the frame pointer register
-    /// and the stack the agent sent after the frames, if it did.
-    fn translate(
-        &mut self,
-        ring: u32,
-        h: &RecordHeader,
-        frames: &[u64],
-        window: Option<&[u64; 1 + WINDOW_WORDS]>,
-        text: &str,
-    ) {
+    /// Turns one record into events.
+    fn translate(&mut self, ring: u32, h: &RecordHeader, frames: &[u64], text: &str) {
         let pid = h.pid;
         match h.kind as u32 {
             kind::FORK => return self.forked(h, text),
@@ -1073,12 +1043,6 @@ impl Reader {
             }
         }
         let Some(p) = self.procs.get_mut(&pid) else { return };
-        // The frames of a C++ library without frame pointers, unwound
-        // from the window, the frame-pointer walk kept above them where it
-        // still holds, as for eBPF's windows.
-        let unwound = window
-            .and_then(|w| p.unwinder.get_or_insert_with(|| crate::cfi::Unwinder::new(pid)).walk(frames, &w[1..], w[0]));
-        let frames = unwound.as_deref().unwrap_or(frames);
         let batch = &mut p.held;
         match h.kind as u32 {
             kind::ALLOC => p.translator.translate_alloc_parts(
@@ -1168,9 +1132,7 @@ impl Reader {
         let symbols = Symbols::spawn(child, tx.clone(), self.clock, Source::Agent);
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()));
         let started = process_state(child).map(|(t, _)| t);
-        let mut p = Proc::new(tx, translator, Some(symbols), started);
-        p.unwinder = self.unwinder_for(child);
-        self.procs.insert(child, p);
+        self.procs.insert(child, Proc::new(tx, translator, Some(symbols), started));
     }
 
     /// A process started a program with the agent loaded: the target's
@@ -1180,25 +1142,15 @@ impl Reader {
     /// followed as a new process.
     fn image(&mut self, ring: u32, h: &RecordHeader, name: &str) {
         let (pid, parent) = (h.args[0] as u32, h.args[1] as u32);
-        let unwinder = self.unwinder_for(pid);
-        if unwinder.is_some() {
-            // The program waits for its mappings to have been read; the
-            // record is consumed already, so the ring's tail is past it.
-            let r = self.shared.ring(ring);
-            r.image_read.store(r.tail.load(Ordering::Relaxed), Ordering::Release);
-        }
         if let Some(p) = self.procs.get_mut(&pid) {
             p.images += 1;
             if pid == self.pid && p.images == 1 {
-                p.unwinder = unwinder;
                 return;
             }
             // What the previous program wrote comes first.
             self.drain_rings_of(pid, ring);
             let Some(p) = self.procs.get_mut(&pid) else { return };
             p.translator.forget_stacks();
-            // Its addresses now belong to other files.
-            p.unwinder = unwinder;
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
         }
@@ -1221,16 +1173,8 @@ impl Reader {
         let started = process_state(pid).map(|(t, _)| t);
         let mut p = Proc::new(tx, translator, Some(symbols), started);
         p.images = 1;
-        p.unwinder = self.unwinder_for(pid);
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
         self.procs.insert(pid, p);
-    }
-
-    /// With windows of the stack (FLAG_WINDOW), what unwinds those of
-    /// process `pid`, its mappings read now: when its first record comes,
-    /// for which the agent wakes the reader, a short program still runs.
-    fn unwinder_for(&self, pid: u32) -> Option<crate::cfi::Unwinder> {
-        (self.shared.header().flags & FLAG_WINDOW != 0).then(|| crate::cfi::Unwinder::with_maps(pid))
     }
 
     /// Whether `pid` still runs, as the process followed under that pid.
