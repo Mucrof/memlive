@@ -62,15 +62,16 @@ pub struct AgentConfig {
     /// When a ring is full, drop records (counted) instead of making the
     /// thread wait.
     pub drop_when_full: bool,
-    /// Walk stacks with the C runtime's unwinder, for programs built
-    /// without frame pointers (see [`FLAG_UNWIND`]).
+    /// Walk stacks with the call frame information of the code on them,
+    /// which also sees through code built without frame pointers (see
+    /// [`FLAG_UNWIND`]); otherwise by frame pointers alone.
     pub unwind: bool,
     /// Record the call stack of every free too (see [`FLAG_FREE_STACKS`]).
     pub free_stacks: bool,
     /// Send a window of the stack with each stack, from which the reader
     /// unwinds the frames of a C++ library without frame pointers (see
-    /// [`FLAG_WINDOW`]): what `--unwind auto` takes where such a library
-    /// loses frames, at a fraction of the unwind tables' cost.
+    /// [`FLAG_WINDOW`]). No option asks for it any more: the walk with the call
+    /// frame information goes through those frames.
     pub windows: bool,
 }
 
@@ -83,7 +84,8 @@ impl Default for AgentConfig {
             max_frames: 16,
             sample_every: 64,
             drop_when_full: false,
-            unwind: false,
+            // Exact whether or not the program keeps frame pointers.
+            unwind: true,
             // They cost 7 to 12% of the agent.
             free_stacks: true,
             windows: false,
@@ -154,7 +156,6 @@ pub struct Agent {
     rings: OwnedFd,
     library: OwnedFd,
     shared: Arc<Shared>,
-    unwind: bool,
     injected: Option<Injected>,
 }
 
@@ -218,7 +219,7 @@ impl Agent {
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
-        Ok(Agent { rings, library, shared: Arc::new(shared), unwind: cfg.unwind, injected: None })
+        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -272,12 +273,6 @@ impl Agent {
             Ok(path) if !path.is_empty() => path,
             _ => format!("/proc/self/fd/{}", self.library.as_raw_fd()),
         };
-        // The unwinder lives in libgcc_s, which C++ and Rust programs load
-        // anyway; preloaded for the others, so that the agent finds it when
-        // it is loaded, without loading anything itself.
-        if self.unwind {
-            preload = format!("{preload}:libgcc_s.so.1");
-        }
         if let Ok(user) = std::env::var("LD_PRELOAD")
             && !user.trim().is_empty()
         {

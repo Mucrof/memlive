@@ -68,11 +68,12 @@ fn every_allocation_is_captured_from_the_first_instruction() {
     } else {
         AgentConfig::default()
     };
-    // MV_AGENT_WINDOWS=1 sends windows of the stack, as `--unwind auto`
-    // does where the C++ library loses frames: with such a library first in
-    // LD_LIBRARY_PATH (Fedora's), the sites must stay exact.
-    let windows = std::env::var("MV_AGENT_WINDOWS").is_ok_and(|v| v == "1");
-    let cfg = AgentConfig { windows, ..cfg };
+    // The agent walks stacks with the call frame information, as `--unwind
+    // auto` does: with a C++ library that keeps no frame pointers first in
+    // LD_LIBRARY_PATH (Fedora's), the sites must stay exact. MV_AGENT_UNWIND=fp
+    // walks by frame pointers alone.
+    let unwind = std::env::var("MV_AGENT_UNWIND").map_or(true, |v| v != "fp");
+    let cfg = AgentConfig { unwind, ..cfg };
     let agent = Agent::create(&cfg).expect("creating the agent");
     let mut cmd = Command::new(env!("MV_HEAP_WORKERS"));
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());

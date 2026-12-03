@@ -393,10 +393,10 @@ pub mod agent {
     /// target records.
     pub const FLAG_FOLLOW_FORKS: u32 = 4;
 
-    /// Bit in [`Header::flags`]: walk stacks with the unwinder of the C
-    /// runtime (`_Unwind_Backtrace`, which reads the program's `.eh_frame`)
-    /// instead of frame pointers, for programs built without them. Costs about
-    /// a microsecond more per call.
+    /// Bit in [`Header::flags`]: walk stacks with the call frame
+    /// information (`.eh_frame`) of the code on them, in the agent, instead
+    /// of frame pointers alone: exact for programs built without frame
+    /// pointers too, for tens of nanoseconds more per call.
     pub const FLAG_UNWIND: u32 = 8;
 
     /// Bit in [`Header::flags`]: record the call stack of every free too,

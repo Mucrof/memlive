@@ -4,7 +4,8 @@
 //! pointed at the agent's own.
 //!
 //! Those functions are the malloc family, the C++ operators new and delete
-//! (through the trampolines of `cxx`), `dlopen`, and the exec family, whose
+//! (through the trampolines of `cxx`), `dlopen`, `dlclose` (whose wrapper
+//! forgets the rules of module `unwind`), and the exec family, whose
 //! wrappers start the program executed with the agent preloaded. Every
 //! loaded object but the agent and the dynamic loader is looked at: its
 //! relocations of the types that fill GOT slots that name one of them. The
@@ -24,7 +25,7 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 /// The functions taken over besides the C++ operators, by name.
-const NAMES: [&CStr; 14] = [
+const NAMES: [&CStr; 15] = [
     c"malloc",
     c"free",
     c"calloc",
@@ -39,6 +40,7 @@ const NAMES: [&CStr; 14] = [
     c"execv",
     c"execvp",
     c"execvpe",
+    c"dlclose",
 ];
 const DLOPEN: usize = 9;
 const EXECVE: usize = 10;
@@ -46,7 +48,7 @@ const EXECVPE: usize = 13;
 
 /// The program's definition of each of [`NAMES`], from its own lookup
 /// when the agent was attached (0: it has none).
-static REAL: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
+static REAL: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
 
 /// The agent's function for each of [`NAMES`].
 fn ours(i: usize) -> usize {
@@ -65,7 +67,8 @@ fn ours(i: usize) -> usize {
         EXECVE => execve_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
         11 => execv_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
         12 => execvp_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
-        _ => execvpe_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
+        EXECVPE => execvpe_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
+        _ => a::dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize,
     }
 }
 

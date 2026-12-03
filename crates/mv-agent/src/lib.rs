@@ -24,9 +24,10 @@
 //!   deadlock;
 //! - after `fork`, the child stops recording, or with children followed
 //!   takes rings of its own: it would otherwise write into the parent's;
-//! - stacks are walked through frame pointers, and only inside the thread's
-//!   own stack, whose bounds are known, so a program built without frame
-//!   pointers gets short stacks but never a bad memory access.
+//! - stacks are walked through frame pointers, or with the call frame
+//!   information of the code on them (module `unwind`), and only inside
+//!   the thread's own stack, whose bounds are known, so a frame the walk
+//!   cannot follow ends the stack but never makes a bad memory access.
 //!
 //! The effect-timestamp rule decides when each call is stamped: a free before
 //! the block is released, an allocation after it exists, and a realloc at both
@@ -47,6 +48,7 @@ use mv_ebpf_common::{WINDOW_WORDS, func, kind};
 mod cxx;
 mod got;
 mod next;
+mod unwind;
 
 unsafe extern "C" {
     fn __libc_malloc(size: usize) -> *mut c_void;
@@ -176,35 +178,13 @@ extern "C" fn on_load() {
     unsafe {
         next::look_up();
         find_real_functions();
-        find_unwinder();
     }
     active();
 }
 
-/// `_Unwind_Backtrace` and `_Unwind_GetIP` of the C runtime (libgcc_s),
-/// if the program has it: C++ and Rust programs do, and mviewer preloads it
-/// for others when asked to unwind (FLAG_UNWIND). Looked up when the
-/// library is loaded, where `dlsym` may allocate.
-static UNWIND_BACKTRACE: AtomicUsize = AtomicUsize::new(0);
-static UNWIND_GET_IP: AtomicUsize = AtomicUsize::new(0);
-/// Whether stacks are unwound with them (FLAG_UNWIND, and both found).
+/// Whether stacks are walked with the call frame information (FLAG_UNWIND,
+/// module `unwind`) rather than by frame pointers alone.
 static UNWIND: AtomicU32 = AtomicU32::new(0);
-/// Whether mviewer asked for it (FLAG_UNWIND): the agent may start before
-/// the unwinder is looked up, when a library allocates in its own
-/// constructor (libstdc++ does), and it is turned on once found.
-static UNWIND_ASKED: AtomicU32 = AtomicU32::new(0);
-
-unsafe fn find_unwinder() {
-    let backtrace = libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_Backtrace".as_ptr());
-    let get_ip = libc::dlsym(libc::RTLD_DEFAULT, c"_Unwind_GetIP".as_ptr());
-    if !backtrace.is_null() && !get_ip.is_null() {
-        UNWIND_GET_IP.store(get_ip as usize, Ordering::Relaxed);
-        UNWIND_BACKTRACE.store(backtrace as usize, Ordering::Release);
-        if UNWIND_ASKED.load(Ordering::Relaxed) != 0 {
-            UNWIND.store(1, Ordering::Relaxed);
-        }
-    }
-}
 
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -295,9 +275,7 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
     FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
     WINDOW.store(if cfg!(target_arch = "x86_64") { flags & FLAG_WINDOW } else { 0 }, Ordering::Relaxed);
-    UNWIND_ASKED.store(flags & FLAG_UNWIND, Ordering::Relaxed);
-    let unwinder = UNWIND_BACKTRACE.load(Ordering::Acquire) != 0;
-    UNWIND.store((flags & FLAG_UNWIND != 0 && unwinder) as u32, Ordering::Relaxed);
+    UNWIND.store((flags & FLAG_UNWIND != 0 && unwind::init()) as u32, Ordering::Relaxed);
     PID.store(pid, Ordering::Relaxed);
 
     // The key that says when a thread exits is made first: glibc calls the
@@ -865,66 +843,23 @@ unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usiz
     n as u32
 }
 
-/// What the unwinder's callback fills: return addresses from the hook's
-/// call site on, which it recognizes by the frame-pointer walk's first
-/// address (the agent is built with frame pointers).
-struct Unwinding<'a> {
-    out: &'a mut [u64; MAX_FRAMES],
-    max: usize,
-    n: usize,
-    /// Still skipping the agent's own frames, up to `first`.
-    first: u64,
-    started: bool,
-}
-
-type UnwindFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
-
-unsafe extern "C" fn unwind_frame(ctx: *mut c_void, arg: *mut c_void) -> c_int {
-    // _URC_NO_REASON to go on, _URC_END_OF_STACK to stop.
-    const GO_ON: c_int = 0;
-    const STOP: c_int = 5;
-    let u = &mut *(arg as *mut Unwinding);
-    let get_ip: unsafe extern "C" fn(*mut c_void) -> usize =
-        core::mem::transmute(UNWIND_GET_IP.load(Ordering::Relaxed));
-    let ip = get_ip(ctx) as u64;
-    if !u.started {
-        if ip != u.first {
-            return GO_ON;
-        }
-        u.started = true;
-    }
-    if ip == 0 || u.n >= u.max {
-        return STOP;
-    }
-    u.out[u.n] = ip;
-    u.n += 1;
-    GO_ON
-}
-
-/// The stack of the hook whose frame is at `fp`: by frame pointers, or with
-/// the C runtime's unwinder when asked to (FLAG_UNWIND), which also finds
-/// the frames of code built without frame pointers. Falls back to the
-/// frame pointers' first frame if the unwinder does not reach the call
-/// site.
+/// The stack of the hook whose frame is at `fp`: with the call frame
+/// information when asked to (FLAG_UNWIND, module `unwind`), which also
+/// finds the frames of code built without frame pointers, from the hook's
+/// return address on; by frame pointers otherwise, or when that walk could
+/// not reach the hook.
 #[inline(always)]
 unsafe fn stack(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
     if max == 0 {
         return 0;
     }
-    let n = walk(fp, top, out, max);
-    if UNWIND.load(Ordering::Relaxed) == 0 || max < 2 {
-        return n;
+    if UNWIND.load(Ordering::Relaxed) != 0 {
+        let n = unwind::walk(fp, top, out, max);
+        if n != 0 {
+            return n as u32;
+        }
     }
-    let mut u = Unwinding { first: out[0], out, max, n: 0, started: false };
-    let backtrace: unsafe extern "C" fn(UnwindFn, *mut c_void) -> c_int =
-        core::mem::transmute(UNWIND_BACKTRACE.load(Ordering::Relaxed));
-    backtrace(unwind_frame, &mut u as *mut Unwinding as *mut c_void);
-    if u.n == 0 {
-        // Never reached the call site: what the frame pointers gave, which
-        // the unwinder left as it was.
-        return n;
-    }
-    u.n as u32
+    walk(fp, top, out, max)
 }
 
 // ----- recording ---------------------------------------------------------------
@@ -1379,12 +1314,14 @@ fn changes_mappings(k: u32) -> bool {
 
 /// The functions wrapped below as the next library defines them (the C
 /// library's, unless another preloaded library wraps them too), found when
-/// the agent is loaded, in this order. Calls that arrive before then (from
-/// libraries started earlier) make the system call directly, which is all
-/// the C library's versions do on x86-64; `brk` goes through `__sbrk`,
-/// which keeps the C library's record of the break up to date.
-const REAL_NAMES: [&core::ffi::CStr; 7] =
-    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk"];
+/// the agent is loaded, in this order. Calls that change the address space
+/// and arrive before then (from libraries started earlier) make the system
+/// call directly, which is all the C library's versions do on x86-64;
+/// `brk` goes through `__sbrk`, which keeps the C library's record of the
+/// break up to date. `dlclose` too, or on its first call if it was not
+/// found then.
+const REAL_NAMES: [&core::ffi::CStr; 8] =
+    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk", c"dlclose"];
 const MMAP: usize = 0;
 const MUNMAP: usize = 1;
 const MPROTECT: usize = 2;
@@ -1392,7 +1329,8 @@ const PKEY_MPROTECT: usize = 3;
 const MREMAP: usize = 4;
 const MADVISE: usize = 5;
 const BRK: usize = 6;
-static REAL: [AtomicUsize; 7] = [const { AtomicUsize::new(0) }; 7];
+const DLCLOSE: usize = 7;
+static REAL: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 
 unsafe fn find_real_functions() {
     for (i, name) in REAL_NAMES.iter().enumerate() {
@@ -1662,6 +1600,35 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
 }
 
 // ----- loaded into a running program -------------------
+
+// ----- libraries closed ----------------------------------------------------------
+
+/// dlclose: the rules that module `unwind` keeps for a library's code
+/// would describe whatever is loaded at its addresses later, so they are
+/// forgotten once a library is closed. The C library's dlclose is found
+/// when the agent is loaded (or now, if a library closed earlier); loaded
+/// into a running program, the agent takes the program's slots of dlclose
+/// too (module `got`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
+    let next = match real(DLCLOSE) {
+        Some(f) => f,
+        None => {
+            let f = libc::dlsym(libc::RTLD_NEXT, c"dlclose".as_ptr()) as usize;
+            REAL[DLCLOSE].store(f, Ordering::Release);
+            f
+        }
+    };
+    // Loaded into a running program, the agent points the C library's own
+    // symbol at this function: found only then, it would call itself.
+    if next == 0 || next == dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize {
+        return -1;
+    }
+    let next: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(next);
+    let ret = next(handle);
+    unwind::forget();
+    ret
+}
 
 /// mviewer, as root, loaded the agent into the running program and calls
 /// this from one of its threads: the agent is set up from the memory file

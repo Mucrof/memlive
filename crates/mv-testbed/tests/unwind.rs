@@ -1,13 +1,14 @@
-//! With `--unwind dwarf` the preload agent walks the call stacks of a program
-//! built without frame pointers whole, through the unwind tables; by frame
-//! pointers it gets only the frame that calls malloc.
+//! The preload agent walks the call stacks of a program built without frame
+//! pointers whole, with the call frame information of the code on them
+//! (`--unwind auto`, the default); by frame pointers alone it gets only the
+//! frame that calls malloc.
 //!
-//! Needs gcc (the program is built here) and an mviewer built with the
+//! Needs gcc (the programs are built here) and an mviewer built with the
 //! agent; otherwise the test says so and passes.
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ __attribute__((noinline)) void *leaf(int n) { void *p = malloc(32 + n); __asm__ 
 __attribute__((noinline)) void *middle(int n) { void *p = leaf(n * 2); __asm__ volatile("" ::: "memory"); return p; }
 __attribute__((noinline)) void *outer(int n) { void *p = middle(n + 1); __asm__ volatile("" ::: "memory"); return p; }
 int main(void) {
-    printf("%lu %lu %lu\n", (unsigned long)leaf, (unsigned long)middle, (unsigned long)outer);
+    printf("%lu %lu %lu %lu\n", (unsigned long)leaf, (unsigned long)middle, (unsigned long)outer, (unsigned long)main);
     fflush(stdout);
     void *keep[16] = {0};
     for (int i = 0; i < 200; i++) { free(keep[i & 15]); keep[i & 15] = outer(i & 7); }
@@ -30,23 +31,33 @@ int main(void) {
 "#;
 
 /// The stacks of the program's allocations of 32 bytes or more, and the
-/// addresses of leaf, middle and outer.
-fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 3]) {
-    let (stacks, f) = stacks_with(AgentConfig { unwind, ..AgentConfig::default() }, exe, None);
-    (stacks.into_iter().map(|(_, s)| s).collect(), [f[0], f[1], f[2]])
+/// addresses of leaf, middle, outer and main.
+fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 4]) {
+    let run = run_with(AgentConfig { unwind, ..AgentConfig::default() }, exe, &[], None);
+    let f = &run.lines[0];
+    (run.allocations.into_iter().map(|(_, s)| s).collect(), [f[0], f[1], f[2], f[3]])
 }
 
-/// The sizes and stacks of the allocations of 32 bytes or more of `exe`,
-/// run with the agent configured so and its libraries first looked for in
-/// `libraries`, and the numbers its first line prints.
-fn stacks_with(
+/// What a run of a program under the agent gave.
+struct Run {
+    /// The size and stack of each allocation of 32 bytes or more.
+    allocations: Vec<(u64, Vec<u64>)>,
+    /// The numbers each line of its output holds.
+    lines: Vec<Vec<u64>>,
+    status: std::process::ExitStatus,
+}
+
+/// Runs `exe` with `args` under the agent configured so, its libraries
+/// first looked for in `libraries`, to its end.
+fn run_with(
     cfg: AgentConfig,
     exe: &std::path::Path,
+    args: &[&std::path::Path],
     libraries: Option<&std::path::Path>,
-) -> (Vec<(u64, Vec<u64>)>, Vec<u64>) {
+) -> Run {
     let agent = Agent::create(&cfg).expect("creating the agent");
     let mut cmd = Command::new(exe);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped());
     if let Some(dir) = libraries {
         cmd.env("LD_LIBRARY_PATH", dir);
     }
@@ -59,25 +70,33 @@ fn stacks_with(
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut child = held.release().expect("starting the program");
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let f: Vec<u64> = line.split_whitespace().map(|w| w.parse().unwrap()).collect();
-    let _ = child.wait();
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let status = child.wait().unwrap();
+    let lines = out.lines().map(|l| l.split_whitespace().map(|w| w.parse().unwrap()).collect()).collect();
     let (mut frames, mut used) = (std::collections::HashMap::new(), Vec::new());
+    // Everything the program allocated is in the rings: read until quiet.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while used.len() < 200 && Instant::now() < deadline {
-        if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
-            for e in events {
-                match e.body {
-                    Body::Stack { id, frames: fr } => drop(frames.insert(id, fr)),
-                    Body::Alloc { size, stack, .. } if size >= 32 => used.push((size, stack)),
-                    _ => {}
+    let mut quiet = 0;
+    while quiet < 10 && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Events(events)) => {
+                quiet = 0;
+                for e in events {
+                    match e.body {
+                        Body::Stack { id, frames: fr } => drop(frames.insert(id, fr)),
+                        Body::Alloc { size, stack, .. } if size >= 32 => used.push((size, stack)),
+                        _ => {}
+                    }
                 }
             }
+            Ok(_) => quiet = 0,
+            Err(_) => quiet += 1,
         }
     }
     drop(reader);
-    (used.iter().filter_map(|&(size, s)| Some((size, frames.get(&s)?.clone()))).collect(), f)
+    let allocations = used.iter().filter_map(|&(size, s)| Some((size, frames.get(&s)?.clone()))).collect();
+    Run { allocations, lines, status }
 }
 
 /// An operator new without a frame pointer, as Fedora's libstdc++ has: made
@@ -89,8 +108,7 @@ void *_Znwm(unsigned long n) { void *p = malloc(n); if (!p) abort(); __asm__ vol
 
 /// A program with frame pointers that allocates through that operator new
 /// from two functions, its sites: 32 to 39 bytes from site_a, 48 to 55
-/// from site_b. It ends within a millisecond: the agent makes it wait at
-/// its start until the reader has read its mappings.
+/// from site_b.
 const THROUGH_NEW: &str = r#"
 #include <stdio.h>
 void *_Znwm(unsigned long n);
@@ -107,16 +125,15 @@ int main(void) {
 "#;
 
 /// Where the C++ library's operator new keeps no frame pointer, a walk by
-/// frame pointers skips the code that called new; with the agent's window
-/// of the stack, which the reader unwinds with the library's call frame
-/// information, that code is found again.
+/// frame pointers skips the code that called new; the call frame
+/// information finds it, and main above it.
 #[test]
-fn the_callers_of_a_frameless_operator_new_are_found_from_a_window() {
-    if !mv_trace::agent::built_in() || !cfg!(target_arch = "x86_64") {
-        eprintln!("skipped: needs the preload agent on x86-64");
+fn the_callers_of_a_frameless_operator_new_are_found() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("mv-unwind-{}-window", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mv-unwind-{}-new", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (lib_src, src, lib, exe) =
         (dir.join("new.c"), dir.join("through.c"), dir.join("libstdc++.so.6"), dir.join("through"));
@@ -141,55 +158,60 @@ fn the_callers_of_a_frameless_operator_new_are_found_from_a_window() {
         eprintln!("skipped: gcc could not build the library and the program");
         return;
     }
-    let data = std::fs::read(&lib).unwrap();
-    assert!(!mv_trace::frameless::table(&data).unwrap().is_empty(), "the library's operator new should lose frames");
+    if cfg!(target_arch = "x86_64") {
+        let data = std::fs::read(&lib).unwrap();
+        assert!(
+            !mv_trace::frameless::table(&data).unwrap().is_empty(),
+            "the library's operator new should lose frames"
+        );
+    }
     // A return address lies just after its function's start.
     let within = |a: u64, f: u64| a > f && a < f + 0x80;
-    // The second frame of each allocation through operator new, the first
-    // being in operator new itself.
-    let callers = |windows: bool| {
-        let (all, f) = stacks_with(AgentConfig { windows, ..AgentConfig::default() }, &exe, Some(&dir));
-        let through: Vec<(u64, u64)> =
-            all.into_iter().filter(|(size, s)| *size < 64 && s.len() >= 2).map(|(size, s)| (size, s[1])).collect();
-        (through, f)
+    // The second and third frames of each allocation through operator new,
+    // the first being in operator new itself.
+    let callers = |unwind: bool| {
+        let run = run_with(AgentConfig { unwind, ..AgentConfig::default() }, &exe, &[], Some(&dir));
+        let through: Vec<(u64, Vec<u64>)> = run.allocations.into_iter().filter(|(size, _)| *size < 64).collect();
+        (through, run.lines[0].clone())
     };
     let (found, f) = callers(true);
     assert!(found.len() >= 150, "allocations through operator new seen: {}", found.len());
-    for &(size, ret) in &found {
-        let site = if size < 48 { f[0] } else { f[1] };
-        assert!(within(ret, site), "{size} bytes: caller {ret:#x}, site at {site:#x} ({f:x?})");
+    for (size, s) in &found {
+        let site = if *size < 48 { f[0] } else { f[1] };
+        assert!(s.len() >= 3 && within(s[1], site), "{size} bytes: {s:x?}, site at {site:#x} ({f:x?})");
+        assert!(s[2] > f[2] && s[2] < f[2] + 0x200, "{size} bytes: {s:x?}, then main at {:#x}", f[2]);
     }
     let (lost, f) = callers(false);
-    assert!(lost.len() >= 150, "allocations through operator new seen without windows: {}", lost.len());
+    assert!(lost.len() >= 150, "allocations through operator new seen by frame pointers: {}", lost.len());
     assert!(
-        lost.iter().all(|&(_, ret)| !within(ret, f[0]) && !within(ret, f[1])),
+        lost.iter().all(|(_, s)| s.len() < 2 || (!within(s[1], f[0]) && !within(s[1], f[1]))),
         "frame pointers alone found the sites: the test shows nothing"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// C++'s library allocates in its own constructor, which can run before
-/// the agent's: the agent then starts before it has looked up the
-/// unwinder, and must still unwind once it has (this was missed at
-/// first: every C++ program was walked by frame pointers).
+/// C++'s library allocates in its own constructor, before the program's
+/// code runs: those stacks too are walked (with the C runtime's unwinder,
+/// which the agent used before it read the call frame information itself, they
+/// were not: the agent had not looked it up yet).
 const CXX_PART: &str = r#"
 #include <string>
 std::string *kept = new std::string(64, 'x');
 "#;
 
 #[test]
-fn stacks_of_code_without_frame_pointers_are_whole_with_unwind_tables() {
+fn stacks_of_code_without_frame_pointers_are_whole() {
     check_unwinding("gcc", "chain.c", PROGRAM);
 }
 
 #[test]
-fn stacks_of_a_cxx_program_are_whole_with_unwind_tables() {
+fn stacks_of_a_cxx_program_without_frame_pointers_are_whole() {
     check_unwinding("g++", "chain.cpp", &format!("{CXX_PART}{PROGRAM}"));
 }
 
 /// Builds `source` with `compiler`, without frame pointers, and checks the
-/// stacks of its allocations through leaf, middle and outer, with and
-/// without the unwind tables.
+/// stacks of its allocations through leaf, middle and outer, up to main,
+/// with the call frame information and by frame pointers alone.
 fn check_unwinding(compiler: &str, file: &str, source: &str) {
     if !mv_trace::agent::built_in() {
         eprintln!("skipped: mviewer was built without the preload agent");
@@ -205,20 +227,193 @@ fn check_unwinding(compiler: &str, file: &str, source: &str) {
         return;
     }
     // A return address lies in the function after its start, and before
-    // the next one (gcc lays them out in order).
-    let within = |a: u64, f: &[u64; 3], i: usize| a > f[i] && (i == 2 || a < f[i + 1]) && a < f[i] + 0x100;
+    // the next one (gcc lays leaf, middle and outer out in order; main is
+    // elsewhere).
+    let within = |a: u64, f: &[u64; 4], i: usize| a > f[i] && (i >= 2 || a < f[i + 1]) && a < f[i] + 0x200;
     // The allocations made through leaf (not, say, stdio's buffer).
-    let through = |(all, f): (Vec<Vec<u64>>, [u64; 3])| {
+    let through = |(all, f): (Vec<Vec<u64>>, [u64; 4])| {
         (all.into_iter().filter(|s| !s.is_empty() && within(s[0], &f, 0)).collect::<Vec<_>>(), f)
     };
     let (whole, f) = through(stacks(true, &exe));
     assert!(whole.len() >= 150, "allocations through leaf seen: {}", whole.len());
     for s in &whole {
-        assert!(s.len() >= 3 && within(s[0], &f, 0) && within(s[1], &f, 1) && within(s[2], &f, 2), "{s:x?} for {f:x?}");
+        let chain = s.len() >= 4 && (0..4).all(|i| within(s[i], &f, i));
+        assert!(chain, "leaf, middle, outer and main expected: {s:x?} for {f:x?}");
     }
     let (cut, f) = through(stacks(false, &exe));
     assert!(cut.len() >= 150, "the frame calling malloc is right either way");
     assert!(cut.iter().all(|s| s.len() < 2 || !within(s[1], &f, 1)), "frame pointers do not see middle");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A library without frame pointers, in assembly so that its two builds
+/// differ only where meant to: plugin_entry calls plugin_mid, which calls
+/// plugin_leaf, which allocates 601 to 608 bytes. plugin_mid takes FRAME
+/// bytes of stack, given when it is built; its instructions keep their
+/// lengths whatever FRAME is, so the address plugin_leaf returns to is the
+/// same in both builds, and the rule there is not.
+const PLUGIN: &str = r#"
+        .text
+        .globl plugin_leaf, plugin_mid, plugin_entry
+        .type plugin_leaf, %function
+        .type plugin_mid, %function
+        .type plugin_entry, %function
+#if defined(__x86_64__)
+plugin_leaf:
+        .cfi_startproc
+        sub $8, %rsp
+        .cfi_def_cfa_offset 16
+        add $600, %edi
+        movslq %edi, %rdi
+        call malloc@PLT
+        add $8, %rsp
+        .cfi_def_cfa_offset 8
+        ret
+        .cfi_endproc
+plugin_mid:
+        .cfi_startproc
+        sub $FRAME, %rsp
+        .cfi_def_cfa_offset FRAME + 8
+        add $1, %edi
+        call plugin_leaf@PLT
+        add $FRAME, %rsp
+        .cfi_def_cfa_offset 8
+        ret
+        .cfi_endproc
+plugin_entry:
+        .cfi_startproc
+        sub $8, %rsp
+        .cfi_def_cfa_offset 16
+        call plugin_mid@PLT
+        add $8, %rsp
+        .cfi_def_cfa_offset 8
+        ret
+        .cfi_endproc
+#elif defined(__aarch64__)
+plugin_leaf:
+        .cfi_startproc
+        str x30, [sp, #-16]!
+        .cfi_def_cfa_offset 16
+        .cfi_offset 30, -16
+        add w0, w0, #600
+        sxtw x0, w0
+        bl malloc
+        ldr x30, [sp], #16
+        .cfi_restore 30
+        .cfi_def_cfa_offset 0
+        ret
+        .cfi_endproc
+plugin_mid:
+        .cfi_startproc
+        sub sp, sp, #FRAME
+        .cfi_def_cfa_offset FRAME
+        str x30, [sp, #FRAME - 16]
+        .cfi_offset 30, -16
+        add w0, w0, #1
+        bl plugin_leaf
+        ldr x30, [sp, #FRAME - 16]
+        .cfi_restore 30
+        add sp, sp, #FRAME
+        .cfi_def_cfa_offset 0
+        ret
+        .cfi_endproc
+plugin_entry:
+        .cfi_startproc
+        str x30, [sp, #-16]!
+        .cfi_def_cfa_offset 16
+        .cfi_offset 30, -16
+        bl plugin_mid
+        ldr x30, [sp], #16
+        .cfi_restore 30
+        .cfi_def_cfa_offset 0
+        ret
+        .cfi_endproc
+#endif
+        .section .note.GNU-stack,"",%progbits
+"#;
+
+/// A program that opens the library it is given first, allocates through
+/// it, closes it, and does the same with the second, printing the
+/// addresses of each one's functions.
+const OPENS_PLUGIN: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    for (int round = 1; round <= 2 && round < argc; round++) {
+        void *h = dlopen(argv[round], RTLD_NOW | RTLD_LOCAL);
+        if (!h) { fprintf(stderr, "%s\n", dlerror()); return 1; }
+        void *(*entry)(int) = (void *(*)(int))dlsym(h, "plugin_entry");
+        void *leaf = dlsym(h, "plugin_leaf"), *mid = dlsym(h, "plugin_mid");
+        printf("%lu %lu %lu\n", (unsigned long)leaf, (unsigned long)mid, (unsigned long)entry);
+        fflush(stdout);
+        void *keep[16] = {0};
+        for (int i = 0; i < 100; i++) { free(keep[i & 15]); keep[i & 15] = entry(i & 7); }
+        for (int i = 0; i < 16; i++) free(keep[i]);
+        if (dlclose(h) != 0) { fprintf(stderr, "dlclose: %s\n", dlerror()); return 2; }
+    }
+    return 0;
+}
+"#;
+
+/// A library closed and another build of it opened in its place (where the
+/// dynamic loader tends to put it): the rules found for the first are
+/// forgotten, and the stacks through the second are whole too. Without the
+/// forgetting, the second's plugin_mid would be unwound with the first's
+/// frame size, its caller read from the wrong word.
+#[test]
+fn stacks_through_a_library_closed_and_replaced_are_whole() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mv-unwind-{}-plugin", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (lib_src, src, exe) = (dir.join("plugin.S"), dir.join("opens.c"), dir.join("opens"));
+    std::fs::write(&lib_src, PLUGIN).unwrap();
+    std::fs::write(&src, OPENS_PLUGIN).unwrap();
+    // Frames that keep the stack aligned at the call: 16 bytes and 8 for
+    // the return address on x86-64, 16 on aarch64.
+    let frames: [u32; 2] = if cfg!(target_arch = "x86_64") { [24, 40] } else { [32, 48] };
+    let lib = |frame: u32| dir.join(format!("plugin-{frame}.so"));
+    let built = frames.iter().all(|&frame| {
+        Command::new("gcc")
+            .args(["-shared", &format!("-DFRAME={frame}"), "-o"])
+            .arg(lib(frame))
+            .arg(&lib_src)
+            .status()
+            .is_ok_and(|s| s.success())
+    }) && Command::new("gcc")
+        .args(["-O2", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .arg("-ldl")
+        .status()
+        .is_ok_and(|s| s.success());
+    if !built {
+        eprintln!("skipped: gcc could not build the libraries and the program");
+        return;
+    }
+    let run = run_with(AgentConfig::default(), &exe, &[&lib(frames[0]), &lib(frames[1])], None);
+    assert!(run.status.success(), "the program failed: {:?}", run.status);
+    assert_eq!(run.lines.len(), 2, "one line per library");
+    if run.lines[0] != run.lines[1] {
+        eprintln!("the second build was loaded elsewhere: no rule of the first could have been taken for it");
+    }
+    // A return address lies after its function's start and before the
+    // next function.
+    let within = |a: u64, f: &[u64], i: usize| {
+        let end = f.iter().copied().filter(|&g| g > f[i]).min().unwrap_or(f[i] + 0x40);
+        a > f[i] && a < end
+    };
+    let through: Vec<&Vec<u64>> =
+        run.allocations.iter().filter(|(size, _)| (601..=608).contains(size)).map(|(_, s)| s).collect();
+    assert_eq!(through.len(), 200, "allocations through the libraries seen");
+    for (k, s) in through.iter().enumerate() {
+        let f = &run.lines[k / 100];
+        let whole = s.len() >= 3 && (0..3).all(|i| within(s[i], f, i));
+        assert!(whole, "allocation {k}: plugin_leaf, plugin_mid and plugin_entry expected: {s:x?} for {f:x?}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

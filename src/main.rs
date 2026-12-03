@@ -286,13 +286,12 @@ struct LaunchArgs {
     /// When the agent's ring of a thread is full: wait or drop.
     #[arg(long, value_enum, default_value_t = OnFull::Block)]
     on_full: OnFull,
-    /// How the agent walks call stacks: by frame pointers (fast), or with
-    /// the unwind tables (`dwarf`), which also see through code built
-    /// without frame pointers (plain `gcc -O2`, Rust by default), for a
-    /// microsecond or more per call; `auto` walks by frame pointers, and
-    /// where the program's C++ library keeps none, sends a copy of the
-    /// stack above each call, which mviewer unwinds with the library's
-    /// call frame information.
+    /// How the agent walks call stacks: with the call frame information
+    /// that compilers emit for every function (`auto`), exact whether or
+    /// not the program keeps frame pointers (plain `gcc -O2` and Rust's
+    /// release builds do not), or by frame pointers alone (`fp`), which
+    /// costs a little less and loses or skips the frames of code without
+    /// them.
     #[arg(long, value_enum, default_value_t = Unwind::Auto)]
     unwind: Unwind,
     /// Do not record the call stack of each free. They are recorded so that
@@ -304,32 +303,16 @@ struct LaunchArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Unwind {
-    /// Frame pointers, unless the program's C++ library keeps none (as
-    /// Fedora's libstdc++), which would put each `new` on the wrong site:
-    /// then the unwind tables.
+    /// The call frame information (.eh_frame) of the code on the stack,
+    /// read by the agent inside the program, its rules cached per return
+    /// address: whole stacks whether or not the program keeps frame
+    /// pointers; frame pointers only for code that has none (made at run
+    /// time). `dwarf` is another name for it.
+    #[value(alias = "dwarf")]
     Auto,
-    /// Frame pointers.
+    /// Frame pointers alone: a little cheaper, exact only where every
+    /// function on the stack keeps one.
     Fp,
-    /// The program's unwind tables (.eh_frame), through libgcc's unwinder.
-    Dwarf,
-}
-
-/// Whether one of `objects` is a C++ library whose operator new keeps no
-/// frame pointer: walked by frame pointers, the stack of every `new` would lose
-/// the code that allocated.
-#[cfg(feature = "collect")]
-fn frameless_cxx_library(objects: &[(String, PathBuf)]) -> Option<PathBuf> {
-    objects
-        .iter()
-        .map(|(_, p)| p)
-        .find(|p| {
-            mv_trace::frameless::is_cxx_library(&p.to_string_lossy())
-                && std::fs::read(p)
-                    .ok()
-                    .and_then(|data| mv_trace::frameless::table(&data).ok())
-                    .is_some_and(|t| !t.is_empty())
-        })
-        .cloned()
 }
 
 /// What `mviewer record` keeps.
@@ -923,16 +906,8 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         }
         return None;
     }
-    // Where the program's C++ library loses frames, the agent sends
-    // windows of the stack.
-    let windows = files.iter().any(|f| {
-        mv_trace::frameless::is_cxx_library(f)
-            && std::fs::read(format!("/proc/{pid}/root{f}"))
-                .ok()
-                .and_then(|data| mv_trace::frameless::table(&data).ok())
-                .is_some_and(|t| !t.is_empty())
-    });
-    let cfg = mv_trace::agent::AgentConfig { windows, ..Default::default() };
+    // Stacks are walked with the call frame information.
+    let cfg = mv_trace::agent::AgentConfig::default();
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => return Some(agent),
@@ -1300,17 +1275,9 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     }
     let agent = if use_agent {
-        // Auto: by frame pointers, with a window of the stack where the C++
-        // library loses frames.
-        let (unwind, windows) = match args.unwind {
-            Unwind::Fp => (false, false),
-            Unwind::Dwarf => (true, false),
-            Unwind::Auto => (false, frameless_cxx_library(&objects).is_some()),
-        };
         let cfg = mv_trace::agent::AgentConfig {
             drop_when_full: args.on_full == OnFull::Drop,
-            unwind,
-            windows,
+            unwind: args.unwind == Unwind::Auto,
             free_stacks: !args.no_free_stacks,
             ..Default::default()
         };
