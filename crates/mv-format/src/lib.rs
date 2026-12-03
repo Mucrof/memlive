@@ -7,10 +7,11 @@
 //!   the format version;
 //! - [`player`]: reconstructing the model at any time of a recording;
 //! - [`recorder`]: the thread that records a live session while passing
-//!   everything on to the viewer.
+//!   everything on to the viewer;
+//! - [`output`]: how every file mviewer writes is opened, safely under sudo.
 //!
 //! Like `mv-core`, this crate has no Linux dependencies, so recordings made
-//! on Linux can be replayed anywhere.
+//! on Linux can be replayed anywhere (on Unix systems: macOS too).
 
 pub mod biography;
 pub mod codec;
@@ -18,6 +19,7 @@ pub mod export;
 pub mod file;
 pub mod flight;
 pub mod origin;
+pub mod output;
 pub mod player;
 pub mod recorder;
 pub mod wire;

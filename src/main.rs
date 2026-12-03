@@ -412,8 +412,9 @@ fn export(
             buf
         }
     };
-    std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
-    give_to_invoking_user(&out);
+    // Replaced if it is a file of the user's; under sudo, written as them.
+    let mut file = mv_format::output::open(&out, mv_format::output::Existing::Replace, invoking_user())?;
+    std::io::Write::write_all(&mut file, &bytes).with_context(|| format!("writing {}", out.display()))?;
     let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
@@ -674,6 +675,9 @@ fn record(
     // here only to see the program exit.
     let (forward, rx) = mv_core::pipeline();
     let cfg = WriterConfig {
+        // The flight recorder's rolling file has a name mviewer made up:
+        // nothing that exists there is opened.
+        exclusive: rolling.is_some(),
         owner: invoking_user(),
         snapshots_every: snapshots,
         forward_exit_only: true,
@@ -1183,14 +1187,6 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Under sudo (or doas, pkexec), hands an exported file to the user mviewer
-/// works for, so that it is not left owned by root in their directory.
-fn give_to_invoking_user(path: &Path) {
-    if let Some((uid, gid)) = invoking_user() {
-        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-    }
-}
-
 /// A program started by `mviewer run`, held before it executes, with what
 /// will trace it.
 #[cfg(feature = "collect")]
@@ -1326,7 +1322,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     // /proc does not show as the program's until it has executed.
     let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
     let mut cmd = match io {
-        ProgramIo::Away(output) => launch::command(program, rest, output)?,
+        ProgramIo::Away(output) => {
+            // Appended to, if it is a file of the user's.
+            let file = output
+                .map(|path| mv_format::output::open(path, mv_format::output::Existing::Append, invoking_user()))
+                .transpose()
+                .context("opening the file for the program's output")?;
+            launch::command(program, rest, file)?
+        }
         ProgramIo::Terminal => launch::command_on_terminal(program, rest),
     };
     let mut inherit = Vec::new();

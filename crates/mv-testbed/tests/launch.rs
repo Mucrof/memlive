@@ -175,3 +175,186 @@ fn every_allocation_is_captured_from_the_first_instruction() {
 fn every_allocation_is_captured_from_the_first_instruction() {
     eprintln!("skipped: g++ was not available to build heap-workers");
 }
+
+/// As root, working for the user who ran sudo, every file mviewer writes (a
+/// recording, the rewind buffer or the flight recorder's rolling file, a save
+/// of the flight recorder, an export, a started program's output) refuses what
+/// a program of that user can plant at its path: a link to one of root's files,
+/// a link to nothing in root's directory, a hard link to root's file (one only
+/// root may write, and one anyone may: the checks of the open file refuse that
+/// one), and a directory of the user's replaced by a link to root's. Root's
+/// files keep their bytes, mode and owner, and nothing appears in root's
+/// directory. At a path of the user's own, each file is written, and is theirs;
+/// a file of root's there, even one anyone may write, is refused.
+#[test]
+fn output_files_refuse_what_is_planted_at_their_paths() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use mv_format::output::{self, Existing};
+    use mv_format::{Header, Writer, WriterConfig};
+
+    if !common::is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    // The user sudo works for, or nobody.
+    let owner = (id("SUDO_UID").filter(|&u| u != 0).unwrap_or(65534), id("SUDO_GID").unwrap_or(65534));
+    let base = std::env::temp_dir().join(format!("mviewer-r79-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (root_dir, user_dir) = (base.join("root"), base.join("user"));
+    std::fs::create_dir_all(&root_dir).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(&user_dir).unwrap();
+    std::os::unix::fs::chown(&user_dir, Some(owner.0), Some(owner.1)).unwrap();
+    std::fs::set_permissions(&user_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let victim = root_dir.join("victim");
+    std::fs::write(&victim, b"root's own bytes").unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let open_victim = root_dir.join("open-victim");
+    std::fs::write(&open_victim, b"anyone may write this").unwrap();
+    std::fs::set_permissions(&open_victim, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let unmade = root_dir.join("new");
+    let untouched = || {
+        for (file, bytes, mode) in
+            [(&victim, &b"root's own bytes"[..], 0o644), (&open_victim, &b"anyone may write this"[..], 0o666)]
+        {
+            let m = std::fs::symlink_metadata(file).unwrap();
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+            assert_eq!((m.mode() & 0o7777, m.uid(), m.gid()), (mode, 0, 0), "root's file keeps its mode and owner");
+        }
+        assert!(!unmade.exists(), "nothing is made in root's directory");
+    };
+
+    let header = Header {
+        version: mv_format::file::VERSION,
+        origin: mv_format::Origin { tool: "test".into(), ..Default::default() },
+        target_pid: 42,
+        ..Default::default()
+    };
+    let events: Vec<mv_core::Event> = (1..=100u64)
+        .map(|i| {
+            let body = mv_core::Body::Alloc { addr: 0x10_0000 + i * 64, size: 48, stack: 0 };
+            mv_core::Event::new(i * 1000, mv_core::Source::Agent, body)
+        })
+        .collect();
+    let cfg = move |exclusive| WriterConfig { exclusive, owner: Some(owner), ..WriterConfig::default() };
+    // The flight recorder's saves are copies of a rolling recording.
+    let mut rolling = Writer::create(&user_dir.join("rolling"), &header, cfg(true)).unwrap();
+    for e in &events {
+        rolling.push(e.clone()).unwrap();
+    }
+    let fail = |e: &dyn std::fmt::Display| format!("{e:#}");
+    type Writes = Box<dyn FnMut(&Path) -> Result<(), String>>;
+    let header_ = header.clone();
+    let mut writers: Vec<(&str, Writes)> = vec![
+        (
+            "a recording (record -o, --record)",
+            Box::new(move |p| Writer::create(p, &header_, cfg(false)).and_then(|w| w.finish()).map_err(|e| fail(&e))),
+        ),
+        (
+            "the rewind buffer or the rolling file",
+            Box::new(move |p| Writer::create(p, &header, cfg(true)).and_then(|w| w.finish()).map_err(|e| fail(&e))),
+        ),
+        ("a save of the flight recorder", Box::new(move |p| rolling.save_copy(p).map(|_| ()).map_err(|e| fail(&e)))),
+        (
+            "an export",
+            Box::new(move |p| {
+                let mut f = output::open(p, Existing::Replace, Some(owner)).map_err(|e| fail(&e))?;
+                f.write_all(b"exported").map_err(|e| fail(&e))
+            }),
+        ),
+        (
+            "a program's output",
+            Box::new(move |p| {
+                let mut f = output::open(p, Existing::Append, Some(owner)).map_err(|e| fail(&e))?;
+                f.write_all(b"printed").map_err(|e| fail(&e))
+            }),
+        ),
+    ];
+
+    let out = user_dir.join("out");
+    let linked_dir = user_dir.join("dir");
+    // Plants `how` and returns the path to write to.
+    let plant = |how: &str| -> PathBuf {
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&linked_dir);
+        let (path, link) = match how {
+            "a link to root's file" => {
+                std::os::unix::fs::symlink(&victim, &out).unwrap();
+                (out.clone(), Some(&out))
+            }
+            "a dangling link into root's directory" => {
+                std::os::unix::fs::symlink(&unmade, &out).unwrap();
+                (out.clone(), Some(&out))
+            }
+            // Root may make one to any file; a user only where
+            // fs.protected_hardlinks is off.
+            "a hard link to root's file" => {
+                std::fs::hard_link(&victim, &out).unwrap();
+                (out.clone(), None)
+            }
+            "a hard link to a file of root's anyone may write" => {
+                std::fs::hard_link(&open_victim, &out).unwrap();
+                (out.clone(), None)
+            }
+            "a directory linked to root's, at root's file" => {
+                std::os::unix::fs::symlink(&root_dir, &linked_dir).unwrap();
+                (linked_dir.join("victim"), Some(&linked_dir))
+            }
+            "a directory linked to root's, at a new name" => {
+                std::os::unix::fs::symlink(&root_dir, &linked_dir).unwrap();
+                (linked_dir.join("new"), Some(&linked_dir))
+            }
+            _ => unreachable!(),
+        };
+        // The user's link, as one of their programs would make it.
+        if let Some(link) = link {
+            std::os::unix::fs::lchown(link, Some(owner.0), Some(owner.1)).unwrap();
+        }
+        path
+    };
+    let plants = [
+        "a link to root's file",
+        "a dangling link into root's directory",
+        "a hard link to root's file",
+        "a hard link to a file of root's anyone may write",
+        "a directory linked to root's, at root's file",
+        "a directory linked to root's, at a new name",
+    ];
+    for (what, write) in writers.iter_mut() {
+        for how in plants {
+            let path = plant(how);
+            match write(&path) {
+                Ok(()) => panic!("{what} written through {how}"),
+                Err(e) => eprintln!("{what}, through {how}: refused: {e}"),
+            }
+            untouched();
+        }
+    }
+    // At the user's own path: written, and theirs. A file of the user's
+    // that exists is replaced (refused by the exclusive kind); one of
+    // root's is refused.
+    for (i, (what, write)) in writers.iter_mut().enumerate() {
+        let path = user_dir.join(format!("good-{i}"));
+        write(&path).unwrap_or_else(|e| panic!("{what} at a path of the user's: {e}"));
+        let m = std::fs::metadata(&path).unwrap();
+        assert_eq!((m.uid(), m.mode() & 0o777), (owner.0, 0o600), "{what}: the user's, private");
+        let again = write(&path);
+        assert_eq!(again.is_ok(), i != 1, "{what} at a file of the user's that exists: {again:?}");
+        // Even one anyone may write: the user would gain a file of root's.
+        let roots = user_dir.join(format!("roots-{i}"));
+        std::fs::write(&roots, b"root's").unwrap();
+        std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let refused = write(&roots).expect_err("a file of root's in the user's directory");
+        let m = std::fs::metadata(&roots).unwrap();
+        assert_eq!((&std::fs::read(&roots).unwrap()[..], m.uid()), (&b"root's"[..], 0), "{what}: {refused}");
+        eprintln!("{what}, at a file of root's anyone may write: refused: {refused}");
+    }
+    untouched();
+    drop(writers);
+    std::fs::remove_dir_all(&base).unwrap();
+}

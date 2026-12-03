@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::biography::Touches;
 use crate::codec;
 use crate::origin::{self, Origin};
+use crate::output::{self, Existing};
 
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"MVREC\0\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MVCK";
@@ -619,19 +620,9 @@ impl Out {
             touches.sort_unstable_by_key(|(o, _)| *o);
             (chunks, touches)
         };
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
-        #[cfg(unix)]
-        if let Some((uid, gid)) = owner {
-            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
-                .with_context(|| format!("handing {} to user {uid}", path.display()))?;
-        }
+        // A name the user gave (then numbered): what is there may be
+        // replaced, if it is a file of theirs.
+        let file = output::open(path, Existing::Replace, owner)?;
         let mut dst = BufWriter::new(file);
         let src = self.out.get_ref();
         copy_range(src, 0, self.header_len, &mut dst)?;
@@ -707,27 +698,14 @@ const SINK_DEPTH: usize = 4;
 impl Writer {
     /// Creates `path` (readable and writable by the owner only: a recording
     /// describes another process and may become sensitive once memory
-    /// contents can be captured).
+    /// contents can be captured). Never through a symbolic link, and a
+    /// file that exists is replaced only if it is a regular file of the
+    /// owner's with one name, unless `cfg.exclusive` refuses it (see
+    /// [`output::open`]). Readable too, for a copy of what it keeps
+    /// (`save_copy`).
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
-        let mut opts = OpenOptions::new();
-        // Readable too, for a copy of what it keeps (`save_copy`).
-        opts.read(true).write(true);
-        if cfg.exclusive {
-            opts.create_new(true);
-        } else {
-            opts.create(true).truncate(true);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
-        #[cfg(unix)]
-        if let Some((uid, gid)) = cfg.owner {
-            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
-                .with_context(|| format!("handing {} to user {uid}", path.display()))?;
-        }
+        let existing = if cfg.exclusive { Existing::Refuse } else { Existing::Replace };
+        let file = output::open(path, existing, cfg.owner)?;
         let mut out = BufWriter::new(file);
         let pos = write_header(&mut out, header)?;
         let index: SharedIndex = Arc::new(Mutex::new(Index::default()));

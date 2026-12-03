@@ -1,7 +1,7 @@
 //! Starting the target as our child (`mviewer run -- cmd`).
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
@@ -42,18 +42,14 @@ pub fn raise_open_files_limit() {
 ///
 /// The terminal belongs to the viewer's interface, so the child cannot use
 /// it: stdin is connected to /dev/null, and stdout and stderr go to `output`
-/// (appended) or are discarded when no file is given. Otherwise the child's
+/// (a file opened to append, as `mv_format::output` opens it: safely under
+/// sudo) or are discarded when no file is given. Otherwise the child's
 /// output would be painted over the interface.
-pub fn command(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Command> {
+pub fn command(program: &OsString, args: &[OsString], output: Option<File>) -> Result<Command> {
     let mut cmd = command_on_terminal(program, args);
     cmd.stdin(Stdio::null());
     match output {
-        Some(path) => {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .with_context(|| format!("opening {} for the program's output", path.display()))?;
+        Some(file) => {
             cmd.stdout(file.try_clone()?).stderr(file);
         }
         None => {
@@ -87,7 +83,7 @@ pub fn command_on_terminal(program: &OsString, args: &[OsString]) -> Command {
 ///
 /// `Command::spawn` returns only once `execve` has succeeded, so the first
 /// snapshot already shows the new program rather than a copy of mviewer.
-pub fn launch(program: &OsString, args: &[OsString], output: Option<&Path>) -> Result<Child> {
+pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Result<Child> {
     let mut cmd = command(program, args, output)?;
     cmd.spawn().with_context(|| format!("starting {}", program.to_string_lossy()))
 }
