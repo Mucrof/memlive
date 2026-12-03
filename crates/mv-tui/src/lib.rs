@@ -56,7 +56,7 @@ pub fn run_processes(sessions: Vec<sessions::Session>, follow: Option<&mut dyn F
 /// Runs the interface on processes set up by the caller. The mouse is the
 /// interface's unless `MVIEWER_NO_MOUSE` is set: most terminals then select
 /// text with Shift held.
-pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
+pub fn run_with(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()> {
     let mut terminal = ratatui::init();
     // Whether the terminal shows images (the pixel minimap), asked before
     // its input is read; a terminal that knows none of the questions may
@@ -67,16 +67,23 @@ pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()>
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     }
-    let result = event_loop(&mut terminal, procs, follow);
+    let result = event_loop(&mut terminal, &mut procs, follow);
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     }
     graphics::forget();
     ratatui::restore();
+    // Recordings that are kept go on until the collectors stop, from the
+    // interface's models.
+    procs.leave();
     result
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, mut procs: Processes, mut follow: Option<&mut dyn Follow>) -> Result<()> {
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    procs: &mut Processes,
+    mut follow: Option<&mut dyn Follow>,
+) -> Result<()> {
     let mut drawn = None;
     let mut last_draw = Instant::now();
     let mut dirty = true;

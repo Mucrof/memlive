@@ -301,13 +301,31 @@ impl Processes {
         let gone = |p: &Process| p.ended_at.is_some_and(|t| t.elapsed() >= keep);
         let Some(k) = (1..self.list.len()).find(|&k| k != self.active && gone(&self.list[k])) else { return false };
         // Its interface goes first: it holds senders its collectors wait
-        // for when they stop.
-        let pid = self.list.remove(k).app.target.pid;
+        // for when they stop. A recording kept goes on without it.
+        let mut gone = self.list.remove(k);
+        if gone.app.leave() {
+            gone.app.hand_over(&gone.rx);
+        }
+        let pid = gone.app.target.pid;
+        drop(gone);
         if self.active > k {
             self.active -= 1;
         }
         follow.unfollow(pid);
         true
+    }
+
+    /// The interface is done: each session whose recording is kept and goes
+    /// on hands its model over to the recorder (see [`App::leave`]), every
+    /// one told first and then each one drained, so that it takes about as
+    /// long as the slowest.
+    pub fn leave(&mut self) {
+        let leaving: Vec<bool> = self.list.iter_mut().map(|p| p.app.leave()).collect();
+        for (p, left) in self.list.iter_mut().zip(leaving) {
+            if left {
+                p.app.hand_over(&p.rx);
+            }
+        }
     }
 
     /// Advances every session's clock; true when the one shown needs a

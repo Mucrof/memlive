@@ -28,7 +28,22 @@ pub struct OutsideKeyframe {
     pub blocks: u64,
 }
 
-use crate::file::{Header, SharedIndex, Writer, WriterConfig};
+/// What the interface of a live session sends the recorder whose writer
+/// keeps no model.
+pub enum FromViewer {
+    /// A keyframe it was asked for.
+    Keyframe(OutsideKeyframe),
+    /// The session ends, and the recording is kept: the recorder passes
+    /// nothing more on and drops its end of the interface's stream, which
+    /// the interface applies to its end before it hands over its model.
+    Leaving,
+    /// The interface's model, after exactly the events passed on to it,
+    /// and a summarizer that holds its timeline: the writer goes on with
+    /// them (see [`Writer::take_over`]).
+    Model(Box<Model>, Box<dyn Summarizer>),
+}
+
+use crate::file::{Header, SharedIndex, Summarizer, Writer, WriterConfig};
 use crate::flight::{Flight, FlightConfig, Save};
 
 /// Size counters the interface can show while recording.
@@ -45,8 +60,9 @@ pub struct RecordingStats {
     /// that holds contents must say so.
     pub captures: AtomicU64,
     pub captured_bytes: AtomicU64,
-    /// What the flight recorder has to tell the user, oldest first: the caller
-    /// takes them ([`RecordingStats::take_notes`]).
+    /// What the recorder has to tell the user once nobody watches the
+    /// stream any more (the flight recorder; a hand-over that failed), oldest
+    /// first: the caller takes them ([`RecordingStats::take_notes`]).
     pub notes: Mutex<Vec<String>>,
     /// Recordings the flight recorder saved.
     pub saves: AtomicU64,
@@ -115,6 +131,9 @@ impl Recorder {
     /// keyframes in the stream it passes on (`Message::KeyframeWanted`), and
     /// takes them from `keyframes`. That channel must not be bounded: the
     /// interface answers while this thread may be waiting to pass it events.
+    /// When the session ends, the interface of a recording that is kept hands
+    /// its model over through it ([`FromViewer::Leaving`]), and the writer
+    /// applies the events after.
     pub fn spawn_live(
         path: &Path,
         header: &Header,
@@ -122,7 +141,7 @@ impl Recorder {
         input: Receiver<Message>,
         output: SyncSender<Message>,
         limit: Option<u64>,
-        keyframes: Receiver<OutsideKeyframe>,
+        keyframes: Receiver<FromViewer>,
     ) -> Result<Recorder> {
         Recorder::start(path, header, cfg, input, output, limit, None, Some(keyframes), None)
     }
@@ -136,7 +155,7 @@ impl Recorder {
         output: SyncSender<Message>,
         limit: Option<u64>,
         initial: Option<Model>,
-        outside: Option<Receiver<OutsideKeyframe>>,
+        outside: Option<Receiver<FromViewer>>,
         flight: Option<FlightConfig>,
     ) -> Result<Recorder> {
         let exit_only = cfg.forward_exit_only;
@@ -190,7 +209,7 @@ fn run(
     stats: &RecordingStats,
     limit: Option<u64>,
     exit_only: bool,
-    outside: Option<Receiver<OutsideKeyframe>>,
+    mut outside: Option<Receiver<FromViewer>>,
     mut flight: Option<Flight>,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
@@ -198,7 +217,8 @@ fn run(
     let mut failed: Option<anyhow::Error> = None;
     let mut full = false;
     let mut said_rolling = false;
-    let mut viewer_gone = false;
+    // Where everything goes on to, until the viewer is gone.
+    let mut output = Some(output);
     // When the flight recorder last gave back what is older than its window.
     let mut window_kept = Instant::now();
     loop {
@@ -208,17 +228,39 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut result = Ok(());
-        // Keyframes the interface made, before the events after them.
-        if let Some(keyframes) = &outside
-            && failed.is_none()
-            && !full
-        {
-            while let Ok(k) = keyframes.try_recv() {
-                result = writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks);
-                if result.is_err() {
-                    break;
+        // What the interface sent: the keyframes it made, before the events
+        // after them, and its leaving.
+        let mut left = false;
+        if let Some(from) = &outside {
+            while let Ok(m) = from.try_recv() {
+                match m {
+                    FromViewer::Keyframe(k) if failed.is_none() && !full && result.is_ok() => {
+                        result = writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks)
+                    }
+                    FromViewer::Leaving => {
+                        left = true;
+                        break;
+                    }
+                    FromViewer::Keyframe(_) | FromViewer::Model(..) => {}
                 }
             }
+            if left {
+                // Everything recorded so far was passed on: the interface
+                // applies it to the end of its stream, then hands over.
+                output = None;
+                let recording = failed.is_none() && !full && result.is_ok();
+                match take_over(&mut writer, from, recording) {
+                    Ok(Some(why)) => stats.note(format!(
+                        "the recording has no keyframes after the session ended, and no summary (a replay \
+                         reads all of it to draw the timeline): {why}"
+                    )),
+                    Ok(None) => {}
+                    Err(e) => result = Err(e),
+                }
+            }
+        }
+        if left {
+            outside = None;
         }
         let mut msg = msg;
         // What the caller gets of the events: all of them, a copy each,
@@ -271,9 +313,12 @@ fn run(
                         stats.kept_from_ns.store(from, Ordering::Relaxed);
                         if !said_rolling {
                             said_rolling = true;
-                            let _ = output.send(Message::Warning(format!(
-                                "the rewind buffer reached its size limit ({size}): it keeps the latest part from now on"
-                            )));
+                            tell(&output, || {
+                                format!(
+                                    "the rewind buffer reached its size limit ({size}): it keeps the latest part \
+                                     from now on"
+                                )
+                            });
                         }
                     }
                     // No keyframe to start from yet: try again later.
@@ -284,9 +329,12 @@ fn run(
                             Err(e) => format!(" ({e:#})"),
                             _ => String::new(),
                         };
-                        let _ = output.send(Message::Warning(format!(
-                            "the recording reached its size limit ({size}): later events are shown but not kept{why}"
-                        )));
+                        tell(&output, || {
+                            format!(
+                                "the recording reached its size limit ({size}): later events are shown but not \
+                                 kept{why}"
+                            )
+                        });
                     }
                 }
             }
@@ -323,25 +371,25 @@ fn run(
             }
         }
         if let Err(e) = result {
-            let _ = output.send(Message::Warning(format!("recording stopped: {e:#}")));
+            tell(&output, || format!("recording stopped: {e:#}"));
             failed = Some(e);
         }
         if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty()))
-            && !viewer_gone
-            && output.send(msg).is_err()
+            && let Some(out) = &output
+            && out.send(msg).is_err()
         {
             // The viewer quit; keep recording until the collectors stop.
-            viewer_gone = true;
+            output = None;
         }
         // A keyframe asked for goes after the batch that made it due, so
         // that the interface has applied those events when it reads this.
         if outside.is_some()
             && failed.is_none()
             && let Some(at) = writer.keyframe_wanted()
-            && !viewer_gone
-            && output.send(Message::KeyframeWanted(at)).is_err()
+            && let Some(out) = &output
+            && out.send(Message::KeyframeWanted(at)).is_err()
         {
-            viewer_gone = true;
+            output = None;
         }
     }
     // The end: a save that waits is made now; if none was ever made, the
@@ -364,6 +412,33 @@ fn run(
 
 /// How often the flight recorder gives back what is older than its window.
 const WINDOW_EVERY: Duration = Duration::from_secs(1);
+
+/// Warns the viewer, if there is one still.
+fn tell(output: &Option<SyncSender<Message>>, text: impl FnOnce() -> String) {
+    if let Some(out) = output {
+        let _ = out.send(Message::Warning(text()));
+    }
+}
+
+/// The interface of a live session leaves: it applies what was passed on to it,
+/// answering the keyframe requests in it, until its stream ends, then hands
+/// over its model and timeline, which the writer takes over while `recording`.
+/// Waits for that. Returns why the writer goes on without a model, if it does,
+/// or the error that stops the recording.
+fn take_over(writer: &mut Writer, from: &Receiver<FromViewer>, recording: bool) -> Result<Option<String>> {
+    loop {
+        match from.recv() {
+            Ok(FromViewer::Keyframe(k)) if recording => writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks)?,
+            Ok(FromViewer::Model(model, summary)) if recording => {
+                return Ok(writer.take_over(*model, summary).err().map(|e| format!("{e:#}")));
+            }
+            Ok(FromViewer::Model(..)) => return Ok(None),
+            Ok(FromViewer::Keyframe(_) | FromViewer::Leaving) => {}
+            Err(_) if recording => return Ok(Some("the interface ended without handing its model over".into())),
+            Err(_) => return Ok(None),
+        }
+    }
+}
 
 /// Makes a save of the flight recorder: gives back what lies before its
 /// window, copies the rest, and tells the user what it holds and why it was

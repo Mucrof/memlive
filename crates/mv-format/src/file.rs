@@ -874,11 +874,44 @@ impl Writer {
     /// Takes keyframes from outside from now on (see [`Writer::add_keyframe`])
     /// instead of applying events to a model of its own: for a live session
     /// whose interface applies them anyway. Not for the snapshots level, which
-    /// writes nothing but keyframes.
+    /// writes nothing but keyframes. A summary, which needs the model, comes
+    /// with the model if one is handed over ([`Writer::take_over`]); none is
+    /// kept until then.
     pub fn keyframes_from_outside(&mut self) {
         if self.cfg.snapshots_every.is_none() {
             self.external = true;
+            self.summary = None;
         }
+    }
+
+    /// Whether keyframes come from outside (see
+    /// [`Writer::keyframes_from_outside`]).
+    pub fn takes_keyframes_from_outside(&self) -> bool {
+        self.external
+    }
+
+    /// The one who made the keyframes from outside hands over its `model`
+    /// and the `summary` it kept (a recording kept with `--record` whose
+    /// interface leaves): from now on this writer applies every event to that
+    /// model, has the summary observe it, and makes its own keyframes. The
+    /// model must have applied exactly the events recorded so far; if it has
+    /// not, nothing is taken, the recording goes on without keyframes or a
+    /// summary, and the counts are returned as an error.
+    pub fn take_over(&mut self, model: Model, summary: Box<dyn Summarizer>) -> Result<()> {
+        let written = self.written_events + self.pending.len() as u64;
+        if !self.external || model.events_applied() != written {
+            bail!(
+                "a model that applied {} events handed over to a recording of {written} events{}",
+                model.events_applied(),
+                if self.external { "" } else { " that keeps its own" }
+            );
+        }
+        self.model = model;
+        self.summary = Some(summary);
+        self.external = false;
+        self.asked = None;
+        self.told = false;
+        Ok(())
     }
 
     /// The position at which a keyframe is wanted from outside, once: the

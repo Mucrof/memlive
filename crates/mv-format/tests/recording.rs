@@ -159,6 +159,53 @@ fn keyframes_from_outside_replay_like_the_writers_own() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A recording kept with `--record`: when the interface leaves, it hands its
+/// model and summary over, and the writer goes on with them, making its own
+/// keyframes. The recording replays exactly on both sides of the hand-over, and
+/// its summary is the one handed over, having seen every event after it. A
+/// model that applied other events than were recorded is refused, and the
+/// recording goes on without one.
+#[test]
+fn a_writer_goes_on_from_a_model_handed_over() {
+    let events = session(20_000, 11);
+    let path = temp_path("take-over");
+    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    w.keyframes_from_outside();
+    let mut model = Model::default();
+    let cut = 9_991;
+    for batch in events[..cut].chunks(97) {
+        for e in batch {
+            model.apply_ref(e);
+            w.push(e.clone()).unwrap();
+        }
+        if w.keyframe_wanted().is_some() {
+            let raw = mv_format::codec::encode_model(&model).unwrap();
+            w.add_keyframe(raw, model.events_applied(), model.last_ts_ns(), model.heap().len() as u64).unwrap();
+        }
+    }
+    let mut short = Model::default();
+    events[..cut - 1].iter().for_each(|e| short.apply_ref(e));
+    assert!(w.take_over(short, Box::new(Counting(0))).is_err(), "one event short");
+    assert!(w.takes_keyframes_from_outside());
+    w.take_over(model, Box::new(Counting(0))).unwrap();
+    assert!(!w.takes_keyframes_from_outside());
+    for e in &events[cut..] {
+        w.push(e.clone()).unwrap();
+        assert_eq!(w.keyframe_wanted(), None, "the writer makes its own keyframes now");
+    }
+    w.finish().unwrap();
+    let mut reader = Reader::open(&path).unwrap();
+    assert_eq!(reader.summary(), Some(20_000u64.to_le_bytes().to_vec()), "the summary saw every event");
+    let after = reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe && c.first_index > cut as u64).count();
+    assert!(after >= 2, "keyframes after the hand-over: {after}");
+    let mut player = Player::new(reader);
+    for n in [0usize, 5_000, cut - 1, cut, cut + 1, 15_000, 19_999, 20_000, 12_345] {
+        player.seek_index(n as u64).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, n), "position {n}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The interface answers a keyframe request where it stands, but the recorder
 /// may have written chunks of later events by the time the answer comes, so the
 /// keyframe follows them in the file. Every position still replays exactly.

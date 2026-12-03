@@ -121,6 +121,10 @@ pub struct Mark {
     /// Set by the user rather than by the program. A program can mark many
     /// moments a second; the user's few marks are named first.
     pub own: bool,
+    /// Set while looking at the past, and kept for this session only: no
+    /// event records it, so a recording's summary leaves it out.
+    #[serde(skip)]
+    pub session: bool,
 }
 
 /// The lowest, highest and latest value a quantity took in a bucket of
@@ -314,9 +318,12 @@ impl Timeline {
         self.events[b] = self.events[b].saturating_add(1);
         match &e.body {
             Body::Counters(c) => self.rss[b].add(c.rss),
-            Body::Mark { label } => {
-                self.marks.push(Mark { t: e.ts_ns, label: label.clone(), own: e.src == Source::Launcher })
-            }
+            Body::Mark { label } => self.marks.push(Mark {
+                t: e.ts_ns,
+                label: label.clone(),
+                own: e.src == Source::Launcher,
+                session: false,
+            }),
             // Reported by eBPF and again by /proc (see `Model::execs`).
             Body::Exec { name }
                 if !self.execs.last().is_some_and(|(t, n)| n == name && e.ts_ns.abs_diff(*t) < 2_000_000_000) =>
@@ -611,6 +618,13 @@ impl mv_format::Summarizer for TimelineSummary {
 /// A summarizer of the timeline, for a recording that is kept.
 pub fn summarizer() -> Box<dyn mv_format::Summarizer> {
     Box::new(TimelineSummary { timeline: Timeline::default() })
+}
+
+/// A summarizer that goes on from `timeline`: an interface's, handed over
+/// with its model to the recorder when the session ends, after exactly the
+/// events recorded so far.
+pub fn summarizer_from(timeline: Timeline) -> Box<dyn mv_format::Summarizer> {
+    Box::new(TimelineSummary { timeline })
 }
 
 /// The timeline a recording's summary holds, if it is of this version.

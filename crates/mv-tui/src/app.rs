@@ -447,8 +447,9 @@ pub struct App {
     status: Option<(String, Instant)>,
     /// The time of the latest wrong free said on the status line.
     error_announced_ns: u64,
-    /// Where keyframes go when the recorder keeps no model.
-    keyframes: Option<std::sync::mpsc::Sender<mv_format::OutsideKeyframe>>,
+    /// Where keyframes go when the recorder keeps no model, and the model when
+    /// the session ends, for a recording that is kept.
+    keyframes: Option<std::sync::mpsc::Sender<mv_format::FromViewer>>,
     pub last_warning: Option<String>,
     pub mappings_selected: usize,
     pub mappings_sort: SortKey,
@@ -1027,9 +1028,37 @@ impl App {
 
     /// Makes the recording's keyframes from this session's model, for a
     /// recorder that keeps none.
-    pub fn with_keyframes(mut self, tx: std::sync::mpsc::Sender<mv_format::OutsideKeyframe>) -> App {
+    pub fn with_keyframes(mut self, tx: std::sync::mpsc::Sender<mv_format::FromViewer>) -> App {
         self.keyframes = Some(tx);
         self
+    }
+
+    /// The session ends. A recording that is kept and whose keyframes this
+    /// interface makes goes on after it, until the collectors stop: its
+    /// recorder is told, passes nothing more on, and waits for
+    /// [`App::hand_over`]. True if there is one to hand over to.
+    pub fn leave(&mut self) -> bool {
+        let kept = self.recording.as_ref().is_some_and(|r| r.kept);
+        kept && self.keyframes.as_ref().is_some_and(|tx| tx.send(mv_format::FromViewer::Leaving).is_ok())
+    }
+
+    /// After [`App::leave`]: applies what the recorder passed on, to the end
+    /// of `stream`, answering the keyframe requests in it, then hands the
+    /// model and the timeline over to the recorder, whose writer goes on
+    /// with them. The session shows nothing after.
+    pub fn hand_over(&mut self, stream: &Receiver<Message>) {
+        while let Ok(msg) = stream.recv() {
+            self.ingest(msg);
+        }
+        let Some(tx) = self.keyframes.take() else { return };
+        let mut timeline = std::mem::take(&mut self.timeline);
+        // Not the recording's: marks kept for this session only, which are
+        // no events, and the origin of a clock shared with other processes,
+        // which a replay sets for itself.
+        timeline.marks.retain(|m| !m.session);
+        timeline.origin = None;
+        let model = Box::new(std::mem::take(&mut self.live));
+        let _ = tx.send(mv_format::FromViewer::Model(model, crate::history::summarizer_from(timeline)));
     }
 
     pub fn ingest(&mut self, msg: Message) {
@@ -1044,7 +1073,7 @@ impl App {
                         ts: self.live.last_ts_ns(),
                         blocks: self.live.heap().len() as u64,
                     };
-                    let _ = tx.send(keyframe);
+                    let _ = tx.send(mv_format::FromViewer::Keyframe(keyframe));
                 }
             }
             Message::Events(events) => {
@@ -1408,7 +1437,7 @@ impl App {
             }
         } else {
             let t = self.playhead();
-            self.timeline.marks.push(Mark { t, label: label.clone(), own: true });
+            self.timeline.marks.push(Mark { t, label: label.clone(), own: true, session: true });
             self.set_status(format!("{label} set at +{:.1}s (kept for this session only)", self.timeline.rel(t)));
         }
     }

@@ -1878,19 +1878,21 @@ fn start_recording(
     // exists there is opened. It is capped; a recording asked for with
     // --record is not.
     let owner = invoking_user();
+    // The recording of a live session takes its keyframes from the
+    // interface's model rather than keep a model of its own: the interface
+    // applies every event anyway. When the session ends, the interface hands
+    // its model over to a recording that is kept, which goes on until the
+    // collectors stop. A forked child's recording, which starts from its
+    // parent's model, keeps one.
+    let outside = initial.is_none();
     // A recording that is kept ends with the summary of its timeline, so
-    // that replaying it later need not read all of it.
-    let summarizer = (*kept).then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory);
+    // that replaying it later need not read all of it: the interface's
+    // timeline, handed over with its model, or the writer's.
+    let summarizer = (*kept && !outside).then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory);
     let cfg = WriterConfig { exclusive: !*kept, owner, summarizer, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
-    // The rewind buffer of a live session takes its keyframes from the
-    // interface's model rather than keep a model of its own: the interface
-    // applies every event anyway. A kept recording still keeps one, for its
-    // summary, and so does a forked child's, which starts from its parent's
-    // model.
-    let outside = !*kept && initial.is_none();
     let (keyframes, outside_keyframes) = mpsc::channel();
     let header = recording_header(target);
     let recorder = if outside {
@@ -1941,7 +1943,7 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
             mv_core::units::format_size(stats.captured_bytes.load(std::sync::atomic::Ordering::Relaxed))
         ),
     };
-    let report = match &finished {
+    let mut report = match &finished {
         Ok(()) => format!(
             "recorded {events} events ({}) to {}{contents}; replay with: mviewer replay {}",
             mv_core::units::format_size(bytes),
@@ -1950,6 +1952,10 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
         ),
         Err(e) => format!("the recording at {} is incomplete: {e:#}", path.display()),
     };
+    // What the recorder said once nobody watched any more.
+    for note in stats.take_notes() {
+        report.push_str(&format!("\n{}: {note}", path.display()));
+    }
     Some(Kept { path, report, complete: finished.is_ok() })
 }
 

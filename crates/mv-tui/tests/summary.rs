@@ -3,7 +3,8 @@
 //! of the same events.
 
 use mv_core::{Body, Counters, Event, Message, Perms, Source, Vma, VmaKind};
-use mv_format::{Header, Player, Reader, Writer, WriterConfig};
+use mv_format::{ChunkKind, Header, Player, Reader, Recorder, Writer, WriterConfig};
+use mv_tui::history::{Mark, RecordingInfo, Timeline};
 use mv_tui::{App, TargetSummary};
 
 /// A thread's running totals: (time, allocations, frees).
@@ -72,9 +73,12 @@ fn a_replay_starts_from_the_summary_of_what_was_shown_live() {
     live.ingest(Message::Events(events));
     let replay = App::new(target()).replaying(Player::new(Reader::open(&path).unwrap()));
     std::fs::remove_file(&path).unwrap();
-    // Field by field: the threads are in a hash map, whose order differs
-    // from one map to the next.
-    let (r, l) = (&replay.timeline, &live.timeline);
+    same_timeline(&replay.timeline, &live.timeline);
+}
+
+/// Field by field: the threads are in a hash map, whose order differs from
+/// one map to the next.
+fn same_timeline(r: &Timeline, l: &Timeline) {
     assert!(!r.marks.is_empty() && !r.heap.is_empty() && !r.threads.is_empty());
     assert_eq!((&r.events, &r.rss, &r.heap, r.bucket_ns), (&l.events, &l.rss, &l.heap, l.bucket_ns));
     assert_eq!(
@@ -87,4 +91,70 @@ fn a_replay_starts_from_the_summary_of_what_was_shown_live() {
         v
     };
     assert_eq!(threads(r), threads(l), "the replay's threads are the live ones");
+}
+
+/// A recording kept with `--record`: the interface makes its keyframes, and
+/// when it leaves it hands its model and its timeline over to the recorder,
+/// which records the events that come after (until the collectors stop) from
+/// them. The replay's timeline is the one an interface that saw every event
+/// shows, without the mark kept for the session only, and the recording replays
+/// to its last event.
+#[test]
+fn a_kept_recording_goes_on_from_the_interfaces_model_after_it_leaves() {
+    let events = events();
+    let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-handover.mvr", std::process::id()));
+    let header = Header { version: mv_format::file::VERSION, tool: "test".into(), target_pid: 7, ..Default::default() };
+    let (in_tx, in_rx) = std::sync::mpsc::channel();
+    let (to_ui, rx) = mv_core::pipeline();
+    let (keyframes, outside) = std::sync::mpsc::channel();
+    // A keyframe every thousand events, so that the interface makes some
+    // and the writer some after it.
+    let cfg = WriterConfig { keyframe_every_events: 1_000, ..WriterConfig::default() };
+    let recorder = Recorder::spawn_live(&path, &header, cfg, in_rx, to_ui, None, outside).unwrap();
+    let stats = recorder.stats();
+    let player = Player::new(Reader::open_live(&path, recorder.index()).unwrap());
+    let info = RecordingInfo { path: path.clone(), stats: stats.clone(), kept: true };
+    let (marks, _marks) = std::sync::mpsc::sync_channel(16);
+    let mut app = App::new(target()).with_recording(player, info, marks).with_keyframes(keyframes);
+    let cut = 12_001;
+    let mut sent = 0;
+    for batch in events[..cut].chunks(500) {
+        in_tx.send(Message::Events(batch.to_vec())).unwrap();
+        sent += batch.len() as u64;
+        while app.live().events_applied() < sent {
+            app.ingest(rx.recv().unwrap());
+        }
+    }
+    let t = app.live().last_ts_ns();
+    app.timeline.marks.push(Mark { t, label: "for this session only".into(), own: true, session: true });
+    assert!(app.leave());
+    app.hand_over(&rx);
+    for batch in events[cut..].chunks(500) {
+        in_tx.send(Message::Events(batch.to_vec())).unwrap();
+    }
+    drop(in_tx);
+    recorder.finish().unwrap();
+    assert_eq!(stats.take_notes(), Vec::<String>::new());
+
+    let mut reader = Reader::open(&path).unwrap();
+    assert!(reader.summary().is_some(), "the summary handed over is stored");
+    let keyframes = |from: usize, to: usize| {
+        reader
+            .chunks()
+            .iter()
+            .filter(|c| c.kind == ChunkKind::Keyframe && (from as u64..to as u64).contains(&c.first_index))
+            .count()
+    };
+    assert!(keyframes(1, cut) >= 10, "the interface's keyframes: {}", keyframes(1, cut));
+    let after = keyframes(cut + 1, events.len() + 1);
+    assert!(after >= 6, "the writer's own, after the hand-over: {after}");
+    let mut live = App::new(target());
+    live.ingest(Message::Events(events.clone()));
+    let replay = App::new(target()).replaying(Player::new(Reader::open(&path).unwrap()));
+    std::fs::remove_file(&path).unwrap();
+    same_timeline(&replay.timeline, &live.timeline);
+    assert!(replay.timeline.marks.iter().all(|m| m.label.as_ref() != "for this session only"));
+    let (shown, expected) = (replay.view().heap().total(), live.live().heap().total());
+    assert_eq!((shown.live_bytes, shown.live_count), (expected.live_bytes, expected.live_count));
+    assert_eq!(replay.view().events_applied(), events.len() as u64);
 }

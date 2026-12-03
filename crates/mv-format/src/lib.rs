@@ -23,4 +23,4 @@ pub use file::{
     ChunkKind, ChunkMeta, Header, Index, Reader, SharedIndex, Summarizer, SummarizerFactory, Writer, WriterConfig,
 };
 pub use player::{Player, Stop};
-pub use recorder::{OutsideKeyframe, Recorder, RecordingStats};
+pub use recorder::{FromViewer, OutsideKeyframe, Recorder, RecordingStats};
