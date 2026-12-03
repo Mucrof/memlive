@@ -158,7 +158,9 @@ pub struct Agent {
     injected: Option<Injected>,
 }
 
-/// An agent loaded into a running program: what detaching it calls there.
+/// An agent loaded into a running program: what detaching it calls there
+/// (x86-64 only, as the loading).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct Injected {
     pid: u32,
     /// The address of `mviewer_agent_detach` in the program.
@@ -549,8 +551,10 @@ pub struct AgentReader {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     rings: OwnedFd,
     _library: OwnedFd,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
