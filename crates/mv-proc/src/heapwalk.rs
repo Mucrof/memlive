@@ -721,6 +721,22 @@ fn tls_offset(
     Some((offset, held))
 }
 
+/// The brk heap: its `[heap]` mappings, which the kernel can show as
+/// several that touch (as on arm64, where it split one at a 2 MiB boundary), as
+/// one range.
+fn brk_heap(maps: &[Vma]) -> Option<std::ops::Range<u64>> {
+    let mut parts = maps.iter().filter(|v| v.name.as_deref() == Some("[heap]"));
+    let first = parts.next()?;
+    let mut end = first.end;
+    for v in parts {
+        if v.start != end {
+            break;
+        }
+        end = v.end;
+    }
+    Some(first.start..end)
+}
+
 /// Private writable anonymous memory, the brk heap included: where an
 /// arena's chunks can be.
 fn anonymous_areas(maps: &[Vma]) -> Vec<(u64, u64)> {
@@ -1033,7 +1049,7 @@ fn walk_arenas(
 ) -> HeapWalk {
     let mut out = HeapWalk::default();
     let Arenas { heaps, states, par } = arenas;
-    let heap_vma = maps.iter().find(|v| v.name.as_deref() == Some("[heap]"));
+    let heap_vma = brk_heap(maps);
     let sbrk_base = par.map(|p| p.sbrk_base).filter(|&b| b != 0);
     let mut raws: Vec<Raw> = Vec::new();
     // Which chunks of `raws` each heap or segment holds, and whose arena it
@@ -1075,7 +1091,7 @@ fn walk_arenas(
                 binned: binned.collect(),
             });
         } else if main {
-            match heap_vma.filter(|v| (v.start..v.end).contains(&s.top)) {
+            match heap_vma.clone().filter(|v| v.contains(&s.top)) {
                 Some(v) => {
                     let top_end = s.top + (w.u64(s.top + 8).unwrap_or(0) & !SIZE_BITS);
                     // The first chunk: where `sbrk_base` says, after the
@@ -1083,7 +1099,7 @@ fn walk_arenas(
                     // start of its brk heap; without `mp_`, at the heap's
                     // start, or, in a static program, where a walk from it
                     // reaches the top chunk.
-                    let start = match sbrk_base.filter(|b| (v.start..v.end).contains(b)) {
+                    let start = match sbrk_base.filter(|b| v.contains(b)) {
                         Some(b) => Some(b.next_multiple_of(16)),
                         None if !is_static => Some(v.start),
                         None => (v.start..v.start.saturating_add(64 << 10).min(s.top))
@@ -1385,7 +1401,7 @@ fn walk_arenas(
             thp => thp,
         },
         heap_info: l.heap_info,
-        brk_end: heap_vma.map(|v| v.end),
+        brk_end: heap_vma.as_ref().map(|v| v.end),
         heaps: &heaps,
     };
     let free = |r: &Raw| !r.top && (!r.in_use || fast.contains(&r.addr));
@@ -1994,12 +2010,25 @@ mod tests {
         let tp = h + 0xd00;
         mem.put_u64(tp - 0x40, tc + 16);
         let threads = [StoppedThread { tid: 7, fs_base: tp, ip: 0, regs: [0; 16], signal: 0 }];
-        let maps = vec![file(data, data + 0x2000, "/prog"), named(anon(h, h + 0x2000, "rw-p"), "[heap]")];
-        let walk = walk(&mem, &maps, &threads, &Glibc::statically_linked("/prog"), false).unwrap().unwrap();
-        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
-        assert_eq!(walk.arenas[0].heaps, vec![(tc, h + 0x2000)]);
-        let states: Vec<ChunkState> = walk.chunks.iter().map(|c| c.state).collect();
-        assert_eq!(states, vec![ChunkState::TcacheStruct { tid: 7 }, ChunkState::Tcache { tid: 7 }, ChunkState::Top]);
+        let one = vec![file(data, data + 0x2000, "/prog"), named(anon(h, h + 0x2000, "rw-p"), "[heap]")];
+        // The kernel can show the brk heap as two mappings that touch (on
+        // arm64 it split one at a 2 MiB boundary): the top chunk lies in the
+        // second.
+        let split = vec![
+            file(data, data + 0x2000, "/prog"),
+            named(anon(h, h + 0x1000, "rw-p"), "[heap]"),
+            named(anon(h + 0x1000, h + 0x2000, "rw-p"), "[heap]"),
+        ];
+        for maps in [one, split] {
+            let walk = walk(&mem, &maps, &threads, &Glibc::statically_linked("/prog"), false).unwrap().unwrap();
+            assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+            assert_eq!(walk.arenas[0].heaps, vec![(tc, h + 0x2000)]);
+            let states: Vec<ChunkState> = walk.chunks.iter().map(|c| c.state).collect();
+            assert_eq!(
+                states,
+                vec![ChunkState::TcacheStruct { tid: 7 }, ChunkState::Tcache { tid: 7 }, ChunkState::Top]
+            );
+        }
     }
 
     /// `mp_` as a program linked statically with glibc 2.43 had it.
