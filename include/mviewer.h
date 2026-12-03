@@ -25,7 +25,8 @@
  * that says where it is and that its arguments are in the first three
  * argument registers. mviewer puts a uprobe on it when it attaches. Without
  * that, it costs the `nop` and placing the arguments. On other machines
- * than x86-64, or with MVIEWER_NO_USDT defined, the probes are left out.
+ * than x86-64 and aarch64, or with MVIEWER_NO_USDT defined, the probes are
+ * left out.
  */
 #ifndef MVIEWER_H
 #define MVIEWER_H
@@ -44,13 +45,12 @@ extern void mviewer_mark(const char *label) __attribute__((weak));
 }
 #endif
 
-#if defined(__x86_64__) && !defined(MVIEWER_NO_USDT)
+#if (defined(__x86_64__) || defined(__aarch64__)) && !defined(MVIEWER_NO_USDT)
 /* A USDT probe named `name`: a nop, and a note in .note.stapsdt with its
  * address, the address of the .stapsdt.base section (which tells a
- * prelinked file's move), no semaphore, and where the three arguments are.
- * The constraints put them in rdi, rsi and rdx, as the note says. */
-#define MV__PROBE(name, a, b, c)                                               \
-    __asm__ __volatile__(                                                      \
+ * prelinked file's move), no semaphore, and where the three arguments are
+ * (`args`, in the note's format). */
+#define MV__NOTE(name, args)                                                   \
         "990: nop\n"                                                           \
         ".pushsection .note.stapsdt,\"?\",\"note\"\n"                          \
         ".balign 4\n"                                                          \
@@ -62,7 +62,7 @@ extern void mviewer_mark(const char *label) __attribute__((weak));
         ".8byte 0\n"                                                           \
         ".asciz \"mviewer\"\n"                                                 \
         ".asciz \"" name "\"\n"                                                \
-        ".asciz \"8@%%rdi 8@%%rsi 8@%%rdx\"\n"                                  \
+        ".asciz \"" args "\"\n"                                                \
         "994: .balign 4\n"                                                     \
         ".popsection\n"                                                        \
         ".ifndef _.stapsdt.base\n"                                             \
@@ -72,10 +72,30 @@ extern void mviewer_mark(const char *label) __attribute__((weak));
         "_.stapsdt.base: .space 1\n"                                           \
         ".size _.stapsdt.base, 1\n"                                            \
         ".popsection\n"                                                        \
-        ".endif\n"                                                             \
-        :                                                                      \
-        : "D"((const void *)(a)), "S"((const void *)(b)), "d"((size_t)(c))     \
-        : "memory")
+        ".endif\n"
+
+#if defined(__x86_64__)
+/* The constraints put the arguments in rdi, rsi and rdx, as the note says. */
+#define MV__PROBE(name, a, b, c)                                               \
+    __asm__ __volatile__(MV__NOTE(name, "8@%%rdi 8@%%rsi 8@%%rdx")            \
+                         :                                                     \
+                         : "D"((const void *)(a)), "S"((const void *)(b)),     \
+                           "d"((size_t)(c))                                    \
+                         : "memory")
+#else
+/* aarch64: register variables put the arguments in x0, x1 and x2, as the
+ * note says. */
+#define MV__PROBE(name, a, b, c)                                               \
+    do {                                                                       \
+        register const void *mv__x0 __asm__("x0") = (const void *)(a);        \
+        register const void *mv__x1 __asm__("x1") = (const void *)(b);        \
+        register size_t mv__x2 __asm__("x2") = (size_t)(c);                   \
+        __asm__ __volatile__(MV__NOTE(name, "8@x0 8@x1 8@x2")                 \
+                             :                                                 \
+                             : "r"(mv__x0), "r"(mv__x1), "r"(mv__x2)           \
+                             : "memory");                                      \
+    } while (0)
+#endif
 #else
 #define MV__PROBE(name, a, b, c) ((void)0)
 #endif

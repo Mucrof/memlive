@@ -87,11 +87,16 @@ fn the_annotations_are_usdt_probes_in_the_program() {
     names.dedup();
     assert_eq!(names, vec!["mark", "pool_alloc", "pool_free"], "{probes:?}");
     let file = std::fs::File::open(path).unwrap();
+    // The first three argument registers, and a nop, of the machine.
+    let (args, nop): (&str, &[u8]) = match () {
+        _ if cfg!(target_arch = "aarch64") => ("8@x0 8@x1 8@x2", &[0x1f, 0x20, 0x03, 0xd5]),
+        _ => ("8@%rdi 8@%rsi 8@%rdx", &[0x90]),
+    };
     for p in &probes {
-        assert_eq!(p.args, "8@%rdi 8@%rsi 8@%rdx");
-        let mut byte = [0u8];
-        file.read_exact_at(&mut byte, p.offset).unwrap();
-        assert_eq!(byte[0], 0x90, "{} at {:#x} is a nop", p.name, p.offset);
+        assert_eq!(p.args, args);
+        let mut code = vec![0u8; nop.len()];
+        file.read_exact_at(&mut code, p.offset).unwrap();
+        assert_eq!(code, nop, "{} at {:#x} is a nop", p.name, p.offset);
     }
 }
 
