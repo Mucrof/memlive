@@ -1,8 +1,10 @@
 /* A program that turns against mviewer, for the tests in tests/untrusted.rs:
  *
  *   untrusted rings
+ *   untrusted idle
+ *   untrusted dlmopen
  *
- * damages the preload agent's shared memory. It allocates and frees
+ * `rings` damages the preload agent's shared memory. It allocates and frees
  * blocks until it finds the agent's rings, printing "waiting" first: the
  * descriptor named in MVIEWER_AGENT_FD (it was launched with the agent),
  * or else the memory file "mviewer-agent-rings" among its descriptors (the
@@ -17,11 +19,21 @@
  * 12345 bytes, which the test looks for, prints "done", and waits for its
  * input to close.
  *
+ * `idle` prints "waiting", then allocates and frees a block every 10 ms
+ * while it waits for a line on its input (the test meanwhile replaces its
+ * files, or loads the agent into it); at each line it allocates and frees
+ * the ten blocks of 12345 bytes and prints "done"; it ends when its input
+ * closes. `dlmopen` does the same once it has loaded a second C library in
+ * a namespace of its own (printing "no namespace: WHY" and ending if it
+ * cannot).
+ *
  * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,14 +190,41 @@ static void rings(void) {
     fflush(stdout);
 }
 
+/* See the comment at the top. */
+static void idle(void) {
+    puts("waiting");
+    fflush(stdout);
+    struct pollfd in = {0, POLLIN, 0};
+    char line[64];
+    for (;;) {
+        churn(100);
+        if (poll(&in, 1, 10) <= 0)
+            continue;
+        if (read(0, line, sizeof line) <= 0)
+            exit(0);
+        for (int k = 0; k < 10; k++)
+            churn(12345);
+        puts("done");
+        fflush(stdout);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings\n", stderr);
+        fputs("usage: untrusted rings|idle|dlmopen\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
         rings();
-    else {
+    else if (strcmp(argv[1], "idle") == 0)
+        idle();
+    else if (strcmp(argv[1], "dlmopen") == 0) {
+        if (!dlmopen(LM_ID_NEWLM, "libc.so.6", RTLD_NOW | RTLD_LOCAL)) {
+            printf("no namespace: %s\n", dlerror());
+            return 2;
+        }
+        idle();
+    } else {
         fprintf(stderr, "untrusted: unknown case %s\n", argv[1]);
         return 2;
     }

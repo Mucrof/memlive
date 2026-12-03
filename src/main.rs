@@ -938,12 +938,16 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         }
         return None;
     }
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
-    let files: Vec<&str> = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).collect();
+    // Read as bytes: a path that is not UTF-8 is no reason to call the
+    // program static.
+    let maps = mv_proc::mapped::read(pid).unwrap_or_default();
+    let libc = maps.iter().find(|m| m.is_file() && mv_proc::mapped::is_libc(m.file_name()));
     // Without a dynamic loader nothing can be opened in it; with a malloc
     // of its own, its own calls pass through no slot the agent could take.
-    let blocker = if !files.iter().any(|f| f.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so"))) {
+    let blocker = if libc.is_none() {
         Some("it is statically linked")
+    } else if libc.is_some_and(|m| mv_proc::mapped::is_musl(m.file_name())) {
+        Some("its C library is musl, and the agent is built for glibc's")
     } else if mv_trace::agent::defines_malloc(pid) {
         Some(mv_trace::agent::OWN_MALLOC)
     } else {

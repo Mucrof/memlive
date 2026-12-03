@@ -1834,11 +1834,6 @@ pub fn glibc_version(file: &[u8]) -> Option<String> {
     Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
 }
 
-/// Whether a file name is glibc's C library.
-fn is_libc(name: &str) -> bool {
-    name.rsplit('/').next().is_some_and(|f| f.starts_with("libc.so") || f.starts_with("libc-"))
-}
-
 /// A message of glibc's malloc, there since glibc 2.29, which every program
 /// that links glibc's malloc statically carries.
 const MALLOC_MESSAGE: &[u8] = b"malloc(): corrupted top size";
@@ -1864,14 +1859,23 @@ fn holds(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
 
 /// How `pid`'s malloc can be walked: its C library is a glibc this walker
 /// knows, or it is linked statically with glibc's malloc. The C library is
-/// read through the process's root directory, so that a program in a
-/// container is checked against its own.
+/// read as the very file the program maps (in a container, its own), through
+/// `crate::mapped`.
 pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
-    if let Some(libc) = maps.iter().filter_map(|v| v.name.as_deref()).find(|n| is_libc(n)) {
-        let file = std::fs::read(format!("/proc/{pid}/root{libc}")).with_context(|| format!("reading {libc}"))?;
+    use crate::mapped;
+    // Read again as bytes: a path need not be UTF-8.
+    let files = mapped::read(pid).with_context(|| format!("reading the mappings of process {pid}"))?;
+    if let Some(m) = files.iter().find(|m| m.is_file() && mapped::is_libc(m.file_name())) {
+        let libc = m.name();
+        if mapped::is_musl(m.file_name()) {
+            bail!("the program's C library is musl ({libc}); the heap walker reads glibc's malloc");
+        }
+        let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
+            .and_then(|f| f.read())
+            .with_context(|| format!("reading {libc}, the program's C library"))?;
         return match glibc_version(&file) {
             Some(v) => match layout_for(&v) {
-                Some(layout) => Ok(Glibc { file: libc.to_string(), version: Some(v), layouts: vec![layout] }),
+                Some(layout) => Ok(Glibc { file: libc.into_owned(), version: Some(v), layouts: vec![layout] }),
                 None => {
                     bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}")
                 }
@@ -1881,7 +1885,6 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
     }
     // No shared C library: a program linked statically carries glibc's
     // malloc itself (a dynamic loader mapped means another C library).
-    use std::os::unix::fs::MetadataExt;
     let loader = maps
         .iter()
         .filter_map(|v| v.name.as_deref())
@@ -1889,15 +1892,15 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
     if loader {
         bail!("the program does not use glibc's C library; the heap walker reads glibc's malloc");
     }
-    let exe = format!("/proc/{pid}/exe");
-    let inode = std::fs::metadata(&exe).with_context(|| format!("reading {exe}"))?.ino();
+    let exe = mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
+        .with_context(|| format!("reading the executable of process {pid}"))?;
+    let inode = exe.id().1;
     let name = maps
         .iter()
         .find(|v| v.inode == inode && v.name.is_some())
         .and_then(|v| v.name.as_deref())
         .context("the program's own file is not in its memory map")?;
-    let file = std::fs::File::open(&exe).with_context(|| format!("reading {exe}"))?;
-    if !holds(file, MALLOC_MESSAGE).with_context(|| format!("reading {exe}"))? {
+    if !holds(exe.file().take(exe.size()), MALLOC_MESSAGE).with_context(|| format!("reading {name}"))? {
         bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
     }
     Ok(Glibc::statically_linked(name))

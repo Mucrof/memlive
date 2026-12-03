@@ -481,24 +481,41 @@ struct ProgramLibrary {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl ProgramLibrary {
-    /// The library of `pid` whose file name starts with `prefix`, read
-    /// through the process's root (in a container, its paths name its own
-    /// files).
+    /// The library of `pid` whose file name starts with `prefix` (the C
+    /// library, `libc.so`, by any name `mv_proc::mapped::is_libc` knows),
+    /// read as the very file it maps: a library replaced on disk since it was
+    /// loaded (an upgrade under a long-running program), or a path that leads
+    /// elsewhere now, is never read in its place, and a library that cannot be
+    /// confirmed is refused. A library loaded more than once (`dlmopen` loads
+    /// one in each namespace) is the program's own namespace's, which the
+    /// dynamic loader's list tells.
     fn find(pid: u32, prefix: &str) -> Result<ProgramLibrary> {
+        use mv_proc::mapped;
+        let maps = mapped::read(pid).context("reading the program's mappings")?;
+        let c_library = prefix == "libc.so";
+        let loads =
+            loads(&maps, |name| if c_library { mapped::is_libc(name) } else { name.starts_with(prefix.as_bytes()) });
+        let m = match loads.as_slice() {
+            [] => bail!("no {prefix} in the program's mappings"),
+            [one] => *one,
+            several => base_namespace(pid, &maps, several).with_context(|| {
+                format!("{prefix} is loaded {} times (dlmopen), and none is the program's own", several.len())
+            })?,
+        };
+        if c_library && mapped::is_musl(m.file_name()) {
+            bail!("the program's C library is musl ({}), and the agent is built for glibc's", m.name());
+        }
+        ProgramLibrary::read(pid, m)
+    }
+
+    /// The library that mapping `m` of `pid`, at offset 0, loads.
+    fn read(pid: u32, m: &mv_proc::mapped::Mapping) -> Result<ProgramLibrary> {
+        use mv_proc::mapped;
         use object::{Object, ObjectSegment, ObjectSymbol};
-        let maps = crate::read_text(format!("/proc/{pid}/maps"))?;
-        let (start, path) = maps
-            .lines()
-            .find_map(|l| {
-                let mut f = l.split_whitespace();
-                let (range, _perms, offset) = (f.next()?, f.next()?, f.next()?);
-                let path = f.nth(2)?;
-                let name = path.rsplit('/').next()?;
-                (offset.trim_start_matches('0').is_empty() && name.starts_with(prefix))
-                    .then(|| Some((u64::from_str_radix(range.split('-').next()?, 16).ok()?, path.to_string())))?
-            })
-            .with_context(|| format!("no {prefix} in the program's mappings"))?;
-        let data = std::fs::read(format!("/proc/{pid}/root{path}")).with_context(|| format!("reading {path}"))?;
+        let name = m.name();
+        let data = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
+            .and_then(|f| f.read())
+            .with_context(|| format!("{name} cannot be confirmed as the file the program maps"))?;
         let file = object::File::parse(&*data).context("not an ELF file")?;
         let first = file.segments().map(|s| s.address()).min().unwrap_or(0);
         let symbols = file
@@ -506,7 +523,7 @@ impl ProgramLibrary {
             .filter(|s| s.is_definition())
             .filter_map(|s| Some((s.name().ok()?.to_string(), (s.address(), s.size()))))
             .collect();
-        Ok(ProgramLibrary { bias: start - first, symbols })
+        Ok(ProgramLibrary { bias: m.start.wrapping_sub(first), symbols })
     }
 
     fn symbol(&self, name: &str) -> Option<u64> {
@@ -518,6 +535,56 @@ impl ProgramLibrary {
     }
 }
 
+/// The mappings of `maps` that load a file whose name passes `wanted`: each
+/// load of a library starts with its mapping at offset 0.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn loads(maps: &[mv_proc::mapped::Mapping], wanted: impl Fn(&[u8]) -> bool) -> Vec<&mv_proc::mapped::Mapping> {
+    maps.iter().filter(|m| m.is_file() && m.offset == 0 && wanted(m.file_name())).collect()
+}
+
+/// Of `loads`, the mappings at offset 0 of one library loaded several times
+/// (`dlmopen` loads a library once in each namespace), the one of the
+/// program's own namespace: the dynamic loader lists that namespace's
+/// libraries from `_r_debug.r_map` (glibc's other namespaces are listed
+/// apart, from `_r_debug_extended.r_next`), and each entry names its
+/// library's dynamic section (`l_ld`), which lies in the load's span.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn base_namespace<'a>(
+    pid: u32,
+    maps: &'a [mv_proc::mapped::Mapping],
+    loads: &[&'a mv_proc::mapped::Mapping],
+) -> Result<&'a mv_proc::mapped::Mapping> {
+    use mv_core::memory::MemoryReader;
+    // The loader serves every namespace from one load.
+    let loader = match self::loads(maps, |name| name.starts_with(b"ld-linux")).as_slice() {
+        [one] => ProgramLibrary::read(pid, one).context("reading the dynamic loader")?,
+        _ => bail!("the dynamic loader is not mapped once"),
+    };
+    let r_debug = loader.symbol("_r_debug").context("the dynamic loader has no _r_debug")?;
+    let memory = mv_proc::ProcessMemory::new(pid);
+    let word = |at: u64| {
+        let mut b = [0u8; 8];
+        (memory.read(at, &mut b) == Ok(8)).then(|| u64::from_ne_bytes(b)).context("reading the loader's list")
+    };
+    // struct r_debug: an int (padded), then the first entry. struct
+    // link_map: l_addr, l_name, l_ld, l_next.
+    let mut entry = word(r_debug + 8)?;
+    for _ in 0..4096 {
+        if entry == 0 {
+            break;
+        }
+        let dynamic = word(entry + 16)?;
+        if let Some(m) = maps.iter().find(|m| m.contains(dynamic)) {
+            let load = loads.iter().filter(|l| l.same_file(m) && l.start <= dynamic).max_by_key(|l| l.start);
+            if let Some(load) = load {
+                return Ok(load);
+            }
+        }
+        entry = word(entry + 24)?;
+    }
+    bail!("the dynamic loader's list names none of them")
+}
+
 /// Why a program whose executable defines malloc (tcmalloc linked in)
 /// cannot have the agent loaded: its own calls reach that malloc directly,
 /// through no slot the agent could take over.
@@ -526,8 +593,9 @@ pub const OWN_MALLOC: &str = "its executable defines malloc, which its own calls
 /// Whether the executable of process `pid` defines malloc itself (see
 /// [`OWN_MALLOC`]).
 pub fn defines_malloc(pid: u32) -> bool {
+    use mv_proc::mapped;
     use object::{Object, ObjectSymbol};
-    let Ok(data) = std::fs::read(format!("/proc/{pid}/exe")) else { return false };
+    let Ok(data) = mapped::open_exe(pid, mapped::MAX_FILE_BYTES).and_then(|f| f.read()) else { return false };
     let Ok(file) = object::File::parse(&*data) else { return false };
     file.dynamic_symbols().any(|s| s.is_definition() && s.name() == Ok("malloc"))
 }

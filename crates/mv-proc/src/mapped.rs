@@ -1,0 +1,470 @@
+//! The files a process maps, opened as the very files it maps.
+//!
+//! A mapped file's path, as `/proc/PID/maps` prints it, names what was
+//! there when the program mapped it, in the program's mount namespace: the
+//! file may have been replaced since (a library upgraded under a running
+//! daemon), and the program can put anything at that path, such as a link
+//! to `/dev/zero`, to a FIFO, or to a file of mviewer's machine outside
+//! its container. Every reader of the program's files opens them here:
+//! through `/proc/PID/map_files` when it may (root), which is the mapped
+//! file itself; otherwise by path inside the program's root, links
+//! resolved there too (`openat2` with `RESOLVE_IN_ROOT`); and, for a
+//! program that has ended, by path in mviewer's own namespace. Only a
+//! regular file of a bounded size whose device and inode are the
+//! mapping's is taken, and it is read through the descriptor opened here,
+//! never through its path again.
+//!
+//! The maps are read as bytes: a path need not be UTF-8, and is kept as
+//! bytes to open, with a lossy text for names.
+
+use std::borrow::Cow;
+use std::ffi::{CString, OsStr};
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// One line of `/proc/PID/maps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub start: u64,
+    pub end: u64,
+    /// Read, write, execute and private (`p`) or shared (`s`), as maps
+    /// prints them (`r-xp`).
+    pub perms: [u8; 4],
+    pub offset: u64,
+    /// The file's device as maps prints it: major and minor.
+    pub dev: (u32, u32),
+    pub inode: u64,
+    /// What follows the inode, as bytes: a file's path (without the
+    /// kernel's ` (deleted)`, and with its `\012` back to a newline), a
+    /// name such as `[heap]`, or nothing for anonymous memory.
+    pub path: Vec<u8>,
+    /// The kernel said the file was deleted (or replaced) since.
+    pub deleted: bool,
+}
+
+impl Mapping {
+    /// The path, to open.
+    pub fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.path))
+    }
+
+    /// The path as text, to show and to compare with names: bytes that are
+    /// not UTF-8 become U+FFFD.
+    pub fn name(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.path)
+    }
+
+    /// The file's name, after the last `/`.
+    pub fn file_name(&self) -> &[u8] {
+        self.path.rsplit(|&b| b == b'/').next().unwrap_or(&[])
+    }
+
+    /// Whether it maps a file with a path: not anonymous memory, not a
+    /// name such as `[vdso]`, not a memory file (`/memfd:`).
+    pub fn is_file(&self) -> bool {
+        self.inode != 0 && self.path.first() == Some(&b'/') && !self.path.starts_with(b"/memfd:")
+    }
+
+    pub fn executable(&self) -> bool {
+        self.perms[2] == b'x'
+    }
+
+    pub fn contains(&self, addr: u64) -> bool {
+        (self.start..self.end).contains(&addr)
+    }
+
+    /// The same file as `other` maps, by device and inode.
+    pub fn same_file(&self, other: &Mapping) -> bool {
+        self.inode != 0 && (self.dev, self.inode) == (other.dev, other.inode)
+    }
+}
+
+/// Splits off the next field, which the kernel pads with spaces.
+fn field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let start = rest.iter().position(|&b| b != b' ')?;
+    let len = rest[start..].iter().position(|&b| b == b' ').unwrap_or(rest.len() - start);
+    let f = &rest[start..start + len];
+    *rest = &rest[start + len..];
+    Some(f)
+}
+
+fn hex(f: &[u8]) -> Option<u64> {
+    u64::from_str_radix(std::str::from_utf8(f).ok()?, 16).ok()
+}
+
+/// One line of maps; `None` if it is not one.
+fn parse_line(line: &[u8]) -> Option<Mapping> {
+    let mut rest = line;
+    let (range, perms, offset, dev, inode) =
+        (field(&mut rest)?, field(&mut rest)?, field(&mut rest)?, field(&mut rest)?, field(&mut rest)?);
+    let dash = range.iter().position(|&b| b == b'-')?;
+    let (start, end) = (hex(&range[..dash])?, hex(&range[dash + 1..])?);
+    let colon = dev.iter().position(|&b| b == b':')?;
+    let dev = (hex(&dev[..colon])? as u32, hex(&dev[colon + 1..])? as u32);
+    let inode = std::str::from_utf8(inode).ok()?.parse().ok()?;
+    let perms: [u8; 4] = perms.try_into().ok()?;
+    // The path is the rest of the line, after the padding: it may hold
+    // spaces of its own.
+    let at = rest.iter().position(|&b| b != b' ').unwrap_or(rest.len());
+    let mut path = &rest[at..];
+    let deleted = path.ends_with(b" (deleted)");
+    if deleted {
+        path = &path[..path.len() - b" (deleted)".len()];
+    }
+    // The kernel writes a newline in a path as `\012`.
+    let path = if path.windows(4).any(|w| w == b"\\012") { unescape(path) } else { path.to_vec() };
+    (start < end).then_some(Mapping { start, end, perms, offset: hex(offset)?, dev, inode, path, deleted })
+}
+
+fn unescape(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        if path[i..].starts_with(b"\\012") {
+            out.push(b'\n');
+            i += 4;
+        } else {
+            out.push(path[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The mappings in the bytes of a `/proc/PID/maps`; lines that are none
+/// are left out.
+pub fn parse(maps: &[u8]) -> Vec<Mapping> {
+    maps.split(|&b| b == b'\n').filter_map(parse_line).collect()
+}
+
+/// The mappings of process `pid`.
+pub fn read(pid: u32) -> io::Result<Vec<Mapping>> {
+    Ok(parse(&std::fs::read(format!("/proc/{pid}/maps"))?))
+}
+
+/// Whether a file of this name is a C library: glibc's (`libc.so.6`, or
+/// `libc-2.31.so` and the like before 2.34) or musl's, whose dynamic loader
+/// is the library itself (`ld-musl-x86_64.so.1`, and `libc.musl-*` names).
+pub fn is_libc(file_name: &[u8]) -> bool {
+    file_name.starts_with(b"libc.so")
+        || (file_name.starts_with(b"libc-") && file_name.ends_with(b".so"))
+        || is_musl(file_name)
+}
+
+/// Whether a file of this name is musl's C library.
+pub fn is_musl(file_name: &[u8]) -> bool {
+    file_name.starts_with(b"ld-musl-") || file_name.starts_with(b"libc.musl-")
+}
+
+/// The largest file opened: larger ones are refused rather than read
+/// whole, on a machine with 4 GiB of memory. Libraries and programs stay far
+/// below (a browser's, 300 MiB), debugging builds of the largest programs not
+/// always.
+pub const MAX_FILE_BYTES: u64 = 1 << 30;
+
+/// A file a process maps, opened as the very file mapped.
+#[derive(Debug)]
+pub struct MappedFile {
+    file: File,
+    size: u64,
+    dev: u64,
+    inode: u64,
+}
+
+impl MappedFile {
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// The file's device and inode, as `fstat` gives them.
+    pub fn id(&self) -> (u64, u64) {
+        (self.dev, self.inode)
+    }
+
+    /// A path that reaches this very file while `self` lives, for readers
+    /// that take a path: its descriptor in `/proc/self/fd`.
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
+    /// The whole file, at most its size when it was opened.
+    pub fn read(&self) -> io::Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.size as usize);
+        let mut f = &self.file;
+        f.rewind()?;
+        f.take(self.size).read_to_end(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// A file refused, and why; the callers name it.
+fn refused(why: impl Into<String>) -> io::Error {
+    io::Error::other(why.into())
+}
+
+/// Why a device, a FIFO or a directory is refused.
+const NOT_REGULAR: &str = "not a regular file";
+
+/// Whether `e` refused a file for not being a regular file: a device or a
+/// FIFO, which readers skip without a word.
+pub fn not_regular(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidInput && e.to_string() == NOT_REGULAR
+}
+
+/// `open` with `O_PATH`: nothing is opened for reading, which on a FIFO
+/// would wait for a writer, and on a device could change it.
+fn open_path(at: Option<&OwnedFd>, path: &[u8], resolve: u64) -> io::Result<OwnedFd> {
+    let c = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    // SAFETY: valid C string and open_how; the result is checked.
+    let fd = unsafe {
+        match at {
+            Some(dir) => {
+                let mut how: libc::open_how = std::mem::zeroed();
+                (how.flags, how.resolve) = (flags, resolve);
+                libc::syscall(
+                    libc::SYS_openat2,
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    &how as *const libc::open_how,
+                    size_of::<libc::open_how>(),
+                ) as i32
+            }
+            None => libc::open(c.as_ptr(), flags as i32),
+        }
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor, owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstat(fd: &impl AsRawFd) -> io::Result<libc::stat> {
+    // SAFETY: a plain call with a valid buffer; the result is checked.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+}
+
+/// Filesystems whose `stat` can report another device than the one maps
+/// prints for the same file (a btrfs subvolume's own; an overlay's, where
+/// a kernel shows the layer's file in maps): there the inode alone
+/// identifies it.
+fn device_differs(fd: &OwnedFd) -> bool {
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+    const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+    // SAFETY: a plain call with a valid buffer.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+        return false;
+    }
+    // The field's type differs between targets and C libraries.
+    #[allow(clippy::useless_conversion)]
+    let kind = i64::from(fs.f_type);
+    matches!(kind, BTRFS_SUPER_MAGIC | OVERLAYFS_SUPER_MAGIC)
+}
+
+/// The file behind `fd` (opened with `O_PATH`), if it is a regular file of
+/// at most `max_bytes`, with inode `inode` and device `dev` (unless
+/// `None`), opened for reading through the descriptor itself.
+fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64) -> io::Result<MappedFile> {
+    let st = fstat(&fd)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
+    }
+    if inode.is_some_and(|i| i != st.st_ino) {
+        return Err(refused("not the file mapped (another inode)"));
+    }
+    let here = (libc::major(st.st_dev), libc::minor(st.st_dev));
+    if dev.is_some_and(|d| d != here) && !device_differs(&fd) {
+        return Err(refused("not the file mapped (another device)"));
+    }
+    if st.st_size as u64 > max_bytes {
+        return Err(refused(format!("larger than {} MiB", max_bytes >> 20)));
+    }
+    // Opened for reading through the descriptor: the same file, whatever
+    // its path leads to now.
+    let file = File::open(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+    let again = fstat(&file)?;
+    if (again.st_dev, again.st_ino) != (st.st_dev, st.st_ino) {
+        return Err(refused("changed while it was opened"));
+    }
+    Ok(MappedFile { file, size: st.st_size as u64, dev: st.st_dev, inode: st.st_ino })
+}
+
+/// Opens the file mapping `m` of process `pid` maps, as the very file
+/// mapped, if it is a regular file of at most `max_bytes`: through
+/// `/proc/PID/map_files` (root), then by its path inside the program's
+/// root, then (a program that has ended) by its path here; each of the
+/// last two only if the file there has the mapping's device and inode.
+pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
+    if !m.is_file() {
+        return Err(refused("not a file"));
+    }
+    // What refused a file found, else why none was found.
+    let (mut refusal, mut failure) = (None, None);
+    let mut attempt = |fd: io::Result<OwnedFd>, dev, inode| match fd {
+        Ok(fd) => match take(fd, dev, inode, max_bytes) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                refusal.get_or_insert(e);
+                None
+            }
+        },
+        Err(e) => {
+            failure.get_or_insert(e);
+            None
+        }
+    };
+    // The mapping's own file (as root): only its type, size and inode are
+    // checked, since it is the file mapped, which an overlay can map from
+    // its layer, on another device.
+    let map_file = format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end);
+    if let Some(f) = attempt(open_path(None, map_file.as_bytes(), 0), None, Some(m.inode)) {
+        return Ok(f);
+    }
+    let (dev, inode) = (Some(m.dev), Some(m.inode));
+    let root = format!("/proc/{pid}/root");
+    let found = open_path(None, root.as_bytes(), 0).and_then(|dir| {
+        let rel = m.path.strip_prefix(b"/").unwrap_or(&m.path);
+        match open_path(Some(&dir), rel, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS) {
+            // Kernels before 5.6: through the root's link, links in the
+            // program's tree then resolved here, which the identity check
+            // catches.
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                open_path(None, &[root.as_bytes(), &m.path].concat(), 0)
+            }
+            r => r,
+        }
+    });
+    if let Some(f) = attempt(found, dev, inode) {
+        return Ok(f);
+    }
+    // The program's root is gone with it (an exiting process loses its
+    // mappings before its root): the path here, which outside a container
+    // is the same file.
+    if let Some(f) = attempt(open_path(None, &m.path, 0), dev, inode) {
+        return Ok(f);
+    }
+    Err(refusal.or(failure).unwrap_or_else(|| refused("not found")))
+}
+
+/// Opens the executable of process `pid` (its `/proc/PID/exe`), if it is a
+/// regular file of at most `max_bytes`.
+pub fn open_exe(pid: u32, max_bytes: u64) -> io::Result<MappedFile> {
+    let fd = open_path(None, format!("/proc/{pid}/exe").as_bytes(), 0)?;
+    take(fd, None, None, max_bytes)
+}
+
+/// Opens `path` inside `root` (links resolved there), or here without a
+/// root, if it is a regular file of at most `max_bytes` with inode `inode`
+/// (unless 0): for readers that know a file by its path and inode only.
+pub fn open_in(root: Option<&Path>, path: &Path, inode: u64, max_bytes: u64) -> io::Result<MappedFile> {
+    let bytes = path.as_os_str().as_bytes();
+    let inode = (inode != 0).then_some(inode);
+    let fd = match root {
+        Some(root) => {
+            let dir = open_path(None, root.as_os_str().as_bytes(), 0)?;
+            let rel = bytes.strip_prefix(b"/").unwrap_or(bytes);
+            match open_path(Some(&dir), rel, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS) {
+                Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                    let mut p = root.as_os_str().as_bytes().to_vec();
+                    p.extend_from_slice(bytes);
+                    open_path(None, &p, 0)?
+                }
+                r => r?,
+            }
+        }
+        None => open_path(None, bytes, 0)?,
+    };
+    take(fd, None, inode, max_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_are_read_as_bytes() {
+        let mut text = b"\
+55d0c0a00000-55d0c0a02000 r--p 00000000 08:01 1234                       /usr/bin/prog
+7f0000000000-7f0000021000 rw-p 00000000 00:00 0                          [heap]
+7f1000000000-7f1000001000 r-xp 00001000 00:05 77                         /memfd:agent (deleted)
+7f2000000000-7f2000001000 r-xp 00000000 08:01 99                         /opt/my lib.so
+7f3000000000-7f3000001000 r-xp 00000000 08:01 100                        /tmp/a\\012b.so (deleted)
+7f5000000000-7f5000001000 rw-p 00000000 00:00 0
+"
+        .to_vec();
+        text.extend_from_slice(b"7f4000000000-7f4000001000 r-xp 00002000 fd:02 101 /tmp/\xff\xfe/lib.so\n");
+        let m = parse(&text);
+        assert_eq!(m.len(), 7, "{m:?}");
+        assert_eq!(m[0].path(), Path::new("/usr/bin/prog"));
+        assert_eq!((m[0].dev, m[0].inode, m[0].offset, &m[0].perms), ((8, 1), 1234, 0, b"r--p"));
+        assert!(m[0].is_file() && !m[0].executable() && !m[0].deleted);
+        assert!(!m[1].is_file() && m[1].path == b"[heap]");
+        assert!(!m[2].is_file() && m[2].deleted, "a memory file has no path to open");
+        assert_eq!(m[3].path(), Path::new("/opt/my lib.so"));
+        assert_eq!((m[4].path.as_slice(), m[4].deleted), (&b"/tmp/a\nb.so"[..], true));
+        assert!(m[5].path.is_empty() && !m[5].is_file());
+        assert_eq!(m[6].path, b"/tmp/\xff\xfe/lib.so");
+        assert_eq!((m[6].dev, m[6].offset, m[6].file_name()), ((0xfd, 2), 0x2000, &b"lib.so"[..]));
+        assert_eq!(m[6].name(), "/tmp/\u{fffd}\u{fffd}/lib.so");
+    }
+
+    #[test]
+    fn c_libraries_are_known_by_name() {
+        for name in ["libc.so.6", "libc-2.31.so", "ld-musl-x86_64.so.1", "libc.musl-aarch64.so.1"] {
+            assert!(is_libc(name.as_bytes()), "{name}");
+        }
+        for name in ["libcap.so.2", "libc++.so.1", "libcrypt.so.1", "ld-linux-x86-64.so.2", "libc-client.so.2007"] {
+            assert!(!is_libc(name.as_bytes()), "{name}");
+        }
+        assert!(is_musl(b"ld-musl-x86_64.so.1") && !is_musl(b"libc.so.6"));
+    }
+
+    /// This process's own C library opens as the file it maps; its path
+    /// replaced by links (to a device, to another file) does not.
+    #[test]
+    fn a_mapped_file_opens_as_itself_and_links_do_not() {
+        let me = std::process::id();
+        let maps = read(me).unwrap();
+        let libc = maps.iter().find(|m| is_libc(m.file_name()) && m.is_file()).expect("a C library mapped");
+        let f = open(me, libc, MAX_FILE_BYTES).expect("opening the C library");
+        assert_eq!(f.id().1, libc.inode);
+        let data = f.read().unwrap();
+        assert_eq!(&data[..4], b"\x7fELF");
+        assert_eq!(std::fs::read(f.path()).unwrap().len(), data.len());
+        assert!(open(me, libc, 1024).is_err(), "over the size cap");
+        // A mapping whose path now leads elsewhere.
+        let dir = std::env::temp_dir().join(format!("mv-mapped-{me}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, target) in [("zero", "/dev/zero"), ("other", "/proc/self/exe")] {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let fake = Mapping {
+                path: link.as_os_str().as_bytes().to_vec(),
+                start: 1 << 40,
+                end: (1 << 40) + 4096,
+                ..libc.clone()
+            };
+            let t0 = std::time::Instant::now();
+            let e = open(me, &fake, MAX_FILE_BYTES).unwrap_err().to_string();
+            assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+            assert!(e.contains("not a regular file") || e.contains("not the file mapped"), "{name}: {e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

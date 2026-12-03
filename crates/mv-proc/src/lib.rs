@@ -15,6 +15,7 @@ pub mod idle;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod inject;
 pub mod launch;
+pub mod mapped;
 pub mod memory;
 pub mod pagemap;
 pub mod parse;

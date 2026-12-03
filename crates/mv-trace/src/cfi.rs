@@ -18,11 +18,11 @@
 //! return address is the link register's value that the function saved.
 
 use std::collections::HashMap;
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gimli::{BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection};
+use mv_proc::mapped::{self, Mapping};
 use object::{Object, ObjectSection, ObjectSegment};
 
 /// The stack pointer and the frame pointer in the machine's call frame
@@ -122,16 +122,6 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
     Some(out)
 }
 
-/// A file mapping of a process.
-#[derive(Clone, Debug)]
-struct Mapping {
-    start: u64,
-    end: u64,
-    offset: u64,
-    inode: u64,
-    path: String,
-}
-
 /// What a file's call frame information needs, kept for its lookups.
 struct FileCfi {
     data: Vec<u8>,
@@ -215,17 +205,29 @@ impl FileCfi {
     }
 }
 
-/// The rules of the functions of one process, from the files it maps.
+/// A file by its identity: device and inode, as maps prints them.
+type FileKey = ((u32, u32), u64);
+
+/// How often the mappings are read again while stacks are unwound: a
+/// library closed and another opened in its place change no address the
+/// lookups miss.
+const REFRESH_EVERY: Duration = Duration::from_secs(1);
+
+/// The rules of the functions of one process, from the files it maps. The
+/// files' rules are kept by the files' identity, and both they and the rules
+/// of each address are dropped with the mappings: a library loaded where a
+/// closed one lay gets its own.
 pub struct Unwinder {
     pid: u32,
     maps: Vec<Mapping>,
-    files: HashMap<(String, u64), Option<Arc<FileCfi>>>,
+    files: HashMap<FileKey, Option<Arc<FileCfi>>>,
     rules: HashMap<u64, Rule>,
+    refreshed: Option<Instant>,
 }
 
 impl Unwinder {
     pub fn new(pid: u32) -> Unwinder {
-        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new() }
+        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new(), refreshed: None }
     }
 
     /// As [`Unwinder::new`], with the process's mappings read now, while it
@@ -239,6 +241,9 @@ impl Unwinder {
 
     /// As [`walk`], with the rules of this process's files.
     pub fn walk(&mut self, frames: &[u64], window: &[u64], bp: u64) -> Option<Vec<u64>> {
+        if self.refreshed.is_some_and(|t| t.elapsed() >= REFRESH_EVERY) {
+            self.refresh();
+        }
         walk(frames, window, bp, |ip| self.rule(ip))
     }
 
@@ -259,10 +264,11 @@ impl Unwinder {
                 self.mapping(ip)?
             }
         };
-        let key = (m.path.clone(), m.inode);
+        let key = (m.dev, m.inode);
         if !self.files.contains_key(&key) {
-            let cfi = self.open(&m).and_then(FileCfi::parse).map(Arc::new);
-            self.files.insert(key.clone(), cfi);
+            let data = mapped::open(self.pid, &m, mapped::MAX_FILE_BYTES).and_then(|f| f.read()).ok();
+            let cfi = data.and_then(FileCfi::parse).map(Arc::new);
+            self.files.insert(key, cfi);
         }
         let cfi = self.files.get(&key)?.as_ref()?;
         Some(cfi.rule(cfi.vaddr(ip - m.start + m.offset)?))
@@ -272,37 +278,19 @@ impl Unwinder {
         self.maps.iter().find(|m| (m.start..m.end).contains(&ip)).cloned()
     }
 
+    /// Reads the mappings again (as bytes: a path need not be UTF-8). Rules
+    /// of mappings that changed are dropped, and files no longer mapped,
+    /// including those that could not be read. A process that has ended
+    /// keeps the mappings last read.
     fn refresh(&mut self) {
-        let Ok(text) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else { return };
-        self.maps = text
-            .lines()
-            .filter_map(|line| {
-                let mut f = line.split_whitespace();
-                let (range, _perms, offset, _dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-                let path = f.collect::<Vec<_>>().join(" ");
-                if inode == "0" || !path.starts_with('/') {
-                    return None;
-                }
-                let (s, e) = range.split_once('-')?;
-                Some(Mapping {
-                    start: u64::from_str_radix(s, 16).ok()?,
-                    end: u64::from_str_radix(e, 16).ok()?,
-                    offset: u64::from_str_radix(offset, 16).ok()?,
-                    inode: inode.parse().ok()?,
-                    path: path.trim_end_matches(" (deleted)").to_string(),
-                })
-            })
-            .collect();
-    }
-
-    /// The bytes of the file `m` maps, through the process's root (in a
-    /// container its paths name other files here), if its inode is the
-    /// mapping's.
-    fn open(&self, m: &Mapping) -> Option<Vec<u8>> {
-        [PathBuf::from(format!("/proc/{}/root{}", self.pid, m.path)), PathBuf::from(&m.path)]
-            .into_iter()
-            .find(|p| std::fs::metadata(p).is_ok_and(|md| md.ino() == m.inode))
-            .and_then(|p| std::fs::read(p).ok())
+        self.refreshed = Some(Instant::now());
+        let Ok(maps) = mapped::read(self.pid) else { return };
+        let maps: Vec<Mapping> = maps.into_iter().filter(Mapping::is_file).collect();
+        if maps != self.maps {
+            self.rules.clear();
+            self.files.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
+            self.maps = maps;
+        }
     }
 }
 

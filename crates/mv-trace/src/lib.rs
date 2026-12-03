@@ -43,6 +43,8 @@ use mv_ebpf_common::{
     AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, role, rss,
 };
 
+use mv_proc::mapped;
+
 use crate::inherit::InheritedProbes;
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
@@ -249,43 +251,54 @@ pub(crate) fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
     Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-/// The fields of a line of `/proc/<pid>/maps` these functions need. The
-/// path is the rest of the line, which may hold spaces.
-struct MapsLine<'a> {
-    perms: &'a str,
-    dev: &'a str,
-    inode: &'a str,
-    path: String,
-}
-
-fn maps_line(line: &str) -> Option<MapsLine<'_>> {
-    let mut f = line.split_whitespace();
-    let (_range, perms, _offset, dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-    Some(MapsLine { perms, dev, inode, path: f.collect::<Vec<_>>().join(" ") })
-}
-
-/// Whether the file at `path` is a C library, by its name.
+/// Whether the file at `path` is a C library, by its name (see
+/// `mv_proc::mapped::is_libc`).
 fn is_libc(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap_or("");
-    file.starts_with("libc.so") || file.starts_with("libc-")
+    mapped::is_libc(path.rsplit('/').next().unwrap_or("").as_bytes())
+}
+
+/// The file mappings of `pid`, one for each file (the first), read as
+/// bytes, whose names pass `wanted`.
+fn mapped_files(pid: u32, wanted: impl Fn(&mapped::Mapping) -> bool) -> Vec<mapped::Mapping> {
+    let Ok(maps) = mapped::read(pid) else { return Vec::new() };
+    let mut files: Vec<mapped::Mapping> = Vec::new();
+    for m in maps.into_iter().filter(|m| m.is_file() && wanted(m)) {
+        if !files.iter().any(|f| f.same_file(&m)) {
+            files.push(m);
+        }
+    }
+    files
+}
+
+/// A path that leads uprobes, and the readers that take a path (aya,
+/// blazesym), to the very file that mapping `m` of `pid` maps, once it is
+/// confirmed as a regular file of the mapping's identity: the mapping's entry
+/// in `/proc/PID/map_files`, which root may follow and the program cannot point
+/// elsewhere; without that right, the path through the program's root if it
+/// leads to the same file. None if the file cannot be confirmed.
+fn probe_path(pid: u32, m: &mapped::Mapping) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES).ok()?;
+    let same = |path: &str| std::fs::metadata(path).is_ok_and(|md| (md.dev(), md.ino()) == file.id());
+    let map_file = format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end);
+    if same(&map_file) {
+        return Some(map_file);
+    }
+    let through_root = format!("/proc/{pid}/root{}", m.name());
+    same(&through_root).then_some(through_root)
 }
 
 /// The files `pid` may call malloc in, as paths that reach them from our
-/// mount namespace: the malloc libraries it maps (jemalloc, tcmalloc,
-/// mimalloc, linked in or preloaded), whose malloc and free take over
-/// from the C library's, then its C library, whose own run when a malloc
-/// library is mapped without taking over (opened by a plugin). A program
-/// without a shared C library has its malloc in itself. Allocators linked
-/// into the program are probed apart (see [`attach_allocator`]).
+/// mount namespace (see [`probe_path`]): the malloc libraries it maps
+/// (jemalloc, tcmalloc, mimalloc, linked in or preloaded), whose malloc and
+/// free take over from the C library's, then its C library, whose own run
+/// when a malloc library is mapped without taking over (opened by a
+/// plugin). A program without a shared C library has its malloc in itself.
+/// Allocators linked into the program are probed apart (see
+/// [`attach_allocator`]).
 fn allocator_files(pid: u32) -> Vec<String> {
-    let Ok(maps) = read_text(format!("/proc/{pid}/maps")) else { return Vec::new() };
-    let mut files: Vec<String> = Vec::new();
-    for l in maps.lines().filter_map(maps_line).filter(|l| is_malloc_library(&l.path)) {
-        let file = format!("/proc/{pid}/root{}", l.path);
-        if !files.contains(&file) {
-            files.push(file);
-        }
-    }
+    let mut files: Vec<String> =
+        mapped_files(pid, |m| is_malloc_library(&m.name())).iter().filter_map(|m| probe_path(pid, m)).collect();
     files.extend(libc_of(pid));
     if files.is_empty() {
         files.push(format!("/proc/{pid}/exe"));
@@ -323,23 +336,17 @@ pub fn is_malloc_library(path: &str) -> bool {
 }
 
 /// The C library `pid` uses, as a path that reaches it from our mount
-/// namespace too (through /proc/<pid>/root).
+/// namespace too (see [`probe_path`]).
 fn libc_of(pid: u32) -> Option<String> {
-    mapped_libc(pid).map(|(path, _)| format!("/proc/{pid}/root{path}"))
+    mapped_libc(pid).and_then(|(m, _)| probe_path(pid, &m))
 }
 
-/// The C library `pid` maps, as its maps file names it, with the file's
-/// device and inode.
-fn mapped_libc(pid: u32) -> Option<(String, FileId)> {
-    let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
-    maps.lines().filter_map(maps_line).find_map(|l| {
-        if !is_libc(&l.path) {
-            return None;
-        }
-        let (major, minor) = l.dev.split_once(':')?;
-        let dev = (u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
-        Some((l.path, FileId { dev, inode: l.inode.parse().ok()? }))
-    })
+/// The C library `pid` maps, with the file's device and inode as its maps
+/// file gives them.
+fn mapped_libc(pid: u32) -> Option<(mapped::Mapping, FileId)> {
+    let m = mapped_files(pid, |m| mapped::is_libc(m.file_name())).into_iter().next()?;
+    let id = FileId { dev: m.dev, inode: m.inode };
+    Some((m, id))
 }
 
 /// The libraries that start the unwinding of C++ exceptions, by name: GNU's
@@ -382,11 +389,10 @@ fn probe_exceptions(
     if !operators {
         return None;
     }
-    let maps = read_text(format!("/proc/{pid}/maps")).ok()?;
     let mut files: Vec<(String, FileId)> = Vec::new();
-    for l in maps.lines().filter_map(maps_line).filter(|l| is_unwinder(&l.path)) {
-        let file = format!("/proc/{pid}/root{}", l.path);
-        if let Some(id) = FileId::of(&file)
+    for m in mapped_files(pid, |m| is_unwinder(&m.name())) {
+        if let Some(file) = probe_path(pid, &m)
+            && let Some(id) = FileId::of(&file)
             && !done.contains(&id)
             && !files.iter().any(|(_, f)| *f == id)
         {
@@ -442,12 +448,14 @@ fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
 /// allocation where frames without frame pointers are to be unwound (see
 /// `cfi`): such a library, or a program built without frame pointers.
 fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
-    let entries = frameless::entries(pid, done, FileId::of);
+    let entries = frameless::entries(pid, done, |m| FileId { dev: m.dev, inode: m.inode });
     // The program's own code, once per executable file.
     let exe = format!("/proc/{pid}/exe");
     let program = FileId::of(&exe).filter(|id| !done.contains(id)).is_some_and(|id| {
         done.push(id);
-        std::fs::read(&exe).is_ok_and(|data| frameless::keeps_no_frame_pointers(&data))
+        mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
+            .and_then(|f| f.read())
+            .is_ok_and(|data| frameless::keeps_no_frame_pointers(&data))
     });
     if !entries.is_empty()
         && let Some(Ok(mut map)) = ebpf.map_mut("FRAMELESS").map(HashMap::<_, u64, u32>::try_from)
@@ -516,20 +524,12 @@ const MAX_PROBE_SITES: usize = 4096;
 /// target has mapped, and returns how many it put. Files mapped later
 /// (dlopen) are not looked at.
 fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
-    let Ok(maps) = crate::read_text(format!("/proc/{pid}/maps")) else { return 0 };
-    let mut files: Vec<String> = maps
-        .lines()
-        .filter_map(maps_line)
-        .filter(|l| l.perms.contains('x') && l.path.starts_with('/'))
-        .map(|l| l.path)
-        .collect();
-    files.sort_unstable();
-    files.dedup();
+    let files = mapped_files(pid, mapped::Mapping::executable);
     let Some(scope) = NonZeroU32::new(pid).map(UProbeScope::OneProcess) else { return 0 };
     let mut attached = 0;
-    for file in files {
-        // Through the target's root, which is where its paths lead.
-        let path = format!("/proc/{pid}/root{file}");
+    for m in files {
+        // The very file mapped, which in a container is its own.
+        let Some(path) = probe_path(pid, &m) else { continue };
         let Ok(probes) = usdt::probes(Path::new(&path)) else { continue };
         for probe in probes.iter().filter(|p| p.provider == "mviewer") {
             let Some(&(_, prog)) = USDT_PROBES.iter().find(|(name, _)| *name == probe.name) else { continue };
@@ -576,7 +576,7 @@ fn attach_allocator(
     let mut probed = Vec::new();
     let mut first_error = None;
     for file in files {
-        match probe_family(ebpf, &mut sink, file, is_malloc_library(file)) {
+        match probe_family(ebpf, &mut sink, file, is_malloc_library(&shown_path(file))) {
             Ok(()) => probed.push(shown_path(file)),
             Err(e) => drop(first_error.get_or_insert(e)),
         }
@@ -643,8 +643,18 @@ fn attach_program(
     Ok(shown)
 }
 
-/// A file's path as shown: as the process names it.
+/// A file's path as shown, and as its name is told by: as the process
+/// names it.
 fn shown_path(file: &str) -> String {
+    // A mapping's entry in map_files: the path the process's maps give it.
+    if let Some((proc, range)) = file.split_once("/map_files/") {
+        let pid = proc.strip_prefix("/proc/").and_then(|p| p.parse().ok());
+        let start = range.split('-').next().and_then(|s| u64::from_str_radix(s, 16).ok());
+        let named = pid.zip(start).and_then(|(pid, start)| {
+            mapped::read(pid).ok()?.into_iter().find(|m| m.start == start).map(|m| m.name().into_owned())
+        });
+        return named.unwrap_or_else(|| file.to_string());
+    }
     match file.split_once("/root") {
         Some((_, path)) => path.to_string(),
         None if file.ends_with("/exe") => "the program".to_string(),
@@ -1009,12 +1019,12 @@ impl Tracer {
         let probed = allocator
             .as_ref()
             .ok()
-            .and_then(|_| files.iter().find(|f| is_libc(f)).or(files.last()))
+            .and_then(|_| files.iter().find(|f| is_libc(&shown_path(f))).or(files.last()))
             .and_then(|path| Some(Probed { file: FileId::of(path)?, path: path.clone() }));
         // A launched program has not mapped its C library yet: whether it
         // maps the one probed is checked once it has.
-        let verify_until =
-            (cfg.from_start && probed.as_ref().is_some_and(|p| is_libc(&p.path))).then(|| Instant::now() + VERIFY_FOR);
+        let verify_until = (cfg.from_start && probed.as_ref().is_some_and(|p| is_libc(&shown_path(&p.path))))
+            .then(|| Instant::now() + VERIFY_FOR);
         // The program's own annotations, where they are USDT probes in the
         // files it has mapped. A launched program has not mapped its own yet:
         // it gets the preload agent instead.
@@ -1066,8 +1076,8 @@ impl Tracer {
         // Sizes of blocks freed come from glibc's chunk headers, which
         // another allocator does not keep: a malloc library, or a malloc
         // the program defines (a static program's is its C library's).
-        translator.glibc_headers =
-            !files.iter().any(|f| is_malloc_library(f)) && (files.contains(&program) || !defines_malloc(&program));
+        translator.glibc_headers = !files.iter().any(|f| is_malloc_library(&shown_path(f)))
+            && (files.contains(&program) || !defines_malloc(&program));
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
             let body = Body::HeapTraced { from_start: cfg.from_start };
@@ -1604,7 +1614,17 @@ impl Reader {
         }
         let target = match mapped_libc(self.pid) {
             Some((_, file)) if file == probed.file => None,
-            Some((path, _)) => Some(format!("/proc/{}/root{path}", self.pid)),
+            Some((m, _)) => {
+                let path = probe_path(self.pid, &m);
+                if path.is_none() {
+                    let _ = self.tx.send(Message::Warning(format!(
+                        "the program's C library, {}, cannot be confirmed as the file it maps: its allocations are \
+                         not traced",
+                        m.name()
+                    )));
+                }
+                path
+            }
             // Not mapped yet; at the end, a program without one.
             None if Instant::now() < until => return,
             None => Some(format!("/proc/{}/exe", self.pid)),
@@ -1650,11 +1670,10 @@ impl Reader {
     /// yet: one it opened, or one a launch did not foresee. Their earlier
     /// allocations were missed, which the user is told.
     fn probe_new_malloc_libraries(&mut self) {
-        let Ok(maps) = read_text(format!("/proc/{}/maps", self.pid)) else { return };
         let mut fresh: Vec<(String, FileId)> = Vec::new();
-        for l in maps.lines().filter_map(maps_line).filter(|l| is_malloc_library(&l.path)) {
-            let file = format!("/proc/{}/root{}", self.pid, l.path);
-            if let Some(id) = FileId::of(&file)
+        for m in mapped_files(self.pid, |m| is_malloc_library(&m.name())) {
+            if let Some(file) = probe_path(self.pid, &m)
+                && let Some(id) = FileId::of(&file)
                 && !self.probed_files.contains(&id)
                 && !fresh.iter().any(|(_, f)| *f == id)
             {

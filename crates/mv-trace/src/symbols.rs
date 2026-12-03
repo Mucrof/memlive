@@ -2,13 +2,15 @@
 //!
 //! Stacks are interned by the translator; each new one is sent here, and the
 //! names come back later as a `StackNames` event. Resolving goes through
-//! blazesym, which reads the target's mappings and the ELF symbols (and
-//! debug information, when present) of each binary, and demangles C++ and
-//! Rust names. The names are recorded like any other event, so a recording
-//! can be replayed with names on a machine that does not have the binaries.
+//! blazesym, which reads the ELF symbols (and debug information, when
+//! present) of each binary, and demangles C++ and Rust names. A frame in a
+//! file the target maps is named from that file, opened here as the very
+//! file mapped; blazesym's own reading of the process names the others. The
+//! names are recorded like any other event, so a recording can be replayed with
+//! names on a machine that does not have the binaries.
 
-use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -19,6 +21,7 @@ use blazesym::symbolize::source::{Elf, Process, Source};
 use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mv_core::heap::StackId;
 use mv_core::{Body, Event, Message, Source as EventSource};
+use mv_proc::mapped::{self, Mapping};
 
 pub struct Symbols {
     tx: Option<Sender<(StackId, Vec<u64>)>>,
@@ -50,52 +53,11 @@ impl Drop for Symbols {
     }
 }
 
-/// A file mapping of the target: `[start, end)` holds the file `path`, whose
-/// inode is `inode`, from `offset`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileMapping {
-    start: u64,
-    end: u64,
-    offset: u64,
-    path: String,
-    inode: u64,
-}
-
-impl FileMapping {
-    /// The paths that open the very file mapped: through the process's own
-    /// root while it runs (in a container, its paths name other files here,
-    /// or none), then the path itself; each only if the file there has the
-    /// mapping's inode, so that a file replaced since, or another machine's
-    /// file at the same path, never names a frame. Each is checked when the
-    /// one before could not be read.
-    fn files(&self, pid: u32) -> impl Iterator<Item = PathBuf> + '_ {
-        [PathBuf::from(format!("/proc/{pid}/root{}", self.path)), PathBuf::from(&self.path)]
-            .into_iter()
-            .filter(|p| std::fs::metadata(p).is_ok_and(|md| md.ino() == self.inode))
-    }
-}
-
-/// The file mappings in a `/proc/<pid>/maps` text.
-fn file_mappings(maps: &str) -> Vec<FileMapping> {
-    maps.lines()
-        .filter_map(|line| {
-            let mut f = line.split_whitespace();
-            let (range, _perms, offset, _dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-            let path = f.collect::<Vec<_>>().join(" ");
-            // A memory file (the agent's library) cannot be opened by path.
-            if inode == "0" || !path.starts_with('/') || path.starts_with("/memfd:") {
-                return None;
-            }
-            let (s, e) = range.split_once('-')?;
-            Some(FileMapping {
-                start: u64::from_str_radix(s, 16).ok()?,
-                end: u64::from_str_radix(e, 16).ok()?,
-                offset: u64::from_str_radix(offset, 16).ok()?,
-                path: path.trim_end_matches(" (deleted)").to_string(),
-                inode: inode.parse().ok()?,
-            })
-        })
-        .collect()
+/// The file mappings of process `pid`, its maps read as bytes (a path
+/// need not be UTF-8). A memory file (the agent's library) has no path to
+/// open.
+fn file_mappings(pid: u32) -> std::io::Result<Vec<Mapping>> {
+    Ok(mapped::read(pid)?.into_iter().filter(Mapping::is_file).collect())
 }
 
 /// Names for `frames`, which are return addresses: the call instruction is
@@ -116,76 +78,133 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Arc<s
     }
 }
 
-/// Names from the ELF files themselves, through a copy of the target's
-/// mappings: for frames the process could not name, because it has exited,
-/// or because blazesym failed on one of its files, which fails the whole
-/// call (then only that file's frames stay unnamed).
-fn names_from_files(symbolizer: &Symbolizer, pid: u32, maps: &[FileMapping], frames: &[u64], names: &mut [Arc<str>]) {
+/// The most files kept open to name frames; past it, all are closed.
+const MAX_OPEN_FILES: usize = 256;
+
+/// The files frames are named from, each opened as the very file mapped
+/// (`mv_proc::mapped::open`) and kept, by its identity, while it is mapped:
+/// the path of its descriptor stays the same meanwhile, and blazesym,
+/// which keeps what it parsed by path and identity, parses it once.
+#[derive(Default)]
+struct Files(HashMap<((u32, u32), u64), mapped::MappedFile>);
+
+impl Files {
+    /// The file mapping `m` of `pid` maps, if it could be confirmed.
+    fn get(&mut self, pid: u32, m: &Mapping) -> Option<&mapped::MappedFile> {
+        let key = (m.dev, m.inode);
+        if !self.0.contains_key(&key) {
+            let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES).ok()?;
+            if self.0.len() >= MAX_OPEN_FILES {
+                self.0.clear();
+            }
+            self.0.insert(key, file);
+        }
+        self.0.get(&key)
+    }
+
+    /// Closes the files no longer in `maps`.
+    fn keep(&mut self, maps: &[Mapping]) {
+        self.0.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
+    }
+}
+
+/// Names from the ELF files themselves, for the frames in a file of the
+/// target's mappings (as last read: a process that has exited keeps them).
+/// Each file is opened as the very file mapped: a file replaced since, or
+/// another machine's file at the same path, never names a frame, and a
+/// link the program put at the path is never followed out of its root; one
+/// that is found is read through the descriptor opened, so that an ending
+/// process, which loses its mappings before its root (the kernel's
+/// `exit_mm` comes before `exit_fs`), cannot take it away in between.
+fn names_from_files(
+    symbolizer: &Symbolizer,
+    pid: u32,
+    maps: &[Mapping],
+    files: &mut Files,
+    frames: &[u64],
+    names: &mut [Arc<str>],
+) {
     for (i, &a) in frames.iter().enumerate() {
         if !names[i].starts_with("0x") {
             continue;
         }
         let addr = a.saturating_sub(1);
-        let Some(m) = maps.iter().find(|m| (m.start..m.end).contains(&addr)) else { continue };
-        if let Some(name) = name_at(symbolizer, m.files(pid), addr - m.start + m.offset) {
+        let Some(m) = maps.iter().find(|m| m.contains(addr)) else { continue };
+        let Some(file) = files.get(pid, m) else { continue };
+        if let Some(name) = name_at(symbolizer, &file.path(), addr - m.start + m.offset) {
             names[i] = name;
         }
     }
 }
 
-/// The name of the function at `offset` in the first of `files` that can be
-/// read. A process that is ending loses its mappings before its root (the
-/// kernel's `exit_mm` comes before `exit_fs`): a file found through the root
-/// while it was there can be gone when it is read, and is then read through
-/// the next path.
-fn name_at(symbolizer: &Symbolizer, files: impl Iterator<Item = PathBuf>, offset: u64) -> Option<Arc<str>> {
-    for path in files {
-        match symbolizer.symbolize_single(&Source::Elf(Elf::new(&path)), Input::FileOffset(offset)) {
-            Ok(Symbolized::Sym(sym)) => return Some(Arc::from(&*sym.name)),
-            // The same file, through another path, has no name there either.
-            Ok(Symbolized::Unknown(_)) => return None,
-            Err(_) => {}
-        }
+/// Names through blazesym's own reading of the process (`src`), for the
+/// frames still unnamed that lie in no file of `maps`: code made at run
+/// time, which a perf map names, and the vDSO. It opens a file it meets
+/// only through `/proc/PID/map_files` (root's), never by its path.
+fn names_elsewhere(symbolizer: &Symbolizer, src: &Source, maps: &[Mapping], frames: &[u64], names: &mut [Arc<str>]) {
+    let rest: Vec<usize> = (0..frames.len())
+        .filter(|&i| names[i].starts_with("0x") && !maps.iter().any(|m| m.contains(frames[i].saturating_sub(1))))
+        .collect();
+    if rest.is_empty() {
+        return;
     }
-    None
+    let picked: Vec<u64> = rest.iter().map(|&i| frames[i]).collect();
+    for (i, name) in rest.into_iter().zip(self::names(symbolizer, src, &picked)) {
+        names[i] = name;
+    }
+}
+
+/// The name of the function at `offset` in the file at `path`.
+fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>> {
+    match symbolizer.symbolize_single(&Source::Elf(Elf::new(path)), Input::FileOffset(offset)) {
+        Ok(Symbolized::Sym(sym)) => Some(Arc::from(&*sym.name)),
+        _ => None,
+    }
 }
 
 fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, clock: fn() -> u64, source: EventSource) {
     let symbolizer = Symbolizer::new();
     let mut process = Process::new(Pid::from(pid));
-    // /proc/<pid>/map_files needs CAP_SYS_ADMIN; without it, the paths in
-    // /proc/<pid>/maps work as long as the files have not been replaced.
+    // Files through /proc/<pid>/map_files only (the default), which needs
+    // CAP_SYS_ADMIN: without it, blazesym fails rather than read a path.
+    // Root does not read the program's perf map, a file at a path the
+    // program controls (its /tmp), which a FIFO or a link to /dev/zero
+    // would make it wait on or read without end; under the user's own uid
+    // the program could stop mviewer anyway.
     // SAFETY: geteuid has no preconditions.
-    process.map_files = unsafe { libc::geteuid() } == 0;
+    process.perf_map = unsafe { libc::geteuid() } != 0;
     let src = Source::Process(process);
-    // The target's mappings as last seen, refreshed while it runs.
-    let mut maps: Vec<FileMapping> = Vec::new();
-    let refresh = |maps: &mut Vec<FileMapping>| {
-        if let Ok(text) = crate::read_text(format!("/proc/{pid}/maps")) {
-            let fresh = file_mappings(&text);
-            if !fresh.is_empty() {
-                *maps = fresh;
-            }
+    // The target's mappings as last seen, refreshed while it runs, and the
+    // files opened to name frames in them.
+    let mut maps: Vec<Mapping> = Vec::new();
+    let mut files = Files::default();
+    let refresh = |maps: &mut Vec<Mapping>, files: &mut Files| {
+        if let Ok(fresh) = file_mappings(pid)
+            && !fresh.is_empty()
+        {
+            *maps = fresh;
+            files.keep(maps);
         }
     };
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                refresh(&mut maps);
+                refresh(&mut maps, &mut files);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        refresh(&mut maps);
+        refresh(&mut maps, &mut files);
         // Resolve everything that is waiting in one go.
         let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
         let now = clock();
         let events: Vec<Event> = batch
             .into_iter()
             .map(|(id, frames)| {
-                let mut n = names(&symbolizer, &src, &frames);
-                names_from_files(&symbolizer, pid, &maps, &frames, &mut n);
+                let mut n: Vec<Arc<str>> = frames.iter().map(|a| Arc::from(format!("{a:#x}"))).collect();
+                names_from_files(&symbolizer, pid, &maps, &mut files, &frames, &mut n);
+                names_elsewhere(&symbolizer, &src, &maps, &frames, &mut n);
                 Event::new(now, source, Body::StackNames { id, names: n })
             })
             .collect();
@@ -200,63 +219,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_mappings_are_read_from_maps() {
-        let text = "\
-55d0c0a00000-55d0c0a02000 r--p 00000000 08:01 1234 /usr/bin/prog
-55d0c0a02000-55d0c0a05000 r-xp 00002000 08:01 1234 /usr/bin/prog
-7f0000000000-7f0000021000 rw-p 00000000 00:00 0 [heap]
-7f1000000000-7f1000001000 r-xp 00001000 00:05 77 /memfd:agent (deleted)
-7f2000000000-7f2000001000 r-xp 00000000 08:01 99 /opt/my lib.so
-";
-        let m = file_mappings(text);
-        assert_eq!(m.len(), 3, "{m:?}");
-        assert_eq!(
-            m[1],
-            FileMapping {
-                start: 0x55d0c0a02000,
-                end: 0x55d0c0a05000,
-                offset: 0x2000,
-                path: "/usr/bin/prog".into(),
-                inode: 1234
-            }
-        );
-        assert_eq!(m[2].path, "/opt/my lib.so");
-    }
-
-    #[test]
     fn functions_of_this_test_binary_are_named_from_its_file() {
-        let maps = file_mappings(&std::fs::read_to_string("/proc/self/maps").unwrap());
+        let maps = file_mappings(std::process::id()).unwrap();
         let here = functions_of_this_test_binary_are_named_from_its_file as fn() as usize as u64;
         let symbolizer = Symbolizer::new();
         let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
         // As a return address: one byte past the start of the function.
-        names_from_files(&symbolizer, std::process::id(), &maps, &[here + 1], &mut n);
+        names_from_files(&symbolizer, std::process::id(), &maps, &mut Files::default(), &[here + 1], &mut n);
         assert!(n[0].contains("functions_of_this_test_binary"), "{}", n[0]);
     }
 
     #[test]
-    fn a_file_that_cannot_be_read_gives_way_to_the_next_path() {
-        // As when an ending process's root went away between the check of a
-        // path through it and the reading of the file.
-        let maps = file_mappings(&std::fs::read_to_string("/proc/self/maps").unwrap());
-        let here = a_file_that_cannot_be_read_gives_way_to_the_next_path as fn() as usize as u64;
-        let m = maps.iter().find(|m| (m.start..m.end).contains(&here)).expect("this test's own code");
-        let paths = [PathBuf::from("/proc/self/root/nonexistent/mviewer-test"), PathBuf::from(&m.path)];
-        let name = name_at(&Symbolizer::new(), paths.into_iter(), here - m.start + m.offset);
-        assert!(name.as_deref().is_some_and(|n| n.contains("gives_way_to_the_next_path")), "{name:?}");
+    fn a_process_that_ended_is_named_from_the_paths_of_its_files() {
+        // As when an ending process's mappings and root are gone: its files
+        // are found by their paths here, if they are still the files mapped.
+        let maps = file_mappings(std::process::id()).unwrap();
+        let here = a_process_that_ended_is_named_from_the_paths_of_its_files as fn() as usize as u64;
+        // No process has this id (it is above the kernel's largest).
+        let gone = 1 << 23;
+        let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+        names_from_files(&Symbolizer::new(), gone, &maps, &mut Files::default(), &[here + 1], &mut n);
+        assert!(n[0].contains("named_from_the_paths_of_its_files"), "{}", n[0]);
     }
 
     #[test]
     fn a_file_that_is_not_the_mapped_one_names_nothing() {
         // The same path with another inode: the file was replaced, or the
         // path is a container's and names another file here.
-        let mut maps = file_mappings(&std::fs::read_to_string("/proc/self/maps").unwrap());
+        let mut maps = file_mappings(std::process::id()).unwrap();
         for m in &mut maps {
             m.inode += 1;
         }
         let here = a_file_that_is_not_the_mapped_one_names_nothing as fn() as usize as u64;
         let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
-        names_from_files(&Symbolizer::new(), std::process::id(), &maps, &[here + 1], &mut n);
+        names_from_files(&Symbolizer::new(), std::process::id(), &maps, &mut Files::default(), &[here + 1], &mut n);
         assert!(n[0].starts_with("0x"), "{}", n[0]);
     }
 }

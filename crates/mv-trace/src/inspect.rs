@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use blazesym::SymType;
@@ -37,9 +36,12 @@ impl ElfSymbols {
         ElfSymbols::new(Some(PathBuf::from(format!("/proc/{pid}/root"))))
     }
 
-    fn file(&self, path: &str) -> PathBuf {
-        let through_root = self.root.as_ref().map(|r| r.join(path.trim_start_matches('/')));
-        through_root.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from(path))
+    /// The file at `path` with inode `inode` (unless 0), opened inside the
+    /// program's root (links resolved there too) while it runs, else here.
+    fn open(&self, path: &str, inode: u64) -> std::io::Result<mv_proc::mapped::MappedFile> {
+        use mv_proc::mapped::{MAX_FILE_BYTES, open_in};
+        let root = self.root.as_deref().filter(|r| r.exists());
+        open_in(root, Path::new(path), inode, MAX_FILE_BYTES)
     }
 }
 
@@ -61,21 +63,17 @@ impl SymbolFinder for ElfSymbols {
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         let inspector = Inspector::new();
         for (path, maps) in by_path {
-            let file = self.file(path);
-            match std::fs::metadata(&file) {
+            let opened = match self.open(path, maps[0].inode) {
+                Ok(f) => f,
+                // Devices and other special files the program maps are not
+                // opened: reading one can block or change it.
+                Err(e) if mv_proc::mapped::not_regular(&e) => continue,
                 Err(e) => {
                     search.skipped.push((path.to_string(), e.to_string()));
                     continue;
                 }
-                Ok(m) if maps[0].inode != 0 && m.ino() != maps[0].inode => {
-                    search.skipped.push((path.to_string(), "not the file the program mapped any more".into()));
-                    continue;
-                }
-                // Devices the program maps are not opened: reading one can
-                // block or change it.
-                Ok(m) if !m.is_file() => continue,
-                Ok(_) => {}
-            }
+            };
+            let file = opened.path();
             // Files that are not ELF (data the program maps) have no load
             // segment: nothing to search.
             let Some(bias) = load_bias(&file, &maps) else { continue };

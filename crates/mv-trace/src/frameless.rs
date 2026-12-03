@@ -20,6 +20,7 @@
 
 use anyhow::{Context, Result};
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, UnwindContext, UnwindSection};
+use mv_proc::mapped::{self, Mapping};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 
 /// C++'s operators new, which call malloc for the code that allocates.
@@ -157,54 +158,26 @@ fn file_offset(file: &object::File, vaddr: u64) -> Option<u64> {
     })
 }
 
-/// A file mapping of a process: `[start, end)` maps `path` from `offset`.
-struct Mapping {
-    start: u64,
-    end: u64,
-    offset: u64,
-    path: String,
-}
-
-fn mappings(maps: &str) -> Vec<Mapping> {
-    maps.lines()
-        .filter_map(|line| {
-            let mut f = line.split_whitespace();
-            let (range, _perms, offset, _dev, _inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-            let (s, e) = range.split_once('-')?;
-            Some(Mapping {
-                start: u64::from_str_radix(s, 16).ok()?,
-                end: u64::from_str_radix(e, 16).ok()?,
-                offset: u64::from_str_radix(offset, 16).ok()?,
-                path: f.collect::<Vec<_>>().join(" "),
-            })
-        })
-        .collect()
-}
-
 /// The entries for the C++ libraries `pid` maps, as addresses in it, for
-/// the files not in `done` (identified by `id`), which are added to it.
-pub fn entries<F: Eq>(pid: u32, done: &mut Vec<F>, id: impl Fn(&str) -> Option<F>) -> Vec<(u64, u32)> {
-    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else { return Vec::new() };
-    let maps = mappings(&maps);
+/// the files not in `done` (identified by `id`), which are added to it once
+/// read. Each file is read as the very file mapped; one that cannot be
+/// confirmed is tried again the next time.
+pub fn entries<F: Eq>(pid: u32, done: &mut Vec<F>, id: impl Fn(&Mapping) -> F) -> Vec<(u64, u32)> {
+    let Ok(maps) = mapped::read(pid) else { return Vec::new() };
     let mut out = Vec::new();
-    for m in &maps {
-        if !is_cxx_library(&m.path) {
+    for m in maps.iter().filter(|m| m.is_file()) {
+        if !is_cxx_library(&m.name()) {
             continue;
         }
-        // Through the process's root: in a container, its paths name other
-        // files here, or none.
-        let file = format!("/proc/{pid}/root{}", m.path);
-        let Some(fid) = id(&file) else { continue };
+        let fid = id(m);
         if done.contains(&fid) {
             continue;
         }
+        let Ok(data) = mapped::open(pid, m, mapped::MAX_FILE_BYTES).and_then(|f| f.read()) else { continue };
         done.push(fid);
-        let Ok(table) = std::fs::read(&file).map_err(anyhow::Error::from).and_then(|data| table(&data)) else {
-            continue;
-        };
+        let Ok(table) = table(&data) else { continue };
         for (offset, distance) in table {
-            let at =
-                maps.iter().find(|n| n.path == m.path && (n.offset..n.offset + (n.end - n.start)).contains(&offset));
+            let at = maps.iter().find(|n| n.same_file(m) && (n.offset..n.offset + (n.end - n.start)).contains(&offset));
             if let Some(n) = at {
                 out.push((n.start + offset - n.offset, distance));
             }
