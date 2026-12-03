@@ -1,11 +1,15 @@
 //! Recordings of other format versions: what every build reads of a recording
 //! whatever its version, who wrote it, and the refusal of a version this build
-//! does not read, which names that build.
+//! does not read, which names that build; and the golden recordings of
+//! `tests/fixtures`, one per format version from 23 on: each is the testbed's
+//! `pools` (`cpp/pools.c`) recorded with `mviewer record` without root, so
+//! through the agent and polling.
 
 use std::path::{Path, PathBuf};
 
+use mv_core::{Body, ExitInfo};
 use mv_format::file::VERSION;
-use mv_format::{Header, Origin, Reader, Writer, WriterConfig, origin};
+use mv_format::{ChunkKind, Header, Origin, Player, Reader, Writer, WriterConfig, origin};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mviewer-test-{}-{name}.mvr", std::process::id()))
@@ -124,4 +128,107 @@ fn a_prefix_too_long_is_damage() {
     let refused = format!("{:#}", Reader::open(&path).err().expect("damaged"));
     assert!(refused.starts_with(&format!("damaged file header (format {VERSION}")), "{refused}");
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The golden recordings of `tests/fixtures`, with their version and who
+/// wrote them, as every build reads them, oldest first.
+fn golden() -> Vec<(PathBuf, u32, Option<Origin>)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut all: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "mvr"))
+        .map(|p| {
+            let (version, origin) = origin::of_recording(&p).unwrap();
+            (p, version, origin)
+        })
+        .collect();
+    all.sort_by_key(|(_, v, _)| *v);
+    all
+}
+
+/// A commit's hash, as build.rs gives it: 40 hexadecimal digits, then
+/// "-dirty" for a build of a tree that differed from it.
+fn is_commit(commit: &str) -> bool {
+    let hash = commit.strip_suffix("-dirty").unwrap_or(commit);
+    hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The recording of this build's version opens whole, and replays to its
+/// end what the program did: `pools` (crates/mv-testbed/cpp/pools.c)
+/// marks "start", takes 64 KiB from malloc, cuts blocks of 100, 200 and
+/// 300 bytes from it for its pool "bump", frees the second, marks "pool
+/// ready", and ends with status 1 when its input, empty under `record`,
+/// gives it no line.
+#[test]
+fn the_golden_recording_of_this_version_replays_what_the_program_did() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/v{VERSION}.mvr"));
+    assert!(path.exists(), "no golden recording of format {VERSION}: the module's documentation says how to make one");
+    let mut reader = Reader::open(&path).unwrap();
+    assert!(!reader.was_recovered(), "closed properly");
+    let h = reader.header().clone();
+    assert!(h.origin.tool.starts_with("mviewer "), "{:?}", h.origin);
+    assert!(is_commit(&h.origin.commit), "{:?}", h.origin);
+    assert_eq!((h.origin.arch.as_str(), h.origin.page_size), ("x86_64", 4096));
+    assert!(h.origin.collection.contains("agent"), "{:?}", h.origin);
+    assert_eq!((h.target_name.as_str(), h.launched, h.version), ("pools", true, VERSION));
+    // Every chunk decodes.
+    let chunks = reader.chunks();
+    for c in &chunks {
+        match c.kind {
+            ChunkKind::Events => assert_eq!(reader.read_events(c).unwrap().len(), c.count as usize),
+            ChunkKind::Keyframe => assert_eq!(reader.read_keyframe(c).unwrap().events_applied(), c.first_index),
+            ChunkKind::Contents => {
+                reader.read_contents(c).unwrap();
+            }
+            ChunkKind::Summary | ChunkKind::Touches | ChunkKind::Index => {}
+        }
+    }
+    assert!(reader.summary().is_some_and(|s| !s.is_empty()), "the summary of its timeline");
+    assert!(!reader.touches().is_empty(), "what each chunk of events touched");
+    let counted: u64 = chunks.iter().filter(|c| c.kind == ChunkKind::Events).map(|c| c.count as u64).sum();
+    let mut player = Player::new(reader);
+    let (mut marks, mut seen) = (Vec::new(), 0u64);
+    player
+        .for_each_event(|e| {
+            seen += 1;
+            if let Body::Mark { label } = &e.body {
+                marks.push(label.to_string());
+            }
+        })
+        .unwrap();
+    assert_eq!(marks, ["start", "pool ready"]);
+    // Every event once, as many as the chunks say.
+    assert_eq!((seen, player.total_events()), (counted, counted));
+    player.seek_index(player.total_events()).unwrap();
+    let m = player.model();
+    assert_eq!(m.exited(), Some(ExitInfo { code: Some(1), signal: None }));
+    let bump = m.heap().pools().get("bump").expect("the pool");
+    assert_eq!((bump.allocs, bump.frees, bump.live_count, bump.live_bytes), (3, 1, 2, 400));
+    let (arena, _) = m.heap().allocations().find(|(_, a)| a.size == 1 << 16).expect("the block of the pool");
+    let blocks: Vec<(u64, u64)> =
+        m.heap().pool_blocks_in(arena, arena + (1 << 16)).map(|(a, b)| (a - arena, b.size)).collect();
+    // The freed block started at 112 (100 bytes rounded up to 16) and took
+    // 208, so the third starts at 320.
+    assert_eq!(blocks, [(0, 100), (320, 300)]);
+}
+
+/// Every golden recording says who wrote it, which every build reads; this
+/// build refuses those of other versions, naming that build.
+#[test]
+fn every_golden_recording_names_its_writer_and_other_versions_are_refused() {
+    let golden = golden();
+    assert!(golden.iter().any(|(_, v, _)| *v == VERSION), "{golden:?}");
+    for (path, version, origin) in &golden {
+        let origin = origin.as_ref().expect("golden recordings start at version 23");
+        assert!(origin.tool.starts_with("mviewer ") && is_commit(&origin.commit), "{path:?}: {origin:?}");
+        assert!(!origin.arch.is_empty() && origin.page_size > 0 && !origin.collection.is_empty(), "{origin:?}");
+        if *version != VERSION {
+            let refused = format!("{:#}", Reader::open(path).err().expect("another version"));
+            assert_eq!(
+                refused,
+                format!("written by {}, format {version}; this build reads format {VERSION}", origin.build())
+            );
+        }
+    }
 }
