@@ -35,6 +35,20 @@ use crate::event::Event;
 /// while staying below what a person notices.
 pub const DEFAULT_WINDOW_NS: u64 = 60_000_000;
 
+/// The holding time to use: [`DEFAULT_WINDOW_NS`], or MVIEWER_REORDER_MS
+/// milliseconds. A machine that stalls threads for longer than the window
+/// (an emulated one stalls its processors for up to about 160 ms) delivers some
+/// events after later ones were released: the model then counts frees of blocks
+/// it never saw allocated. Holding events longer puts them in order again, at
+/// the cost of showing them later.
+pub fn window_ns() -> u64 {
+    std::env::var("MVIEWER_REORDER_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map_or(DEFAULT_WINDOW_NS, |ms| ms.saturating_mul(1_000_000))
+}
+
 /// Release order: by time, then removals first, then arrival.
 type Key = (u64, bool, u64);
 

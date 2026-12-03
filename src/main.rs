@@ -1347,7 +1347,7 @@ impl Collectors {
                 // The child's reconciler starts from what it inherited.
                 let (sorted_tx, collected) = mv_core::pipeline();
                 let reconciler = f.seed.map(mv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
-                let window = mv_core::sequencer::DEFAULT_WINDOW_NS;
+                let window = mv_core::sequencer::window_ns();
                 let (sequencer, _) = mv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
                 (f.tx, collected, sequencer)
             }
@@ -1355,7 +1355,7 @@ impl Collectors {
                 let (tx, unsorted) = mv_core::pipeline();
                 let (sorted_tx, collected) = mv_core::pipeline();
                 let (sequencer, _seq_stats) =
-                    mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::DEFAULT_WINDOW_NS);
+                    mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::window_ns());
                 (tx, collected, sequencer)
             }
         };

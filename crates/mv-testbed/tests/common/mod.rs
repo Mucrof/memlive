@@ -45,7 +45,7 @@ impl Pipeline {
     /// A pipeline whose model starts as `model` (a forked child's).
     pub fn from_model(model: Model) -> Pipeline {
         Pipeline {
-            seq: Sequencer::new(mv_core::sequencer::DEFAULT_WINDOW_NS),
+            seq: Sequencer::new(mv_core::sequencer::window_ns()),
             rec: Reconciler::default(),
             model,
             history: Vec::new(),
