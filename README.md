@@ -107,10 +107,10 @@ what it does with each:
 
 | Input | What mviewer does with it |
 |---|---|
-| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk is not yet bounded against corrupt chunk sizes. |
+| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has one second from the moment it stops the program's threads: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. |
 | Text from the program and its `/proc` files: its name, command line and threads' names, the paths it maps, its functions, its marks | Printed with what a terminal would act on (escape sequences, bidirectional-text controls) escaped, and taken out of every frame of the interface; a CSV field that would start a formula is written as text. |
-| The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo, opened by their path through `/proc/PID/root`; opening them by their identity is planned. |
-| The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root; treating their header and descriptors as untrusted is planned. |
+| The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo. Each is opened as the very file mapped, through `/proc/PID/map_files` as root or inside the program's root otherwise, and read only if it is a regular file of at most 1 GiB with the mapping's inode: a file replaced since it was mapped, or a link put at its path (to a device, a FIFO or another file), is never read in its place. |
+| The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root, as the program's data: every size comes from mviewer's own settings, a record that does not add up is counted lost, the memory files are sealed against resizing, the descriptors copied on attach are checked, and a process the records name as the program's child is followed only once the kernel confirms it is. |
 | Recordings made by others | Each chunk's sizes are bounded (1 GiB) and its CRC-32 checked before it is decompressed: a damaged chunk is refused, and in a recording recovered without its index, what follows the first damaged chunk is counted as unread. Their text is shown as a program's is. Otherwise a crafted file is read as a genuine one. |
 
 What mviewer writes as root belongs to the user who ran sudo: a

@@ -250,6 +250,11 @@ pub enum Loss {
     FirstFreeTwice,
     /// Children of the target not followed, for lack of room.
     ChildNotFollowed,
+    /// Records of a process the agent's records named as the program's
+    /// child, which the kernel did not confirm as one: the reader does not
+    /// follow it, and drops its records, the one that named it first. Last, so
+    /// that the kinds before it keep their numbers in recordings of format 24.
+    AgentRefused,
 }
 
 impl Loss {
@@ -260,6 +265,7 @@ impl Loss {
             Loss::EbpfLive | Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken => Some(Layer::Heap),
             Loss::EbpfUnmarked
             | Loss::AgentUnknown
+            | Loss::AgentRefused
             | Loss::RepeatedFree
             | Loss::FirstFreeTwice
             | Loss::ChildNotFollowed => None,
@@ -269,9 +275,12 @@ impl Loss {
     /// What its count counts.
     pub fn unit(self) -> &'static str {
         match self {
-            Loss::EbpfRing(_) | Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown => {
-                "records"
-            }
+            Loss::EbpfRing(_)
+            | Loss::AgentRing
+            | Loss::AgentDamaged
+            | Loss::AgentBroken
+            | Loss::AgentUnknown
+            | Loss::AgentRefused => "records",
             Loss::EbpfState(_) | Loss::EbpfInFlight(_) | Loss::EbpfUnmarked => "calls",
             Loss::EbpfLive => "blocks",
             Loss::RepeatedFree | Loss::FirstFreeTwice => "frees",
@@ -317,6 +326,11 @@ impl Loss {
                     .into()
             }
             Loss::AgentUnknown => "agent records of a process mviewer did not know".into(),
+            Loss::AgentRefused => {
+                "agent records of processes mviewer did not follow: records named them as the program's children, \
+                 which the kernel did not confirm"
+                    .into()
+            }
             Loss::RepeatedFree => {
                 "frees dropped because they repeat the thread's previous free (a double free in a row looks so, and \
                  so does the free of a block whose allocation the agent dropped)"
@@ -396,9 +410,9 @@ impl NoteKind {
     pub fn source(self) -> &'static str {
         match self {
             NoteKind::Warning(c) | NoteKind::Fault(c) => c.describe(),
-            NoteKind::Loss(Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown) => {
-                "the agent"
-            }
+            NoteKind::Loss(
+                Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown | Loss::AgentRefused,
+            ) => "the agent",
             NoteKind::Loss(Loss::RepeatedFree | Loss::FirstFreeTwice) => "the translator",
             NoteKind::Loss(Loss::ChildNotFollowed) => "the interface",
             NoteKind::Loss(_) => "eBPF",
