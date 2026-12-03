@@ -438,7 +438,16 @@ mod tests {
         // A child can be traced by its parent where ptrace_scope is 1.
         let mut child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
         let pid = child.0.id();
-        std::thread::sleep(Duration::from_millis(50));
+        // Until it sleeps ("S" in its stat): an emulated processor can still
+        // be loading its libraries after 50 ms, outside the C library.
+        let asleep = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S'))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !asleep() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let getpid = libc::getpid as unsafe extern "C" fn() -> libc::pid_t as usize as u64;
         // The child's C library is this process's, at another address.
         let (Some(ours), Some(theirs)) = (base_of(std::process::id(), "libc.so"), base_of(pid, "libc.so")) else {
