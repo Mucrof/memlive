@@ -584,6 +584,19 @@ impl Ledger {
         &self.notes
     }
 
+    /// The collectors that failed, in the order they failed.
+    pub fn failed(&self) -> Vec<Collector> {
+        let mut out = Vec::new();
+        for n in &self.notes {
+            if let NoteKind::Fault(c) = n.kind
+                && !out.contains(&c)
+            {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// Messages beyond those kept, and the time of the latest.
     pub fn more(&self) -> (u64, u64) {
         (self.more, self.more_last_ns)

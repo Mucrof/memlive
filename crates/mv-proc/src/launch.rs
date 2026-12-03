@@ -289,8 +289,8 @@ pub struct ProgramFile {
 /// like the rest of mviewer.
 pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)?.permissions().mode();
-    let privileged = mode & 0o6000 != 0;
+    let meta = std::fs::metadata(path)?;
+    let privileged = meta.permissions().mode() & 0o6000 != 0;
     let mut f = std::fs::File::open(path)?;
     let mut ehdr = [0u8; 64];
     let n = f.read(&mut ehdr)?;
@@ -303,14 +303,23 @@ pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
     let phoff = u64::from_le_bytes(ehdr[32..40].try_into().expect("8 bytes"));
     let (phentsize, phnum) = (u16_at(&ehdr, 54), u16_at(&ehdr, 56));
-    let mut phdrs = vec![0u8; phentsize * phnum];
+    // The table is read whole: only one of ELF's own entries, inside the
+    // file, is, not what any header claims.
+    const PHDR_SIZE: usize = 56;
+    let size = (PHDR_SIZE * phnum) as u64;
+    if phentsize != PHDR_SIZE || phoff.checked_add(size).is_none_or(|end| end > meta.len()) {
+        return Err(io::Error::other(format!(
+            "its program header table ({phnum} entries of {phentsize} bytes at {phoff:#x}) is not ELF's, or lies \
+             past the end of the file"
+        )));
+    }
+    let mut phdrs = vec![0u8; PHDR_SIZE * phnum];
     use std::io::{Seek, SeekFrom};
     f.seek(SeekFrom::Start(phoff))?;
     f.read_exact(&mut phdrs)?;
     const PT_INTERP: u32 = 3;
-    let dynamic = phdrs
-        .chunks_exact(phentsize.max(4))
-        .any(|ph| u32::from_le_bytes(ph[..4].try_into().expect("4 bytes")) == PT_INTERP);
+    let dynamic =
+        phdrs.chunks_exact(PHDR_SIZE).any(|ph| u32::from_le_bytes(ph[..4].try_into().expect("4 bytes")) == PT_INTERP);
     Ok(ProgramFile { dynamic, privileged, script: false })
 }
 

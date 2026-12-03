@@ -47,9 +47,16 @@ fn invalid(what: &str) -> io::Error {
 }
 
 fn read(file: &File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-    // Section tables and note sections are small; refuse what is not.
+    // Section tables and note sections are small; refuse what is not, and
+    // what the headers place past the end of the file: the lengths are the
+    // file's to give, and nothing is allocated for them that the file does
+    // not hold.
     if len > 64 << 20 {
         return Err(invalid("a section larger than 64 MiB"));
+    }
+    let size = file.metadata()?.len();
+    if offset.checked_add(len).is_none_or(|end| end > size) {
+        return Err(invalid("a section past the end of the file"));
     }
     let mut buf = vec![0u8; len as usize];
     file.read_exact_at(&mut buf, offset)?;
@@ -117,8 +124,10 @@ pub fn probes(path: &Path) -> io::Result<Vec<Probe>> {
                 strings.next().unwrap_or_default(),
                 strings.next().unwrap_or_default(),
             );
-            if let Some(&(vaddr, _, offset)) = loads.iter().find(|&&(v, size, _)| pc >= v && pc < v + size) {
-                out.push(Probe { provider, name, args, offset: pc - vaddr + offset });
+            if let Some(&(vaddr, _, offset)) = loads.iter().find(|&&(v, size, _)| pc >= v && pc - v < size)
+                && let Some(offset) = (pc - vaddr).checked_add(offset)
+            {
+                out.push(Probe { provider, name, args, offset });
             }
         }
         at = next;

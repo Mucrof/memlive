@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mv_core::reconcile::diff_threads;
-use mv_core::{Body, Counters, Event, ExitInfo, Message, Source, Vma};
+use mv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
 use crate::launch::terminate;
@@ -50,6 +50,20 @@ pub struct PollConfig {
     /// the address space, an unchanged snapshot still checks that the
     /// events did not miss anything.
     pub always_sync: bool,
+    /// What to do when the collector that traces the address space fails.
+    pub fallback: Option<Fallback>,
+}
+
+/// When the collector that traces the address space fails, the poller takes
+/// over: it polls at `interval` from then on, sends only what changed, and says
+/// how changes are collected now (a `Collection` event).
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    /// Set by that collector's thread when it fails.
+    pub failed: Arc<AtomicBool>,
+    pub interval: Duration,
+    /// How changes are collected from then on, as the header says it.
+    pub method: String,
 }
 
 impl Default for PollConfig {
@@ -59,6 +73,7 @@ impl Default for PollConfig {
             smaps_interval: Some(Duration::from_secs(2)),
             publish_maps: None,
             always_sync: false,
+            fallback: None,
         }
     }
 }
@@ -88,7 +103,7 @@ impl Drop for Poller {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }
@@ -146,6 +161,36 @@ fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
 }
 
 fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
+    // Its fault stops the address space and the threads only when nothing
+    // traces them.
+    let stops = if cfg.always_sync { Layers::NONE } else { Layers::of(&[Layer::Mappings, Layer::Threads]) };
+    let finished = mv_core::fault::guard_sending(Collector::Poller, stops, monotonic_ns, &tx, || {
+        poll(pid, cfg, &mut child, &tx, stop)
+    });
+    let finished = finished.unwrap_or_else(|| {
+        // The program's end is still told, so that a session that ends
+        // with the program does; a launched program goes on until then, or
+        // until the session ends, as it would have with the poller.
+        while !stop.load(Ordering::Relaxed) {
+            let exit = match child.as_mut() {
+                Some(c) => c.try_wait().ok().flatten().map(exit_info),
+                None => (!target::is_alive(pid)).then(ExitInfo::default),
+            };
+            if let Some(info) = exit {
+                let _ = tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::ProcPoll, Body::Exit(info))]));
+                return true;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        false
+    });
+    if !finished && let Some(c) = child.as_mut() {
+        terminate(c);
+    }
+}
+
+/// Polls until stopped, or until the process exits (true).
+fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSender<Message>, stop: &AtomicBool) -> bool {
     let mut st = State {
         vmas: Vec::new(),
         threads: BTreeMap::new(),
@@ -159,12 +204,20 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
         avg_period: 0.0,
         avg_busy: 0.0,
     };
-    let finished = loop {
+    loop {
         if stop.load(Ordering::Relaxed) {
             break false;
         }
+        if let Some(f) = cfg.fallback.take_if(|f| f.failed.load(Ordering::Acquire)) {
+            cfg.interval = f.interval;
+            cfg.always_sync = false;
+            let method = Event::new(monotonic_ns(), Source::ProcPoll, Body::Collection { method: f.method.into() });
+            if tx.send(Message::Events(vec![method])).is_err() {
+                break false;
+            }
+        }
         let started = Instant::now();
-        match tick(pid, &cfg, &mut child, &mut st) {
+        match tick(pid, &cfg, child, &mut st) {
             Tick::Continue(events, warning) => {
                 if let Some(w) = warning
                     && tx.send(Message::Warning(w)).is_err()
@@ -201,9 +254,6 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
             }
         }
         sleep_unless_stopped(pause, stop);
-    };
-    if !finished && let Some(c) = child.as_mut() {
-        terminate(c);
     }
 }
 

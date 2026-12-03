@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mv_core::reconcile::Reconciler;
 use mv_core::sequencer::Sequencer;
-use mv_core::{MAX_BATCH, Message};
+use mv_core::{Collector, Layer, Layers, MAX_BATCH, Message};
 
 use crate::clock::monotonic_ns;
 
@@ -55,7 +55,18 @@ pub fn spawn_from(
     let shared = stats.clone();
     let handle = thread::Builder::new()
         .name("mv-sequencer".into())
-        .spawn(move || run(input, output, window_ns, reconciler, &shared))
+        .spawn(move || {
+            // Every event goes through it: its fault stops every layer, and
+            // goes straight to its output.
+            let fault_out = output.clone();
+            mv_core::fault::guard_sending(
+                Collector::Sequencer,
+                Layers::of(&Layer::ALL),
+                monotonic_ns,
+                &fault_out,
+                || run(input, output, window_ns, reconciler, &shared),
+            );
+        })
         .expect("spawning the sequencer thread");
     (handle, stats)
 }

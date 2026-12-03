@@ -246,9 +246,10 @@ impl Picker {
 /// Runs the picker on its own terminal: the pid chosen, or None if the
 /// user left. `uid` is whose processes are listed (0: everyone's).
 pub fn pick(uid: u32) -> Result<Option<u32>> {
-    let mut terminal = ratatui::init();
+    let (mut terminal, hook) = crate::take_terminal()?;
     let chosen = run(&mut terminal, uid);
     ratatui::restore();
+    crate::give_back_hook(hook);
     chosen
 }
 

@@ -20,7 +20,7 @@ use blazesym::Pid;
 use blazesym::symbolize::source::{Elf, Process, Source};
 use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mv_core::heap::StackId;
-use mv_core::{Body, Event, Message, Source as EventSource};
+use mv_core::{Body, Collector, Event, Layer, Layers, Message, Source as EventSource};
 use mv_proc::mapped::{self, Mapping};
 
 pub struct Symbols {
@@ -34,7 +34,14 @@ impl Symbols {
         let (tx, rx) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("mv-symbols".into())
-            .spawn(move || run(pid, rx, out, clock, source))
+            .spawn(move || {
+                // Its fault stops the names of the code.
+                let fault_out = out.clone();
+                let stops = Layers::of(&[Layer::Names]);
+                mv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
+                    run(pid, rx, out, clock, source)
+                });
+            })
             .expect("spawning the symbolizer thread");
         Symbols { tx: Some(tx), thread: Some(thread) }
     }
@@ -48,7 +55,7 @@ impl Drop for Symbols {
     fn drop(&mut self) {
         self.tx = None;
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mv_core::heap::FastMap;
-use mv_core::{Body, Event, Loss, Message, Source};
+use mv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mv_ebpf_common::agent::{
     ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
     Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_RETIRED,
@@ -401,6 +401,8 @@ impl Agent {
         let _ = tx.send(Message::Events(vec![Event::new(clock(), Source::Agent, Body::HeapTraced { from_start })]));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = self.shared.clone();
+        let detach = self.shared.clone();
+        let fault_tx = tx.clone();
         let target = Proc::new(tx, translator, None, None);
         let reader = Reader {
             shared: self.shared,
@@ -420,7 +422,17 @@ impl Agent {
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-agent".into())
-            .spawn(move || reader.run(&flag))
+            .spawn(move || {
+                // Its fault stops the heap, and the agent in the program,
+                // whose rings nobody reads any more: a program that waits
+                // for room in them would wait for ever.
+                let stops = Layers::of(&[Layer::Heap]);
+                if mv_core::fault::guard_sending(Collector::Agent, stops, clock, &fault_tx, || reader.run(&flag))
+                    .is_none()
+                {
+                    detach.header().detached.store(1, Ordering::Release);
+                }
+            })
             .context("spawning the agent reader thread")?;
         Ok(AgentReader {
             stop,
@@ -758,7 +770,7 @@ impl Drop for AgentReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
         // Every agent of these rings stops recording: one loaded into the
         // program, and one preloaded into a program it executed, whose

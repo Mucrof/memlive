@@ -7,6 +7,7 @@
 //! because the disk is full, the recorder tells the user once and keeps
 //! forwarding, so a broken recording never breaks the live view.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -15,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use mv_core::{Body, Event, Message, Model};
+use mv_core::{Body, Collector, Event, Layers, Message, Model};
 
 /// A keyframe made outside the recorder, by whoever applies the events
 /// (the interface of a live session): the model encoded
@@ -173,7 +174,33 @@ impl Recorder {
             .name("mv-recorder".into())
             .spawn(move || {
                 let flight = flight.map(Flight::new);
-                run(writer, input, output, &thread_stats, limit, exit_only, outside, flight)
+                // A panic stops the recording, which the stream passed on
+                // says; that stream goes on without it, so that the
+                // interface still shows the session. The recording cannot keep
+                // its own fault. The way on is held in one place, which the
+                // loop empties when the interface leaves: a copy kept here
+                // would keep the interface's stream open, and its hand-over
+                // waits for that stream's end.
+                let output = RefCell::new(Some(output));
+                let told = |fault: Event| match (fault.body, &*output.borrow()) {
+                    (Body::Fault { text, .. }, Some(out)) => {
+                        out.send(Message::Warning(format!("the recording stopped: the recorder {text}"))).is_ok()
+                    }
+                    _ => false,
+                };
+                let ran = mv_core::fault::guard(
+                    Collector::Recorder,
+                    Layers::NONE,
+                    || 0,
+                    told,
+                    || run(writer, &input, &output, &thread_stats, limit, exit_only, outside, flight),
+                );
+                ran.unwrap_or_else(|| {
+                    for m in input.iter() {
+                        pass_on(&output, m);
+                    }
+                    Err(anyhow::anyhow!("the recorder failed: the recording has neither its last events nor its index"))
+                })
             })
             .expect("spawning the recorder thread");
         Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
@@ -204,8 +231,8 @@ impl Recorder {
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut writer: Writer,
-    input: Receiver<Message>,
-    output: SyncSender<Message>,
+    input: &Receiver<Message>,
+    output: &Out,
     stats: &RecordingStats,
     limit: Option<u64>,
     exit_only: bool,
@@ -217,8 +244,6 @@ fn run(
     let mut failed: Option<anyhow::Error> = None;
     let mut full = false;
     let mut said_rolling = false;
-    // Where everything goes on to, until the viewer is gone.
-    let mut output = Some(output);
     // When the flight recorder last gave back what is older than its window.
     let mut window_kept = Instant::now();
     loop {
@@ -247,7 +272,7 @@ fn run(
             if left {
                 // Everything recorded so far was passed on: the interface
                 // applies it to the end of its stream, then hands over.
-                output = None;
+                output.borrow_mut().take();
                 let recording = failed.is_none() && !full && result.is_ok();
                 match take_over(&mut writer, from, recording) {
                     Ok(Some(why)) => stats.note(format!(
@@ -313,7 +338,7 @@ fn run(
                         stats.kept_from_ns.store(from, Ordering::Relaxed);
                         if !said_rolling {
                             said_rolling = true;
-                            tell(&output, || {
+                            tell(output, || {
                                 format!(
                                     "the rewind buffer reached its size limit ({size}): it keeps the latest part \
                                      from now on"
@@ -329,7 +354,7 @@ fn run(
                             Err(e) => format!(" ({e:#})"),
                             _ => String::new(),
                         };
-                        tell(&output, || {
+                        tell(output, || {
                             format!(
                                 "the recording reached its size limit ({size}): later events are shown but not \
                                  kept{why}"
@@ -371,25 +396,19 @@ fn run(
             }
         }
         if let Err(e) = result {
-            tell(&output, || format!("recording stopped: {e:#}"));
+            tell(output, || format!("recording stopped: {e:#}"));
             failed = Some(e);
         }
-        if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty()))
-            && let Some(out) = &output
-            && out.send(msg).is_err()
-        {
-            // The viewer quit; keep recording until the collectors stop.
-            output = None;
+        if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty())) {
+            pass_on(output, msg);
         }
         // A keyframe asked for goes after the batch that made it due, so
         // that the interface has applied those events when it reads this.
         if outside.is_some()
             && failed.is_none()
             && let Some(at) = writer.keyframe_wanted()
-            && let Some(out) = &output
-            && out.send(Message::KeyframeWanted(at)).is_err()
         {
-            output = None;
+            pass_on(output, Message::KeyframeWanted(at));
         }
     }
     // The end: a save that waits is made now; if none was ever made, the
@@ -413,9 +432,22 @@ fn run(
 /// How often the flight recorder gives back what is older than its window.
 const WINDOW_EVERY: Duration = Duration::from_secs(1);
 
+/// Where everything the recorder reads goes on to, until the viewer is
+/// gone.
+type Out = RefCell<Option<SyncSender<Message>>>;
+
+/// Sends `msg` on to the viewer, if there is one still. A viewer that quit
+/// is gone for good; the recording goes on until the collectors stop.
+fn pass_on(output: &Out, msg: Message) {
+    let mut out = output.borrow_mut();
+    if out.as_ref().is_some_and(|o| o.send(msg).is_err()) {
+        *out = None;
+    }
+}
+
 /// Warns the viewer, if there is one still.
-fn tell(output: &Option<SyncSender<Message>>, text: impl FnOnce() -> String) {
-    if let Some(out) = output {
+fn tell(output: &Out, text: impl FnOnce() -> String) {
+    if let Some(out) = &*output.borrow() {
         let _ = out.send(Message::Warning(text()));
     }
 }

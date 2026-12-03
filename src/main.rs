@@ -554,6 +554,7 @@ impl PollArgs {
             smaps_interval: (!self.no_smaps).then(|| Duration::from_secs_f64(self.smaps_every)),
             publish_maps: None,
             always_sync: false,
+            fallback: None,
         })
     }
 }
@@ -1475,6 +1476,8 @@ impl Collectors {
             f.set_streaming();
         }
         let mut sources: Vec<String> = Vec::new();
+        // The rate polling takes over at, should the eBPF reader fail.
+        let polling = cfg.interval;
         if let Some(t) = &tracer {
             cfg.interval = RECONCILE_INTERVAL;
             cfg.always_sync = true;
@@ -1541,6 +1544,17 @@ impl Collectors {
             sources.push(format!("{by} from the fork"));
         }
         let hz = 1000 / cfg.interval.as_millis().max(1);
+        // When the eBPF reader fails, polling takes over what it traced,
+        // and the agent goes on.
+        cfg.fallback = tracer.as_ref().map(|t| {
+            let agent: String = sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect();
+            let hz = 1000 / polling.as_millis().max(1);
+            mv_proc::poller::Fallback {
+                failed: t.failed(),
+                interval: polling,
+                method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
+            }
+        });
         target.events = match (&tracer, why_not.is_empty()) {
             _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 1s", sources.join(" + ")),
             (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
@@ -1651,7 +1665,7 @@ impl Collectors {
         drop(self.walker.take());
         drop(self.capturer.take());
         self.release_target();
-        let _ = self.sequencer.join();
+        mv_core::fault::join(self.sequencer);
     }
 }
 
@@ -2266,7 +2280,15 @@ fn pick_process() -> Result<Option<u32>> {
 /// may hold the program's text, such as its name or a file it maps, whose
 /// escape sequences the terminal would act on.
 fn main() -> std::process::ExitCode {
-    match run_command() {
+    // A collector's panic is its guard's to report, as a fault of the
+    // session; others are told as Rust tells them, or, while the interface owns
+    // the terminal, kept for after it.
+    mv_core::fault::install_hook();
+    let result = run_command();
+    for kept in mv_core::fault::kept() {
+        eprintln!("mviewer: {}", mv_core::text::printable_lines(&kept));
+    }
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));

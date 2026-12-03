@@ -438,6 +438,29 @@ fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
     assert_eq!(app.timeline.next_mark(0), Some((2_000_000_000, "exec worker".to_string())));
 }
 
+/// A collector that failed is named in the header, by the layer it stopped, or
+/// by itself when it stopped none; the Events tab lists the failure with its
+/// message.
+#[test]
+fn a_failed_collector_is_named_in_the_header() {
+    use mv_core::{Collector, Layer, Layers};
+    let mut app = sample_app();
+    let fault = |from: Collector, stops: Layers| {
+        let text = format!("panicked at crates/x.rs:1:1: MVIEWER_PANIC={} asked it to fail", from.name());
+        Event::new(2_000_000_000, from.source(), Body::Fault { from, stops, text: text.into() })
+    };
+    app.ingest(Message::Events(vec![
+        fault(Collector::Pages, Layers::of(&[Layer::Pages])),
+        fault(Collector::Walker, Layers::NONE),
+    ]));
+    let screen = render(&mut app, 160, 30);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" FAILED pages (the page scanner) · the heap walker "), "{header}");
+    app.tab = Tab::Events;
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("the page scanner stopped: panicked at crates/x.rs:1:1: MVIEWER_PANIC=pages"), "{screen}");
+}
+
 /// A mapping a traced call made says which code made it, in the inspector, the
 /// Mappings tab and the Events tab, and the site mode colors it by that code.
 #[test]

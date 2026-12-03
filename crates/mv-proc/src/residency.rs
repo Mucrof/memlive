@@ -110,7 +110,13 @@ impl ResidencyWatcher {
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-residency".into())
-            .spawn(move || run(pid, scanner, cfg, &maps, &focus, &tx, &stop_flag))
+            .spawn(move || {
+                // Its fault stops residency.
+                let stops = mv_core::Layers::of(&[mv_core::Layer::Pages]);
+                mv_core::fault::guard_sending(mv_core::Collector::Pages, stops, monotonic_ns, &tx, || {
+                    run(pid, scanner, cfg, &maps, &focus, &tx, &stop_flag)
+                });
+            })
             .expect("spawning the residency thread");
         Ok(ResidencyWatcher { stop, thread: Some(thread), method })
     }
@@ -124,7 +130,7 @@ impl Drop for ResidencyWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

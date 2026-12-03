@@ -38,7 +38,7 @@ use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
-use mv_core::{Body, Event, Layer, Loss, Message, Source};
+use mv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mv_ebpf_common::{
     AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, lost, role, rss,
 };
@@ -244,6 +244,8 @@ pub struct Tracer {
     pub uprobe_cost: Result<calibrate::UprobeCost, String>,
     /// The target's children are followed from their fork.
     pub follows_forks: bool,
+    /// Set when the reader failed: polling then takes over the address space.
+    failed: Arc<AtomicBool>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
 }
@@ -1093,6 +1095,11 @@ impl Tracer {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TraceStats::default());
         let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
+        // The reader's fault stops the heap it traced; polling takes over
+        // the address space and the threads.
+        let stops =
+            if allocator.is_ok() && cfg.alloc != AllocMode::Off { Layers::of(&[Layer::Heap]) } else { Layers::NONE };
+        let fault_tx = tx.clone();
         let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
         let target =
@@ -1130,13 +1137,23 @@ impl Tracer {
             launch_exec,
         };
         let flag = stop.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_flag = failed.clone();
         let thread = thread::Builder::new()
             .name("mv-ebpf".into())
-            .spawn(move || reader.run(&flag))
+            .spawn(move || {
+                let ran = mv_core::fault::guard_sending(Collector::Ebpf, stops, mv_core_clock, &fault_tx, || {
+                    reader.run(&flag)
+                });
+                if ran.is_none() {
+                    failed_flag.store(true, Ordering::Release);
+                }
+            })
             .context("spawning the eBPF reader thread")?;
         Ok(Tracer {
             stop,
             thread: Some(thread),
+            failed,
             stats,
             missing,
             allocator,
@@ -1150,13 +1167,18 @@ impl Tracer {
     pub fn stats(&self) -> Arc<TraceStats> {
         self.stats.clone()
     }
+
+    /// Set when the reader fails.
+    pub fn failed(&self) -> Arc<AtomicBool> {
+        self.failed.clone()
+    }
 }
 
 impl Drop for Tracer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

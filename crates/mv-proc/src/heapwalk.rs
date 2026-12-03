@@ -343,17 +343,21 @@ impl HeapWalker {
         let thread = std::thread::Builder::new()
             .name("mv-heapwalk".into())
             .spawn(move || {
-                while rx.recv().is_ok() {
-                    let message = match walk_once(pid, clock) {
-                        Ok((ts, walk)) => {
-                            Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
+                // A walk that panics ends the walker, said as its fault; the
+                // heap is still traced, so no layer stops.
+                mv_core::fault::guard_sending(mv_core::Collector::Walker, mv_core::Layers::NONE, clock, &out, || {
+                    while rx.recv().is_ok() {
+                        let message = match walk_once(pid, clock) {
+                            Ok((ts, walk)) => {
+                                Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
+                            }
+                            Err(e) => Message::Warning(format!("the heap could not be walked: {e:#}")),
+                        };
+                        if out.send(message).is_err() {
+                            return;
                         }
-                        Err(e) => Message::Warning(format!("the heap could not be walked: {e:#}")),
-                    };
-                    if out.send(message).is_err() {
-                        return;
                     }
-                }
+                });
             })
             .expect("spawning the heap walker thread");
         HeapWalker { requests: Some(tx), thread: Some(thread) }
@@ -371,7 +375,7 @@ impl Drop for HeapWalker {
     fn drop(&mut self) {
         self.requests.take();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

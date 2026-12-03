@@ -91,14 +91,18 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
     for _ in 0..16 {
         match rule(ip) {
             Rule::Frameless { cfa, ra, fp: saved } => {
-                let cfa = sp + cfa;
+                // The offsets come from the program's files: one that
+                // overflows ends the walk.
+                let Some(cfa) = sp.checked_add(cfa) else { break };
                 if let Some(at) = saved
-                    && let Some(v) = word(cfa + at)
+                    && let Some(v) = cfa.checked_add(at).and_then(word)
                 {
                     fp = v;
                 }
                 // Beyond the window, the walk stops there.
-                let Some(ret) = word(cfa + ra).map(strip_signature).filter(|&r| r != 0) else { break };
+                let Some(ret) = cfa.checked_add(ra).and_then(word).map(strip_signature).filter(|&r| r != 0) else {
+                    break;
+                };
                 out.push(ret);
                 sp = cfa;
                 ip = ret;
@@ -135,12 +139,17 @@ struct FileCfi {
 }
 
 impl FileCfi {
+    /// The call frame information of the file whose bytes are `data`. The
+    /// places its headers give are checked against the file: a section that
+    /// would lie past its end is taken for absent, as the one that lies nowhere
+    /// in it.
     fn parse(data: Vec<u8>) -> Option<FileCfi> {
         let file = object::File::parse(&*data).ok()?;
         let place = |name: &str| {
             let s = file.section_by_name(name)?;
             let (off, size) = s.file_range()?;
-            Some((off as usize, size as usize, s.address()))
+            let (off, size) = (usize::try_from(off).ok()?, usize::try_from(size).ok()?);
+            (off.checked_add(size)? <= data.len()).then_some((off, size, s.address()))
         };
         let eh_frame = place(".eh_frame")?;
         let eh_frame_hdr = place(".eh_frame_hdr");
@@ -152,15 +161,17 @@ impl FileCfi {
     fn vaddr(&self, file_offset: u64) -> Option<u64> {
         self.segments
             .iter()
-            .find(|&&(_, off, size)| (off..off + size).contains(&file_offset))
-            .map(|&(addr, off, _)| file_offset - off + addr)
+            .find(|&&(_, off, size)| off.checked_add(size).is_some_and(|end| (off..end).contains(&file_offset)))
+            .and_then(|&(addr, off, _)| addr.checked_add(file_offset - off))
     }
 
     /// The rule at the address `at` of the file.
     fn rule(&self, at: u64) -> Rule {
         let (off, size, addr) = self.eh_frame;
+        // Checked when parsed; a range out of the file is no rule.
+        let Some(section) = off.checked_add(size).and_then(|end| self.data.get(off..end)) else { return Rule::Unknown };
         #[allow(unused_mut)]
-        let mut eh_frame = EhFrame::new(&self.data[off..off + size], LittleEndian);
+        let mut eh_frame = EhFrame::new(section, LittleEndian);
         // Code signed with pointer authentication marks it in its call
         // frame information with an instruction of aarch64's own, which
         // gimli knows only when told the machine: otherwise no rule of
@@ -168,10 +179,13 @@ impl FileCfi {
         #[cfg(target_arch = "aarch64")]
         eh_frame.set_vendor(gimli::Vendor::AArch64);
         let mut bases = BaseAddresses::default().set_eh_frame(addr).set_text(self.text);
-        let fde = match self.eh_frame_hdr {
-            Some((hoff, hsize, haddr)) => {
+        let hdr = self.eh_frame_hdr.and_then(|(hoff, hsize, haddr)| {
+            Some((hoff.checked_add(hsize).and_then(|end| self.data.get(hoff..end))?, haddr))
+        });
+        let fde = match hdr {
+            Some((hdr, haddr)) => {
                 bases = bases.set_eh_frame_hdr(haddr);
-                let hdr = EhFrameHdr::new(&self.data[hoff..hoff + hsize], LittleEndian);
+                let hdr = EhFrameHdr::new(hdr, LittleEndian);
                 match hdr.parse(&bases, 8).ok().and_then(|h| {
                     h.table().and_then(|t| t.fde_for_address(&eh_frame, &bases, at, EhFrame::cie_from_offset).ok())
                 }) {

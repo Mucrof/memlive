@@ -173,7 +173,13 @@ impl SharingWatcher {
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-sharing".into())
-            .spawn(move || watch_sharing(pid, &maps, &focus, &tx, &flag))
+            .spawn(move || {
+                // Its fault stops the sharing view.
+                let stops = mv_core::Layers::of(&[mv_core::Layer::Sharing]);
+                mv_core::fault::guard_sending(mv_core::Collector::Sharing, stops, monotonic_ns, &tx, || {
+                    watch_sharing(pid, &maps, &focus, &tx, &flag)
+                });
+            })
             .expect("spawning the sharing thread");
         SharingWatcher { stop, thread: Some(thread) }
     }
@@ -183,7 +189,7 @@ impl Drop for SharingWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

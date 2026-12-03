@@ -501,7 +501,13 @@ impl AccessWatcher {
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mv-access".into())
-            .spawn(move || watch_accesses(pid, &maps, &focus, &tx, &flag))
+            .spawn(move || {
+                // Its fault stops access heat.
+                let stops = mv_core::Layers::of(&[mv_core::Layer::Access]);
+                mv_core::fault::guard_sending(mv_core::Collector::Access, stops, monotonic_ns, &tx, || {
+                    watch_accesses(pid, &maps, &focus, &tx, &flag)
+                });
+            })
             .expect("spawning the access heat thread");
         AccessWatcher { stop, thread: Some(thread) }
     }
@@ -511,7 +517,7 @@ impl Drop for AccessWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

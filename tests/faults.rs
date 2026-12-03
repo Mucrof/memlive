@@ -1,0 +1,67 @@
+//! A collector that fails says so: `MVIEWER_PANIC` makes the page scanner panic
+//! as it starts, and the recording of the session keeps its failure, with the
+//! panic's message and place, and the layer it stopped.
+#![cfg(feature = "collect")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use mv_core::ledger::NoteKind;
+use mv_core::{Collector, Layer, Model};
+
+const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// A directory of the test's own, removed when dropped.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("mviewer-r91-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The model at the end of the recording at `path`.
+fn replayed(path: &Path) -> Model {
+    let reader = mv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mv_format::Player::new(reader);
+    player.seek_index(player.total_events()).expect("replaying to the end");
+    player.model().clone()
+}
+
+#[test]
+fn a_collector_that_panics_is_a_fault_of_the_recording() {
+    let dir = Dir::new("pages");
+    let path = dir.0.join("r.mvr");
+    let out = Command::new(MVIEWER)
+        .env("MVIEWER_PANIC", "pages")
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .args(["--", "sleep", "1"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{printed}");
+    assert!(!printed.contains("panicked at"), "a collector's panic is not printed as Rust prints it:\n{printed}");
+    let model = replayed(&path);
+    let ledger = model.ledger();
+    let stopped = ledger.layer(Layer::Pages).and_then(|st| st.stopped);
+    assert_eq!(stopped.map(|(_, by)| by), Some(Collector::Pages), "{ledger:?}");
+    assert_eq!(ledger.failed(), [Collector::Pages]);
+    let fault =
+        ledger.notes().iter().find(|n| n.kind == NoteKind::Fault(Collector::Pages)).expect("the fault's message");
+    assert!(fault.text.starts_with("panicked at crates/mv-core/src/fault.rs:"), "{}", fault.text);
+    assert!(fault.text.ends_with(": MVIEWER_PANIC=pages asked the page scanner to fail"), "{}", fault.text);
+    // The other collectors went on: the program's end was seen.
+    assert!(model.exited().is_some(), "the program's end is in the recording");
+}

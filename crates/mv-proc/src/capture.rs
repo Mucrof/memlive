@@ -141,21 +141,25 @@ impl Capturer {
         let thread = std::thread::Builder::new()
             .name("mv-capture".into())
             .spawn(move || {
-                for req in rx {
-                    let message = match capture(pid, &req, clock) {
-                        Ok((ts, c)) => Message::Events(vec![
-                            Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
-                            Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
-                        ]),
-                        Err(e) => Message::Warning(format!(
-                            "{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}",
-                            req.label, req.start, req.end
-                        )),
-                    };
-                    if out.send(message).is_err() {
-                        return;
+                // Its fault stops the copies.
+                let stops = mv_core::Layers::of(&[mv_core::Layer::Contents]);
+                mv_core::fault::guard_sending(mv_core::Collector::Capture, stops, clock, &out, || {
+                    for req in rx {
+                        let message = match capture(pid, &req, clock) {
+                            Ok((ts, c)) => Message::Events(vec![
+                                Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
+                                Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
+                            ]),
+                            Err(e) => Message::Warning(format!(
+                                "{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}",
+                                req.label, req.start, req.end
+                            )),
+                        };
+                        if out.send(message).is_err() {
+                            return;
+                        }
                     }
-                }
+                });
             })
             .expect("spawning the capture thread");
         Capturer { requests: Some(tx), thread: Some(thread) }
@@ -173,7 +177,7 @@ impl Drop for Capturer {
     fn drop(&mut self) {
         self.requests.take();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            mv_core::fault::join(t);
         }
     }
 }

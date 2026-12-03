@@ -305,8 +305,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 /// The header's badges for the layers of the model shown that a loss made
 /// possibly wrong ("DEGRADED heap: 1204 lost · W heals"), and for those a
-/// collector's failure stopped ("FAILED heap: the agent"). Empty when all
-/// is whole.
+/// collector's failure stopped, or the collector when it stopped none
+/// ("FAILED heap (the agent) · the heap walker"). Empty when all is whole.
 fn marked_layers(app: &App) -> Vec<Span<'static>> {
     let ledger = app.view().ledger();
     let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
@@ -321,6 +321,13 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
                 _ => "",
             };
             degraded.push(format!("{}: {} lost{heals}", layer.name(), st.lost));
+        }
+    }
+    // A collector that failed with no layer of its own to stop (the heap
+    // walker, or polling while eBPF traces) is named too.
+    for c in ledger.failed() {
+        if !ledger.layers().any(|(_, st)| st.stopped.is_some_and(|(_, by)| by == c)) {
+            failed.push(c.describe().to_string());
         }
     }
     let mut spans = Vec::new();
