@@ -263,7 +263,7 @@ enum AllocVia {
     Auto,
     /// The preload agent: put into a program mviewer starts (LD_PRELOAD,
     /// no root needed), or loaded into a running program attached as root
-    /// (x86-64): tens to hundreds of nanoseconds per call.
+    /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
