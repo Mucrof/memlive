@@ -68,15 +68,27 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
         let mut rows = fde.rows(&eh_frame, &bases, &mut ctx)?;
         let mut bytes = Vec::new();
         let mut framed = false;
+        let ra_register = fde.cie().return_address_register();
         while let Some(row) = rows.next_row()? {
             // The canonical frame address is the stack pointer before the
-            // call into the function: the return address is just below it.
-            match *row.cfa() {
-                CfaRule::RegisterAndOffset { register, offset } if register == gimli::X86_64::RSP && offset >= 8 => {
+            // call into the function: the return address is saved relative
+            // to it (just below it on x86-64, where the call put it; on
+            // aarch64 where the function saved its link register).
+            let ra = match row.register(ra_register) {
+                Some(gimli::RegisterRule::Offset(o)) => Some(o),
+                _ => None,
+            };
+            match (row.cfa(), ra) {
+                (&CfaRule::RegisterAndOffset { register, offset }, Some(ra))
+                    if register == crate::cfi::STACK_POINTER && offset + ra >= 0 =>
+                {
                     for a in row.start_address().max(start)..row.end_address().min(end) {
-                        bytes.push((a, (offset - 8) as u32));
+                        bytes.push((a, (offset + ra) as u32));
                     }
                 }
+                // Before the function saved its return address it is still
+                // in the link register: no stack slot holds it there.
+                (&CfaRule::RegisterAndOffset { register, .. }, None) if register == crate::cfi::STACK_POINTER => {}
                 _ => framed = true,
             }
         }
@@ -94,7 +106,7 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
 /// the one that called malloc, and follow whatever the program keeps in
 /// the register.
 pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return false;
     }
     let Ok(file) = object::File::parse(data) else { return false };
@@ -113,7 +125,7 @@ pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
         let mut uses_fp = false;
         while let Ok(Some(row)) = rows.next_row() {
             if let CfaRule::RegisterAndOffset { register, .. } = *row.cfa()
-                && register == gimli::X86_64::RBP
+                && register == crate::cfi::FRAME_POINTER
             {
                 uses_fp = true;
             }

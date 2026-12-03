@@ -206,6 +206,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
 /// pointer still holds the caller's frame then, so the stack walk goes from
 /// that function to its caller's caller, and the caller's return address is
 /// only at the stack pointer. 0 for anything else.
+#[cfg(not(bpf_target_arch = "aarch64"))]
 #[inline(always)]
 fn leaf_return(ip: u64) -> u64 {
     let Some(cfg) = config() else { return 0 };
@@ -237,6 +238,36 @@ fn leaf_return(ip: u64) -> u64 {
         return 0;
     }
     unsafe { bpf_probe_read_user(sp as *const u64) }.unwrap_or(0)
+}
+
+/// Offset of the link register x30 in aarch64's `struct pt_regs` (after
+/// x0 to x29), which holds a function's return address from its entry
+/// until it saves it.
+#[cfg(bpf_target_arch = "aarch64")]
+const PT_REGS_LR: usize = 30 * 8;
+
+/// As on x86-64: glibc's `munmap`, `mprotect`, `madvise` and `brk` are `mov x8,
+/// #N; svc #0` and keep no frame, so the caller's return address is still in
+/// the link register.
+#[cfg(bpf_target_arch = "aarch64")]
+#[inline(always)]
+fn leaf_return(ip: u64) -> u64 {
+    if ip < 8 {
+        return 0;
+    }
+    // SAFETY: reading user memory through the helper, which fails safely.
+    let Ok(code) = (unsafe { bpf_probe_read_user((ip - 8) as *const [u32; 2]) }) else { return 0 };
+    // movz x8, #imm16 and svc #0.
+    if code[0] & 0xffe0_001f != 0xd280_0008 || code[1] != 0xd400_0001 {
+        return 0;
+    }
+    // SAFETY: helpers that return the current task and its saved registers.
+    let regs = unsafe { bpf_task_pt_regs(bpf_get_current_task_btf()) } as *const u8;
+    if regs.is_null() {
+        return 0;
+    }
+    // SAFETY: reading kernel memory through the helper, which fails safely.
+    unsafe { bpf_probe_read_kernel(regs.wrapping_add(PT_REGS_LR) as *const u64) }.unwrap_or(0)
 }
 
 macro_rules! syscall {
@@ -590,6 +621,7 @@ fn stack_pointer(regs: *const u8) -> u64 {
 }
 
 /// At a function's entry: where its return address is, and the address.
+#[cfg(not(bpf_target_arch = "aarch64"))]
 #[inline(always)]
 fn return_slot(regs: *const u8) -> (u64, u64) {
     let sp = stack_pointer(regs);
@@ -598,6 +630,24 @@ fn return_slot(regs: *const u8) -> (u64, u64) {
     }
     // SAFETY: reading user memory through the helper, which fails safely.
     match unsafe { bpf_probe_read_user(sp as *const u64) } {
+        Ok(ret) => (sp, ret),
+        Err(_) => (0, 0),
+    }
+}
+
+/// At a function's entry on aarch64: the stack pointer, below which the
+/// function will save its return address, and the address, still in the link
+/// register.
+#[cfg(bpf_target_arch = "aarch64")]
+#[inline(always)]
+fn return_slot(regs: *const u8) -> (u64, u64) {
+    let sp = stack_pointer(regs);
+    if sp == 0 {
+        return (0, 0);
+    }
+    // SAFETY: reading the saved registers through the helper, which fails
+    // safely.
+    match unsafe { bpf_probe_read_kernel(regs.wrapping_add(PT_REGS_LR) as *const u64) } {
         Ok(ret) => (sp, ret),
         Err(_) => (0, 0),
     }
@@ -650,16 +700,46 @@ pub fn exception_raised(ctx: ProbeContext) -> u32 {
     // SAFETY: a lookup in a map of plain integers; reading user memory
     // through the helper, which fails safely.
     let Some(xol) = (unsafe { XOL.get(&tgid) }) else { return 0 };
-    let (start, end) = (xol[0], xol[1]);
-    let Ok(now) = (unsafe { bpf_probe_read_user(slot as *const u64) }) else { return 0 };
-    if now < start || now >= end {
-        return 0;
-    }
-    // SAFETY: the slot is this thread's own stack, below a frame that is
-    // still live, and holds the kernel's trampoline address, which this
-    // puts back as it was: the helper fails safely.
-    unsafe { bpf_probe_write_user(slot as *mut _, &ret as *const u64 as *const _, 8) };
+    let Some(at) = trampoline_slot(slot, sp, xol[0], xol[1]) else { return 0 };
+    // SAFETY: `at` is this thread's own stack, in a frame that is still
+    // live, and holds the kernel's trampoline address, which this puts back
+    // as it was: the helper fails safely.
+    unsafe { bpf_probe_write_user(at as *mut _, &ret as *const u64 as *const _, 8) };
     0
+}
+
+/// Where the stack holds the kernel's trampoline address, which lies in
+/// `[start, end)`, for a probed operator whose return address was at
+/// `slot` at its entry: on x86-64, that slot.
+#[cfg(not(bpf_target_arch = "aarch64"))]
+#[inline(always)]
+fn trampoline_slot(slot: u64, _sp: u64, start: u64, end: u64) -> Option<u64> {
+    // SAFETY: reading user memory through the helper, which fails safely.
+    let now = unsafe { bpf_probe_read_user(slot as *const u64) }.ok()?;
+    (now >= start && now < end).then_some(slot)
+}
+
+/// On aarch64 the return address was in the link register at the entry, and
+/// `slot` is the stack pointer then: the operator saved the register, holding
+/// the trampoline's address, in its frame record below that. The nearest word
+/// below `slot` that holds the address, still above the stack pointer `sp`, at
+/// most 256 bytes down.
+#[cfg(bpf_target_arch = "aarch64")]
+#[inline(always)]
+fn trampoline_slot(slot: u64, sp: u64, start: u64, end: u64) -> Option<u64> {
+    for k in 1..=32u64 {
+        let at = slot.wrapping_sub(8 * k);
+        if at < sp {
+            return None;
+        }
+        // SAFETY: reading user memory through the helper, which fails
+        // safely.
+        let now = unsafe { bpf_probe_read_user(at as *const u64) }.ok()?;
+        if now >= start && now < end {
+            return Some(at);
+        }
+    }
+    None
 }
 
 macro_rules! alloc_entry {

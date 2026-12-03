@@ -343,6 +343,23 @@ fn is_unwinder(path: &str) -> bool {
     name.starts_with("libgcc_s.so") || name.starts_with("libunwind.so")
 }
 
+/// Whether this processor signs return addresses: aarch64's pointer
+/// authentication, which code built with `-mbranch-protection` (Ubuntu's)
+/// uses. A function then saves its return address signed, and the repair that
+/// writes the original over the kernel's trampoline cannot sign it.
+#[cfg(target_arch = "aarch64")]
+pub fn signs_return_addresses() -> bool {
+    /// The kernel's HWCAP_PACA: pointer authentication of addresses.
+    const HWCAP_PACA: libc::c_ulong = 1 << 30;
+    // SAFETY: getauxval has no preconditions.
+    unsafe { libc::getauxval(libc::AT_HWCAP) & HWCAP_PACA != 0 }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn signs_return_addresses() -> bool {
+    false
+}
+
 /// Once C++'s operators new are probed at their return, puts
 /// `exception_raised` on `_Unwind_RaiseException` in the unwinding
 /// libraries `pid` maps that are not in `done`. Returns a warning if it could
@@ -369,6 +386,17 @@ fn probe_exceptions(
         {
             files.push((file, id));
         }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    if signs_return_addresses() {
+        done.extend(files.iter().map(|(_, id)| *id));
+        return Some(
+            "this processor signs return addresses (pointer authentication): a C++ exception thrown inside a \
+             probed operator new would end the program, which mviewer cannot prevent here"
+                .into(),
+        );
     }
     let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
     let mut sink = match inherited {
@@ -794,10 +822,19 @@ fn layout() -> Config {
         rss_curr: get("kmem", "rss_stat", "curr"),
         rss_member: get("kmem", "rss_stat", "member"),
         rss_size: get("kmem", "rss_stat", "size"),
-        // `struct pt_regs`: on x86-64, sp is the 20th 8-byte register slot.
-        pt_regs_sp: if cfg!(target_arch = "x86_64") { 19 * 8 } else { u32::MAX },
-        // And bp the 5th.
-        pt_regs_bp: if cfg!(target_arch = "x86_64") { 4 * 8 } else { u32::MAX },
+        // `struct pt_regs`: on x86-64, sp is the 20th 8-byte register slot
+        // and bp the 5th; on aarch64 x0 to x30 come first, then sp, and the
+        // frame pointer is x29.
+        pt_regs_sp: match () {
+            _ if cfg!(target_arch = "x86_64") => 19 * 8,
+            _ if cfg!(target_arch = "aarch64") => 31 * 8,
+            _ => u32::MAX,
+        },
+        pt_regs_bp: match () {
+            _ if cfg!(target_arch = "x86_64") => 4 * 8,
+            _ if cfg!(target_arch = "aarch64") => 29 * 8,
+            _ => u32::MAX,
+        },
         ..Config::default()
     }
 }
@@ -1676,9 +1713,9 @@ impl Reader {
             }
         }
         for (addr, b) in fresh {
-            let frames = &b.frames[..(b.nframes as usize).min(b.frames.len())];
-            let fixed = translate::with_caller(frames, b.caller);
-            let frames = fixed.as_deref().unwrap_or(frames);
+            let frames = translate::unsigned(&b.frames[..(b.nframes as usize).min(b.frames.len())]);
+            let fixed = translate::with_caller(&frames, b.caller);
+            let frames = fixed.as_deref().unwrap_or(&frames);
             let stack = target.translator.intern(frames, b.ts_ns, batch);
             let mut e = Event::new(b.ts_ns, Source::Ebpf, Body::Alloc { addr, size: b.size, stack });
             e.tid = b.tid;

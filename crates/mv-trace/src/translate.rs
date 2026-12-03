@@ -112,11 +112,23 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
     (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
 }
 
+/// Return addresses as the kernel's walk of a program's stack gave them,
+/// without signatures: on aarch64 those it read from frame records may
+/// carry one, as may the link register. Borrowed as they are where none does.
+pub fn unsigned(frames: &[u64]) -> std::borrow::Cow<'_, [u64]> {
+    if frames.iter().all(|&f| crate::cfi::strip_signature(f) == f) {
+        return std::borrow::Cow::Borrowed(frames);
+    }
+    std::borrow::Cow::Owned(frames.iter().map(|&f| crate::cfi::strip_signature(f)).collect())
+}
+
 /// `frames` with `caller` put after the first frame: the kernel side read
 /// it because the first frame is in an allocator function that keeps no
 /// frame pointer (see `frameless`), which the walk skipped. None when there
 /// is nothing to add: no caller, or the walk has it already.
 pub fn with_caller(frames: &[u64], caller: u64) -> Option<Vec<u64>> {
+    // Read from the program's stack: on aarch64 it may carry a signature.
+    let caller = crate::cfi::strip_signature(caller);
     if caller == 0 || frames.is_empty() || frames.get(1) == Some(&caller) {
         return None;
     }
@@ -250,9 +262,9 @@ impl Translator {
     }
 
     pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
-        let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
-        let fixed = with_caller(frames, r.caller);
-        let frames = fixed.as_deref().unwrap_or(frames);
+        let frames = unsigned(&r.frames[..(r.nframes as usize).min(r.frames.len())]);
+        let fixed = with_caller(&frames, r.caller);
+        let frames = fixed.as_deref().unwrap_or(&frames);
         self.translate_alloc_parts(r.func, r.tid, r.entry_ns, r.ts_ns, r.args, r.ret, frames, out);
     }
 
@@ -294,15 +306,16 @@ impl Translator {
     /// C library function that keeps no frame put back in (see
     /// [`MapRecord::leaf_ret`]).
     pub fn translate_map(&mut self, m: &MapRecord, out: &mut Vec<Event>) {
-        let frames = &m.frames[..(m.nframes as usize).min(m.frames.len())];
-        if m.leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&m.leaf_ret) {
+        let frames = unsigned(&m.frames[..(m.nframes as usize).min(m.frames.len())]);
+        let leaf_ret = crate::cfi::strip_signature(m.leaf_ret);
+        if leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&leaf_ret) {
             let mut fixed = Vec::with_capacity(frames.len() + 1);
             fixed.push(frames[0]);
-            fixed.push(m.leaf_ret);
+            fixed.push(leaf_ret);
             fixed.extend_from_slice(&frames[1..]);
             self.translate_with_stack(&m.r, &fixed, out);
         } else {
-            self.translate_with_stack(&m.r, frames, out);
+            self.translate_with_stack(&m.r, &frames, out);
         }
     }
 

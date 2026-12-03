@@ -13,26 +13,57 @@
 //! stack pointer, and where it saved its caller's frame pointer, if it did.
 //! Where the walk reaches a function that keeps a frame pointer, the
 //! kernel's chain takes over, if the frame pointer register still held that
-//! function's frame, which the saved value tells.
+//! function's frame, which the saved value tells. The registers are the
+//! machine's: rsp and rbp on x86-64, sp and x29 on aarch64, where the
+//! return address is the link register's value that the function saved.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gimli::{
-    BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection, X86_64,
-};
+use gimli::{BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection};
 use object::{Object, ObjectSection, ObjectSegment};
+
+/// The stack pointer and the frame pointer in the machine's call frame
+/// information.
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const STACK_POINTER: gimli::Register = gimli::X86_64::RSP;
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) const FRAME_POINTER: gimli::Register = gimli::X86_64::RBP;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const STACK_POINTER: gimli::Register = gimli::AArch64::SP;
+#[cfg(target_arch = "aarch64")]
+pub(crate) const FRAME_POINTER: gimli::Register = gimli::AArch64::X29;
+
+/// A return address read from a program's stack, without the signature
+/// that pointer authentication puts in its top bits on aarch64: `xpaclri`
+/// strips it as the machine's settings say, and does nothing on a processor
+/// without the feature. Other machines' return addresses come as they are.
+pub fn strip_signature(ret: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    let ret = {
+        let stripped: u64;
+        // SAFETY: moves a value through x30, which is declared clobbered.
+        unsafe {
+            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) ret, s = out(reg) stripped,
+                out("x30") _, options(nomem, nostack, preserves_flags))
+        };
+        stripped
+    };
+    ret
+}
 
 /// How a function keeps its frame at one of its instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// No frame pointer: the canonical frame address (the stack pointer
-    /// before the call into the function) is the stack pointer plus `cfa`,
-    /// and the caller's frame pointer, if the function saved it, is at the
-    /// canonical frame address plus `rbp` (a negative number).
-    Frameless { cfa: i64, rbp: Option<i64> },
+    /// before the call into the function) is the stack pointer plus `cfa`;
+    /// the return address is at the canonical frame address plus `ra`
+    /// (a negative number: -8 on x86-64, where the call put it), and the
+    /// caller's frame pointer, if the function saved it, at the canonical
+    /// frame address plus `fp`.
+    Frameless { cfa: i64, ra: i64, fp: Option<i64> },
     /// It keeps a frame pointer: the canonical frame address is the frame
     /// pointer plus a constant.
     Framed,
@@ -55,20 +86,19 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
         window.get((pos / 8) as usize).copied()
     };
     let mut out = vec![first];
-    let (mut ip, mut sp, mut rbp) = (first, 0i64, bp);
+    let (mut ip, mut sp, mut fp) = (first, 0i64, bp);
     let mut ended_framed = false;
     for _ in 0..16 {
         match rule(ip) {
-            Rule::Frameless { cfa, rbp: saved } => {
+            Rule::Frameless { cfa, ra, fp: saved } => {
                 let cfa = sp + cfa;
                 if let Some(at) = saved
                     && let Some(v) = word(cfa + at)
                 {
-                    rbp = v;
+                    fp = v;
                 }
-                // The return address lies just below the canonical frame
-                // address; beyond the window, the walk stops there.
-                let Some(ret) = word(cfa - 8).filter(|&r| r != 0) else { break };
+                // Beyond the window, the walk stops there.
+                let Some(ret) = word(cfa + ra).map(strip_signature).filter(|&r| r != 0) else { break };
                 out.push(ret);
                 sp = cfa;
                 ip = ret;
@@ -86,7 +116,7 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
     // Above, the kernel's chain holds if it started from the frame of the
     // function reached: the frame pointer the frameless functions left
     // untouched, or saved for it.
-    if ended_framed && rbp == bp {
+    if ended_framed && fp == bp {
         out.extend_from_slice(&frames[1..]);
     }
     Some(out)
@@ -158,14 +188,21 @@ impl FileCfi {
         let mut ctx = Box::new(UnwindContext::new());
         let Ok(row) = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at) else { return Rule::Unknown };
         match *row.cfa() {
-            CfaRule::RegisterAndOffset { register, offset } if register == X86_64::RSP => {
-                let rbp = match row.register(X86_64::RBP) {
+            CfaRule::RegisterAndOffset { register, offset } if register == STACK_POINTER => {
+                // Where the return address is: saved relative to the
+                // canonical frame address (x86-64's call put it there; on
+                // aarch64 the function saved its link register). A return
+                // address still in a register cannot be read here.
+                let Some(RegisterRule::Offset(ra)) = row.register(fde.cie().return_address_register()) else {
+                    return Rule::Unknown;
+                };
+                let fp = match row.register(FRAME_POINTER) {
                     Some(RegisterRule::Offset(o)) => Some(o),
                     _ => None,
                 };
-                Rule::Frameless { cfa: offset, rbp }
+                Rule::Frameless { cfa: offset, ra, fp }
             }
-            CfaRule::RegisterAndOffset { register, .. } if register == X86_64::RBP => Rule::Framed,
+            CfaRule::RegisterAndOffset { register, .. } if register == FRAME_POINTER => Rule::Framed,
             _ => Rule::Unknown,
         }
     }
@@ -264,8 +301,8 @@ mod tests {
     /// from make_string at 0x300, which keeps a frame pointer.
     fn rules(ip: u64) -> Rule {
         match ip {
-            0x100 => Rule::Frameless { cfa: 16, rbp: None },
-            0x200 => Rule::Frameless { cfa: 32, rbp: Some(-16) },
+            0x100 => Rule::Frameless { cfa: 16, ra: -8, fp: None },
+            0x200 => Rule::Frameless { cfa: 32, ra: -8, fp: Some(-16) },
             0x300 => Rule::Framed,
             _ => Rule::Unknown,
         }

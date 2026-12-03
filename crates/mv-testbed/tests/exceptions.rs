@@ -53,6 +53,11 @@ fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
         eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
         return;
     }
+    if mv_trace::signs_return_addresses() {
+        // The tracer says so instead.
+        eprintln!("skipped: this processor signs return addresses, which the repair cannot write");
+        return;
+    }
     for (name, program) in programs() {
         // Without mviewer first: some allocators abort rather than throw
         // (mimalloc's operator new calls abort when memory runs out).
