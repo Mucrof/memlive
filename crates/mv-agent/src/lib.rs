@@ -440,8 +440,7 @@ extern "C" fn after_fork_in_child() {
 /// glibc has its descriptor at the top of its stack mapping, the parent's
 /// main thread its stack where the program started.
 unsafe fn stack_top_after_fork() -> usize {
-    let tcb: usize;
-    core::arch::asm!("mov {}, fs:0", out(reg) tcb, options(nostack, preserves_flags, readonly));
+    let tcb = thread_pointer();
     let sp = stack_pointer();
     if tcb > sp && tcb - sp < 1 << 30 {
         return tcb;
@@ -652,7 +651,8 @@ unsafe fn thread_gone(tid: u32) -> bool {
         path[6 + i] = digits[n - 1 - i];
     }
     path[6 + n..6 + n + 5].copy_from_slice(b"/stat");
-    let fd = libc::syscall(libc::SYS_open, path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) as c_int;
+    // openat: aarch64 has no open.
+    let fd = libc::syscall(libc::SYS_openat, libc::AT_FDCWD, path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) as c_int;
     if fd < 0 {
         return *libc::__errno_location() == libc::ENOENT;
     }
@@ -707,11 +707,22 @@ unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
 
 // ----- stacks ----------------------------------------------------------------
 
+// The registers below are the machine's: a frame record holds the caller's
+// frame pointer and then the return address on both x86-64 (rbp) and aarch64
+// (x29).
+
 #[inline(always)]
 fn frame_pointer() -> usize {
     let fp: usize;
     // SAFETY: reads a register.
-    unsafe { core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags))
+    };
     fp
 }
 
@@ -719,22 +730,67 @@ fn frame_pointer() -> usize {
 fn stack_pointer() -> usize {
     let sp: usize;
     // SAFETY: reads a register.
-    unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags))
+    };
     sp
+}
+
+/// The thread pointer: on x86-64 `%fs:0`, which glibc points at the
+/// thread's descriptor, at the top of the thread's stack mapping; on
+/// aarch64 `tpidr_el0`, which points just past that descriptor. Either is
+/// above every frame of the thread's stack.
+#[inline(always)]
+fn thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reads the thread pointer, which glibc set.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack, preserves_flags))
+    };
+    tp
 }
 
 /// The highest address of the calling thread's stack that frames can be
 /// in. For the main thread, where the program started; for threads made
 /// by glibc, the thread descriptor, which glibc puts at the top of the
-/// thread's stack mapping (and which `%fs:0` points to). Otherwise unknown.
+/// thread's stack mapping (see [`thread_pointer`]). Otherwise unknown.
 unsafe fn stack_top(tid: u32) -> usize {
     if tid == PID.load(Ordering::Relaxed) {
         return __libc_stack_end as usize;
     }
-    let tcb: usize;
-    core::arch::asm!("mov {}, fs:0", out(reg) tcb, options(nostack, preserves_flags, readonly));
+    let tcb = thread_pointer();
     let sp = stack_pointer();
     if tcb > sp && tcb - sp < 1 << 30 { tcb } else { 0 }
+}
+
+/// A return address as a frame record holds it, without the signature that
+/// pointer authentication puts in its top bits on aarch64 (code built with
+/// `-mbranch-protection`, as Ubuntu's is, signs its return address before
+/// saving it). `xpaclri` strips it from the link register, and does nothing on
+/// a processor without the feature.
+#[inline(always)]
+fn strip_signature(ret: u64) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    let ret = {
+        let stripped: u64;
+        // SAFETY: moves a value through x30, which is declared clobbered.
+        unsafe {
+            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) ret, s = out(reg) stripped,
+                out("x30") _, options(nomem, nostack, preserves_flags))
+        };
+        stripped
+    };
+    ret
 }
 
 /// Return addresses, innermost first, from the frame at `fp` (the hook's
@@ -744,7 +800,7 @@ unsafe fn stack_top(tid: u32) -> usize {
 #[inline(always)]
 unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
     // The hook's own frame is always valid: its return address is the call site.
-    out[0] = *((fp + 8) as *const u64);
+    out[0] = strip_signature(*((fp + 8) as *const u64));
     if top == 0 {
         return 1;
     }
@@ -756,7 +812,7 @@ unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usiz
             break;
         }
         fp = next;
-        let ret = *((fp + 8) as *const u64);
+        let ret = strip_signature(*((fp + 8) as *const u64));
         if ret == 0 {
             break;
         }
@@ -1140,7 +1196,8 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
             }
         }
         let at = rec.h.nframes as usize;
-        core::ptr::copy_nonoverlapping(text as *const u8, rec.frames.as_mut_ptr().add(at) as *mut u8, n);
+        // c_char is signed on x86-64 and unsigned on aarch64.
+        core::ptr::copy_nonoverlapping(text.cast::<u8>(), rec.frames.as_mut_ptr().add(at) as *mut u8, n);
         rec.h.payload = n as u16;
         rec.h.len = (RECORD_HEADER_BYTES + at * 8 + n.next_multiple_of(8)) as u16;
         call.finish(&mut rec, ts, ts, 1);

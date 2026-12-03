@@ -152,13 +152,17 @@ unsafe extern "C" fn operator(i: usize, a0: u64, a1: u64, a2: u64, fp: usize) ->
 /// program's malloc is the C library's; otherwise it builds a frame,
 /// calls [`operator`] with the operator's index and arguments and its
 /// frame, takes the frame down, and returns the block or jumps where
-/// [`operator`] said. The stack is aligned to 16 bytes at the call.
+/// [`operator`] said. The stack is aligned to 16 bytes at the call. On
+/// x86-64 the frame is rbp's, on aarch64 the frame record x29 points at, which
+/// holds the caller's frame pointer and the return address as rbp's does;
+/// [`Then`] comes back in rax and rdx, or in x0 and x1.
 macro_rules! trampolines {
     ($($i:literal $name:ident),* $(,)?) => {$(
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         #[allow(non_snake_case)]
         pub unsafe extern "C" fn $name() {
+            #[cfg(target_arch = "x86_64")]
             core::arch::naked_asm!(
                 "mov rax, qword ptr [rip + {forward} + {offset}]",
                 "test rax, rax",
@@ -192,7 +196,39 @@ macro_rules! trampolines {
                 offset = const $i * 8,
                 index = const $i,
                 operator = sym operator,
-            )
+            );
+            #[cfg(target_arch = "aarch64")]
+            core::arch::naked_asm!(
+                "adrp x16, {forward}",
+                "add x16, x16, :lo12:{forward}",
+                "ldr x16, [x16, #{offset}]",
+                "cbz x16, 2f",
+                "br x16",
+                "2:",
+                "stp x29, x30, [sp, #-48]!",
+                "mov x29, sp",
+                "stp x0, x1, [sp, #16]",
+                "str x2, [sp, #32]",
+                "mov x3, x2",
+                "mov x2, x1",
+                "mov x1, x0",
+                "mov x0, #{index}",
+                "mov x4, x29",
+                "bl {operator}",
+                "cbz x1, 3f",
+                "mov x16, x1",
+                "ldp x0, x1, [sp, #16]",
+                "ldr x2, [sp, #32]",
+                "ldp x29, x30, [sp], #48",
+                "br x16",
+                "3:",
+                "ldp x29, x30, [sp], #48",
+                "ret",
+                forward = sym FORWARD,
+                offset = const $i * 8,
+                index = const $i,
+                operator = sym operator,
+            );
         }
     )*};
 }
