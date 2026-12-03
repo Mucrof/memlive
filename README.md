@@ -99,6 +99,37 @@ call. As root, uprobes also follow an allocator linked into the program
 static programs, which the agent cannot come before; without root mviewer
 says that their allocations are not traced.
 
+## Trust model
+
+mviewer treats the program it watches as hostile, and recordings made by
+others too: under sudo it reads what they hold as root. What it reads, and
+what it does with each:
+
+| Input | What mviewer does with it |
+|---|---|
+| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk is not yet bounded against corrupt chunk sizes. |
+| Text from the program and its `/proc` files: its name, command line and threads' names, the paths it maps, its functions, its marks | Printed with what a terminal would act on (escape sequences, bidirectional-text controls) escaped, and taken out of every frame of the interface; a CSV field that would start a formula is written as text. |
+| The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo, opened by their path through `/proc/PID/root`; opening them by their identity is planned. |
+| The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root; treating their header and descriptors as untrusted is planned. |
+| Recordings made by others | Each chunk's sizes are bounded (1 GiB) and its CRC-32 checked before it is decompressed: a damaged chunk is refused, and in a recording recovered without its index, what follows the first damaged chunk is counted as unread. Their text is shown as a program's is. Otherwise a crafted file is read as a genuine one. |
+
+What mviewer writes as root belongs to the user who ran sudo: a
+recording, an export or a program's output is made with that user's
+identity, so only where they may write, without following a link at its
+name, and an existing file of root's, or one with a second name (a hard
+link), is refused. The socket of `serve` is that user's
+alone, mode 0600: only that user and root are served, a viewer can put
+only marks into the stream, and its pointer scans run one at a time.
+
+Until mviewer gives up root where it does not need it, never `sudo mviewer run`
+a program you do not trust: it runs as root. Under `sudo mviewer attach` the
+interface and the parsers of the program's files run as root too; `sudo mviewer
+serve PID` with `mviewer view SOCKET` as yourself keeps the interface out of
+root, while the collector still parses the program's files as root. Two more
+items keep mviewer's own end from harming the program: an agent left behind when
+mviewer dies, which stops itself once mviewer's heartbeat has stood still for
+five seconds, and an injection interrupted by its death.
+
 ## Recording
 
 Every live session keeps a rewind buffer: `space` pauses, `<` `>` move by a
