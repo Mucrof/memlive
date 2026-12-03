@@ -169,7 +169,14 @@ impl FileCfi {
     /// The rule at the address `at` of the file.
     fn rule(&self, at: u64) -> Rule {
         let (off, size, addr) = self.eh_frame;
-        let eh_frame = EhFrame::new(&self.data[off..off + size], LittleEndian);
+        #[allow(unused_mut)]
+        let mut eh_frame = EhFrame::new(&self.data[off..off + size], LittleEndian);
+        // Code signed with pointer authentication marks it in its call
+        // frame information with an instruction of aarch64's own, which
+        // gimli knows only when told the machine: otherwise no rule of
+        // such a function can be read.
+        #[cfg(target_arch = "aarch64")]
+        eh_frame.set_vendor(gimli::Vendor::AArch64);
         let mut bases = BaseAddresses::default().set_eh_frame(addr).set_text(self.text);
         let fde = match self.eh_frame_hdr {
             Some((hoff, hsize, haddr)) => {

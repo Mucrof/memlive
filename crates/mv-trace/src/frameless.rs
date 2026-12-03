@@ -120,7 +120,11 @@ pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
     let Ok(file) = object::File::parse(data) else { return false };
     let Some(section) = file.section_by_name(".eh_frame") else { return false };
     let Ok(bytes) = section.data() else { return false };
-    let eh_frame = EhFrame::new(bytes, LittleEndian);
+    #[allow(unused_mut)]
+    let mut eh_frame = EhFrame::new(bytes, LittleEndian);
+    // As in `cfi`: aarch64's own instruction for signed return addresses.
+    #[cfg(target_arch = "aarch64")]
+    eh_frame.set_vendor(gimli::Vendor::AArch64);
     let text = file.section_by_name(".text").map_or(0, |s| s.address());
     let bases = BaseAddresses::default().set_eh_frame(section.address()).set_text(text);
     let mut ctx = Box::new(UnwindContext::new());
