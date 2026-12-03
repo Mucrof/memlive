@@ -117,7 +117,9 @@ What mviewer writes as root belongs to the user who ran sudo: a
 recording, an export or a program's output is made with that user's
 identity, so only where they may write, without following a link at its
 name, and an existing file of root's, or one with a second name (a hard
-link), is refused. The socket of `serve` is that user's
+link), is refused; a program's output may also go to a terminal,
+`/dev/null` or a named pipe the user may write, which is written as it
+is. The socket of `serve` is that user's
 alone, mode 0600: only that user and root are served, a viewer can put
 only marks into the stream, and its pointer scans run one at a time.
 

@@ -68,7 +68,8 @@ enum Command {
     /// --output is given, because the interface owns the terminal. Quitting
     /// mviewer terminates the program.
     Run {
-        /// Append the program's stdout and stderr to this file.
+        /// Append the program's stdout and stderr to this file, or write
+        /// them to this terminal, /dev/null or named pipe.
         #[arg(long, short)]
         output: Option<PathBuf>,
         #[command(flatten)]
@@ -96,7 +97,8 @@ enum Command {
         /// Stop after this long, e.g. 90s, 10m or 1h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         duration: Option<Duration>,
-        /// Append a started program's stdout and stderr to this file.
+        /// Append a started program's stdout and stderr to this file, or
+        /// write them to this terminal, /dev/null or named pipe.
         #[arg(long, value_name = "FILE")]
         program_output: Option<PathBuf>,
         /// What to keep: every event; only the heap blocks --thread, --site
@@ -1363,9 +1365,11 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
     let mut cmd = match io {
         ProgramIo::Away(output) => {
-            // Appended to, if it is a file of the user's.
+            // Appended to, if it is a file of the user's, or written as it is
+            // if it is a terminal, /dev/null or a named pipe the user may
+            // write.
             let file = output
-                .map(|path| mv_format::output::open(path, mv_format::output::Existing::Append, invoking_user()))
+                .map(|path| mv_format::output::open_program_output(path, invoking_user()))
                 .transpose()
                 .context("opening the file for the program's output")?;
             launch::command(program, rest, file)?

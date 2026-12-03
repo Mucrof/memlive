@@ -19,13 +19,20 @@
 //!   name, and, when it existed already and mviewer is root, the user's own.
 //!   Only then is it emptied, and handed to the user if it is not theirs.
 //!
+//! A program's output alone may also go to a character device (a terminal,
+//! `/dev/null`) or a named pipe that is there ([`open_program_output`]):
+//! opened with the user's identity, it is one they may write themselves,
+//! and it holds no bytes to empty and has no owner to change. A block
+//! device stays refused, its bytes being a disk's, and so does anything
+//! else that is not a regular file.
+//!
 //! Without root none of this changes what the kernel allows; the checks
 //! hold all the same, so that every case behaves alike.
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -41,7 +48,7 @@ pub enum Existing {
     /// user named: a recording, a save of the flight recorder, an export.
     Replace,
     /// Write after its end, if it passes the checks: the output of a
-    /// program mviewer starts.
+    /// program mviewer starts, which [`open_program_output`] opens.
     Append,
 }
 
@@ -50,6 +57,26 @@ pub enum Existing {
 /// user as root, who then owns the file (see the module's description).
 /// Read and write, except for [`Existing::Append`], which writes only.
 pub fn open(path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Result<File> {
+    open_as(path, existing, owner, false)
+}
+
+/// Opens `path` for the output of a program mviewer starts (`run --output`,
+/// `record --program-output`), to write after its end: a regular file as
+/// [`open`] opens one with [`Existing::Append`], or a character device or
+/// a named pipe that is there, such as `/dev/null` or a terminal
+/// (`/dev/pts/N`, to watch the output from another one). Those are opened
+/// with the user's identity too, so only one the user may write is, and
+/// are written as they are: never emptied nor handed to the user, and not
+/// checked for their names or their owner (root owns `/dev/null`). Opening
+/// does not wait for a named pipe's reader: one must be there. A block
+/// device is refused.
+pub fn open_program_output(path: &Path, owner: Option<(u32, u32)>) -> Result<File> {
+    open_as(path, Existing::Append, owner, true)
+}
+
+/// [`open`], taking character devices and named pipes too if
+/// `program_output`.
+fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_output: bool) -> Result<File> {
     let (file, created) = match as_owner(owner, || open_unchecked(path, existing)) {
         Ok(opened) => opened,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!("{} exists already", path.display()),
@@ -58,8 +85,17 @@ pub fn open(path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Resul
              link",
             path.display()
         ),
+        // Opened without waiting, a named pipe that nothing reads fails, as
+        // do a socket and a device without its driver.
         Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-            bail!("{} is a named pipe, a socket or a device, not a regular file", path.display())
+            let fifo = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo());
+            match (program_output, fifo) {
+                (true, true) => {
+                    bail!("{} is a named pipe that nothing reads yet: start its reader first", path.display())
+                }
+                (true, false) => bail!("{} is a socket or a device that is not there", path.display()),
+                (false, _) => bail!("{} is a named pipe, a socket or a device, not a regular file", path.display()),
+            }
         }
         Err(e) => {
             let who = match owner {
@@ -69,16 +105,38 @@ pub fn open(path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Resul
             return Err(e).with_context(|| format!("opening {}{who}", path.display()));
         }
     };
-    check(&file, path, created, existing, owner)?;
+    check(&file, path, created, existing, owner, program_output)?;
     Ok(file)
 }
 
 /// Checks the file opened at `path`, then empties it if it is to be
 /// replaced and hands it to `owner` if it is not theirs yet. Done on the
-/// descriptor, so that nothing put at the path meanwhile is touched.
-fn check(file: &File, path: &Path, created: bool, existing: Existing, owner: Option<(u32, u32)>) -> Result<()> {
+/// descriptor, so that nothing put at the path meanwhile is touched. For a
+/// program's output, a character device or a named pipe is taken as it is.
+fn check(
+    file: &File,
+    path: &Path,
+    created: bool,
+    existing: Existing,
+    owner: Option<(u32, u32)>,
+    program_output: bool,
+) -> Result<()> {
     let m = file.metadata().with_context(|| format!("checking {}", path.display()))?;
-    if !m.file_type().is_file() {
+    let kind = m.file_type();
+    if program_output && (kind.is_char_device() || kind.is_fifo()) {
+        // Opened with the user's identity: one they may write themselves,
+        // with no bytes to empty and no owner to change.
+        blocking(file);
+        return Ok(());
+    }
+    if program_output && kind.is_block_device() {
+        bail!(
+            "{} is a block device, whose bytes are a disk's: a program's output goes to a regular file, a character \
+             device such as a terminal, or a named pipe",
+            path.display()
+        );
+    }
+    if !kind.is_file() {
         bail!("{} is not a regular file", path.display());
     }
     // Another name would be another place the bytes show up: a hard link
@@ -96,15 +154,7 @@ fn check(file: &File, path: &Path, created: bool, existing: Existing, owner: Opt
             m.uid()
         );
     }
-    // Opened without waiting, which a named pipe without a reader would
-    // have made it do; a regular file never waits.
-    // SAFETY: fcntl on our own open descriptor.
-    unsafe {
-        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
-        if flags >= 0 {
-            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-    }
+    blocking(file);
     if existing == Existing::Replace && !created {
         file.set_len(0).with_context(|| format!("emptying {}", path.display()))?;
     }
@@ -115,6 +165,18 @@ fn check(file: &File, path: &Path, created: bool, existing: Existing, owner: Opt
             .with_context(|| format!("handing {} to user {uid}", path.display()))?;
     }
     Ok(())
+}
+
+/// Makes writes to `file` wait as usual. It was opened without waiting,
+/// which a named pipe without a reader would have made it do.
+fn blocking(file: &File) {
+    // SAFETY: fcntl on our own open descriptor.
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
 }
 
 /// Opens `path` as [`open`] describes, without the checks; says whether it
@@ -373,6 +435,39 @@ mod tests {
             assert!(format!("{e:#}").contains("hard links"), "{e:#}");
         }
         assert_eq!(std::fs::read(&target).unwrap(), b"precious");
+    }
+
+    /// A program's output may be a character device or a named pipe with a
+    /// reader, taken as it is; a pipe without one is refused at once. The
+    /// files mviewer writes itself may be neither.
+    #[test]
+    fn a_programs_output_may_be_a_device_or_a_pipe() {
+        let null = Path::new("/dev/null");
+        let before = std::fs::metadata(null).unwrap();
+        let mut f = open_program_output(null, None).unwrap();
+        // SAFETY: fcntl on an open descriptor.
+        assert_eq!(unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0, "writes wait");
+        f.write_all(b"printed").unwrap();
+        let after = std::fs::metadata(null).unwrap();
+        assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()));
+        for existing in ALL {
+            assert!(open(null, existing, None).is_err(), "{existing:?}: /dev/null for a file mviewer writes");
+        }
+        let dir = Dir::new("streams");
+        let fifo = dir.0.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let e = open_program_output(&fifo, None).expect_err("a pipe nothing reads");
+        assert!(format!("{e:#}").contains("nothing reads"), "{e:#}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+        open_program_output(&fifo, None).unwrap().write_all(b"printed").unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"printed");
+        assert!(open_program_output(&dir.0, None).is_err(), "a directory");
     }
 
     /// A named pipe would make opening wait for a reader: refused at once,
