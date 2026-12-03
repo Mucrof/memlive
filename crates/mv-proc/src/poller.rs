@@ -249,6 +249,13 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
 
     let mut events = Vec::new();
     let mut warning = None;
+    // The executable before the maps are read: if it differs after, the
+    // program executed another meanwhile, and the snapshot mixes the two
+    // (the old program's memory, the new one's executable). Such a
+    // snapshot is not compared: the next one is whole. Compared, it
+    // reported the exec twice, once for the executable and once more for
+    // the new memory the next snapshot showed.
+    let exe_before = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
     match target::read_maps(pid) {
         Ok(MapsRead::Live(vmas)) => {
             // The snapshot goes out whole; the reconciler, which knows the
@@ -257,7 +264,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             // because changes in between may or may not be in it.
             // A new program: an epoch, stamped before the snapshot that shows
             // its memory.
-            if let Some(now) = Image::of(pid, &vmas) {
+            if let Some(now) = Image::of(pid, &vmas).filter(|now| exe_before.as_ref() == Some(&now.exe)) {
                 // A program mviewer launched runs mviewer's own executable
                 // until it executes the program: that exec is its start.
                 let launch = st.image.as_ref().is_some_and(|before| Some(&before.exe) == own_exe());
