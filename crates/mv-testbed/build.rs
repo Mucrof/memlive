@@ -106,6 +106,16 @@ fn main() {
         println!("cargo::rustc-env=MV_FORKS={}", out.display());
         println!("cargo::rustc-cfg=forks_program");
     }
+    // A program that turns against mviewer. With frame pointers: the agent is
+    // loaded into it at a safe point, which a walk of its frame pointers tells.
+    println!("cargo::rustc-check-cfg=cfg(untrusted_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("untrusted");
+    let status =
+        compiler(false).args(["-O2", "-fno-omit-frame-pointer"]).arg("cpp/untrusted.c").arg("-o").arg(&out).status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_UNTRUSTED={}", out.display());
+        println!("cargo::rustc-cfg=untrusted_program");
+    }
     // Heaps for the walker to read: linked dynamically, and statically where
     // the system has glibc's static library.
     for (name, flags) in [("heap_cases", &[][..]), ("heap_cases_static", &["-static"][..])] {

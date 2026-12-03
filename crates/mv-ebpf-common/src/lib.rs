@@ -372,8 +372,9 @@ pub mod agent {
     /// their fork; version 5 the window of the stack after the frames of
     /// an allocation or a free; version 6 the header's `detached` word;
     /// version 7 takes the windows out again, the agent walking stacks with
-    /// the call frame information itself ([`FLAG_UNWIND`]).
-    pub const VERSION: u32 = 7;
+    /// the call frame information itself ([`FLAG_UNWIND`]); version 8 adds
+    /// the state of a ring two writers wrote ([`RING_BROKEN`]).
+    pub const VERSION: u32 = 8;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -410,6 +411,12 @@ pub mod agent {
     pub const RING_OWNED: u32 = 1;
     /// Its thread exited: mviewer frees the ring once it has read it all.
     pub const RING_RETIRED: u32 = 2;
+    /// Two writers wrote it: a process forked without the fork handlers (a raw
+    /// `clone`, `_Fork`) shares its parent's rings, its thread the ring of the
+    /// thread that forked. The writer that sees the ring's head moved by
+    /// another stops the ring and takes a new one; mviewer reads nothing more
+    /// from it, counts what it holds as lost, and never gives it out again.
+    pub const RING_BROKEN: u32 = 3;
 
     /// Most frames an agent captures per allocation.
     pub const MAX_FRAMES: usize = 32;

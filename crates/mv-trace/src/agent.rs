@@ -30,8 +30,8 @@ use mv_core::heap::FastMap;
 use mv_core::{Body, Event, Message, Source};
 use mv_ebpf_common::agent::{
     ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES,
-    Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_RETIRED, RecordHeader,
-    RingHeader, VERSION, ring_offset, total_bytes,
+    Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_RETIRED,
+    RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{Record, kind};
 
@@ -87,12 +87,15 @@ impl Default for AgentConfig {
     }
 }
 
-/// The shared memory, mapped into mviewer.
+/// The shared memory, mapped into mviewer. The program can write all of it:
+/// what mviewer reads there never sizes or places a copy, whose bounds come
+/// from mviewer's own configuration, kept here.
 struct Shared {
     ptr: *mut u8,
     len: usize,
     slots: u32,
     ring_bytes: u32,
+    fallback_bytes: u32,
 }
 
 // SAFETY: the memory is only accessed through atomics (control fields) or
@@ -119,13 +122,21 @@ impl Shared {
         unsafe { &*(self.ptr.add(ring_offset(i, self.ring_bytes)) as *const RingHeader) }
     }
 
-    /// Copies `out.len()` bytes from ring `i` (of `size` bytes) at position
-    /// `pos`, wrapping around its end.
-    fn read(&self, i: u32, size: u64, pos: u64, out: &mut [u8]) {
+    /// The size of ring `i`'s data (the fallback ring is `i == slots`).
+    fn size(&self, i: u32) -> u64 {
+        if i == self.slots { self.fallback_bytes as u64 } else { self.ring_bytes as u64 }
+    }
+
+    /// Copies `out.len()` bytes from ring `i` at position `pos`, wrapping
+    /// around its end.
+    fn read(&self, i: u32, pos: u64, out: &mut [u8]) {
+        let size = self.size(i);
         let at = (pos & (size - 1)) as usize;
         let first = out.len().min(size as usize - at);
-        // SAFETY: both pieces lie inside ring i's data; the writer does not
-        // touch bytes between tail and head.
+        assert!(i <= self.slots && out.len() <= size as usize, "a read inside a ring");
+        // SAFETY: both pieces lie inside ring i's data (its size is a power
+        // of two of at least MIN_RING_BYTES, more than a record); the writer
+        // does not touch bytes between tail and head.
         unsafe {
             let data = self.ptr.add(ring_offset(i, self.ring_bytes) + RING_HEADER_BYTES);
             std::ptr::copy_nonoverlapping(data.add(at), out.as_mut_ptr(), first);
@@ -134,14 +145,62 @@ impl Shared {
     }
 }
 
+/// The smallest ring: a power of two that holds several of the largest
+/// records.
+const MIN_RING_BYTES: u32 = 1024;
+
 fn memfd(name: &CStr) -> Result<OwnedFd> {
     // SAFETY: valid name; the result is checked.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).context("creating a memory file");
     }
     // SAFETY: a fresh descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Checks that `fd` is an empty memory file that can still be sealed:
+/// what `memfd_create` with `MFD_ALLOW_SEALING` makes. On attach, the
+/// program makes the memory files and mviewer copies its descriptors, which
+/// could be anything by then: a file of the host, a pipe that would hang a
+/// write, one already sized.
+fn check_empty_memfd(fd: &OwnedFd, what: &str) -> Result<()> {
+    // SAFETY: plain calls on a descriptor we own; results checked.
+    let (st, seals) = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("examining {what}"));
+        }
+        (st, libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS))
+    };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || seals < 0 {
+        bail!("{what} is not a memory file");
+    }
+    if seals != 0 || st.st_size != 0 {
+        bail!("{what} is not an empty memory file that can be sealed (size {}, seals {seals:#x})", st.st_size);
+    }
+    Ok(())
+}
+
+/// Seals memory file `fd`, of `len` bytes, against shrinking and growing,
+/// and against more seals: the program holds a descriptor of it, and a file
+/// shrunk under mviewer's mapping would kill mviewer with SIGBUS at its next
+/// read there.
+fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<()> {
+    // SAFETY: plain calls on a descriptor we own; results checked.
+    unsafe {
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        if libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("sealing {what}"));
+        }
+        // Sized as it is now for good: check that this is `len`, which
+        // another of the program's threads could have changed before.
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 || st.st_size as u64 != len {
+            bail!("{what} changed size while mviewer prepared it");
+        }
+    }
+    Ok(())
 }
 
 /// The agent, prepared for a program that is about to start, or loaded
@@ -173,16 +232,21 @@ impl Agent {
         if !built_in() {
             bail!("this mviewer was built without the preload agent");
         }
-        if !cfg.ring_bytes.is_power_of_two() || !cfg.fallback_bytes.is_power_of_two() {
-            bail!("ring sizes must be powers of two");
+        if [cfg.ring_bytes, cfg.fallback_bytes].iter().any(|&b| !b.is_power_of_two() || b < MIN_RING_BYTES) {
+            bail!("ring sizes must be powers of two of {MIN_RING_BYTES} bytes or more");
         }
+        check_empty_memfd(&rings, "the memory file for the agent's rings")?;
+        check_empty_memfd(&library, "the memory file for the agent's library")?;
         std::fs::File::from(library.try_clone()?).write_all(LIBRARY).context("writing the agent library")?;
+        seal(&library, LIBRARY.len() as u64, "the agent's library")?;
         let len = total_bytes(cfg.slots, cfg.ring_bytes, cfg.fallback_bytes);
         // SAFETY: plain calls on our own descriptor; results are checked.
+        if unsafe { libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("sizing the agent's rings");
+        }
+        seal(&rings, len as u64, "the agent's rings")?;
+        // SAFETY: a plain call on our own descriptor; the result is checked.
         let ptr = unsafe {
-            if libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) != 0 {
-                return Err(std::io::Error::last_os_error()).context("sizing the agent's rings");
-            }
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
@@ -195,7 +259,13 @@ impl Agent {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("mapping the agent's rings");
         }
-        let shared = Shared { ptr: ptr.cast(), len, slots: cfg.slots, ring_bytes: cfg.ring_bytes };
+        let shared = Shared {
+            ptr: ptr.cast(),
+            len,
+            slots: cfg.slots,
+            ring_bytes: cfg.ring_bytes,
+            fallback_bytes: cfg.fallback_bytes,
+        };
         // SAFETY: the file is new, zero-filled and at least a header long;
         // nobody else maps it yet.
         unsafe {
@@ -236,9 +306,10 @@ impl Agent {
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
         // Not closed on exec: a program the target executes preloads the
-        // agent from them.
-        let lib_fd = thread.call(memfd_create, &[Arg::Bytes(b"libmv_agent.so\0"), Arg::Int(0)])? as i32;
-        let rings_fd = thread.call(memfd_create, &[Arg::Bytes(b"mviewer-agent-rings\0"), Arg::Int(0)])? as i32;
+        // agent from them. Sealed once sized.
+        let sealing = libc::MFD_ALLOW_SEALING as u64;
+        let lib_fd = thread.call(memfd_create, &[Arg::Bytes(b"libmv_agent.so\0"), Arg::Int(sealing)])? as i32;
+        let rings_fd = thread.call(memfd_create, &[Arg::Bytes(b"mviewer-agent-rings\0"), Arg::Int(sealing)])? as i32;
         let loaded = if lib_fd < 0 || rings_fd < 0 {
             Err(anyhow::anyhow!("the program could not make memory files"))
         } else {
@@ -654,13 +725,30 @@ struct Totals {
 }
 
 impl Totals {
+    /// Adds ring `r`'s counters, which the program can write anything into: the
+    /// sums saturate.
     fn add_ring(&mut self, r: &RingHeader) {
-        self.calls += r.calls.load(Ordering::Relaxed);
-        self.lost += r.lost.load(Ordering::Relaxed);
-        self.sampled += r.sampled.load(Ordering::Relaxed);
-        self.sampled_ns += r.sampled_ns.load(Ordering::Relaxed);
-        self.blocked_ns += r.blocked_ns.load(Ordering::Relaxed);
+        self.calls = self.calls.saturating_add(r.calls.load(Ordering::Relaxed));
+        self.lost = self.lost.saturating_add(r.lost.load(Ordering::Relaxed));
+        self.sampled = self.sampled.saturating_add(r.sampled.load(Ordering::Relaxed));
+        self.sampled_ns = self.sampled_ns.saturating_add(r.sampled_ns.load(Ordering::Relaxed));
+        self.blocked_ns = self.blocked_ns.saturating_add(r.blocked_ns.load(Ordering::Relaxed));
     }
+}
+
+/// Whether ring `i` (not the fallback ring) was stopped by the agent for
+/// having two writers (see [`RING_BROKEN`]).
+fn broken(shared: &Shared, i: u32) -> bool {
+    i < shared.slots && shared.ring(i).state.load(Ordering::Acquire) == RING_BROKEN
+}
+
+/// The length of the record whose header is `h`, if it is one an agent
+/// writes: its frames and text after the header, at most [`MAX_FRAMES`]
+/// words of them.
+fn record_len(h: &RecordHeader) -> Option<u64> {
+    // Annotations and names carry text after their frames.
+    let body = h.nframes as usize * 8 + (h.payload as usize).next_multiple_of(8);
+    (h.len as usize == RECORD_HEADER_BYTES + body && body <= MAX_FRAMES * 8).then_some(h.len as u64)
 }
 
 /// A process whose records the reader turns into events: the launched
@@ -675,6 +763,10 @@ struct Proc {
     /// Counters of its rings that were given back (their thread exited).
     retired: Totals,
     reported_lost: u64,
+    /// Records of its rings found damaged, which the reader dropped, and how
+    /// many of them were reported.
+    damaged: u64,
+    reported_damaged: u64,
     /// Program images it started the agent in; the target's first is its
     /// start, any later one a program it executed.
     images: u32,
@@ -693,6 +785,8 @@ impl Proc {
             held: Vec::new(),
             retired: Totals::default(),
             reported_lost: 0,
+            damaged: 0,
+            reported_damaged: 0,
             images: 0,
             started,
             symbols,
@@ -891,11 +985,6 @@ impl Reader {
         records + self.drain_ring(self.shared.slots, mv_core::MAX_BATCH)
     }
 
-    /// The size of ring `i`'s data (the fallback ring is `i == slots`).
-    fn size(&self, i: u32) -> u64 {
-        if i == self.shared.slots { self.shared.header().fallback_bytes as u64 } else { self.shared.ring_bytes as u64 }
-    }
-
     /// The time of the oldest record of process `pid` that is still unread
     /// in one of its rings or in the shared fallback ring, or `None` if
     /// those were read to their end.
@@ -917,18 +1006,20 @@ impl Reader {
             .min()
     }
 
-    /// The first unread record of ring `i`, and its length.
+    /// The first unread record of ring `i`, and its length; none in a ring
+    /// two writers wrote, which is not read, nor where the bytes are no
+    /// record (see [`Reader::drain_ring`]).
     fn next_record(&self, i: u32) -> Option<(RecordHeader, usize)> {
         let r = self.shared.ring(i);
         let tail = r.tail.load(Ordering::Relaxed);
-        if tail >= r.head.load(Ordering::Acquire) {
+        if tail >= r.head.load(Ordering::Acquire) || broken(&self.shared, i) {
             return None;
         }
         let mut raw = [0u8; RECORD_HEADER_BYTES];
-        self.shared.read(i, self.size(i), tail, &mut raw);
+        self.shared.read(i, tail, &mut raw);
         // SAFETY: RecordHeader is plain integers; any bytes are valid.
         let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
-        Some((h, h.len as usize))
+        record_len(&h).map(|len| (h, len as usize))
     }
 
     /// Gives a ring whose thread is gone back to the pool, its counters to
@@ -948,34 +1039,45 @@ impl Reader {
     }
 
     /// Reads ring `i` until the round holds `quota` records.
+    ///
+    /// The program can write anything into its rings: a record that is none, or
+    /// a head and tail no writer leaves, are damage, counted as a lost record
+    /// while what the ring holds is skipped; a ring two writers wrote is not
+    /// read at all, and what it holds is counted as lost.
     fn drain_ring(&mut self, i: u32, quota: usize) -> usize {
         let shared = self.shared.clone();
-        let size = self.size(i);
+        let size = shared.size(i);
         let r = shared.ring(i);
+        if broken(&shared, i) {
+            self.discard(i);
+            return 0;
+        }
         let head = r.head.load(Ordering::Acquire);
         let mut records = 0;
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
         while self.round < quota {
             let tail = r.tail.load(Ordering::Relaxed);
-            if tail >= head {
+            if tail == head {
                 break;
             }
-            shared.read(i, size, tail, &mut raw[..RECORD_HEADER_BYTES]);
+            shared.read(i, tail, &mut raw[..RECORD_HEADER_BYTES]);
             // SAFETY: RecordHeader is plain integers; any bytes are valid.
             let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
-            let len = h.len as usize;
             let frames = h.nframes as usize;
             // Annotations and names carry text after their frames.
             let text = h.payload as usize;
-            let body = frames * 8 + text.next_multiple_of(8);
-            if len != RECORD_HEADER_BYTES + body || body > MAX_FRAMES * 8 || tail + len as u64 > head {
+            // A writer leaves at most a ring's size unread, and moves the
+            // head only forward, past whole records.
+            let Some(len) = record_len(&h).filter(|&len| tail < head && head - tail <= size && len <= head - tail)
+            else {
                 // Cannot happen with a well-behaved program; if it scribbled
                 // over the ring, skip what is there rather than misread it.
-                r.lost.fetch_add(1, Ordering::Relaxed);
                 r.tail.store(head, Ordering::Release);
+                self.lose(r.pid.load(Ordering::Relaxed), 1);
                 break;
-            }
-            shared.read(i, size, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
+            };
+            let len = len as usize;
+            shared.read(i, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
             // The record is consumed before it is translated: translating
             // may read other rings, and this one again (see `adopt`).
             r.tail.store(tail + len as u64, Ordering::Release);
@@ -993,6 +1095,44 @@ impl Reader {
             records += 1;
         }
         records
+    }
+
+    /// Skips what ring `i` holds unread, a ring two writers wrote (see
+    /// [`RING_BROKEN`]): its records may mix both writers' bytes, or be one
+    /// process's under the other's name. They are counted as lost, as many
+    /// as their lengths make out, and one for bytes that are no record.
+    fn discard(&mut self, i: u32) {
+        let shared = self.shared.clone();
+        let r = shared.ring(i);
+        let head = r.head.load(Ordering::Acquire);
+        let tail = r.tail.load(Ordering::Relaxed);
+        if tail == head {
+            return;
+        }
+        let end = head.min(tail.saturating_add(shared.size(i)));
+        let (mut pos, mut lost) = (tail, 0);
+        while pos < end {
+            lost += 1;
+            let mut raw = [0u8; RECORD_HEADER_BYTES];
+            shared.read(i, pos, &mut raw);
+            // SAFETY: RecordHeader is plain integers; any bytes are valid.
+            let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+            match record_len(&h) {
+                Some(len) if len <= end - pos => pos += len,
+                _ => break,
+            }
+        }
+        r.tail.store(head, Ordering::Release);
+        self.lose(r.pid.load(Ordering::Relaxed), lost.max(1));
+    }
+
+    /// Counts `count` records lost to damage in the rings: process `pid`'s,
+    /// as the ring says, or the target's when the reader does not know it.
+    fn lose(&mut self, pid: u32, count: u64) {
+        let pid = if self.procs.contains_key(&pid) { pid } else { self.pid };
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.damaged = p.damaged.saturating_add(count);
+        }
     }
 
     /// Reads every ring of process `pid` but `skip`, and the fallback ring,
@@ -1202,7 +1342,11 @@ impl Reader {
             if dead.contains(&pid) || !self.alive(pid) {
                 dead.insert(pid);
                 self.drain_ring(i, usize::MAX);
-                self.recycle(i);
+                // A ring two writers wrote is never given out again: the
+                // other writer may live on.
+                if !broken(&self.shared, i) {
+                    self.recycle(i);
+                }
             }
         }
         let gone: Vec<u32> =
@@ -1278,6 +1422,16 @@ impl Reader {
             let warning = format!(
                 "the agent dropped {count} allocator calls because a ring was full (--on-full drop, or mviewer \
                  read nothing for over a second)"
+            );
+            send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
+        }
+        if p.damaged > p.reported_damaged {
+            let count = p.damaged - p.reported_damaged;
+            p.reported_damaged = p.damaged;
+            p.held.push(Event::new(now, Source::Agent, Body::Lost { count }));
+            let warning = format!(
+                "mviewer dropped {count} records of the agent that it found damaged: the program wrote over its \
+                 rings, or a process it forked without the fork handlers wrote into its parent's"
             );
             send_waiting(&p.tx, Message::Warning(warning), &self.shared, self.clock);
         }

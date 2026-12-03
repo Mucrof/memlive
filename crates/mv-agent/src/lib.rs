@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use mv_ebpf_common::agent::{
     FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
-    MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED, RecordHeader,
-    RingHeader, VERSION, ring_offset, total_bytes,
+    MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED,
+    RecordHeader, RingHeader, VERSION, ring_offset, total_bytes,
 };
 use mv_ebpf_common::{func, kind};
 
@@ -120,6 +120,9 @@ struct ThreadState {
     /// on the reader's cache line, is read again only when that room runs
     /// out. 0 (never more than the true tail) after a ring is claimed.
     tail_seen: Cell<u64>,
+    /// The head of the thread's ring after its last record: if it moved
+    /// since, another writer wrote the ring.
+    head_seen: Cell<u64>,
     /// Inside a malloc library's operator new or delete, which the agent
     /// records itself (module `cxx`): the calls it makes are not the
     /// program's.
@@ -136,6 +139,7 @@ thread_local! {
             countdown: Cell::new(1),
             fork_ns: Cell::new(0),
             tail_seen: Cell::new(0),
+            head_seen: Cell::new(0),
             in_operator: Cell::new(false),
         }
     };
@@ -465,7 +469,8 @@ extern "C" fn thread_exit(value: *mut c_void) {
     }
     // SAFETY: the value was set from a valid ring index plus one.
     let ring = unsafe { ring_header(index as u32 - 1) };
-    ring.state.store(RING_RETIRED, Ordering::Release);
+    // A ring two writers wrote stays stopped.
+    let _ = ring.state.compare_exchange(RING_OWNED, RING_RETIRED, Ordering::Release, Ordering::Relaxed);
     let _ = THREAD.try_with(|t| t.ring.set(FALLBACK));
 }
 
@@ -869,6 +874,17 @@ impl Call<'_> {
             ring = claim(rec.h.tid);
             t.ring.set(ring);
             t.tail_seen.set(0);
+        } else if ring != FALLBACK {
+            let r = ring_header(ring - 1);
+            if r.head.load(Ordering::Relaxed) != t.head_seen.get() || r.state.load(Ordering::Relaxed) != RING_OWNED {
+                if !another_writer(t, ring - 1) {
+                    t.busy.set(false);
+                    return;
+                }
+                ring = t.ring.get();
+                rec.h.tid = t.tid.get();
+                rec.h.pid = PID.load(Ordering::Relaxed);
+            }
         }
         let index = if ring == FALLBACK { SLOTS.load(Ordering::Relaxed) } else { ring - 1 };
         let waited = if ring == FALLBACK {
@@ -882,6 +898,7 @@ impl Call<'_> {
         } else {
             // Only this thread writes its ring's counter: no locked add.
             r.calls.store(r.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            t.head_seen.set(r.head.load(Ordering::Relaxed));
         }
         if self.sample_start != 0 {
             let end = now();
@@ -898,6 +915,28 @@ impl Call<'_> {
         }
         t.busy.set(false);
     }
+}
+
+/// Another writer moved the head of the calling thread's ring `index`, or
+/// stopped the ring: a process forked without the fork handlers (a raw `clone`,
+/// `_Fork`) shares its parent's rings, and its thread the ring of the thread
+/// that forked. The ring stops: mviewer counts what it holds as lost and never
+/// gives it out again. In such a child, which `getpid` tells apart, the fork
+/// handler runs now: the child stops recording, or goes on as a process of its
+/// own with a ring of its own; otherwise the thread takes a new ring. Returns
+/// whether the call is still recorded.
+#[cold]
+unsafe fn another_writer(t: &ThreadState, index: u32) -> bool {
+    ring_header(index).state.store(RING_BROKEN, Ordering::Release);
+    if libc::getpid() as u32 != PID.load(Ordering::Relaxed) {
+        t.fork_ns.set(0);
+        after_fork_in_child();
+        t.busy.set(true);
+        return STATE.load(Ordering::Acquire) == ACTIVE && t.ring.get() != NO_RING_YET;
+    }
+    t.ring.set(claim(t.tid.get()));
+    t.tail_seen.set(0);
+    true
 }
 
 /// Learns the thread's id and stack bounds on its first recorded call.
