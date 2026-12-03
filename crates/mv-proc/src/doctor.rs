@@ -136,7 +136,16 @@ pub fn run(pid: Option<u32>) -> Report {
                 by_version(at_least(6, 11)),
                 "VMA lookups and build-IDs; judged by kernel version",
             ),
-            check("soft-dirty bits", by_config("MEM_SOFT_DIRTY"), "write-heat overlay"),
+            check(
+                "soft-dirty bits",
+                yes_no(crate::pagemap::soft_dirty_supported()),
+                "write-heat overlay; a page mviewer writes must read soft-dirty (none on arm64 so far)",
+            ),
+            check(
+                "pages of 4 KiB",
+                yes_no(crate::target::check_page_size().is_ok()),
+                "mviewer counts in them; it does not watch programs on kernels with larger pages",
+            ),
             check(
                 "idle page tracking",
                 yes_no(Path::new("/sys/kernel/mm/page_idle").exists()),

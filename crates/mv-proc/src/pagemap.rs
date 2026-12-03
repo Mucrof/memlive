@@ -20,6 +20,32 @@ use std::os::unix::fs::FileExt;
 use anyhow::{Context, Result};
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 
+/// Whether the kernel keeps soft-dirty bits, which write heat needs: x86-64
+/// kernels may, arm64 ones do not so far. Asked once, of mviewer's own memory:
+/// a page just mapped and written reads soft-dirty in pagemap where the kernel
+/// keeps the bits, and never where it does not.
+pub fn soft_dirty_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let size = PAGE_SIZE as usize;
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: a private anonymous page of mviewer's own, unmapped below.
+        let page =
+            unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if page == libc::MAP_FAILED {
+            return false;
+        }
+        // SAFETY: the page is mapped, writable and ours.
+        unsafe { std::ptr::write_volatile(page.cast::<u8>(), 1) };
+        let mut entry = [0u8; 8];
+        let read =
+            File::open("/proc/self/pagemap").and_then(|f| f.read_exact_at(&mut entry, page as u64 / PAGE_SIZE * 8));
+        // SAFETY: the page mapped above, which nothing else uses.
+        unsafe { libc::munmap(page, size) };
+        read.is_ok() && u64::from_le_bytes(entry) & (1 << 55) != 0
+    })
+}
+
 // Values from include/uapi/linux/fs.h.
 const PAGE_IS_FILE: u64 = 1 << 2;
 const PAGE_IS_PRESENT: u64 = 1 << 3;

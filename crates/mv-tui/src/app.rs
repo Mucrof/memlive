@@ -430,6 +430,9 @@ pub struct App {
     /// and stops counting the seconds behind live. Off, it grows to the
     /// present, as by default.
     pub hold_timeline: bool,
+    /// The kernel keeps soft-dirty bits, which write heat needs (arm64 kernels
+    /// do not); without them `c` skips it.
+    write_heat: bool,
     /// The present when the view stopped following it, where a held
     /// timeline ends.
     held_at: Option<u64>,
@@ -611,6 +614,7 @@ impl App {
             timeline: Timeline::default(),
             time_view: None,
             hold_timeline: false,
+            write_heat: true,
             held_at: None,
             shared_end: 0,
             samples: None,
@@ -694,6 +698,12 @@ impl App {
     /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
         self.clock = Some(Box::new(clock));
+        self
+    }
+
+    /// The kernel keeps no soft-dirty bits: write heat is not offered.
+    pub fn without_write_heat(mut self) -> App {
+        self.write_heat = false;
         self
     }
 
@@ -2691,6 +2701,9 @@ impl App {
                 let traced = self.view().heap().since_ns.is_some();
                 let calls = self.view().origins_in(0, u64::MAX).next().is_some();
                 self.color_mode = self.color_mode.next(traced, calls);
+                if self.color_mode == ColorMode::Writes && !self.write_heat {
+                    self.color_mode = self.color_mode.next(traced, calls);
+                }
                 if self.color_mode == ColorMode::Writes && self.focus.is_some() {
                     self.set_status(
                         "color by recent writes: mviewer clears the program's soft-dirty bits every second, \

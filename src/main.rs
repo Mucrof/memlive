@@ -1338,6 +1338,8 @@ impl Collectors {
         family: Option<&Arc<Family>>,
         feed: Option<Feed>,
     ) -> Result<Collectors> {
+        // Pages of 4 KiB, which mviewer counts in.
+        mv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
@@ -1558,6 +1560,9 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
         .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+    if !mv_proc::pagemap::soft_dirty_supported() {
+        app = app.without_write_heat();
+    }
     if let Some(f) = family.clone() {
         app = app.with_fork_snapshots(move |child| f.copies(child));
     }
@@ -1738,6 +1743,9 @@ impl Follower {
             .with_memory(Box::new(ProcessMemory::new(child)))
             .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)))
             .with_fork_snapshots(move |grandchild| family.copies(grandchild));
+        if !mv_proc::pagemap::soft_dirty_supported() {
+            app = app.without_write_heat();
+        }
         if let Some(model) = &inherited {
             app = app.with_model(model.clone());
         }

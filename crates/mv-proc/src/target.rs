@@ -64,6 +64,22 @@ pub fn read_status(pid: u32) -> Result<Status> {
 
 /// Checks that `pid` exists, is a process (not a thread of another process)
 /// with a user address space we may read, and collects its static facts.
+/// mviewer counts in pages of 4 KiB (`mv_core::pages::PAGE_SIZE`)
+/// throughout; on a kernel with larger pages, as some ARM kernels use (16 or
+/// 64 KiB), it does not watch programs. Replaying recordings works anywhere.
+pub fn check_page_size() -> Result<()> {
+    // SAFETY: sysconf has no preconditions.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size != mv_core::pages::PAGE_SIZE as libc::c_long {
+        bail!(
+            "this kernel uses pages of {} KiB, and mviewer counts in pages of 4 KiB: it cannot watch programs here \
+             (replaying recordings works)",
+            size / 1024
+        );
+    }
+    Ok(())
+}
+
 pub fn inspect(pid: u32) -> Result<TargetInfo> {
     let status = read_status(pid)?;
     if status.tgid != 0 && status.tgid != pid {
