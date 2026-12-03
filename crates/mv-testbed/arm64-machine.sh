@@ -150,7 +150,7 @@ stage() {
                 echo "timeout 1800 setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/tmp/user $b \
 --test-threads=2 >/tmp/out 2>&1 </dev/null"
                 echo "echo \"$(basename "$b" | sed 's/-[0-9a-f]*$//'): \$(grep -E '^test result' /tmp/out | tail -1)\""
-                echo "grep -E '^test .* FAILED|panicked at' /tmp/out | head -8"
+                echo "grep -E '^test .* FAILED' /tmp/out | head -8; grep -A1 'panicked at' /tmp/out | grep -vE '^(--|note: )' | head -8 | cut -c1-400"
             done
             ;;
         root)
@@ -160,7 +160,7 @@ stage() {
                 [ -n "$b" ] || continue
                 echo "timeout 1800 /home/ubuntu/mviewer/$b --test-threads=1 >/tmp/out 2>&1 </dev/null"
                 echo "echo \"$t: \$(grep -E '^test result' /tmp/out | tail -1)\""
-                echo "grep -E '^test .* FAILED|panicked at' /tmp/out | head -8"
+                echo "grep -E '^test .* FAILED' /tmp/out | head -8; grep -A1 'panicked at' /tmp/out | grep -vE '^(--|note: )' | head -8 | cut -c1-400"
             done
             ;;
         run) echo "$2" ;;
