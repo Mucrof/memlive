@@ -159,8 +159,8 @@ pub struct Agent {
 }
 
 /// An agent loaded into a running program: what detaching it calls there
-/// (x86-64 only, as the loading).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+/// (x86-64 and aarch64, as the loading).
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 struct Injected {
     pid: u32,
     /// The address of `mviewer_agent_detach` in the program.
@@ -228,47 +228,35 @@ impl Agent {
     /// point, which points the program's global offset tables at it. The rings
     /// are read with [`Agent::start`] as for a launched program; dropping the
     /// reader detaches the agent.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         use mv_proc::inject::Arg;
+        if defines_malloc(pid) {
+            bail!("{OWN_MALLOC}");
+        }
         let c = ProgramLibrary::find(pid, "libc.so").context("finding the program's C library")?;
         let need = |name: &str| c.symbol(name).with_context(|| format!("the program's C library has no {name}"));
-        let (memfd_create, dlopen, dlsym, dlerror) =
-            (need("memfd_create")?, need("dlopen")?, need("dlsym")?, need("dlerror")?);
+        let calls = LoadCalls { dlopen: need("dlopen")?, dlsym: need("dlsym")?, dlerror: need("dlerror")? };
+        let (memfd_create, close) = (need("memfd_create")?, need("close")?);
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
-        let mut call = |func: u64, args: &[Arg]| thread.call(func, args);
-        let flags = libc::MFD_CLOEXEC as u64;
-        let lib_fd = call(memfd_create, &[Arg::Bytes(b"libmv_agent.so\0"), Arg::Int(flags)])? as i32;
-        let rings_fd = call(memfd_create, &[Arg::Bytes(b"mviewer-agent-rings\0"), Arg::Int(flags)])? as i32;
-        if lib_fd < 0 || rings_fd < 0 {
-            bail!("the program could not make memory files");
+        // Not closed on exec: a program the target executes preloads the
+        // agent from them.
+        let lib_fd = thread.call(memfd_create, &[Arg::Bytes(b"libmv_agent.so\0"), Arg::Int(0)])? as i32;
+        let rings_fd = thread.call(memfd_create, &[Arg::Bytes(b"mviewer-agent-rings\0"), Arg::Int(0)])? as i32;
+        let loaded = if lib_fd < 0 || rings_fd < 0 {
+            Err(anyhow::anyhow!("the program could not make memory files"))
+        } else {
+            load(&mut thread, pid, cfg, (lib_fd, rings_fd), &calls)
+        };
+        if loaded.is_err() {
+            // The memory files go with the failed load.
+            for fd in [lib_fd, rings_fd].into_iter().filter(|&fd| fd >= 0) {
+                let _ = thread.call(close, &[Arg::Int(fd as u64)]);
+            }
         }
-        let mut agent = Agent::in_files(cfg, copy_fd(pid, rings_fd)?, copy_fd(pid, lib_fd)?)?;
-        agent.set_target(pid);
-        let path = format!("/proc/self/fd/{lib_fd}\0");
-        let open = (libc::RTLD_NOW | libc::RTLD_LOCAL) as u64;
-        let handle = call(dlopen, &[Arg::Bytes(path.as_bytes()), Arg::Int(open)])?;
-        if handle == 0 {
-            let why = call(dlerror, &[])?;
-            drop(call);
-            bail!("the program could not open the agent: {}", thread.read_string(why, 512));
-        }
-        let entry = call(dlsym, &[Arg::Int(handle), Arg::Bytes(b"mviewer_agent_attach\0")])?;
-        let detach = call(dlsym, &[Arg::Int(handle), Arg::Bytes(b"mviewer_agent_detach\0")])?;
-        if entry == 0 || detach == 0 {
-            bail!("the agent loaded into the program has no entry point");
-        }
-        let slots = call(entry, &[Arg::Int(rings_fd as u64)])? as i64 as i32;
-        drop(thread);
-        match slots {
-            ..0 => bail!("the agent did not start in the program"),
-            0 => bail!("the agent found no calls of the program's allocator to take over"),
-            _ => {}
-        }
-        agent.injected = Some(Injected { pid, detach });
-        Ok(agent)
+        loaded
     }
 
     /// Environment variables for the program: the library in LD_PRELOAD
@@ -364,6 +352,8 @@ impl Agent {
             pid,
             started: Instant::now(),
             warned_absent: false,
+            injected: self.injected.is_some(),
+            warned_exec: false,
             first_ring: 0,
             round: 0,
             unknown: 0,
@@ -388,7 +378,7 @@ impl Agent {
 /// Functions of the C library a thread must not be stopped in, nor be
 /// called from, to call dlopen: the malloc family (its arena locks), the
 /// dynamic loader's entry points (its lock), and fork (which takes both).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const UNSAFE_FUNCTIONS: [&str; 30] = [
     "malloc",
     "free",
@@ -424,13 +414,13 @@ const UNSAFE_FUNCTIONS: [&str; 30] = [
 
 /// A shared library as process `pid` maps it: where it is loaded, and its
 /// dynamic symbols.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct ProgramLibrary {
     bias: u64,
     symbols: std::collections::HashMap<String, (u64, u64)>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl ProgramLibrary {
     /// The library of `pid` whose file name starts with `prefix`, read
     /// through the process's root (in a container, its paths name its own
@@ -469,8 +459,78 @@ impl ProgramLibrary {
     }
 }
 
+/// Why a program whose executable defines malloc (tcmalloc linked in)
+/// cannot have the agent loaded: its own calls reach that malloc directly,
+/// through no slot the agent could take over.
+pub const OWN_MALLOC: &str = "its executable defines malloc, which its own calls reach directly";
+
+/// Whether the executable of process `pid` defines malloc itself (see
+/// [`OWN_MALLOC`]).
+pub fn defines_malloc(pid: u32) -> bool {
+    use object::{Object, ObjectSymbol};
+    let Ok(data) = std::fs::read(format!("/proc/{pid}/exe")) else { return false };
+    let Ok(file) = object::File::parse(&*data) else { return false };
+    file.dynamic_symbols().any(|s| s.is_definition() && s.name() == Ok("malloc"))
+}
+
+/// The program's functions that open the agent.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct LoadCalls {
+    dlopen: u64,
+    dlsym: u64,
+    dlerror: u64,
+}
+
+/// With `thread` stopped in process `pid`, which made the memory files
+/// `fds` (the library's, the rings'): lays the rings out, opens the
+/// library and calls its entry point.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn load(
+    thread: &mut mv_proc::inject::Thread,
+    pid: u32,
+    cfg: &AgentConfig,
+    (lib_fd, rings_fd): (i32, i32),
+    calls: &LoadCalls,
+) -> Result<Agent> {
+    use mv_proc::inject::Arg;
+    let mut agent = Agent::in_files(cfg, copy_fd(pid, rings_fd)?, copy_fd(pid, lib_fd)?)?;
+    agent.set_target(pid);
+    let path = format!("/proc/self/fd/{lib_fd}\0");
+    let open = (libc::RTLD_NOW | libc::RTLD_LOCAL) as u64;
+    let handle = thread.call(calls.dlopen, &[Arg::Bytes(path.as_bytes()), Arg::Int(open)])?;
+    if handle == 0 {
+        let why = thread.call(calls.dlerror, &[])?;
+        bail!("the program could not open the agent: {}", thread.read_string(why, 512));
+    }
+    let entry = thread.call(calls.dlsym, &[Arg::Int(handle), Arg::Bytes(b"mviewer_agent_attach\0")])?;
+    let detach = thread.call(calls.dlsym, &[Arg::Int(handle), Arg::Bytes(b"mviewer_agent_detach\0")])?;
+    if entry == 0 || detach == 0 {
+        bail!("the agent loaded into the program has no entry point");
+    }
+    let slots = thread.call(entry, &[Arg::Int(rings_fd as u64), Arg::Int(lib_fd as u64)])? as i64 as i32;
+    match slots {
+        ..0 => bail!("the agent did not start in the program"),
+        0 => bail!("the agent found no calls of the program's allocator to take over"),
+        _ => {}
+    }
+    agent.injected = Some(Injected { pid, detach });
+    Ok(agent)
+}
+
+/// Whether `addr` lies in a mapping of the agent's library in process
+/// `pid`: the program image it was loaded into is still there.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn agent_mapped_at(pid: u32, addr: u64) -> bool {
+    let Ok(maps) = crate::read_text(format!("/proc/{pid}/maps")) else { return false };
+    maps.lines().any(|l| {
+        let Some((s, e)) = l.split_whitespace().next().and_then(|r| r.split_once('-')) else { return false };
+        let (Ok(s), Ok(e)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else { return false };
+        (s..e).contains(&addr) && l.contains("libmv_agent")
+    })
+}
+
 /// The dynamic loader's code in process `pid`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn loader_code(pid: u32) -> Option<(u64, u64)> {
     let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
     maps.lines().find_map(|l| {
@@ -488,7 +548,7 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
 /// A thread of `pid` stopped at a safe point (see `mv_proc::inject`): each
 /// thread in turn, the main one first, then all again a few milliseconds
 /// later, for at most a second.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
@@ -511,7 +571,7 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
 }
 
 /// A copy of descriptor `fd` of process `pid` (pidfd_getfd, as root).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
     // SAFETY: plain system calls; results checked, descriptors owned.
     unsafe {
@@ -532,7 +592,7 @@ fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
 /// Detaches an agent loaded into a running program: its old slots back
 /// (`mviewer_agent_detach`, called by a thread at a safe point), then the
 /// rings' pages freed, of which the program keeps only an empty mapping.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, rings: &OwnedFd, avoid: &[(u64, u64)]) -> Result<()> {
     let mut t = safe_thread(i.pid, avoid)?;
     t.call(i.detach, &[])?;
@@ -551,10 +611,10 @@ pub struct AgentReader {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     rings: OwnedFd,
     _library: OwnedFd,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
@@ -573,10 +633,17 @@ impl Drop for AgentReader {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        #[cfg(target_arch = "x86_64")]
-        // A program that has ended (a zombie included) has nothing to detach.
+        // Every agent of these rings stops recording: one loaded into the
+        // program, and one preloaded into a program it executed, whose
+        // slots cannot be written back.
+        self.shared.header().detached.store(1, Ordering::Release);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        // A program that has ended (a zombie included) has nothing to
+        // detach, nor one that executed another since: the agent loaded is
+        // gone with its image.
         if let Some(i) = self.injected.take()
             && process_state(i.pid).is_some_and(|(_, alive)| alive)
+            && agent_mapped_at(i.pid, i.detach)
         {
             let avoid: Vec<(u64, u64)> = ProgramLibrary::find(i.pid, "libc.so")
                 .map(|c| UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect())
@@ -675,6 +742,10 @@ struct Reader {
     pid: u32,
     started: Instant,
     warned_absent: bool,
+    /// The agent was loaded into the running program, and whether the program
+    /// was found to have executed another without it.
+    injected: bool,
+    warned_exec: bool,
     /// The ring read first in the current round.
     first_ring: u32,
     /// Records read in the current round, against `MAX_BATCH`.
@@ -1181,6 +1252,7 @@ impl Reader {
     /// back. A followed child that ended, with its rings read, is no longer
     /// followed: its stream ends once its other collectors stop.
     fn reap(&mut self) {
+        self.check_exec();
         let mut dead: HashSet<u32> = HashSet::new();
         for i in 0..self.used() {
             let r = self.shared.ring(i);
@@ -1206,6 +1278,30 @@ impl Reader {
                 let _ = p.tx.send(Message::Events(rest));
             }
             self.unfollow(pid);
+        }
+    }
+
+    /// Loaded into the running program, the agent leaves with the program's
+    /// image: a program the target executes gets it through the agent's
+    /// exec wrappers, which preload it, but not through the `execl` forms,
+    /// with an environment that drops it, or when it is setuid. Then the
+    /// rings are no longer mapped there, which the reader says once.
+    fn check_exec(&mut self) {
+        if !self.injected || self.warned_exec || !process_state(self.pid).is_some_and(|(_, alive)| alive) {
+            return;
+        }
+        let Ok(maps) = crate::read_text(format!("/proc/{}/maps", self.pid)) else { return };
+        if maps.contains("mviewer-agent-rings") {
+            return;
+        }
+        self.warned_exec = true;
+        let program = std::fs::read_link(format!("/proc/{}/exe", self.pid))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "another program".into());
+        if let Some(p) = self.procs.get(&self.pid) {
+            let _ = p.tx.send(Message::Warning(format!(
+                "the program executed {program} without the agent loaded into it: its allocations are no longer traced"
+            )));
         }
     }
 

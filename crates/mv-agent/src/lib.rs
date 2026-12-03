@@ -45,7 +45,6 @@ use mv_ebpf_common::agent::{
 use mv_ebpf_common::{WINDOW_WORDS, func, kind};
 
 mod cxx;
-#[cfg(target_arch = "x86_64")]
 mod got;
 mod next;
 
@@ -161,7 +160,8 @@ fn now() -> u64 {
 #[inline(always)]
 fn active() -> bool {
     match STATE.load(Ordering::Acquire) {
-        ACTIVE => true,
+        // Once mviewer has left, calls pass on unrecorded.
+        ACTIVE => header().detached.load(Ordering::Relaxed) == 0,
         UNINIT => start(),
         _ => false,
     }
@@ -1665,12 +1665,13 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
 
 /// mviewer, as root, loaded the agent into the running program and calls
 /// this from one of its threads: the agent is set up from the memory file
-/// `fd` the program made, which mviewer has initialized, and the program's
-/// global offset tables are pointed at it. Returns how many slots were
-/// written, or -1 if the agent could not start (or had already).
-#[cfg(target_arch = "x86_64")]
+/// of its rings, `fd`, which the program made and mviewer initialized, and
+/// the program's global offset tables are pointed at it; `lib_fd` is the
+/// program's descriptor of the agent's library, which a program it
+/// executes preloads. Returns how many slots were written, or -1 if the
+/// agent could not start (or had already).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int) -> c_int {
+pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int {
     // Loaded with dlopen, the agent found no descriptor in the
     // environment and stayed off.
     if STATE.compare_exchange(OFF, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
@@ -1679,18 +1680,18 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int) -> c_int {
         return -1;
     }
     next::look_up_in_program();
+    cxx::look_up_in_program();
     let ok = setup_fd(fd);
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {
         return -1;
     }
-    got::attach() as c_int
+    got::attach(fd, lib_fd) as c_int
 }
 
 /// mviewer detaches: the program's slots get their old values back, and no
 /// call reaches the agent any more; it stays loaded, since a thread may
 /// still be inside it. Returns how many slots were restored.
-#[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mviewer_agent_detach() -> c_int {
     let n = got::detach();

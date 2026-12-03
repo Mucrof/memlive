@@ -370,8 +370,9 @@ pub mod agent {
     /// Version 2 adds the calls that change the address space; version 3
     /// the process of each ring and record, for children followed from
     /// their fork; version 5 the window of the stack after the frames of
-    /// an allocation or a free ([`FLAG_WINDOW`]).
-    pub const VERSION: u32 = 5;
+    /// an allocation or a free ([`FLAG_WINDOW`]); version 6 the header's
+    /// `detached` word.
+    pub const VERSION: u32 = 6;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -443,6 +444,11 @@ pub mod agent {
         pub max_frames: u32,
         /// Calls between two measurements of the agent's own cost.
         pub sample_every: u32,
+        /// Set by mviewer when it leaves: every agent reads it before recording
+        /// a call and, once it is set, passes calls on without recording them.
+        /// An agent loaded into a running program has its slots written back
+        /// too, but one preloaded into a program that program executed cannot.
+        pub detached: AtomicU32,
 
         // Written by the agent.
         /// How many program images have started the agent, in every

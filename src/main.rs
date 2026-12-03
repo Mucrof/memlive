@@ -881,9 +881,9 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// used, and the allocator of a static executable is probed in the file.
 /// Loads the preload agent into running process `pid` when attaching as
 /// root, unless uprobes were asked for, or allocations are not traced, or the
-/// program cannot take it: a statically linked one, or one on another malloc
-/// library, stays with uprobes. Says why when the agent was asked for, or when
-/// loading it failed.
+/// program cannot take it: a statically linked one, or one whose executable
+/// defines malloc, stays with uprobes. Says why when the agent was asked for,
+/// or when loading it failed.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
     // SAFETY: geteuid has no preconditions.
@@ -900,18 +900,20 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
             "the agent could not be loaded into the program ({why}): its allocations are traced with uprobes"
         )));
     };
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         if poll.alloc_via == AllocVia::Agent {
-            warn("only on x86-64 so far".into());
+            warn("only on x86-64 and aarch64".into());
         }
         return None;
     }
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
     let files: Vec<&str> = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).collect();
+    // Without a dynamic loader nothing can be opened in it; with a malloc
+    // of its own, its own calls pass through no slot the agent could take.
     let blocker = if !files.iter().any(|f| f.rsplit('/').next().is_some_and(|n| n.starts_with("libc.so"))) {
         Some("it is statically linked")
-    } else if files.iter().any(|f| mv_trace::is_malloc_library(f)) {
-        Some("it uses another malloc library")
+    } else if mv_trace::agent::defines_malloc(pid) {
+        Some(mv_trace::agent::OWN_MALLOC)
     } else {
         None
     };
@@ -931,7 +933,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
                 .is_some_and(|t| !t.is_empty())
     });
     let cfg = mv_trace::agent::AgentConfig { windows, ..Default::default() };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => return Some(agent),
         Err(e) => warn(format!("{e:#}")),

@@ -1,58 +1,110 @@
 //! The agent loaded into a running program by mviewer, as root, rather
 //! than preloaded: the program's calls reach it through its global offset
-//! tables (GOT), whose slots for the malloc family are pointed at the agent's
-//! functions.
+//! tables (GOT), whose slots for the functions the agent stands in for are
+//! pointed at the agent's own.
 //!
-//! Every loaded object but the agent and the dynamic loader is looked at:
-//! its relocations of the types that fill GOT slots (`R_X86_64_JUMP_SLOT`,
-//! `R_X86_64_GLOB_DAT`) that name one of those functions, or `dlopen`, whose
-//! wrapper does the same for the objects opened later. The C library's own
-//! calls to malloc go through its slots too, as they reach a preloaded
-//! malloc. A slot in the object's RELRO segment, read-only once relocated,
-//! is written with its page made writable for the moment. The old values are
-//! kept, and written back when mviewer detaches; the agent stays loaded,
-//! since a thread may still be inside it. x86-64 only, as the rest of the
-//! injection.
+//! Those functions are the malloc family, the C++ operators new and delete
+//! (through the trampolines of `cxx`), `dlopen`, and the exec family, whose
+//! wrappers start the program executed with the agent preloaded. Every
+//! loaded object but the agent and the dynamic loader is looked at: its
+//! relocations of the types that fill GOT slots that name one of them. The
+//! C library's own calls to malloc go through its slots too, as they reach
+//! a preloaded malloc. Objects loaded later, however (the C library opens
+//! some itself: NSS, iconv), bind to the agent too: the entries of those
+//! functions in the symbol table of the object that defines them are
+//! pointed at it. A slot in a RELRO segment, read-only once relocated, and
+//! a symbol in a read-only segment, are written with their page made
+//! writable for the moment.
+//!
+//! Detaching writes the symbols' old values back, then gives every slot
+//! that points at the agent, whoever wrote it, the program's definition;
+//! the agent stays loaded, since a thread may still be inside it.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-/// Most slots kept.
-const MAX: usize = 4096;
+/// The functions taken over besides the C++ operators, by name.
+const NAMES: [&CStr; 14] = [
+    c"malloc",
+    c"free",
+    c"calloc",
+    c"realloc",
+    c"memalign",
+    c"aligned_alloc",
+    c"posix_memalign",
+    c"valloc",
+    c"pvalloc",
+    c"dlopen",
+    c"execve",
+    c"execv",
+    c"execvp",
+    c"execvpe",
+];
+const DLOPEN: usize = 9;
+const EXECVE: usize = 10;
+const EXECVPE: usize = 13;
 
-static SLOT_AT: [AtomicUsize; MAX] = [const { AtomicUsize::new(0) }; MAX];
-static SLOT_OLD: [AtomicUsize; MAX] = [const { AtomicUsize::new(0) }; MAX];
-/// Whether the slot lies in a RELRO segment, read-only but while written.
-static SLOT_RELRO: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
-static COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Taken while slots are written or restored: the dlopen wrapper may run
-/// in several threads at once.
-static LOCK: AtomicU32 = AtomicU32::new(0);
-/// Whether the slots point at the agent: the dlopen wrapper patches what it
-/// opens only then.
-static ATTACHED: AtomicU32 = AtomicU32::new(0);
-/// The program's dlopen.
-static REAL_DLOPEN: AtomicUsize = AtomicUsize::new(0);
+/// The program's definition of each of [`NAMES`], from its own lookup
+/// when the agent was attached (0: it has none).
+static REAL: [AtomicUsize; 14] = [const { AtomicUsize::new(0) }; 14];
 
-/// The agent's function for a slot of `name`.
-fn hook(name: &[u8]) -> Option<usize> {
+/// The agent's function for each of [`NAMES`].
+fn ours(i: usize) -> usize {
     use crate as a;
-    Some(match name {
-        b"malloc" => a::malloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
-        b"free" => a::free as unsafe extern "C" fn(*mut c_void) as usize,
-        b"calloc" => a::calloc as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
-        b"realloc" => a::realloc as unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void as usize,
-        b"memalign" => a::memalign as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
-        b"aligned_alloc" => a::aligned_alloc as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
-        b"posix_memalign" => {
-            a::posix_memalign as unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> c_int as usize
-        }
-        b"valloc" => a::valloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
-        b"pvalloc" => a::pvalloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
-        b"dlopen" => dlopen_hook as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void as usize,
-        _ => return None,
-    })
+    match i {
+        0 => a::malloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
+        1 => a::free as unsafe extern "C" fn(*mut c_void) as usize,
+        2 => a::calloc as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
+        3 => a::realloc as unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void as usize,
+        4 => a::memalign as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
+        5 => a::aligned_alloc as unsafe extern "C" fn(usize, usize) -> *mut c_void as usize,
+        6 => a::posix_memalign as unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> c_int as usize,
+        7 => a::valloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
+        8 => a::pvalloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
+        DLOPEN => dlopen_hook as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void as usize,
+        EXECVE => execve_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
+        11 => execv_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
+        12 => execvp_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
+        _ => execvpe_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
+    }
 }
+
+/// For a function the agent takes over: its own function, and the
+/// program's definition (0 if it has none: nothing of it is taken).
+fn hook(name: &[u8]) -> Option<(usize, usize)> {
+    if let Some(i) = NAMES.iter().position(|n| n.to_bytes() == name) {
+        return Some((ours(i), REAL[i].load(Ordering::Relaxed)));
+    }
+    crate::cxx::trampoline(name)
+}
+
+/// Every name taken over, the operators included.
+fn each_name(mut f: impl FnMut(&[u8])) {
+    for n in NAMES {
+        f(n.to_bytes());
+    }
+    for n in crate::cxx::NAMES {
+        f(n.to_bytes());
+    }
+}
+
+/// Taken while slots or symbols are written: the dlopen wrapper may run in
+/// several threads at once.
+static LOCK: AtomicU32 = AtomicU32::new(0);
+/// Whether the agent is attached: the wrappers take over only then.
+static ATTACHED: AtomicU32 = AtomicU32::new(0);
+/// The memory files the program made for the agent: its rings and its
+/// library, open while attached (an exec needs them), closed on detaching.
+static RINGS_FD: AtomicI32 = AtomicI32::new(-1);
+static LIB_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Symbols whose value the agent wrote: where, the old value, and the
+/// protection of their page.
+const MAX_SYMS: usize = 64;
+static SYM_AT: [AtomicUsize; MAX_SYMS] = [const { AtomicUsize::new(0) }; MAX_SYMS];
+static SYM_OLD: [AtomicUsize; MAX_SYMS] = [const { AtomicUsize::new(0) }; MAX_SYMS];
+static SYM_PROT: [AtomicI32; MAX_SYMS] = [const { AtomicI32::new(0) }; MAX_SYMS];
+static SYMS: AtomicUsize = AtomicUsize::new(0);
 
 fn lock() {
     while LOCK.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -64,38 +116,50 @@ fn unlock() {
     LOCK.store(0, Ordering::Release);
 }
 
-/// Points the program's slots at the agent; the number of slots written.
-pub unsafe fn attach() -> usize {
-    REAL_DLOPEN.store(libc::dlsym(libc::RTLD_DEFAULT, c"dlopen".as_ptr()) as usize, Ordering::Relaxed);
+/// Points the program's slots and symbols at the agent; the number of
+/// slots written. `rings_fd` and `lib_fd` are the program's descriptors of
+/// the agent's memory files.
+pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
+    for (i, name) in NAMES.iter().enumerate() {
+        REAL[i].store(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize, Ordering::Relaxed);
+    }
+    RINGS_FD.store(rings_fd, Ordering::Relaxed);
+    LIB_FD.store(lib_fd, Ordering::Relaxed);
     ATTACHED.store(1, Ordering::Release);
-    patch()
+    let n = patch();
+    lock();
+    each_name(|name| bind(name));
+    unlock();
+    n
 }
 
-/// Writes the old values back; the number of slots restored. Only slots of
-/// objects still loaded: a library closed since took its own away.
+/// Writes the old values back: the symbols, then every slot that points at
+/// the agent; closes the memory files. The number of slots restored.
 pub unsafe fn detach() -> usize {
     lock();
     ATTACHED.store(0, Ordering::Release);
-    let n = COUNT.load(Ordering::Relaxed);
-    let mut restored = 0;
-    for i in 0..n {
-        let at = SLOT_AT[i].load(Ordering::Relaxed);
-        if at != 0 && loaded(at) {
-            write(at as *mut usize, SLOT_OLD[i].load(Ordering::Relaxed), SLOT_RELRO[i].load(Ordering::Relaxed) != 0);
-            restored += 1;
+    for k in 0..SYMS.load(Ordering::Relaxed) {
+        let at = SYM_AT[k].load(Ordering::Relaxed);
+        write(at as *mut usize, SYM_OLD[k].load(Ordering::Relaxed), Some(SYM_PROT[k].load(Ordering::Relaxed)));
+    }
+    SYMS.store(0, Ordering::Relaxed);
+    let mut restored = 0usize;
+    libc::dl_iterate_phdr(Some(restore_object), &mut restored as *mut usize as *mut c_void);
+    for fd in [&RINGS_FD, &LIB_FD] {
+        let f = fd.swap(-1, Ordering::Relaxed);
+        if f >= 0 {
+            libc::close(f);
         }
     }
-    COUNT.store(0, Ordering::Relaxed);
     unlock();
     restored
 }
 
-/// Points the slots of every loaded object not seen yet at the agent.
+/// Points the slots of every loaded object at the agent.
 unsafe fn patch() -> usize {
     lock();
-    let before = COUNT.load(Ordering::Relaxed);
-    libc::dl_iterate_phdr(Some(patch_object), core::ptr::null_mut());
-    let n = COUNT.load(Ordering::Relaxed) - before;
+    let mut n = 0usize;
+    libc::dl_iterate_phdr(Some(patch_object), &mut n as *mut usize as *mut c_void);
     unlock();
     n
 }
@@ -103,13 +167,160 @@ unsafe fn patch() -> usize {
 unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_void {
     // SAFETY: the program's own dlopen.
     let real: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void =
-        core::mem::transmute(REAL_DLOPEN.load(Ordering::Relaxed));
+        core::mem::transmute(REAL[DLOPEN].load(Ordering::Relaxed));
     let h = real(name, flags);
+    // Its slots bind to the agent through the symbols already; this also
+    // takes those it bound to another definition of the same name.
     if !h.is_null() && ATTACHED.load(Ordering::Acquire) != 0 {
         patch();
     }
     h
 }
+
+// ----- exec ---------------------------------------------------------------------
+
+type Argv = *const *const c_char;
+
+unsafe extern "C" {
+    static environ: Argv;
+}
+
+/// Most entries of an environment passed on with the agent's variables; a
+/// larger one is passed on as it is (the program executed then runs
+/// without the agent, and mviewer says so).
+const MAX_ENV: usize = 1024;
+/// Room for the two variables, the program's own LD_PRELOAD included.
+const MAX_TEXT: usize = 2048;
+
+/// `envp` with `LD_PRELOAD` naming the agent's library first and
+/// `MVIEWER_AGENT_FD` its rings, built in `out` and `text`, on the caller's
+/// stack: an exec may come from a child of vfork, which must not allocate.
+unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 3], text: &mut [u8; MAX_TEXT]) -> Argv {
+    let (rings, lib) = (RINGS_FD.load(Ordering::Relaxed), LIB_FD.load(Ordering::Relaxed));
+    if envp.is_null() || rings < 0 || lib < 0 {
+        return envp;
+    }
+    let mut n = 0;
+    let mut theirs: &[u8] = b"";
+    let mut i = 0;
+    loop {
+        let e = *envp.add(i);
+        if e.is_null() {
+            break;
+        }
+        i += 1;
+        let entry = CStr::from_ptr(e).to_bytes();
+        if let Some(v) = entry.strip_prefix(b"LD_PRELOAD=") {
+            theirs = v;
+            continue;
+        }
+        if entry.starts_with(b"MVIEWER_AGENT_FD=") {
+            continue;
+        }
+        if n == MAX_ENV {
+            return envp;
+        }
+        out[n] = e;
+        n += 1;
+    }
+    let (fd, end) = {
+        let mut w = Writer { buf: text, at: 0 };
+        w.bytes(b"LD_PRELOAD=/proc/self/fd/");
+        w.number(lib as u64);
+        if !theirs.is_empty() {
+            w.bytes(b":");
+            w.bytes(theirs);
+        }
+        w.bytes(b"\0");
+        let fd = w.at;
+        w.bytes(b"MVIEWER_AGENT_FD=");
+        w.number(rings as u64);
+        w.bytes(b"\0");
+        (fd, w.at)
+    };
+    if end > MAX_TEXT {
+        return envp;
+    }
+    out[n] = text.as_ptr().cast();
+    out[n + 1] = text.as_ptr().add(fd).cast();
+    out[n + 2] = core::ptr::null();
+    out.as_ptr()
+}
+
+/// Bytes written into a buffer, past whose end nothing is written (`at`
+/// then tells that it was too small).
+struct Writer<'a> {
+    buf: &'a mut [u8; MAX_TEXT],
+    at: usize,
+}
+
+impl Writer<'_> {
+    fn bytes(&mut self, b: &[u8]) {
+        for &c in b {
+            if self.at < MAX_TEXT {
+                self.buf[self.at] = c;
+            }
+            self.at += 1;
+        }
+    }
+
+    fn number(&mut self, mut v: u64) {
+        let mut digits = [0u8; 20];
+        let mut n = 0;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        for k in (0..n).rev() {
+            self.bytes(&[digits[k]]);
+        }
+    }
+}
+
+/// Whether an exec should carry the agent: attached, and mviewer there.
+fn carrying() -> bool {
+    ATTACHED.load(Ordering::Acquire) != 0 && crate::header().detached.load(Ordering::Relaxed) == 0
+}
+
+unsafe extern "C" fn execve_hook(path: *const c_char, argv: Argv, envp: Argv) -> c_int {
+    // SAFETY: the program's own execve.
+    let real: unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int =
+        core::mem::transmute(REAL[EXECVE].load(Ordering::Relaxed));
+    if !carrying() {
+        return real(path, argv, envp);
+    }
+    let mut out = [core::ptr::null(); MAX_ENV + 3];
+    let mut text = [0u8; MAX_TEXT];
+    let env = with_agent(envp, &mut out, &mut text);
+    real(path, argv, env)
+}
+
+unsafe extern "C" fn execv_hook(path: *const c_char, argv: Argv) -> c_int {
+    execve_hook(path, argv, environ)
+}
+
+unsafe extern "C" fn execvpe_hook(file: *const c_char, argv: Argv, envp: Argv) -> c_int {
+    // SAFETY: the program's own execvpe.
+    let real: unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int =
+        core::mem::transmute(REAL[EXECVPE].load(Ordering::Relaxed));
+    if !carrying() {
+        return real(file, argv, envp);
+    }
+    let mut out = [core::ptr::null(); MAX_ENV + 3];
+    let mut text = [0u8; MAX_TEXT];
+    let env = with_agent(envp, &mut out, &mut text);
+    real(file, argv, env)
+}
+
+unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {
+    execvpe_hook(file, argv, environ)
+}
+
+// ----- the tables -----------------------------------------------------------------
 
 /// The agent's own base address, whose object is left alone.
 fn own_base() -> usize {
@@ -124,11 +335,26 @@ fn own_base() -> usize {
     info.dli_fbase as usize
 }
 
-unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, _: *mut c_void) -> c_int {
-    let info = &*info;
+/// What an object's dynamic section says, as the dynamic loader left it
+/// (its addresses made absolute).
+struct Dynamic {
+    base: usize,
+    symtab: usize,
+    strtab: usize,
+    gnu_hash: usize,
+    jmprel: usize,
+    jmpsz: usize,
+    rela: usize,
+    relasz: usize,
+    relro: (usize, usize),
+}
+
+/// The dynamic section of the object `info` describes, unless it is the
+/// agent or the dynamic loader, or has none.
+unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let base = info.dlpi_addr as usize;
     if base == own_base() || is_loader(info.dlpi_name) {
-        return 0;
+        return None;
     }
     let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
     let mut dynamic = None;
@@ -140,54 +366,180 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, _: *m
             _ => {}
         }
     }
-    let Some(dynamic) = dynamic else { return 0 };
-    let (mut symtab, mut strtab, mut jmprel, mut jmpsz, mut rela, mut relasz) = (0, 0, 0, 0, 0, 0);
-    let mut d = dynamic as *const Dyn;
-    while (*d).d_tag != DT_NULL {
-        // The dynamic loader has made these addresses absolute.
-        let v = (*d).d_un as usize;
-        match (*d).d_tag {
-            DT_SYMTAB => symtab = v,
-            DT_STRTAB => strtab = v,
-            DT_JMPREL => jmprel = v,
-            DT_PLTRELSZ => jmpsz = v,
-            DT_RELA => rela = v,
-            DT_RELASZ => relasz = v,
+    let mut d = Dynamic { base, symtab: 0, strtab: 0, gnu_hash: 0, jmprel: 0, jmpsz: 0, rela: 0, relasz: 0, relro };
+    let mut e = dynamic? as *const Dyn;
+    while (*e).d_tag != DT_NULL {
+        let v = (*e).d_un as usize;
+        match (*e).d_tag {
+            DT_SYMTAB => d.symtab = v,
+            DT_STRTAB => d.strtab = v,
+            DT_GNU_HASH => d.gnu_hash = v,
+            DT_JMPREL => d.jmprel = v,
+            DT_PLTRELSZ => d.jmpsz = v,
+            DT_RELA => d.rela = v,
+            DT_RELASZ => d.relasz = v,
             _ => {}
         }
-        d = d.add(1);
+        e = e.add(1);
     }
-    if symtab == 0 || strtab == 0 {
-        return 0;
-    }
-    for (table, bytes) in [(jmprel, jmpsz), (rela, relasz)] {
+    (d.symtab != 0 && d.strtab != 0).then_some(d)
+}
+
+/// Calls `f` with the slot and the symbol name of each relocation of `d`
+/// that fills a GOT slot.
+unsafe fn each_slot(d: &Dynamic, mut f: impl FnMut(*mut usize, &[u8])) {
+    for (table, bytes) in [(d.jmprel, d.jmpsz), (d.rela, d.relasz)] {
         if table == 0 {
             continue;
         }
         let relocs = core::slice::from_raw_parts(table as *const Rela, bytes / size_of::<Rela>());
         for r in relocs {
             let kind = (r.r_info & 0xffff_ffff) as u32;
-            if kind != R_X86_64_JUMP_SLOT && kind != R_X86_64_GLOB_DAT {
+            if kind != GLOB_DAT && kind != JUMP_SLOT {
                 continue;
             }
-            let sym = &*(symtab as *const libc::Elf64_Sym).add((r.r_info >> 32) as usize);
-            let name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char).to_bytes();
-            let Some(target) = hook(name) else { continue };
-            let at = base + r.r_offset as usize;
-            let old = *(at as *const usize);
-            let n = COUNT.load(Ordering::Relaxed);
-            if old == target || old == 0 || n >= MAX {
-                continue;
-            }
-            let in_relro = (relro.0..relro.1).contains(&at);
-            SLOT_AT[n].store(at, Ordering::Relaxed);
-            SLOT_OLD[n].store(old, Ordering::Relaxed);
-            SLOT_RELRO[n].store(in_relro as u32, Ordering::Relaxed);
-            COUNT.store(n + 1, Ordering::Relaxed);
-            write(at as *mut usize, target, in_relro);
+            let sym = &*(d.symtab as *const libc::Elf64_Sym).add((r.r_info >> 32) as usize);
+            let name = CStr::from_ptr((d.strtab + sym.st_name as usize) as *const c_char).to_bytes();
+            f((d.base + r.r_offset as usize) as *mut usize, name);
         }
     }
+}
+
+unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+    let Some(d) = dynamic(&*info) else { return 0 };
+    let count = &mut *(data as *mut usize);
+    each_slot(&d, |at, name| {
+        let Some((target, real)) = hook(name) else { return };
+        let old = *at;
+        if real == 0 || old == target || old == 0 {
+            return;
+        }
+        let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
+        write(at, target, in_relro.then_some(libc::PROT_READ));
+        *count += 1;
+    });
     0
+}
+
+unsafe extern "C" fn restore_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+    let Some(d) = dynamic(&*info) else { return 0 };
+    let count = &mut *(data as *mut usize);
+    each_slot(&d, |at, name| {
+        let Some((ours, real)) = hook(name) else { return };
+        if real != 0 && *at == ours {
+            let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
+            write(at, real, in_relro.then_some(libc::PROT_READ));
+            *count += 1;
+        }
+    });
+    0
+}
+
+/// What [`bind_object`] looks for: a name, the agent's function, and the
+/// program's definition.
+struct Wanted<'a> {
+    name: &'a [u8],
+    ours: usize,
+    real: usize,
+}
+
+/// Points the entries of `name` in the symbol table of the object that
+/// holds the program's definition at the agent's function, so that the
+/// objects bound later bind to it.
+unsafe fn bind(name: &[u8]) {
+    let Some((ours, real)) = hook(name) else { return };
+    if real == 0 {
+        return;
+    }
+    let mut want = Wanted { name, ours, real };
+    libc::dl_iterate_phdr(Some(bind_object), &mut want as *mut Wanted as *mut c_void);
+}
+
+unsafe extern "C" fn bind_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+    let info = &*info;
+    let want = &*(data as *const Wanted);
+    let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
+    let base = info.dlpi_addr as usize;
+    let segment = |at: usize| {
+        phdrs.iter().find(|p| {
+            p.p_type == libc::PT_LOAD
+                && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&at)
+        })
+    };
+    // Not the object whose loaded segments hold the definition: the next.
+    if segment(want.real).is_none() {
+        return 0;
+    }
+    let Some(d) = dynamic(info) else { return 1 };
+    if d.gnu_hash == 0 {
+        return 1;
+    }
+    each_symbol(&d, want.name, |sym| {
+        let value = &raw mut (*sym).st_value;
+        // Several versions of a name may be defined: only those that are
+        // the program's definition.
+        if (base as u64).wrapping_add(*value) != want.real as u64 {
+            return;
+        }
+        let Some(p) = segment(value as usize) else { return };
+        let k = SYMS.load(Ordering::Relaxed);
+        if k == MAX_SYMS {
+            return;
+        }
+        let prot = prot_of(p.p_flags);
+        SYM_AT[k].store(value as usize, Ordering::Relaxed);
+        SYM_OLD[k].store(*value as usize, Ordering::Relaxed);
+        SYM_PROT[k].store(prot, Ordering::Relaxed);
+        SYMS.store(k + 1, Ordering::Relaxed);
+        write(value.cast(), (want.ours as u64).wrapping_sub(base as u64) as usize, Some(prot));
+    });
+    1
+}
+
+/// Calls `f` with each entry of the symbol table of `d` named `name`,
+/// found through its GNU hash table.
+unsafe fn each_symbol(d: &Dynamic, name: &[u8], mut f: impl FnMut(*mut libc::Elf64_Sym)) {
+    let table = d.gnu_hash as *const u32;
+    let (nbuckets, symoffset, bloom_words) = (*table, *table.add(1), *table.add(2));
+    if nbuckets == 0 {
+        return;
+    }
+    let buckets = (d.gnu_hash + 16 + bloom_words as usize * 8) as *const u32;
+    let chains = buckets.add(nbuckets as usize);
+    let hash = name.iter().fold(5381u32, |h, &c| h.wrapping_mul(33).wrapping_add(c as u32));
+    let mut i = *buckets.add((hash % nbuckets) as usize);
+    if i < symoffset {
+        return;
+    }
+    loop {
+        let chain = *chains.add((i - symoffset) as usize);
+        if chain | 1 == hash | 1 {
+            let sym = (d.symtab as *mut libc::Elf64_Sym).add(i as usize);
+            if CStr::from_ptr((d.strtab + (*sym).st_name as usize) as *const c_char).to_bytes() == name {
+                f(sym);
+            }
+        }
+        if chain & 1 != 0 {
+            return;
+        }
+        i += 1;
+    }
+}
+
+/// The protection of a loaded segment with program header flags `flags`.
+fn prot_of(flags: u32) -> c_int {
+    // ELF's PF_X, PF_W and PF_R.
+    let mut prot = 0;
+    if flags & 4 != 0 {
+        prot |= libc::PROT_READ;
+    }
+    if flags & 2 != 0 {
+        prot |= libc::PROT_WRITE;
+    }
+    if flags & 1 != 0 {
+        prot |= libc::PROT_EXEC;
+    }
+    prot
 }
 
 /// An entry of an object's dynamic section, and a relocation with addend.
@@ -204,8 +556,15 @@ struct Rela {
     r_addend: i64,
 }
 
-const R_X86_64_GLOB_DAT: u32 = 6;
-const R_X86_64_JUMP_SLOT: u32 = 7;
+// The relocations that fill GOT slots.
+#[cfg(target_arch = "x86_64")]
+const GLOB_DAT: u32 = 6;
+#[cfg(target_arch = "x86_64")]
+const JUMP_SLOT: u32 = 7;
+#[cfg(target_arch = "aarch64")]
+const GLOB_DAT: u32 = 1025;
+#[cfg(target_arch = "aarch64")]
+const JUMP_SLOT: u32 = 1026;
 // ELF's dynamic tags (the libc crate's DT_ names are directory entries').
 const DT_NULL: i64 = 0;
 const DT_PLTRELSZ: i64 = 2;
@@ -214,6 +573,7 @@ const DT_SYMTAB: i64 = 6;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_JMPREL: i64 = 23;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 /// Whether `name` is the dynamic loader's, whose allocations the agent must
 /// not see (it makes thread-local storage blocks, the agent's included).
@@ -226,33 +586,17 @@ unsafe fn is_loader(name: *const c_char) -> bool {
     file.starts_with(b"ld-linux") || file.starts_with(b"ld.so")
 }
 
-/// Writes a slot, an aligned word that threads may be calling through, its
-/// page made writable for the moment if it is read-only.
-unsafe fn write(at: *mut usize, value: usize, read_only: bool) {
+/// Writes a word that threads may be reading or calling through, its page
+/// made writable for the moment when it has protection `prot` (`None`:
+/// writable already).
+unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) {
     let page = 4096usize;
     let start = (at as usize) & !(page - 1);
-    if read_only {
-        libc::mprotect(start as *mut c_void, page, libc::PROT_READ | libc::PROT_WRITE);
+    if let Some(p) = prot {
+        libc::mprotect(start as *mut c_void, page, p | libc::PROT_WRITE);
     }
     core::ptr::write_volatile(at, value);
-    if read_only {
-        libc::mprotect(start as *mut c_void, page, libc::PROT_READ);
+    if let Some(p) = prot {
+        libc::mprotect(start as *mut c_void, page, p);
     }
-}
-
-/// Whether `at` lies in a segment of an object loaded now.
-unsafe fn loaded(at: usize) -> bool {
-    unsafe extern "C" fn find(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-        let info = &*info;
-        let at = *(data as *const usize);
-        let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
-        let base = info.dlpi_addr as usize;
-        let hit = phdrs.iter().any(|p| {
-            p.p_type == libc::PT_LOAD
-                && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&at)
-        });
-        hit as c_int
-    }
-    let mut at = at;
-    libc::dl_iterate_phdr(Some(find), &mut at as *mut usize as *mut c_void) != 0
 }

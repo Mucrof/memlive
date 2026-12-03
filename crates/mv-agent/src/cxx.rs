@@ -26,7 +26,7 @@ use crate::{THREAD, active, allocation, next, record_free};
 
 /// The operators, as mangled for x86-64: the eight news, then the twelve
 /// deletes, in the order of the trampolines below.
-const NAMES: [&CStr; 20] = [
+pub(crate) const NAMES: [&CStr; 20] = [
     c"_Znwm",
     c"_Znam",
     c"_ZnwmRKSt9nothrow_t",
@@ -74,6 +74,27 @@ fn next_of(i: usize) -> usize {
         FORWARD[i].store(f, Ordering::Release);
     }
     f
+}
+
+/// Loaded into the running program, the next operators are those the program
+/// called until then, from its own lookup (see `next::look_up_in_program`);
+/// those it does not define stay unknown, and no slot of theirs is taken.
+pub fn look_up_in_program() {
+    for (i, name) in NAMES.iter().enumerate() {
+        // SAFETY: a valid name, looked up in the program's global scope.
+        let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } as usize;
+        NEXT[i].store(f, Ordering::Release);
+        if f != 0 && next::glibc() {
+            FORWARD[i].store(f, Ordering::Release);
+        }
+    }
+}
+
+/// The trampoline standing in for the operator named `name`, and the next
+/// definition of that operator (0 if unknown).
+pub fn trampoline(name: &[u8]) -> Option<(usize, usize)> {
+    let i = NAMES.iter().position(|n| n.to_bytes() == name)?;
+    Some((TRAMPOLINES[i] as usize, NEXT[i].load(Ordering::Acquire)))
 }
 
 /// The form of new `i` that returns null instead of throwing (itself if it
@@ -232,6 +253,30 @@ macro_rules! trampolines {
         }
     )*};
 }
+
+/// The trampolines, in the order of [`NAMES`].
+const TRAMPOLINES: [unsafe extern "C" fn(); 20] = [
+    _Znwm,
+    _Znam,
+    _ZnwmRKSt9nothrow_t,
+    _ZnamRKSt9nothrow_t,
+    _ZnwmSt11align_val_t,
+    _ZnamSt11align_val_t,
+    _ZnwmSt11align_val_tRKSt9nothrow_t,
+    _ZnamSt11align_val_tRKSt9nothrow_t,
+    _ZdlPv,
+    _ZdaPv,
+    _ZdlPvRKSt9nothrow_t,
+    _ZdaPvRKSt9nothrow_t,
+    _ZdlPvSt11align_val_t,
+    _ZdaPvSt11align_val_t,
+    _ZdlPvSt11align_val_tRKSt9nothrow_t,
+    _ZdaPvSt11align_val_tRKSt9nothrow_t,
+    _ZdlPvm,
+    _ZdaPvm,
+    _ZdlPvmSt11align_val_t,
+    _ZdaPvmSt11align_val_t,
+];
 
 trampolines! {
     0 _Znwm,
