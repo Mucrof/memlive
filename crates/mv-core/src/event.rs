@@ -488,6 +488,12 @@ pub fn pipeline() -> (std::sync::mpsc::SyncSender<Message>, std::sync::mpsc::Rec
     std::sync::mpsc::sync_channel(PIPELINE_DEPTH)
 }
 
+/// How a warning that a mark asked for was not set starts (mviewer serve
+/// sends one when it cannot take a viewer's mark), so that the interface
+/// knows the mark will not come, as [`crate::contents::NOT_KEPT`] says for
+/// a copy of memory contents.
+pub const MARK_NOT_SET: &str = "mark not set";
+
 /// What a collector sends to the viewer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {

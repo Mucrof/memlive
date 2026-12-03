@@ -362,7 +362,7 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
         (
             "a program's output",
             Box::new(move |p| {
-                let mut f = output::open(p, Existing::Append, Some(owner)).map_err(|e| fail(&e))?;
+                let mut f = output::open_program_output(p, Some(owner)).map_err(|e| fail(&e))?;
                 f.write_all(b"printed").map_err(|e| fail(&e))
             }),
         ),
@@ -449,4 +449,179 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
     untouched();
     drop(writers);
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A program's output may also be a character device or a named pipe, opened
+/// with the identity of the user mviewer works for and written as it is.
+/// `/dev/null`, a terminal of the user's and a named pipe of theirs with a
+/// reader are written, what is written comes out at the other end, and each
+/// keeps its owner and mode (`/dev/null` stays root's). Refused: a terminal of
+/// root's, which the user may not write; a named pipe that nothing reads, at
+/// once; and a block device, even one the user may open (a loop device on a
+/// file of the test's own, so that nothing of the machine's could be written if
+/// the check failed).
+#[test]
+fn a_programs_output_may_be_a_terminal_null_or_a_pipe() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    use mv_format::output;
+
+    if !common::is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    // The user sudo works for, or nobody.
+    let owner = (id("SUDO_UID").filter(|&u| u != 0).unwrap_or(65534), id("SUDO_GID").unwrap_or(65534));
+    let write = |p: &Path| -> Result<std::fs::File, String> {
+        let mut f = output::open_program_output(p, Some(owner)).map_err(|e| format!("{e:#}"))?;
+        f.write_all(b"printed").map_err(|e| format!("{e:#}"))?;
+        Ok(f)
+    };
+    let kept = |p: &Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.uid(), m.gid(), m.mode())
+    };
+
+    let null = Path::new("/dev/null");
+    let before = kept(null);
+    write(null).unwrap_or_else(|e| panic!("/dev/null: {e}"));
+    assert_eq!(kept(null), before, "/dev/null keeps its owner and mode");
+
+    let (master, tty) = pty();
+    std::os::unix::fs::chown(&tty, Some(owner.0), None).unwrap();
+    std::fs::set_permissions(&tty, std::fs::Permissions::from_mode(0o620)).unwrap();
+    let before = kept(&tty);
+    let f = write(&tty).unwrap_or_else(|e| panic!("a terminal of the user's: {e}"));
+    assert_eq!(read_for_a_while(&master, 7), b"printed", "what is written comes out of the terminal");
+    drop(f);
+    assert_eq!(kept(&tty), before, "the terminal keeps its owner and mode");
+    let (_root_master, roots) = pty();
+    std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let refused = write(&roots).expect_err("a terminal of root's");
+    eprintln!("a terminal of root's: refused: {refused}");
+
+    let base = std::env::temp_dir().join(format!("mviewer-r79-streams-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base).unwrap();
+    std::os::unix::fs::chown(&base, Some(owner.0), Some(owner.1)).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fifo = base.join("fifo");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    std::os::unix::fs::chown(&fifo, Some(owner.0), Some(owner.1)).unwrap();
+    let before = kept(&fifo);
+    let started = Instant::now();
+    let refused = write(&fifo).expect_err("a named pipe that nothing reads");
+    assert!(refused.contains("nothing reads") && started.elapsed() < Duration::from_secs(1), "{refused}");
+    let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
+    drop(write(&fifo).unwrap_or_else(|e| panic!("a named pipe of the user's, read: {e}")));
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut got).unwrap();
+    assert_eq!(got, b"printed", "what is written comes out of the pipe");
+    assert_eq!(kept(&fifo), before, "the pipe keeps its owner and mode");
+
+    match Disk::new(owner, &base) {
+        Some(disk) => {
+            let refused = write(&disk.node).expect_err("a block device");
+            assert!(refused.contains("block device"), "{refused}");
+            eprintln!("a block device the user may open: refused: {refused}");
+            drop(disk);
+        }
+        None => eprintln!("skipped the block device: no loop device, or no file system for its node"),
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// A new pseudo-terminal: its master end, and the path of the other.
+fn pty() -> (std::os::fd::OwnedFd, std::path::PathBuf) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: calls on a descriptor of our own; ptsname_r writes into the
+    // buffer it is given, of the size given.
+    unsafe {
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0, "posix_openpt: {}", std::io::Error::last_os_error());
+        let master = std::os::fd::OwnedFd::from_raw_fd(fd);
+        assert_eq!((libc::grantpt(fd), libc::unlockpt(fd)), (0, 0));
+        let mut name = [0 as libc::c_char; 64];
+        assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+        let path = std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap().into();
+        (master, path)
+    }
+}
+
+/// Reads up to `n` bytes from `fd`, waiting at most 5 s for them.
+fn read_for_a_while(fd: &std::os::fd::OwnedFd, n: usize) -> Vec<u8> {
+    use std::os::fd::AsRawFd;
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while got.len() < n && Instant::now() < deadline {
+        let mut poll = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, ours.
+        if unsafe { libc::poll(&mut poll, 1, 100) } <= 0 {
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        // SAFETY: a buffer of the size given.
+        let r = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if r <= 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..r as usize]);
+    }
+    got
+}
+
+/// A block device the user may open: a loop device on a file of the test's
+/// own, reached through a node the user owns, in a directory of a file
+/// system that allows device nodes (/tmp is mounted without). Detached and
+/// removed when dropped.
+struct Disk {
+    device: Option<String>,
+    dir: std::path::PathBuf,
+    node: std::path::PathBuf,
+}
+
+impl Disk {
+    fn new(owner: (u32, u32), scratch: &std::path::Path) -> Option<Disk> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let backing = scratch.join("disk");
+        std::fs::write(&backing, vec![0u8; 1 << 20]).ok()?;
+        let dir = std::path::Path::new("/var/tmp").join(format!("mviewer-r79-disk-{}", std::process::id()));
+        let mut disk = Disk { device: None, node: dir.join("disk"), dir };
+        let out = Command::new("losetup").args(["--find", "--show"]).arg(&backing).output().ok()?;
+        if !out.status.success() {
+            eprintln!("losetup: {}", String::from_utf8_lossy(&out.stderr).trim());
+            return None;
+        }
+        let device = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        disk.device = Some(device.clone());
+        std::fs::create_dir(&disk.dir).ok()?;
+        std::fs::set_permissions(&disk.dir, std::fs::Permissions::from_mode(0o755)).ok()?;
+        let c = std::ffi::CString::new(disk.dir.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: statvfs fills the structure it is given.
+        let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut fs) } != 0 || fs.f_flag & libc::ST_NODEV != 0 {
+            return None;
+        }
+        let rdev = std::fs::metadata(&device).ok()?.rdev();
+        let c = std::ffi::CString::new(disk.node.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid path; the node is made for the device just bound.
+        if unsafe { libc::mknod(c.as_ptr(), libc::S_IFBLK | 0o600, rdev) } != 0 {
+            return None;
+        }
+        std::os::unix::fs::chown(&disk.node, Some(owner.0), Some(owner.1)).ok()?;
+        Some(disk)
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(device) = &self.device {
+            let _ = Command::new("losetup").arg("-d").arg(device).status();
+        }
+    }
 }
