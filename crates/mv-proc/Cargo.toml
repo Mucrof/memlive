@@ -9,3 +9,6 @@ license.workspace = true
 mv-core.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+proptest = "1"

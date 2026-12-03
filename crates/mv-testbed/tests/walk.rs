@@ -9,7 +9,8 @@
 //! next phase runs traced, no free may name a block mviewer does not know.
 //!
 //! Needs root (ptrace of a process that is not a child, eBPF) and g++;
-//! without them the test says so and passes.
+//! without them the test says so and passes. The walk of a heap the
+//! program damaged needs only a C compiler.
 
 mod common;
 
@@ -172,4 +173,106 @@ fn a_walk_completes_the_heap_of_a_running_program() {
 #[test]
 fn a_walk_completes_the_heap_of_a_running_program() {
     eprintln!("skipped: g++ was not available to build heap-workers");
+}
+
+/// The lines of a program's output, from a thread of their own.
+#[cfg(heap_cases)]
+fn lines_of(child: &mut std::process::Child) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().expect("piped");
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    rx
+}
+
+/// The program's next line that starts with `word`, split in words.
+#[cfg(heap_cases)]
+fn next_line(lines: &mpsc::Receiver<String>, word: &str) -> Vec<String> {
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("no line {word:?}"));
+        if line.split_whitespace().next() == Some(word) {
+            return line.split_whitespace().map(str::to_string).collect();
+        }
+    }
+}
+
+/// An address the program printed with `%p`.
+#[cfg(heap_cases)]
+fn address(word: &str) -> u64 {
+    u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("an address: {word}"))
+}
+
+/// A program that damages its own heap, so that a chunk's size leads back to
+/// the chunk before it (a size that wraps around the address space, as 2^64 -
+/// 32 does: the walker went from one to the other forever, adding chunks until
+/// memory ran out, while the program stood still), in the main arena and in a
+/// thread's, is walked within the walk's budget. The walk says where each arena
+/// is damaged and walks the third whole; the program lives on, and once it puts
+/// its heap back, a walk finds every block it holds. It runs with the other
+/// tests here, as root, but needs none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn a_heap_the_program_damaged_is_walked_within_the_budget() {
+    use mv_proc::heapwalk::{WALK_BUDGET, walk_process};
+
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .arg("threads")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    let mut blocks = BTreeMap::new();
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(60)).expect("heap-cases stopped talking");
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["block", addr, usable] => {
+                blocks.insert(address(addr), usable.parse::<u64>().expect("a size"));
+            }
+            ["ready"] => break,
+            _ => {}
+        }
+    }
+    writeln!(stdin, "corrupt").expect("asking heap-cases to damage its heap");
+    let changed: Vec<u64> = next_line(&lines, "corrupted")[1..].iter().map(|w| address(w)).collect();
+    let t0 = Instant::now();
+    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the damaged heap");
+    let took = t0.elapsed();
+    eprintln!(
+        "damaged heap: walk {:.1} ms, threads stopped {:.1} ms, {} chunks, {} arenas; not walked: {:?}",
+        took.as_secs_f64() * 1e3,
+        walk.stopped_ns as f64 / 1e6,
+        walk.chunks.len(),
+        walk.arenas.len(),
+        walk.skipped
+    );
+    assert!(walk.stopped_ns < WALK_BUDGET.as_nanos() as u64, "threads stopped {} ns", walk.stopped_ns);
+    for at in &changed {
+        let damaged = format!("damaged at {at:#x}");
+        assert!(walk.skipped.iter().any(|s| s.contains(&damaged)), "{damaged:?} not said: {:?}", walk.skipped);
+    }
+    assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
+    assert_eq!(walk.arenas.iter().filter(|a| !a.heaps.is_empty()).count(), 1, "the arena not damaged, walked");
+    // The program lives on, and puts its heap back.
+    writeln!(stdin, "restore").expect("asking heap-cases to put its heap back");
+    next_line(&lines, "restored");
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap put back");
+    assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    let chunks: BTreeMap<u64, (u64, ChunkState)> =
+        walk.chunks.iter().map(|c| (c.block(), (c.usable(), c.state))).collect();
+    for (&addr, &usable) in &blocks {
+        let chunk = chunks.get(&addr);
+        assert_eq!(chunk, Some(&(usable, ChunkState::InUse)), "the block at {addr:#x} ({usable} bytes)");
+    }
+    // Its malloc works.
+    writeln!(stdin, "trim").expect("asking heap-cases to trim");
+    next_line(&lines, "trim");
 }

@@ -1243,6 +1243,7 @@ dependencies = [
  "anyhow",
  "libc",
  "mv-core",
+ "proptest",
 ]
 
 [[package]]

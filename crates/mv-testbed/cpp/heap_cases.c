@@ -18,9 +18,16 @@
  * RSS_AFTER", the program's resident anonymous bytes before and after
  * (from /proc/self/statm, read without malloc: resident less shared, so
  * that the pages of malloc_trim's own code, which the call may bring in,
- * do not count); the input closing ends the program, unless "stay" was
- * given: then it waits for a signal (for watching it under `mviewer run`,
- * whose programs read an empty input).
+ * do not count); "corrupt" damages the heap, in the main arena and in the
+ * first thread's (with "threads"): the size field of the chunk after a
+ * block it holds then leads back to that block's chunk (a size that wraps
+ * around the address space, as 2^64 - 32 does), and it prints "corrupted
+ * ADDRESS ADDRESS", the chunks changed; "restore" puts the fields back and
+ * prints "restored". Between the two the program must not allocate, and
+ * does not: its main thread reads its input, its other threads pause. The
+ * input closing ends the program, unless "stay" was given: then it waits
+ * for a signal (for watching it under `mviewer run`, whose programs read
+ * an empty input).
  *
  * cc -O2 -pthread heap_cases.c -o heap-cases (and with -static) */
 #define _GNU_SOURCE
@@ -39,6 +46,9 @@ static void *blocks[3][N];
 /* The block that starts the main arena, with "scattered". */
 static void *first;
 static sem_t done;
+/* With "corrupt": the size fields changed, and what they held. */
+static size_t *changed[2];
+static size_t kept[2];
 
 /* Allocates N blocks, mostly of up to 1000 bytes and every seventh of up
  * to 16 KiB, then frees every other one and the run in the middle. */
@@ -65,6 +75,18 @@ static void *worker(void *arg) {
     for (;;)
         pause();
     return NULL;
+}
+
+/* Makes the size field of the chunk after block `b` lead back to b's
+ * chunk, keeping its flag bits, and remembers it as change `k`. Returns
+ * the chunk changed. */
+static char *lead_back(void *b, int k) {
+    size_t size = ((size_t *)b)[-1] & ~(size_t)7;
+    char *next = (char *)b - 2 * sizeof(size_t) + size;
+    changed[k] = (size_t *)next + 1;
+    kept[k] = *changed[k];
+    *changed[k] = -size | (kept[k] & 7);
+    return next;
 }
 
 /* Resident anonymous bytes: resident less shared (file) pages, from
@@ -137,6 +159,18 @@ int main(int argc, char **argv) {
             malloc_trim(0);
             long after = resident();
             printf("trim %ld %ld\n", before, after);
+            fflush(stdout);
+        } else if (strcmp(line, "corrupt") == 0) {
+            /* Block 1 of each is held (every other one was freed). */
+            char *main_arena = lead_back(blocks[0][1], 0);
+            char *thread_arena = threads ? lead_back(blocks[1][1], 1) : NULL;
+            printf("corrupted %p %p\n", (void *)main_arena, (void *)thread_arena);
+            fflush(stdout);
+        } else if (strcmp(line, "restore") == 0) {
+            for (int k = 0; k < 2; k++)
+                if (changed[k])
+                    *changed[k] = kept[k];
+            puts("restored");
             fflush(stdout);
         }
     }
