@@ -999,16 +999,15 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     }
     // Stacks are walked with the call frame information.
     let cfg = mv_trace::agent::AgentConfig::default();
-    // The user asking for the agent by name forces it past the refusal of a
-    // program under a seccomp filter. That is the only way it is loaded into a
-    // running program; the refusal holds again for a default that loads it.
-    let force = poll.alloc_via == AllocVia::Agent;
+    // A program under a seccomp filter is refused although the agent was asked
+    // for by name, the only way it is loaded into a running program: the filter
+    // could kill the program.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    match mv_trace::agent::Agent::inject(pid, &cfg, force) {
+    match mv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => return Some(agent),
         Err(e) => not_loaded(&format!("{e:#}")),
     }
-    let _ = (cfg, force);
+    let _ = cfg;
     None
 }
 

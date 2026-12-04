@@ -308,21 +308,18 @@ impl Agent {
     ///
     /// Each call into the program returns into a parking stub, which gives
     /// the thread back to the program, its own state put back, even if
-    /// mviewer dies mid-injection. A program under a seccomp filter is refused
-    /// unless `force`, since an injected system call it forbids might kill it.
+    /// mviewer dies mid-injection. A program any thread of which runs under a
+    /// seccomp filter is refused, whoever asks, since the filter could kill it
+    /// at a system call the injection or the agent makes (see
+    /// [`seccomp_blocker`]).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn inject(pid: u32, cfg: &AgentConfig, force: bool) -> Result<Agent> {
+    pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         use mv_proc::inject::Arg;
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
         }
-        if let Some(mode) = seccomp_filter(pid)
-            && !force
-        {
-            bail!(
-                "the program runs under a seccomp filter (Seccomp: {mode}); a system call the injection makes could \
-                 be killed. Use --alloc-via agent to load the agent anyway"
-            );
+        if let Some(why) = seccomp_blocker(pid) {
+            bail!("{why}{SECCOMP_REFUSED}");
         }
         let c = ProgramLibrary::find(pid, "libc.so").context("finding the program's C library")?;
         let need = |name: &str| c.symbol(name).with_context(|| format!("the program's C library has no {name}"));
@@ -345,6 +342,11 @@ impl Agent {
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
+        // Stopped, the chosen thread can no longer put itself under a
+        // filter: looked at again, the moment before the first call.
+        if let Some(why) = thread_seccomp(pid, thread.tid()) {
+            bail!("{why}{SECCOMP_REFUSED}");
+        }
         let (mmap, pause, munmap, sigreturn) = calls.park;
         thread.prepare(mmap, pause, munmap, sigreturn).context("preparing a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
@@ -740,14 +742,44 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// The program's seccomp mode, if it runs under a filter: 0 none, 1 strict, 2 a
-/// filter. Read from `/proc/PID/status`; a filter can kill a system call the
-/// injection makes.
+/// Said after the reason a program's seccomp state rules the agent out.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn seccomp_filter(pid: u32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let mode: u32 = status.lines().find_map(|l| l.strip_prefix("Seccomp:"))?.trim().parse().ok()?;
-    (mode != 0).then_some(mode)
+const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent is asked for by name, since a \
+                               seccomp filter could kill it at a system call the injection or the agent makes";
+
+/// Why the program's seccomp state rules the agent out, if it does: a thread
+/// under seccomp (mode 1, strict, or 2, a filter), whose filter may kill the
+/// program at a system call the injection or the agent makes in it, or a thread
+/// whose mode cannot be read. Every thread's `/proc/PID/task/TID/status` is
+/// read, as bytes: a filter may be one thread's own (a sandboxed worker's), and
+/// a name that is not UTF-8 is no reason to see none (both found by a review,
+/// when the process's status alone was read, as text, which such a name failed,
+/// and the check passed).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn seccomp_blocker(pid: u32) -> Option<String> {
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(e) => return Some(format!("the program's threads could not be listed ({e})")),
+    };
+    tasks.filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok()).find_map(|tid| thread_seccomp(pid, tid))
+}
+
+/// Why thread `tid`'s seccomp state rules the agent out, if it does (see
+/// [`seccomp_blocker`]); a thread that has ended does not.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
+    let status = match std::fs::read(format!("/proc/{pid}/task/{tid}/status")) {
+        Ok(status) => status,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return None,
+        Err(e) => return Some(format!("the seccomp mode of thread {tid} of the program could not be read ({e})")),
+    };
+    let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"Seccomp:"));
+    match field.map(|v| std::str::from_utf8(v).ok().and_then(|v| v.trim().parse::<u32>().ok())) {
+        // A kernel without seccomp, or no filter.
+        None | Some(Some(0)) => None,
+        Some(Some(mode)) => Some(format!("thread {tid} of the program runs under seccomp (Seccomp: {mode})")),
+        Some(None) => Some(format!("the seccomp mode of thread {tid} of the program could not be read")),
+    }
 }
 
 /// A thread of `pid` stopped at a safe point (see `mv_proc::inject`): each

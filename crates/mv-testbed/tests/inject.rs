@@ -179,13 +179,13 @@ fn check(name: &str, program: &str) {
     // A malloc linked into the executable (tcmalloc's here) is refused:
     // uprobes trace such a program (`allocators.rs`).
     if mv_trace::agent::defines_malloc(pid) {
-        let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
+        let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
         assert_eq!(refused.as_deref(), Some(mv_trace::agent::OWN_MALLOC), "{name}");
         eprintln!("{name}: refused, {}", mv_trace::agent::OWN_MALLOC);
         return;
     }
     let started = Instant::now();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     eprintln!("{name}: the agent was loaded in {:?}", started.elapsed());
     assert_eq!(agent_files(pid), 2, "{name}: the program keeps the agent's two memory files while attached");
     let (tx, rx) = mv_core::pipeline();
@@ -287,7 +287,7 @@ fn a_program_executed_after_loading_is_traced_from_its_start() {
     let (mut child, mut stdin, lines) = spawn(cmd);
     assert_eq!(next_line(&lines), "waiting");
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut p = Pipeline::new();
@@ -345,7 +345,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
     let pid = child.0.id();
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     assert!(!maps.contains("UTF-16.so"), "the module is loaded already");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -419,7 +419,7 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     let (_child, mut stdin, lines) = spawn(Command::new(&exe));
     assert_eq!(next_line(&lines), "waiting");
     let pid = _child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -508,7 +508,7 @@ fn stand_in_for_mviewer() {
     let clock = mv_proc::clock::monotonic_ns;
     let (reader, pid) = if mode == "inject" {
         let pid = arg.parse().expect("a pid");
-        let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
         (agent.start(pid, tx, clock, None).expect("starting the agent reader"), pid)
     } else {
         let agent = Agent::create(&AgentConfig::default()).expect("making the agent");
@@ -612,10 +612,14 @@ fn rings_held(pid: u32) -> (u64, u64) {
     (rss, files.values().sum())
 }
 
-/// Whether process `pid` runs (neither gone nor a zombie).
+/// Whether process `pid` runs (neither gone nor a zombie). The stat file is
+/// read as bytes: the program's name in it need not be UTF-8.
 fn runs(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
+    std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.iter()
+            .rposition(|&b| b == b')')
+            .is_some_and(|i| !matches!(s[i + 1..].trim_ascii_start().first(), Some(b'Z' | b'X')))
+    })
 }
 
 /// After mviewer is killed (`kill -9`), the agent left in the program stops
@@ -717,7 +721,8 @@ fn build_with(name: &str, source: &str, flags: &[&str]) -> Option<std::path::Pat
 
 /// Installs a seccomp filter that kills the process if it ever calls
 /// `memfd_create` (as systemd's `SystemCallFilter=` kills by default),
-/// then loops allocating. Says "ready" once the filter is on.
+/// then loops allocating. Says "ready" once the filter is on. Its argument,
+/// if any, is the name it gives itself first.
 const SECCOMP_KILL_MEMFD: &str = r#"
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -736,7 +741,8 @@ const SECCOMP_KILL_MEMFD: &str = r#"
 #else
 #define ARCH 0
 #endif
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) prctl(PR_SET_NAME, argv[1], 0, 0, 0);
     struct sock_filter f[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 3),
@@ -756,8 +762,9 @@ int main(void) {
 
 /// A program under a seccomp filter that kills on `memfd_create` is left
 /// alone: the agent refuses it (the injected `memfd_create` would be the
-/// program's death) rather than inject, and the program runs on. The user
-/// can still force the agent with `--alloc-via agent`, which this does not.
+/// program's death) rather than inject, and the program runs on. Asked
+/// for by name (`--alloc-via agent`), the agent is refused all the same;
+/// before a review found it, that forced it past the refusal.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_seccomp_filtered_program_is_left_alone() {
@@ -773,13 +780,122 @@ fn a_seccomp_filtered_program_is_left_alone() {
     wait_for(&lines, "ready");
     // The default path refuses, naming seccomp, and does not touch the
     // program (no injected call, so the kill-on-memfd never fires).
-    let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
+    let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
     assert!(
         refused.as_deref().is_some_and(|e| e.contains("seccomp")),
         "the agent did not refuse a seccomp-filtered program: {refused:?}"
     );
     std::thread::sleep(Duration::from_millis(200));
     assert!(runs(pid), "the program was killed rather than left alone");
+}
+
+/// A second thread installs, for itself only (no `TSYNC`), a seccomp filter
+/// that kills the process if it calls `memfd_create`, as a sandboxed worker
+/// does, says "ready", then loops allocating and sleeping. Main loops
+/// allocating without a system call, so that the worker is the only thread
+/// at a safe point.
+const SECCOMP_ONE_THREAD: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#if defined(__x86_64__)
+#define ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define ARCH AUDIT_ARCH_AARCH64
+#else
+#define ARCH 0
+#endif
+static void *volatile kept;
+static void *worker(void *arg) {
+    (void)arg;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = sizeof f / sizeof f[0], .filter = f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { perror("no_new_privs"); exit(1); }
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) { perror("seccomp"); exit(1); }
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) { kept = malloc(64); free(kept); usleep(1000); }
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, worker, 0);
+    for (;;) { kept = malloc(64); free(kept); }
+}
+"#;
+
+/// A program one thread of which runs under a seccomp filter of its own
+/// (a sandboxed worker's, the other threads unfiltered) is left alone as
+/// one filtered whole is (found by a review): only the main thread's status
+/// was read, and the filtered thread, chosen for the calls, killed the
+/// program at the injected `memfd_create`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_program_with_one_seccomp_filtered_thread_is_left_alone() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("seccomp_one_thread", SECCOMP_ONE_THREAD, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(runs(pid), "the program was killed rather than left alone");
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("seccomp")),
+        "the agent did not refuse a program with a seccomp-filtered thread: {refused:?}"
+    );
+}
+
+/// A program under a seccomp filter is left alone whatever its name: one that
+/// is not UTF-8 (a file named in Latin-1, a thread the program renamed) made
+/// the status file the check reads fail to read as text, which the check took
+/// for no filter at all, and the program was killed by the injected
+/// `memfd_create`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_seccomp_filtered_program_named_in_latin1_is_left_alone() {
+    use std::os::unix::ffi::OsStrExt;
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("seccomp_named", SECCOMP_KILL_MEMFD) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(std::ffi::OsStr::from_bytes(b"\xff\xfe-sandboxed"));
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    let status = std::fs::read(format!("/proc/{pid}/status")).unwrap();
+    assert!(status.windows(2).any(|w| w == b"\xff\xfe"), "the program's name is not the one it was given");
+    let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(runs(pid), "the program was killed rather than left alone");
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("seccomp")),
+        "the agent did not refuse a seccomp-filtered program: {refused:?}"
+    );
 }
 
 /// Seals (`mseal`) every read-only mapping of its own executable, the one
@@ -855,7 +971,7 @@ fn a_program_with_sealed_relro_survives_an_injection() {
     // The C library's own slots are writable: the agent loads through them,
     // without faulting on the program's sealed ones, which are reported as
     // lost, and a warning names them.
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent past the sealed slots");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent past the sealed slots");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let (mut lost, mut warned) = (0u64, None);
@@ -1033,7 +1149,7 @@ fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     let (child, mut stdin, lines) = spawn(cmd);
     let pid = child.0.id();
     assert_eq!(next_line(&lines), "ready");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     round(&mut stdin, &lines, pid, "with the agent loaded");
@@ -1211,7 +1327,7 @@ fn a_program_with_canonical_plt_entries_survives_the_agent() {
     let (child, mut stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
     assert_eq!(next_line(&lines), "ready");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin, "go").unwrap();
@@ -1258,7 +1374,7 @@ fn an_idle_python3_survives_the_agent() {
     let (child, mut stdin, lines) = spawn(cmd);
     let pid = child.0.id();
     assert_eq!(next_line(&lines), "ready");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin, "go").unwrap();
@@ -1328,7 +1444,7 @@ fn a_new_thread_allocates(cmd: Command, what: &str, allocs: usize) {
     let (child, mut stdin, lines) = spawn(cmd);
     let pid = child.0.id();
     assert_eq!(next_line(&lines), "ready");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin, "go").unwrap();
@@ -1434,7 +1550,7 @@ fn the_rings_are_left_out_of_core_dumps() {
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
     let _ = pair_ns(&lines, 1);
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     std::thread::spawn(move || for _ in rx {});
@@ -1592,7 +1708,7 @@ fn the_agent_loads_while_threads_open_and_close_libraries() {
     let (child, _stdin, lines) = spawn(cmd);
     let pid = child.0.id();
     goes_on(&lines, "opened", "before the agent");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false)
+    let agent = Agent::inject(pid, &AgentConfig::default())
         .unwrap_or_else(|e| panic!("loading the agent while threads open libraries: {e:#}"));
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
@@ -1715,7 +1831,7 @@ fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
     goes_on(&lines, "opened", "before the agent");
     let mut loaded = 0;
     for load in 1..=10 {
-        match Agent::inject(pid, &AgentConfig::default(), false) {
+        match Agent::inject(pid, &AgentConfig::default()) {
             Ok(agent) => {
                 let (tx, rx) = mv_core::pipeline();
                 let reader =
