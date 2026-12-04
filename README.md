@@ -67,7 +67,7 @@ click moves the cursor, a drag selects, the wheel zooms
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
-| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: the preload agent loaded into the running program (about 0.15 µs a call on a C++ test program; a program it executes then starts with the agent), or eBPF uprobes for static programs, programs with a malloc linked into their executable, or with `--alloc-via uprobes` (about 6 µs a call); the cost is shown live |
+| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.15 µs a call on a C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: loading it can crash a program built without position-independent code (python3) or hang one that loads libraries, until fixes to its loading are merged. The cost is shown live |
 | Heap walk, pointer scans | programs mviewer started | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
