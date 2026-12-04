@@ -1021,8 +1021,14 @@ fn find_arenas(
     let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - l.heap_info)));
     let first = match first {
         Some(a) => a,
-        None => find_main_arena(mem, data, &heap_ranges, &anon, l)
-            .context("no glibc arena found in the program's memory")?,
+        None => match find_main_arena(mem, data, &heap_ranges, &anon, l, w.budget.steps_until) {
+            Scan::Found(a) => a,
+            Scan::Whole => bail!("no glibc arena found in the program's memory"),
+            Scan::Late => bail!(
+                "no glibc arena found in the program's memory: the walk's budget ran out while glibc's data was \
+                 searched for it"
+            ),
+        },
     };
     let mut states: Vec<State> = Vec::new();
     let mut at = first;
@@ -1046,7 +1052,7 @@ fn find_arenas(
         }
     }
     let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
-    let par = main.and_then(|m| find_par(mem, w, data, l, m));
+    let par = main.and_then(|m| find_par(w, data, l, m));
     Ok(Ok(Arenas { heaps, states, par }))
 }
 
@@ -1076,29 +1082,82 @@ fn writable_data(maps: &[Vma], name: &str) -> Vec<(u64, u64)> {
     out
 }
 
+/// How a search through glibc's data ended (see [`scan_data`]).
+enum Scan<T> {
+    Found(T),
+    /// The data was searched whole.
+    Whole,
+    /// The walk's time for its steps ran out first.
+    Late,
+}
+
+/// Goes through the bytes of `ranges` the program can have written (see
+/// [`MemoryReader::written`]: pages never touched hold zeros, in which no
+/// record of glibc's is) a piece of [`WINDOW`] bytes at a time, each
+/// followed by the `overlap` bytes after it, so that a record of up to
+/// `overlap` bytes that starts in the piece is whole in it. `f` gets each
+/// piece and its address, and looks at the records starting in its first
+/// [`WINDOW`] bytes; it returns what it found, which ends the search.
+/// Gives up once `until` has passed: a program's writable data can be gigabytes
+/// (a program linked statically has its whole .bss there), and was read whole
+/// into mviewer's memory, for as long as that took, while the program waited.
+fn scan_data<T>(
+    mem: &dyn MemoryReader,
+    ranges: &[(u64, u64)],
+    overlap: usize,
+    until: Instant,
+    f: &mut dyn FnMut(u64, &[u8]) -> Option<T>,
+) -> Scan<T> {
+    let mut buf = vec![0u8; WINDOW as usize + overlap];
+    for &(start, end) in ranges {
+        let parts = mem.written(start & !(PAGE - 1), end.next_multiple_of(PAGE)).unwrap_or_else(|| vec![(start, end)]);
+        for (s, e) in parts.into_iter().map(|(s, e)| (s.max(start), e.min(end))).filter(|(s, e)| s < e) {
+            let mut at = s;
+            while at < e {
+                if Instant::now() >= until {
+                    return Scan::Late;
+                }
+                let want = buf.len().min((e - at) as usize);
+                let n = mem.read(at, &mut buf[..want]).unwrap_or(0);
+                if n == 0 {
+                    // An unreadable page: the next one may be readable.
+                    at = (at & !(PAGE - 1)) + PAGE;
+                    continue;
+                }
+                if let Some(found) = f(at, &buf[..n]) {
+                    return Scan::Found(found);
+                }
+                at += n.min(WINDOW as usize) as u64;
+            }
+        }
+    }
+    Scan::Whole
+}
+
 /// The main arena's state, found by its shape in glibc's data: its `next`
 /// points to itself (there is no other arena), and its bins and top chunk
-/// point into the brk heap or to themselves (see `State::check`).
+/// point into the brk heap or to themselves (see `State::check`). The
+/// search ends at `until` (see [`scan_data`]).
 fn find_main_arena(
     mem: &dyn MemoryReader,
     data: &[(u64, u64)],
     heaps: &[(u64, u64)],
     anon: &[(u64, u64)],
     l: &Layout,
-) -> Option<u64> {
-    for &(start, end) in data {
-        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
-        for at in (0..b.len().saturating_sub(l.state_size as usize)).step_by(8) {
+    until: Instant,
+) -> Scan<u64> {
+    let next = l.state_next + 8;
+    scan_data(mem, data, next, until, &mut |start, b| {
+        for at in (0..b.len().min(WINDOW as usize)).step_by(8).take_while(|at| at + next <= b.len()) {
             let addr = start + at as u64;
-            if word(&b, at + l.state_next) != addr {
-                continue;
-            }
-            if State::read(mem, addr, l).is_some_and(|s| s.check(heaps, anon).is_ok()) {
+            if word(b, at + l.state_next) == addr
+                && State::read(mem, addr, l).is_some_and(|s| s.check(heaps, anon).is_ok())
+            {
                 return Some(addr);
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// `mp_` read with layout `l` from `b`, if its fields agree with each
@@ -1148,18 +1207,14 @@ fn parse_par(b: &[u8], l: &Layout, addr: u64) -> Option<MallocParams> {
 /// variable is not exported: fields that agree with each other (see
 /// [`parse_par`]) and a `sbrk_base` where the main arena's memory starts,
 /// a plausible first chunk, or nothing while the main arena has no memory.
-/// Of several candidates, the nearest to the main arena's state.
-fn find_par(
-    mem: &dyn MemoryReader,
-    w: &mut Window,
-    data: &[(u64, u64)],
-    l: &Layout,
-    main: &State,
-) -> Option<MallocParams> {
+/// Of several candidates, the nearest to the main arena's state. The search
+/// ends when the walk's time for its steps does (see [`scan_data`]), with
+/// the best candidate found by then.
+fn find_par(w: &mut Window, data: &[(u64, u64)], l: &Layout, main: &State) -> Option<MallocParams> {
     let mut best: Option<MallocParams> = None;
-    for &(start, end) in data {
-        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
-        for at in (0..=b.len().saturating_sub(l.par_size)).step_by(8) {
+    let (mem, until) = (w.mem, w.budget.steps_until);
+    scan_data::<()>(mem, data, l.par_size, until, &mut |start, b| {
+        for at in (0..b.len().min(WINDOW as usize)).step_by(8).take_while(|at| at + l.par_size <= b.len()) {
             let Some(p) = parse_par(&b[at..at + l.par_size], l, start + at as u64) else { continue };
             let base = match p.sbrk_base {
                 0 => main.unused(),
@@ -1169,7 +1224,8 @@ fn find_par(
                 best = Some(p);
             }
         }
-    }
+        None
+    });
     best
 }
 
@@ -2299,9 +2355,9 @@ mod tests {
         Window::new(mem, Budget::new(far(), u64::MAX))
     }
 
-    /// Memory made of a few byte ranges.
+    /// Memory made of a few byte ranges, and the most bytes read at once.
     #[derive(Default)]
-    struct Fake(RefCell<BTreeMap<u64, Vec<u8>>>);
+    struct Fake(RefCell<BTreeMap<u64, Vec<u8>>>, std::cell::Cell<usize>);
 
     impl Fake {
         fn put(&self, addr: u64, bytes: &[u8]) {
@@ -2322,6 +2378,7 @@ mod tests {
 
     impl MemoryReader for Fake {
         fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+            self.1.set(self.1.get().max(buf.len()));
             let m = self.0.borrow();
             let Some((&base, bytes)) = m.range(..=addr).next_back() else { return Err("unmapped".into()) };
             let at = (addr - base) as usize;
@@ -2830,6 +2887,33 @@ mod tests {
                 "B's header {field:#x}"
             );
         }
+    }
+
+    /// Glibc's data is searched for malloc's parameters (and, with no thread
+    /// arena, for the main arena's state) a window at a time. A program linked
+    /// statically has its whole .bss there, which was read whole into mviewer's
+    /// memory, for as long as that took, while the program waited; past the
+    /// walk's time for its steps, the search gives up.
+    #[test]
+    fn glibc_data_is_searched_a_window_at_a_time() {
+        let img = heap_image(&L, 2, false);
+        // A .bss of 64 MiB right after glibc's data.
+        let (bss, size) = (0x7f10_0000_2000u64, 64u64 << 20);
+        img.mem.0.borrow_mut().insert(bss, vec![0; size as usize]);
+        let mut maps = img.maps.clone();
+        maps.push(anon(bss, bss + size, "rw-p"));
+        let glibc = Glibc::with_layout("libc.so.6", L);
+        let piece = WINDOW as usize + L.par_size;
+        let walk = walk(&img.mem, &maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+        assert!(walk.params.is_some(), "malloc's parameters were not found");
+        assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
+        // The time for the steps spent, the search gives up at once.
+        img.mem.1.set(0);
+        let budget = Budget { steps_until: Instant::now(), ..Budget::new(far(), u64::MAX) };
+        let late = walk_within(&img.mem, &maps, &img.threads, &glibc, false, budget, &mut Vec::new()).unwrap().unwrap();
+        assert!(late.params.is_none(), "malloc's parameters found after the time for steps");
+        assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
     }
 
     /// A generator of numbers for the images below (xorshift).
