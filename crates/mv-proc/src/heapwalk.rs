@@ -681,10 +681,11 @@ fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
 
 /// Walks the chunks of `[start, end)` from `start`. In the heap holding the
 /// arena's top chunk the walk must end exactly at `top`; an older heap of a
-/// thread arena ends in a fencepost (a 16-byte chunk and a header of size
-/// 0). Returns the chunks, or where the sequence broke. Each step moves
-/// forward (see [`chunk_end`]), so at most (end − start) / MINSIZE chunks
-/// are read, and the walk's budget is counted (see [`Window::step`]).
+/// thread arena ends in a fencepost in its last 32 bytes (a 16-byte chunk
+/// and a header of size 0). Returns the chunks, or where the sequence
+/// broke. Each step moves forward (see [`chunk_end`]), so at most
+/// (end − start) / MINSIZE chunks are read, and the walk's budget is
+/// counted (see [`Window::step`]).
 fn walk_chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result<Vec<Raw>, String> {
     let mut out: Vec<Raw> = Vec::new();
     let mut p = start;
@@ -707,10 +708,17 @@ fn walk_chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result
             out.push(Raw { addr: p, size, in_use: false, top: true, words: [0; 2] });
             return Ok(out);
         }
-        if top.is_none() && (size == CHUNK_HDR || size == 0) {
-            // The fencepost at the end of an older heap: a 16-byte chunk
-            // and a header of size 0, or the latter alone when there was
-            // no room for more.
+        if top.is_none()
+            && (size == CHUNK_HDR && p.checked_add(2 * CHUNK_HDR) == Some(end)
+                || size == 0 && p.checked_add(CHUNK_HDR) == Some(end))
+        {
+            // The fencepost glibc leaves at the end of an older heap when it
+            // moves on to a newer one: a 16-byte chunk and a header of size
+            // 0 in the heap's last 32 bytes, or the latter alone in its last
+            // 16 when there was no room for more. A header of size 0 or 16
+            // anywhere else is damage (zeros written over a header, say):
+            // taken for the heap's end, it would leave what follows it
+            // unwalked and unnamed, and the chunk before it taken for free.
             return Ok(out);
         }
         let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
@@ -2771,6 +2779,40 @@ mod tests {
                 assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
                 assert!(walk.chunks.iter().any(|c| c.addr == top && c.state == ChunkState::Top));
             }
+        }
+    }
+
+    /// An older heap of a thread arena ends in the fencepost glibc leaves in
+    /// its last 32 bytes. A header of size 0 or 16 elsewhere (zeros written
+    /// past a block over the next one's header, say) is damage, named where it
+    /// is, rather than the heap's end: the chunks after it went unwalked and
+    /// unnamed, and the block before it was taken for free.
+    #[test]
+    fn a_header_of_size_0_inside_an_older_heap_is_damage() {
+        let mem = Fake::default();
+        mem.0.borrow_mut().insert(0x1000, vec![0; 0x1000]);
+        // Blocks A, B and C, in use, then the fencepost.
+        header(&mem, 0x1000, 0x40, true);
+        header(&mem, 0x1040, 0x40, true);
+        header(&mem, 0x1080, 0xf60, true);
+        header(&mem, 0x1fe0, CHUNK_HDR, true);
+        header(&mem, 0x1ff0, 0, true);
+        let found = |mem: &Fake| {
+            walk_chunks(&mut window(mem), 0x1000, 0x2000, None).map(|c| c.iter().map(|r| (r.addr, r.in_use)).collect())
+        };
+        let whole: Result<Vec<(u64, bool)>, String> = Ok(vec![(0x1000, true), (0x1040, true), (0x1080, true)]);
+        assert_eq!(found(&mem), whole);
+        // The header of size 0 alone, when there was no room for more.
+        header(&mem, 0x1080, 0xf70, true);
+        assert_eq!(found(&mem), whole);
+        header(&mem, 0x1080, 0xf60, true);
+        for field in [0, CHUNK_HDR | PREV_INUSE] {
+            mem.put_u64(0x1048, field);
+            assert_eq!(
+                found(&mem),
+                Err(format!("damaged at 0x1040: the chunk's size field {field:#x} is impossible")),
+                "B's header {field:#x}"
+            );
         }
     }
 
