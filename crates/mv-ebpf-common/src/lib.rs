@@ -557,6 +557,15 @@ pub mod agent {
         /// when the program closes a library that held some); mviewer
         /// reports a rise as a loss.
         pub skipped_slots: AtomicU32,
+        /// Global-offset-table slots of the functions the agent takes over
+        /// bound to another definition of the function than the program's
+        /// (an allocator of a library's own, opened with `RTLD_DEEPBIND`, or
+        /// the C library of another namespace), which they keep: calls
+        /// through them are not traced. How many there are now, set after
+        /// each pass as `skipped_slots` is; mviewer warns of a rise. It lies
+        /// where the header had padding, so that an agent or an mviewer
+        /// from before it leaves it 0 or reads nothing.
+        pub foreign_slots: AtomicU32,
     }
 
     /// The control block of a ring, followed by its data. Fields written by

@@ -1922,6 +1922,16 @@ pub(crate) fn set_skipped_slots(n: u32) {
     }
 }
 
+/// Sets in the shared header how many slots of the functions the agent
+/// takes over are bound to another definition than the program's, which
+/// they keep: calls through them are not traced, and mviewer warns of a
+/// rise. Called from `got` while the memory is mapped.
+pub(crate) fn set_foreign_slots(n: u32) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        header().foreign_slots.store(n, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

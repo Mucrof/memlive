@@ -465,6 +465,7 @@ impl Agent {
             injected: self.injected.is_some(),
             warned_exec: false,
             skipped_seen: 0,
+            foreign_seen: 0,
             first_ring: 0,
             round: 0,
             unknown: 0,
@@ -1050,6 +1051,8 @@ struct Reader {
     /// Slots the agent reported it could not redirect (sealed), as last
     /// seen: the rise is reported as a loss.
     skipped_seen: u32,
+    /// The header's `foreign_slots` when last warned of.
+    foreign_seen: u32,
     /// The ring read first in the current round.
     first_ring: u32,
     /// Records read in the current round, against `MAX_BATCH`.
@@ -1833,6 +1836,32 @@ impl Reader {
                 let warning = format!(
                     "{skipped} of the program's allocator entry points are sealed (mseal) and could not be \
                      redirected to the agent: calls through them are not traced"
+                );
+                send_waiting(
+                    &p.tx,
+                    Message::warning(now, Collector::Agent, warning),
+                    &self.shared,
+                    self.clock,
+                    &self.stop,
+                );
+            }
+        }
+        // Slots bound to another definition than the program's, which
+        // keep it: an allocator of a library's own, say. Their calls are not
+        // the program's allocator's; a rise is warned of, since they are not
+        // traced.
+        let foreign = self.shared.header().foreign_slots.load(Ordering::Relaxed);
+        if foreign < self.foreign_seen {
+            self.foreign_seen = foreign;
+        }
+        if foreign > self.foreign_seen {
+            self.foreign_seen = foreign;
+            let now = (self.clock)();
+            if let Some(p) = self.procs.get(&self.pid) {
+                let warning = format!(
+                    "{foreign} of the program's slots for the functions the agent takes over are bound to another \
+                     definition than the program's (an allocator of a library's own, or a C library of another \
+                     namespace), and keep it: calls through them are not traced"
                 );
                 send_waiting(
                     &p.tx,

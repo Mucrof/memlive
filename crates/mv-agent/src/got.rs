@@ -8,9 +8,13 @@
 //! forgets the rules of module `unwind`), and the exec family, whose
 //! wrappers start the program executed with the agent preloaded. Every
 //! loaded object but the agent and the dynamic loader is looked at: its
-//! relocations of the types that fill GOT slots that name one of them. The
-//! C library's own calls to malloc go through its slots too, as they reach
-//! a preloaded malloc. Objects loaded later, however (the C library opens
+//! relocations of the types that fill GOT slots that name one of them, of
+//! which those that hold the program's definition are taken. A slot bound
+//! to another definition of the name keeps it (an allocator of a library's
+//! own, opened with `RTLD_DEEPBIND`, whose blocks the C library's `free`
+//! cannot take), and is counted for mviewer, which warns that calls
+//! through it are not traced. The C library's own calls to malloc go
+//! through its slots too, as they reach a preloaded malloc. Objects loaded later, however (the C library opens
 //! some itself: NSS, iconv), bind to the agent too: the entries of those
 //! functions in the symbol table of the object that defines them are
 //! pointed at it. A slot in a RELRO segment, read-only once relocated, and
@@ -18,8 +22,10 @@
 //! writable for the moment.
 //!
 //! Detaching writes the symbols' old values back, then gives every slot
-//! that points at the agent, whoever wrote it, the program's definition;
-//! the agent stays loaded, since a thread may still be inside it. The agent
+//! that points at the agent, whoever wrote it, the program's definition,
+//! which is what each held (one bound through a symbol the agent wrote
+//! would have been bound to that definition); the agent stays loaded,
+//! since a thread may still be inside it. The agent
 //! detaches by itself when mviewer is gone, from inside whatever call of the
 //! program noticed it.
 //!
@@ -254,20 +260,23 @@ unsafe fn patch() -> usize {
         if ATTACHED.load(Ordering::Acquire) != 0 {
             libc::dl_iterate_phdr(Some(patch_object), &mut pass as *mut Pass as *mut c_void);
             // Every object was visited: the slots it left are all those
-            // sealed now.
+            // sealed now, and all those bound to another definition.
             SKIPPED_SLOTS.store(pass.skipped, Ordering::Relaxed);
             publish_skipped();
+            crate::set_foreign_slots(pass.foreign);
         }
     });
     pass.written
 }
 
 /// What a pass of [`patch_object`] over the loaded objects counts: the
-/// slots it pointed at the agent, and those it could not, sealed.
+/// slots it pointed at the agent, those it could not, sealed, and those
+/// bound to another definition than the program's, which it left.
 #[derive(Default)]
 struct Pass {
     written: usize,
     skipped: u32,
+    foreign: u32,
 }
 
 unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_void {
@@ -276,7 +285,8 @@ unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_vo
         core::mem::transmute(REAL[DLOPEN].load(Ordering::Relaxed));
     let h = real(name, flags);
     // Its slots bind to the agent through the symbols already; this also
-    // takes those it bound to another definition of the same name.
+    // takes those it bound to the program's definition all the same (its
+    // symbol sealed, say), and counts those bound to another.
     if !h.is_null() && ATTACHED.load(Ordering::Acquire) != 0 {
         patch();
     }
@@ -530,6 +540,20 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
         if real == 0 || old == target || old == 0 {
             return;
         }
+        // Only a slot that holds the program's definition (found by a
+        // review: a slot bound to an allocator of a library's own was
+        // taken, the agent passed its calls on to the C library, whose free
+        // aborted on the library's blocks, and detaching wrote the C
+        // library's functions into it for good). One bound to another
+        // definition keeps it, counted; one not bound yet, which holds its
+        // object's PLT code, binds to the agent through the definition's
+        // symbol at its first call ([`bind`]).
+        if old != real {
+            if defines(old, name) {
+                pass.foreign += 1;
+            }
+            return;
+        }
         let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
         if write(at, target, in_relro.then_some(libc::PROT_READ)) {
             pass.written += 1;
@@ -674,6 +698,37 @@ pub(crate) unsafe fn definition(name: &CStr) -> usize {
         return found;
     }
     first_definition(name.to_bytes())
+}
+
+/// Whether `addr` is a definition of `name` in a loaded object (but the
+/// agent and the dynamic loader): the value of a defined entry of that name
+/// in its symbol table. A slot that holds such an address is bound to that
+/// definition; one that holds an executable's canonical PLT entry, or its
+/// own object's PLT code (not bound yet), is not.
+unsafe fn defines(addr: usize, name: &[u8]) -> bool {
+    struct Look<'a> {
+        addr: usize,
+        name: &'a [u8],
+        found: bool,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let look = &mut *(data as *mut Look);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, look.name, |sym| {
+            if (*sym).st_shndx != SHN_UNDEF && d.base.wrapping_add((*sym).st_value as usize) == look.addr {
+                look.found = true;
+            }
+        });
+        look.found as c_int
+    }
+    let mut look = Look { addr, name, found: false };
+    // Called back by `dl_iterate_phdr` already: the loader's lock of its
+    // list is recursive, and no other is taken.
+    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    look.found
 }
 
 /// Whether `addr` is the value of an undefined symbol named `name` in a

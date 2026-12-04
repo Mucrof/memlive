@@ -921,6 +921,140 @@ fn mviewer_killed_mid_injection_leaves_the_program() {
     assert!(!maps.lines().any(|l| l.contains(" rwxp ")), "the stub's page is left in the program:\n{maps}");
 }
 
+/// A library that brings its own allocator: a malloc and a free of its own
+/// (a bump allocator in an arena of its own, whose blocks carry a mark its
+/// free checks and the C library's free rejects), which the library's own
+/// calls reach through its slots when it is opened with `RTLD_DEEPBIND`, as
+/// a plugin with an allocator of its own is; `take` and `give` call them.
+const OWN_ALLOCATOR: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#define MARK 0xdeeb1d0000000001ULL
+static char *arena;
+static size_t used;
+void *malloc(size_t n) {
+    if (!arena)
+        arena = mmap(0, 1UL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    n = (n + 15) & ~(size_t)15;
+    uint64_t *h = (uint64_t *)(arena + used);
+    used += n + 16;
+    h[0] = n;
+    h[1] = MARK;
+    return h + 2;
+}
+void free(void *p) {
+    if (!p) return;
+    uint64_t *h = (uint64_t *)p - 2;
+    if (h[1] != MARK) __builtin_trap();
+    h[1] = 0;
+}
+void *calloc(size_t a, size_t b) {
+    void *p = malloc(a * b);
+    memset(p, 0, a * b);
+    return p;
+}
+void *realloc(void *q, size_t n) {
+    void *p = malloc(n);
+    if (q) {
+        size_t o = ((uint64_t *)q - 2)[0];
+        memcpy(p, q, o < n ? o : n);
+        free(q);
+    }
+    return p;
+}
+void *take(size_t n) { return malloc(n); }
+void give(void *p) { free(p); }
+"#;
+
+/// Opens the library named by its argument with `RTLD_DEEPBIND` (its own
+/// definitions first, for its own calls), takes 1000 blocks from it and
+/// says "ready"; then, at each line it reads, gives them back and takes
+/// 1000 new ones, through the library, and says "done".
+const DEEPBIND_USER: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!h) { printf("error %s\n", dlerror()); return 1; }
+    void *(*take)(size_t) = (void *(*)(size_t))dlsym(h, "take");
+    void (*give)(void *) = (void (*)(void *))dlsym(h, "give");
+    static void *kept[1000];
+    for (int i = 0; i < 1000; i++) kept[i] = take(32 + i);
+    printf("ready\n");
+    fflush(stdout);
+    char line[16];
+    while (fgets(line, sizeof line, stdin)) {
+        for (int i = 0; i < 1000; i++) {
+            give(kept[i]);
+            kept[i] = take(32 + i);
+        }
+        printf("done\n");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// Has the program behind `stdin` and `lines` (process `pid`) do a round
+/// of its work, and asserts that it says "done" and lives.
+fn round(stdin: &mut std::process::ChildStdin, lines: &Receiver<String>, pid: u32, when: &str) {
+    writeln!(stdin).unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(10));
+    assert!(runs(pid), "{when}: the program died");
+    assert_eq!(said.as_deref(), Ok("done"), "{when}");
+}
+
+/// A library with an allocator of its own, opened with `RTLD_DEEPBIND` so
+/// that its own calls reach it, keeps it while the agent is loaded and
+/// after (found by a review): the agent pointed every slot named malloc or free
+/// at itself, whatever it held, and passed the calls on to the C library's
+/// functions, whose free then took the library's blocks and aborted the
+/// program; detaching wrote the C library's functions into those slots for
+/// good. mviewer warns of the slots left to it, whose calls are not traced.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
+    if !able() {
+        return;
+    }
+    let (Some(exe), Some(lib)) =
+        (build("deepbind_user", DEEPBIND_USER), build_library("own_allocator", OWN_ALLOCATOR, &[]))
+    else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&lib);
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    round(&mut stdin, &lines, pid, "with the agent loaded");
+    let mut warned = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while warned.is_none() && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            warned = batch.iter().find_map(|e| match &e.body {
+                Body::Warning { text, .. } if text.contains("another definition") => Some(text.to_string()),
+                _ => None,
+            });
+        }
+    }
+    eprintln!("own allocator: {warned:?}");
+    assert!(warned.is_some(), "no warning named the slots bound to the library's own allocator");
+    // No longer read: the reader's last sends fail at once.
+    drop(rx);
+    drop(reader);
+    round(&mut stdin, &lines, pid, "after the agent detached");
+}
+
 /// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
 /// (so that only main can take it), read what comes in: at "setuid" the one
 /// that reads it sets the program's user id to the one it has, which the C
