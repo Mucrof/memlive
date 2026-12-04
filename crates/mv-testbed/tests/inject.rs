@@ -1171,6 +1171,123 @@ fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     round(&mut stdin, &lines, pid, "after the agent detached");
 }
 
+/// Enters a new time namespace whose monotonic clock lags the machine's by
+/// half its uptime (at most 500 s), then forks: the child, in it, says
+/// "child PID" and runs as `CHURN` does, until its parent, which waits for
+/// it, dies. Says "unshared no" if the namespace could not be made.
+const TIME_NAMESPACE: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x80
+#endif
+#define THREADS 2
+static struct { _Atomic unsigned long n; char pad[56]; } pairs[THREADS];
+static void *churn(void *arg) {
+    long i = (long)arg;
+    for (;;) {
+        void *p = malloc(64);
+        __asm__ volatile("" : : "r"(p) : "memory");
+        free(p);
+        atomic_fetch_add_explicit(&pairs[i].n, 1, memory_order_relaxed);
+    }
+    return 0;
+}
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static int no(void) {
+    printf("unshared no\n");
+    fflush(stdout);
+    return 0;
+}
+int main(void) {
+    long lag = (long)(now() / 2);
+    if (lag > 500) lag = 500;
+    if (lag < 10 || unshare(CLONE_NEWTIME) != 0) return no();
+    char offsets[64];
+    snprintf(offsets, sizeof offsets, "monotonic -%ld 0", lag);
+    int fd = open("/proc/self/timens_offsets", O_WRONLY);
+    if (fd < 0 || write(fd, offsets, strlen(offsets)) < 0) return no();
+    close(fd);
+    pid_t child = fork();
+    if (child != 0) {
+        waitpid(child, 0, 0);
+        return 0;
+    }
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    printf("child %d lag %ld\n", (int)getpid(), lag);
+    fflush(stdout);
+    pthread_t t[THREADS];
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, churn, (void *)i);
+    unsigned long last = 0;
+    double then = now();
+    for (;;) {
+        struct timespec quarter = {0, 250000000};
+        nanosleep(&quarter, 0);
+        unsigned long n = 0;
+        for (int i = 0; i < THREADS; i++) n += atomic_load_explicit(&pairs[i].n, memory_order_relaxed);
+        double t = now();
+        printf("ns %.1f\n", (t - then) * 1e9 * THREADS / (double)(n - last + 1));
+        fflush(stdout);
+        last = n;
+        then = t;
+    }
+}
+"#;
+
+/// An agent left behind in a program whose monotonic clock lags mviewer's
+/// (in a time namespace, as a container restored on another machine is)
+/// stops by itself as in any other program (found by a review): its wait for
+/// room in a full ring took mviewer's last heartbeat, a time on mviewer's
+/// clock, for a recent one as long as its own clock had not reached it, so the
+/// program's allocating threads waited, 50 µs at a time, for as long as the
+/// clocks were apart, and the check that stops the agent, made after the wait,
+/// never came.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("time_namespace", TIME_NAMESPACE, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (parent, _stdin, lines) = spawn(Command::new(&exe));
+    let line = next_line(&lines);
+    let Some(pid) = after::<u32>(&line, "child") else {
+        eprintln!("skipped: no time namespace could be made here ({line})");
+        return;
+    };
+    let lag: u64 = after(&line, "lag").unwrap_or(0);
+    let _child = KillPid(pid);
+    let (mut helper, said) = stand_in(&format!("inject {pid}"));
+    wait_for(&said, "ready");
+    let recording = pair_ns(&lines, 4);
+    let stopped = kill_and_wait(&mut helper, pid, 4096);
+    let inert = pair_ns(&lines, 4);
+    eprintln!(
+        "clock {lag} s behind: {recording:.1} ns a pair recording, {inert:.1} after mviewer was killed, inert \
+         {stopped:.1} s after"
+    );
+    assert!(runs(pid), "the program ended");
+    drop(parent);
+}
+
 /// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
 /// (so that only main can take it), read what comes in: at "setuid" the one
 /// that reads it sets the program's user id to the one it has, which the C

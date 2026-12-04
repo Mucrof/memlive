@@ -665,17 +665,27 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
             }
             break;
         }
-        // Full. Wait while mviewer is reading (it looked in the last
-        // second), unless told to drop, or the agent stops. The reader was
-        // woken when the ring passed half full; it is woken again once per
-        // wait, in case it went back to sleep, but not per dropped record:
-        // a system call per call would cost more than the call.
+        // Full. Wait while mviewer is reading (its heartbeat moved in the
+        // last second, by this process's clock: see [`beat_still_ns`]),
+        // unless told to drop, or the agent stops; the heartbeat still for
+        // [`SILENT_NS`], the agent stops here, as [`check_heartbeat`] would,
+        // this record counted lost first. The reader was woken when the
+        // ring passed half full; it is woken again once per wait, in case
+        // it went back to sleep, but not per dropped record: a system call
+        // per call would cost more than the call.
+        let beat = header().heartbeat_ns.load(Ordering::Relaxed);
         let t = now();
-        let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
-        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive || STATE.load(Ordering::Relaxed) != ACTIVE {
+        let still = beat_still_ns(beat, t);
+        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0
+            || still >= 1_000_000_000
+            || STATE.load(Ordering::Relaxed) != ACTIVE
+        {
             r.lost.fetch_add(1, Ordering::Relaxed);
             let waited = if waited_since != 0 { t - waited_since } else { 0 };
             r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
+            if still > SILENT_NS {
+                stop(true);
+            }
             return waited;
         }
         if waited_since == 0 {
@@ -1033,18 +1043,31 @@ impl Call<'_> {
 /// Looks at mviewer's heartbeat `beat`, read at time `now` or just before.
 /// mviewer's reader moves it at every round; if it stood still for
 /// [`SILENT_NS`], mviewer is gone (killed, or its terminal closed) or stopped,
-/// and the agent stops by itself. The heartbeat is compared with what the agent
-/// saw of it before rather than with the agent's clock, which in another time
-/// namespace may be offset from mviewer's. The time is stored before the value:
-/// a thread that sees the value sees when it moved, or later.
+/// and the agent stops by itself.
 #[inline(always)]
 unsafe fn check_heartbeat(beat: u64, now: u64) {
+    if beat_still_ns(beat, now) > SILENT_NS {
+        stop(true);
+    }
+}
+
+/// How long mviewer's heartbeat `beat`, read at time `now` or just before,
+/// has stood still by this process's clock: 0 if it moved since the agent
+/// last saw it. Its value, a time on mviewer's clock, is compared only with
+/// what the agent saw of it before, never with the agent's clock, which in
+/// another time namespace may be offset from mviewer's (the wait for room
+/// in a full ring compared them until a review found it: with the program's
+/// clock behind, its threads waited for as long as the clocks were apart
+/// once mviewer was gone). The time is stored before the value: a thread
+/// that sees the value sees when it moved, or later.
+#[inline(always)]
+fn beat_still_ns(beat: u64, now: u64) -> u64 {
     if beat != BEAT_SEEN.load(Ordering::Acquire) {
         BEAT_MOVED_NS.store(now, Ordering::Relaxed);
         BEAT_SEEN.store(beat, Ordering::Release);
-    } else if now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed)) > SILENT_NS {
-        stop(true);
+        return 0;
     }
+    now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed))
 }
 
 /// Another writer moved the head of the calling thread's ring `index`, or
