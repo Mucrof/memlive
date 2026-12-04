@@ -915,3 +915,134 @@ fn mviewer_killed_mid_injection_leaves_the_program() {
     assert!(runs(pid), "the program died when mviewer was killed mid-injection");
     assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
 }
+
+/// A non-PIE program that takes the addresses of `malloc` and `free`, as
+/// python3 does: for those addresses to be the same everywhere, its
+/// undefined symbols for them carry the PLT stubs it calls them through
+/// (canonical PLT entries), and the dynamic loader's lookup returns those.
+/// Says "ready", then for each line it reads (waiting idle in `read`, with
+/// no allocation) allocates 2000 times, through the pointers and directly,
+/// and says "allocated".
+const CANONICAL_PLT: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+void *(*volatile take)(size_t);
+void (*volatile give)(void *);
+static void *volatile kept;
+int main(void) {
+    char line[16];
+    /* Taken in code, as python3 does: non-PIE code holds the address as a
+       constant, which the linker can only make the PLT stub's (a static
+       initializer would be relocated to the C library's at run time). */
+    take = malloc;
+    give = free;
+    printf("ready\n");
+    fflush(stdout);
+    while (read(0, line, sizeof line) > 0) {
+        for (int i = 0; i < 1000; i++) {
+            kept = take(64 + i);
+            give(kept);
+            kept = malloc(64 + i);
+            free(kept);
+        }
+        printf("allocated\n");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// A program whose executable has canonical PLT entries for `malloc` and
+/// `free` (a non-PIE executable that takes their addresses, as python3)
+/// survives the agent and is traced: the functions the agent calls after
+/// recording are the C library's, not those stubs, which jump through the
+/// slots the agent points at itself and so led back into it until the
+/// stack ran out (an idle python3 died so at its first allocation after
+/// `mviewer record -p`). The program is idle while the agent loads, and
+/// allocates again once it is detached, through the slots given back.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_program_with_canonical_plt_entries_survives_the_agent() {
+    if !able() {
+        return;
+    }
+    // Frame pointers kept, for the safe-point walk; code and executable
+    // not position-independent, for the canonical PLT entries.
+    let flags = ["-fno-omit-frame-pointer", "-fno-pie", "-no-pie"];
+    let Some(exe) = build_with("plt", CANONICAL_PLT, &flags) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "the program died at its first allocations after the agent was loaded");
+    assert_eq!(said.as_deref(), Ok("allocated"));
+    let mut allocs = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while allocs < 2000 && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            allocs += batch.iter().filter(|e| matches!(e.body, Body::Alloc { .. })).count();
+        }
+    }
+    assert!(allocs >= 2000, "only {allocs} of the program's 2000 allocations arrived through the agent");
+    // No longer read: the reader's last sends fail at once.
+    drop(rx);
+    drop(reader);
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "the program died at its allocations after the agent was detached");
+    assert_eq!(said.as_deref(), Ok("allocated"), "the program did not allocate after the agent was detached");
+}
+
+/// python3, idle while the agent loads, then allocating, then allocating
+/// again once the agent is detached: Ubuntu's is a non-PIE executable with
+/// canonical PLT entries for `malloc` and `free` (see the test above), and
+/// died at its first allocation. Each line it reads makes 1000 blocks of
+/// 1000 bytes, which its own allocator takes from `malloc`. Skipped where
+/// there is no python3.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn an_idle_python3_survives_the_agent() {
+    if !able() {
+        return;
+    }
+    if Command::new("python3").args(["-c", "pass"]).status().is_err() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let script = "import sys\nprint('ready', flush=True)\nfor line in sys.stdin:\n    \
+                  x = [bytearray(1000) for _ in range(1000)]\n    print('allocated', flush=True)\n";
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", script]);
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "python3 died at its first allocations after the agent was loaded");
+    assert_eq!(said.as_deref(), Ok("allocated"));
+    let mut allocs = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while allocs < 1000 && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            allocs += batch.iter().filter(|e| matches!(e.body, Body::Alloc { .. })).count();
+        }
+    }
+    assert!(allocs >= 1000, "only {allocs} of python3's 1000 blocks arrived through the agent");
+    drop(rx);
+    drop(reader);
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "python3 died at its allocations after the agent was detached");
+    assert_eq!(said.as_deref(), Ok("allocated"), "python3 did not allocate after the agent was detached");
+}

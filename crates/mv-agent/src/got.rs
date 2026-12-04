@@ -148,7 +148,7 @@ pub fn attached() -> bool {
 /// the agent's memory files.
 pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     for (i, name) in NAMES.iter().enumerate() {
-        REAL[i].store(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize, Ordering::Relaxed);
+        REAL[i].store(definition(name), Ordering::Relaxed);
     }
     RINGS_FD.store(rings_fd, Ordering::Relaxed);
     LIB_FD.store(lib_fd, Ordering::Relaxed);
@@ -383,8 +383,7 @@ fn own_base() -> usize {
     info.dli_fbase as usize
 }
 
-/// What an object's dynamic section says, as the dynamic loader left it
-/// (its addresses made absolute).
+/// What an object's dynamic section says, its addresses made absolute.
 struct Dynamic {
     base: usize,
     symtab: usize,
@@ -406,10 +405,18 @@ unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     }
     let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
     let mut dynamic = None;
+    // Whether the dynamic loader made the section's addresses absolute in
+    // place, which it does only where the section's segment is writable:
+    // the kernel's vDSO has it read-only (`PF_R` alone), and its addresses
+    // stay offsets from its base (0x248 for its symbols here).
+    let mut relocated = true;
     let mut relro = (0usize, 0usize);
     for p in phdrs {
         match p.p_type {
-            libc::PT_DYNAMIC => dynamic = Some(base + p.p_vaddr as usize),
+            libc::PT_DYNAMIC => {
+                dynamic = Some(base + p.p_vaddr as usize);
+                relocated = p.p_flags & libc::PF_W != 0;
+            }
             libc::PT_GNU_RELRO => relro = (base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize),
             _ => {}
         }
@@ -418,13 +425,14 @@ unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let mut e = dynamic? as *const Dyn;
     while (*e).d_tag != DT_NULL {
         let v = (*e).d_un as usize;
+        let at = if relocated || v == 0 { v } else { base + v };
         match (*e).d_tag {
-            DT_SYMTAB => d.symtab = v,
-            DT_STRTAB => d.strtab = v,
-            DT_GNU_HASH => d.gnu_hash = v,
-            DT_JMPREL => d.jmprel = v,
+            DT_SYMTAB => d.symtab = at,
+            DT_STRTAB => d.strtab = at,
+            DT_GNU_HASH => d.gnu_hash = at,
+            DT_JMPREL => d.jmprel = at,
             DT_PLTRELSZ => d.jmpsz = v,
-            DT_RELA => d.rela = v,
+            DT_RELA => d.rela = at,
             DT_RELASZ => d.relasz = v,
             _ => {}
         }
@@ -585,6 +593,88 @@ unsafe fn each_symbol(d: &Dynamic, name: &[u8], mut f: impl FnMut(*mut libc::Elf
     }
 }
 
+/// Where the program's calls of `name` end up: the definition the dynamic
+/// loader's lookup in the program finds (`dlsym` with `RTLD_DEFAULT`), or,
+/// when that is an executable's canonical PLT entry, the first other
+/// loaded object that defines the name. A non-PIE executable that takes
+/// the address of a function it imports (python3 takes `malloc`'s and
+/// `free`'s) carries an undefined symbol whose value is the PLT stub it
+/// calls the function through, so that the function has one address
+/// everywhere, and the lookup returns that stub. The stub jumps through
+/// the executable's own slot for the function, which the agent points at
+/// itself: called as the next function, it led back into the agent, which
+/// called it again, until the thread's stack ran out. The object the
+/// executable's slot was bound to is the first in load order, after the
+/// executable, that defines the name; the agent and the dynamic loader are
+/// passed over. Calls the dynamic loader, which must not be busy in this
+/// thread.
+pub(crate) unsafe fn definition(name: &CStr) -> usize {
+    let found = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize;
+    if found == 0 || !plt_entry(found, name.to_bytes()) {
+        return found;
+    }
+    first_definition(name.to_bytes())
+}
+
+/// Whether `addr` is the value of an undefined symbol named `name` in a
+/// loaded object: an executable's canonical PLT entry for the function.
+unsafe fn plt_entry(addr: usize, name: &[u8]) -> bool {
+    struct Look<'a> {
+        addr: usize,
+        name: &'a [u8],
+        stub: bool,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let look = &mut *(data as *mut Look);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, look.name, |sym| {
+            if (*sym).st_shndx == SHN_UNDEF && d.base.wrapping_add((*sym).st_value as usize) == look.addr {
+                look.stub = true;
+            }
+        });
+        look.stub as c_int
+    }
+    let mut look = Look { addr, name, stub: false };
+    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    look.stub
+}
+
+/// The address of the first definition of `name` among the loaded objects,
+/// in load order, the agent and the dynamic loader aside; 0 if there is
+/// none, or if it is an indirect function (`STT_GNU_IFUNC`), whose address
+/// only its resolver knows: the name is then not taken over.
+unsafe fn first_definition(name: &[u8]) -> usize {
+    struct Find<'a> {
+        name: &'a [u8],
+        found: Option<usize>,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let find = &mut *(data as *mut Find);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, find.name, |sym| {
+            let s = &*sym;
+            // STB_GLOBAL (1) or STB_WEAK (2); STT_GNU_IFUNC is type 10.
+            let binding = s.st_info >> 4;
+            if find.found.is_none() && s.st_shndx != SHN_UNDEF && s.st_value != 0 && (binding == 1 || binding == 2) {
+                find.found = Some(if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize });
+            }
+        });
+        find.found.is_some() as c_int
+    }
+    let mut find = Find { name, found: None };
+    libc::dl_iterate_phdr(Some(visit), &mut find as *mut Find as *mut c_void);
+    find.found.unwrap_or(0)
+}
+
+/// An undefined symbol's section index.
+const SHN_UNDEF: u16 = 0;
+
 /// The protection of a loaded segment with program header flags `flags`.
 fn prot_of(flags: u32) -> c_int {
     // ELF's PF_X, PF_W and PF_R.
@@ -672,4 +762,34 @@ unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
 
 unsafe fn sys_mprotect(start: usize, len: usize, prot: c_int) -> libc::c_long {
     libc::syscall(libc::SYS_mprotect, start, len, prot as libc::c_long)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookups read the symbols of every loaded object, the kernel's
+    /// vDSO included, whose dynamic section holds offsets where the others
+    /// hold addresses (read as addresses, they faulted in every program the
+    /// agent was loaded into): in this position-independent test program,
+    /// the C library's `malloc` is what the dynamic loader finds, no
+    /// canonical PLT entry stands in for it, and it is the first definition
+    /// in load order.
+    #[test]
+    fn the_c_librarys_malloc_is_found_through_every_loaded_object() {
+        // SAFETY: valid names and a valid handle; the dynamic loader is not
+        // busy in this thread.
+        unsafe {
+            let c = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            assert!(!c.is_null(), "the C library is loaded");
+            let in_c = libc::dlsym(c, c"malloc".as_ptr()) as usize;
+            let found = libc::dlsym(libc::RTLD_DEFAULT, c"malloc".as_ptr()) as usize;
+            assert_ne!(in_c, 0);
+            assert!(!plt_entry(found, b"malloc"), "no undefined symbol has the value of malloc");
+            assert_eq!(definition(c"malloc"), found);
+            assert_eq!(first_definition(b"malloc"), in_c);
+            assert_eq!(first_definition(b"mv_agent_no_such_function"), 0);
+            libc::dlclose(c);
+        }
+    }
 }
