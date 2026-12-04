@@ -3,6 +3,7 @@
  *   untrusted rings
  *   untrusted forge SIBLING
  *   untrusted images N
+ *   untrusted forks N
  *   untrusted idle
  *   untrusted dlmopen
  *
@@ -42,6 +43,14 @@
  * the fallback ring), allocates and frees the ten blocks of 12345 bytes,
  * prints "done", and waits for its input to close.
  *
+ * `forks` names a new process as its child in each of N records: it finds
+ * its ring as above, then writes into the fallback ring, as fast as the
+ * ring takes them, N records that say it forked a child, each naming
+ * another pid from 5000000 up (above any pid_max), written as that child's
+ * own. It writes them in two halves: after the first it prints "half" and
+ * waits for a line on its input. Then it prints "forged N", allocates and
+ * frees the ten blocks, prints "done", and waits for its input to close.
+ *
  * `idle` prints "waiting", then allocates and frees a block every 10 ms
  * while it waits for a line on its input (the test meanwhile replaces its
  * files, or loads the agent into it); at each line it allocates and frees
@@ -57,6 +66,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -107,6 +117,7 @@ _Static_assert(sizeof(struct record) == 64, "the agent's record header");
 #define FUNC_MALLOC 1
 /* Above any pid_max Linux allows. */
 #define NO_PID 4194311
+#define FORGED_PIDS 5000000
 
 static struct ring *ring_at(char *base, uint32_t i, uint32_t ring_bytes) {
     return (struct ring *)(base + HEADER_BYTES + (size_t)i * (sizeof(struct ring) + ring_bytes));
@@ -338,6 +349,42 @@ static void images(int n) {
     finish();
 }
 
+/* See the comment at the top. */
+static void forks(uint64_t count) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    struct header *h = (struct header *)found.base;
+    struct ring *fallback = ring_at(found.base, h->slots, h->ring_bytes);
+    uint32_t size = h->fallback_bytes;
+    pid_t me = getpid();
+    uint64_t n = 0;
+    for (uint64_t end = count / 2;; end = count) {
+        while (n < end) {
+            uint64_t head = fallback->head, tail = __atomic_load_n(&fallback->tail, __ATOMIC_ACQUIRE);
+            int k = 0;
+            for (; k < 256 && n < end && head + 128 - tail <= size; k++, n++) {
+                uint32_t child = FORGED_PIDS + (uint32_t)n;
+                head = put_record(fallback, size, head, KIND_FORK, child, me, child);
+            }
+            __atomic_store_n(&fallback->head, head, __ATOMIC_RELEASE);
+            if (k == 0)
+                sched_yield();
+        }
+        if (end == count)
+            break;
+        puts("half");
+        fflush(stdout);
+        char line[64];
+        if (!fgets(line, sizeof line, stdin)) {
+            puts("no line after the first half");
+            exit(1);
+        }
+    }
+    printf("forged %llu\n", (unsigned long long)n);
+    finish();
+}
+
 /* A child forked with _Fork, which runs no fork handler: it waits without
  * allocating until it is ended. */
 static pid_t quiet_child(void) {
@@ -419,7 +466,7 @@ static void idle(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|idle|dlmopen\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|idle|dlmopen\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
@@ -428,6 +475,8 @@ int main(int argc, char **argv) {
         forge(atoi(argv[2]));
     else if (strcmp(argv[1], "images") == 0 && argc == 3)
         images(atoi(argv[2]));
+    else if (strcmp(argv[1], "forks") == 0 && argc == 3)
+        forks(strtoull(argv[2], NULL, 10));
     else if (strcmp(argv[1], "idle") == 0)
         idle();
     else if (strcmp(argv[1], "dlmopen") == 0) {

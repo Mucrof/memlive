@@ -9,9 +9,10 @@
 //! agent, and counts what it could not read as lost. `untrusted forge` writes
 //! records that name processes as its children which are not, or not as the
 //! records say: mviewer follows only the children the kernel confirms, and
-//! counts the records of the others as lost. `untrusted images` writes records
-//! that would have the reader read one ring inside another without end: mviewer
-//! reads on.
+//! counts the records of the others as lost. `untrusted images` and `forks`
+//! write records that would have the reader read one ring inside another
+//! without end, and a new child in every record: mviewer reads on, and its
+//! memory stays small.
 //!
 //! The files the program maps are the program's to replace: a C library
 //! replaced on disk, or replaced by links to `/dev/zero`, to a FIFO and to a
@@ -304,6 +305,57 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
     eprintln!("{rings} rings of 64 records each: {seen:?}");
     assert!(rings > 2, "the program took no ring");
     assert_eq!((seen.markers, seen.lost(Loss::AgentDamaged)), (10, 0), "{seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
+/// `untrusted forks`: a million records that each name a new pid as the
+/// program's child. Each is refused, no process having that pid, and
+/// counted; the reader kept every pid it refused, or set apart as a child
+/// not followed, for ever, with why it refused it, and grew by 81 MiB for
+/// these, and more for every record after, as long as the program went on. Now
+/// it forgets those that are gone: over the second half of the records, once
+/// the first half is refused, it does not grow.
+#[cfg(untrusted_program)]
+#[test]
+fn records_that_each_name_a_new_child_leave_the_reader_small() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let count = 1_000_000;
+    let (mut child, mut stdin, lines, reader, rx) = launched(&["forks", &count.to_string()], None);
+    let (mut half, mut done, mut seen) = (None, false, Tally::default());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !(done && seen.markers >= 10 && seen.lost(Loss::AgentRefused) >= count) {
+        assert!(Instant::now() < deadline, "the program or the reader stopped short: {seen:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+            if line == "half" {
+                half = Some(None);
+            }
+        }
+        assert!(seen.take(&rx), "the reader stopped: {seen:?}");
+        // The first half refused: what the reader holds once it has read
+        // that many, its buffers and the rings' pages among it.
+        if half == Some(None) && seen.lost(Loss::AgentRefused) >= count / 2 {
+            half = Some(Some(memory().0));
+            writeln!(stdin, "go on").expect("writing to the program");
+        }
+    }
+    let Some(Some(at_half)) = half else { panic!("the program never said it wrote half: {seen:?}") };
+    let grown = memory().0.saturating_sub(at_half);
+    eprintln!(
+        "{count} children named, {} records refused; the test grew by {} kB over the second half",
+        seen.lost(Loss::AgentRefused),
+        grown >> 10
+    );
+    assert_eq!(seen.lost(Loss::AgentRefused), count, "{seen:?}");
+    assert!(grown < 4 << 20, "the test grew by {} kB over the second half", grown >> 10);
     drop(rx);
     drop(reader);
     drop(stdin);

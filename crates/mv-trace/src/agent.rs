@@ -440,9 +440,10 @@ impl Agent {
             shared: self.shared,
             stop: stop.clone(),
             procs: FastMap::from_iter([(pid, target)]),
-            ignored: FastMap::default(),
-            refused: FastMap::default(),
+            ignored: SetApart::default(),
+            refused: SetApart::default(),
             refusals: Vec::new(),
+            more_refusals: 0,
             refused_records: 0,
             owner: kin(pid).and_then(|k| k.owner),
             streams,
@@ -1004,6 +1005,57 @@ fn boot_ticks() -> u64 {
     (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / (1_000_000_000 / hz).max(1)
 }
 
+/// The processes refused that a report names, each by its pid and why;
+/// the others it counts.
+const NAMED: usize = 8;
+
+/// Processes set apart by pid (children not followed, or processes
+/// refused), each with when it started, or `None` when no process had its
+/// pid then: a later process with its pid is not one of them. The program
+/// can name a new process in every record of the agent's memory, so past a
+/// limit the processes that are gone, or are others by now, are forgotten: a
+/// record of one of them then goes where a record of an unknown process goes,
+/// which is nowhere either. The limit is twice what is left after that, and
+/// [`SetApart::LIMIT`] at least.
+#[derive(Default)]
+struct SetApart {
+    pids: FastMap<u32, Option<u64>>,
+    limit: usize,
+}
+
+impl SetApart {
+    const LIMIT: usize = 1024;
+
+    fn insert(&mut self, pid: u32, started: Option<u64>) {
+        self.pids.insert(pid, started);
+        if self.pids.len() > self.limit.max(Self::LIMIT) {
+            self.pids.retain(|&pid, started| {
+                started.is_some_and(|started| process_state(pid).is_some_and(|(t, _)| t == started))
+            });
+            self.limit = 2 * self.pids.len();
+        }
+    }
+
+    fn remove(&mut self, pid: u32) {
+        self.pids.remove(&pid);
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        self.pids.contains_key(&pid)
+    }
+
+    /// Whether `pid` is a process set apart, rather than a later process
+    /// with its pid: one gone, or with the same start, when that is known;
+    /// otherwise as long as no process has the pid.
+    fn holds(&self, pid: u32) -> bool {
+        match self.pids.get(&pid) {
+            None => false,
+            Some(None) => process_state(pid).is_none(),
+            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
+        }
+    }
+}
+
 struct Reader {
     shared: Arc<Shared>,
     /// Set when the [`AgentReader`] is dropped: one last round, then the
@@ -1011,16 +1063,17 @@ struct Reader {
     stop: Arc<AtomicBool>,
     /// The processes followed, by pid: the target and its children.
     procs: FastMap<u32, Proc>,
-    /// Children that are not followed, whose records are dropped, with
-    /// when each started, to tell it from a later process with its pid.
-    ignored: FastMap<u32, Option<u64>>,
+    /// Children that are not followed, whose records are dropped.
+    ignored: SetApart,
     /// Processes the agent's memory named as children that the kernel did
-    /// not confirm (see [`Reader::unconfirmed`]), with when each started:
-    /// their records are dropped and counted lost.
-    refused: FastMap<u32, Option<u64>>,
-    /// The processes refused since the last report, and why, for its
-    /// warning; and the records of refused processes dropped since.
+    /// not confirm (see [`Reader::unconfirmed`]): their records are
+    /// dropped and counted lost.
+    refused: SetApart,
+    /// The first processes refused since the last report, and why, for its
+    /// warning ([`NAMED`] at most), and how many more; and the records of
+    /// refused processes dropped since.
     refusals: Vec<(u32, String)>,
+    more_refusals: u64,
     refused_records: u64,
     /// Who owned the target's files in /proc when reading began (see
     /// [`Kin::owner`]).
@@ -1200,16 +1253,6 @@ impl Reader {
     /// Drops the records of `pid` from now on: a child not followed.
     fn ignore(&mut self, pid: u32) {
         self.ignored.insert(pid, process_state(pid).map(|(t, _)| t));
-    }
-
-    /// Whether `pid` is a child not followed, rather than a later process
-    /// with its pid.
-    fn is_ignored(&self, pid: u32) -> bool {
-        match self.ignored.get(&pid) {
-            None => false,
-            Some(None) => true,
-            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
-        }
     }
 
     /// Sleeps for `timeout`, or until a thread bumps the wake word past
@@ -1461,7 +1504,7 @@ impl Reader {
                 self.refused_records += 1;
                 return;
             }
-            if self.ignored.contains_key(&pid) {
+            if self.ignored.contains(pid) {
                 return;
             }
             if !self.adopt(pid, ring) {
@@ -1546,7 +1589,7 @@ impl Reader {
     fn forked(&mut self, h: &RecordHeader, name: &str) {
         let (child, parent, forking) = (h.args[0] as u32, h.args[1] as u32, h.args[2] as u32);
         // A fork makes a new process, also where an earlier one had its pid.
-        self.ignored.remove(&child);
+        self.ignored.remove(child);
         if self.procs.contains_key(&child) {
             return;
         }
@@ -1559,7 +1602,7 @@ impl Reader {
         if let Some(why) = self.unconfirmed(child, parent, h.pid) {
             return self.refuse(child, why);
         }
-        self.refused.remove(&child);
+        self.refused.remove(child);
         let Some(p) = self.procs.get_mut(&parent) else { return };
         let fork = Body::Fork { child, name: name.into() };
         p.held.push(Event { ts_ns: h.ts_ns, tid: forking, src: Source::Agent, body: fork });
@@ -1592,10 +1635,10 @@ impl Reader {
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
         }
-        if self.is_ignored(pid) {
+        if self.ignored.holds(pid) {
             return;
         }
-        self.ignored.remove(&pid);
+        self.ignored.remove(pid);
         if self.is_refused(parent) {
             return self.refuse(pid, format!("its parent, process {parent}, was not followed either"));
         }
@@ -1605,7 +1648,7 @@ impl Reader {
         if let Some(why) = self.unconfirmed(pid, parent, h.pid) {
             return self.refuse(pid, why);
         }
-        self.refused.remove(&pid);
+        self.refused.remove(pid);
         let Some(p) = self.procs.get_mut(&parent) else { return };
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::Fork { child: pid, name: name.into() }));
         let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, pid, false, Source::Agent)) else {
@@ -1667,17 +1710,17 @@ impl Reader {
     fn refuse(&mut self, pid: u32, why: String) {
         self.refused.insert(pid, process_state(pid).map(|(t, _)| t));
         self.refused_records += 1;
-        self.refusals.push((pid, why));
+        if self.refusals.len() < NAMED {
+            self.refusals.push((pid, why));
+        } else {
+            self.more_refusals += 1;
+        }
     }
 
     /// Whether `pid` is a process refused, rather than a later process
     /// with its pid.
     fn is_refused(&self, pid: u32) -> bool {
-        match self.refused.get(&pid) {
-            None => false,
-            Some(None) => true,
-            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
-        }
+        self.refused.holds(pid)
     }
 
     /// Whether `pid` still runs, as the process followed under that pid.
@@ -1862,16 +1905,16 @@ impl Reader {
         }
         let count = std::mem::take(&mut self.refused_records);
         let refusals = std::mem::take(&mut self.refusals);
+        let more = std::mem::take(&mut self.more_refusals);
         let now = (self.clock)();
         let Some(target) = self.procs.get_mut(&self.pid) else { return };
         if count > 0 {
             target.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentRefused, count }));
         }
         // Each by its pid and why, up to a few.
-        const NAMED: usize = 8;
-        let mut named: Vec<String> = refusals.iter().take(NAMED).map(|(pid, why)| format!("{pid} ({why})")).collect();
-        if refusals.len() > NAMED {
-            named.push(format!("{} more", refusals.len() - NAMED));
+        let mut named: Vec<String> = refusals.iter().map(|(pid, why)| format!("{pid} ({why})")).collect();
+        if more > 0 {
+            named.push(format!("{more} more"));
         }
         let warning = if refusals.is_empty() {
             format!("mviewer dropped {count} more records of processes it did not follow")
@@ -1939,5 +1982,36 @@ pub fn self_test() -> Result<String> {
         (true, 1) => Ok(format!("started inside {program}")),
         (false, _) => bail!("{program} failed with the agent loaded ({status})"),
         (true, _) => bail!("{program} ran, but the agent did not start in it"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program can name a new process in every record of the agent's
+    /// memory: the processes set apart that are gone are forgotten past the
+    /// limit, one that still runs as it did is kept, and a process that has the
+    /// pid of one set apart, which had none or started at another time, is not
+    /// taken for it.
+    #[test]
+    fn processes_set_apart_are_forgotten_once_gone() {
+        let me = std::process::id();
+        let started = process_state(me).map(|(t, _)| t);
+        assert!(started.is_some(), "this process's start");
+        let mut set = SetApart::default();
+        set.insert(me, started);
+        // Above any pid_max: no process has these.
+        for pid in 5_000_000..5_100_000 {
+            set.insert(pid, None);
+            assert!(set.pids.len() <= SetApart::LIMIT + 1, "{} kept", set.pids.len());
+        }
+        assert!(set.contains(me) && set.holds(me), "this process, running as it did");
+        assert!(set.holds(5_099_999), "a pid no process has");
+        let mut later = SetApart::default();
+        later.insert(me, None);
+        assert!(!later.holds(me), "a process with a pid that had none");
+        later.insert(me, started.map(|t| t + 1));
+        assert!(!later.holds(me), "a process that started at another time");
     }
 }
