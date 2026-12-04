@@ -495,6 +495,16 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
 
 #[tracepoint]
 pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
+    // A thread's entries go with it, also when its process is no longer
+    // watched, as a child mviewer does not follow, or one sharing the
+    // target's memory whose first thread ended first: a plain hash map
+    // keeps an entry until it is removed.
+    let tid = bpf_get_current_pid_tgid() as u32;
+    let _ = LAST_SP.remove(&tid);
+    let _ = LIVE_SCRATCH.remove(&tid);
+    let _ = ENTERED.remove(&tid);
+    let _ = STASH.remove(&tid);
+    let _ = ALLOC_STATE.remove(&tid);
     let Some((tid, tgid, role)) = tracked() else { return 0 };
     let Some(cfg) = config() else { return 0 };
     let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
@@ -502,11 +512,6 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     if (shares && (group_dead != 0 || tid == tgid)) || (role == role::FORKED && group_dead != 0) {
         let _ = TARGETS.remove(&tgid);
     }
-    let _ = LAST_SP.remove(&tid);
-    let _ = LIVE_SCRATCH.remove(&tid);
-    let _ = ENTERED.remove(&tid);
-    let _ = STASH.remove(&tid);
-    let _ = ALLOC_STATE.remove(&tid);
     emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]), lost::RING_THREADS);
     0
 }
@@ -627,8 +632,17 @@ struct AllocState {
     ret_addr: u64,
 }
 
+/// The allocation calls in progress, by thread: an entry is made at the
+/// entry of a thread's outermost call and removed at its return, or at the
+/// thread's exit for a call that never returned. A plain hash map, not an
+/// LRU one: a full LRU map makes room for an insert by taking another
+/// thread's element and reusing it at once, while that thread's programs
+/// may still hold it, and two threads then share one state, which hides
+/// frees and allocations without counting them. Here an element is only
+/// used by its own thread. A call that finds the map full keeps no state,
+/// and is counted lost at its return.
 #[map]
-static ALLOC_STATE: LruHashMap<u32, AllocState> = LruHashMap::with_max_entries(16384, 0);
+static ALLOC_STATE: HashMap<u32, AllocState> = HashMap::with_max_entries(16384, 0);
 
 /// Live blocks in state mode. Not preallocated (flag 1, BPF_F_NO_PREALLOC),
 /// so it costs nothing in the default event mode. The loader sets its size.
@@ -909,9 +923,9 @@ fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
 pub fn alloc_return(ctx: RetProbeContext) -> u32 {
     let Some((tid, tgid, _)) = tracked() else { return 0 };
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else {
-        // The call's state is gone: evicted, or never made, since its
-        // entry; or the call was in flight when tracing started, which a
-        // thread never seen entering one shows.
+        // The call has no state: the table was full at its entry, or the
+        // call was in flight when tracing started, which a thread never
+        // seen entering one shows.
         count_lost(if has_entered(tid, entered::ALLOC) { lost::STATE_HEAP } else { lost::FLIGHT_HEAP });
         allocation_lost(tid, tgid, ctx.ret());
         return 0;
@@ -930,25 +944,36 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             return 0;
         }
     }
+    report_allocation(&ctx, tid, st);
+    // The outermost call returned: its entry goes, so that the table holds
+    // only the calls in progress.
+    let _ = ALLOC_STATE.remove(&tid);
+    0
+}
+
+/// Reports the allocation whose outermost call returns, from its state
+/// `st` and its result: a record, or in state mode a block of `LIVE`.
+#[inline(always)]
+fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
     let (size, addr) = size_and_addr(st, ctx.ret());
-    // SAFETY: as above.
+    // SAFETY: the calling thread's own `ALLOC_STATE` entry.
     let realloc = matches!(unsafe { (*st).func }, func::REALLOC | func::REALLOCARRAY);
     if addr == 0 && !(realloc && size == 0) {
         // Failed (realloc(p, 0) returning NULL is a free, not a failure).
-        return 0;
+        return;
     }
-    let Some(cfg) = config() else { return 0 };
+    let Some(cfg) = config() else { return };
     if !realloc && size < cfg.min_alloc {
-        return 0;
+        return;
     }
     if cfg.alloc_state_mode != 0 {
-        live_update(&ctx, tid, st, addr, size, realloc);
-        return 0;
+        live_update(ctx, tid, st, addr, size, realloc);
+        return;
     }
     if cfg.stack_window != 0 {
         let Some(mut entry) = EVENTS.reserve::<AllocWindowRecord>(0) else {
             count_lost(lost::RING_HEAP);
-            return 0;
+            return;
         };
         let w = entry.as_mut_ptr();
         let regs = ctx.as_ptr() as *const u8;
@@ -957,7 +982,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         // safely, and write at most the given number of bytes (zeros on a
         // failure) into the record, never onto this program's stack.
         unsafe {
-            fill_alloc(&ctx, st, addr, &mut (*w).a);
+            fill_alloc(ctx, st, addr, &mut (*w).a);
             (*w).bp = if cfg.pt_regs_bp == u32::MAX {
                 0
             } else {
@@ -970,17 +995,16 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             }
         }
         entry.submit(wake_flags());
-        return 0;
+        return;
     }
     let Some(mut entry) = EVENTS.reserve::<AllocRecord>(0) else {
         count_lost(lost::RING_HEAP);
-        return 0;
+        return;
     };
     let r = entry.as_mut_ptr();
     // SAFETY: `r` points to a reserved, writable record in the ring.
-    unsafe { fill_alloc(&ctx, st, addr, r) };
+    unsafe { fill_alloc(ctx, st, addr, r) };
     entry.submit(wake_flags());
-    0
 }
 
 /// Fills the record `r` of the allocation that returns `addr`, as

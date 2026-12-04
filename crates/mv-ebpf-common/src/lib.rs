@@ -273,8 +273,8 @@ pub mod lost {
     pub const STATE_MAPS: u32 = 3;
     /// A clone lost its state between its entry and its exit.
     pub const STATE_THREADS: u32 = 4;
-    /// An allocation call lost its state (`ALLOC_STATE`) between its entry
-    /// and its return.
+    /// An allocation call had no state at its return: the table of calls
+    /// in progress (`ALLOC_STATE`) was full at its entry.
     pub const STATE_HEAP: u32 = 5;
     /// A system call of the address space in flight when tracing started:
     /// its exit came from a thread not yet seen entering one (`ENTERED`).

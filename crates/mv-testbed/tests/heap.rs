@@ -267,14 +267,17 @@ fn launch_traced(
 }
 
 /// With the eBPF programs' table of allocation calls in progress
-/// (`ALLOC_STATE`) shrunk to 4 entries, 16 threads allocating at once lose the
-/// state of calls between their entry and their return, and each lost call is
-/// counted. The program is traced from its start and frees every block it
+/// (`ALLOC_STATE`) shrunk to 4 entries, 16 threads allocating at once find no
+/// room for some of their calls, and each call without a state is counted lost
+/// at its return. The program is traced from its start and frees every block it
 /// allocates, so each allocation lost shows as a free of a block never seen:
 /// the two counts are equal, live and in a replay of the session's recording.
-/// What the program never frees, which starting each thread allocates, is
-/// allocated before the threads allocate at once (a block never freed whose
-/// allocation was lost would show as no free at all).
+/// No free is missed and no allocation hidden, so no block is left for a later
+/// allocation at its address to evict, and the only frees dropped are the
+/// kernel's second reports of the 17 threads' first frees. What the program
+/// never frees, which starting each thread allocates, is allocated before the
+/// threads allocate at once (a block never freed whose allocation was lost
+/// would show as no free at all).
 #[test]
 fn allocation_calls_that_lost_their_state_are_counted() {
     use mv_core::{Layer, Loss};
@@ -329,6 +332,14 @@ fn allocation_calls_that_lost_their_state_are_counted() {
     // free of the same address, by the same thread: told apart from a
     // repeated free (`kind::ALLOC_LOST`).
     assert_eq!(ledger.count(Loss::RepeatedFree), 0, "frees of lost allocations taken for repeats");
+    // Each thread's state is its own. One that another thread's insert took
+    // over made frees look inside the allocator, skipped uncounted, and
+    // allocations look nested, hidden uncounted: the blocks they left were
+    // evicted by later allocations at their addresses, as inferred frees.
+    assert_eq!(heap.inferred_frees, 0, "frees missed or allocations hidden, uncounted");
+    // The kernel's second report of each thread's first free: the 16 threads'
+    // and the main thread's.
+    assert_eq!(ledger.count(Loss::FirstFreeTwice), 16 + 1);
     assert!(lost > 0, "4 entries for 16 threads lost no state");
     assert_eq!(lost, heap.frees_of_unknown, "each allocation lost shows as a free of a block never seen");
     assert!(ledger.layer(Layer::Heap).is_some_and(|st| st.degraded_since.is_some()), "the heap is degraded");
