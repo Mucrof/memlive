@@ -15,12 +15,29 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use mv_core::ledger::NoteKind;
 use mv_core::{Collector, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// Keeps N blocks of 32 bytes, says "ready", and sleeps: a heap whose walk
+/// takes long, and a heap to copy.
+const BIG_HEAP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    long n = argc > 1 ? atol(argv[1]) : 1000;
+    void **p = malloc(n * sizeof *p);
+    for (long i = 0; i < n; i++) p[i] = malloc(32);
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
 
 /// Damages its heap where the heap walker finds it, the size of a block's
 /// chunk leading past the end of the heap, says "ready", and sleeps; it
@@ -142,6 +159,29 @@ fn children(pid: u32) -> Vec<u32> {
         .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
         .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
         .collect()
+}
+
+/// Waits up to 30 s for process `pid` to have a thread stopped by a tracer
+/// (mviewer stops them to walk the heap, to copy memory and to load the
+/// agent), then waits `delay` and kills it. Returns whether it did.
+fn kill_when_stopped(pid: u32, delay: Duration) -> JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+            let traced = tasks.flatten().any(|t| {
+                std::fs::read_to_string(t.path().join("stat"))
+                    .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('t')))
+            });
+            if traced {
+                std::thread::sleep(delay);
+                // SAFETY: a plain system call.
+                return unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    })
 }
 
 /// mviewer in a terminal of its own (a pseudo-terminal whose session it
@@ -389,6 +429,50 @@ fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
     assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
     session.program_gone("mviewer left");
     let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
+/// The program killed while `W` walks its heap: the walk fails, and says
+/// that the program ended, rather than naming as left out the parts it
+/// could no longer read.
+#[test]
+fn a_program_killed_during_a_heap_walk_is_said_so() {
+    let dir = Dir::new("walk");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut session = Session::start(
+        &[
+            OsStr::new("run"),
+            OsStr::new("--alloc"),
+            OsStr::new("off"),
+            OsStr::new("--record"),
+            path.as_os_str(),
+            OsStr::new("--log"),
+            log.as_os_str(),
+            OsStr::new("-o"),
+            out.as_os_str(),
+            OsStr::new("--"),
+            program.as_os_str(),
+            // A walk of three million blocks keeps the threads stopped
+            // for about 1.6 s on the development machine, long past the kill.
+            OsStr::new("3000000"),
+        ],
+        interface_up,
+    );
+    ready(&out);
+    let killer = kill_when_stopped(session.program, Duration::from_millis(50));
+    session.keys("W");
+    assert!(killer.join().unwrap(), "the walk never stopped the program's threads");
+    session.program_gone("SIGKILL");
+    const WHY: &str = "the heap could not be walked: the program ended during the walk";
+    logged(&log, &format!("warning: the heap walker: {WHY}"));
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
+    let walker = model.ledger().notes().iter().filter(|n| n.kind == NoteKind::Warning(Collector::Walker));
+    assert_eq!(walker.count(), 1, "nothing else of the walker's: {:?}", model.ledger().notes());
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
 

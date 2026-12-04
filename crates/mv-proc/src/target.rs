@@ -166,6 +166,29 @@ pub fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// Whether process `pid` has ended or is ending: gone, a zombie, killed
+/// (SIGKILL pending), or with its exit begun. A program killed while mviewer
+/// had its threads stopped is still tearing its memory down for a while after
+/// they resume, and reads of its memory fail meanwhile, which says nothing of
+/// the memory.
+pub fn is_ending(pid: u32) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    let killed = |status: &str| {
+        status
+            .lines()
+            .filter_map(|l| l.strip_prefix("SigPnd:").or_else(|| l.strip_prefix("ShdPnd:")))
+            .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (libc::SIGKILL - 1)) != 0))
+    };
+    let exiting = |stat: &str| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_EXITING != 0)
+    };
+    !is_alive(pid)
+        || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s))
+        || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| exiting(&s))
+}
+
 /// Reads the first byte of the first readable mapping with
 /// `process_vm_readv`, to find out whether memory contents are accessible.
 /// That needs ptrace *attach* access, which Yama `ptrace_scope=1` grants only
