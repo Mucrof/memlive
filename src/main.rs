@@ -1006,6 +1006,12 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mv_trace::agent::Agent::inject(pid, &cfg, force) {
         Ok(agent) => return Some(agent),
+        // Killed meanwhile, as its threads stood stopped: why the loading
+        // failed then says nothing of the program.
+        Err(_) if mv_proc::target::is_ending(pid) => {
+            let text = "the program ended while the agent was being loaded into it";
+            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+        }
         Err(e) => warn(format!("{e:#}")),
     }
     let _ = (cfg, force);

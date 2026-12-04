@@ -575,3 +575,41 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
 }
 
+/// The program killed while the agent is loaded into it (as root, with
+/// `record -p`): mviewer says the program ended, and its recording opens.
+#[test]
+fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
+    if !root() || !mv_trace::agent::built_in() {
+        println!("skipped: loading the agent into a running program needs root, and the agent");
+        return;
+    }
+    let dir = Dir::new("inject");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut target = Command::new(&program).arg("1000").stdout(File::create(&out).unwrap()).spawn().unwrap();
+    ready(&out);
+    let killer = kill_when_stopped(target.id(), Duration::ZERO);
+    let run = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-p")
+        .arg(target.id().to_string())
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--alloc-via", "agent"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = target.wait();
+    let text = printed(&run);
+    assert!(killer.join().unwrap(), "loading the agent never stopped the program: {text}");
+    assert!(run.status.success(), "{text}");
+    const WHY: &str = "the program ended while the agent was being loaded into it";
+    assert!(text.contains(&format!("warning: setting up: {WHY}")), "record says so:\n{text}");
+    logged(&log, &format!("warning: setting up: {WHY}"));
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Setup), WHY), "{:?}", model.ledger().notes());
+    assert!(model.exited().is_some(), "the program's end is recorded");
+}
+
