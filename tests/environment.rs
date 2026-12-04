@@ -111,10 +111,13 @@ impl Dir {
     }
 
     /// The C program `source`, built here as `name`, or None without gcc.
+    /// Without optimization, so that it makes every call and write its
+    /// source makes: at `-O1`, gcc 15 removes blocks that nothing reads,
+    /// with what is written into them, and so the damage of `DAMAGED_HEAP`.
     fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
         let (src, exe) = (self.join(&format!("{name}.c")), self.join(name));
         std::fs::write(&src, source).unwrap();
-        let built = Command::new("gcc").args(["-O1", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+        let built = Command::new("gcc").args(["-O0", "-pthread", "-o"]).arg(&exe).arg(&src).status();
         if built.is_ok_and(|s| s.success()) {
             Some(exe)
         } else {
