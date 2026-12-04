@@ -1161,8 +1161,12 @@ impl App {
                         Body::Mark { .. } if e.src == mv_core::Source::Launcher => {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
-                        // A mark serve could not set, kept as a warning.
-                        Body::Warning { text, .. } if text.starts_with(mv_core::MARK_NOT_SET) => {
+                        // A mark serve could not set, or whose contents
+                        // were not kept, kept as a warning.
+                        Body::Warning { text, .. }
+                            if text.starts_with(mv_core::MARK_NOT_SET)
+                                || text.starts_with(mv_core::contents::NOT_KEPT) =>
+                        {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
                         Body::Contents(c) => self.announce_capture(c),

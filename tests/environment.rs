@@ -476,6 +476,58 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
 
+/// The program killed while `X` copies its heap: the copy says how much
+/// the program's end left unread, or that nothing was kept.
+#[test]
+fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
+    let dir = Dir::new("capture");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut session = Session::start(
+        &[
+            OsStr::new("run"),
+            OsStr::new("--alloc"),
+            OsStr::new("off"),
+            OsStr::new("--record"),
+            path.as_os_str(),
+            OsStr::new("--log"),
+            log.as_os_str(),
+            OsStr::new("-o"),
+            out.as_os_str(),
+            OsStr::new("--"),
+            program.as_os_str(),
+            // About 46 MiB of heap, under the 64 MiB a copy keeps.
+            OsStr::new("1000000"),
+        ],
+        interface_up,
+    );
+    ready(&out);
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", session.program)).unwrap();
+    let heap = maps.lines().find(|l| l.ends_with("[heap]")).expect("a heap");
+    let (start, end) = heap.split_whitespace().next().unwrap().split_once('-').unwrap();
+    let last = u64::from_str_radix(end, 16).unwrap() - 0x1000;
+    // Selects the heap, from its first page to its last.
+    session.keys("g");
+    session.keys(&format!("0x{start}\r"));
+    session.keys("v");
+    session.keys("g");
+    session.keys(&format!("{last:#x}\r"));
+    let killer = kill_when_stopped(session.program, Duration::ZERO);
+    session.keys("X");
+    assert!(killer.join().unwrap(), "the copy never stopped the program's threads: {}", session.screen());
+    session.program_gone("SIGKILL");
+    let log_text = logged(&log, "warning: captures: ");
+    let cut = "mark 1: the program ended during the copy of its contents";
+    assert!(log_text.contains(cut) || log_text.contains("contents not kept at mark 1"), "{log_text}");
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    let model = replayed(&path);
+    let notes = model.ledger().notes();
+    assert!(notes.iter().any(|n| n.kind == NoteKind::Warning(Collector::Capture)), "{notes:?}");
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
 /// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):
 /// `record` warns as the recorder stops, in what it prints and in its log,
 /// goes on until the program ends, and the recording opens with what it

@@ -145,15 +145,31 @@ impl Capturer {
                 let stops = mv_core::Layers::of(&[mv_core::Layer::Contents]);
                 mv_core::fault::guard_sending(mv_core::Collector::Capture, stops, clock, &out, || {
                     for req in rx {
+                        // Each copy that fails, or that the program's end
+                        // cut short, says so as a warning of the session.
                         let message = match capture(pid, &req, clock) {
-                            Ok((ts, c)) => Message::Events(vec![
-                                Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
-                                Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
-                            ]),
-                            Err(e) => Message::Warning(format!(
-                                "{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}",
-                                req.label, req.start, req.end
-                            )),
+                            Ok((ts, c)) => {
+                                let unreadable = c.bytes_by_state().0[PageCopy::Unreadable as usize];
+                                let cut = (unreadable > 0 && crate::target::is_ending(pid)).then(|| {
+                                    let text = format!(
+                                        "{}: the program ended during the copy of its contents: {} were not read",
+                                        req.label,
+                                        format_size(unreadable)
+                                    );
+                                    Event::warning(ts, mv_core::Collector::Capture, text)
+                                });
+                                let mut events = vec![
+                                    Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
+                                    Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
+                                ];
+                                events.extend(cut);
+                                Message::Events(events)
+                            }
+                            Err(e) => Message::warning(
+                                clock(),
+                                mv_core::Collector::Capture,
+                                format!("{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}", req.label, req.start, req.end),
+                            ),
                         };
                         if out.send(message).is_err() {
                             return;
