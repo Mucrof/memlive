@@ -882,10 +882,11 @@ fn a_program_with_sealed_relro_survives_an_injection() {
 }
 
 /// mviewer killed (`kill -9`) while an injected call is in flight leaves the
-/// program alive: the hijacked thread is parked in the trampoline, where it
-/// stays for ever rather than fault at address 0. A stand-in injects with
-/// `MV_INJECT_PAUSE` set, so it hangs with a call parked; this test kills it at
-/// that moment.
+/// program as it was: the hijacked thread, parked in the stub rather than
+/// fault at address 0, finds the stub's pipe hung up and goes back to its
+/// own code with its own state, the stub's page gone (it stayed parked for ever
+/// until a review found it). A stand-in injects with `MV_INJECT_PAUSE` set, so
+/// it hangs with a call parked; this test kills it at that moment.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn mviewer_killed_mid_injection_leaves_the_program() {
@@ -910,25 +911,109 @@ fn mviewer_killed_mid_injection_leaves_the_program() {
     wait_for(&said, "parked");
     helper.0.kill().unwrap();
     helper.0.wait().unwrap();
-    // The program lives on and keeps allocating. The thread the calls were
-    // made by stays parked: its main thread, the only one blocked in a
-    // system call, which also prints, so the allocating threads are seen
-    // by the processor time they spend.
+    // The program lives on and keeps allocating, and its main thread, the
+    // one the calls were made by (the only one blocked in a system call),
+    // prints again: its reports are new ones, those before drained.
     std::thread::sleep(Duration::from_secs(1));
     assert!(runs(pid), "the program died when mviewer was killed mid-injection");
-    let before = cpu_ticks(pid);
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(cpu_ticks(pid) > before + 10, "the program stopped allocating");
+    assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    assert!(!maps.lines().any(|l| l.contains(" rwxp ")), "the stub's page is left in the program:\n{maps}");
 }
 
-/// The processor time process `pid` has spent so far, user and system, in
-/// clock ticks.
-fn cpu_ticks(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    let Some((_, rest)) = stat.rsplit_once(") ") else { return 0 };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let field = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
-    field(11) + field(12)
+/// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
+/// (so that only main can take it), read what comes in: at "setuid" the one
+/// that reads it sets the program's user id to the one it has, which the C
+/// library does by having every other thread take a signal of its own
+/// (SIGSETXID) and waiting until each has, then says "setuid done". It
+/// writes with plain `write` calls, which take no lock, and reads with
+/// `read`, so that one thread stopped anywhere holds up neither the others'
+/// output nor their reading.
+const SIGNALS: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static void say(const char *text) {
+    if (write(1, text, strlen(text)) < 0) _exit(1);
+}
+static void *commands(void *arg) {
+    (void)arg;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &s, 0);
+    char in[64], out[64];
+    for (;;) {
+        ssize_t n = read(0, in, sizeof in - 1);
+        if (n <= 0) return 0;
+        in[n] = 0;
+        if (strstr(in, "setuid")) {
+            int r = setuid(getuid());
+            snprintf(out, sizeof out, "setuid done %d\n", r);
+            say(out);
+        }
+    }
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, commands, 0);
+    pthread_create(&t, 0, commands, 0);
+    char out[64];
+    for (unsigned long n = 0;; n++) {
+        snprintf(out, sizeof out, "tick %lu\n", n);
+        say(out);
+        usleep(20000);
+    }
+}
+"#;
+
+/// A thread parked in the stub when mviewer is killed (`kill -9`) leaves
+/// the program its signals (found by a review): the hijack blocked every
+/// signal but the faults' on it, for good once mviewer was dead, so that the C
+/// library's SIGSETXID, which setuid has every thread take, was waited for for
+/// ever, and so was a SIGTERM that only that thread could take. Here setuid
+/// returns and SIGTERM ends the program.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_parked_when_mviewer_dies_leaves_the_program_its_signals() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("signals", SIGNALS, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "tick");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"])
+        .env(STAND_IN, format!("inject {pid}"))
+        .env("MV_INJECT_PAUSE", "1");
+    let (mut helper, _helper_stdin, said) = spawn(cmd);
+    wait_for(&said, "parked");
+    helper.0.kill().unwrap();
+    helper.0.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    writeln!(stdin, "setuid").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut done = false;
+    while !done && Instant::now() < deadline {
+        if let Ok(line) = lines.recv_timeout(Duration::from_millis(100)) {
+            done = line.starts_with("setuid done");
+        }
+    }
+    assert!(done, "setuid did not return: a thread of the program never took the C library's SIGSETXID");
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while runs(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!runs(pid), "SIGTERM did not end the program");
 }
 
 /// A non-PIE program that takes the addresses of `malloc` and `free`, as

@@ -222,9 +222,10 @@ struct Injected {
     pid: u32,
     /// The address of `mviewer_agent_detach` in the program.
     detach: u64,
-    /// The program's `mmap`, `pause` and `munmap`, with which a thread is
-    /// prepared for calls (see `mv_proc::inject`).
-    park: (u64, u64, u64),
+    /// The program's `mmap`, `pause` and `munmap`, and its code of
+    /// `rt_sigreturn`, with which a thread is prepared for calls (see
+    /// `mv_proc::inject`).
+    park: (u64, u64, u64, u64),
 }
 
 impl Agent {
@@ -305,10 +306,10 @@ impl Agent {
     /// are read with [`Agent::start`] as for a launched program; dropping the
     /// reader detaches the agent.
     ///
-    /// Each call into the program returns into a parking trampoline, so
-    /// that the program lives even if mviewer dies mid-injection. A program
-    /// under a seccomp filter is refused unless `force`, since an injected
-    /// system call it forbids might kill it.
+    /// Each call into the program returns into a parking stub, which gives
+    /// the thread back to the program, its own state put back, even if
+    /// mviewer dies mid-injection. A program under a seccomp filter is refused
+    /// unless `force`, since an injected system call it forbids might kill it.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn inject(pid: u32, cfg: &AgentConfig, force: bool) -> Result<Agent> {
         use mv_proc::inject::Arg;
@@ -329,17 +330,23 @@ impl Agent {
             dlopen: need("dlopen")?,
             dlsym: need("dlsym")?,
             dlerror: need("dlerror")?,
-            // For the parking trampoline (`mv_proc::inject`): the page's
-            // call, its return address while the page is being made, and
-            // its freeing.
-            park: (need("mmap")?, need("pause")?, need("munmap")?),
+            // For the parking stub (`mv_proc::inject`): the page's call,
+            // its return address while the page is being made, its
+            // freeing, and the code of `rt_sigreturn` the stub's way out
+            // returns into.
+            park: (
+                need("mmap")?,
+                need("pause")?,
+                need("munmap")?,
+                mv_proc::inject::signal_return(pid).context("finding the code of rt_sigreturn in the program")?,
+            ),
         };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
-        let (mmap, pause, munmap) = calls.park;
-        thread.prepare(mmap, pause, munmap).context("preparing a thread of the program for calls")?;
+        let (mmap, pause, munmap, sigreturn) = calls.park;
+        thread.prepare(mmap, pause, munmap, sigreturn).context("preparing a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
         // agent from them. Sealed once sized.
         let sealing = libc::MFD_ALLOW_SEALING as u64;
@@ -665,7 +672,7 @@ struct LoadCalls {
     dlopen: u64,
     dlsym: u64,
     dlerror: u64,
-    park: (u64, u64, u64),
+    park: (u64, u64, u64, u64),
 }
 
 /// With `thread` stopped in process `pid`, which made the memory files
@@ -679,7 +686,7 @@ fn load(
     (lib_fd, rings_fd): (i32, i32),
     calls: &LoadCalls,
 ) -> Result<Agent> {
-    use mv_proc::inject::Arg;
+    use mv_proc::inject::{Arg, copy_fd};
     let mut agent = Agent::in_files(cfg, copy_fd(pid, rings_fd)?, copy_fd(pid, lib_fd)?)?;
     agent.set_target(pid);
     let path = format!("/proc/self/fd/{lib_fd}\0");
@@ -783,25 +790,6 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
     }
 }
 
-/// A copy of descriptor `fd` of process `pid` (pidfd_getfd, as root).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
-    // SAFETY: plain system calls; results checked, descriptors owned.
-    unsafe {
-        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0) as i32;
-        if pidfd < 0 {
-            return Err(std::io::Error::last_os_error()).context("pidfd_open");
-        }
-        let pidfd = OwnedFd::from_raw_fd(pidfd);
-        let copy =
-            libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd() as libc::c_long, fd as libc::c_long, 0) as i32;
-        if copy < 0 {
-            return Err(std::io::Error::last_os_error()).context("pidfd_getfd");
-        }
-        Ok(OwnedFd::from_raw_fd(copy))
-    }
-}
-
 /// Detaches an agent loaded into a running program: its old slots back
 /// (`mviewer_agent_detach`, called by a thread at a safe point). The agent
 /// gives the rings' pages back then, of which the program keeps only an
@@ -809,8 +797,8 @@ fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     let mut t = safe_thread(i.pid, avoid)?;
-    let (mmap, pause, munmap) = i.park;
-    t.prepare(mmap, pause, munmap)?;
+    let (mmap, pause, munmap, sigreturn) = i.park;
+    t.prepare(mmap, pause, munmap, sigreturn)?;
     t.call(i.detach, &[])?;
     Ok(())
 }
