@@ -126,7 +126,8 @@ impl ExitWatch {
         });
     }
 
-    /// The out-of-memory killer chose the target.
+    /// The out-of-memory killer marked the target as its victim (see
+    /// [`ExitWatch::info`] for what that tells).
     pub fn note_oom(&self) {
         self.update(|n| n.oom = true);
     }
@@ -160,7 +161,9 @@ impl ExitWatch {
     /// gave for a launched program. Without it, the status comes from eBPF
     /// when it said which thread was the last, else from the kernel (the
     /// zombie's, or the pidfd's once reaped), else from the thread eBPF saw
-    /// end last. When the status cannot be known, says why.
+    /// end last. When the status cannot be known, says why. An end by
+    /// SIGKILL, or an unknown one, is the out-of-memory killer's if it
+    /// marked the process as its victim.
     pub fn info(&self, waited: Option<i32>) -> (ExitInfo, Option<String>) {
         let notes = self.traced_notes();
         let (status, why) = match (waited, notes) {
@@ -173,7 +176,12 @@ impl ExitWatch {
             },
         };
         let mut info = status.map(ExitInfo::from_wait_status).unwrap_or_default();
-        info.oom_killed = notes.oom;
+        // The killer marks the process it kills after sending it SIGKILL,
+        // and also, sending nothing, one it finds ending already (an exit
+        // or a fatal signal under way): an end by any other signal, or by
+        // an exit, is not its. Another's `kill -9` that was under way when
+        // it marked the process still reads as its.
+        info.oom_killed = notes.oom && (info.signal == Some(libc::SIGKILL) || !info.known());
         (info, why)
     }
 
@@ -553,5 +561,18 @@ mod tests {
         if kernel_keeps_status() {
             assert_eq!(info.signal, Some(libc::SIGTERM), "{info:?} {why:?}");
         }
+    }
+
+    /// The kernel also marks as the out-of-memory killer's victim a process
+    /// that is ending already (a group exit or a fatal signal under way),
+    /// which it then does not kill: only an end by SIGKILL is the killer's.
+    #[test]
+    fn only_an_end_by_sigkill_is_the_out_of_memory_killer_s() {
+        let watch = ExitWatch::launched(4242);
+        watch.note_oom();
+        let said = |status| watch.info(Some(status)).0.describe();
+        assert_eq!(said(libc::SIGKILL), "killed by the out-of-memory killer (SIGKILL)");
+        assert_eq!(said(libc::SIGTERM), "killed by SIGTERM (15)");
+        assert_eq!(said(3 << 8), "exited with code 3");
     }
 }

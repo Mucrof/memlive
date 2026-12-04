@@ -23,11 +23,16 @@ pub fn exit_code(ctx: ProbeContext) -> u32 {
     0
 }
 
-/// `oom:mark_victim`: the out-of-memory killer chose a process, and sends
-/// it SIGKILL next. It runs in the task that ran out of memory, anywhere on
-/// the system, so the victim is looked up by the pid the tracepoint names:
-/// the thread the killer took the memory map from, the process's leader
-/// unless that one has exited already.
+/// `oom:mark_victim`: the out-of-memory killer chose a process and has
+/// sent it SIGKILL, or found one ending already (an exit or a fatal signal
+/// under way), which it marks without a kill: the user side counts the
+/// mark only for an end by SIGKILL. It runs in the task that ran out of
+/// memory, anywhere on the system, so the victim is looked up by the pid
+/// the tracepoint names: the thread the killer took the memory map from,
+/// the process's leader unless that one has exited already, or the task
+/// that ran out of memory itself when it is ending. TARGETS knows a
+/// process by its leader's pid: another thread's mark is missed, and its
+/// end reads as a plain SIGKILL.
 #[tracepoint]
 pub fn oom_victim(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
