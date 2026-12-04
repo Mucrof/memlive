@@ -9,7 +9,9 @@
 //! agent, and counts what it could not read as lost. `untrusted forge` writes
 //! records that name processes as its children which are not, or not as the
 //! records say: mviewer follows only the children the kernel confirms, and
-//! counts the records of the others as lost.
+//! counts the records of the others as lost. `untrusted images` writes records
+//! that would have the reader read one ring inside another without end: mviewer
+//! reads on.
 //!
 //! The files the program maps are the program's to replace: a C library
 //! replaced on disk, or replaced by links to `/dev/zero`, to a FIFO and to a
@@ -200,6 +202,113 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
 #[test]
 fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     eprintln!("skipped: gcc was not available to build the program");
+}
+
+/// `untrusted` with `args`, launched with the agent preloaded (`run`), once
+/// it said "waiting": the program, its input, its lines, the reader, and
+/// what the reader sends. With `children`, its children are followed.
+#[cfg(untrusted_program)]
+fn launched(
+    args: &[&str],
+    children: Option<&Arc<Children>>,
+) -> (Reap, ChildStdin, Receiver<String>, AgentReader, Receiver<Message>) {
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_UNTRUSTED"));
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    if children.is_some() {
+        agent.follow_forks();
+    }
+    let streams = children.map(|c| c.clone() as Arc<dyn mv_trace::Streams>);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, streams).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting the program"));
+    let stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    (child, stdin, lines, reader, rx)
+}
+
+/// What the agent's reader sent: the program's blocks of the marker's
+/// size, the programs it said were started anew, the records lost, by
+/// kind, and the warnings.
+#[derive(Debug, Default)]
+struct Tally {
+    markers: u64,
+    traced: u64,
+    lost: HashMap<Loss, u64>,
+    warnings: Vec<String>,
+}
+
+impl Tally {
+    /// Takes in what the reader sent within 20 ms; false once it stopped.
+    #[cfg(untrusted_program)]
+    fn take(&mut self, rx: &Receiver<Message>) -> bool {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Message::Events(events)) => {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::Alloc { size: MARKER, .. } => self.markers += 1,
+                        Body::HeapTraced { .. } => self.traced += 1,
+                        Body::Lost { loss, count } => *self.lost.entry(loss).or_default() += count,
+                        Body::Warning { text, .. } => self.warnings.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+                true
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    fn lost(&self, loss: Loss) -> u64 {
+        self.lost.get(&loss).copied().unwrap_or(0)
+    }
+}
+
+/// `untrusted images`: 64 records that say the program started a program
+/// in each of the rings it can take (all but its thread's own) and in the
+/// fallback ring. Reading such a record reads the process's other rings
+/// first, for what the program before wrote; holding such records too,
+/// each ring read led into the next, one inside another for every record,
+/// until mviewer's stack overflowed and it aborted. Now no ring is read inside
+/// its own reading: every record is read, each a program started anew, and the
+/// program's blocks after them.
+#[cfg(untrusted_program)]
+#[test]
+fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let (mut child, stdin, lines, reader, rx) = launched(&["images", "64"], None);
+    let (mut rings, mut done, mut seen) = (0u64, false, Tally::default());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(done && seen.markers >= 10 && seen.traced >= rings * 64) {
+        assert!(Instant::now() < deadline, "the program or the reader stopped short: {rings} rings, {seen:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+            if let Some(n) = line.strip_prefix("images ").and_then(|r| r.split(' ').next()) {
+                rings = n.parse().expect("a number of rings");
+            }
+        }
+        assert!(seen.take(&rx), "the reader stopped: {seen:?}");
+    }
+    eprintln!("{rings} rings of 64 records each: {seen:?}");
+    assert!(rings > 2, "the program took no ring");
+    assert_eq!((seen.markers, seen.lost(Loss::AgentDamaged)), (10, 0), "{seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
 }
 
 /// The children the agent's reader follows, as it opens their streams: the

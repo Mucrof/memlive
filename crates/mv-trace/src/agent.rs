@@ -456,6 +456,7 @@ impl Agent {
             first_ring: 0,
             round: 0,
             unknown: 0,
+            draining: Vec::new(),
         };
         let thread = thread::Builder::new()
             .name("mv-agent".into())
@@ -1043,6 +1044,10 @@ struct Reader {
     round: usize,
     /// Records of a process the reader did not know, which went nowhere.
     unknown: u64,
+    /// The rings being read, the outermost first: reading a record can
+    /// read other rings (see `adopt` and `image`), never one of these,
+    /// which their reader reads on once the record is done.
+    draining: Vec<u32>,
 }
 
 /// How long the reader waits for room in a full pipeline once asked to
@@ -1311,17 +1316,19 @@ impl Reader {
         let shared = self.shared.clone();
         let size = shared.size(i);
         let r = shared.ring(i);
+        if self.draining.contains(&i) {
+            return 0;
+        }
         if broken(&shared, i) {
             self.discard(i);
             return 0;
         }
+        self.draining.push(i);
         let (mut records, mut read) = (0, 0u64);
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
         while self.round < quota && read < size {
-            // The head as it is now, for each record: translating the last
-            // one may have read this ring further, up to a head newer than
-            // one read before it (see `adopt` and `image`), which a tail
-            // past that older head would have taken for damage.
+            // The head as it is now, for each record: what the writer added
+            // since is read in this round too, a ring's size at most.
             let head = r.head.load(Ordering::Acquire);
             let tail = r.tail.load(Ordering::Relaxed);
             if tail == head {
@@ -1346,7 +1353,7 @@ impl Reader {
             let len = len as usize;
             shared.read(i, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
             // The record is consumed before it is translated: translating
-            // may read other rings, and this one again (see `adopt`).
+            // may read other rings (see `adopt` and `image`).
             r.tail.store(tail + len as u64, Ordering::Release);
             let mut stack = [0u64; MAX_FRAMES];
             for (k, f) in stack[..frames].iter_mut().enumerate() {
@@ -1362,6 +1369,7 @@ impl Reader {
             records += 1;
             read += len as u64;
         }
+        self.draining.pop();
         records
     }
 
@@ -1405,11 +1413,14 @@ impl Reader {
         }
     }
 
-    /// Reads every ring of process `pid` but `skip`, and the fallback ring,
-    /// to their end.
+    /// Reads every ring of process `pid` but `skip`, and the fallback ring
+    /// unless it is `skip`, to their end; but not a ring being read already
+    /// (see [`Reader::draining`]): the program can write records that make
+    /// each ring read lead to the next, which read one inside another without
+    /// end until mviewer's stack overflowed.
     fn drain_rings_of(&mut self, pid: u32, skip: u32) {
         let slots = self.shared.slots;
-        for i in (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots)) {
+        for i in (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip) {
             if i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid {
                 self.drain_ring(i, usize::MAX);
             }
@@ -1419,10 +1430,12 @@ impl Reader {
     /// A record of a process the reader does not know: its first record,
     /// which says it was forked or started a program, is the next unread
     /// one of one of its rings, which the reader has not reached yet in
-    /// this round. Reads that one now; true if the process is followed.
+    /// this round. Reads that one now, unless its ring is being read
+    /// already; true if the process is followed.
     fn adopt(&mut self, pid: u32, skip: u32) -> bool {
         let slots = self.shared.slots;
-        let rings = (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots).filter(|&i| i != skip));
+        let rings =
+            (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip && !self.draining.contains(&i));
         let first = rings.into_iter().find(|&i| {
             (i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid)
                 && self
