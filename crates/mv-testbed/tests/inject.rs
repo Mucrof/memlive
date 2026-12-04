@@ -910,10 +910,25 @@ fn mviewer_killed_mid_injection_leaves_the_program() {
     wait_for(&said, "parked");
     helper.0.kill().unwrap();
     helper.0.wait().unwrap();
-    // The program lives on and keeps allocating (one thread may be parked).
+    // The program lives on and keeps allocating. The thread the calls were
+    // made by stays parked: its main thread, the only one blocked in a
+    // system call, which also prints, so the allocating threads are seen
+    // by the processor time they spend.
     std::thread::sleep(Duration::from_secs(1));
     assert!(runs(pid), "the program died when mviewer was killed mid-injection");
-    assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
+    let before = cpu_ticks(pid);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(cpu_ticks(pid) > before + 10, "the program stopped allocating");
+}
+
+/// The processor time process `pid` has spent so far, user and system, in
+/// clock ticks.
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let Some((_, rest)) = stat.rsplit_once(") ") else { return 0 };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let field = |i: usize| fields.get(i).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    field(11) + field(12)
 }
 
 /// A non-PIE program that takes the addresses of `malloc` and `free`, as
@@ -1210,4 +1225,298 @@ fn the_rings_are_left_out_of_core_dumps() {
         assert!(all, "{who}'s mapping of the rings is not left out of core dumps");
     }
     drop(reader);
+}
+
+// ----- the dynamic loader's locks and the safe point -----
+
+/// A library for the programs below: `take` and `give` allocate and free
+/// through its own slots for malloc and free.
+const TAKE_GIVE: &str = r#"
+#include <stdlib.h>
+void *take(size_t n) { return malloc(n); }
+void give(void *p) { free(p); }
+"#;
+
+/// Builds the C library `source` as `lib{name}.so`, with `flags` besides
+/// `-O2 -fPIC -shared`: its path, or `None` if gcc could not build it.
+fn build_library(name: &str, source: &str, flags: &[&str]) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (src, lib) = (dir.join(format!("{name}.c")), dir.join(format!("lib{name}.so")));
+    std::fs::write(&src, source).ok()?;
+    Command::new("gcc")
+        .args(["-O2", "-fPIC", "-shared", "-o"])
+        .arg(&lib)
+        .arg(&src)
+        .args(flags)
+        .status()
+        .ok()?
+        .success()
+        .then_some(lib)
+}
+
+/// Opens a library, allocates and frees a block through it, and closes it,
+/// in each of two threads, for ever. The libraries are the arguments after
+/// the first, opened lazily bound (`RTLD_LAZY`), so that each slot of
+/// theirs is filled at its first call. The threads start at once with the
+/// argument "now", else at a line "go". Main says every 100 ms how many
+/// times each thread has opened its library: "opened A B".
+const OPENERS: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static const char *libs[2];
+static _Atomic unsigned long opened[2];
+static _Atomic int go;
+static void *opener(void *arg) {
+    long i = (long)arg;
+    while (!atomic_load(&go)) usleep(1000);
+    for (;;) {
+        void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
+        if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); exit(1); }
+        void *(*take)(size_t) = (void *(*)(size_t))dlsym(h, "take");
+        void (*give)(void *) = (void (*)(void *))dlsym(h, "give");
+        give(take(64));
+        dlclose(h);
+        atomic_fetch_add(&opened[i], 1);
+    }
+    return 0;
+}
+static void *starter(void *arg) {
+    (void)arg;
+    char line[16];
+    while (fgets(line, sizeof line, stdin))
+        if (strncmp(line, "go", 2) == 0) atomic_store(&go, 1);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 4) return 1;
+    libs[0] = argv[2];
+    libs[1] = argv[3];
+    atomic_store(&go, strcmp(argv[1], "now") == 0);
+    pthread_t t;
+    pthread_create(&t, 0, opener, (void *)0);
+    pthread_create(&t, 0, opener, (void *)1);
+    pthread_create(&t, 0, starter, 0);
+    for (;;) {
+        usleep(100000);
+        printf("opened %lu %lu\n", (unsigned long)opened[0], (unsigned long)opened[1]);
+        fflush(stdout);
+    }
+}
+"#;
+
+/// The numbers after `word` in the program's next line that has it, the
+/// lines that arrived before passed over.
+fn counts(lines: &Receiver<String>, word: &str) -> Vec<u64> {
+    while lines.try_recv().is_ok() {}
+    loop {
+        let line = next_line(lines);
+        let mut words = line.split_whitespace();
+        if words.by_ref().any(|w| w == word) {
+            return words.filter_map(|w| w.parse().ok()).collect();
+        }
+    }
+}
+
+/// Asserts that each count the program says after `word` grows within two
+/// seconds: the threads that make them go on.
+fn goes_on(lines: &Receiver<String>, word: &str, when: &str) {
+    let before = counts(lines, word);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = counts(lines, word);
+        if now.len() == before.len() && now.iter().zip(&before).all(|(n, b)| n > b) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{when}: the threads stopped ({word} {before:?}, then {now:?} 2 s later)");
+    }
+}
+
+/// Builds `OPENERS` and its two libraries: the program's path and the
+/// libraries', or `None` if gcc could not build them.
+fn openers() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    // Frame pointers kept, for the safe-point walk; the libraries bound
+    // lazily, whatever the toolchain's default.
+    let exe = build_with("openers", OPENERS, &["-fno-omit-frame-pointer", "-pthread"])?;
+    let a = build_library("open_a", TAKE_GIVE, &["-Wl,-z,lazy"])?;
+    let b = build_library("open_b", TAKE_GIVE, &["-Wl,-z,lazy"])?;
+    Some((exe, a, b))
+}
+
+/// Loading the agent while other threads of the program open and close
+/// libraries leaves them running. The agent's passes over the loaded objects
+/// run with the dynamic loader's lock of its list of objects held, and asked
+/// the loader, inside, the agent's own address (`dladdr`), which takes its
+/// other lock; a thread opening or closing a library holds that one and then
+/// waits for the first, so the two waited for each other for ever, and the
+/// injected call that did not return was abandoned with the list's lock held,
+/// so that every later load in the program waited for ever too.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn the_agent_loads_while_threads_open_and_close_libraries() {
+    if !able() {
+        return;
+    }
+    let Some((exe, a, b)) = openers() else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("now").arg(&a).arg(&b);
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    goes_on(&lines, "opened", "before the agent");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false)
+        .unwrap_or_else(|e| panic!("loading the agent while threads open libraries: {e:#}"));
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    std::thread::spawn(move || for _ in rx {});
+    goes_on(&lines, "opened", "with the agent loaded");
+    drop(reader);
+    goes_on(&lines, "opened", "after the agent detached");
+    assert!(runs(pid), "the program ended");
+}
+
+/// Threads that open and close libraries run on while the agent records
+/// and after it has stopped by itself, mviewer killed (found by a review): the
+/// agent's dlopen wrapper points each new library's slots at the agent, and
+/// its stop writes every slot back, both in passes over the loaded objects
+/// made while other threads open and close theirs, which waited on the dynamic
+/// loader for ever as the load did (see
+/// [`the_agent_loads_while_threads_open_and_close_libraries`]). The libraries
+/// are bound lazily: a slot of a library the agent wrote before the loader
+/// relocated it would send the program nowhere.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn threads_opening_libraries_run_on_under_the_agent_and_after_it_stops() {
+    if !able() {
+        return;
+    }
+    let Some((exe, a, b)) = openers() else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("wait").arg(&a).arg(&b);
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    wait_for(&lines, "opened");
+    // Loaded while the threads wait, then set going.
+    let (mut helper, said) = stand_in(&format!("inject {pid}"));
+    wait_for(&said, "ready");
+    writeln!(stdin, "go").unwrap();
+    goes_on(&lines, "opened", "with the agent recording");
+    let stopped = kill_and_wait(&mut helper, pid, 4096);
+    goes_on(&lines, "opened", &format!("after the agent stopped by itself, {stopped:.1} s after mviewer was killed"));
+    assert!(runs(pid), "the program ended");
+}
+
+/// Main allocates and frees blocks larger than the per-thread cache takes
+/// (4 to 20 KiB), for ever, so that it spends its time inside malloc's
+/// internal functions, holding its arena's lock: malloc and free reach them
+/// by a jump, which leaves no return address into malloc on the stack. A
+/// second thread opens and closes the library named by the argument every
+/// 20 ms; a third says every 100 ms how many times: "opened N".
+const INSIDE_MALLOC: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+static const char *lib;
+static _Atomic unsigned long opened;
+static void *opener(void *arg) {
+    (void)arg;
+    for (;;) {
+        void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+        if (h) dlclose(h);
+        atomic_fetch_add(&opened, 1);
+        usleep(20000);
+    }
+    return 0;
+}
+static void *printer(void *arg) {
+    (void)arg;
+    for (;;) {
+        usleep(100000);
+        printf("opened %lu\n", (unsigned long)opened);
+        fflush(stdout);
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    lib = argv[1];
+    pthread_t t;
+    pthread_create(&t, 0, opener, 0);
+    pthread_create(&t, 0, printer, 0);
+    for (unsigned long n = 0;; n++) {
+        void *p = malloc(4096 + (n & 1023) * 16);
+        __asm__ volatile("" : : "r"(p) : "memory");
+        free(p);
+    }
+}
+"#;
+
+/// A thread stopped inside malloc's internal functions, holding its
+/// arena's lock, is not chosen for the injected calls (found by a review):
+/// `dlopen` made there took the dynamic loader's lock, then waited for the
+/// arena's, which its own thread held, for ever; the call, abandoned after ten
+/// seconds, left the loader's lock held, so that the program's other threads
+/// waited for ever at their next `dlopen`. The safe point looked for return
+/// addresses into malloc, which a jump into its internal functions does not
+/// leave. Ten loads and detaches, the thread that opens libraries going on
+/// after each.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
+    if !able() {
+        return;
+    }
+    let (Some(exe), Some(lib)) = (
+        build_with("inside_malloc", INSIDE_MALLOC, &["-fno-omit-frame-pointer", "-pthread"]),
+        build_library("inside_malloc_lib", TAKE_GIVE, &[]),
+    ) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&lib);
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    goes_on(&lines, "opened", "before the agent");
+    let mut loaded = 0;
+    for load in 1..=10 {
+        match Agent::inject(pid, &AgentConfig::default(), false) {
+            Ok(agent) => {
+                let (tx, rx) = mv_core::pipeline();
+                let reader =
+                    agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+                std::thread::spawn(move || for _ in rx {});
+                std::thread::sleep(Duration::from_millis(200));
+                drop(reader);
+                loaded += 1;
+            }
+            Err(e) => {
+                // Refused (no thread at a safe point in time) is fine; a
+                // call that never returned is the bug.
+                let e = format!("{e:#}");
+                assert!(!e.contains("did not return") && !e.contains("wedged"), "load {load}: {e}");
+                eprintln!("load {load} refused: {e}");
+            }
+        }
+        goes_on(&lines, "opened", &format!("after load {load}"));
+        assert!(runs(pid), "the program ended at load {load}");
+    }
+    eprintln!("{loaded} loads of 10 went through");
+    assert!(loaded > 0, "no load went through");
 }

@@ -28,6 +28,13 @@
 //! dlopen wrapper may patch in several threads at once, and the lock is
 //! recursive, so a thread that detaches from inside a call the program made
 //! in such a callback does not wait for itself.
+//!
+//! Nothing called back takes the loader's other lock, of loading, as `dladdr`,
+//! `dlsym` and `dlopen` do: `dlopen` and `dlclose` take that one first and the
+//! list's second, so a callback that took it could wait for a thread waiting
+//! for the callback's own. The loader lists an object it opens before it
+//! relocates it, so slots are written only once no listed object can still be
+//! awaiting its relocation ([`settled`]).
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -127,15 +134,61 @@ fn publish_skipped() {
 }
 
 /// Runs `f` with the dynamic loader's lock of its list of objects held: it
-/// is called back by `dl_iterate_phdr`, for the first object only.
-unsafe fn locked(f: &mut dyn FnMut()) {
-    unsafe extern "C" fn first(_: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-        let f = &mut *(data as *mut &mut dyn FnMut());
-        f();
+/// is called back by `dl_iterate_phdr`, for the first object only, with the
+/// count of objects the loader has ever added to its lists (`dlpi_adds`).
+unsafe fn locked(f: &mut dyn FnMut(u64)) {
+    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let f = &mut *(data as *mut &mut dyn FnMut(u64));
+        f((*info).dlpi_adds);
         1
     }
     let mut f = f;
-    libc::dl_iterate_phdr(Some(first), &mut f as *mut &mut dyn FnMut() as *mut c_void);
+    libc::dl_iterate_phdr(Some(first), &mut f as *mut &mut dyn FnMut(u64) as *mut c_void);
+}
+
+/// How many times [`settled`] tries before it gives up.
+const SETTLE_TRIES: u32 = 1000;
+
+/// Runs `f` as [`locked`] does, once no object on the loader's lists can
+/// still be awaiting its relocation; false if it could not (`f` did not
+/// run). The loader lists an object it opens before it relocates it: a
+/// slot written then would be written over, or, bound lazily, have the
+/// object's base added to the agent's address, a jump into nowhere, and a
+/// RELRO page the agent made read-only again would fault the loader still
+/// writing it. The loader holds its lock of loading from before it lists an
+/// object until it is done relocating it. So the count of objects ever
+/// listed is read, that lock taken and let go (outside any callback), and
+/// `f` runs only if the count has not moved meanwhile: every object listed
+/// then was listed before the lock was taken, by a load that had ended.
+/// Otherwise all again: a thread that opened a library in between.
+unsafe fn settled(f: &mut dyn FnMut()) -> bool {
+    let mut before = 0u64;
+    locked(&mut |adds| before = adds);
+    for _ in 0..SETTLE_TRIES {
+        wait_for_loading();
+        let (mut ran, mut now) = (false, before);
+        locked(&mut |adds| {
+            now = adds;
+            if adds == before {
+                f();
+                ran = true;
+            }
+        });
+        if ran {
+            return true;
+        }
+        before = now;
+    }
+    false
+}
+
+/// Waits for a `dlopen` or `dlclose` under way in another thread to end:
+/// `dladdr` takes the loader's lock of loading, which they hold throughout.
+/// Never from a callback of `dl_iterate_phdr` (see the module's
+/// documentation).
+unsafe fn wait_for_loading() {
+    let mut info: libc::Dl_info = core::mem::zeroed();
+    libc::dladdr(wait_for_loading as unsafe fn() as *const c_void, &mut info);
 }
 
 /// Whether the program's slots point at the agent.
@@ -155,7 +208,9 @@ pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     ATTACHED.store(1, Ordering::Release);
     SKIPPED_SYMS.store(0, Ordering::Relaxed);
     let n = patch();
-    locked(&mut || {
+    // The symbols are those of the objects that hold the program's
+    // definitions, loaded before: none is awaiting its relocation.
+    locked(&mut |_| {
         each_name(|name| bind(name));
         publish_skipped();
     });
@@ -166,7 +221,11 @@ pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
 /// the agent; closes the memory files. The number of slots restored.
 pub unsafe fn detach() -> usize {
     let mut restored = 0usize;
-    locked(&mut || {
+    // Only slots and symbols that hold the agent's address are written,
+    // which it wrote itself into objects then relocated: no need to wait
+    // for the loader, which a thread that stops the agent from inside a
+    // callback of the program's could not do (see `wait_for_loading`).
+    locked(&mut |_| {
         ATTACHED.store(0, Ordering::Release);
         for k in 0..SYMS.load(Ordering::Relaxed) {
             let at = SYM_AT[k].load(Ordering::Relaxed);
@@ -191,7 +250,7 @@ pub unsafe fn detach() -> usize {
 /// attached (it may have detached since the caller looked).
 unsafe fn patch() -> usize {
     let mut pass = Pass::default();
-    locked(&mut || {
+    settled(&mut || {
         if ATTACHED.load(Ordering::Acquire) != 0 {
             libc::dl_iterate_phdr(Some(patch_object), &mut pass as *mut Pass as *mut c_void);
             // Every object was visited: the slots it left are all those
@@ -371,16 +430,17 @@ unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {
 // ----- the tables -----------------------------------------------------------------
 
 /// The agent's own base address, whose object is left alone.
-fn own_base() -> usize {
-    let mut info = libc::Dl_info {
-        dli_fname: core::ptr::null(),
-        dli_fbase: core::ptr::null_mut(),
-        dli_sname: core::ptr::null(),
-        dli_saddr: core::ptr::null_mut(),
-    };
-    // SAFETY: dladdr fills `info` for an address of this library.
-    unsafe { libc::dladdr(own_base as fn() -> usize as *const c_void, &mut info) };
-    info.dli_fbase as usize
+/// Whether `info` describes the agent's own object: one of its loaded
+/// segments holds this function. From the program headers alone: `dladdr`,
+/// which would say it, takes the loader's lock of loading, never taken in a
+/// callback (see the module's documentation).
+unsafe fn is_own(info: &libc::dl_phdr_info) -> bool {
+    let here = is_own as unsafe fn(&libc::dl_phdr_info) -> bool as usize;
+    let base = info.dlpi_addr as usize;
+    core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize).iter().any(|p| {
+        p.p_type == libc::PT_LOAD
+            && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&here)
+    })
 }
 
 /// What an object's dynamic section says, its addresses made absolute.
@@ -400,7 +460,7 @@ struct Dynamic {
 /// agent or the dynamic loader, or has none.
 unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let base = info.dlpi_addr as usize;
-    if base == own_base() || is_loader(info.dlpi_name) {
+    if is_own(info) || is_loader(info.dlpi_name) {
         return None;
     }
     let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);

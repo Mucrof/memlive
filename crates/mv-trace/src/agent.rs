@@ -490,8 +490,12 @@ impl Agent {
 /// Functions of the C library a thread must not be stopped in, nor be
 /// called from, to call dlopen: the malloc family (its arena locks), the
 /// dynamic loader's entry points (its lock), and fork (which takes both).
+/// And the wait for one of the C library's own locks, an arena's among
+/// them, which malloc's internal functions reach with no return address
+/// into malloc (found by a review; see
+/// `mv_proc::inject::Thread::at_safe_point`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const UNSAFE_FUNCTIONS: [&str; 30] = [
+const UNSAFE_FUNCTIONS: [&str; 31] = [
     "malloc",
     "free",
     "calloc",
@@ -522,6 +526,7 @@ const UNSAFE_FUNCTIONS: [&str; 30] = [
     "dl_iterate_phdr",
     "fork",
     "_Fork",
+    "__lll_lock_wait_private",
 ];
 
 /// A shared library as process `pid` maps it: where it is loaded, and its
@@ -742,6 +747,18 @@ fn seccomp_filter(pid: u32) -> Option<u32> {
 /// later, for at most a second.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread> {
+    use crate::cfi::Rule;
+    use mv_proc::inject::FrameRule;
+    // The rules by which each thread's stack is walked, read from the
+    // program's files once for all threads.
+    let mut unwinder = crate::cfi::Unwinder::new(pid);
+    let mut rule = |at: u64| match unwinder.rule(at) {
+        Rule::Frameless { cfa, ra, fp } => FrameRule::Frameless { cfa, ra, fp },
+        Rule::LinkRegister { cfa, fp } => FrameRule::LinkRegister { cfa, fp },
+        Rule::Framed { cfa } => FrameRule::Framed { cfa },
+        Rule::Outermost => FrameRule::Outermost,
+        Rule::Unknown => FrameRule::Unknown,
+    };
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))?
@@ -750,14 +767,17 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
         tids.sort_by_key(|&t| t != pid);
         for tid in tids {
             if let Ok(t) = mv_proc::inject::Thread::stop(pid, tid)
-                && t.at_safe_point(avoid)
+                && t.at_safe_point(avoid, &mut rule)
                 && t.has_stack_room()
             {
                 return Ok(t);
             }
         }
         if Instant::now() >= deadline {
-            bail!("no thread of the program was at a safe point, with stack to spare, to load the agent");
+            bail!(
+                "no thread of the program was at a safe point (blocked in a system call that waits, outside malloc \
+                 and the dynamic loader), with stack to spare, to load the agent"
+            );
         }
         thread::sleep(Duration::from_millis(5));
     }
