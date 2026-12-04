@@ -735,6 +735,32 @@ unsafe fn is_loader(name: *const c_char) -> bool {
     file.starts_with(b"ld-linux") || file.starts_with(b"ld.so")
 }
 
+/// The dynamic loader's code, its executable segment (start and end), or
+/// (0, 0) if no loaded object is named as the loader. Found by name, as
+/// [`dynamic`] passes the loader over: the auxiliary vector's `AT_BASE`,
+/// the kernel's word for where the loader is, is 0 in a program started
+/// through the loader (`ld-linux-x86-64.so.2 ./program`), which lists it
+/// under its usual name all the same.
+pub(crate) unsafe fn loader_code() -> (usize, usize) {
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let info = &*info;
+        if !is_loader(info.dlpi_name) {
+            return 0;
+        }
+        let base = info.dlpi_addr as usize;
+        for p in core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) {
+            if p.p_type == libc::PT_LOAD && p.p_flags & libc::PF_X != 0 {
+                *(data as *mut (usize, usize)) = (base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize);
+                return 1;
+            }
+        }
+        0
+    }
+    let mut code = (0usize, 0usize);
+    libc::dl_iterate_phdr(Some(visit), &mut code as *mut (usize, usize) as *mut c_void);
+    code
+}
+
 /// Writes a word that threads may be reading or calling through, its page
 /// made writable for the moment when it has protection `prot` (`None`:
 /// writable already). Through the system call itself: the C library's
@@ -791,5 +817,18 @@ mod tests {
             assert_eq!(first_definition(b"mv_agent_no_such_function"), 0);
             libc::dlclose(c);
         }
+    }
+
+    /// The dynamic loader's code is found, and holds the function through
+    /// which this test program reaches a thread's dynamic thread-local
+    /// storage, which the loader exports.
+    #[test]
+    fn the_loaders_code_is_found() {
+        // SAFETY: the dynamic loader is not busy in this thread.
+        let (start, end) = unsafe { loader_code() };
+        assert!(start != 0 && start < end, "the loader's code: {start:#x}..{end:#x}");
+        // SAFETY: a valid name.
+        let get = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__tls_get_addr".as_ptr()) } as usize;
+        assert!((start..end).contains(&get), "__tls_get_addr at {get:#x}, the loader's code at {start:#x}..{end:#x}");
     }
 }

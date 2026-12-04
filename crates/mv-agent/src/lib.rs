@@ -86,6 +86,42 @@ static STATE: AtomicU8 = AtomicU8::new(UNINIT);
 /// The shared memory, its layout, and our process id. Written once before
 /// `STATE` becomes `ACTIVE`, read only after.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The dynamic loader's code (start and end), set when the agent is loaded
+/// into a running program; 0 otherwise. See [`from_loader`].
+static LOADER_START: AtomicUsize = AtomicUsize::new(0);
+static LOADER_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the wrapper whose frame is `fp` was called by the dynamic
+/// loader itself: such a call goes straight to the next function, unrecorded
+/// and before the agent's thread-local storage is touched. The loader
+/// allocates through pointers of its own (`__rtld_malloc` and the like),
+/// found at the program's start by a lookup that, in an executable with
+/// canonical PLT entries (a non-PIE one that takes `malloc`'s address, as
+/// python3), gives the executable's PLT stub, which jumps through the
+/// executable's slot, which the agent points at itself. A thread's first
+/// touch of the agent's thread-local storage, which is dynamic since the
+/// agent is loaded late, has the loader allocate the thread's block of it
+/// that way: without this the loader called the agent, which touched the
+/// storage the loader was making, and so on until the stack ran out. Only
+/// when loaded into a running program: preloaded, the agent's storage is
+/// static, and the loader's calls, which reach the agent from the
+/// program's start, stay recorded as before. Loaded late, the agent so sees
+/// in such a program what it sees in a position-independent one, whose
+/// loader's calls never reach it. Asked first, before anything that could
+/// take a lock or touch the storage: the loader may hold its lock of the
+/// thread-local storage around such a call.
+#[inline(always)]
+unsafe fn from_loader(fp: usize) -> bool {
+    let end = LOADER_END.load(Ordering::Relaxed);
+    if end == 0 {
+        return false;
+    }
+    // The wrapper's frame record: its caller's frame pointer, then its
+    // return address.
+    let ret = strip_signature(*((fp + 8) as *const u64)) as usize;
+    (LOADER_START.load(Ordering::Relaxed)..end).contains(&ret)
+}
 static SLOTS: AtomicU32 = AtomicU32::new(0);
 static RING_BYTES: AtomicU32 = AtomicU32::new(0);
 static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -1060,7 +1096,7 @@ fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
 /// An allocation function: `real` makes the call and returns the block.
 #[inline(always)]
 unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *mut c_void) -> *mut c_void {
-    if !active() {
+    if from_loader(fp) || !active() {
         return real();
     }
     THREAD.with(|t| {
@@ -1171,7 +1207,7 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
     let fp = frame_pointer();
-    if ptr.is_null() || !active() {
+    if ptr.is_null() || from_loader(fp) || !active() {
         return next::free(ptr);
     }
     THREAD.with(|t| {
@@ -1718,6 +1754,9 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
     {
         return -1;
     }
+    let (start, end) = got::loader_code();
+    LOADER_START.store(start, Ordering::Relaxed);
+    LOADER_END.store(end, Ordering::Relaxed);
     next::look_up_in_program();
     cxx::look_up_in_program();
     let ok = setup_fd(fd);

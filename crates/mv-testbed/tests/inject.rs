@@ -1046,3 +1046,120 @@ fn an_idle_python3_survives_the_agent() {
     assert!(runs(pid), "python3 died at its allocations after the agent was detached");
     assert_eq!(said.as_deref(), Ok("allocated"), "python3 did not allocate after the agent was detached");
 }
+
+/// A non-PIE program with canonical PLT entries for `malloc` and `free`, as
+/// [`CANONICAL_PLT`], that for each line it reads starts a thread which
+/// allocates 2000 times (through the pointers and directly), waits for it
+/// to end and says "allocated".
+const CANONICAL_PLT_THREAD: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+void *(*volatile take)(size_t);
+void (*volatile give)(void *);
+static void *volatile kept;
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 1000; i++) {
+        kept = take(64 + i);
+        give(kept);
+        kept = malloc(64 + i);
+        free(kept);
+    }
+    return 0;
+}
+int main(void) {
+    char line[16];
+    take = malloc;
+    give = free;
+    printf("ready\n");
+    fflush(stdout);
+    while (read(0, line, sizeof line) > 0) {
+        pthread_t t;
+        pthread_create(&t, 0, worker, 0);
+        pthread_join(t, 0);
+        printf("allocated\n");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// Loads the agent into the program `cmd` starts while it waits for a
+/// line, sends it one, and asserts that it says "allocated" and lives and
+/// that `allocs` allocations come through the agent; then detaches the
+/// agent and has the program allocate again.
+fn a_new_thread_allocates(cmd: Command, what: &str, allocs: usize) {
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "{what} died when a thread it started after the load allocated");
+    assert_eq!(said.as_deref(), Ok("allocated"), "{what}");
+    let mut seen = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while seen < allocs && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            seen += batch.iter().filter(|e| matches!(e.body, Body::Alloc { .. })).count();
+        }
+    }
+    assert!(seen >= allocs, "only {seen} of {what}'s {allocs} allocations arrived through the agent");
+    drop(rx);
+    drop(reader);
+    writeln!(stdin, "go").unwrap();
+    let said = lines.recv_timeout(Duration::from_secs(20));
+    assert!(runs(pid), "{what} died at its allocations after the agent was detached");
+    assert_eq!(said.as_deref(), Ok("allocated"), "{what}, after the agent was detached");
+}
+
+/// A thread that a program with canonical PLT entries starts after the
+/// agent is loaded allocates through it and lives (found by a review): the
+/// thread's first call into the agent has the dynamic loader make the
+/// thread's block of the agent's thread-local storage with the loader's
+/// own malloc, which the lookup that gives the canonical entries bound to
+/// the executable's stub, through the slot the agent points at itself; the
+/// agent, called inside the making of the block it needed, had the loader
+/// make it again, until the stack ran out.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_started_after_the_load_survives_canonical_plt_entries() {
+    if !able() {
+        return;
+    }
+    // Frame pointers kept, for the safe-point walk; code and executable
+    // not position-independent, for the canonical PLT entries.
+    let flags = ["-fno-omit-frame-pointer", "-fno-pie", "-no-pie", "-pthread"];
+    let Some(exe) = build_with("plt_thread", CANONICAL_PLT_THREAD, &flags) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    a_new_thread_allocates(Command::new(&exe), "the program", 2000);
+}
+
+/// python3 starting a thread after the agent is loaded: Ubuntu's python3
+/// has canonical PLT entries for `malloc` and `free` and died so (see the
+/// test above). Each line it reads starts a thread that makes 1000 blocks
+/// of 1000 bytes, which its own allocator takes from `malloc`. Skipped
+/// where there is no python3.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_python3_thread_started_after_the_load_survives_the_agent() {
+    if !able() {
+        return;
+    }
+    if Command::new("python3").args(["-c", "pass"]).status().is_err() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let script = "import sys, threading\nprint('ready', flush=True)\ndef work():\n    x = [bytearray(1000) for _ in \
+                  range(1000)]\nfor line in sys.stdin:\n    t = threading.Thread(target=work)\n    t.start()\n    \
+                  t.join()\n    print('allocated', flush=True)\n";
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", script]);
+    a_new_thread_allocates(cmd, "python3", 1000);
+}
