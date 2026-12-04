@@ -9,7 +9,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -253,6 +253,12 @@ impl Session {
         String::from_utf8_lossy(&self.seen).into_owned()
     }
 
+    /// Types `keys` into the terminal, and gives the interface a moment.
+    fn keys(&mut self, keys: &str) {
+        self.terminal.as_mut().expect("the terminal").write_all(keys.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        self.drain();
+    }
 
     /// Waits up to 30 s for mviewer to end, reading its terminal meanwhile
     /// if it is still there; panics if it does not.
@@ -365,6 +371,25 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
     logged(&log, &format!("warning: the heap walker: {WHY}"));
     let model = replayed(&path);
     assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
+}
+
+/// A program that ends as its session stops, after the poller last looked
+/// at it (a second before, at most, as root, where eBPF traces), still has
+/// its end in the recording.
+#[test]
+fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
+    let dir = Dir::new("end");
+    let path = dir.join("r.mvr");
+    let args = [OsStr::new("run"), OsStr::new("--record"), path.as_os_str(), OsStr::new("--")];
+    let mut session = Session::start(&[&args[..], &[OsStr::new("sleep"), OsStr::new("600")]].concat(), interface_up);
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(session.program as i32, libc::SIGKILL) };
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    session.program_gone("mviewer left");
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
 
 /// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):

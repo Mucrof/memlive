@@ -172,20 +172,39 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
         // with the program does; a launched program goes on until then, or
         // until the session ends, as it would have with the poller.
         while !stop.load(Ordering::Relaxed) {
-            let exit = match child.as_mut() {
-                Some(c) => c.try_wait().ok().flatten().map(exit_info),
-                None => (!target::is_alive(pid)).then(ExitInfo::default),
-            };
-            if let Some(info) = exit {
-                let _ = tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::ProcPoll, Body::Exit(info))]));
+            if let Some(exit) = ended(pid, &mut child) {
+                let _ = tx.send(Message::Events(vec![exit]));
                 return true;
             }
             thread::sleep(Duration::from_millis(100));
         }
         false
     });
+    // A program that ended after the last tick, as the session stopped
+    // (ticks are a second apart when eBPF traces the program), still has
+    // its end told, and recorded.
+    let finished = finished
+        || ended(pid, &mut child).is_some_and(|exit| {
+            let _ = tx.send(Message::Events(vec![exit]));
+            true
+        });
     if !finished && let Some(c) = child.as_mut() {
         terminate(c);
+    }
+}
+
+/// The program's end, if it has come: the exit status of a program mviewer
+/// launched, collected here, or the end of one it attached to.
+fn ended(pid: u32, child: &mut Option<Child>) -> Option<Event> {
+    let ts = monotonic_ns();
+    match child.as_mut() {
+        Some(c) => {
+            // Not while the heap walker holds its threads stopped (`stop`).
+            let _lock = crate::stop::wait_lock();
+            let status = c.try_wait().ok().flatten()?;
+            Some(Event::new(ts, Source::Launcher, Body::Exit(exit_info(status))))
+        }
+        None => (!target::is_alive(pid)).then(|| Event::new(ts, Source::ProcPoll, Body::Exit(ExitInfo::default()))),
     }
 }
 
