@@ -162,9 +162,21 @@ fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
 
 fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
     // Its fault stops the address space and the threads only when nothing
-    // traces them.
-    let stops = if cfg.always_sync { Layers::NONE } else { Layers::of(&[Layer::Mappings, Layer::Threads]) };
-    let finished = mv_core::fault::guard_sending(Collector::Poller, stops, monotonic_ns, &tx, || {
+    // traces them: not while eBPF does, whose snapshots it backs up, but once
+    // eBPF failed and it took over, which only the moment of the fault tells.
+    let traced = cfg.always_sync.then(|| cfg.fallback.as_ref().map(|f| f.failed.clone()));
+    let report = |mut fault: Event| {
+        let ebpf_traces = match &traced {
+            Some(Some(failed)) => !failed.load(Ordering::Acquire),
+            Some(None) => true,
+            None => false,
+        };
+        if let Body::Fault { stops, .. } = &mut fault.body {
+            *stops = if ebpf_traces { Layers::NONE } else { Layers::of(&[Layer::Mappings, Layer::Threads]) };
+        }
+        tx.send(Message::Events(vec![fault])).is_ok()
+    };
+    let finished = mv_core::fault::guard(Collector::Poller, Layers::NONE, monotonic_ns, report, || {
         poll(pid, cfg, &mut child, &tx, stop)
     });
     // After a fault, or with nobody to tell any more (the sequencer
