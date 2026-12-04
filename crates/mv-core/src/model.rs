@@ -320,6 +320,7 @@ impl Model {
             }
         }
         m.children.clear();
+        m.ledger = self.ledger.inherit();
         // The child's recording holds no contents of its parent's.
         m.captures.clear();
         m.exited = None;
@@ -1452,6 +1453,39 @@ mod tests {
                 &Body::ThreadRename { tid: 9, name: "worker-0".into() }
             ]
         );
+    }
+
+    /// A child followed from its fork has collectors of its own but for the
+    /// eBPF and agent readers: its parent's other failures and messages are
+    /// not its own, and its first collection method is no change; what its
+    /// copy of the parent's heap lost stays (a review found the child with
+    /// its parent's whole ledger).
+    #[test]
+    fn a_forked_child_keeps_what_its_copy_lost_but_not_its_parents_collectors() {
+        use crate::ledger::{Layers, Loss, NoteKind};
+        let mut parent = Model::default();
+        let method = "agent (malloc, mmap) + polling /proc 10 Hz";
+        parent.apply(Event::new(10, Source::Launcher, Body::Collection { method: method.into() }));
+        let pages = Body::Fault { from: Collector::Pages, stops: Layers::of(&[Layer::Pages]), text: "panicked".into() };
+        parent.apply(Event::new(20, Source::PageScan, pages));
+        parent.apply(Event::new(25, Source::Agent, Body::Lost { loss: Loss::AgentRing, count: 7 }));
+        parent.apply(Event::new(26, Source::Agent, Body::Lost { loss: Loss::AgentUnknown, count: 2 }));
+        let agent = Body::Fault { from: Collector::Agent, stops: Layers::of(&[Layer::Threads]), text: "gone".into() };
+        parent.apply(Event::new(30, Source::Agent, agent));
+        let mut child = parent.inherit(77, 0, 100);
+        // What the collectors send first for a child fed from the fork.
+        let fed = "agent from the fork + polling /proc 10 Hz";
+        child.apply(Event::new(110, Source::Launcher, Body::Collection { method: fed.into() }));
+        let l = child.ledger();
+        let kinds: Vec<NoteKind> = l.notes().iter().map(|n| n.kind).collect();
+        assert_eq!(kinds, [NoteKind::Fault(Collector::Agent)], "{l:?}");
+        assert_eq!(l.failed(), [Collector::Agent]);
+        assert!(l.layer(Layer::Pages).is_none(), "{l:?}");
+        assert_eq!(l.layer(Layer::Threads).and_then(|st| st.stopped), Some((30, Collector::Agent)));
+        assert_eq!(l.method().map(|(_, m)| m.to_string()).as_deref(), Some(fed));
+        assert_eq!((l.count(Loss::AgentRing), l.count(Loss::AgentUnknown)), (7, 0));
+        let heap = l.layer(Layer::Heap).expect("the heap's state");
+        assert_eq!((heap.degraded_since, heap.lost), (Some(25), 7));
     }
 
     #[test]

@@ -538,6 +538,40 @@ impl Ledger {
 
     /// Changes are collected by `method` from `ts_ns` on. Only a change is
     /// a message: the first method is the session's.
+    /// The ledger of a child followed from its fork, which starts from a
+    /// copy of its parent's model. The layers that copy holds, the mappings and
+    /// the heap, stay as wrong as they were, with the kinds of loss that made
+    /// them so. Of the parent's collectors, only the eBPF and agent readers are
+    /// the child's too: their failures stay, with the layers they stopped.
+    /// Nothing else of the parent's collectors does: no other message or
+    /// failure, and no collection method, so that the child's first one is no
+    /// change.
+    pub fn inherit(&self) -> Ledger {
+        let shared = |c: Collector| matches!(c, Collector::Ebpf | Collector::Agent);
+        let copied = |layer: Layer| matches!(layer, Layer::Mappings | Layer::Heap);
+        let wrong = |layer: Layer| self.layer(layer).is_some_and(|st| st.degraded_since.is_some());
+        let layers = self.layers.iter().filter_map(|&(layer, st)| {
+            let stopped = st.stopped.filter(|&(_, by)| shared(by));
+            let st = if copied(layer) && wrong(layer) {
+                LayerState { stopped, healed: None, ..st }
+            } else {
+                LayerState { stopped, ..LayerState::default() }
+            };
+            st.is_marked().then_some((layer, st))
+        });
+        Ledger {
+            losses: self
+                .losses
+                .iter()
+                .filter(|(loss, _)| loss.layer().is_some_and(|l| copied(l) && wrong(l)))
+                .copied()
+                .collect(),
+            layers: layers.collect(),
+            notes: self.notes.iter().filter(|n| matches!(n.kind, NoteKind::Fault(c) if shared(c))).cloned().collect(),
+            ..Ledger::default()
+        }
+    }
+
     pub fn collection(&mut self, ts_ns: u64, method: Arc<str>) {
         if self.method.as_ref().is_some_and(|(_, m)| *m == method) {
             return;
