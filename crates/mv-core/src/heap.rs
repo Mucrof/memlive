@@ -906,6 +906,50 @@ pub struct HeapSummary {
 /// How long frees are remembered for guarded apply.
 const FREE_TOMBSTONES: usize = 4096;
 
+/// How many of the latest frees a heap walk that reaches the model late is
+/// checked against: 16 bytes each, 1 MiB at most.
+const WALK_GUARD_FREES: usize = 1 << 16;
+
+/// The latest frees, for a heap walk that reaches the model after frees
+/// newer than it: the walk saw their blocks in use, and must not bring them
+/// back. A walk's event is stamped when the threads were stopped and sent once
+/// they go on; held up past the sequencer's window (mviewer's walker or its
+/// reader kept off a processor), it arrives after the program's newer events
+/// were released, a straggler. Not stored in recordings: a heap loaded from a
+/// keyframe remembers no free from before it, and knows that it does not.
+#[derive(Clone, Debug, Default)]
+struct FreeLog {
+    /// When each free happened and its address, in the order applied, at
+    /// most [`WALK_GUARD_FREES`].
+    frees: VecDeque<(u64, u64)>,
+    /// The newest time of a free not in `frees`, dropped for room or
+    /// applied before the keyframe this heap was loaded from: a walk older
+    /// than it cannot be checked against every free newer than itself.
+    /// `None` until the first free after loading, which sets it from the
+    /// newest free the heap knew of.
+    forgotten_ns: Option<u64>,
+}
+
+impl FreeLog {
+    /// A free of `addr` at `ts`; `newest_ns` is the newest free the heap
+    /// knew of before it.
+    fn push(&mut self, addr: u64, ts: u64, newest_ns: u64) {
+        let forgotten = self.forgotten_ns.get_or_insert(newest_ns);
+        if self.frees.len() >= WALK_GUARD_FREES
+            && let Some((t, _)) = self.frees.pop_front()
+        {
+            *forgotten = (*forgotten).max(t);
+        }
+        self.frees.push_back((ts, addr));
+    }
+
+    /// Whether every free newer than `ts` is still here, `newest_ns` being
+    /// the newest free the heap knows of.
+    fn holds_all_since(&self, ts: u64, newest_ns: u64) -> bool {
+        self.forgotten_ns.unwrap_or(newest_ns) <= ts
+    }
+}
+
 /// Blocks taken out of the heap before their own free arrived, each with
 /// when it was taken, oldest first and at most [`FREE_TOMBSTONES`]: when
 /// the free comes, it is paired with its block instead of being counted as
@@ -1011,6 +1055,9 @@ pub struct Heap {
     fresh: RangeSet,
     /// Recent frees, oldest first.
     recent_frees: VecDeque<RecentFree>,
+    /// The latest frees, for walks that come late (see [`FreeLog`]).
+    #[serde(skip)]
+    free_log: FreeLog,
     /// Blocks evicted by a newer allocation that overlapped them, with the
     /// time of that allocation: their own free may still arrive. A realloc
     /// releases its old block when it is entered but is reported when it
@@ -1640,6 +1687,7 @@ impl Heap {
         if addr == 0 {
             return;
         }
+        self.free_log.push(addr, ts, self.newest_free_ns);
         self.newest_free_ns = self.newest_free_ns.max(ts);
         if self.recent_frees.len() >= FREE_TOMBSTONES {
             self.recent_frees.pop_front();
@@ -1862,6 +1910,16 @@ impl Heap {
     /// for it later pairs with the eviction, as for overlapping
     /// allocations. Free chunks become memory known to be free, and the
     /// walked regions become known: nothing in them is unknown any more.
+    ///
+    /// A walk that comes after events newer than it (a straggler, see
+    /// [`FreeLog`]) leaves the heap as if it had come in time: a block it saw
+    /// in use whose free came first is not brought back, its memory free, and
+    /// memory it saw free where a newer block lies now stays that block's. It
+    /// is checked against the latest [`WALK_GUARD_FREES`] frees. Older than the
+    /// frees the heap remembers, a block it found that the heap does not hold
+    /// may have been freed since: it is not added, and unless tracing knew its
+    /// memory whole, the memory is left unknown and the walk counts it
+    /// (`unguarded`).
     pub fn apply_walk(&mut self, walk: &HeapWalk, ts: u64) {
         self.start(ts);
         let mut summary = WalkSummary {
@@ -1872,9 +1930,6 @@ impl Heap {
             skipped: walk.skipped.len() as u32,
             ..WalkSummary::default()
         };
-        for &(start, end) in &walk.regions {
-            self.fresh.insert(start, end);
-        }
         // Blocks whose free was reported just before the walk: the walk can
         // stop a thread inside free, before glibc takes the chunk back.
         let being_freed: std::collections::HashSet<u64> = self
@@ -1885,14 +1940,24 @@ impl Heap {
             .filter(|f| f.ts <= ts)
             .map(|f| f.addr)
             .collect();
+        // Blocks freed after the walk whose frees came before it, and
+        // whether the heap still remembers every free newer than the walk.
+        let freed_since: FastMap<u64, ()> = if self.newest_free_ns > ts {
+            self.free_log.frees.iter().filter(|&&(t, _)| t > ts).map(|&(_, a)| (a, ())).collect()
+        } else {
+            FastMap::default()
+        };
+        let guarded = self.free_log.holds_all_since(ts, self.newest_free_ns);
+        let mut unguarded: Vec<(u64, u64)> = Vec::new();
         for c in &walk.chunks {
             let (block, end) = (c.block(), c.block() + c.usable());
             if c.state.is_free() {
                 summary.free_bytes += c.size;
                 summary.tcache_chunks += matches!(c.state, ChunkState::Tcache { .. }) as u64;
                 summary.stale += self.evict_for_walk(block, c.addr + c.size, ts);
-                self.insert_free(block, c.addr + c.size);
-                self.walked_free.insert(block, (c.addr + c.size, c.state));
+                if !self.insert_free_under_newer(block, c.addr + c.size) {
+                    self.walked_free.insert(block, (c.addr + c.size, c.state));
+                }
                 continue;
             }
             summary.in_use += 1;
@@ -1900,8 +1965,28 @@ impl Heap {
                 continue;
             }
             summary.stale += self.evict_for_walk(block, end, ts);
+            if freed_since.contains_key(&block) {
+                // Freed after the walk, the free applied first: gone.
+                self.insert_free_under_newer(block, end);
+                continue;
+            }
             if self.any_overlapping(block, end) {
                 // Newer than the walk.
+                continue;
+            }
+            // A cache structure, which glibc frees without a traced call,
+            // has no free to be checked against.
+            let cache = matches!(c.state, ChunkState::TcacheStruct { .. });
+            if !guarded && !cache {
+                // A free newer than the walk, which the heap no longer
+                // remembers, may have taken it. Where tracing knew the
+                // memory whole, the heap holds every block there is, and not
+                // this one; elsewhere its memory is left unknown, and
+                // counted.
+                if !self.is_fresh(block, end) {
+                    summary.unguarded += 1;
+                    unguarded.push((block, end));
+                }
                 continue;
             }
             let (tid, stack) = match c.state {
@@ -1917,8 +2002,33 @@ impl Heap {
             self.threads.entry(tid).or_default().tally.add_live(al.size);
             summary.found += (stack == WALKED) as u64;
         }
+        // The walked regions become known only now: memory tracing knew
+        // whole before is told apart above.
+        for &(start, end) in &walk.regions {
+            self.fresh.insert(start, end);
+        }
+        for (start, end) in unguarded {
+            self.fresh.remove(start, end);
+        }
         self.last_walk = Some(summary);
         self.malloc = Some(Arc::new(MallocReport::of(walk, ts)));
+    }
+
+    /// Memory a walk saw free, or a block of which it saw freed since,
+    /// `[start, end)`, becomes known to be free, but for the blocks that
+    /// lie there now, newer than the walk (once [`Heap::evict_for_walk`]
+    /// took the older ones): as if the walk had come before them, which
+    /// took their memory as they came. Returns whether there were any.
+    fn insert_free_under_newer(&mut self, start: u64, end: u64) -> bool {
+        self.insert_free(start, end);
+        if !self.any_overlapping(start, end) {
+            return false;
+        }
+        let newer: Vec<(u64, u64)> = self.overlapping(start, end).map(|(a, al)| (a, a + al.size.max(1))).collect();
+        for (a, e) in newer {
+            self.remove_free(a, e);
+        }
+        true
     }
 
     /// Before the walk's chunk `[start, end)` is recorded: evicts the blocks
@@ -2220,6 +2330,95 @@ mod tests {
         h.alloc(0x2040, 0xf00, 2, 6, 21);
         assert_eq!(h.at(0x2040).map(|(_, al)| (al.stack, al.size)), Some((6, 0xf00)));
         assert_eq!(h.inferred_frees, 0);
+    }
+
+    /// A walk that reaches the model after events newer than it (a straggler)
+    /// leaves the heap as it would have in time: no block freed since comes
+    /// back, and a block allocated since in memory the walk saw free keeps it.
+    #[test]
+    fn a_walk_that_comes_after_newer_events_leaves_the_heap_as_in_time() {
+        let w = walk(&[
+            // A, from before tracing, and B, traced: both freed after the
+            // walk. C, from before tracing, still held.
+            (0x1000, 0x40, ChunkState::InUse),
+            (0x1040, 0x40, ChunkState::InUse),
+            (0x1080, 0x40, ChunkState::InUse),
+            (0x10c0, 0x40, ChunkState::Binned),
+            (0x1100, 0xf00, ChunkState::Top),
+        ]);
+        let mut in_time = Heap::default();
+        in_time.start(10);
+        in_time.alloc(0x1050, 0x38, 1, 5, 12);
+        let mut late = in_time.clone();
+        // After the walk: A and B freed, a block allocated in the top chunk.
+        let after = |h: &mut Heap| {
+            h.free(0x1010, None, 1, 30);
+            h.free(0x1050, None, 1, 31);
+            h.alloc(0x1110, 0x20, 1, 6, 32);
+        };
+        in_time.apply_walk(&w, 20);
+        after(&mut in_time);
+        after(&mut late);
+        late.apply_walk(&w, 20);
+        let blocks = |h: &Heap| h.allocations().map(|(a, al)| (a, al.size, al.stack)).collect::<Vec<_>>();
+        assert_eq!(blocks(&late), vec![(0x1090, 0x38, WALKED), (0x1110, 0x20, 6)]);
+        assert_eq!(blocks(&late), blocks(&in_time));
+        for (start, end) in [(0x1000, 0x2000), (0x1010, 0x1048), (0x1050, 0x1088), (0x1110, 0x1130)] {
+            assert_eq!(late.known_free_in(start, end), in_time.known_free_in(start, end), "{start:#x}-{end:#x}");
+        }
+        assert_eq!(late.known_free_in(0x1110, 0x1130), 0, "the newer block's");
+        assert!(late.walked_free_at(0x1110).is_none() && late.walked_free_at(0x10d0).is_some());
+        assert!(late.is_fresh(0x1000, 0x2000));
+        assert_eq!(late.last_walk.map(|s| (s.in_use, s.found, s.unguarded)), Some((3, 1, 0)));
+    }
+
+    /// A walk older than a free the heap no longer remembers cannot be checked
+    /// against it. A block it found that the heap does not hold, in memory
+    /// tracing did not know whole, is not added, its memory is left unknown,
+    /// and the walk counts it.
+    #[test]
+    fn a_walk_older_than_the_frees_remembered_leaves_what_it_cannot_check_unknown() {
+        let w = walk(&[
+            // A, freed after the walk, and C, still held: both from before
+            // tracing.
+            (0x1000, 0x40, ChunkState::InUse),
+            (0x1040, 0x40, ChunkState::InUse),
+            (0x1080, 0xf80, ChunkState::Top),
+        ]);
+        let mut h = Heap::default();
+        h.start(10);
+        h.free(0x1010, None, 1, 30);
+        // Loaded from a keyframe here, it remembers no free before it.
+        let mut loaded = h.clone();
+        loaded.free_log = FreeLog::default();
+        // A's free is forgotten after as many more.
+        for i in 0..WALK_GUARD_FREES as u64 {
+            h.free(0x10_0000 + 16 * i, None, 1, 31 + i);
+        }
+        assert_eq!(h.free_log.frees.len(), WALK_GUARD_FREES);
+        for h in [&mut h, &mut loaded] {
+            h.apply_walk(&w, 20);
+            assert!(h.at(0x1010).is_none() && h.at(0x1050).is_none(), "neither is told from a block freed since");
+            assert_eq!(h.last_walk.map(|s| (s.in_use, s.found, s.unguarded)), Some((2, 0, 2)));
+            assert!(!h.is_fresh(0x1010, 0x1048) && !h.is_fresh(0x1050, 0x1088), "left unknown");
+            assert!(h.is_fresh(0x1090, 0x2000), "the top chunk is known");
+        }
+        // In memory mapped while tracing, a block the heap does not hold was
+        // freed: nothing is left unknown there.
+        let mut known = Heap::default();
+        known.start(10);
+        known.mark_fresh(0x1000, 0x2000);
+        known.free(0x1010, None, 1, 30);
+        known.free_log = FreeLog::default();
+        known.apply_walk(&w, 20);
+        assert!(known.at(0x1010).is_none() && known.at(0x1050).is_none());
+        assert_eq!(known.last_walk.map(|s| s.unguarded), Some(0));
+        assert!(known.is_fresh(0x1000, 0x2000));
+        // A walk in time is checked against nothing, and finds C.
+        let mut in_time = Heap::default();
+        in_time.start(10);
+        in_time.apply_walk(&w, 20);
+        assert_eq!(in_time.last_walk.map(|s| (s.found, s.unguarded)), Some((2, 0)));
     }
 
     /// Random allocations, frees, unmaps and walks, some of blocks spanning

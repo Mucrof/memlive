@@ -1292,6 +1292,12 @@ impl App {
         if w.skipped > 0 {
             text.push_str(&format!("; {} parts not walked (see the Stats tab)", w.skipped));
         }
+        if w.unguarded > 0 {
+            text.push_str(&format!(
+                "; {} it found left unknown: it came after more frees than are remembered",
+                blocks(w.unguarded)
+            ));
+        }
         self.set_status(text);
     }
 

@@ -2241,7 +2241,7 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let walk = match heap.last_walk {
         Some(w) => format!(
             " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
-             threads stopped {:.1} ms{}{} (W walks again)",
+             threads stopped {:.1} ms{}{}{} (W walks again)",
             app.timeline.rel(w.ts_ns),
             w.chunks,
             blocks(w.found),
@@ -2249,6 +2249,11 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
             w.stopped_ns as f64 / 1e6,
             if w.retries > 0 { format!(", {} retries", w.retries) } else { String::new() },
             if w.skipped > 0 { format!(", {} parts not walked", w.skipped) } else { String::new() },
+            if w.unguarded > 0 {
+                format!(", {} left unknown: the walk came after more frees than are remembered", blocks(w.unguarded))
+            } else {
+                String::new()
+            },
         ),
         None if heap.all_known() => {
             " no heap walk: everything was traced from the start (W walks the heap anyway)".into()

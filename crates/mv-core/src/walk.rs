@@ -378,6 +378,11 @@ pub struct WalkSummary {
     pub stopped_ns: u64,
     pub retries: u32,
     pub skipped: u32,
+    /// Blocks the walk found in use, in memory tracing did not know whole,
+    /// that it could not check against the frees newer than it applied
+    /// before it: the heap no longer remembered them all. They are not added,
+    /// and their memory is left unknown.
+    pub unguarded: u64,
 }
 
 #[cfg(test)]
