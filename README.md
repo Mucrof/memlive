@@ -120,22 +120,47 @@ name, and an existing file of root's, or one with a second name (a hard
 link), is refused; a program's output may also go to a terminal,
 `/dev/null` or a named pipe the user may write, which is written as it
 is. The socket of `serve` is that user's
-alone, mode 0600: only that user and root are served, a viewer can put
-only marks into the stream, and its pointer scans run one at a time.
-But every process of that user is served, not only `mviewer view`: any
-program they run can connect, read the watched program's memory and walk
-its heap through serve, even where Yama's `ptrace_scope` would keep it
-from tracing the program itself. Serve ends with its last viewer unless
-`--stay` keeps it.
+alone, mode 0600: only that user and root are served. But every process
+of that user is served, not only `mviewer view`: any program they run
+can connect and do what a viewer does, even where Yama's `ptrace_scope`
+would keep it from tracing the program itself.
 
-Until mviewer gives up root where it does not need it, never `sudo mviewer run`
-a program you do not trust: it runs as root. Under `sudo mviewer attach` the
-interface and the parsers of the program's files run as root too; `sudo mviewer
-serve PID` with `mviewer view SOCKET` as yourself keeps the interface out of
-root, while the collector still parses the program's files as root. Two more
-items keep mviewer's own end from harming the program: an agent left behind when
-mviewer dies, which stops itself once mviewer's heartbeat has stood still for
-five seconds, and an injection interrupted by its death.
+What a viewer can do through serve: read the memory of the processes
+served, anywhere, up to 1 MiB a request; copy it at a mark, walk their
+heaps and scan them for pointers, which stop their threads for a moment
+each time; set marks; with `-f`, have serve follow a child of a process
+served; and slow the program and the other viewers down, since the
+stream waits for room with a viewer that reads slowly, and the program
+with it, as with a full ring: one that has read nothing for 30 seconds
+is let go, but may connect again. The processes served are the program
+and those children only: serve follows a process only while the kernel
+names a process served as its parent, so a child whose parent has ended
+is not followed, and it loads no agent into a child it did not follow
+from its fork. Once a process served has ended, nothing is read, copied,
+walked or stopped through its pid, which the kernel later gives to
+another process, root's maybe: every request about it is answered that
+the program has ended. A process served that executes a setuid program
+is still read, as root under sudo: where programs of yours are not to be
+trusted, do not serve one that may execute a setuid program.
+
+What a viewer cannot do: put anything into the stream but marks and
+copies of memory at marks, with labels of at most 256 bytes; have more
+than one scan made at a time for it, with 4 more waiting (and serve
+stops the program for one scan at a time, whatever the number of
+viewers); be one of more than 8 viewers at once; or keep another viewer
+from being greeted, or serve from ending when told to by SIGTERM, a
+hangup or Ctrl-C. Serve ends with its last viewer unless `--stay` keeps
+it.
+
+Until mviewer gives up root where it does not need it, never start a program you
+do not trust with `sudo mviewer run`, or with `record` or `serve` and the
+program after `--`: it runs as root. Under `sudo mviewer attach` the interface
+and the parsers of the program's files run as root too; `sudo mviewer serve PID`
+with `mviewer view SOCKET` as yourself keeps the interface out of root, while
+the collector still parses the program's files as root. Two more items keep
+mviewer's own end from harming the program: an agent left behind when mviewer
+dies, which stops itself once mviewer's heartbeat has stood still for five
+seconds, and an injection interrupted by its death.
 
 ## Recording
 
