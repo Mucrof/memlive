@@ -1931,14 +1931,21 @@ impl Heap {
             ..WalkSummary::default()
         };
         // Blocks whose free was reported just before the walk: the walk can
-        // stop a thread inside free, before glibc takes the chunk back.
+        // stop a thread inside free, before glibc takes the chunk back. A
+        // walk that comes late, after more frees newer than it than the
+        // recent frees hold, finds them in the free log, which holds more;
+        // a heap loaded from a keyframe has only the recent frees for the
+        // frees before it.
+        let just_before = |t: u64| t + WALK_IN_PROGRESS_NS >= ts;
         let being_freed: std::collections::HashSet<u64> = self
             .recent_frees
             .iter()
             .rev()
-            .take_while(|f| f.ts + WALK_IN_PROGRESS_NS >= ts)
-            .filter(|f| f.ts <= ts)
-            .map(|f| f.addr)
+            .map(|f| (f.ts, f.addr))
+            .take_while(|&(t, _)| just_before(t))
+            .chain(self.free_log.frees.iter().rev().copied().take_while(|&(t, _)| just_before(t)))
+            .filter(|&(t, _)| t <= ts)
+            .map(|(_, a)| a)
             .collect();
         // Blocks freed after the walk whose frees came before it, and
         // whether the heap still remembers every free newer than the walk.
@@ -2330,6 +2337,32 @@ mod tests {
         h.alloc(0x2040, 0xf00, 2, 6, 21);
         assert_eq!(h.at(0x2040).map(|(_, al)| (al.stack, al.size)), Some((6, 0xf00)));
         assert_eq!(h.inferred_frees, 0);
+    }
+
+    /// A walk can stop a thread inside free, after the free was reported but
+    /// before glibc took the chunk back, so the walk sees the block in use.
+    /// Late, after more newer frees than the heap keeps as tombstones, it still
+    /// does not bring the block back.
+    #[test]
+    fn a_late_walk_after_many_frees_keeps_out_a_block_being_freed() {
+        let w = walk(&[(0x1000, 0x40, ChunkState::InUse), (0x1040, 0xfc0, ChunkState::Top)]);
+        let mut in_time = Heap::default();
+        in_time.start(10);
+        in_time.alloc(0x1010, 0x38, 1, 5, 12);
+        // Reported just before the walk stopped the threads.
+        in_time.free(0x1010, None, 1, 19);
+        let mut late = in_time.clone();
+        let after = |h: &mut Heap| {
+            for i in 0..FREE_TOMBSTONES as u64 {
+                h.free(0x10_0000 + 16 * i, None, 1, 30 + i);
+            }
+        };
+        in_time.apply_walk(&w, 20);
+        after(&mut in_time);
+        after(&mut late);
+        late.apply_walk(&w, 20);
+        assert!(in_time.at(0x1010).is_none());
+        assert!(late.at(0x1010).is_none(), "the block being freed came back");
     }
 
     /// A walk that reaches the model after events newer than it (a straggler)
