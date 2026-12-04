@@ -47,6 +47,11 @@ enum Command {
     ///
     /// Works without root for processes of the same user: the address-space
     /// map comes from /proc/<pid>/maps, which needs only read access.
+    /// Allocations are traced only as root, with eBPF uprobes (a few
+    /// microseconds per call). `--alloc-via agent` loads the preload agent
+    /// into the program instead (well under a microsecond per call); it is
+    /// not the default for now, since loading it can crash or hang some
+    /// programs (python3 among them).
     Attach {
         /// Process id to watch; without one, pick it from a list, as `top`.
         pid: Option<u32>,
@@ -259,15 +264,20 @@ enum Via {
     Poll,
 }
 
-/// Where a launched program's allocations come from.
+/// Where the program's allocations come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum AllocVia {
-    /// The preload agent when the program is dynamically linked, else
-    /// uprobes when running as root.
+    /// A program mviewer starts: the preload agent when the program is
+    /// dynamically linked, else uprobes when running as root. A running
+    /// program attached as root: uprobes, since loading the agent into it
+    /// can for now crash or hang some programs.
     Auto,
     /// The preload agent: put into a program mviewer starts (LD_PRELOAD,
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
+    /// Loading it into a running program can for now crash one built
+    /// without position-independent code (python3) or hang one that loads
+    /// libraries.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
@@ -486,8 +496,11 @@ struct PollArgs {
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
     /// How to trace the program's allocations: through the preload agent,
-    /// put into a program mviewer starts, or, attaching as root, loaded
-    /// into the running program; or with eBPF uprobes.
+    /// put into a program mviewer starts, or with eBPF uprobes. Attaching
+    /// as root uses uprobes, and loads the agent into the running program
+    /// only with `--alloc-via agent`: it costs the program less per call,
+    /// but loading it can for now crash or hang some programs (python3
+    /// among them).
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     alloc_via: AllocVia,
     /// How to trace allocations (malloc and free).
@@ -946,62 +959,53 @@ fn page_size() -> u64 {
 #[cfg(feature = "collect")]
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
-/// tracer, or why it is not used (for the header). For a launched program,
-/// which has not started yet, allocations are left to the agent if it is
-/// used, and the allocator of a static executable is probed in the file.
 /// Loads the preload agent into running process `pid` when attaching as
-/// root, unless uprobes were asked for, or allocations are not traced, or the
-/// program cannot take it: a statically linked one, or one whose executable
-/// defines malloc, stays with uprobes. Says why when the agent was asked for,
-/// or when loading it failed.
+/// root with `--alloc-via agent`. By default, attaching leaves the agent out
+/// and traces allocations with eBPF uprobes: until the fixes to the injection
+/// are merged, loading it can still crash a program built without
+/// position-independent code (python3), or hang one that loads libraries. Not
+/// loaded either when allocations are not traced, or the program cannot take
+/// it: a statically linked one, or one whose executable defines malloc, stays
+/// with uprobes. Asked for and not loaded, says why, and what traces the
+/// allocations.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
-    // SAFETY: geteuid has no preconditions.
-    let root = unsafe { libc::geteuid() } == 0;
-    if !root
-        || matches!(poll.alloc, Alloc::Off | Alloc::State)
-        || poll.alloc_via == AllocVia::Uprobes
-        || !mv_trace::agent::built_in()
-    {
+    if poll.alloc_via != AllocVia::Agent || poll.alloc == Alloc::Off {
         return None;
     }
-    let warn = |why: String| {
-        let text =
-            format!("the agent could not be loaded into the program ({why}): its allocations are traced with uprobes");
+    let warn = |text: String| {
         let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
     };
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        if poll.alloc_via == AllocVia::Agent {
-            warn("only on x86-64 and aarch64".into());
-        }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        // Nor can eBPF trace them without root.
+        warn(
+            "the agent is loaded into a running program only as root (run mviewer with sudo): allocations are not \
+             traced"
+                .into(),
+        );
         return None;
     }
-    // Read as bytes: a path that is not UTF-8 is no reason to call the
-    // program static.
-    let maps = mv_proc::mapped::read(pid).unwrap_or_default();
-    let libc = maps.iter().find(|m| m.is_file() && mv_proc::mapped::is_libc(m.file_name()));
-    // Without a dynamic loader nothing can be opened in it; with a malloc
-    // of its own, its own calls pass through no slot the agent could take.
-    let blocker = if libc.is_none() {
-        Some("it is statically linked")
-    } else if libc.is_some_and(|m| mv_proc::mapped::is_musl(m.file_name())) {
-        Some("its C library is musl, and the agent is built for glibc's")
-    } else if mv_trace::agent::defines_malloc(pid) {
-        Some(mv_trace::agent::OWN_MALLOC)
+    if poll.alloc == Alloc::State {
+        warn("the agent is not loaded: --alloc state reads the live blocks with eBPF, which the agent cannot".into());
+        return None;
+    }
+    // What then traces the allocations: uprobes, where eBPF may run.
+    let instead = if poll.via == Via::Poll || !mv_trace::built_in() {
+        "allocations are not traced"
     } else {
-        None
+        "its allocations are traced with uprobes"
     };
-    if let Some(why) = blocker {
-        if poll.alloc_via == AllocVia::Agent {
-            warn(why.into());
-        }
+    let not_loaded = |why: &str| warn(format!("the agent could not be loaded into the program ({why}): {instead}"));
+    if let Some(why) = injection_blocker(pid) {
+        not_loaded(why);
         return None;
     }
     // Stacks are walked with the call frame information.
     let cfg = mv_trace::agent::AgentConfig::default();
     // The user asking for the agent by name forces it past the refusal of a
-    // program under a seccomp filter.
+    // program under a seccomp filter. That is the only way it is loaded into a
+    // running program; the refusal holds again for a default that loads it.
     let force = poll.alloc_via == AllocVia::Agent;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mv_trace::agent::Agent::inject(pid, &cfg, force) {
@@ -1009,15 +1013,52 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         // Killed meanwhile, as its threads stood stopped: why the loading
         // failed then says nothing of the program.
         Err(_) if mv_proc::target::is_ending(pid) => {
-            let text = "the program ended while the agent was being loaded into it";
-            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+            warn("the program ended while the agent was being loaded into it".into())
         }
-        Err(e) => warn(format!("{e:#}")),
+        Err(e) => not_loaded(&format!("{e:#}")),
     }
     let _ = (cfg, force);
     None
 }
 
+/// Why the preload agent cannot be loaded into running process `pid`, if
+/// it cannot.
+#[cfg(feature = "collect")]
+fn injection_blocker(pid: u32) -> Option<&'static str> {
+    if !mv_trace::agent::built_in() {
+        return Some("this mviewer was built without the preload agent");
+    }
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return Some("only on x86-64 and aarch64");
+    }
+    // Read as bytes: a path that is not UTF-8 is no reason to call the
+    // program static.
+    let maps = mv_proc::mapped::read(pid).unwrap_or_default();
+    let libc = maps.iter().find(|m| m.is_file() && mv_proc::mapped::is_libc(m.file_name()));
+    // Without a dynamic loader nothing can be opened in it; with a malloc
+    // of its own, its own calls pass through no slot the agent could take.
+    if libc.is_none() {
+        Some("it is statically linked")
+    } else if libc.is_some_and(|m| mv_proc::mapped::is_musl(m.file_name())) {
+        Some("its C library is musl, and the agent is built for glibc's")
+    } else if mv_trace::agent::defines_malloc(pid) {
+        Some(mv_trace::agent::OWN_MALLOC)
+    } else {
+        None
+    }
+}
+
+/// Said when attaching as root without `--alloc-via` leaves the
+/// allocations untraced, where the agent could have traced them.
+#[cfg(feature = "collect")]
+const AGENT_HINT: &str = "--alloc-via agent would trace them through the preload agent loaded into the program, which \
+                          attaching does only when asked, since loading it can for now crash or hang some programs";
+
+/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
+/// tracer, or why it is not used (for the header). For a launched program,
+/// which has not started yet, allocations are left to the agent if it is
+/// used, and the allocator of a static executable is probed in the file.
+/// As root, says when nothing traces the allocations.
 #[cfg(feature = "collect")]
 fn start_tracer(
     pid: u32,
@@ -1029,13 +1070,39 @@ fn start_tracer(
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
+    let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
+    let warn = |text: String| {
+        let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+    };
+    // Attached (no launch) without `--alloc-via`, the agent was left out: where
+    // it could have traced what nothing else does, say so.
+    let hint = || {
+        let could = launch.is_none()
+            && poll.alloc_via == AllocVia::Auto
+            && poll.alloc == Alloc::Events
+            && injection_blocker(pid).is_none();
+        if could { format!("; {AGENT_HINT}") } else { String::new() }
+    };
+    // Without eBPF at all, as root. An agent asked for and not loaded said
+    // so already; without root the header says why.
+    let asked = launch.is_none() && poll.alloc_via == AllocVia::Agent && poll.alloc == Alloc::Events;
+    let untraced = |why: &str| {
+        if root && !agent && !asked && poll.alloc != Alloc::Off {
+            warn(format!("allocations are not traced: {why}{}", hint()));
+        }
+    };
     match via {
-        Via::Poll => return Ok((None, String::new())),
+        Via::Poll => {
+            untraced("--via poll leaves out eBPF, whose uprobes trace them");
+            return Ok((None, String::new()));
+        }
         Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
-        Via::Auto if !mv_trace::built_in() => return Ok((None, "built without eBPF".into())),
+        Via::Auto if !mv_trace::built_in() => {
+            untraced("this mviewer was built without eBPF, whose uprobes trace them");
+            return Ok((None, "built without eBPF".into()));
+        }
         _ => {}
     }
-    let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
     let cfg = mv_trace::TraceConfig {
         alloc: match poll.alloc {
             _ if agent => mv_trace::AllocMode::Off,
@@ -1060,23 +1127,22 @@ fn start_tracer(
                 && poll.alloc != Alloc::Off
                 && !agent
             {
-                let _ = tx.send(Message::warning(
-                    monotonic_ns(),
-                    mv_core::Collector::Setup,
-                    format!("allocations are not traced: {why}"),
-                ));
+                warn(format!("allocations are not traced: {why}{}", hint()));
             }
             if !t.missing.is_empty() {
-                let text = format!("eBPF: some detail is unavailable: {}", t.missing.join("; "));
-                let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+                warn(format!("eBPF: some detail is unavailable: {}", t.missing.join("; ")));
             }
             Ok((Some(t), String::new()))
         }
         Err(e) if via == Via::Auto => {
             // The fall back is a warning, not a loss: each poll reads the
             // address space whole.
-            let text = format!("eBPF unavailable, polling /proc instead: {e:#}");
-            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+            warn(format!("eBPF unavailable, polling /proc instead: {e:#}"));
+            // Uprobes included, which an agent asked for and not loaded
+            // counted on.
+            if poll.alloc != Alloc::Off && !agent {
+                warn(format!("allocations are not traced: eBPF is unavailable{}", hint()));
+            }
             Ok((None, "eBPF failed, see doctor".into()))
         }
         Err(e) => Err(e),
