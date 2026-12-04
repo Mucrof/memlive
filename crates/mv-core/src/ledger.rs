@@ -239,9 +239,11 @@ pub enum Loss {
     /// Records of a process the agent's reader did not know.
     AgentUnknown,
     /// Frees dropped because they repeat the same thread's previous free,
-    /// with no allocation of that thread between: a double free in a row,
-    /// which allocators stop the program for, looks so, and so does the
-    /// free of a block whose allocation the agent dropped.
+    /// with no allocation between, of that thread or of any thread that was
+    /// given the block (eBPF only: the agent reports each call once): a
+    /// double free in a row, which allocators stop the program for, looks
+    /// so, and so does the free of a block whose allocation did not fit in
+    /// the eBPF ring.
     RepeatedFree,
     /// Frees dropped as the kernel's second report of a thread's first
     /// free, which it gives under uprobes when return probes are in use.
@@ -349,7 +351,7 @@ impl Loss {
             }
             Loss::RepeatedFree => {
                 "frees dropped because they repeat the thread's previous free (a double free in a row looks so, and \
-                 so does the free of a block whose allocation the agent dropped)"
+                 so does the free of a block whose allocation did not fit in the eBPF ring)"
                     .into()
             }
             Loss::FirstFreeTwice => {

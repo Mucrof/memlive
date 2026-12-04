@@ -72,7 +72,9 @@ pub mod kind {
     /// An allocation function returned without the state of its entry
     /// (eBPF only): the call is counted lost, and this record tells the
     /// translator that an allocation of the thread came between its last free
-    /// and its next, which is then no repeat. No args.
+    /// and its next, which is then no repeat. No args; `ret` is what the call
+    /// returned: the block's address, but for posix_memalign, which returns 0
+    /// or an error number.
     pub const ALLOC_LOST: u32 = 27;
 }
 

@@ -189,12 +189,14 @@ fn syscall_slot(kind: u32, in_flight: bool) -> u32 {
     }
 }
 
-/// Tells the translator that thread `tid` returned from an allocation call
-/// whose state was lost (`kind::ALLOC_LOST`), so that the free of its block
-/// is not taken for a repeat of the thread's previous free. Nothing is
-/// counted when the ring has no room for it: the call itself is counted.
+/// Tells the translator that thread `tid` returned `ret` from an allocation
+/// call whose state was lost (`kind::ALLOC_LOST`), so that the free of its
+/// block is not taken for a repeat of the thread's previous free, nor of the
+/// previous free of another thread that freed the block it returned.
+/// Nothing is counted when the ring has no room for it: the call itself is
+/// counted.
 #[inline(always)]
-fn allocation_lost(tid: u32, tgid: u32) {
+fn allocation_lost(tid: u32, tgid: u32, ret: u64) {
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else { return };
     let r = entry.as_mut_ptr();
     // SAFETY: `r` points to a reserved, writable record in the ring.
@@ -206,7 +208,7 @@ fn allocation_lost(tid: u32, tgid: u32) {
         (*r).entry_ns = 0;
         (*r).ts_ns = bpf_ktime_get_ns();
         (*r).args = [0; 6];
-        (*r).ret = 0;
+        (*r).ret = ret as i64;
     }
     entry.submit(wake_flags());
 }
@@ -911,7 +913,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         // entry; or the call was in flight when tracing started, which a
         // thread never seen entering one shows.
         count_lost(if has_entered(tid, entered::ALLOC) { lost::STATE_HEAP } else { lost::FLIGHT_HEAP });
-        allocation_lost(tid, tgid);
+        allocation_lost(tid, tgid, ctx.ret());
         return 0;
     };
     // SAFETY: this thread's own entry; nothing else writes it.
@@ -920,7 +922,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             // A return no entry accounts for: its state was given up (see
             // `exception_raised`) or made again since.
             count_lost(lost::STATE_HEAP);
-            allocation_lost(tid, tgid);
+            allocation_lost(tid, tgid, ctx.ret());
             return 0;
         }
         (*st).depth -= 1;

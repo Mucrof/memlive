@@ -95,6 +95,11 @@ pub struct Translator {
     /// twice (see `translate_with_stack`), and is dropped. Looked up for
     /// every allocation and free: a fast hash of the thread.
     last_free: mv_core::heap::FastMap<u32, (u64, u64, bool)>,
+    /// For each address in `last_free`, the thread whose last free it is.
+    /// Once any thread is given the block again (an allocation returns its
+    /// address), that thread's next free of it is no repeat: glibc hands a
+    /// block one thread freed to the next thread that asks, often at once.
+    freed_by: mv_core::heap::FastMap<u64, u32>,
     /// Under eBPF, the threads seen freeing, until they end: the kernel
     /// reports a thread's first free twice.
     freeing: mv_core::heap::FastMap<u32, ()>,
@@ -172,6 +177,7 @@ impl Translator {
             symbolize: None,
             source: Source::Ebpf,
             last_free: Default::default(),
+            freed_by: Default::default(),
             freeing: Default::default(),
             repeated_frees: 0,
             glibc_headers: true,
@@ -226,6 +232,7 @@ impl Translator {
             symbolize,
             source: self.source,
             last_free: Default::default(),
+            freed_by: Default::default(),
             freeing: Default::default(),
             repeated_frees: 0,
             glibc_headers: self.glibc_headers,
@@ -250,10 +257,32 @@ impl Translator {
         id
     }
 
+    /// Thread `tid` did something else than free: its last free is no
+    /// longer one that a repeat could follow.
+    fn forget_free(&mut self, tid: u32) {
+        if let Some((addr, ..)) = self.last_free.remove(&tid)
+            && self.freed_by.get(&addr) == Some(&tid)
+        {
+            self.freed_by.remove(&addr);
+        }
+    }
+
+    /// An allocation of any thread returned the block at `addr`: the
+    /// thread that freed it last may be given it and free it again, which
+    /// is then no repeat.
+    fn given(&mut self, addr: u64) {
+        if addr != 0
+            && let Some(tid) = self.freed_by.remove(&addr)
+            && self.last_free.get(&tid).is_some_and(|&(last, ..)| last == addr)
+        {
+            self.last_free.remove(&tid);
+        }
+    }
+
     /// An annotation from the program's USDT probes: the same events the
     /// preload agent makes of the same calls.
     pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
-        self.last_free.remove(&r.tid);
+        self.forget_free(r.tid);
         let end = r.text.iter().position(|&c| c == 0).unwrap_or(r.text.len());
         let text: Arc<str> = String::from_utf8_lossy(&r.text[..end]).into();
         let body = match r.kind {
@@ -288,7 +317,8 @@ impl Translator {
         frames: &[u64],
         out: &mut Vec<Event>,
     ) {
-        self.last_free.remove(&tid);
+        self.forget_free(tid);
+        self.given(ret);
         let stack = self.intern(frames, ts_ns, out);
         let size = match func {
             func::CALLOC => a[0].wrapping_mul(a[1]),
@@ -340,27 +370,37 @@ impl Translator {
         // with the size and the second without, so the first is kept. Other
         // records of the thread can come between the two (a scheduler's sample
         // of its stack pointer when it is preempted there); no other thread can
-        // be given the block before the inner free has released it. (Freeing a
-        // block twice in a row is a double free, which allocators stop the
-        // program for.) An allocation whose state the eBPF programs lost comes
-        // between too (`kind::ALLOC_LOST`); one the agent dropped is not seen.
-        // A repeat that is not a sized free's inner call is counted and shown,
-        // since a double free in a row looks the same: as the kernel's second
-        // report if it repeats the thread's first free under eBPF, which is
-        // expected, and as a repeated free otherwise. A third report is a
-        // repeated free.
+        // be given the block before the inner free has released it. Once any
+        // thread is given it (an allocation returns its address, whoever called
+        // it), the next free of it is a new call: glibc hands a block one
+        // thread freed to the next thread that asks, which may hand it back to
+        // be freed by the first again. (Freeing a block twice in a row is a
+        // double free, which allocators stop the program for.) An allocation
+        // whose state the eBPF programs lost comes between too
+        // (`kind::ALLOC_LOST`, with the address it returned); one whose record
+        // did not fit in the ring is not seen. A repeat that is not a sized
+        // free's inner call is counted and shown, since a double free in a row
+        // looks the same: as the kernel's second report if it repeats the
+        // thread's first free under eBPF, which is expected, and as a repeated
+        // free otherwise. A third report is a repeated free.
         let first = r.kind == kind::FREE && self.source == Source::Ebpf && self.freeing.insert(r.tid, ()).is_none();
-        if r.kind == kind::FREE
-            && let Some((addr, given, was_first)) = self.last_free.insert(r.tid, (a[0], a[2], first))
-            && addr == a[0]
-        {
-            self.repeated_frees += 1;
-            if !(given != 0 && a[2] == 0) {
-                let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
-                let body = Body::Lost { loss, count: 1 };
-                out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: self.source, body });
+        if r.kind == kind::FREE {
+            match self.last_free.insert(r.tid, (a[0], a[2], first)) {
+                Some((addr, given, was_first)) if addr == a[0] => {
+                    self.repeated_frees += 1;
+                    if !(given != 0 && a[2] == 0) {
+                        let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
+                        let body = Body::Lost { loss, count: 1 };
+                        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: self.source, body });
+                    }
+                    return;
+                }
+                Some((addr, ..)) if self.freed_by.get(&addr) == Some(&r.tid) => {
+                    self.freed_by.remove(&addr);
+                }
+                _ => {}
             }
-            return;
+            self.freed_by.insert(a[0], r.tid);
         }
         let src = self.source;
         let changes_mappings =
@@ -488,7 +528,7 @@ impl Translator {
             kind::TASK_EXIT => {
                 let tid = a[0] as u32;
                 self.freeing.remove(&tid);
-                self.last_free.remove(&tid);
+                self.forget_free(tid);
                 push(r.ts_ns, Body::ThreadExit { tid });
             }
             kind::TASK_RENAME => push(r.ts_ns, Body::ThreadRename { tid: a[0] as u32, name: name([a[1], a[2]]) }),
@@ -512,9 +552,11 @@ impl Translator {
             kind::STACK_POINTER => push(r.ts_ns, Body::StackPointer { tid: r.tid, sp: a[0] }),
             // An allocation of the thread whose state the eBPF programs
             // lost (they counted it): it came between the thread's last
-            // free and its next, which is then no repeat.
+            // free and its next, which is then no repeat; and it returned
+            // the block at `ret`, which another thread may have freed last.
             kind::ALLOC_LOST => {
-                self.last_free.remove(&r.tid);
+                self.forget_free(r.tid);
+                self.given(r.ret as u64);
             }
             _ => {}
         }
@@ -714,6 +756,54 @@ mod tests {
             bodies(run(&mut t, rec_free(0x7000, 0x41))),
             [Body::Free { addr: 0x7000, size: Some(0x38), stack: mv_core::heap::NO_STACK }]
         );
+    }
+
+    /// A block one thread frees and another is given at the same address,
+    /// as glibc does when one thread hands blocks to another: thread 12
+    /// allocates, thread 11 frees, and malloc gives 12 the same block back.
+    /// Each free is a call of its own, also when the allocation that gave
+    /// the block out lost its state in the eBPF programs (it says what it
+    /// returned); the same free reported twice is still taken once.
+    #[test]
+    fn a_block_handed_from_thread_to_thread_is_freed_each_time() {
+        let alloc = |ts: u64| AllocRecord {
+            kind: kind::ALLOC,
+            tid: 12,
+            tgid: 10,
+            func: func::MALLOC,
+            entry_ns: ts,
+            ts_ns: ts,
+            args: [64, 0, 0],
+            ret: 0x7000,
+            nframes: 0,
+            _pad: 0,
+            caller: 0,
+            frames: [0; mv_ebpf_common::ALLOC_FRAMES],
+        };
+        let free = |ts: u64| rec(kind::FREE, ts, ts, [0x7000, 0x51, 0, 0, 0, 0], 0);
+        let mut t = Translator::new(None, |_, _| None);
+        let mut out = Vec::new();
+        for round in 0..3u64 {
+            let ts = 1000 + 10 * round;
+            t.translate_alloc(&alloc(ts), &mut out);
+            out.extend(run(&mut t, free(ts + 5)));
+        }
+        // Given out again by an allocation whose state was lost.
+        let mut lost = rec(kind::ALLOC_LOST, 0, 1040, [0; 6], 0x7000);
+        lost.tid = 12;
+        out.extend(run(&mut t, lost));
+        out.extend(run(&mut t, free(1045)));
+        let frees = out.iter().filter(|e| matches!(e.body, Body::Free { .. })).count();
+        assert_eq!(frees, 4, "{out:?}");
+        assert!(!out.iter().any(|e| matches!(e.body, Body::Lost { .. })), "{out:?}");
+        let mut model = mv_core::Model::default();
+        out.iter().for_each(|e| model.apply_ref(e));
+        assert_eq!(model.heap().total().live_count, 0);
+        assert_eq!(model.ledger().message_count(), 0);
+        // The same free reported twice, with no allocation between, is
+        // still one call.
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(bodies(run(&mut t, free(1050))), [Body::Lost { loss: Loss::RepeatedFree, count: 1 }]);
     }
 
     #[test]
