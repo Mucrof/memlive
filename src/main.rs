@@ -987,6 +987,17 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         }
         return None;
     }
+    // An allocator linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent would see none of its calls, which
+    // uprobes on its functions see. Asked for, the agent is loaded all the
+    // same, and mviewer says what it does not see.
+    let linked = mv_trace::linked_allocators(&format!("/proc/{pid}/exe"));
+    if !linked.is_empty() {
+        if poll.alloc_via != AllocVia::Agent {
+            return None;
+        }
+        let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, linked_untraced(&linked)));
+    }
     // Stacks are walked with the call frame information.
     let cfg = mv_trace::agent::AgentConfig::default();
     // The user asking for the agent by name forces it past the refusal of a
@@ -999,6 +1010,19 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     }
     let _ = (cfg, force);
     None
+}
+
+/// What the agent does not trace of a program that has allocators linked
+/// into it.
+#[cfg(feature = "collect")]
+fn linked_untraced(linked: &[&str]) -> String {
+    let (it, its) = if linked.len() == 1 { ("it", "its") } else { ("them", "their") };
+    format!(
+        "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not traced: \
+         the program calls {it} directly, never through malloc, which is all the agent sees; as root, uprobes on \
+         {its} functions trace them",
+        linked.join(" and ")
+    )
 }
 
 #[cfg(feature = "collect")]
@@ -1369,6 +1393,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         ),
         Some(_) => None,
     };
+    // Allocators linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent sees none of their calls, so as root
+    // uprobes trace the program instead, and without root mviewer says what is
+    // not traced.
+    let linked = match &file {
+        Some(f) if f.dynamic && !f.privileged => mv_trace::linked_allocators(&path.to_string_lossy()),
+        _ => Vec::new(),
+    };
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
@@ -1377,9 +1409,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             },
             AllocVia::Uprobes => false,
             // State mode exists only in eBPF.
-            AllocVia::Auto => agent_blocker.is_none() && !(poll.alloc == Alloc::State && root),
+            AllocVia::Auto => {
+                agent_blocker.is_none() && !(poll.alloc == Alloc::State && root) && !(root && !linked.is_empty())
+            }
         };
     if use_agent {
+        if !linked.is_empty() {
+            notes.push(linked_untraced(&linked));
+        }
         if poll.alloc == Alloc::State {
             notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
         }

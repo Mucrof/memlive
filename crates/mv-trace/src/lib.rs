@@ -340,6 +340,22 @@ pub fn other_allocator(path: &str, objects: &[(String, std::path::PathBuf)]) -> 
     }
 }
 
+/// The allocators linked into the program file at `path` that its code
+/// calls directly, never through malloc: mimalloc and jemalloc as Rust's
+/// allocator crates build them into a program. Uprobes on their functions see
+/// those calls ([`STATIC_ALLOCATORS`]); the preload agent, which stands in for
+/// malloc, sees none of them.
+pub fn linked_allocators(path: &str) -> Vec<&'static str> {
+    STATIC_ALLOCATORS
+        .iter()
+        .filter(|(_, set)| {
+            let symbols: Vec<&str> = set.iter().map(|p| p.0).collect();
+            inherit::offsets(path, &symbols).is_ok_and(|found| found.iter().any(Option::is_some))
+        })
+        .map(|(name, _)| *name)
+        .collect()
+}
+
 /// A library whose malloc and free replace the C library's.
 pub fn is_malloc_library(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
