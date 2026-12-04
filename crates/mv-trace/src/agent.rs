@@ -1299,7 +1299,9 @@ impl Reader {
         r.state.store(RING_FREE, Ordering::Release);
     }
 
-    /// Reads ring `i` until the round holds `quota` records.
+    /// Reads ring `i` until the round holds `quota` records, or the ring is
+    /// read to its end, a ring's size at most: a writer that keeps writing,
+    /// or sets the tail back, cannot hold the reader in one ring.
     ///
     /// The program can write anything into its rings: a record that is none, or
     /// a head and tail no writer leaves, are damage, counted as a lost record
@@ -1313,10 +1315,14 @@ impl Reader {
             self.discard(i);
             return 0;
         }
-        let head = r.head.load(Ordering::Acquire);
-        let mut records = 0;
+        let (mut records, mut read) = (0, 0u64);
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
-        while self.round < quota {
+        while self.round < quota && read < size {
+            // The head as it is now, for each record: translating the last
+            // one may have read this ring further, up to a head newer than
+            // one read before it (see `adopt` and `image`), which a tail
+            // past that older head would have taken for damage.
+            let head = r.head.load(Ordering::Acquire);
             let tail = r.tail.load(Ordering::Relaxed);
             if tail == head {
                 break;
@@ -1354,6 +1360,7 @@ impl Reader {
             self.translate(i, &h, &stack[..frames], &text);
             self.round += 1;
             records += 1;
+            read += len as u64;
         }
         records
     }
