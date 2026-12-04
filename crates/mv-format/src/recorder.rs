@@ -244,6 +244,8 @@ fn run(
     let mut failed: Option<anyhow::Error> = None;
     let mut full = false;
     let mut said_rolling = false;
+    // The time of the latest event, for the recorder's own warnings.
+    let mut last_ts = 0;
     // When the flight recorder last gave back what is older than its window.
     let mut window_kept = Instant::now();
     loop {
@@ -252,6 +254,9 @@ fn run(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if let Some(Message::Events(events)) = &msg {
+            last_ts = events.iter().fold(last_ts, |t, e| t.max(e.ts_ns));
+        }
         let mut result = Ok(());
         // What the interface sent: the keyframes it made, before the events
         // after them, and its leaving.
@@ -366,12 +371,14 @@ fn run(
                             Err(e) => format!(" ({e:#})"),
                             _ => String::new(),
                         };
-                        tell(output, || {
+                        warn(
+                            output,
+                            last_ts,
                             format!(
                                 "the recording reached its size limit ({size}): later events are shown but not \
                                  kept{why}"
-                            )
-                        });
+                            ),
+                        );
                     }
                 }
             }
@@ -408,7 +415,7 @@ fn run(
             }
         }
         if let Err(e) = result {
-            tell(output, || format!("recording stopped: {e:#}"));
+            warn(output, last_ts, format!("recording stopped: {e:#}"));
             failed = Some(e);
         }
         if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty())) {
@@ -461,6 +468,18 @@ fn pass_on(output: &Out, msg: Message) {
 fn tell(output: &Out, text: impl FnOnce() -> String) {
     if let Some(out) = &*output.borrow() {
         let _ = out.send(Message::Warning(text()));
+    }
+}
+
+/// Warns the viewer, if there is one still, with a warning of the
+/// recorder's for the session's ledger: counted, listed in Help, at exit and in
+/// the log of `--log`, where [`tell`] only shows a line. Only once the
+/// recording keeps no more events: the viewer applies the warning as an event
+/// the recording does not hold, so that its positions would no longer be the
+/// recording's.
+fn warn(output: &Out, ts: u64, text: String) {
+    if let Some(out) = &*output.borrow() {
+        let _ = out.send(Message::warning(ts, Collector::Recorder, text));
     }
 }
 

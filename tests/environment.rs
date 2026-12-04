@@ -14,13 +14,27 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use mv_core::ledger::NoteKind;
 use mv_core::{Collector, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// Allocates and frees without end: events without end.
+const CHURN: &str = r#"
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+    void *p[64] = {0};
+    for (unsigned long i = 0;; i++) {
+        free(p[i % 64]);
+        p[i % 64] = malloc(16 + i % 2000);
+        if (i % 100000 == 0) usleep(1000);
+    }
+}
+"#;
 
 /// A directory of the test's own, removed when dropped. Anyone may write
 /// in it: as root, mviewer writes its files as the user who ran sudo.
@@ -39,12 +53,29 @@ impl Dir {
         self.0.join(name)
     }
 
+    /// The C program `source`, built here as `name`, or None without gcc.
+    fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
+        let (src, exe) = (self.join(&format!("{name}.c")), self.join(name));
+        std::fs::write(&src, source).unwrap();
+        let built = Command::new("gcc").args(["-O1", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+        if built.is_ok_and(|s| s.success()) {
+            Some(exe)
+        } else {
+            println!("skipped: gcc builds no {name}");
+            None
+        }
+    }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// The model at the end of the recording at `path`, which must open.
@@ -72,6 +103,11 @@ fn logged(path: &Path, text: &str) -> String {
         assert!(Instant::now() < deadline, "the log has no {text:?}:\n{log}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// What a command printed, both streams.
+fn printed(out: &Output) -> String {
+    String::from_utf8_lossy(&[&out.stdout[..], &out.stderr[..]].concat()).into_owned()
 }
 
 /// Whether process `pid` runs (neither gone nor a zombie).
@@ -262,5 +298,52 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
         logged(&log, &format!("warning: the interface: {WHY}"));
     }
+}
+
+/// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):
+/// `record` warns as the recorder stops, in what it prints and in its log,
+/// goes on until the program ends, and the recording opens with what it
+/// holds.
+#[test]
+fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
+    if !root() {
+        println!("skipped: a full disk needs root, to mount a small tmpfs");
+        return;
+    }
+    let dir = Dir::new("full");
+    let Some(program) = dir.program("churn", CHURN) else { return };
+    let disk = dir.join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let mounted = Command::new("mount").args(["-t", "tmpfs", "-o", "size=1m,mode=1777", "tmpfs"]).arg(&disk).status();
+    assert!(mounted.is_ok_and(|s| s.success()), "mounting a tmpfs");
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+    let _mounted = Mounted(disk.clone());
+    let (path, log) = (disk.join("r.mvr"), dir.join("messages.log"));
+    let out = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--duration", "8s", "--"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = printed(&out);
+    const WHY: &str = "recording stopped: writing the recording failed: No space left on device";
+    assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
+    assert!(text.contains("is incomplete"), "{text}");
+    assert!(!out.status.success(), "an incomplete recording is a failure: {text}");
+    logged(&log, &format!("warning: the recorder: {WHY}"));
+    let reader = mv_format::Reader::open(&path).expect("the recording opens");
+    assert!(reader.was_recovered(), "without its index, read chunk by chunk");
+    let model = replayed(&path);
+    assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
 }
 
