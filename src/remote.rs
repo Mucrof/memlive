@@ -237,6 +237,9 @@ struct Process {
     collectors: Mutex<Option<Collectors>>,
     /// Its stream ended, or it exited: what collects from it was released.
     ended: AtomicBool,
+    /// It exited: its handles are gone, and requests are answered that the
+    /// program has ended.
+    exited: AtomicBool,
     forwarder: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -272,6 +275,7 @@ impl Process {
             stream: Mutex::new(Stream { model, viewers: Vec::new(), forks: Vec::new() }),
             collectors: Mutex::new(Some(c)),
             ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
             forwarder: Mutex::new(None),
         });
         let (server_, p_) = (server.clone(), p.clone());
@@ -326,13 +330,16 @@ impl Process {
         Some(s.forks.swap_remove(i).1)
     }
 
-    /// Answers a request of a viewer: every request that waits for an
-    /// answer gets one, its result or why it was not made.
+    /// Answers a request of a viewer: every request that waits for an answer
+    /// gets one, its result or why it was not made. Nothing is asked of a
+    /// process that has ended: by its pid, it would be asked of the process
+    /// that has the pid next.
     fn handle(&self, viewer: &Arc<Viewer>, request: Request) {
         let handles = lock(&self.handles);
-        let Some(h) = handles.as_ref() else {
+        let Some(h) = handles.as_ref().filter(|_| !self.pin.ended()) else {
             drop(handles);
-            refuse(viewer, self.pid, request, "serve no longer collects from this process");
+            let ended = self.exited.load(Ordering::Relaxed) || self.pin.ended();
+            refuse(viewer, self.pid, request, if ended { ENDED } else { "serve no longer collects from this process" });
             return;
         };
         match request {
@@ -398,15 +405,18 @@ impl Process {
                     buf.truncate(n);
                     buf
                 });
+                // Read by pid: what was read is this process's only if it
+                // had not ended once read.
+                let read = if self.pin.ended() { Err(ENDED.into()) } else { read };
                 viewer.send(&ToViewer::Reply { id, reply: Reply::Memory(read) });
             }
             // Scans take a while: in the viewer's scan thread, so that focus
             // and reads go on meanwhile.
             Request::WhoPoints { id, start, end, limit } => {
-                let (pid, pointers) = (self.pid, h.pointers.clone());
+                let (pin, pointers) = (self.pin.clone(), h.pointers.clone());
                 viewer.scan(Scan {
                     make: Box::new(move || {
-                        let hits = scanned(pid, || match &pointers {
+                        let hits = scanned(&pin, || match &pointers {
                             Some(p) => p.who_points(start, end, limit as usize),
                             None => Err("this collector cannot stop the program".into()),
                         });
@@ -416,10 +426,10 @@ impl Process {
                 });
             }
             Request::Reach { id, blocks } => {
-                let (pid, pointers) = (self.pid, h.pointers.clone());
+                let (pin, pointers) = (self.pin.clone(), h.pointers.clone());
                 viewer.scan(Scan {
                     make: Box::new(move || {
-                        let reach = scanned(pid, || match &pointers {
+                        let reach = scanned(&pin, || match &pointers {
                             Some(p) => p.reachability(&blocks),
                             None => Err("this collector cannot stop the program".into()),
                         });
@@ -429,6 +439,47 @@ impl Process {
                 });
             }
         }
+    }
+
+    /// The process exited: its handles go, which act on it by its pid, a pid
+    /// that names another process once this one has been reaped, and every
+    /// request from now on is answered that the program has ended.
+    fn exited(&self) {
+        self.exited.store(true, Ordering::Relaxed);
+        drop(lock(&self.handles).take());
+    }
+
+    /// Takes out of `events` the copies of memory and the heap walks made of
+    /// the process, by its pid, if it has ended by now: those may be of the
+    /// process that has the pid next. A copy goes with the mark it was asked
+    /// for, as when a copy fails; gives the warnings that say what was not
+    /// kept.
+    fn unless_ended(&self, events: &mut Vec<mv_core::Event>) -> Vec<ToViewer> {
+        let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
+        if !events.iter().any(made) || !self.pin.ended() {
+            return Vec::new();
+        }
+        let copies: Vec<(u64, Arc<str>)> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Contents(c) => Some((e.ts_ns, c.label.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut notes = Vec::new();
+        events.retain(|e| match &e.body {
+            Body::Contents(c) => {
+                notes.push(format!("{} at {}: {ENDED}", mv_core::contents::NOT_KEPT, c.label));
+                false
+            }
+            Body::HeapWalk(_) => {
+                notes.push(format!("the heap could not be walked: {ENDED}"));
+                false
+            }
+            Body::Mark { label } => !copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label),
+            _ => true,
+        });
+        notes.into_iter().map(|text| ToViewer::Warning { pid: self.pid, text }).collect()
     }
 
     /// Stops what collects from the process, keeping its stream: a child
@@ -462,15 +513,19 @@ const SCANS_BUSY: &str = "still making the scans asked for before: ask again onc
 #[cfg(feature = "collect")]
 const ENDED: &str = "the program has ended";
 
-/// The result of `scan` of `pid`, which is not made once the program has
-/// ended (gone, or a zombie not reaped yet); one that fails as it ends
-/// says so, rather than how stopping a process that is gone failed.
+/// The result of `scan` of the process `pin` holds, which is not made once the
+/// program has ended (gone, or a zombie not reaped yet). The scan goes by the
+/// pid, which names another process once this one has been reaped: its result
+/// is this process's only if it had not ended once made. One that failed as the
+/// program ended says so, rather than how stopping a process that is gone
+/// failed.
 #[cfg(feature = "collect")]
-fn scanned<T>(pid: u32, scan: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    if !target::is_alive(pid) {
+fn scanned<T>(pin: &target::Pin, scan: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if pin.ended() {
         return Err(ENDED.into());
     }
-    scan().map_err(|why| if target::is_alive(pid) { why } else { ENDED.into() })
+    let made = scan();
+    if pin.ended() { Err(ENDED.into()) } else { made }
 }
 
 /// Answers `request` of `viewer` about `pid` with why it is not made: a
@@ -521,11 +576,13 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
     let copies = |child: u32| server.family.as_ref().is_some_and(|f| f.copies(child));
     for message in collected {
         let mut exit = None;
+        let mut notes = Vec::new();
         let mut s = lock(&p.stream);
         let frame = match message {
             // Only a recorder without a model asks it, which serve has not.
             Message::KeyframeWanted(_) => continue,
-            Message::Events(events) => {
+            Message::Events(mut events) => {
+                notes = p.unless_ended(&mut events);
                 for e in &events {
                     // A child collected from its fork starts from its
                     // parent's model then, as the interface copies it
@@ -554,8 +611,12 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             Message::Warning(text) => ToViewer::Warning { pid: p.pid, text },
         };
         s.viewers.retain(|v| v.send(&frame));
+        for note in &notes {
+            s.viewers.retain(|v| v.send(note));
+        }
         drop(s);
         if let Some(info) = exit {
+            p.exited();
             if p.target.parent.is_some() {
                 // A child: what collects from it can go, in the background.
                 let p = p.clone();
@@ -2036,32 +2097,149 @@ mod tests {
         // Serve reaped the program it started, and says how it ended.
         assert_eq!(exit.unwrap().signal, Some(libc::SIGKILL), "{exit:?}");
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program was reaped");
-        // Requests once it has ended: a scan, a read, and requests about a
-        // process serve does not serve.
+        // Requests once it has ended: a scan, a read, a mark and a copy, all
+        // answered that the program has ended, whatever process has its pid by
+        // now; and requests about a process serve does not serve.
         assert!(ask(pid, reach(100)));
         assert!(ask(pid, Request::Read { id: 101, addr: 0x1000, len: 16 }));
+        let mark = |label: &str| {
+            Request::Mark(mv_core::Event::new(0, mv_core::Source::Agent, Body::Mark { label: label.into() }))
+        };
+        assert!(ask(pid, mark("after")));
+        assert!(ask(pid, Request::Capture(CaptureRequest { start: 0x1000, end: 0x2000, label: "after".into() })));
         assert!(ask(u32::MAX, reach(102)));
-        assert!(ask(
-            u32::MAX,
-            Request::Mark(mv_core::Event::new(0, mv_core::Source::Agent, Body::Mark { label: "m".into() }))
-        ));
+        assert!(ask(u32::MAX, mark("m")));
         let mut replies = std::collections::BTreeMap::new();
-        let mut refused = None;
-        while replies.len() < 3 || refused.is_none() {
+        let (mut refused, mut ended) = (None, Vec::new());
+        while replies.len() < 3 || refused.is_none() || ended.len() < 2 {
             match frame(&mut reader) {
                 ToViewer::Reply { id, reply } => {
                     replies.insert(id, reply);
                 }
                 ToViewer::Warning { pid: u32::MAX, text } => refused = Some(text),
+                ToViewer::Warning { pid: from, text }
+                    if from == pid
+                        && (text.starts_with(mv_core::MARK_NOT_SET)
+                            || text.starts_with(mv_core::contents::NOT_KEPT)) =>
+                {
+                    ended.push(text)
+                }
+                ToViewer::Events { events, .. } => {
+                    assert!(
+                        !events.iter().any(|e| matches!(e.body, Body::Mark { .. })),
+                        "a mark after the end: {events:?}"
+                    )
+                }
                 _ => {}
             }
         }
         assert_eq!(replies[&100], Reply::Reach(Err(ENDED.into())));
-        assert!(matches!(replies[&101], Reply::Memory(Err(_))), "{:?}", replies[&101]);
+        assert_eq!(replies[&101], Reply::Memory(Err(ENDED.into())));
+        assert_eq!(
+            ended,
+            [
+                format!("{}: {ENDED}", mv_core::MARK_NOT_SET),
+                format!("{} at after: {ENDED}", mv_core::contents::NOT_KEPT)
+            ]
+        );
         assert!(matches!(&replies[&102], Reply::Reach(Err(e)) if e.contains("does not serve")), "{:?}", replies[&102]);
         assert!(refused.as_ref().is_some_and(|t| t.starts_with(mv_core::MARK_NOT_SET)), "{refused:?}");
         drop((stream, reader, writer));
         server.join().unwrap().unwrap();
+    }
+
+    /// A viewer of serve's own making, and the other end of its connection.
+    fn viewer_pair() -> (Arc<Viewer>, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        theirs.set_read_timeout(Some(PATIENCE)).unwrap();
+        let viewer =
+            Arc::new(Viewer { writer: Mutex::new(ours), gone: AtomicBool::new(false), scans: Mutex::new(None) });
+        (viewer, theirs)
+    }
+
+    /// What serve reads of a process by its pid is the process's only
+    /// while it has not ended (found by a review): once the pid names
+    /// another process, as when the program ended and a later one got its
+    /// pid, a read and a scan are refused, and a copy of memory and a heap
+    /// walk made by the pid are taken out of the stream, with the copy's
+    /// mark, each with a warning. The process served here holds a pin of
+    /// one that has ended, and the pid of one that runs.
+    #[test]
+    fn nothing_is_read_once_the_pid_names_another_process() {
+        let _alone = lock(&SCANS);
+        let ended = {
+            let mut c = std::process::Command::new("true").spawn().expect("starting true");
+            let pin = target::Pin::new(c.id()).unwrap();
+            c.wait().unwrap();
+            pin
+        };
+        let live = Program::sleep();
+        let pid = live.pid();
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        let stack = maps
+            .lines()
+            .find(|l| l.ends_with("[stack]"))
+            .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
+            .expect("the stack of sleep");
+        let (marks, _stream) = mpsc::sync_channel(16);
+        let p = Process {
+            pid,
+            pin: Arc::new(ended),
+            target: super::super::summary(&target::inspect(pid).unwrap(), false),
+            from_fork: false,
+            can: (false, true, false),
+            memory: ProcessMemory::new(pid),
+            handles: Mutex::new(Some(Handles {
+                focus: Arc::new(Focus::default()),
+                marks,
+                walker: None,
+                capturer: None,
+                pointers: Some(Arc::new(mv_proc::pointers::ProcessPointers::new(pid))),
+            })),
+            stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+            collectors: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            forwarder: Mutex::new(None),
+        };
+        let (viewer, mut theirs) = viewer_pair();
+        p.handle(&viewer, Request::Read { id: 1, addr: stack, len: 16 });
+        p.handle(&viewer, Request::Reach { id: 2, blocks: vec![(stack, 16)] });
+        let mut replies = std::collections::BTreeMap::new();
+        while replies.len() < 2 {
+            if let ToViewer::Reply { id, reply } = frame(&mut theirs) {
+                replies.insert(id, reply);
+            }
+        }
+        assert_eq!(replies[&1], Reply::Memory(Err(ENDED.into())));
+        assert_eq!(replies[&2], Reply::Reach(Err(ENDED.into())));
+        // A copy, with its mark, and a walk, made by the pid; a mark of the
+        // user's and an allocation stay.
+        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Launcher, body);
+        let copy = mv_core::contents::Capture::new(stack, stack + 4096, "mark 2".into());
+        let mut events = vec![
+            at(5, Body::Mark { label: "mark 1".into() }),
+            at(6, Body::Mark { label: "mark 2".into() }),
+            at(6, Body::Contents(Arc::new(copy))),
+            at(7, Body::HeapWalk(Arc::default())),
+            at(8, Body::Alloc { addr: 0x1000, size: 16, stack: 0 }),
+        ];
+        let notes = p.unless_ended(&mut events);
+        assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5, 8], "{events:?}");
+        let texts: Vec<String> = notes
+            .into_iter()
+            .map(|n| match n {
+                ToViewer::Warning { pid: from, text } if from == pid => text,
+                other => panic!("not a warning of the process: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                format!("{} at mark 2: {ENDED}", mv_core::contents::NOT_KEPT),
+                format!("the heap could not be walked: {ENDED}")
+            ]
+        );
     }
 
     /// The viewer's side never waits for a reply that cannot come: a
