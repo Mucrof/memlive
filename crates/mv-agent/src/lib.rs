@@ -340,6 +340,11 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     if base == libc::MAP_FAILED {
         return false;
     }
+    // Left out of the program's core dumps: a dump reads every page of a
+    // shared mapping, and would make each page of the rings it reads (132
+    // MiB of them by default), charged to the program's memory, which can
+    // run out mid-dump.
+    sys(libc::SYS_madvise, [base as u64, len as u64, libc::MADV_DONTDUMP as u64, 0, 0, 0]);
     BASE.store(base as usize, Ordering::Relaxed);
     SLOTS.store(slots, Ordering::Relaxed);
     RING_BYTES.store(ring_bytes, Ordering::Relaxed);

@@ -265,6 +265,11 @@ impl Agent {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("mapping the agent's rings");
         }
+        // Left out of mviewer's core dumps, as the program's mapping is out
+        // of the program's: a dump reads every page of the file, and so
+        // makes each one it reads.
+        // SAFETY: advice on the mapping just made; it changes no contents.
+        unsafe { libc::madvise(ptr, len, libc::MADV_DONTDUMP) };
         let shared = Shared {
             ptr: ptr.cast(),
             len,

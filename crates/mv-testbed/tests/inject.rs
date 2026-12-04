@@ -1163,3 +1163,51 @@ fn a_python3_thread_started_after_the_load_survives_the_agent() {
     cmd.args(["-c", script]);
     a_new_thread_allocates(cmd, "python3", 1000);
 }
+
+/// Whether every mapping of the agent's rings in `/proc/PID/smaps` text
+/// `smaps` is left out of core dumps (`dd` among its flags), and how many
+/// there are.
+fn rings_left_out_of_dumps(smaps: &str) -> (bool, usize) {
+    let (mut all, mut found, mut rings) = (true, 0, false);
+    for line in smaps.lines() {
+        if let Some(flags) = line.strip_prefix("VmFlags:") {
+            if rings {
+                found += 1;
+                all &= flags.split_whitespace().any(|f| f == "dd");
+            }
+        } else if line.split_whitespace().next().is_some_and(|w| w.contains('-') && !w.ends_with(':')) {
+            rings = line.contains("mviewer-agent-rings");
+        }
+    }
+    (all, found)
+}
+
+/// The rings are left out of core dumps, in the program and in mviewer
+/// (`MADV_DONTDUMP`, which `/proc/PID/smaps` shows as `dd`): a dump takes a
+/// shared memory file for anonymous shared memory, which it dumps by
+/// default, and makes every page of it that it reads, and the rings are
+/// 132 MiB, mostly never touched.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn the_rings_are_left_out_of_core_dumps() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("churn", CHURN) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let _ = pair_ns(&lines, 1);
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    std::thread::spawn(move || for _ in rx {});
+    for (who, path) in [("the program", format!("/proc/{pid}/smaps")), ("mviewer", "/proc/self/smaps".to_string())] {
+        let (all, found) = rings_left_out_of_dumps(&std::fs::read_to_string(&path).unwrap());
+        assert!(found > 0, "{who} maps no rings");
+        assert!(all, "{who}'s mapping of the rings is not left out of core dumps");
+    }
+    drop(reader);
+}
