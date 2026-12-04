@@ -1527,12 +1527,16 @@ impl Collectors {
             }
         };
         // eBPF first, so that nothing the target does from the first /proc
-        // snapshot on is missed. A child followed from its fork is traced
-        // by its parent's tracer and agent already.
-        // Attached as root, the agent loaded into the running program takes
-        // the allocations, eBPF the rest.
-        let injected = match (&launch, fed) {
-            (None, None) => inject_agent(pid, poll, &tx),
+        // snapshot on is missed. A child followed from its fork is traced by
+        // its parent's tracer and agent already. Attached as root, the agent
+        // loaded into the running program takes the allocations, eBPF the rest.
+        // Not into a child followed without a stream from its fork: it is named
+        // by a pid, which names another process once the child has ended and
+        // been reaped, and loading the agent changes the process it reaches (it
+        // stops it with ptrace and maps a library into it), where tracing and
+        // polling only read.
+        let injected = match (&launch, fed, target.parent) {
+            (None, None, None) => inject_agent(pid, poll, &tx),
             _ => None,
         };
         let agent_injected = injected.is_some();

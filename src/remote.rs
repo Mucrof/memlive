@@ -223,6 +223,9 @@ struct Handles {
 #[cfg(feature = "collect")]
 struct Process {
     pid: u32,
+    /// The process itself, which its pid names only until it has ended and
+    /// been reaped (see [`target::Pin`]).
+    pin: Arc<target::Pin>,
     target: TargetSummary,
     from_fork: bool,
     can: (bool, bool, bool),
@@ -244,6 +247,7 @@ impl Process {
         server: &Arc<Server>,
         mut c: Collectors,
         target: TargetSummary,
+        pin: target::Pin,
         model: Model,
         from_fork: bool,
     ) -> Result<Arc<Process>> {
@@ -259,6 +263,7 @@ impl Process {
         let can = (c.walker.is_some(), c.pointers.is_some(), c.capturer.is_some());
         let p = Arc::new(Process {
             pid,
+            pin: Arc::new(pin),
             target,
             from_fork,
             can,
@@ -654,7 +659,8 @@ impl Server {
 
     /// Serves `child` to `viewer`: a child serve follows already, or one it
     /// starts following now, as the interface does without serve (see
-    /// `Follower` in main.rs).
+    /// `Follower` in main.rs), once the kernel confirms it as a child of
+    /// `parent` (see [`Server::confirm`]).
     fn follow(self: &Arc<Server>, viewer: &Arc<Viewer>, child: u32, parent: u32) {
         if let Some(p) = self.find(child) {
             p.join(viewer);
@@ -691,13 +697,20 @@ impl Server {
         let server = self.clone();
         let spawned = std::thread::Builder::new().name("mv-serve-follow".into()).spawn(move || {
             let started = (|| {
+                let pin = server.confirm(child, parent).map_err(anyhow::Error::msg)?;
                 let info = target::inspect(child)?;
                 let mut target = summary(&info, false);
                 target.parent = Some(parent);
                 let c =
                     Collectors::start(child, &server.poll, &mut target, None, server.descendants, Some(&family), feed)?;
+                // The collectors started by its pid, which names another
+                // process once the child has been reaped.
+                if !pin.holds() {
+                    c.stop();
+                    bail!("it ended as serve started following it");
+                }
                 let from_fork = inherited.is_some();
-                Process::spawn(&server, c, target, inherited.unwrap_or_default(), from_fork)
+                Process::spawn(&server, c, target, pin, inherited.unwrap_or_default(), from_fork)
             })();
             let waiting = lock(&server.pending).remove(&child).unwrap_or_default();
             match started {
@@ -715,6 +728,40 @@ impl Server {
             lock(&self.pending).remove(&child);
             refuse("cannot start a thread");
         }
+    }
+
+    /// `child`, pinned, if the kernel says that its parent is `parent`, a
+    /// process serve collects from; otherwise why serve does not follow
+    /// it. A viewer names the child, and serve, which may be root, reads
+    /// and stops what it follows: any process a viewer named would be
+    /// reached (a review found that a viewer could name any process while
+    /// nothing followed children from their fork). The parent is read by
+    /// the child's pid after the pin was made, so it is the pinned child's
+    /// if the pin still holds its pid after the read; and the pid the
+    /// kernel gives is the parent serve collects from if that one has not
+    /// ended by then, since a process keeps its pid until it has ended (a
+    /// child whose parent ended has another parent by then, and is refused
+    /// too).
+    fn confirm(&self, child: u32, parent: u32) -> Result<target::Pin, String> {
+        let Some(p) = self.find(parent) else {
+            return Err(format!("its parent, process {parent}, is not one serve collects from"));
+        };
+        let pin = target::Pin::new(child).map_err(|e| match e.raw_os_error() {
+            Some(libc::ESRCH) => "there is no such process".to_string(),
+            Some(libc::EINVAL | libc::ENOENT) => "it is a thread of a process, not a process".to_string(),
+            _ => format!("serve cannot hold it: {e}"),
+        })?;
+        let named = target::read_status(child).map(|s| s.ppid).map_err(|e| format!("{e:#}"))?;
+        if !pin.holds() {
+            return Err("it has ended".into());
+        }
+        if named != parent {
+            return Err(format!("its parent is process {named}, not {parent}"));
+        }
+        if p.pin.ended() {
+            return Err(format!("its parent, process {parent}, has ended"));
+        }
+        Ok(pin)
     }
 
     /// `viewer` no longer shows `child`: once no viewer does and the child
@@ -810,6 +857,9 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
             (pid, launched_summary(pid, command), Some(held))
         }
     };
+    // Pinned from now on: the pid names another process once this one has
+    // ended and been reaped, and the first viewer may take a while.
+    let pin = target::Pin::new(pid).with_context(|| format!("holding process {pid}"))?;
     let started = launch.is_some();
     let path = socket.unwrap_or_else(|| default_socket(pid));
     let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
@@ -852,6 +902,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     // With -f, the tracer and the agent follow children from their fork.
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
     let c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
+    if !pin.holds() {
+        c.stop();
+        bail!("process {pid} ended before collection started");
+    }
     let server = Arc::new(Server {
         poll: poll.clone(),
         family,
@@ -861,7 +915,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
         pending: Mutex::new(HashMap::new()),
         viewers: Mutex::new(Vec::new()),
     });
-    let main = Process::spawn(&server, c, target.clone(), Model::default(), false)?;
+    let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false)?;
     if let Err(e) = server.welcome(first) {
         eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
     }
@@ -1487,8 +1541,38 @@ mod tests {
             Program(std::process::Command::new("sleep").arg("1000").spawn().expect("starting sleep"))
         }
 
+        /// `sh` running `script`.
+        fn shell(script: &str) -> Program {
+            Program(std::process::Command::new("sh").args(["-c", script]).spawn().expect("starting sh"))
+        }
+
         fn pid(&self) -> u32 {
             self.0.id()
+        }
+
+        /// The first child the program started, once it has one.
+        fn child(&self) -> Killed {
+            let pid = self.pid();
+            let deadline = std::time::Instant::now() + PATIENCE;
+            loop {
+                let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+                if let Some(child) = children.split_whitespace().find_map(|c| c.parse().ok()) {
+                    return Killed(child);
+                }
+                assert!(std::time::Instant::now() < deadline, "{pid} started no child");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// A process a test's program started, killed when dropped (its parent
+    /// reaps it, or init once its parent is gone).
+    struct Killed(u32);
+
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            // SAFETY: plain signal delivery, to a pid that is never 0.
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
         }
     }
 
@@ -1688,6 +1772,56 @@ mod tests {
                 }
             }
         }
+        drop((stream, reader));
+        server.join().unwrap().unwrap();
+    }
+
+    /// Serve follows only a child of a process it collects from, as the
+    /// kernel says (found by a review): while nothing follows children
+    /// from their fork, as when polling without root, a viewer could name
+    /// any process as a child, and serve, which may be root, read and
+    /// stopped it for the viewer. A process that is not the target's child
+    /// is refused, with why, and so is the target's child named with a
+    /// parent serve does not collect from; the target's child is followed.
+    #[test]
+    fn serve_follows_only_a_child_the_kernel_confirms() {
+        let shell = Program::shell("sleep 1000 & wait");
+        let pid = shell.pid();
+        let child = shell.child();
+        let other = Program::sleep();
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-confirms.sock", std::process::id()));
+        let pid_arg = pid.to_string();
+        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let (_, path, poll, _, _, stay) = serve_args(&args);
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+        let stream = connect(&socket);
+        let mut reader = stream.try_clone().unwrap();
+        let (hello, _) = greeting(&mut reader);
+        assert!(hello.follows);
+        let ask = |child, parent| {
+            assert!(wire::write_frame(&mut stream.try_clone().unwrap(), &ToServer::Follow { child, parent }).is_ok())
+        };
+        let answer = |reader: &mut UnixStream, child: u32| {
+            wait_for(reader, |frame| match frame {
+                ToViewer::Process(p) if p.pid == child => Some(Ok(p)),
+                ToViewer::NotFollowed { pid, why } if pid == child => Some(Err(why)),
+                _ => None,
+            })
+        };
+        // Not the target's child: the test's.
+        ask(other.pid(), pid);
+        let why = answer(&mut reader, other.pid()).expect_err("serve followed a process that is not a child");
+        assert_eq!(why, format!("its parent is process {}, not {pid}", std::process::id()));
+        // The target's child, named as the child of a process serve does
+        // not collect from.
+        ask(child.0, other.pid());
+        let why = answer(&mut reader, child.0).expect_err("serve followed a child of a process it does not serve");
+        assert!(why.contains("not one serve collects from"), "{why}");
+        // The target's child, as the kernel says.
+        ask(child.0, pid);
+        let followed = answer(&mut reader, child.0).expect("serve follows the target's child");
+        assert_eq!(followed.parent, Some(pid));
         drop((stream, reader));
         server.join().unwrap().unwrap();
     }

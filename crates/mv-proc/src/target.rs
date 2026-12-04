@@ -166,6 +166,120 @@ pub fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// A process held by more than its pid. Once a process has ended and its
+/// parent has reaped it, the kernel gives its pid to the next process that
+/// starts, and whatever goes by the pid (reading memory, stopping threads,
+/// reading /proc) reaches that one instead. A pin names the process it was
+/// made for alone, and says whether that one has ended: whatever was done
+/// by the pid was done to the pinned process if, once it was done, the pin
+/// says the process has not ended, or has not been reaped (a process keeps
+/// its pid until then).
+///
+/// The pin is a pidfd, a descriptor that names the process (Linux 5.3 and
+/// later). On an older kernel it is the time the process started, which a
+/// later process with the same pid differs in (by at least the 10 ms the
+/// kernel counts it in: far less than the pids of a machine take to come
+/// round).
+pub struct Pin {
+    pid: u32,
+    by: Held,
+}
+
+enum Held {
+    Descriptor(std::os::fd::OwnedFd),
+    /// When the process started, in clock ticks since boot.
+    Start(u64),
+}
+
+impl Pin {
+    /// Pins process `pid`: fails with `ESRCH` if there is none, and for a
+    /// thread that does not lead its process with `EINVAL`, or with
+    /// `ENOENT` on recent kernels (7.0 does).
+    pub fn new(pid: u32) -> io::Result<Pin> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a plain system call; the descriptor it returns is owned
+        // below.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+        if fd >= 0 {
+            // SAFETY: a descriptor just opened, which nothing else owns.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
+            return Ok(Pin { pid, by: Held::Descriptor(fd) });
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOSYS) {
+            return Err(e);
+        }
+        match started(pid) {
+            Some((start, _)) => Ok(Pin { pid, by: Held::Start(start) }),
+            None => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the process has ended: it exited, whether its parent has
+    /// reaped it yet or not. When the kernel does not answer, it is taken
+    /// to have ended, so that nothing is done by a pid that may name
+    /// another process.
+    pub fn ended(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        match &self.by {
+            Held::Descriptor(fd) => {
+                // A pidfd is readable once its process has ended.
+                let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                loop {
+                    // SAFETY: one pollfd, and no waiting.
+                    match unsafe { libc::poll(&mut p, 1, 0) } {
+                        0 => return false,
+                        n if n > 0 => return true,
+                        _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+                        _ => return true,
+                    }
+                }
+            }
+            Held::Start(start) => !matches!(started(self.pid), Some((s, true)) if s == *start),
+        }
+    }
+
+    /// Whether the pid still names this process: it has not been reaped
+    /// yet, if it has ended (a zombie keeps its pid until its parent reaps
+    /// it).
+    pub fn holds(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        match &self.by {
+            Held::Descriptor(fd) => {
+                // Signal 0 sends nothing: the kernel only looks the process
+                // up, and fails with ESRCH once it is gone.
+                // SAFETY: a plain system call, with no signal information.
+                let sent = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd() as libc::c_long,
+                        0 as libc::c_long,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0 as libc::c_long,
+                    )
+                };
+                // EPERM: it is there, and this process may not signal it.
+                sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            }
+            Held::Start(start) => matches!(started(self.pid), Some((s, _)) if s == *start),
+        }
+    }
+}
+
+/// When process `pid` started, in clock ticks since boot (field 22 of its
+/// stat file), and whether it still runs (it is neither a zombie nor dead).
+fn started(pid: u32) -> Option<(u64, bool)> {
+    let stat = read_text(proc_path(pid, "stat")).ok()?;
+    // The fields after the name, which is in parentheses and may hold
+    // spaces: the state is field 3.
+    let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some((f.get(22 - 3)?.parse().ok()?, !matches!(*f.first()?, "Z" | "X")))
+}
+
 /// Reads the first byte of the first readable mapping with
 /// `process_vm_readv`, to find out whether memory contents are accessible.
 /// That needs ptrace *attach* access, which Yama `ptrace_scope=1` grants only
@@ -188,6 +302,54 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pin says when its process ends and when its pid is free again,
+    /// by its pidfd and by the start time an older kernel leaves it.
+    #[test]
+    fn a_pin_says_when_its_process_ended_and_left_its_pid() {
+        let mut child = std::process::Command::new("sleep").arg("1000").spawn().expect("starting sleep");
+        let pid = child.id();
+        let pin = Pin::new(pid).expect("pinning sleep");
+        assert!(matches!(pin.by, Held::Descriptor(_)), "this kernel has pidfds");
+        let (start, running) = started(pid).expect("the start time of sleep");
+        assert!(running);
+        let by_start = Pin { pid, by: Held::Start(start) };
+        for p in [&pin, &by_start] {
+            assert_eq!((p.pid(), p.ended(), p.holds()), (pid, false, true));
+        }
+        // Killed, and not reaped yet: ended, and its pid still its own.
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pin.ended() {
+            assert!(std::time::Instant::now() < deadline, "the pin did not see sleep end");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for p in [&pin, &by_start] {
+            assert_eq!((p.ended(), p.holds()), (true, true));
+        }
+        // Reaped: the pid names no process of its own any more.
+        child.wait().unwrap();
+        for p in [&pin, &by_start] {
+            assert_eq!((p.ended(), p.holds()), (true, false));
+        }
+        // A later process with that pid is not the one pinned.
+        let later = Pin { pid: std::process::id(), by: Held::Start(start) };
+        assert_eq!((later.ended(), later.holds()), (true, false));
+        // No such process; a thread that does not lead its process.
+        assert_eq!(Pin::new(u32::MAX >> 1).err().and_then(|e| e.raw_os_error()), Some(libc::ESRCH));
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
+            let _ = wait.recv();
+        });
+        let tid = tid_rx.recv().unwrap();
+        let refused = Pin::new(tid).err().and_then(|e| e.raw_os_error());
+        assert!(matches!(refused, Some(libc::EINVAL | libc::ENOENT)), "{refused:?}");
+        drop(done);
+        thread.join().unwrap();
+    }
 
     #[test]
     fn children_are_found_under_the_thread_that_started_them() {
