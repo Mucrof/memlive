@@ -804,23 +804,7 @@ fn record(
     let log = poll.message_log()?;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Message::Events(events)) => {
-                exit = exit.or(events.iter().find_map(|e| match e.body {
-                    mv_core::Body::Exit(info) => Some(info),
-                    _ => None,
-                }));
-                for e in &events {
-                    for text in record_says(&mut said, e) {
-                        eprintln!("{}", mv_core::text::printable_lines(&text));
-                        if let Some(log) = &log {
-                            log.write(e, pid, &target.name, &text);
-                        }
-                    }
-                }
-            }
-            Ok(Message::Warning(w)) => eprintln!("warning: {}", mv_core::text::printable_lines(&w)),
-            // Only a recorder without a model asks it, which this one has.
-            Ok(Message::KeyframeWanted(_)) => {}
+            Ok(msg) => exit = exit.or(record_message(&mut said, msg, log.as_ref(), pid, &target.name)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -843,15 +827,42 @@ fn record(
             );
         }
     }
-    // Nobody reads what the recorder forwards any more: it records on
-    // without forwarding, instead of waiting for room while the collectors
-    // stop.
-    drop(rx);
     if let Some(why) = signals::stopped_by(false) {
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+        // Printed and logged here: the ledger holds it before it comes back
+        // from the recorder below.
+        said.warning(monotonic_ns(), mv_core::Collector::Interface, why.into());
         eprintln!("{why}");
     }
-    c.stop();
+    // What collection says as it stops is printed and logged too: the
+    // readers of the agent's rings and of eBPF count what they lost in
+    // their last round then, after the program's end. The collectors stop
+    // in a thread of their own while this one reads what the recorder
+    // passes on, until the recorder ends, so that the recorder never waits
+    // for room.
+    let mut c = Some(c);
+    std::thread::scope(|s| {
+        let stop = || {
+            if let Some(c) = c.take() {
+                c.stop();
+            }
+        };
+        if std::thread::Builder::new().name("mv-stop".into()).spawn_scoped(s, stop).is_ok() {
+            for msg in &rx {
+                record_message(&mut said, msg, log.as_ref(), pid, &target.name);
+                for note in stats.take_notes() {
+                    eprintln!("{}", mv_core::text::printable_lines(&note));
+                }
+            }
+        }
+    });
+    if let Some(c) = c {
+        // No thread could stop them: nobody reads what the recorder passes
+        // on, which it then records without passing on, instead of waiting
+        // for room while the collectors stop.
+        drop(rx);
+        c.stop();
+    }
     let kept = match &rolling {
         // The flight recorder's saves are made; its rolling file goes.
         Some(rolling) => {
@@ -1176,6 +1187,41 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
             NoteKind::Collection => n.text.to_string(),
         })
         .collect()
+}
+
+/// Prints, and logs, what collection says in `msg` that the ledger `said`
+/// did not hold yet (see [`record_says`]); returns the program's end, if
+/// `msg` holds it.
+#[cfg(feature = "collect")]
+fn record_message(
+    said: &mut mv_core::Ledger,
+    msg: Message,
+    log: Option<&mv_tui::messages::MessageLog>,
+    pid: u32,
+    name: &str,
+) -> Option<mv_core::ExitInfo> {
+    match msg {
+        Message::Events(events) => {
+            for e in &events {
+                for text in record_says(said, e) {
+                    eprintln!("{}", mv_core::text::printable_lines(&text));
+                    if let Some(log) = log {
+                        log.write(e, pid, name, &text);
+                    }
+                }
+            }
+            events.iter().find_map(|e| match e.body {
+                mv_core::Body::Exit(info) => Some(info),
+                _ => None,
+            })
+        }
+        Message::Warning(w) => {
+            eprintln!("warning: {}", mv_core::text::printable_lines(&w));
+            None
+        }
+        // Only a recorder without a model asks it, which this one has.
+        Message::KeyframeWanted(_) => None,
+    }
 }
 
 /// Keeps `why` mviewer stopped (see [`signals::stopped_by`]) as a warning
