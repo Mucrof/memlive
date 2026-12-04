@@ -97,7 +97,9 @@ without root the preload agent calls their allocator after recording each
 call. As root, uprobes also follow an allocator linked into the program
 (tcmalloc built in, or the C functions Rust's allocator crates call) and
 static programs, which the agent cannot come before; without root mviewer
-says that their allocations are not traced.
+says that their allocations are not traced. A program stripped of its
+symbol table hides the functions of Rust's allocator crates from both:
+mviewer then says that their allocations are not traced, as root too.
 
 ## Trust model
 

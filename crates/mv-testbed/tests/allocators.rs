@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -348,7 +349,11 @@ struct Temp(PathBuf);
 
 impl Temp {
     fn new(what: &str) -> Temp {
-        let path = std::env::temp_dir().join(format!("mviewer-r94-{}-{what}", std::process::id()));
+        // The tests run side by side in one process: each file gets a
+        // number of its own.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("mviewer-r94-{}-{n}-{what}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Temp(path)
     }
@@ -469,5 +474,23 @@ fn rust_programs_on_allocator_crates_say_what_is_not_traced_without_root() {
         );
         let (printed, _, _) = record_rust(program, true);
         assert!(printed.contains("eBPF needs root"), "{name}, attached: {printed}");
+    }
+}
+
+/// The same programs stripped of their symbol tables, as release builds
+/// often are: no symbol names the crate's functions, so neither uprobes nor
+/// the agent see its calls. mviewer finds the allocator by its messages,
+/// launched as the user or as root, and says that its allocations are not
+/// traced, and why.
+#[test]
+fn stripped_rust_programs_say_what_is_not_traced() {
+    for (name, program) in rust_programs() {
+        let stripped = Temp::new(&format!("{name}-stripped"));
+        // strip comes with the linker Rust builds with (binutils).
+        let out = Command::new("strip").arg("-o").arg(&stripped.0).arg(program).output().expect("running strip");
+        assert!(out.status.success(), "strip: {}", String::from_utf8_lossy(&out.stderr));
+        let (printed, _, _) = record_rust(stripped.0.to_str().unwrap(), false);
+        let said = format!("the allocations of {name}, linked into the program");
+        assert!(printed.contains(&said) && printed.contains("no symbol table"), "{name}, stripped: {printed}");
     }
 }

@@ -340,20 +340,116 @@ pub fn other_allocator(path: &str, objects: &[(String, std::path::PathBuf)]) -> 
     }
 }
 
-/// The allocators linked into the program file at `path` that its code
-/// calls directly, never through malloc: mimalloc and jemalloc as Rust's
-/// allocator crates build them into a program. Uprobes on their functions see
-/// those calls ([`STATIC_ALLOCATORS`]); the preload agent, which stands in for
-/// malloc, sees none of them.
-pub fn linked_allocators(path: &str) -> Vec<&'static str> {
-    STATIC_ALLOCATORS
-        .iter()
-        .filter(|(_, set)| {
-            let symbols: Vec<&str> = set.iter().map(|p| p.0).collect();
-            inherit::offsets(path, &symbols).is_ok_and(|found| found.iter().any(Option::is_some))
-        })
-        .map(|(name, _)| *name)
-        .collect()
+/// The allocators linked into a program file that its code calls
+/// directly, never through malloc: mimalloc and jemalloc as Rust's allocator
+/// crates build them into a program. The preload agent, which stands in for
+/// malloc, sees none of their calls.
+#[derive(Debug, Default, PartialEq)]
+pub struct Linked {
+    /// Those whose functions the file's symbols name: uprobes on them see
+    /// the calls ([`STATIC_ALLOCATORS`]).
+    pub probed: Vec<&'static str>,
+    /// Those that a Rust program's file holds without a symbol table (it
+    /// was stripped), found by their messages: nothing finds their
+    /// functions, and nothing sees their calls.
+    pub unnamed: Vec<&'static str>,
+    /// Why the file could not be searched, if it could not: an allocator
+    /// linked into it is not ruled out.
+    pub unread: Option<String>,
+}
+
+/// The allocators linked into the program file at `path` (see [`Linked`]).
+pub fn linked_allocators(path: &str) -> Linked {
+    let mut linked = Linked::default();
+    for (name, set) in STATIC_ALLOCATORS {
+        let symbols: Vec<&str> = set.iter().map(|p| p.0).collect();
+        match inherit::offsets(path, &symbols) {
+            Ok(found) if found.iter().any(Option::is_some) => linked.probed.push(*name),
+            Ok(_) => {}
+            Err(e) => linked.unread = Some(format!("{e:#}")),
+        }
+    }
+    if linked.probed.is_empty() && linked.unread.is_none() {
+        match unnamed_allocators(path) {
+            Ok(names) => linked.unnamed = names,
+            Err(e) => linked.unread = Some(format!("reading {path}: {e}")),
+        }
+    }
+    linked
+}
+
+/// The messages that mark the allocators of [`STATIC_ALLOCATORS`] in a
+/// file without symbols: prefixes that every build of them prints with,
+/// and so holds.
+const ALLOCATOR_MESSAGES: &[(&str, &[u8])] = &[("mimalloc", b"mimalloc: error: "), ("jemalloc", b"<jemalloc>: ")];
+
+/// What every Rust program built with the standard library holds: the
+/// variable its panics read. A C program may link an allocator it does not
+/// use (python3 links mimalloc, which it uses only when asked to); a Rust
+/// program links one for its allocator crate.
+const RUST_MARK: &[u8] = b"RUST_BACKTRACE";
+
+/// The allocators of [`STATIC_ALLOCATORS`] that the program file at `path`
+/// holds, if it is a Rust program without a symbol table: their messages
+/// tell them. A file with a symbol table names their functions where it
+/// has them.
+fn unnamed_allocators(path: &str) -> std::io::Result<Vec<&'static str>> {
+    let file = std::fs::File::open(path)?;
+    if has_symbol_table(&file)? {
+        return Ok(Vec::new());
+    }
+    let mut needles = vec![RUST_MARK];
+    needles.extend(ALLOCATOR_MESSAGES.iter().map(|(_, message)| *message));
+    let found = holds(file, &needles)?;
+    if !found[0] {
+        return Ok(Vec::new());
+    }
+    Ok(ALLOCATOR_MESSAGES.iter().zip(&found[1..]).filter(|(_, found)| **found).map(|((name, _), _)| *name).collect())
+}
+
+/// Whether the ELF file `file` has a symbol table (`.symtab`, which `strip`
+/// removes): a section of type `SHT_SYMTAB`. A file that is not 64-bit
+/// little-endian ELF has none.
+fn has_symbol_table(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut ehdr = [0u8; 64];
+    file.read_exact_at(&mut ehdr, 0)?;
+    if &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Ok(false);
+    }
+    let shoff = u64::from_le_bytes(ehdr[0x28..0x30].try_into().expect("8 bytes"));
+    let (shentsize, shnum) =
+        (u16::from_le_bytes([ehdr[0x3a], ehdr[0x3b]]), u16::from_le_bytes([ehdr[0x3c], ehdr[0x3d]]));
+    // Section headers of ELF's own size, whatever the count (65535 at most).
+    if shoff == 0 || shentsize != 64 {
+        return Ok(false);
+    }
+    let mut table = vec![0u8; 64 * shnum as usize];
+    file.read_exact_at(&mut table, shoff)?;
+    const SHT_SYMTAB: u32 = 2;
+    Ok(table.as_chunks::<64>().0.iter().any(|sh| u32::from_le_bytes([sh[4], sh[5], sh[6], sh[7]]) == SHT_SYMTAB))
+}
+
+/// Which of `needles` the bytes of `from` hold, read a piece at a time.
+fn holds(mut from: impl std::io::Read, needles: &[&[u8]]) -> std::io::Result<Vec<bool>> {
+    // The end of a piece kept for the next, should a needle span the two.
+    let keep = needles.iter().map(|n| n.len()).max().unwrap_or(1) - 1;
+    let mut found = vec![false; needles.len()];
+    let mut piece = vec![0u8; 1 << 20];
+    let mut len = 0;
+    loop {
+        let n = from.read(&mut piece[len..])?;
+        if n == 0 {
+            return Ok(found);
+        }
+        len += n;
+        for (found, needle) in found.iter_mut().zip(needles) {
+            *found = *found || piece[..len].windows(needle.len()).any(|w| w[0] == needle[0] && w == *needle);
+        }
+        let start = len.saturating_sub(keep);
+        piece.copy_within(start..len, 0);
+        len -= start;
+    }
 }
 
 /// A library whose malloc and free replace the C library's.
@@ -1874,6 +1970,32 @@ fn mv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The messages that mark an allocator are found wherever they lie in
+    /// the file, across the end of a piece read too.
+    #[test]
+    fn messages_are_found_across_pieces() {
+        let needles: [&[u8]; 3] = [b"RUST_BACKTRACE", b"mimalloc: error: ", b"<jemalloc>: "];
+        let mut bytes = vec![0u8; 3 << 20];
+        // Spanning the first piece's end, and at the very end.
+        let at = (1 << 20) - 5;
+        bytes[at..at + 14].copy_from_slice(needles[0]);
+        let end = bytes.len() - needles[2].len();
+        bytes[end..].copy_from_slice(needles[2]);
+        assert_eq!(holds(&bytes[..], &needles).unwrap(), [true, false, true]);
+        assert_eq!(holds(&b"mimalloc: error"[..], &needles).unwrap(), [false; 3], "a message cut short");
+        // A reader that gives a few bytes at a time.
+        struct Slow<'a>(&'a [u8]);
+        impl std::io::Read for Slow<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(7).min(self.0.len());
+                buf[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        assert_eq!(holds(Slow(&bytes), &needles).unwrap(), [true, false, true]);
+    }
 
     #[test]
     fn malloc_libraries_are_told_apart_from_others() {
