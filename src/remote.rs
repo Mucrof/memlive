@@ -526,21 +526,22 @@ impl Process {
                 }
             }
             Request::Capture(req) => {
-                let refused = match &h.capturer {
-                    Some(k) => k.try_send(req.clone()).err().map(|_| "still copying the one asked for before"),
-                    None => Some("this collector cannot stop the program"),
+                // Bounded as a mark is: its label goes into the stream with the
+                // copy and its mark, to every viewer and recording. A copy
+                // refused is said to the viewer that asked alone, whose
+                // interface counts the marks it waits for, and records the
+                // warning if it records.
+                let kept = mv_core::contents::NOT_KEPT;
+                let refused = match (capture_from_viewer(&req), &h.capturer) {
+                    (Err(why), _) => Some(format!("{kept}: {why}")),
+                    (Ok(()), Some(k)) => k
+                        .try_send(req.clone())
+                        .err()
+                        .map(|_| format!("{kept} at {}: still copying the one asked for before", req.label)),
+                    (Ok(()), None) => Some(format!("{kept} at {}: this collector cannot stop the program", req.label)),
                 };
-                if let Some(why) = refused {
-                    let note = format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, req.label);
-                    // In the stream, to be recorded with it; to the viewer
-                    // alone if the stream has no room.
-                    if let Err(
-                        mpsc::TrySendError::Full(Message::Warning(note))
-                        | mpsc::TrySendError::Disconnected(Message::Warning(note)),
-                    ) = h.marks.try_send(Message::Warning(note))
-                    {
-                        viewer.send(&ToViewer::Warning { pid: self.pid, text: note });
-                    }
+                if let Some(text) = refused {
+                    viewer.send(&ToViewer::Warning { pid: self.pid, text });
                 }
             }
             Request::Read { id, addr, len } => {
@@ -696,6 +697,27 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
 /// The longest label a viewer's mark may have: the interface's are "mark N".
 #[cfg(feature = "collect")]
 const MARK_LABEL_MAX: usize = 256;
+
+/// Where the addresses of programs end on any machine Linux runs on (57
+/// bits, with five levels of page tables): a range past it holds nothing
+/// to copy.
+#[cfg(feature = "collect")]
+const ADDRESSES_END: u64 = 1 << 57;
+
+/// Why a copy of memory a viewer asked for is refused, if it is. Its label
+/// goes into the stream as a mark's does, with the copy, so it is bounded
+/// as a mark's is (see [`mark_from_viewer`]); and its range must hold
+/// something.
+#[cfg(feature = "collect")]
+fn capture_from_viewer(req: &CaptureRequest) -> Result<(), String> {
+    if req.label.len() > MARK_LABEL_MAX {
+        return Err(format!("serve refused a label of {} bytes: at most {MARK_LABEL_MAX}", req.label.len()));
+    }
+    if req.start >= req.end || req.end > ADDRESSES_END {
+        return Err(format!("serve refused the range {:#x}-{:#x} at {}", req.start, req.end, req.label));
+    }
+    Ok(())
+}
 
 /// The mark a viewer asked for, as serve puts it into the stream, or why
 /// it is refused. Only a mark: any other event would enter the stream, and
@@ -1941,6 +1963,120 @@ mod tests {
         drop((stream, reader));
         server.join().unwrap().unwrap();
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the program was stopped");
+    }
+
+    /// A viewer's copy of memory is bounded as its mark is (found by a
+    /// review): its label, which goes into the stream with the copy and its
+    /// mark, to every viewer and recording, has at most [`MARK_LABEL_MAX`]
+    /// bytes, and its range is not empty. One that is not is refused, with
+    /// why, to that viewer alone, and nothing of it enters the stream; a
+    /// copy asked for after it is made, and both viewers get it.
+    #[test]
+    fn a_viewers_copy_is_bounded_as_its_mark_and_refused_to_it_alone() {
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-copies.sock", std::process::id()));
+        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
+        let (_, path, poll, launch, command, stay) = serve_args(&args);
+        let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+        let first = connect(&socket);
+        let mut first_reader = first.try_clone().unwrap();
+        let (_, processes) = greeting(&mut first_reader);
+        let pid = processes[0].pid;
+        let stack = stack_of(&mut first_reader);
+        let second = connect(&socket);
+        let mut second_reader = second.try_clone().unwrap();
+        greeting(&mut second_reader);
+        let long: Arc<str> = "x".repeat(MARK_LABEL_MAX + 1).into();
+        let copy = |start, end, label: &Arc<str>| {
+            let request = Request::Capture(CaptureRequest { start, end, label: label.clone() });
+            assert!(wire::write_frame(&mut first.try_clone().unwrap(), &ToServer::For { pid, request }).is_ok());
+        };
+        copy(stack, stack + 4096, &long);
+        copy(stack, stack, &"empty".into());
+        copy(stack, stack + 4096, &"after".into());
+        // What a viewer gets of the copies, until the one made: the
+        // refusals.
+        let refusals = |reader: &mut UnixStream| {
+            let mut refused = Vec::new();
+            loop {
+                match frame(reader) {
+                    ToViewer::Warning { pid: from, text }
+                        if from == pid && text.starts_with(mv_core::contents::NOT_KEPT) =>
+                    {
+                        refused.push(text)
+                    }
+                    ToViewer::Events { events, .. } => {
+                        for e in &events {
+                            let label = match &e.body {
+                                Body::Mark { label } => label,
+                                Body::Contents(c) => &c.label,
+                                _ => continue,
+                            };
+                            assert!(label.len() <= MARK_LABEL_MAX, "the long label entered the stream");
+                            if matches!(e.body, Body::Contents(_)) && &**label == "after" {
+                                return refused;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let refused = refusals(&mut first_reader);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        let label = format!("serve refused a label of {} bytes: at most {MARK_LABEL_MAX}", MARK_LABEL_MAX + 1);
+        assert_eq!(refused[0], format!("{}: {label}", mv_core::contents::NOT_KEPT));
+        assert!(refused[1].starts_with(mv_core::contents::NOT_KEPT) && refused[1].contains("serve refused the range"));
+        assert_eq!(refusals(&mut second_reader), Vec::<String>::new(), "the other viewer was told of them");
+        drop((first, first_reader, second, second_reader));
+        server.join().unwrap().unwrap();
+    }
+
+    /// A copy refused because the one before is still being made, or
+    /// because the collectors cannot stop the program, is said to the
+    /// viewer that asked alone (found by a review): before, the refusal
+    /// went into the stream, and every viewer's interface counted it
+    /// against the marks it waited for.
+    #[test]
+    fn a_copy_refused_is_said_to_its_viewer_alone() {
+        let live = Program::sleep();
+        let pid = live.pid();
+        let (marks, stream) = mpsc::sync_channel(16);
+        // A copier that takes nothing: always still copying.
+        let (capturer, _copies) = mpsc::sync_channel::<CaptureRequest>(0);
+        let p = Process {
+            pid,
+            pin: Arc::new(target::Pin::new(pid).unwrap()),
+            target: super::super::summary(&target::inspect(pid).unwrap(), false),
+            from_fork: false,
+            can: (false, false, true),
+            memory: ProcessMemory::new(pid),
+            handles: Mutex::new(Some(Handles {
+                focus: Arc::new(Focus::default()),
+                marks,
+                walker: None,
+                capturer: Some(capturer),
+                pointers: None,
+            })),
+            stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+            collectors: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            forwarder: Mutex::new(None),
+        };
+        let (viewer, mut theirs) = viewer_pair();
+        theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        p.handle(&viewer, Request::Capture(CaptureRequest { start: 0x1000, end: 0x2000, label: "busy".into() }));
+        match wire::read_frame::<ToViewer>(&mut theirs) {
+            Ok(ToViewer::Warning { pid: from, text }) => {
+                assert_eq!(from, pid);
+                assert_eq!(
+                    text,
+                    format!("{} at busy: still copying the one asked for before", mv_core::contents::NOT_KEPT)
+                );
+            }
+            other => panic!("the viewer that asked was not told: {other:?}"),
+        }
+        assert!(stream.try_recv().is_err(), "the refusal went into the stream, to every viewer");
     }
 
     /// `serve -f -- PROGRAM`: the viewer asks for a child it saw forked, and
