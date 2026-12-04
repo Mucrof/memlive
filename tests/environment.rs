@@ -1,0 +1,266 @@
+//! Failures in the environment: each ends in a message the user can read, a
+//! warning of the session's ledger kept in the log of `--log` and in the
+//! recording, rather than in a hang or a panic, and leaves a recording that
+//! opens. Terminals of a few cells are drawn in mv-tui
+//! (`terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode`). The tests
+//! that need root, or gcc for their programs, are passed over without; run this
+//! test binary with sudo for those of root.
+#![cfg(feature = "collect")]
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use mv_core::ledger::NoteKind;
+use mv_core::{Collector, Model};
+
+const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// A directory of the test's own, removed when dropped. Anyone may write
+/// in it: as root, mviewer writes its files as the user who ran sudo.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("mviewer-r97-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        Dir(dir)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The model at the end of the recording at `path`, which must open.
+fn replayed(path: &Path) -> Model {
+    let reader = mv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mv_format::Player::new(reader);
+    player.seek_index(player.total_events()).expect("replaying to the end");
+    player.model().clone()
+}
+
+/// Whether the ledger of `model` holds a note of `kind` whose text holds
+/// `text`.
+fn noted(model: &Model, kind: NoteKind, text: &str) -> bool {
+    model.ledger().notes().iter().any(|n| n.kind == kind && n.text.contains(text))
+}
+
+/// The log at `path`, once a line of it holds `text`; panics after 20 s.
+fn logged(path: &Path, text: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        if log.lines().any(|l| l.contains(text)) {
+            return log;
+        }
+        assert!(Instant::now() < deadline, "the log has no {text:?}:\n{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether process `pid` runs (neither gone nor a zombie).
+fn runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
+}
+
+/// The children of process `pid`.
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    tasks
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+/// mviewer in a terminal of its own (a pseudo-terminal whose session it
+/// leads, as a shell's job does), killed with its program when dropped
+/// (a test that failed).
+struct Session {
+    mviewer: Child,
+    /// The program mviewer started, once found (0 before, and once gone).
+    program: u32,
+    /// The terminal's other end.
+    terminal: Option<File>,
+    /// What mviewer wrote to its terminal so far.
+    seen: Vec<u8>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.mviewer.kill();
+        let _ = self.mviewer.wait();
+        // Never 0: that would kill the test's own process group.
+        if self.program != 0 {
+            // SAFETY: a plain system call.
+            unsafe { libc::kill(self.program as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+/// Whether `seen` holds `what`.
+fn contains(seen: &[u8], what: &[u8]) -> bool {
+    seen.windows(what.len()).any(|w| w == what)
+}
+
+/// The interface is up: it took the alternate screen.
+fn interface_up(seen: &[u8]) -> bool {
+    contains(seen, b"\x1b[?1049h")
+}
+
+/// No interface to wait for.
+fn started(_: &[u8]) -> bool {
+    true
+}
+
+impl Session {
+    /// `mviewer ARGS` in a terminal of 100 by 30, once the program it
+    /// starts runs and what mviewer wrote to the terminal is `up`. The
+    /// questions about images are not asked: nothing answers them here, and
+    /// they would wait two seconds for an answer.
+    fn start<S: AsRef<OsStr>>(args: &[S], up: fn(&[u8]) -> bool) -> Session {
+        let (mut master, mut slave) = (0, 0);
+        let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        // SAFETY: valid out-pointers; the descriptors are owned below.
+        let (master, slave) = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
+            libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+            // Close-on-exec, so that mviewer holds no copy of the master,
+            // which would keep the terminal from hanging up.
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+            (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let mut cmd = Command::new(MVIEWER);
+        cmd.args(args)
+            .env("MVIEWER_GRAPHICS", "off")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave));
+        // SAFETY: only system calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mviewer = cmd.spawn().expect("starting mviewer");
+        let mut session = Session { mviewer, program: 0, terminal: Some(master), seen: Vec::new() };
+        let pid = session.mviewer.id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            session.drain();
+            if let Some(&program) = children(pid).first()
+                && up(&session.seen)
+            {
+                session.program = program;
+                break;
+            }
+            assert!(Instant::now() < deadline, "mviewer did not start: {}", session.screen());
+            assert!(session.mviewer.try_wait().unwrap().is_none(), "mviewer ended: {}", session.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        session
+    }
+
+    /// Reads what mviewer wrote to its terminal so far, without waiting.
+    fn drain(&mut self) {
+        let Some(terminal) = self.terminal.as_mut() else { return };
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = terminal.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            self.seen.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// What mviewer wrote, as text, for a failure's message.
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+
+    /// Waits up to 30 s for mviewer to end, reading its terminal meanwhile
+    /// if it is still there; panics if it does not.
+    fn ended(&mut self, after: &str) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.drain();
+            if let Some(status) = self.mviewer.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "mviewer still runs 30 s after {after}: {}", self.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits up to 10 s for the program to be gone.
+    fn program_gone(&mut self, after: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs(self.program) {
+            assert!(Instant::now() < deadline, "the program still runs after {after}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.program = 0;
+    }
+}
+
+/// The interface asks the terminal where its cursor is, and waits for the
+/// answer, or it drew its first frame, which names the program.
+fn asking_or_drawn(seen: &[u8]) -> bool {
+    contains(seen, b"\x1b[6n") || (interface_up(seen) && contains(seen, b"sleep"))
+}
+
+/// A terminal that hangs up ends `mviewer run --record` and `mviewer
+/// record` as quitting does, and the recording and the log say why the
+/// session ended. The interface's terminal hangs up as soon as it asks the
+/// terminal where its cursor is, if it does, which it once did as it
+/// started, waiting then for ever; `record` printed its report to the
+/// terminal gone, and Rust's printing panics when a write fails.
+#[test]
+fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
+    let dir = Dir::new("hangup");
+    for (mode, up) in [("run", asking_or_drawn as fn(&[u8]) -> bool), ("record", started)] {
+        let (path, log) = (dir.join(&format!("{mode}.mvr")), dir.join(&format!("{mode}.log")));
+        let output = if mode == "run" { "--record" } else { "-o" };
+        let args = [OsStr::new(mode), OsStr::new(output), path.as_os_str(), OsStr::new("--log"), log.as_os_str()];
+        let program = [OsStr::new("--"), OsStr::new("sleep"), OsStr::new("600")];
+        let mut session = Session::start(&[&args[..], &program[..]].concat(), up);
+        if mode == "record" {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // Closing the terminal's other end hangs it up: its descriptors go
+        // dead, and the kernel sends SIGHUP to mviewer, which leads its
+        // session.
+        drop(session.terminal.take());
+        let status = session.ended("the terminal hung up");
+        assert!(status.success(), "{mode}: mviewer ended with {status}");
+        session.program_gone("mviewer left");
+        const WHY: &str = "mviewer stopped: its terminal hung up";
+        let model = replayed(&path);
+        let notes = model.ledger().notes();
+        assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
+        logged(&log, &format!("warning: the interface: {WHY}"));
+    }
+}
+

@@ -834,6 +834,10 @@ fn record(
     // without forwarding, instead of waiting for room while the collectors
     // stop.
     drop(rx);
+    if let Some(why) = signals::stopped_by(false) {
+        stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+        eprintln!("{why}");
+    }
     c.stop();
     let kept = match &rolling {
         // The flight recorder's saves are made; its rolling file goes.
@@ -1095,6 +1099,24 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String>
         NoteKind::Loss(_) => format!("lost: {}", n.text),
         NoteKind::Collection => n.text.to_string(),
     })
+}
+
+/// Keeps `why` mviewer stopped (see [`signals::stopped_by`]) as a warning
+/// of the interface: in the session's stream, which the recording keeps,
+/// and in the log of `--log`.
+#[cfg(feature = "collect")]
+fn stopped_by(
+    why: &str,
+    stream: &mpsc::SyncSender<Message>,
+    log: Option<&mv_tui::messages::MessageLog>,
+    pid: u32,
+    name: &str,
+) {
+    let note = mv_core::Event::warning(monotonic_ns(), mv_core::Collector::Interface, why);
+    if let Some(log) = log {
+        log.write(&note, pid, name, &format!("warning: {}: {why}", mv_core::Collector::Interface.describe()));
+    }
+    let _ = stream.send(Message::Events(vec![note]));
 }
 
 /// CLOCK_MONOTONIC, the clock of every event (mv-proc's, without needing
@@ -1804,6 +1826,13 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
             Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
             Err(e) => (Err(e), None),
         };
+    // Why the session ended, when it was not its user's choice, goes where
+    // it can still be read: the recording and the log.
+    let hung_up = mv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(why) = signals::stopped_by(hung_up) {
+        stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+    }
+    signals::quiet_if_hung_up();
     // No new child from here on, and no reader waits for one nobody reads.
     if let Some(f) = &family {
         f.close_all();
