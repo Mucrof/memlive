@@ -1707,6 +1707,7 @@ impl Collectors {
             && t.follows_forks
         {
             f.set_streaming();
+            f.set_ebpf_failed(t.failed());
         }
         let mut sources: Vec<String> = Vec::new();
         // The rate polling takes over at, should the eBPF reader fail.
@@ -1771,12 +1772,21 @@ impl Collectors {
         }
         let hz = 1000 / cfg.interval.as_millis().max(1);
         // When the eBPF reader fails, polling takes over what it traced,
-        // and the agent goes on.
-        cfg.fallback = tracer.as_ref().map(|t| {
-            let agent: String = sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect();
+        // and the agent goes on: in the target, and in each child it fed from
+        // the fork.
+        let ebpf_failed = match fed {
+            Some((ebpf, _)) => family.filter(|_| ebpf).and_then(|f| f.ebpf_failed()),
+            None => tracer.as_ref().map(|t| t.failed()),
+        };
+        cfg.fallback = ebpf_failed.map(|failed| {
+            let agent: String = match fed {
+                Some((_, true)) => "agent from the fork + ".into(),
+                Some(_) => String::new(),
+                None => sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect(),
+            };
             let hz = 1000 / polling.as_millis().max(1);
             mv_proc::poller::Fallback {
-                failed: t.failed(),
+                failed,
                 interval: polling,
                 method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
             }

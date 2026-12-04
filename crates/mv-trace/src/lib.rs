@@ -63,6 +63,47 @@ pub trait Streams: Send + Sync {
     /// not followed. Called before any event of the child is read: the
     /// stream must exist by then, even if nothing reads it yet.
     fn open(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>>;
+
+    /// The streams open now of the children `source` reports: where that
+    /// reader's failure is told too.
+    fn opened(&self, _source: Source) -> Vec<SyncSender<Message>> {
+        Vec::new()
+    }
+}
+
+/// Runs `body`, the loop of the reader `from` (eBPF's or the agent's), as
+/// [`mv_core::fault::guard_sending`] does, its fault going to the target's
+/// stream `tx`. Should it fail, `failed` then does what the failure calls
+/// for at once, and the fault goes to the stream of every child the reader
+/// reports through `streams` as well, since those lose what it collected
+/// for them too. The children come last: a child's stream that no session reads
+/// yet can keep the reader waiting for room until the interface follows the
+/// child or lets it go.
+pub(crate) fn guard_reader<T>(
+    from: Collector,
+    stops: Layers,
+    clock: fn() -> u64,
+    tx: &SyncSender<Message>,
+    streams: Option<&dyn Streams>,
+    failed: impl FnOnce(),
+    body: impl FnOnce() -> T,
+) -> Option<T> {
+    let mut fault = None;
+    let report = |f: Event| {
+        let told = tx.send(Message::Events(vec![f.clone()])).is_ok();
+        fault = Some(f);
+        told
+    };
+    let ran = mv_core::fault::guard(from, stops, clock, report, body);
+    if ran.is_none() {
+        failed();
+    }
+    if let Some(fault) = fault {
+        for child in streams.map(|s| s.opened(from.source())).unwrap_or_default() {
+            let _ = child.send(Message::Events(vec![fault.clone()]));
+        }
+    }
+    ran
 }
 
 /// The compiled programs (empty when built without eBPF support).
@@ -1100,6 +1141,7 @@ impl Tracer {
         let stops =
             if allocator.is_ok() && cfg.alloc != AllocMode::Off { Layers::of(&[Layer::Heap]) } else { Layers::NONE };
         let fault_tx = tx.clone();
+        let fault_streams = streams.clone();
         let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
         let target =
@@ -1142,12 +1184,9 @@ impl Tracer {
         let thread = thread::Builder::new()
             .name("mv-ebpf".into())
             .spawn(move || {
-                let ran = mv_core::fault::guard_sending(Collector::Ebpf, stops, mv_core_clock, &fault_tx, || {
-                    reader.run(&flag)
-                });
-                if ran.is_none() {
-                    failed_flag.store(true, Ordering::Release);
-                }
+                let children = fault_streams.as_deref();
+                let failed = || failed_flag.store(true, Ordering::Release);
+                guard_reader(Collector::Ebpf, stops, mv_core_clock, &fault_tx, children, failed, || reader.run(&flag));
             })
             .context("spawning the eBPF reader thread")?;
         Ok(Tracer {
@@ -1845,6 +1884,47 @@ fn mv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reader that fails tells the target and every child it reports,
+    /// which lose what it collected for them too (a review found the
+    /// children told nothing: their heap went stale unmarked).
+    #[test]
+    fn a_readers_fault_reaches_every_child_it_reports() {
+        struct Children(Vec<SyncSender<Message>>);
+        impl Streams for Children {
+            fn open(&self, _: u32, _: u32, _: bool, _: Source) -> Option<SyncSender<Message>> {
+                None
+            }
+            fn opened(&self, source: Source) -> Vec<SyncSender<Message>> {
+                assert_eq!(source, Source::Agent);
+                self.0.clone()
+            }
+        }
+        let (tx, target) = std::sync::mpsc::sync_channel(4);
+        let (a, child_a) = std::sync::mpsc::sync_channel(4);
+        let (b, child_b) = std::sync::mpsc::sync_channel(4);
+        let children = Children(vec![a, b]);
+        let heap = Layers::of(&[Layer::Heap]);
+        let failed = std::cell::Cell::new(false);
+        let ran = guard_reader(
+            Collector::Agent,
+            heap,
+            || 7,
+            &tx,
+            Some(&children),
+            || failed.set(true),
+            || panic!("a ring went wrong"),
+        );
+        assert_eq!(ran, None::<()>);
+        assert!(failed.get(), "what the failure calls for is done");
+        for (who, rx) in [("the target", &target), ("child a", &child_a), ("child b", &child_b)] {
+            let Ok(Message::Events(events)) = rx.try_recv() else { panic!("{who} was not told") };
+            let [Event { ts_ns: 7, body: Body::Fault { from: Collector::Agent, stops, .. }, .. }] = &events[..] else {
+                panic!("{who}: {events:?}")
+            };
+            assert_eq!(*stops, heap, "{who}");
+        }
+    }
 
     #[test]
     fn malloc_libraries_are_told_apart_from_others() {

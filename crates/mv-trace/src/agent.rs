@@ -435,6 +435,7 @@ impl Agent {
         let shared = self.shared.clone();
         let detach = self.shared.clone();
         let fault_tx = tx.clone();
+        let fault_streams = streams.clone();
         let target = Proc::new(tx, translator, None, None);
         let reader = Reader {
             shared: self.shared,
@@ -465,9 +466,11 @@ impl Agent {
                 // for room in them would wait for ever. Unless the agent
                 // stopped by itself first, which says so in the same word.
                 let stops = Layers::of(&[Layer::Heap]);
-                if mv_core::fault::guard_sending(Collector::Agent, stops, clock, &fault_tx, || reader.run()).is_none() {
+                let children = fault_streams.as_deref();
+                let failed = || {
                     let _ = detach.header().detached.compare_exchange(0, DETACHED, Ordering::AcqRel, Ordering::Acquire);
-                }
+                };
+                crate::guard_reader(Collector::Agent, stops, clock, &fault_tx, children, failed, || reader.run());
             })
             .context("spawning the agent reader thread")?;
         Ok(AgentReader {
