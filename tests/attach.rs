@@ -1,0 +1,259 @@
+//! How attaching traces allocations: as root, with eBPF uprobes by default, the
+//! preload agent loaded into the running program only with `--alloc-via agent`;
+//! and what mviewer says when nothing traces them. Each test records a small C
+//! program, built here with gcc, with `mviewer record -p` for a few seconds.
+//! All but the last need root (run the test binary with sudo); the last runs
+//! without it.
+#![cfg(feature = "collect")]
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use mv_core::Model;
+
+const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// Allocates and frees a block of 4 KiB every 2 ms, for ever. Frame
+/// pointers kept, so that the agent finds a thread at a safe point to load
+/// through.
+const ALLOCATING: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) {
+        char *volatile p = malloc(4096);
+        p[0] = 1;
+        usleep(2000);
+        free(p);
+    }
+}
+"#;
+
+/// A directory of the test's own, removed when dropped.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("mviewer-d13-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A process killed and reaped when dropped.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The allocating program, built into `dir` and started, once it has said
+/// it runs; None without gcc.
+fn allocating(dir: &Dir) -> Option<Reap> {
+    let (src, exe) = (dir.0.join("allocating.c"), dir.0.join("allocating"));
+    std::fs::write(&src, ALLOCATING).unwrap();
+    let built = Command::new("gcc").args(["-O2", "-fno-omit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
+    if !built.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: gcc could not build the test program");
+        return None;
+    }
+    let mut program = Reap(Command::new(&exe).stdout(Stdio::piped()).spawn().expect("starting the program"));
+    let mut line = String::new();
+    BufReader::new(program.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    Some(program)
+}
+
+/// `mviewer record -p PID` into `out` with `args`, for `seconds`: whether
+/// it succeeded, and what it printed. Without sudo's variables, so that the
+/// recording is root's, in a directory root made.
+fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
+    let mut cmd = Command::new(MVIEWER);
+    cmd.args(["record", "-p", &pid.to_string(), "-o"])
+        .arg(out)
+        .args(["--duration", &format!("{seconds}s")])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
+        cmd.env_remove(var);
+    }
+    let mut mviewer = Reap(cmd.spawn().expect("starting mviewer"));
+    let readers: Vec<_> = [
+        Box::new(mviewer.0.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(mviewer.0.stderr.take().unwrap()),
+    ]
+    .into_iter()
+    .map(|mut stream| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stream.read_to_string(&mut text);
+            text
+        })
+    })
+    .collect();
+    // Never waits for ever: a minute beyond the duration at most.
+    let deadline = Instant::now() + Duration::from_secs(u64::from(seconds) + 60);
+    let status = loop {
+        if let Some(status) = mviewer.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "mviewer record did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let printed: String = readers.into_iter().map(|r| r.join().unwrap()).collect();
+    (status.success(), printed)
+}
+
+/// Whether the agent was ever loaded into process `pid`: its library and
+/// rings stay mapped after it detaches.
+fn agent_mapped(pid: u32) -> bool {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    maps.lines().any(|l| l.contains("libmv_agent.so") || l.contains("mviewer-agent-rings"))
+}
+
+/// The model at the end of the recording at `path`.
+fn replayed(path: &Path) -> Model {
+    let reader = mv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mv_format::Player::new(reader);
+    player.seek_index(player.total_events()).expect("replaying to the end");
+    player.model().clone()
+}
+
+/// How the recording says changes were collected.
+fn method(model: &Model) -> String {
+    model.ledger().method().map(|(_, m)| m.to_string()).unwrap_or_default()
+}
+
+/// Whether the root tests can run here, else why not.
+fn able_as_root() -> bool {
+    if !is_root() {
+        eprintln!("skipped: needs root (run the test binary with sudo)");
+        return false;
+    }
+    if !mv_trace::built_in() {
+        eprintln!("skipped: mviewer was built without eBPF");
+        return false;
+    }
+    true
+}
+
+/// Attached as root with no `--alloc-via`, mviewer traces the program's
+/// allocations with eBPF uprobes and leaves the agent out of it.
+#[test]
+fn a_root_attach_traces_allocations_with_ebpf_by_default() {
+    if !able_as_root() {
+        return;
+    }
+    let dir = Dir::new("default");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("r.mvr");
+    let (ok, printed) = record(pid, &out, 3, &[]);
+    assert!(ok, "{printed}");
+    assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
+    let model = replayed(&out);
+    let heap = model.heap();
+    assert!(heap.since_ns.is_some(), "allocations were not traced:\n{printed}");
+    assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
+    let method = method(&model);
+    assert!(method.starts_with("eBPF + malloc") && !method.contains("agent"), "{method}");
+}
+
+/// With `--alloc-via agent`, attaching as root loads the agent into the
+/// program, which then traces its allocations.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_root_attach_loads_the_agent_when_asked() {
+    if !able_as_root() {
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let dir = Dir::new("agent");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("r.mvr");
+    let (ok, printed) = record(pid, &out, 3, &["--alloc-via", "agent"]);
+    assert!(ok, "{printed}");
+    assert!(agent_mapped(pid), "the agent was not loaded into the program:\n{printed}");
+    let model = replayed(&out);
+    let heap = model.heap();
+    assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
+    let method = method(&model);
+    assert!(method.contains("agent (malloc), loaded into the program"), "{method}");
+}
+
+/// Attached as root without eBPF (`--via poll`) and with no `--alloc-via`,
+/// nothing traces the allocations: mviewer says so, and that `--alloc-via
+/// agent` would, rather than load the agent.
+#[test]
+fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
+    if !is_root() {
+        eprintln!("skipped: needs root (run the test binary with sudo)");
+        return;
+    }
+    let dir = Dir::new("poll");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("r.mvr");
+    let (ok, printed) = record(pid, &out, 2, &["--via", "poll"]);
+    assert!(ok, "{printed}");
+    assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
+    assert!(
+        printed.contains("warning: setting up: allocations are not traced: --via poll leaves out eBPF"),
+        "{printed}"
+    );
+    if mv_trace::agent::built_in() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert!(printed.contains("--alloc-via agent would trace them"), "{printed}");
+    }
+    assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
+}
+
+/// Without root, `--alloc-via agent` cannot load the agent into a running
+/// program: mviewer says so, and that allocations are not traced.
+#[test]
+fn an_attach_without_root_says_the_agent_needs_root() {
+    if is_root() {
+        eprintln!("skipped: runs without root");
+        return;
+    }
+    let dir = Dir::new("user");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("r.mvr");
+    let (ok, printed) = record(pid, &out, 1, &["--alloc-via", "agent"]);
+    assert!(ok, "{printed}");
+    assert!(
+        printed.contains(
+            "warning: setting up: the agent is loaded into a running program only as root (run mviewer with sudo): \
+             allocations are not traced"
+        ),
+        "{printed}"
+    );
+    assert!(!agent_mapped(pid));
+    assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
+}
