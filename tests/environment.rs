@@ -22,6 +22,24 @@ use mv_core::{Collector, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
 
+/// Damages its heap where the heap walker finds it, the size of a block's
+/// chunk leading past the end of the heap, says "ready", and sleeps; it
+/// allocates nothing after, so it runs on.
+const DAMAGED_HEAP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+    void *p[100];
+    for (int i = 0; i < 100; i++) p[i] = malloc(32);
+    printf("damaging\n"); /* stdout's buffer is allocated here */
+    ((size_t *)p[50])[-1] = ((size_t)1 << 40) | 1;
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
+
 /// Allocates and frees without end: events without end.
 const CHURN: &str = r#"
 #include <stdlib.h>
@@ -261,6 +279,16 @@ impl Session {
     }
 }
 
+/// The first line of the file at `path` that holds "ready", waited for up
+/// to 30 s: the program allocated what it was asked to.
+fn ready(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(path).is_ok_and(|s| s.contains("ready")) {
+        assert!(Instant::now() < deadline, "the program never said it was ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The interface asks the terminal where its cursor is, and waits for the
 /// answer, or it drew its first frame, which names the program.
 fn asking_or_drawn(seen: &[u8]) -> bool {
@@ -298,6 +326,45 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
         logged(&log, &format!("warning: the interface: {WHY}"));
     }
+}
+
+/// What a heap walk left out is printed by `record` and logged as it
+/// comes, as the warnings that come as events are (found by this file's walk
+/// test): as root, `record -p` walks the heap of the program it attaches to as
+/// it starts, and the walk leaves out the main arena of a program that damaged
+/// it.
+#[test]
+fn what_a_heap_walk_left_out_is_printed_and_logged() {
+    if !root() {
+        println!("skipped: `record -p` walks the heap as it starts as root only");
+        return;
+    }
+    let dir = Dir::new("left-out");
+    let Some(program) = dir.program("damaged-heap", DAMAGED_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut target = Command::new(&program).stdout(File::create(&out).unwrap()).spawn().unwrap();
+    ready(&out);
+    let run = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-p")
+        .arg(target.id().to_string())
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--duration", "3s"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = target.kill();
+    let _ = target.wait();
+    let text = printed(&run);
+    assert!(run.status.success(), "{text}");
+    const WHY: &str = "the heap walk left out main arena: damaged at";
+    assert!(text.contains(&format!("warning: the heap walker: {WHY}")), "record prints it:\n{text}");
+    logged(&log, &format!("warning: the heap walker: {WHY}"));
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
 }
 
 /// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):

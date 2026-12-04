@@ -598,8 +598,8 @@ impl Model {
                     self.ledger.walked(ts);
                 }
                 // What it left out, and why, is a message of the walker's.
-                for part in &walk.skipped {
-                    self.ledger.warning(ts, Collector::Walker, format!("the heap walk left out {part}").into());
+                for text in walk.left_out() {
+                    self.ledger.warning(ts, Collector::Walker, text.into());
                 }
                 false
             }

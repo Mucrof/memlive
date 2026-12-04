@@ -546,6 +546,24 @@ fn a_failed_collector_is_named_in_the_header() {
     assert!(screen.contains("the page scanner stopped: panicked at crates/x.rs:1:1: MVIEWER_PANIC=pages"), "{screen}");
 }
 
+/// What a heap walk left out, which the model draws from the walk rather
+/// than from a warning that comes as an event, is logged as it comes, as
+/// the warnings are (`--log` missed it).
+#[test]
+fn what_a_heap_walk_left_out_is_logged_as_it_comes() {
+    let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-walk.log", std::process::id()));
+    let log = mv_tui::messages::MessageLog::new(std::fs::File::create(&path).unwrap(), || 0);
+    let mut app = sample_app().with_log(log);
+    let part = "arena at 0x7f0000000000: a thread held its lock at every try; not walked";
+    let walk = mv_core::walk::HeapWalk { skipped: vec![part.into()], ..Default::default() };
+    app.ingest(Message::Events(vec![Event::new(5, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    let logged = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let line = format!("pid 4242 (demo): warning: the heap walker: the heap walk left out {part}");
+    assert!(logged.lines().any(|l| l.ends_with(&line)), "{logged}");
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+}
+
 /// Two warnings given at start are counted unread in the header ("⚠ 2"), and
 /// listed in Help's "This session", with the method of collection; opening Help
 /// reads them.

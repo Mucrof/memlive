@@ -797,7 +797,7 @@ fn record(
                     _ => None,
                 }));
                 for e in &events {
-                    if let Some(text) = record_says(&mut said, e) {
+                    for text in record_says(&mut said, e) {
                         eprintln!("{}", mv_core::text::printable_lines(&text));
                         if let Some(log) = &log {
                             log.write(e, pid, &target.name, &text);
@@ -1077,11 +1077,11 @@ fn start_tracer(
     }
 }
 
-/// What `record` prints of `e` as it comes: a message the ledger `said` did not
-/// hold yet, which it now holds. A kind of loss is said once, as it starts;
-/// `record` prints the totals at the end.
+/// What `record` prints of `e` as it comes: the messages the ledger `said` did
+/// not hold yet, which it now holds, with what a heap walk left out. A kind of
+/// loss is said once, as it starts; `record` prints the totals at the end.
 #[cfg(feature = "collect")]
-fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String> {
+fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
     use mv_core::Body;
     use mv_core::ledger::NoteKind;
     let before = said.notes().len();
@@ -1090,15 +1090,20 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String>
         Body::Warning { from, text } => said.warning(e.ts_ns, *from, text.clone()),
         Body::Fault { from, stops, text } => said.fault(e.ts_ns, *from, *stops, text.clone()),
         Body::Collection { method } => said.collection(e.ts_ns, method.clone()),
-        _ => return None,
+        Body::HeapWalk(walk) => {
+            walk.left_out().for_each(|t| said.warning(e.ts_ns, mv_core::Collector::Walker, t.into()));
+        }
+        _ => return Vec::new(),
     }
-    let n = said.notes().get(before)?;
-    Some(match n.kind {
-        NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
-        NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
-        NoteKind::Loss(_) => format!("lost: {}", n.text),
-        NoteKind::Collection => n.text.to_string(),
-    })
+    let said = said.notes().get(before..).unwrap_or_default();
+    said.iter()
+        .map(|n| match n.kind {
+            NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
+            NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
+            NoteKind::Loss(_) => format!("lost: {}", n.text),
+            NoteKind::Collection => n.text.to_string(),
+        })
+        .collect()
 }
 
 /// Keeps `why` mviewer stopped (see [`signals::stopped_by`]) as a warning

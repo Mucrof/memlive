@@ -1138,7 +1138,17 @@ impl App {
                     }
                     let said = self.message_of(&e);
                     self.live.apply_ref(&e);
-                    if let Some(text) = said {
+                    // What the model draws from a heap walk, the parts it
+                    // left out, is said as the warnings that come as
+                    // events are.
+                    let drawn = match &e.body {
+                        Body::HeapWalk(walk) => walk
+                            .left_out()
+                            .map(|t| format!("warning: {}: {t}", mv_core::Collector::Walker.describe()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for text in said.into_iter().chain(drawn) {
                         if let Some(log) = &self.log {
                             log.write(&e, self.target.pid, &self.target.name, &text);
                         }

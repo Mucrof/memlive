@@ -295,8 +295,8 @@ fn run(
         let mut msg = msg;
         // What the caller gets of the events: all of them, a copy each,
         // or only the program's exit and what collection says (losses,
-        // warnings, failures, the collection method), the others recorded
-        // without a copy.
+        // warnings, failures, the collection method; a heap walk that left
+        // parts out, which say why), the others recorded without a copy.
         let mut kept = None;
         if exit_only && let Some(Message::Events(events)) = &mut msg {
             let said = |b: &Body| {
@@ -307,7 +307,7 @@ fn run(
                         | Body::Warning { .. }
                         | Body::Fault { .. }
                         | Body::Collection { .. }
-                )
+                ) || matches!(b, Body::HeapWalk(w) if !w.complete())
             };
             let exit: Vec<Event> = events.iter().filter(|e| said(&e.body)).cloned().collect();
             kept = Some(std::mem::replace(events, exit));
