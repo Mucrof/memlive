@@ -1,16 +1,18 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads] [stay]
+ *   heap-cases [scattered] [threads] [stay] [many=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
  * that their pages are in RAM, then frees every other one and a run of
  * them in the middle: glibc's bins, its per-thread caches and the top of
  * each arena then hold free memory, some of it in whole pages. With
- * "scattered", the main arena's memory is made not contiguous first: after
- * its first allocation a page is mapped where the brk heap would grow, so
- * that glibc has to take mappings of its own instead.
+ * "many=N", N blocks of 16 to 176 bytes instead (split between the three
+ * threads with "threads"), every eighth of them freed: a heap too large to
+ * walk within a short budget. With "scattered", the main arena's memory is made
+ * not contiguous first: after its first allocation a page is mapped where the
+ * brk heap would grow, so that glibc has to take mappings of its own instead.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
  * malloc_usable_size says), then "ready", and waits for lines on its
@@ -49,6 +51,10 @@ static sem_t done;
 /* With "corrupt": the size fields changed, and what they held. */
 static size_t *changed[2];
 static size_t kept[2];
+/* With "many=N": the blocks each thread allocated, and how many. */
+static long many;
+static void **many_blocks[3];
+static long many_count[3];
 
 /* Allocates N blocks, mostly of up to 1000 bytes and every seventh of up
  * to 16 KiB, then frees every other one and the run in the middle. */
@@ -69,8 +75,34 @@ static void churn(void **b) {
     }
 }
 
+/* Allocates n blocks of 16 to 176 bytes as thread k, each holding words
+ * of its own, then frees every eighth. */
+static void fill(int k, long n) {
+    void **b = malloc(n * sizeof *b);
+    unsigned long r = 0x9e3779b97f4a7c15ul * (k + 1);
+    for (long i = 0; b && i < n; i++) {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        b[i] = malloc(16 + r % 11 * 16);
+        if (b[i]) {
+            ((unsigned long *)b[i])[0] = 2 * i + 1;
+            ((unsigned long *)b[i])[1] = r | 1;
+        }
+    }
+    for (long i = 0; b && i < n; i += 8) {
+        free(b[i]);
+        b[i] = NULL;
+    }
+    many_blocks[k] = b;
+    many_count[k] = b ? n : 0;
+}
+
 static void *worker(void *arg) {
-    churn(blocks[(long)arg]);
+    if (many)
+        fill((int)(long)arg, many / 3);
+    else
+        churn(blocks[(long)arg]);
     sem_post(&done);
     for (;;)
         pause();
@@ -112,6 +144,8 @@ int main(int argc, char **argv) {
         scattered |= strcmp(argv[i], "scattered") == 0;
         threads |= strcmp(argv[i], "threads") == 0;
         stay |= strcmp(argv[i], "stay") == 0;
+        if (strncmp(argv[i], "many=", 5) == 0)
+            many = atol(argv[i] + 5);
     }
     /* stdout's buffer, before anything is measured. */
     printf("heap-cases%s%s\n", scattered ? " scattered" : "", threads ? " threads" : "");
@@ -130,7 +164,10 @@ int main(int argc, char **argv) {
         for (long i = 1; i <= 2; i++)
             pthread_create(&t, NULL, worker, (void *)i);
     }
-    churn(blocks[0]);
+    if (many)
+        fill(0, threads ? many - 2 * (many / 3) : many);
+    else
+        churn(blocks[0]);
     if (threads) {
         sem_wait(&done);
         sem_wait(&done);
@@ -141,6 +178,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < N; i++)
             if (blocks[k][i])
                 printf("block %p %zu\n", blocks[k][i], malloc_usable_size(blocks[k][i]));
+    for (int k = 0; k < 3; k++)
+        for (long i = 0; i < many_count[k]; i++)
+            if (many_blocks[k][i])
+                printf("block %p %zu\n", many_blocks[k][i], malloc_usable_size(many_blocks[k][i]));
     puts("ready");
     fflush(stdout);
     char line[64];
@@ -160,7 +201,7 @@ int main(int argc, char **argv) {
             long after = resident();
             printf("trim %ld %ld\n", before, after);
             fflush(stdout);
-        } else if (strcmp(line, "corrupt") == 0) {
+        } else if (strcmp(line, "corrupt") == 0 && !many) {
             /* Block 1 of each is held (every other one was freed). */
             char *main_arena = lead_back(blocks[0][1], 0);
             char *thread_arena = threads ? lead_back(blocks[1][1], 1) : NULL;

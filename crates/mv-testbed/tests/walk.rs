@@ -276,3 +276,109 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
     writeln!(stdin, "trim").expect("asking heap-cases to trim");
     next_line(&lines, "trim");
 }
+
+/// The walk's budget bounds the whole walk, classifying the chunks read
+/// included (an index of every chunk by address, the lists of glibc's bins and
+/// caches). A program holding a million blocks in three arenas is walked whole
+/// within the default budget, then within budgets far shorter than such a walk
+/// takes: each keeps the threads stopped no longer than its budget and a
+/// margin, names every heap it left out, and finds every block of the heaps it
+/// walked. It runs with the other tests here, as root, but needs none: the
+/// program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
+    use mv_core::walk::HeapWalk;
+    use mv_proc::heapwalk::{WALK_BUDGET, check_glibc, walk_process_within};
+    use mv_proc::target::{MapsRead, read_maps};
+
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["threads", "many=1000000"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    // Held open: the program waits on its input.
+    let _stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    let mut blocks = BTreeMap::new();
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(120)).expect("heap-cases stopped talking");
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["block", addr, usable] => {
+                blocks.insert(address(addr), usable.parse::<u64>().expect("a size"));
+            }
+            ["ready"] => break,
+            _ => {}
+        }
+    }
+    let Ok(MapsRead::Live(maps)) = read_maps(pid) else { panic!("heap-cases ended") };
+    let glibc = check_glibc(pid, &maps).expect("the program's C library");
+    let clock = mv_proc::clock::monotonic_ns;
+    // The heaps each walk accounts for, as (main arena, heap).
+    let heaps = |walk: &HeapWalk| -> Vec<(bool, (u64, u64))> {
+        walk.arenas.iter().flat_map(|a| a.heaps.iter().map(move |&h| (a.main, h))).collect()
+    };
+    // Every block of the program in the heaps walked is found, in use.
+    let exact = |walk: &HeapWalk, what: &str| {
+        let found: BTreeMap<u64, (u64, ChunkState)> =
+            walk.chunks.iter().map(|c| (c.block(), (c.usable(), c.state))).collect();
+        let walked = heaps(walk);
+        let mut n = 0;
+        for (&addr, &usable) in blocks.iter().filter(|(a, _)| walked.iter().any(|(_, (s, e))| (s..e).contains(a))) {
+            assert_eq!(found.get(&addr), Some(&(usable, ChunkState::InUse)), "{what}: the block at {addr:#x}");
+            n += 1;
+        }
+        for c in &walk.chunks {
+            assert!(walk.regions.iter().any(|&(s, e)| (s..e).contains(&c.addr)), "{what}: chunk {:#x}", c.addr);
+        }
+        n
+    };
+    let t0 = Instant::now();
+    let (_, whole) = walk_process_within(pid, &glibc, 50, clock, WALK_BUDGET).expect("walking the heap");
+    eprintln!(
+        "{} blocks; whole walk: {:.1} ms, threads stopped {:.1} ms, {} chunks",
+        blocks.len(),
+        t0.elapsed().as_secs_f64() * 1e3,
+        whole.stopped_ns as f64 / 1e6,
+        whole.chunks.len()
+    );
+    assert!(whole.skipped.is_empty(), "parts not walked: {:?}", whole.skipped);
+    assert_eq!(whole.arenas.len(), 3, "the main arena and two thread arenas");
+    assert_eq!(exact(&whole, "whole"), blocks.len());
+    let all = heaps(&whole);
+    let mut cut = 0;
+    for ms in [10, 25, 50, 100, 200] {
+        let budget = Duration::from_millis(ms);
+        let (_, walk) = walk_process_within(pid, &glibc, 50, clock, budget).expect("walking within a budget");
+        let found = exact(&walk, &format!("{ms} ms"));
+        eprintln!(
+            "budget {ms} ms: threads stopped {:.1} ms, {} of {} heaps walked, {found} blocks found; not walked: {:?}",
+            walk.stopped_ns as f64 / 1e6,
+            heaps(&walk).len(),
+            all.len(),
+            walk.skipped
+        );
+        let margin = Duration::from_millis(20) + budget / 5;
+        assert!(
+            walk.stopped_ns <= (budget + margin).as_nanos() as u64,
+            "budget {ms} ms: threads stopped {} ns",
+            walk.stopped_ns
+        );
+        let walked = heaps(&walk);
+        for &(main, (start, _)) in all.iter().filter(|h| !walked.contains(h)) {
+            let name = if main { "main arena".to_string() } else { format!("heap at {start:#x}") };
+            assert!(
+                walk.skipped.iter().any(|m| m.starts_with(&name) && m.contains("budget ran out")),
+                "budget {ms} ms: {name} not walked and not named: {:?}",
+                walk.skipped
+            );
+        }
+        cut += (walked.len() < all.len()) as u32;
+    }
+    assert!(cut > 0, "every budget walked the whole heap: the test reaches no budget's end");
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+}
