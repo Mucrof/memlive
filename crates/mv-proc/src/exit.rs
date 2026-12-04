@@ -6,7 +6,9 @@
 //!
 //! - while the process is a zombie (ended, and its parent has not reaped it
 //!   yet), in the last field of `/proc/PID/stat` (Linux 3.5 on), which a
-//!   parent that reaps at once leaves no time to read;
+//!   parent that reaps at once leaves no time to read, and which the kernel
+//!   shows only to a reader that may trace the process (see
+//!   `zombie_status_in`);
 //! - once its parent has reaped it, through a pidfd (a file descriptor that
 //!   names the process) opened while it ran: from Linux 6.15 on, the kernel
 //!   keeps the status for whoever holds one, and gives it with the
@@ -41,6 +43,11 @@ const TRACED_GRACE: Duration = Duration::from_millis(150);
 /// How long the poller waits for the parent of an ended process to reap
 /// it, when its status is not readable while it is a zombie.
 const REAP_WAIT: Duration = Duration::from_secs(1);
+
+/// Why a zombie's status was not read when the kernel hid it.
+const HIDDEN: &str = "the kernel hid its status from mviewer while it was a zombie, as it does from a reader that \
+                      may not trace the process (another user's, or one that ran a set-user-ID or set-group-ID \
+                      program, changed its ids or made itself undumpable; root may trace it)";
 
 /// What eBPF told of the target's end.
 #[derive(Clone, Copy, Debug, Default)]
@@ -180,32 +187,46 @@ impl ExitWatch {
     }
 
     /// The status as the kernel keeps it for others: the zombie's, or,
-    /// once its parent reaped it, the pidfd's. Waits up to [`REAP_WAIT`]
-    /// for the reaping. Says why it is unknown otherwise.
+    /// once its parent reaped it, the pidfd's, which is waited for too when
+    /// the kernel hides the zombie's from mviewer. Waits up to
+    /// [`REAP_WAIT`] for the reaping. Says why it is unknown otherwise.
     fn kernel_status(&self) -> Result<i32, String> {
         let deadline = Instant::now() + REAP_WAIT;
+        let mut hidden = false;
         loop {
-            if let Some(status) = zombie_status(self.pid) {
-                return Ok(status);
+            match zombie_status(self.pid) {
+                Zombie::Status(status) => return Ok(status),
+                // Its parent may reap it soon, and the pidfd then tell.
+                Zombie::Hidden => hidden = true,
+                Zombie::None => {}
             }
-            let fd = self.pidfd.as_ref().map_err(|why| format!("no pidfd could name it ({why})"))?;
+            // A status the kernel hid comes first in why it is unknown.
+            let why = |rest: String| if hidden { format!("{HIDDEN}; {rest}") } else { rest };
+            let fd = self.pidfd.as_ref().map_err(|e| why(format!("no pidfd could name it ({e})")))?;
             match pidfd_exit_status(fd) {
                 Ok(Some(status)) => return Ok(status),
                 // Not reaped yet.
                 Ok(None) => {}
                 Err(e) => {
-                    return Err(format!(
-                        "its parent reaped it before mviewer could read its status, and this kernel keeps it for \
-                         no one else ({}; Linux 6.15 keeps it for whoever holds a pidfd of it)",
+                    let keeps = format!(
+                        "this kernel keeps it for no one else ({}; Linux 6.15 keeps it for whoever holds a \
+                         pidfd of it)",
                         explain(&e)
-                    ));
+                    );
+                    // The kernel hid it: the parent need not have reaped the
+                    // process yet.
+                    return Err(if hidden {
+                        format!("{HIDDEN}, and {keeps}")
+                    } else {
+                        format!("its parent reaped it before mviewer could read its status, and {keeps}")
+                    });
                 }
             }
             if Instant::now() >= deadline {
-                return Err(format!(
+                return Err(why(format!(
                     "its parent had not reaped it after {} s, and its status could not be read meanwhile",
                     REAP_WAIT.as_secs()
-                ));
+                )));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -274,22 +295,66 @@ fn pidfd_exit_status(fd: &OwnedFd) -> io::Result<Option<i32>> {
     Ok((info.mask & PIDFD_INFO_EXIT != 0).then_some(info.exit_code))
 }
 
-/// The status of `pid` while it is a zombie: `/proc/PID/stat`'s last field
-/// (the 52nd), the leader thread's status, which is the process's.
-fn zombie_status(pid: u32) -> Option<i32> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    zombie_status_in(&String::from_utf8_lossy(&stat))
+/// What a zombie's stat file tells of its status.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Zombie {
+    /// Nothing: the process is no zombie (it runs, or its parent has reaped
+    /// it), or the kernel writes no status (before Linux 3.5).
+    None,
+    /// Its status, as `wait` reports it.
+    Status(i32),
+    /// Hidden from mviewer: the kernel wrote 0 in its place.
+    Hidden,
 }
 
-/// [`zombie_status`] from the text of a stat file.
-fn zombie_status_in(stat: &str) -> Option<i32> {
+/// The status of `pid` while it is a zombie: `/proc/PID/stat`'s last field
+/// (the 52nd), the leader thread's status, which is the process's.
+fn zombie_status(pid: u32) -> Zombie {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else { return Zombie::None };
+    zombie_status_in(&String::from_utf8_lossy(&stat), || may_trace(pid))
+}
+
+/// [`zombie_status`] from the text of a stat file. The kernel writes the
+/// status only for a reader that may trace the process (`ptrace_may_access`
+/// in read mode), and 0 in its place for any other: one without
+/// CAP_SYS_PTRACE (root's) whose user and group ids are not all the
+/// process's, or that reads a process that ran a set-user-ID or
+/// set-group-ID program, changed its ids or made itself undumpable (as
+/// ssh-agent does). A 0 is a status only where the kernel says that this
+/// reader may trace the process: by a 1 in field 35 (`wchan`), which it
+/// writes for a zombie and that reader only (as Linux 5.16 and later do),
+/// else as `may_trace` asks it (None: the zombie is gone).
+fn zombie_status_in(stat: &str, may_trace: impl FnOnce() -> Option<bool>) -> Zombie {
     // The name, second, is in parentheses and may hold anything: the
     // fields that follow start after the last ')'.
-    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    if fields.first() != Some(&"Z") {
-        return None;
+    let Some((_, rest)) = stat.rsplit_once(')') else { return Zombie::None };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // Field `n` of the file, counted from 1.
+    let field = |n: usize| fields.get(n - 3).copied();
+    if field(3) != Some("Z") {
+        return Zombie::None;
     }
-    fields.get(52 - 3)?.parse().ok()
+    match field(52).and_then(|s| s.parse().ok()) {
+        None => Zombie::None,
+        Some(0) if field(35) != Some("1") => match may_trace() {
+            Some(true) => Zombie::Status(0),
+            Some(false) => Zombie::Hidden,
+            None => Zombie::None,
+        },
+        Some(status) => Zombie::Status(status),
+    }
+}
+
+/// Whether the kernel lets this process trace process `pid` in read mode,
+/// as it must to show it a zombie's status: it names the pid namespace of
+/// `/proc/PID/ns/pid` (Linux 3.8 on) to such a reader only, after the same
+/// check, for a zombie too. None when the process is gone.
+fn may_trace(pid: u32) -> Option<bool> {
+    match std::fs::read_link(format!("/proc/{pid}/ns/pid")) {
+        Ok(_) => Some(true),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => Some(false),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -297,16 +362,29 @@ mod tests {
     use super::*;
 
     /// A zombie's stat file, as Linux 7.0 writes it: its status in the
-    /// last field; a running process's says nothing.
+    /// last field; a running process's says nothing. To a reader that may
+    /// not trace the process, the kernel writes 0 for the status and for
+    /// field 35 (`wchan`): a 0 is a status only with a 1 there, or where the
+    /// kernel says otherwise that the reader may trace the process.
     #[test]
     fn a_zombie_s_status_is_its_stat_file_s_last_field() {
-        // Fields 5 to 51, then the status, 52nd and last.
-        let tail = format!("{} 139", ["0"; 47].join(" "));
-        let zombie = format!("4242 (a (b) c) Z 1 {tail}");
-        assert_eq!(zombie_status_in(&zombie), Some(139));
+        // Fields 3 (the state) to 52 (the status, last), all 0 but three.
+        let stat = |state: &'static str, wchan: &'static str, status: &'static str| {
+            let mut fields = ["0"; 50];
+            (fields[3 - 3], fields[35 - 3], fields[52 - 3]) = (state, wchan, status);
+            format!("4242 (a (b) c) {}", fields.join(" "))
+        };
+        // What the kernel says otherwise: the reader may not trace it.
+        let read = |stat: &str| zombie_status_in(stat, || Some(false));
+        assert_eq!(read(&stat("Z", "1", "139")), Zombie::Status(139));
         assert_eq!(ExitInfo::from_wait_status(139).signal, Some(11));
-        assert_eq!(zombie_status_in(&format!("4242 (sleep) S 1 {tail}")), None);
-        assert_eq!(zombie_status_in("4242 (old) Z 1 0 0"), None, "a kernel before 3.5 writes no status");
+        assert_eq!(read(&stat("S", "1", "139")), Zombie::None);
+        assert_eq!(read("4242 (old) Z 1 0 0"), Zombie::None, "a kernel before 3.5 writes no status");
+        assert_eq!(read(&stat("Z", "0", "0")), Zombie::Hidden);
+        assert_eq!(read(&stat("Z", "1", "0")), Zombie::Status(0));
+        assert_eq!(read(&stat("Z", "0", "768")), Zombie::Status(768), "never hidden as itself");
+        assert_eq!(zombie_status_in(&stat("Z", "0", "0"), || Some(true)), Zombie::Status(0), "a kernel before 5.16");
+        assert_eq!(zombie_status_in(&stat("Z", "0", "0"), || None), Zombie::None, "reaped meanwhile");
     }
 
     /// A process of the test's own that a shell starts and reaps: its
@@ -345,6 +423,51 @@ mod tests {
         let version: Vec<u32> = release.split(['.', '-']).take(2).filter_map(|v| v.parse().ok()).collect();
         if version >= vec![6, 15] {
             assert_eq!(info.signal, Some(libc::SIGTERM), "Linux {release} keeps the status: {info:?} {why:?}");
+        }
+    }
+
+    /// Whether this kernel keeps a reaped process's status for the holders
+    /// of a pidfd of it (Linux 6.15 on).
+    fn kernel_keeps_status() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let version: Vec<u32> = release.split(['.', '-']).take(2).filter_map(|v| v.parse().ok()).collect();
+        version >= vec![6, 15]
+    }
+
+    /// The kernel hides a zombie's status from a reader that may not trace
+    /// the process, and writes 0 in its place: here a child of the test's
+    /// that made itself undumpable, as ssh-agent does, and ends with code 3,
+    /// reaped 300 ms later. Its end is never taken for code 0: its status
+    /// comes through the pidfd once it is reaped, or it is unknown, and why
+    /// is said.
+    #[test]
+    fn a_status_the_kernel_hides_is_not_taken_for_code_0() {
+        // SAFETY: the child makes system calls only, as a child of a process
+        // of several threads may, and never returns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                libc::_exit(3);
+            }
+        }
+        let watch = ExitWatch::attached(pid as u32);
+        assert!(watch.wait(Duration::from_secs(10)), "the pidfd says the process ended");
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let mut status = 0;
+            // SAFETY: waits for the test's own child.
+            unsafe { libc::waitpid(pid, &mut status, 0) };
+            status
+        });
+        let (info, why) = watch.info(None);
+        assert_eq!(reaper.join().unwrap(), 3 << 8, "the child's status, as its parent has it");
+        assert_ne!(info.code, Some(0), "a status the kernel hid, taken for code 0: {why:?}");
+        if kernel_keeps_status() {
+            assert_eq!(info.code, Some(3), "{info:?} {why:?}");
+        } else {
+            assert!(info.code == Some(3) || why.is_some(), "{info:?} {why:?}");
         }
     }
 }
