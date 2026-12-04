@@ -255,6 +255,15 @@ pub enum Loss {
     /// follow it, and drops its records, the one that named it first. Last, so
     /// that the kinds before it keep their numbers in recordings of format 24.
     AgentRefused,
+    /// Allocator calls the agent had recorded that mviewer never read, and
+    /// drops not reported yet, when the agent stopped by itself, mviewer's
+    /// heartbeat having stood still for 5 s: its rings went back to the system,
+    /// and allocations are no longer traced.
+    AgentStopped,
+    /// The program's allocator entry points (GOT slots) sealed read-only
+    /// with `mseal`, which the agent loaded into it could not take: calls
+    /// through them are not traced. Counted as they appear.
+    AgentSealed,
 }
 
 impl Loss {
@@ -262,7 +271,12 @@ impl Loss {
     pub fn layer(self) -> Option<Layer> {
         match self {
             Loss::EbpfRing(l) | Loss::EbpfState(l) | Loss::EbpfInFlight(l) => Some(l),
-            Loss::EbpfLive | Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken => Some(Layer::Heap),
+            Loss::EbpfLive
+            | Loss::AgentRing
+            | Loss::AgentDamaged
+            | Loss::AgentBroken
+            | Loss::AgentStopped
+            | Loss::AgentSealed => Some(Layer::Heap),
             Loss::EbpfUnmarked
             | Loss::AgentUnknown
             | Loss::AgentRefused
@@ -280,7 +294,9 @@ impl Loss {
             | Loss::AgentDamaged
             | Loss::AgentBroken
             | Loss::AgentUnknown
-            | Loss::AgentRefused => "records",
+            | Loss::AgentRefused
+            | Loss::AgentStopped => "records",
+            Loss::AgentSealed => "slots",
             Loss::EbpfState(_) | Loss::EbpfInFlight(_) | Loss::EbpfUnmarked => "calls",
             Loss::EbpfLive => "blocks",
             Loss::RepeatedFree | Loss::FirstFreeTwice => "frees",
@@ -342,14 +358,26 @@ impl Loss {
                     .into()
             }
             Loss::ChildNotFollowed => "child processes not followed, for lack of room".into(),
+            Loss::AgentStopped => {
+                "allocator calls the agent recorded and mviewer never read: the agent stopped by itself, mviewer \
+                 having read nothing for 5 s, and allocations are no longer traced"
+                    .into()
+            }
+            Loss::AgentSealed => {
+                "allocator entry points of the program sealed (mseal) against the agent: calls through them are not \
+                 traced"
+                    .into()
+            }
         }
     }
 
     /// Whether its first loss is a message. The kernel's second report of a
     /// thread's first free comes in every session traced with uprobes: it
-    /// is counted and listed with the losses, but tells nothing new.
+    /// is counted and listed with the losses, but tells nothing new. The
+    /// agent's stop and its sealed slots come with a warning of the agent's
+    /// that says more.
     pub fn noted(self) -> bool {
-        self != Loss::FirstFreeTwice
+        !matches!(self, Loss::FirstFreeTwice | Loss::AgentStopped | Loss::AgentSealed)
     }
 }
 
@@ -411,7 +439,13 @@ impl NoteKind {
         match self {
             NoteKind::Warning(c) | NoteKind::Fault(c) => c.describe(),
             NoteKind::Loss(
-                Loss::AgentRing | Loss::AgentDamaged | Loss::AgentBroken | Loss::AgentUnknown | Loss::AgentRefused,
+                Loss::AgentRing
+                | Loss::AgentDamaged
+                | Loss::AgentBroken
+                | Loss::AgentUnknown
+                | Loss::AgentRefused
+                | Loss::AgentStopped
+                | Loss::AgentSealed,
             ) => "the agent",
             NoteKind::Loss(Loss::RepeatedFree | Loss::FirstFreeTwice) => "the translator",
             NoteKind::Loss(Loss::ChildNotFollowed) => "the interface",

@@ -423,8 +423,11 @@ pub mod agent {
     /// an allocation or a free; version 6 the header's `detached` word;
     /// version 7 takes the windows out again, the agent walking stacks with
     /// the call frame information itself ([`FLAG_UNWIND`]); version 8 adds
-    /// the state of a ring two writers wrote ([`RING_BROKEN`]).
-    pub const VERSION: u32 = 8;
+    /// the state of a ring two writers wrote ([`RING_BROKEN`]); version 9
+    /// has the agent stop by itself when mviewer is silent ([`SILENT`]),
+    /// with the header's summary of what was lost then, and counts the
+    /// slots it could not redirect past a seal ([`Header::skipped_slots`]).
+    pub const VERSION: u32 = 9;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MVIEWER_AGENT_FD";
@@ -455,6 +458,18 @@ pub mod agent {
     /// as of every allocation, so that a double free can be shown with the
     /// stacks of both frees.
     pub const FLAG_FREE_STACKS: u32 = 16;
+
+    /// Values of [`Header::detached`] other than 0 (recording): mviewer
+    /// left, and set the word; or the agent stopped by itself, mviewer's
+    /// heartbeat having stood still for [`SILENT_NS`].
+    pub const DETACHED: u32 = 1;
+    pub const SILENT: u32 = 2;
+
+    /// How long mviewer's heartbeat may stand still before the agent stops
+    /// by itself: mviewer is gone (killed, or its terminal closed) or
+    /// stopped. The calls then pass straight on, and the rings' pages go
+    /// back to the system.
+    pub const SILENT_NS: u64 = 5_000_000_000;
 
     /// Values of [`RingHeader::state`].
     pub const RING_FREE: u32 = 0;
@@ -494,6 +509,7 @@ pub mod agent {
         /// a call and, once it is set, passes calls on without recording them.
         /// An agent loaded into a running program has its slots written back
         /// too, but one preloaded into a program that program executed cannot.
+        /// An agent that stopped by itself sets it to [`SILENT`].
         pub detached: AtomicU32,
 
         // Written by the agent.
@@ -517,8 +533,30 @@ pub mod agent {
         // Written by mviewer.
         /// When mviewer last looked at the rings. A thread waits for room
         /// only while this is recent, so that the program does not hang if
-        /// mviewer is gone.
+        /// mviewer is gone; and the agent stops by itself once it has stood
+        /// still for [`SILENT_NS`].
         pub heartbeat_ns: AtomicU64,
+
+        // Written by the agent when it stops by itself, for an mviewer that
+        // comes back, before it sets `detached` to `SILENT`.
+        /// When it stopped, by the program's clock.
+        pub stopped_ns: AtomicU64,
+        /// Records written into the rings and never read, which went with
+        /// their pages.
+        pub unread: AtomicU64,
+        /// The rings' counts of records dropped for want of room
+        /// ([`RingHeader::lost`]), summed over the rings in use then: the
+        /// counters went with the pages too.
+        pub ring_lost: AtomicU64,
+
+        // Written by an agent loaded into a running program.
+        /// Global-offset-table slots and symbols the agent could not point
+        /// at itself, their pages read-only and sealed (`mseal`) against
+        /// `mprotect`: calls through them are not traced. How many there
+        /// are now, set after each pass over the loaded objects (falling
+        /// when the program closes a library that held some); mviewer
+        /// reports a rise as a loss.
+        pub skipped_slots: AtomicU32,
     }
 
     /// The control block of a ring, followed by its data. Fields written by

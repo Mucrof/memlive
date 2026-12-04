@@ -70,16 +70,25 @@ fn able() -> bool {
 }
 
 /// A program with piped input and output, its output read line by line.
+/// Both standard output and standard error go to the channel, so a marker
+/// the injector prints to standard error (`MV_INJECT_PAUSE`) is seen.
 fn spawn(mut cmd: Command) -> (Reap, std::process::ChildStdin, Receiver<String>) {
-    let mut child = Reap(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting the program"));
+    let mut child = Reap(
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("starting the program"),
+    );
     let stdin = child.0.stdin.take().unwrap();
     let (line_tx, lines) = mpsc::channel::<String>();
-    let stdout = child.0.stdout.take().unwrap();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = line_tx.send(line);
-        }
-    });
+    for stream in [
+        Box::new(child.0.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+        Box::new(child.0.stderr.take().unwrap()),
+    ] {
+        let tx = line_tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
     (child, stdin, lines)
 }
 
@@ -170,13 +179,13 @@ fn check(name: &str, program: &str) {
     // A malloc linked into the executable (tcmalloc's here) is refused:
     // uprobes trace such a program (`allocators.rs`).
     if mv_trace::agent::defines_malloc(pid) {
-        let refused = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
+        let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
         assert_eq!(refused.as_deref(), Some(mv_trace::agent::OWN_MALLOC), "{name}");
         eprintln!("{name}: refused, {}", mv_trace::agent::OWN_MALLOC);
         return;
     }
     let started = Instant::now();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     eprintln!("{name}: the agent was loaded in {:?}", started.elapsed());
     assert_eq!(agent_files(pid), 2, "{name}: the program keeps the agent's two memory files while attached");
     let (tx, rx) = mv_core::pipeline();
@@ -278,7 +287,7 @@ fn a_program_executed_after_loading_is_traced_from_its_start() {
     let (mut child, mut stdin, lines) = spawn(cmd);
     assert_eq!(next_line(&lines), "waiting");
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut p = Pipeline::new();
@@ -336,7 +345,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
     let pid = child.0.id();
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
     assert!(!maps.contains("UTF-16.so"), "the module is loaded already");
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -410,7 +419,7 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     let (_child, mut stdin, lines) = spawn(Command::new(&exe));
     assert_eq!(next_line(&lines), "waiting");
     let pid = _child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     writeln!(stdin).unwrap();
@@ -427,4 +436,482 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     let said = said.expect("nothing said about the program executed without the agent");
     assert!(said.contains("without the agent"), "{said}");
     drop(reader);
+}
+
+// ----- an mviewer killed ------------------------------------------
+
+/// Allocates and frees a block in two threads, for ever; every quarter of a
+/// second, prints how long a malloc and free pair took in a thread.
+const CHURN: &str = r#"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#define THREADS 2
+static struct { _Atomic unsigned long n; char pad[56]; } pairs[THREADS];
+static void *churn(void *arg) {
+    long i = (long)arg;
+    for (;;) {
+        void *p = malloc(64);
+        __asm__ volatile("" : : "r"(p) : "memory");
+        free(p);
+        atomic_fetch_add_explicit(&pairs[i].n, 1, memory_order_relaxed);
+    }
+    return 0;
+}
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+int main(void) {
+    pthread_t t[THREADS];
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, churn, (void *)i);
+    unsigned long last = 0;
+    double then = now();
+    for (;;) {
+        struct timespec quarter = {0, 250000000};
+        nanosleep(&quarter, 0);
+        unsigned long n = 0;
+        for (int i = 0; i < THREADS; i++) n += atomic_load_explicit(&pairs[i].n, memory_order_relaxed);
+        double t = now();
+        printf("ns %.1f\n", (t - then) * 1e9 * THREADS / (double)(n - last + 1));
+        fflush(stdout);
+        last = n;
+        then = t;
+    }
+}
+"#;
+
+/// Set in the environment of the stand-in for mviewer (see
+/// [`stand_in_for_mviewer`]): what it does.
+const STAND_IN: &str = "MV_INJECT_STAND_IN";
+
+/// Stands in for mviewer in [`a_killed_mviewer_leaves_the_program_unharmed`],
+/// in a process of its own, which that test kills. With "inject PID" in
+/// [`STAND_IN`] it loads the agent into the program, with "run PATH" it
+/// starts the program with the agent preloaded, which its output shares;
+/// then it reads the rings, the events going nowhere. With "+detach" after
+/// the mode, it detaches after a second, as mviewer does when it quits. It
+/// says "ready PID" once it reads, and "detached" after detaching, then
+/// waits to be killed. Does nothing otherwise.
+#[test]
+fn stand_in_for_mviewer() {
+    let Ok(what) = std::env::var(STAND_IN) else { return };
+    let (mode, arg) = what.split_once(' ').expect("MODE ARGUMENT");
+    let (mode, detach) = match mode.strip_suffix("+detach") {
+        Some(mode) => (mode, true),
+        None => (mode, false),
+    };
+    let (tx, rx) = mv_core::pipeline();
+    let clock = mv_proc::clock::monotonic_ns;
+    let (reader, pid) = if mode == "inject" {
+        let pid = arg.parse().expect("a pid");
+        let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent");
+        (agent.start(pid, tx, clock, None).expect("starting the agent reader"), pid)
+    } else {
+        let agent = Agent::create(&AgentConfig::default()).expect("making the agent");
+        let mut cmd = Command::new(arg);
+        for (k, v) in agent.env() {
+            cmd.env(k, v);
+        }
+        let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+        let pid = held.pid();
+        agent.set_target(pid);
+        let reader = agent.start(pid, tx, clock, None).expect("starting the agent reader");
+        // Not waited for: it outlives this process.
+        drop(held.release().expect("starting the program"));
+        (reader, pid)
+    };
+    std::thread::spawn(move || for _ in rx {});
+    println!("ready {pid}");
+    if detach {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(reader);
+        println!("detached");
+    } else {
+        std::mem::forget(reader);
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Kills process `pid` when dropped: a program the stand-in started, which
+/// outlives it.
+struct KillPid(u32);
+
+impl Drop for KillPid {
+    fn drop(&mut self) {
+        // SAFETY: a plain system call.
+        unsafe { libc::kill(self.0 as i32, libc::SIGKILL) };
+    }
+}
+
+/// The stand-in for mviewer doing `what` (see [`stand_in_for_mviewer`]),
+/// its output (and that of a program it starts) read line by line.
+fn stand_in(what: &str) -> (Reap, Receiver<String>) {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"]).env(STAND_IN, what);
+    let (child, _stdin, lines) = spawn(cmd);
+    (child, lines)
+}
+
+/// The number after `word` in `line`, if any: libtest writes its own words
+/// before the first line a test prints.
+fn after<T: std::str::FromStr>(line: &str, word: &str) -> Option<T> {
+    let mut words = line.split_whitespace();
+    words.by_ref().find(|w| *w == word)?;
+    words.next()?.parse().ok()
+}
+
+/// Waits for the line with `word` and returns the number after it (0 when
+/// there is none), passing over the program's lines.
+fn wait_for(lines: &Receiver<String>, word: &str) -> u64 {
+    loop {
+        let line = next_line(lines);
+        if line.split_whitespace().any(|w| w == word) {
+            return after(&line, word).unwrap_or(0);
+        }
+    }
+}
+
+/// The median of the program's next `n` reports of the time a malloc and
+/// free pair takes, in ns, after those that arrived so far.
+fn pair_ns(lines: &Receiver<String>, n: usize) -> f64 {
+    while lines.try_recv().is_ok() {}
+    let mut times = Vec::new();
+    while times.len() < n {
+        if let Some(t) = after::<f64>(&next_line(lines), "ns") {
+            times.push(t);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    times[n / 2]
+}
+
+/// What the agent's rings hold in process `pid`: the resident size of their
+/// mappings there, in kB (smaps), and the bytes their memory files hold
+/// (the files' blocks, through `map_files`, as root).
+fn rings_held(pid: u32) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps")).expect("reading smaps");
+    let (mut rss, mut files) = (0, std::collections::HashMap::new());
+    let mut lines = smaps.lines();
+    while let Some(l) = lines.next() {
+        if !l.contains("mviewer-agent-rings") {
+            continue;
+        }
+        let range = l.split_whitespace().next().unwrap();
+        let kb = lines.by_ref().find_map(|l| l.strip_prefix("Rss:")).unwrap();
+        rss += kb.trim().trim_end_matches("kB").trim().parse::<u64>().unwrap();
+        let m = std::fs::metadata(format!("/proc/{pid}/map_files/{range}")).expect("the mapped file");
+        files.insert(m.ino(), m.blocks() * 512);
+    }
+    (rss, files.values().sum())
+}
+
+/// Whether process `pid` runs (neither gone nor a zombie).
+fn runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
+}
+
+/// After mviewer is killed (`kill -9`), the agent left in the program stops
+/// by itself once mviewer's heartbeat has stood still for a few seconds:
+/// within 15 s the program runs as fast as after a clean detach, the rings
+/// hold no resident pages, and the program still runs. The agent loaded
+/// into a running program first, then the agent preloaded into a program
+/// mviewer started.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_killed_mviewer_leaves_the_program_unharmed() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("churn", CHURN) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let page = 4096;
+    // Loaded into the program: first detached cleanly, then killed.
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let untraced = pair_ns(&lines, 8);
+    let (helper, said) = stand_in(&format!("inject+detach {pid}"));
+    wait_for(&said, "detached");
+    std::thread::sleep(Duration::from_millis(500));
+    let clean = pair_ns(&lines, 8);
+    let after_clean = rings_held(pid);
+    drop(helper);
+    let (mut helper, said) = stand_in(&format!("inject {pid}"));
+    wait_for(&said, "ready");
+    let recording = pair_ns(&lines, 4);
+    let killed = kill_and_wait(&mut helper, pid, page);
+    let inert = pair_ns(&lines, 8);
+    eprintln!(
+        "loaded: {untraced:.1} ns a pair untraced, {recording:.1} recording, {clean:.1} after a clean detach \
+         (rings {after_clean:?}), {inert:.1} after mviewer was killed, inert {killed:.1} s after"
+    );
+    assert_eq!(after_clean.0, 0, "rings resident in the program after a clean detach");
+    assert!(runs(pid), "the program ended");
+    assert!(inert <= (clean * 1.5).max(clean + 10.0), "{inert:.1} ns a pair against {clean:.1} after a clean detach");
+
+    // Preloaded into a program mviewer started.
+    let (clean_helper, said) = stand_in(&format!("run+detach {}", exe.display()));
+    let first = KillPid(wait_for(&said, "ready") as u32);
+    wait_for(&said, "detached");
+    std::thread::sleep(Duration::from_millis(500));
+    let clean = pair_ns(&said, 8);
+    drop((first, clean_helper));
+    let (mut helper, said) = stand_in(&format!("run {}", exe.display()));
+    let pid = wait_for(&said, "ready") as u32;
+    let _program = KillPid(pid);
+    let recording = pair_ns(&said, 4);
+    let killed = kill_and_wait(&mut helper, pid, page);
+    let inert = pair_ns(&said, 8);
+    eprintln!(
+        "preloaded: {recording:.1} ns a pair recording, {clean:.1} after a clean detach, {inert:.1} after mviewer \
+         was killed, inert {killed:.1} s after"
+    );
+    assert!(runs(pid), "the program ended");
+    assert!(inert <= (clean * 1.5).max(clean + 10.0), "{inert:.1} ns a pair against {clean:.1} after a clean detach");
+}
+
+/// Kills the stand-in (`kill -9`), then waits until the rings in process
+/// `pid` hold no resident page (and their files only the header's page,
+/// each), for at most 15 s; returns how long that took, in seconds.
+fn kill_and_wait(helper: &mut Reap, pid: u32, page: u64) -> f64 {
+    helper.0.kill().unwrap();
+    helper.0.wait().unwrap();
+    let killed = Instant::now();
+    loop {
+        let (rss, bytes) = rings_held(pid);
+        let files = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("mviewer-agent-rings"))
+            .count() as u64;
+        if rss == 0 && bytes <= files * page {
+            return killed.elapsed().as_secs_f64();
+        }
+        assert!(
+            killed.elapsed() < Duration::from_secs(15),
+            "15 s after mviewer was killed, the rings hold {rss} kB in the program and {bytes} bytes in all"
+        );
+        assert!(runs(pid), "the program ended");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Builds the C program `source` with `flags` besides `-O2` (full RELRO,
+/// say): the executable's path, or `None` if gcc could not build it.
+fn build_with(name: &str, source: &str, flags: &[&str]) -> Option<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (src, exe) = (dir.join(format!("{name}.c")), dir.join(name));
+    std::fs::write(&src, source).ok()?;
+    Command::new("gcc").args(["-O2", "-o"]).arg(&exe).arg(&src).args(flags).status().ok()?.success().then_some(exe)
+}
+
+/// Installs a seccomp filter that kills the process if it ever calls
+/// `memfd_create` (as systemd's `SystemCallFilter=` kills by default),
+/// then loops allocating. Says "ready" once the filter is on.
+const SECCOMP_KILL_MEMFD: &str = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#if defined(__x86_64__)
+#define ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define ARCH AUDIT_ARCH_AARCH64
+#else
+#define ARCH 0
+#endif
+int main(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = sizeof f / sizeof f[0], .filter = f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { perror("no_new_privs"); return 1; }
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) { perror("seccomp"); return 1; }
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) { void *p = malloc(64); if (p) free(p); usleep(1000); }
+}
+"#;
+
+/// A program under a seccomp filter that kills on `memfd_create` is left
+/// alone: the agent refuses it (the injected `memfd_create` would be the
+/// program's death) rather than inject, and the program runs on. The user
+/// can still force the agent with `--alloc-via agent`, which this does not.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_seccomp_filtered_program_is_left_alone() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("seccomp", SECCOMP_KILL_MEMFD) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    // The default path refuses, naming seccomp, and does not touch the
+    // program (no injected call, so the kill-on-memfd never fires).
+    let refused = Agent::inject(pid, &AgentConfig::default(), false).err().map(|e| format!("{e:#}"));
+    assert!(
+        refused.as_deref().is_some_and(|e| e.contains("seccomp")),
+        "the agent did not refuse a seccomp-filtered program: {refused:?}"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(runs(pid), "the program was killed rather than left alone");
+}
+
+/// Seals (`mseal`) every read-only mapping of its own executable, the one
+/// holding the global offset table under full RELRO among them, so that
+/// `mprotect` can no longer make it writable; then loops allocating, through
+/// a volatile, since `-O2` drops a `malloc` whose block is only freed, and
+/// with it the program's own `malloc` and `free` slots. Says "ready" once
+/// sealed.
+const SEAL_RELRO: &str = r#"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifndef SYS_mseal
+#define SYS_mseal 462
+#endif
+static void *volatile kept;
+int main(void) {
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return 1;
+    self[n] = 0;
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return 1;
+    char line[4096];
+    int sealed = 0;
+    while (fgets(line, sizeof line, m)) {
+        unsigned long lo, hi;
+        char perms[8], path[4096];
+        path[0] = 0;
+        if (sscanf(line, "%lx-%lx %7s %*x %*x:%*x %*u %4095[^\n]", &lo, &hi, perms, path) < 4) continue;
+        char *p = path;
+        while (*p == ' ') p++;
+        if (strcmp(perms, "r--p") == 0 && strcmp(p, self) == 0) {
+            if (syscall(SYS_mseal, lo, hi - lo, 0) == 0) sealed++;
+        }
+    }
+    fclose(m);
+    printf("ready %d\n", sealed);
+    fflush(stdout);
+    for (;;) { kept = malloc(64); free(kept); usleep(1000); }
+}
+"#;
+
+/// A program whose RELRO (its read-only global offset table) is sealed
+/// against `mprotect` is not crashed by an injection: the agent, finding it
+/// cannot make those slots writable, leaves them alone and counts them,
+/// rather than write through a read-only page and fault. It loads through
+/// the C library's own slots, and the reader reports the sealed ones as
+/// lost, with a warning; the program runs on.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_program_with_sealed_relro_survives_an_injection() {
+    if !able() {
+        return;
+    }
+    // Frame pointers kept, so that the safe-point walk can follow the main
+    // thread's stack: it refuses a chain it cannot follow, which `-O2`
+    // alone makes of this `main`, and the agent would never load.
+    let Some(exe) = build_with("seal", SEAL_RELRO, &["-fno-omit-frame-pointer", "-Wl,-z,relro,-z,now"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let sealed = wait_for(&lines, "ready");
+    if sealed == 0 {
+        eprintln!("skipped: the program could not seal its RELRO (mseal may be unsupported)");
+        return;
+    }
+    // The C library's own slots are writable: the agent loads through them,
+    // without faulting on the program's sealed ones, which are reported as
+    // lost, and a warning names them.
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent past the sealed slots");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let (mut lost, mut warned) = (0u64, None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (lost == 0 || warned.is_none()) && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            for e in &batch {
+                match &e.body {
+                    Body::Lost { loss: mv_core::Loss::AgentSealed, count } => lost += count,
+                    Body::Warning { text, .. } if text.contains("sealed") => warned = Some(text.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    eprintln!("sealed RELRO: {sealed} mappings sealed, {lost} reported lost; {warned:?}");
+    assert!(lost > 0, "the sealed slots were not reported as lost");
+    assert!(warned.is_some(), "no warning named the sealed slots");
+    // No longer read: the reader's last sends fail at once.
+    drop(rx);
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(runs(pid), "the program was crashed by the injection into sealed memory");
+}
+
+/// mviewer killed (`kill -9`) while an injected call is in flight leaves the
+/// program alive: the hijacked thread is parked in the trampoline, where it
+/// stays for ever rather than fault at address 0. A stand-in injects with
+/// `MV_INJECT_PAUSE` set, so it hangs with a call parked; this test kills it at
+/// that moment.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn mviewer_killed_mid_injection_leaves_the_program() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("churn", CHURN) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    // The program is up and allocating before the injection.
+    let _ = pair_ns(&lines, 2);
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"])
+        .env(STAND_IN, format!("inject {pid}"))
+        .env("MV_INJECT_PAUSE", "1");
+    let (mut helper, _stdin, said) = spawn(cmd);
+    // Wait until a call is parked (the injector prints it), then kill
+    // mviewer at that instant.
+    wait_for(&said, "parked");
+    helper.0.kill().unwrap();
+    helper.0.wait().unwrap();
+    // The program lives on and keeps allocating (one thread may be parked).
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(runs(pid), "the program died when mviewer was killed mid-injection");
+    assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
 }

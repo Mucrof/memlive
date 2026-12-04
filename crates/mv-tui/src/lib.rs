@@ -19,8 +19,10 @@ pub mod sessions;
 pub mod timeview;
 pub mod ui;
 
+use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,10 @@ pub use sessions::{Follow, Processes};
 const INPUT_POLL: Duration = Duration::from_millis(33);
 /// Longest time spent applying events between two frames.
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
+/// Set, from a signal's handler, to have the interface leave as if the user
+/// had quit: mviewer then stops what it collects as when the user quits.
+pub static LEAVE: AtomicBool = AtomicBool::new(false);
+
 /// Redraw at least this often, so that transient messages expire on time.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
 /// Shortest time between two frames drawn for new data alone (input
@@ -81,7 +87,11 @@ impl Drop for Stopping {
             let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
         }
         graphics::forget();
-        ratatui::restore();
+        // ratatui::restore prints its error with eprintln!, which panics when
+        // the terminal has hung up.
+        if let Err(e) = ratatui::try_restore() {
+            let _ = writeln!(std::io::stderr(), "could not restore the terminal: {e}");
+        }
         if let Some(hook) = self.hook.take() {
             give_back_hook(hook);
         }
@@ -171,6 +181,9 @@ fn event_loop(
     let mut last_draw = Instant::now();
     let mut dirty = true;
     let mut last_tick = Instant::now();
+    // The terminal mviewer reads input from, which crossterm reads too: the
+    // wait below is our own on it, so a hangup is seen rather than read.
+    let input = InputFd::new();
     loop {
         // Apply what arrived since the last frame, but no longer than a
         // frame's time: under a flood of events the picture still updates
@@ -188,34 +201,108 @@ fn event_loop(
         let shown = (procs.active, procs.shown().view().generation());
         let since = last_draw.elapsed();
         if dirty || (drawn != Some(shown) && since >= FRAME) || since >= IDLE_REDRAW {
-            terminal.draw(|f| procs.draw(f))?;
+            if let Err(e) = terminal.draw(|f| procs.draw(f)) {
+                // A terminal that hung up takes nothing, and its SIGHUP
+                // asked to leave (see LEAVE).
+                if LEAVE.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
             drawn = Some((procs.active, procs.shown().view().generation()));
             last_draw = Instant::now();
             dirty = false;
         }
         // While events flow, input is only looked at, not waited for: the
         // stages before wait on this one (the channels are bounded), and a
-        // wait here would hold up the program being watched.
-        if event::poll(if flowing { Duration::ZERO } else { INPUT_POLL })? {
-            // Handle every queued input event before the next frame, so that
-            // held-down keys do not lag behind.
-            loop {
-                match event::read()? {
-                    TermEvent::Key(key) => {
-                        procs.handle_key(key);
-                        dirty = true;
+        // wait here would hold up the program being watched. The wait is our
+        // own, on standard input (the terminal, which crossterm also reads
+        // there): a terminal whose other end has closed reads end-of-file at
+        // once and for ever, and crossterm's reader would spin on that, never
+        // giving the loop back to leave. A direct poll instead returns the
+        // hangup, so mviewer leaves as its SIGHUP (which also sets LEAVE) asks.
+        match wait_for_input(&input, if flowing { Duration::ZERO } else { INPUT_POLL }) {
+            Input::HungUp => return Ok(()),
+            Input::Idle => {}
+            Input::Ready => {
+                // Handle every queued input event before the next frame, so
+                // that held-down keys do not lag behind.
+                loop {
+                    match event::read()? {
+                        TermEvent::Key(key) => {
+                            procs.handle_key(key);
+                            dirty = true;
+                        }
+                        // A pointer that only moves changes nothing.
+                        TermEvent::Mouse(m) if m.kind != MouseEventKind::Moved => dirty |= procs.handle_mouse(m),
+                        _ => dirty = true,
                     }
-                    // A pointer that only moves changes nothing.
-                    TermEvent::Mouse(m) if m.kind != MouseEventKind::Moved => dirty |= procs.handle_mouse(m),
-                    _ => dirty = true,
-                }
-                if procs.quit() || !event::poll(Duration::ZERO)? {
-                    break;
+                    // The poll for more is crossterm's, which reads nothing
+                    // when events are already parsed; a terminal gone hungry
+                    // meanwhile is caught first, so it never spins.
+                    if procs.quit()
+                        || LEAVE.load(Ordering::Relaxed)
+                        || wait_for_input(&input, Duration::ZERO) == Input::HungUp
+                        || !event::poll(Duration::ZERO)?
+                    {
+                        break;
+                    }
                 }
             }
         }
-        if procs.quit() {
+        if procs.quit() || LEAVE.load(Ordering::Relaxed) {
             return Ok(());
         }
+    }
+}
+
+/// What a wait for input found.
+#[derive(PartialEq, Eq)]
+enum Input {
+    /// Input is ready to read.
+    Ready,
+    /// The wait ended with none (the timeout, or nothing while flowing).
+    Idle,
+    /// The terminal's other end has closed: its reads return end-of-file at
+    /// once and for ever, which crossterm's reader would spin on.
+    HungUp,
+}
+
+/// The descriptor mviewer waits for input on, the one crossterm reads:
+/// standard input when it is a terminal, otherwise `/dev/tty` (as
+/// crossterm's `tty_fd` chooses). Kept open for the interface's life.
+struct InputFd(Option<std::os::fd::OwnedFd>);
+
+impl InputFd {
+    fn new() -> Self {
+        // SAFETY: isatty on a descriptor number.
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+            InputFd(None)
+        } else {
+            InputFd(std::fs::OpenOptions::new().read(true).open("/dev/tty").ok().map(Into::into))
+        }
+    }
+
+    fn raw(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.0.as_ref().map_or(libc::STDIN_FILENO, |f| f.as_raw_fd())
+    }
+}
+
+/// Waits up to `timeout` for input on `input`. The poll is our own so that
+/// a hangup is returned rather than read (crossterm's reader would spin on
+/// the end-of-file a dead terminal gives): a hangup is reported whatever
+/// the events asked for.
+fn wait_for_input(input: &InputFd, timeout: Duration) -> Input {
+    let mut p = libc::pollfd { fd: input.raw(), events: libc::POLLIN, revents: 0 };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: polls one descriptor; `p` is a valid buffer.
+    let n = unsafe { libc::poll(&mut p, 1, ms) };
+    if n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        Input::HungUp
+    } else if n == 1 && p.revents & libc::POLLIN != 0 {
+        Input::Ready
+    } else {
+        Input::Idle
     }
 }
