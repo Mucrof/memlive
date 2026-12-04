@@ -101,16 +101,63 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 
 // ----- serve ---------------------------------------------------------------
 
-/// A viewer connected to serve.
+/// A viewer connected to serve. What is sent to it waits in its outbox,
+/// which a thread of its own writes to its connection: a viewer that reads
+/// slowly, or not at all, holds up no lock, no other viewer's greeting and
+/// not serve's end (a review found that a viewer that read nothing stopped
+/// every viewer's stream, kept new viewers from their greeting and serve
+/// from ending when told to). The streams wait for room in its outbox, as
+/// the collectors wait for room in a full ring, so that a viewer that
+/// reads loses nothing; one that has read nothing for [`STALL`] while they
+/// waited is let go, with a message.
 #[cfg(feature = "collect")]
 struct Viewer {
-    writer: Mutex<UnixStream>,
-    /// Its connection closed: nothing more is sent to it.
+    /// The process that connected, for serve's messages.
+    peer: u32,
+    /// Its connection, shut down when the viewer goes, which ends its
+    /// writer and its reader: each has a copy of its own.
+    socket: UnixStream,
+    out: Mutex<Outbox>,
+    /// Signalled when the outbox gains or loses a frame, and when the
+    /// viewer goes.
+    moved: std::sync::Condvar,
+    /// Its connection closed, or serve let it go: nothing more is sent to
+    /// it.
     gone: AtomicBool,
     /// Where its pointer scans wait for the one thread that makes them,
     /// one after the other (started at its first scan).
     scans: Mutex<Option<mpsc::SyncSender<Scan>>>,
 }
+
+/// The frames waiting to be written to a viewer, encoded.
+#[cfg(feature = "collect")]
+#[derive(Default)]
+struct Outbox {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    /// Their bytes, with those of the frame being written.
+    bytes: usize,
+    /// The bytes written so far: what tells a viewer that reads slowly from
+    /// one that has stopped.
+    written: u64,
+}
+
+/// An outbox that holds more than this makes the streams wait for room in
+/// it, and the viewer's requests wait to be answered.
+#[cfg(feature = "collect")]
+const ROOM: usize = 8 << 20;
+
+/// How long a viewer may read nothing while serve waits for room in its
+/// outbox, before serve lets it go. A viewer reads all the time, in a
+/// thread of its own; one stopped (Ctrl-Z), hung, or that never reads
+/// would otherwise hold up its processes, which wait for room in their
+/// rings meanwhile, and every viewer of them.
+#[cfg(feature = "collect")]
+const STALL: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(30) };
+
+/// The most viewers serve serves at once: each has threads of its own and
+/// an outbox, and may make serve stop the program for its scans.
+#[cfg(feature = "collect")]
+const MAX_VIEWERS: usize = 8;
 
 /// A scan a viewer asked for: what makes its reply, and what makes the
 /// reply that says why it was not made.
@@ -127,15 +174,112 @@ const SCANS_WAITING: usize = 4;
 
 #[cfg(feature = "collect")]
 impl Viewer {
+    /// A viewer on `stream`, connected by process `peer`, whose writer
+    /// starts now.
+    fn start(stream: &UnixStream, peer: u32) -> std::io::Result<Arc<Viewer>> {
+        let viewer = Arc::new(Viewer {
+            peer,
+            socket: stream.try_clone()?,
+            out: Mutex::default(),
+            moved: std::sync::Condvar::new(),
+            gone: AtomicBool::new(false),
+            scans: Mutex::new(None),
+        });
+        let (writer, mut socket) = (viewer.clone(), stream.try_clone()?);
+        std::thread::Builder::new().name("mv-serve-write".into()).spawn(move || writer.write(&mut socket))?;
+        Ok(viewer)
+    }
+
+    /// Writes the outbox to the connection, frame after frame, until the
+    /// viewer goes. A frame goes in pieces, each counted once written, so
+    /// that a viewer that reads a large one slowly is seen to read.
+    fn write(&self, socket: &mut UnixStream) {
+        use std::io::Write;
+        loop {
+            let frame = {
+                let mut out = lock(&self.out);
+                loop {
+                    if self.gone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(frame) = out.frames.pop_front() {
+                        break frame;
+                    }
+                    out = self.moved.wait(out).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            for piece in frame.chunks(64 << 10) {
+                if socket.write_all(piece).is_err() {
+                    self.leave(None);
+                    return;
+                }
+                lock(&self.out).written += piece.len() as u64;
+            }
+            let mut out = lock(&self.out);
+            out.bytes = out.bytes.saturating_sub(frame.len());
+            self.moved.notify_all();
+        }
+    }
+
+    /// Puts `frame` into the outbox, without waiting; false once the
+    /// viewer has gone.
     fn send(&self, frame: &ToViewer) -> bool {
         if self.gone.load(Ordering::Relaxed) {
             return false;
         }
-        let sent = wire::write_frame(&mut *lock(&self.writer), frame).is_ok();
-        if !sent {
-            self.gone.store(true, Ordering::Relaxed);
+        let bytes = match wire::encode_frame(frame) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.leave(Some(&format!("a frame could not be sent to it ({e})")));
+                return false;
+            }
+        };
+        let mut out = lock(&self.out);
+        if self.gone.load(Ordering::Relaxed) {
+            return false;
         }
-        sent
+        out.bytes += bytes.len();
+        out.frames.push_back(bytes);
+        self.moved.notify_all();
+        true
+    }
+
+    /// Waits until the outbox has room (see [`ROOM`]), or the viewer has
+    /// gone. A viewer that reads nothing for [`STALL`] meanwhile is let go.
+    fn wait_for_room(&self) {
+        let mut out = lock(&self.out);
+        let (mut written, mut since) = (out.written, std::time::Instant::now());
+        while out.bytes > ROOM && !self.gone.load(Ordering::Relaxed) {
+            out = match self.moved.wait_timeout(out, Duration::from_millis(100)) {
+                Ok((out, _)) => out,
+                Err(e) => e.into_inner().0,
+            };
+            if out.written != written {
+                (written, since) = (out.written, std::time::Instant::now());
+            } else if since.elapsed() >= STALL {
+                drop(out);
+                self.leave(Some(&format!("it read nothing for {} s", STALL.as_secs())));
+                return;
+            }
+        }
+    }
+
+    /// Lets the viewer go: its connection is shut down, which ends its
+    /// writer and its reader, and what waited for it is dropped. With
+    /// `why`, serve says so.
+    fn leave(&self, why: Option<&str>) {
+        if self.gone.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        let mut out = lock(&self.out);
+        out.frames.clear();
+        out.bytes = 0;
+        self.moved.notify_all();
+        drop(out);
+        if let Some(why) = why {
+            eprintln!("serve let the viewer of pid {} go: {why}", self.peer);
+        }
     }
 
     /// Makes `scan` in this viewer's scan thread, after the scans asked
@@ -575,6 +719,10 @@ fn mark_from_viewer(e: mv_core::Event) -> Result<mv_core::Event, String> {
 fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Message>) {
     let copies = |child: u32| server.family.as_ref().is_some_and(|f| f.copies(child));
     for message in collected {
+        // Room with every viewer first, outside the stream lock, which a
+        // viewer that joins takes (see `Viewer::wait_for_room`).
+        let viewers = lock(&p.stream).viewers.clone();
+        viewers.iter().for_each(|v| v.wait_for_room());
         let mut exit = None;
         let mut notes = Vec::new();
         let mut s = lock(&p.stream);
@@ -657,13 +805,18 @@ impl Server {
         lock(&self.processes).iter().find(|p| p.pid == pid).cloned()
     }
 
-    /// Greets a viewer that connected and adds it to every stream.
-    fn welcome(self: &Arc<Server>, stream: UnixStream) -> Result<()> {
-        let viewer = Arc::new(Viewer {
-            writer: Mutex::new(stream.try_clone()?),
-            gone: AtomicBool::new(false),
-            scans: Mutex::new(None),
-        });
+    /// Greets a viewer that process `peer` connected, and adds it to every
+    /// stream; nothing it is sent is written here (see [`Viewer`]). One
+    /// past [`MAX_VIEWERS`] is told why it is refused, if it reads.
+    fn welcome(self: &Arc<Server>, stream: UnixStream, peer: u32) -> Result<()> {
+        if self.connected() >= MAX_VIEWERS {
+            let text = format!("serve has {MAX_VIEWERS} viewers already, the most it serves at once");
+            if stream.set_nonblocking(true).is_ok() {
+                let _ = wire::write_frame(&mut &stream, &ToViewer::Warning { pid: 0, text: text.clone() });
+            }
+            bail!("refused the viewer of pid {peer}: {text}");
+        }
+        let viewer = Viewer::start(&stream, peer)?;
         let processes = lock(&self.processes).clone();
         let hello = Hello {
             version: wire::VERSION,
@@ -678,13 +831,15 @@ impl Server {
             p.join(&viewer);
         }
         lock(&self.viewers).push(viewer.clone());
-        let server = self.clone();
-        std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
-            let mut reader = stream;
+        let (server, requester) = (self.clone(), viewer.clone());
+        let started = std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
+            let (viewer, mut reader) = (requester, stream);
             while let Ok(request) = wire::read_frame::<ToServer>(&mut reader) {
+                // A viewer that reads none of its answers gets no more.
+                viewer.wait_for_room();
                 server.handle(&viewer, request);
             }
-            viewer.gone.store(true, Ordering::Relaxed);
+            viewer.leave(None);
             // Its scan thread ends once the scan it makes, if any, is done.
             drop(lock(&viewer.scans).take());
             lock(&server.viewers).retain(|v| !Arc::ptr_eq(v, &viewer));
@@ -693,7 +848,11 @@ impl Server {
             for pid in ended {
                 server.unfollow(&viewer, pid);
             }
-        })?;
+        });
+        if let Err(e) = started {
+            viewer.leave(None);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -873,9 +1032,10 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
 /// Whether the peer of `stream` may view: the user mviewer works for (who
 /// ran sudo, or who runs serve) and root, by the user ID the kernel gives
 /// for the process that connected (`SO_PEERCRED`). The socket is theirs
-/// alone already; this holds even if its mode were changed.
+/// alone already; this holds even if its mode were changed. Gives the pid
+/// of that process.
 #[cfg(feature = "collect")]
-fn admitted(stream: &UnixStream) -> Result<(), String> {
+fn admitted(stream: &UnixStream) -> Result<u32, String> {
     use std::os::fd::AsRawFd;
     // SAFETY: ucred is plain data, which getsockopt fills.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -896,7 +1056,7 @@ fn admitted(stream: &UnixStream) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions.
     let user = invoking_user().map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     if cred.uid == user || cred.uid == 0 {
-        Ok(())
+        Ok(cred.pid as u32)
     } else {
         Err(format!("refused a viewer run by user {} (pid {}): only user {user} and root may view", cred.uid, cred.pid))
     }
@@ -934,10 +1094,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     } else {
         eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
     }
-    let first = loop {
+    let (first, peer) = loop {
         let (stream, _) = listener.accept().context("waiting for a viewer")?;
         match admitted(&stream) {
-            Ok(()) => break stream,
+            Ok(peer) => break (stream, peer),
             Err(why) => eprintln!("{why}"),
         }
     };
@@ -977,7 +1137,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
         viewers: Mutex::new(Vec::new()),
     });
     let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false)?;
-    if let Err(e) = server.welcome(first) {
+    if let Err(e) = server.welcome(first, peer) {
         eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.
@@ -990,10 +1150,13 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        if let Err(why) = admitted(&stream) {
-                            eprintln!("{why}");
-                        } else if let Err(e) = server.welcome(stream) {
-                            eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
+                        match admitted(&stream) {
+                            Err(why) => eprintln!("{why}"),
+                            Ok(peer) => {
+                                if let Err(e) = server.welcome(stream, peer) {
+                                    eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
+                                }
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1022,9 +1185,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     accepting.store(false, Ordering::Relaxed);
     let _ = acceptor.join();
     let _ = mv_format::output::as_owner(invoking_user(), || std::fs::remove_file(&path));
+    // Without waiting for any viewer: one that reads nothing holds no lock
+    // this takes (see `Viewer`).
     for v in lock(&server.viewers).drain(..) {
-        v.gone.store(true, Ordering::Relaxed);
-        let _ = lock(&v.writer).shutdown(std::net::Shutdown::Both);
+        v.leave(None);
     }
     // No new child from here on, and no reader waits for one nobody reads.
     if let Some(f) = &server.family {
@@ -1380,6 +1544,8 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
         .context("reading the collector's greeting (serve admits only the user who started it, and root)")?;
     let hello = match greeting {
         ToViewer::Hello(h) => h,
+        // Refused, with why: serve has as many viewers as it serves.
+        ToViewer::Warning { text, .. } => bail!("{}", mv_core::text::printable(&text)),
         _ => bail!("the collector did not greet first"),
     };
     if hello.version != wire::VERSION {
@@ -1541,6 +1707,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::time::Instant;
 
     /// How long a test waits for serve, to listen or to send a frame: a
     /// test that fails then fails, rather than waiting for ever.
@@ -1887,6 +2054,109 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
+    /// A program that allocates and frees in a loop, which the preload agent
+    /// traces without root: a stream of some MiB a second.
+    const BUSY: &str = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
+
+    /// A viewer that reads nothing holds up nobody (found by a review): a
+    /// viewer that connects meanwhile is greeted at once; the one that
+    /// reads nothing is let go once it has read nothing for [`STALL`] while
+    /// the stream waited for room with it; and the stream goes on to the
+    /// viewer that reads. Before, serve wrote to each viewer under the
+    /// stream's lock, and waited for ever.
+    #[test]
+    fn a_viewer_that_reads_nothing_holds_up_nobody() {
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-stall.sock", std::process::id()));
+        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", BUSY];
+        let (_, path, poll, launch, command, stay) = serve_args(&args);
+        let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+        // The viewer that reads, in a thread of its own: when each frame of
+        // events came.
+        let reads = connect(&socket);
+        let (came, events) = mpsc::channel::<Instant>();
+        let reader = {
+            let mut reads = reads.try_clone().unwrap();
+            std::thread::spawn(move || {
+                while let Ok(frame) = wire::read_frame::<ToViewer>(&mut reads) {
+                    if matches!(frame, ToViewer::Events { .. }) && came.send(Instant::now()).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        events.recv_timeout(PATIENCE).expect("events for the viewer that reads");
+        // The viewer that reads nothing, not even its greeting: its
+        // connection, then its outbox, fill within a second or two.
+        let mut stalled = connect(&socket);
+        std::thread::sleep(Duration::from_secs(1));
+        // One more is greeted at once, and goes.
+        let mut third = connect(&socket);
+        third.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        greeting(&mut third);
+        drop(third);
+        // The one that reads nothing is let go: its connection is shut
+        // down, and writing to it fails.
+        let deadline = Instant::now() + PATIENCE;
+        stalled.set_nonblocking(true).unwrap();
+        let focus =
+            wire::encode_frame(&ToServer::For { pid: 0, request: Request::Focus { start: 0, end: 0 } }).unwrap();
+        let gone = loop {
+            use std::io::Write;
+            match stalled.write(&focus) {
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => break Instant::now(),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "the viewer that reads nothing was never let go");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // The stream goes on to the viewer that reads.
+        loop {
+            let at = events.recv_timeout(PATIENCE).expect("events after the other viewer was let go");
+            if at > gone {
+                break;
+            }
+        }
+        let _ = reads.shutdown(std::net::Shutdown::Both);
+        reader.join().unwrap();
+        drop((reads, stalled));
+        server.join().unwrap().unwrap();
+    }
+
+    /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
+    /// review): one more is refused before any greeting, told why if it
+    /// reads; once one goes, another is served.
+    #[test]
+    fn serve_serves_at_most_max_viewers() {
+        let (_program, _pid, socket, server) = serve_sleep("viewers");
+        let mut viewers: Vec<UnixStream> = (0..MAX_VIEWERS)
+            .map(|_| {
+                let mut v = connect(&socket);
+                greeting(&mut v);
+                v
+            })
+            .collect();
+        let mut refused = connect(&socket);
+        match frame(&mut refused) {
+            ToViewer::Warning { text, .. } => assert!(text.contains("the most it serves"), "{text}"),
+            other => panic!("one viewer too many was served: {other:?}"),
+        }
+        assert!(wire::read_frame::<ToViewer>(&mut refused).is_err(), "then its connection closes");
+        drop(viewers.pop());
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let mut v = connect(&socket);
+            match frame(&mut v) {
+                ToViewer::Hello(_) => break,
+                ToViewer::Warning { .. } => assert!(Instant::now() < deadline, "no room once a viewer went"),
+                other => panic!("not a greeting: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(viewers);
+        server.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
     /// Serve against a child of the test, at a socket in a directory of its
     /// own that any user may enter: the server's thread and the socket.
     fn serve_sleep(what: &str) -> (Program, u32, PathBuf, std::thread::JoinHandle<Result<()>>) {
@@ -2152,9 +2422,7 @@ mod tests {
     fn viewer_pair() -> (Arc<Viewer>, UnixStream) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         theirs.set_read_timeout(Some(PATIENCE)).unwrap();
-        let viewer =
-            Arc::new(Viewer { writer: Mutex::new(ours), gone: AtomicBool::new(false), scans: Mutex::new(None) });
-        (viewer, theirs)
+        (Viewer::start(&ours, 0).unwrap(), theirs)
     }
 
     /// What serve reads of a process by its pid is the process's only

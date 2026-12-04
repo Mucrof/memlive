@@ -207,15 +207,23 @@ fn invalid(e: impl std::fmt::Display) -> io::Error {
 }
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, value: &T) -> io::Result<()> {
+    w.write_all(&encode_frame(value)?)?;
+    w.flush()
+}
+
+/// The frame [`write_frame`] writes, its length then its body, to be
+/// written later as it is.
+pub fn encode_frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let body = postcard::to_stdvec(value).map_err(invalid)?;
     // A viewer refuses a larger frame, and a length past 4 GiB would not
     // even fit: refuse to send it rather than leave the viewer to fail.
     if body.len() > MAX_FRAME as usize {
         return Err(invalid(format!("a frame of {} bytes is more than a viewer takes", body.len())));
     }
-    w.write_all(&(body.len() as u32).to_le_bytes())?;
-    w.write_all(&body)?;
-    w.flush()
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
 }
 
 pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
