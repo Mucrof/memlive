@@ -187,6 +187,10 @@ pub struct Thread {
     /// documentation), written by [`Thread::prepare`], and the registers it
     /// puts back.
     frame: Option<(u64, regs::Regs)>,
+    /// The thread's floating-point and vector registers as it stopped, read
+    /// by [`Thread::prepare`]: put back through ptrace with its general
+    /// registers where the frame does not put them back (a fault).
+    vectors: Option<Vectors>,
     /// mviewer's end of the pipe the stub waits on: closing it sends a
     /// parked thread out of the stub.
     hangup: Option<OwnedFd>,
@@ -253,6 +257,7 @@ impl Thread {
             masked: false,
             park: None,
             frame: None,
+            vectors: None,
             hangup: None,
             healthy: true,
             stranded: false,
@@ -310,6 +315,7 @@ impl Thread {
         let bytes = regs::frame(&resume, mask, &vectors, frame, sigreturn);
         self.write(frame, &bytes).context("writing the signal frame")?;
         self.frame = Some((frame, resume));
+        self.vectors = Some(vectors);
         // One readable, writable and executable page, its return the libc
         // `pause`; its address is read from the maps, not a register
         // (`pause` would clobber it).
@@ -828,9 +834,15 @@ impl Thread {
         }
     }
 
-    /// Puts the thread's own general registers back, through ptrace.
+    /// Puts the thread's own registers back through ptrace: the general
+    /// ones, and the floating-point and vector ones once read (found by a
+    /// review: after a fault, the injected calls' values were left in
+    /// them).
     fn restore(&self) {
         regs::set(self.tid, &self.saved);
+        if let Some(v) = &self.vectors {
+            vectors::set(self.tid, v);
+        }
     }
 
     /// Lets the thread leave the stub with its own state, on a clean
@@ -915,11 +927,19 @@ mod regs {
 
     /// `r` set for a call of `func` with `args`, the stack at `sp`, which
     /// holds the return address (`_ret`, pushed by the caller); not in a
-    /// system call any more.
+    /// system call any more, and with the direction flag clear, as the
+    /// calling convention has a function entered (found by a review: a
+    /// thread stopped in a system call its own code made between `std`
+    /// and `cld` had the calls' string instructions run backwards). The
+    /// frame puts the thread's own flag back.
     pub fn set_call(r: &mut Regs, func: u64, args: [u64; 6], sp: u64, _ret: u64) {
         (r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9) = (args[0], args[1], args[2], args[3], args[4], args[5]);
         (r.rsp, r.rip, r.rax, r.orig_rax) = (sp, func, 0, u64::MAX);
+        r.eflags &= !DIRECTION_FLAG;
     }
+
+    /// The direction flag's bit in `eflags`.
+    pub const DIRECTION_FLAG: u64 = 1 << 10;
 
     /// The parking stub (see the module documentation), position
     /// independent, its data at the offsets of [`super::page`]: it saves the
@@ -1290,8 +1310,8 @@ impl Drop for Thread {
     /// not return in time is let go inside, to park and leave by itself
     /// once mviewer's end of the pipe is closed; otherwise (a fault, a way
     /// out that did not bring it back, or a stop before the stub was made)
-    /// its general registers and mask are put back through ptrace, and the
-    /// page, if any, is left in place.
+    /// its registers and mask are put back through ptrace, and the page, if
+    /// any, is left in place.
     fn drop(&mut self) {
         let tid = self.tid as libc::pid_t;
         if self.stranded {
@@ -1401,7 +1421,7 @@ struct Vectors {
     bytes: Vec<u8>,
 }
 
-/// Reading a thread's [`Vectors`].
+/// Reading a thread's [`Vectors`], and putting them back.
 mod vectors {
     use super::Vectors;
 
@@ -1422,6 +1442,16 @@ mod vectors {
         }
         bytes.truncate(iov.iov_len);
         Some(Vectors { note, bytes })
+    }
+
+    /// Puts `v` back into thread `tid` as it was read (the kernel takes the
+    /// extended state back only whole); whether the kernel took it.
+    pub fn set(tid: u32, v: &Vectors) -> bool {
+        let mut bytes = v.bytes.clone();
+        let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+        // SAFETY: the thread is stopped under our ptrace; the vector names
+        // a buffer of its length.
+        unsafe { libc::ptrace(libc::PTRACE_SETREGSET, tid as libc::pid_t, v.note, &mut iov as *mut libc::iovec) == 0 }
     }
 
     /// The registers of thread `tid`: the whole extended state, laid out as
@@ -1860,6 +1890,153 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("br {s}", s = in(reg) stub, in("x0") result, options(noreturn))
+        }
+    }
+
+    /// A child of the test, a fork of it that runs [`hold`]: killed when
+    /// dropped.
+    #[cfg(target_arch = "x86_64")]
+    struct Holder(libc::pid_t);
+
+    #[cfg(target_arch = "x86_64")]
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            // SAFETY: plain system calls on the test's own child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// What [`hold`] keeps in the low half of each SSE register.
+    #[cfg(target_arch = "x86_64")]
+    const PATTERN: u64 = 0x5a5a_1234_9876_a5a5;
+
+    /// Puts [`PATTERN`] into `xmm0` to `xmm15`, sets the direction flag and
+    /// waits in `pause` for ever, in code of its own: a thread stopped in a
+    /// system call with values in its vector registers and the flag set.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn hold() -> ! {
+        core::arch::naked_asm!(
+            "mov rax, 0x5a5a12349876a5a5",
+            "movq xmm0, rax",
+            "movq xmm1, rax",
+            "movq xmm2, rax",
+            "movq xmm3, rax",
+            "movq xmm4, rax",
+            "movq xmm5, rax",
+            "movq xmm6, rax",
+            "movq xmm7, rax",
+            "movq xmm8, rax",
+            "movq xmm9, rax",
+            "movq xmm10, rax",
+            "movq xmm11, rax",
+            "movq xmm12, rax",
+            "movq xmm13, rax",
+            "movq xmm14, rax",
+            "movq xmm15, rax",
+            "std",
+            "2:",
+            "mov eax, 34",
+            "syscall",
+            "jmp 2b",
+        )
+    }
+
+    /// Returns the flags register it is called with.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn flags() -> u64 {
+        core::arch::naked_asm!("pushfq", "pop rax", "ret")
+    }
+
+    /// Zeroes `xmm0` to `xmm15`, then faults (an undefined instruction).
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn clobber_and_fault() -> ! {
+        core::arch::naked_asm!(
+            "pxor xmm0, xmm0",
+            "pxor xmm1, xmm1",
+            "pxor xmm2, xmm2",
+            "pxor xmm3, xmm3",
+            "pxor xmm4, xmm4",
+            "pxor xmm5, xmm5",
+            "pxor xmm6, xmm6",
+            "pxor xmm7, xmm7",
+            "pxor xmm8, xmm8",
+            "pxor xmm9, xmm9",
+            "pxor xmm10, xmm10",
+            "pxor xmm11, xmm11",
+            "pxor xmm12, xmm12",
+            "pxor xmm13, xmm13",
+            "pxor xmm14, xmm14",
+            "pxor xmm15, xmm15",
+            "ud2",
+        )
+    }
+
+    /// The calls run with the direction flag clear, as the calling
+    /// convention has a function entered, whatever the thread's; and a call
+    /// that faults, after it changed the vector registers, leaves the thread
+    /// its own back, the flag and the vector registers with the general
+    /// ones (found by a review: the calls ran with the flag as found, and a
+    /// fault put back the general registers alone). The thread, a child of the
+    /// test's, waits in `pause` in code of its own with the flag set and a
+    /// pattern in its SSE registers ([`hold`]).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn calls_run_with_the_direction_flag_clear_and_a_fault_puts_the_vectors_back() {
+        use regs::DIRECTION_FLAG;
+        // SAFETY: the child runs `hold` alone, which makes system calls and
+        // touches nothing of the state the test's other threads left.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            hold();
+        }
+        assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
+        let _holder = Holder(child);
+        let pid = child as u32;
+        let asleep = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S'))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !asleep() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
+        let mut t = match Thread::stop(pid, pid) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
+        // A fork: the C library is where it is in this process.
+        let mmap = libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64;
+        let pause = libc::pause as unsafe extern "C" fn() -> _ as usize as u64;
+        let munmap = libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64;
+        t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+        let probe = flags as extern "C" fn() -> u64 as usize as u64;
+        let seen = t.call(probe, &[]).expect("calling the probe");
+        assert_eq!(seen & DIRECTION_FLAG, 0, "the call ran with the direction flag set");
+        let fault = clobber_and_fault as extern "C" fn() -> ! as usize as u64;
+        assert!(t.call(fault, &[]).is_err(), "the faulting call returned");
+        drop(t);
+        // Back in its `pause`, with its own registers.
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Thread::stop(pid, pid).expect("stopping the child again");
+        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the direction flag was not put back");
+        let v = vectors::get(pid).expect("reading the child's vector registers");
+        // The SSE registers, sixteen bytes each from byte 160 of the
+        // layout of FXSAVE, which XSAVE's starts with.
+        for i in 0..16 {
+            let at = 160 + 16 * i;
+            let low = u64::from_ne_bytes(v.bytes[at..at + 8].try_into().unwrap());
+            assert_eq!(low, PATTERN, "xmm{i} was not put back");
         }
     }
 

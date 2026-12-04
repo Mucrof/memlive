@@ -1288,6 +1288,160 @@ fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
     drop(parent);
 }
 
+/// Holds values in its vector registers, the sixteen 256-bit `ymm0` to
+/// `ymm15`, and the direction flag set, across system calls of its own code
+/// (`nanosleep` for a millisecond, where a thread is chosen for the calls),
+/// and checks them after each: they are stored and compared with what was
+/// loaded through general registers alone, never loaded again, and the
+/// flag is read through a string instruction. Its only thread stays in
+/// that loop but to say "kept" every quarter of a second or so, and
+/// "changed N" (register N, 16 for the flag) as soon as one differs, when
+/// it ends. Says "ready" first, or "no AVX" on a processor without it.
+#[cfg(target_arch = "x86_64")]
+const VECTORS: &str = r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <time.h>
+static uint8_t want[512] __attribute__((aligned(64)));
+static uint8_t seen[512] __attribute__((aligned(64)));
+static uint8_t probe[16];
+static struct timespec nap = {0, 1000000};
+static long hold(long rounds) {
+    long r;
+    __asm__ volatile(
+        "vmovdqa 0(%[w]), %%ymm0\n\t"
+        "vmovdqa 32(%[w]), %%ymm1\n\t"
+        "vmovdqa 64(%[w]), %%ymm2\n\t"
+        "vmovdqa 96(%[w]), %%ymm3\n\t"
+        "vmovdqa 128(%[w]), %%ymm4\n\t"
+        "vmovdqa 160(%[w]), %%ymm5\n\t"
+        "vmovdqa 192(%[w]), %%ymm6\n\t"
+        "vmovdqa 224(%[w]), %%ymm7\n\t"
+        "vmovdqa 256(%[w]), %%ymm8\n\t"
+        "vmovdqa 288(%[w]), %%ymm9\n\t"
+        "vmovdqa 320(%[w]), %%ymm10\n\t"
+        "vmovdqa 352(%[w]), %%ymm11\n\t"
+        "vmovdqa 384(%[w]), %%ymm12\n\t"
+        "vmovdqa 416(%[w]), %%ymm13\n\t"
+        "vmovdqa 448(%[w]), %%ymm14\n\t"
+        "vmovdqa 480(%[w]), %%ymm15\n\t"
+        "1:\n\t"
+        "std\n\t"
+        "mov $35, %%eax\n\t"
+        "mov %[nap], %%rdi\n\t"
+        "xor %%esi, %%esi\n\t"
+        "syscall\n\t"
+        "lea 8(%[p]), %%rsi\n\t"
+        "lodsb\n\t"
+        "cld\n\t"
+        "lea 8(%[p]), %%rdx\n\t"
+        "cmp %%rdx, %%rsi\n\t"
+        "ja 6f\n\t"
+        "vmovdqa %%ymm0, 0(%[s])\n\t"
+        "vmovdqa %%ymm1, 32(%[s])\n\t"
+        "vmovdqa %%ymm2, 64(%[s])\n\t"
+        "vmovdqa %%ymm3, 96(%[s])\n\t"
+        "vmovdqa %%ymm4, 128(%[s])\n\t"
+        "vmovdqa %%ymm5, 160(%[s])\n\t"
+        "vmovdqa %%ymm6, 192(%[s])\n\t"
+        "vmovdqa %%ymm7, 224(%[s])\n\t"
+        "vmovdqa %%ymm8, 256(%[s])\n\t"
+        "vmovdqa %%ymm9, 288(%[s])\n\t"
+        "vmovdqa %%ymm10, 320(%[s])\n\t"
+        "vmovdqa %%ymm11, 352(%[s])\n\t"
+        "vmovdqa %%ymm12, 384(%[s])\n\t"
+        "vmovdqa %%ymm13, 416(%[s])\n\t"
+        "vmovdqa %%ymm14, 448(%[s])\n\t"
+        "vmovdqa %%ymm15, 480(%[s])\n\t"
+        "xor %%eax, %%eax\n\t"
+        "3:\n\t"
+        "mov (%[s],%%rax,8), %%rdx\n\t"
+        "cmp (%[w],%%rax,8), %%rdx\n\t"
+        "jne 4f\n\t"
+        "inc %%eax\n\t"
+        "cmp $64, %%eax\n\t"
+        "jne 3b\n\t"
+        "dec %[n]\n\t"
+        "jnz 1b\n\t"
+        "mov $-1, %%rax\n\t"
+        "jmp 5f\n\t"
+        "4:\n\t"
+        "shr $2, %%eax\n\t"
+        "jmp 5f\n\t"
+        "6:\n\t"
+        "mov $16, %%eax\n\t"
+        "5:\n\t"
+        : "=&a"(r), [n] "+r"(rounds)
+        : [w] "r"(want), [s] "r"(seen), [p] "r"(probe), [nap] "r"(&nap)
+        : "rcx", "rdx", "rsi", "rdi", "r11", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    return r;
+}
+int main(void) {
+    if (!__builtin_cpu_supports("avx")) {
+        printf("no AVX\n");
+        return 0;
+    }
+    for (int i = 0; i < 512; i++) want[i] = (uint8_t)(0x80 | (i * 37));
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) {
+        long changed = hold(250);
+        if (changed >= 0) {
+            printf("changed %ld\n", changed);
+            return 1;
+        }
+        printf("kept\n");
+        fflush(stdout);
+    }
+}
+"#;
+
+/// The thread the calls were made in keeps its vector registers and its
+/// direction flag through a load of the agent and its detach: the calls run the
+/// C library's code, whose string functions use those registers and end with
+/// `vzeroupper`, which clears the upper half of every `ymm` register, and run
+/// with the flag clear; the signal frame the thread leaves the stub through
+/// puts all of it back (found by a review, when the general registers alone
+/// were put back). The program's only thread holds values in all sixteen `ymm`
+/// registers and the flag set while it waits, and finds them unchanged after
+/// the load and after the detach.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn values_in_vector_registers_survive_an_injection() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("vectors", VECTORS) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let first = next_line(&lines);
+    if first != "ready" {
+        eprintln!("skipped: the program says {first:?}");
+        return;
+    }
+    // The next `n` reports of the loop that holds the values.
+    let kept = |n: usize, after: &str| {
+        for _ in 0..n {
+            let line = next_line(&lines);
+            assert_eq!(line, "kept", "the program's vector registers or flag changed {after}");
+        }
+    };
+    kept(1, "before the injection");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    kept(2, "when the agent was loaded");
+    // Detaching makes calls in the thread again. No longer read: the
+    // reader's last sends fail at once.
+    drop(rx);
+    drop(reader);
+    kept(2, "when the agent was detached");
+    assert!(runs(pid), "the program ended");
+}
+
 /// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
 /// (so that only main can take it), read what comes in: at "setuid" the one
 /// that reads it sets the program's user id to the one it has, which the C
