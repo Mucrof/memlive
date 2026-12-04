@@ -5,6 +5,7 @@
  *   untrusted images N
  *   untrusted forks N
  *   untrusted orphan
+ *   untrusted setuid PROGRAM
  *   untrusted idle
  *   untrusted dlmopen
  *
@@ -58,6 +59,14 @@
  * writes a record into it that says process PARENT forked CHILD, written
  * as CHILD's own, allocates and frees the ten blocks, prints "done", and
  * waits for its input to close.
+ *
+ * `setuid` finds its ring as above, then starts PROGRAM, a copy of sleep
+ * meant to be setuid root, as "PROGRAM 600" with _Fork(), which the agent
+ * does not see; once the child's files in /proc are root's, it takes a
+ * free ring and writes a record into it that says it forked the child,
+ * written as the child's own. It prints "child PID", allocates and frees
+ * the ten blocks, prints "done", waits for its input to close, and ends
+ * the child.
  *
  * `idle` prints "waiting", then allocates and frees a block every 10 ms
  * while it waits for a line on its input (the test meanwhile replaces its
@@ -496,6 +505,47 @@ static void orphan(void) {
 }
 
 /* See the comment at the top. */
+static void setuid_child(const char *program) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    pid_t child = _Fork();
+    if (child == 0) {
+        execl(program, program, "600", (char *)NULL);
+        _exit(127);
+    }
+    if (child < 0) {
+        perror("_Fork");
+        exit(1);
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d", child);
+    struct stat st;
+    const struct timespec pause = {0, 1000 * 1000};
+    for (int tries = 0; stat(path, &st) != 0 || st.st_uid != 0; tries++) {
+        if (tries == 10000) {
+            puts("no setuid child");
+            kill(child, SIGKILL);
+            exit(1);
+        }
+        nanosleep(&pause, NULL);
+    }
+    struct header *h = (struct header *)found.base;
+    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, child, getpid(), child);
+    printf("child %d\n", child);
+    for (int k = 0; k < 10; k++)
+        churn(12345);
+    puts("done");
+    fflush(stdout);
+    char c;
+    while (read(0, &c, 1) > 0) {
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    exit(0);
+}
+
+/* See the comment at the top. */
 static void idle(void) {
     puts("waiting");
     fflush(stdout);
@@ -516,7 +566,7 @@ static void idle(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|idle|dlmopen\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
@@ -529,6 +579,8 @@ int main(int argc, char **argv) {
         forks(strtoull(argv[2], NULL, 10));
     else if (strcmp(argv[1], "orphan") == 0)
         orphan();
+    else if (strcmp(argv[1], "setuid") == 0 && argc == 3)
+        setuid_child(argv[2]);
     else if (strcmp(argv[1], "idle") == 0)
         idle();
     else if (strcmp(argv[1], "dlmopen") == 0) {

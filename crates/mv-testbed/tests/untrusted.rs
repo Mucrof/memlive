@@ -10,9 +10,10 @@
 //! records that name processes as its children which are not, or not as the
 //! records say: mviewer follows only the children the kernel confirms, and
 //! counts the records of the others as lost, also when a later process has the
-//! pid of the program. `untrusted images` and `forks` write records that would
-//! have the reader read one ring inside another without end, and a new child in
-//! every record: mviewer reads on, and its memory stays small.
+//! pid of the program, or a child is setuid. `untrusted images` and `forks`
+//! write records that would have the reader read one ring inside another
+//! without end, and a new child in every record: mviewer reads on, and its
+//! memory stays small.
 //!
 //! The files the program maps are the program's to replace: a C library
 //! replaced on disk, or replaced by links to `/dev/zero`, to a FIFO and to a
@@ -645,6 +646,73 @@ fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
     drop(rx);
     drop(reader);
     drop(stdin);
+}
+
+/// `untrusted setuid`, as user nobody, with the agent loaded into it as
+/// root: the program starts a copy of sleep that is setuid root, which it
+/// may no longer read, and names it as its child in a record written as
+/// the child's own. The kernel confirms it as the program's child, started
+/// after the agent, but its files in /proc are root's: it is refused, and
+/// mviewer, root here, does not follow it.
+#[cfg(untrusted_program)]
+#[test]
+fn a_setuid_child_of_the_program_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !common::is_root() {
+        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    // Where user nobody can run the programs, and a setuid one works.
+    let dir = PathBuf::from(format!("/var/tmp/mv-untrusted-{}-setuid", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("making a directory");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("opening it to all");
+    let (program, sleep) = (dir.join("untrusted"), dir.join("sleep"));
+    std::fs::copy(env!("MV_UNTRUSTED"), &program).expect("copying the program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("making it runnable");
+    let found = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
+    std::fs::copy(found, &sleep).expect("copying sleep");
+    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o4755)).expect("making sleep setuid");
+    let mut child = Reap(
+        Command::new(&program)
+            .arg("setuid")
+            .arg(&sleep)
+            .uid(65534)
+            .gid(65534)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting the program"),
+    );
+    let lines = lines_of(&mut child.0);
+    assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    let pid = child.0.id();
+    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    agent.follow_forks();
+    let children = Arc::new(Children::default());
+    let streams = Some(children.clone() as Arc<dyn mv_trace::Streams>);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, streams).expect("starting the agent reader");
+    let stdin = child.0.stdin.take().expect("piped");
+    let line = lines.recv_timeout(Duration::from_secs(30)).expect("the program's child");
+    let setuid: u32 = line.strip_prefix("child ").and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+    let why = format!("{setuid} (it is user 0's, the program user 65534's)");
+    let (followed, seen) = refused_or_followed(&why, setuid, &children, &lines, &rx);
+    eprintln!("{seen:?}");
+    assert!(!followed, "the setuid child {setuid} was followed");
+    assert!(seen.warnings.iter().any(|w| w.contains(&why)), "no warning says {why}: {seen:?}");
+    assert_eq!(seen.lost(Loss::AgentRefused), 1, "{seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory of its own for a test, emptied first.
