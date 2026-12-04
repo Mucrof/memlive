@@ -71,6 +71,28 @@ int main(void) {
 }
 "#;
 
+/// Threads and mappings that come and go without end: entries of /proc
+/// that vanish between their listing and their reading.
+const THREADS: &str = r#"
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+static void *work(void *arg) {
+    char *m = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    m[0] = 1;
+    munmap(m, 1 << 16);
+    free(malloc(100));
+    return arg;
+}
+int main(void) {
+    for (;;) {
+        pthread_t t[16];
+        for (int i = 0; i < 16; i++) pthread_create(&t[i], 0, work, 0);
+        for (int i = 0; i < 16; i++) pthread_join(t[i], 0);
+    }
+}
+"#;
+
 /// A directory of the test's own, removed when dropped. Anyone may write
 /// in it: as root, mviewer writes its files as the user who ran sudo.
 struct Dir(PathBuf);
@@ -528,6 +550,48 @@ fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
 
+/// Entries of /proc that vanish as they are read, threads and mappings
+/// that come and go, then the whole program killed: `record` says how it
+/// ended, warns of nothing, and its recording opens. As root, eBPF reads
+/// the threads' names from /proc as they start.
+#[test]
+fn entries_of_proc_that_vanish_end_in_the_programs_end() {
+    let dir = Dir::new("proc");
+    let Some(program) = dir.program("threads", THREADS) else { return };
+    let path = dir.join("r.mvr");
+    let mut child = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--")
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let threads = children(child.id());
+    assert_eq!(threads.len(), 1, "the program runs: {threads:?}");
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(threads[0] as i32, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "record still runs 30 s after its program was killed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = printed(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("the program was killed by signal 9"), "{text}");
+    assert!(!text.contains("warning") && !text.contains("failed"), "nothing went wrong: {text}");
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL));
+    let wrong = |k: NoteKind| matches!(k, NoteKind::Warning(_) | NoteKind::Fault(_));
+    let notes = model.ledger().notes();
+    assert!(!notes.iter().any(|n| wrong(n.kind)), "{notes:?}");
+}
+
 /// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):
 /// `record` warns as the recorder stops, in what it prints and in its log,
 /// goes on until the program ends, and the recording opens with what it
@@ -613,3 +677,53 @@ fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
     assert!(model.exited().is_some(), "the program's end is recorded");
 }
 
+/// eBPF refused to root (without CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN, as
+/// in a container): `--via auto` warns and polls /proc, in what it prints,
+/// its log and its recording; `--via ebpf` says why it cannot start, and
+/// starts no recording.
+#[test]
+fn ebpf_refused_is_said_and_polling_takes_over() {
+    if !root() {
+        println!("skipped: eBPF is refused here already: the test takes it away from root");
+        return;
+    }
+    let dir = Dir::new("ebpf");
+    for via in ["auto", "ebpf"] {
+        let (path, log) = (dir.join(&format!("{via}.mvr")), dir.join(&format!("{via}.log")));
+        let mut cmd = Command::new(MVIEWER);
+        cmd.arg("record")
+            .arg("-o")
+            .arg(&path)
+            .arg("--log")
+            .arg(&log)
+            .args(["--via", via, "--duration", "2s", "--", "sleep", "10"])
+            .stdin(Stdio::null());
+        // SAFETY: only system calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                for cap in [39, 38, 21] {
+                    // CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN: out of the
+                    // bounding set, they are not root's after exec.
+                    if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let text = printed(&out);
+        if via == "auto" {
+            const WHY: &str = "eBPF unavailable, polling /proc instead";
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains(&format!("warning: setting up: {WHY}")), "{text}");
+            logged(&log, &format!("warning: setting up: {WHY}"));
+            let model = replayed(&path);
+            assert!(noted(&model, NoteKind::Warning(Collector::Setup), WHY), "{:?}", model.ledger().notes());
+        } else {
+            assert!(!out.status.success(), "{text}");
+            assert!(text.contains("eBPF"), "says what failed: {text}");
+            assert!(!path.exists(), "and leaves no recording, as it never started");
+        }
+    }
+}
