@@ -1458,10 +1458,20 @@ fn walk_arenas(
         } else if main {
             match heap_vma.clone().filter(|v| v.contains(&s.top)) {
                 Some(v) => {
-                    // Where the top chunk ends, as its size field says (a
-                    // size that wraps around ends nowhere: the walk then
-                    // fails at the top chunk, which must end there).
-                    let top_end = s.top.saturating_add(arena.top_size);
+                    // Where the top chunk ends, as its size field says, when
+                    // that is inside [heap] and no more than the memory the
+                    // arena has from the system (glibc checks the same
+                    // before it takes from the top: "corrupted top size").
+                    // Otherwise the field was written over, typically by a
+                    // block that ran past its end into the top's header:
+                    // the end of [heap] is taken instead, and the walk then
+                    // fails at the top chunk, which must end there, rather
+                    // than take memory far past the heap for a free chunk.
+                    let top_end = s
+                        .top
+                        .checked_add(arena.top_size)
+                        .filter(|&e| e <= v.end && arena.top_size <= s.system_mem)
+                        .unwrap_or(v.end);
                     // The first chunk: where `sbrk_base` says, after the
                     // thread-local storage a static program keeps at the
                     // start of its brk heap; without `mp_`, at the heap's
@@ -2717,6 +2727,53 @@ mod tests {
         assert!(walk.skipped[0].contains(&format!("damaged at {h2:#x}")), "{:?}", walk.skipped);
     }
 
+    /// The commonest overflow of the heap, a block written past its end,
+    /// reaches the top chunk's size when the block borders it; glibc aborts
+    /// only at the next malloc that takes from the top. A walk in between took
+    /// the top chunk as the size said, a free chunk running far past [heap],
+    /// and the model then evicted every block it knew above it: the main arena
+    /// is left out instead, damaged at its top, and the blocks the model knows
+    /// keep their stacks.
+    #[test]
+    fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
+        use mv_core::heap::Heap;
+        let (b, m) = (0x5600_0000_0000u64, 0x7d00_0000_0000u64);
+        for overflow in [false, true] {
+            let img = heap_image(&L, 3, false);
+            let main = b..b + IMAGE_BYTES / 2;
+            let top = img.chunks.iter().find(|(a, s)| *s == ChunkState::Top && main.contains(a)).unwrap().0;
+            if overflow {
+                img.mem.put_u64(top + 8, 0x4141_4141_4141_4141);
+            }
+            let glibc = Glibc::with_layout("libc.so.6", L);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            // The model knows a block of the thread arena (stack 7), the
+            // block mapped on its own (stack 8) and a block the walk does
+            // not reach (stack 9, another allocator's).
+            let thread = img.chunks.iter().find(|(a, s)| *s == ChunkState::InUse && *a >= 0x7f00_0000_0000).unwrap().0;
+            let elsewhere = 0x7e00_0100_0000u64;
+            let mut heap = Heap::default();
+            heap.alloc(thread + 16, 16, 42, 7, 10);
+            heap.alloc(m + 16, 0x1_0000 - 16, 42, 8, 10);
+            heap.alloc(elsewhere, 64, 42, 9, 10);
+            heap.apply_walk(&walk, 20);
+            let stack = |a: u64| heap.at(a).map(|(_, al)| al.stack);
+            assert_eq!((stack(thread + 16), stack(m + 16), stack(elsewhere)), (Some(7), Some(8), Some(9)));
+            assert_eq!(heap.inferred_frees, 0, "overflow {overflow}");
+            let free_bytes = heap.last_walk.map_or(0, |s| s.free_bytes);
+            assert!(free_bytes < IMAGE_BYTES, "overflow {overflow}: {free_bytes:#x} bytes free");
+            if overflow {
+                let damaged = format!("main arena: damaged at {top:#x}");
+                assert!(walk.skipped.iter().any(|s| s.starts_with(&damaged)), "{:?}", walk.skipped);
+                assert!(walk.chunks.iter().all(|c| !main.contains(&c.addr)), "a chunk of the main arena");
+                assert!(walk.regions.iter().all(|r| !main.contains(&r.0)));
+            } else {
+                assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+                assert!(walk.chunks.iter().any(|c| c.addr == top && c.state == ChunkState::Top));
+            }
+        }
+    }
+
     /// A generator of numbers for the images below (xorshift).
     struct Rng(u64);
 
@@ -2837,6 +2894,9 @@ mod tests {
             }
             chunks.push((p, ChunkState::Top));
             state(&mem, l, st, p, next);
+            // The memory the arena has from the system, which glibc keeps
+            // at least as large as its top chunk.
+            mem.put_u64(st + l.state_next as u64 + 24, HALF);
             // The unsorted bin's list, both ways.
             let bin = st + l.state_bins as u64 - 16;
             for (i, &c) in unsorted.iter().enumerate() {
