@@ -1,6 +1,7 @@
-//! A collector that fails says so: `MVIEWER_PANIC` makes the page scanner panic
-//! as it starts, and the recording of the session keeps its failure, with the
-//! panic's message and place, and the layer it stopped.
+//! A collector that fails says so: `MVIEWER_PANIC` makes a collector panic as
+//! it starts. The recording of the session keeps the page scanner's failure,
+//! with the panic's message and place, and the layer it stopped; the
+//! sequencer's stops every layer, and `record` fails.
 #![cfg(feature = "collect")]
 
 use std::path::{Path, PathBuf};
@@ -35,6 +36,33 @@ fn replayed(path: &Path) -> Model {
     let mut player = mv_format::Player::new(reader);
     player.seek_index(player.total_events()).expect("replaying to the end");
     player.model().clone()
+}
+
+/// The sequencer's fault stops every layer: `record` says so and exits with
+/// failure, and the recording keeps the fault (a review found it exiting
+/// with success).
+#[test]
+fn a_fault_that_stops_every_layer_fails_the_recording() {
+    let dir = Dir::new("sequencer");
+    let path = dir.0.join("r.mvr");
+    let out = Command::new(MVIEWER)
+        .env("MVIEWER_PANIC", "sequencer")
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .args(["--", "sleep", "5"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{printed}");
+    assert!(printed.contains("the sequencer failed: panicked at "), "record prints the fault:\n{printed}");
+    assert!(printed.contains("a fault stopped every layer"), "record says why it failed:\n{printed}");
+    let model = replayed(&path);
+    let ledger = model.ledger();
+    assert_eq!(ledger.failed(), [Collector::Sequencer]);
+    let stopped = |l: Layer| ledger.layer(l).is_some_and(|st| st.stopped.is_some());
+    assert!(Layer::ALL.into_iter().all(stopped), "{ledger:?}");
 }
 
 #[test]

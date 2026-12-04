@@ -926,9 +926,14 @@ fn record(
             );
         }
     }
-    // Scripts and CI jobs see a recording that could not be finished.
+    // Scripts and CI jobs see a recording that could not be finished, and
+    // one that a fault stopped whole, as the sequencer's does: every layer
+    // stopped, nothing after it was recorded.
     if !complete {
         bail!("the recording is incomplete");
+    }
+    if mv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
+        bail!("collection failed: a fault stopped every layer");
     }
     Ok(())
 }

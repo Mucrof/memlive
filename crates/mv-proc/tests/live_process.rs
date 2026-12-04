@@ -156,6 +156,29 @@ fn poller_builds_the_model_and_reports_exit() {
     drop(poller);
 }
 
+/// With nobody to tell any more (the sequencer failed, dropping what it
+/// read from), the poller watches for the program's end as after a fault of
+/// its own: a launched program goes on until the session ends. A review
+/// found it ended at once.
+#[test]
+fn a_launched_program_outlives_a_stream_that_is_gone() {
+    let child = sleeper();
+    let pid = child.id();
+    let (tx, rx) = mpsc::sync_channel(1);
+    drop(rx);
+    let cfg = PollConfig { interval: Duration::from_millis(20), ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, Some(child), tx);
+    // Its state in /proc: None once it has ended and been waited for.
+    let state = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next())
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(state().is_some_and(|s| s != 'Z'), "the program was ended: {:?}", state());
+    drop(poller);
+    assert_eq!(state(), None, "the session's end ends it");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

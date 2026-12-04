@@ -167,19 +167,11 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     let finished = mv_core::fault::guard_sending(Collector::Poller, stops, monotonic_ns, &tx, || {
         poll(pid, cfg, &mut child, &tx, stop)
     });
-    let finished = finished.unwrap_or_else(|| {
-        // The program's end is still told, so that a session that ends
-        // with the program does; a launched program goes on until then, or
-        // until the session ends, as it would have with the poller.
-        while !stop.load(Ordering::Relaxed) {
-            if let Some(exit) = ended(pid, &mut child) {
-                let _ = tx.send(Message::Events(vec![exit]));
-                return true;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        false
-    });
+    // After a fault, or with nobody to tell any more (the sequencer
+    // failed), the program's end is still watched for, so that a session
+    // that ends with the program does; a launched program goes on until
+    // then, or until the session ends, as it would have with the poller.
+    let finished = finished == Some(true) || watch_for_end(pid, &mut child, &tx, stop);
     // A program that ended after the last tick, as the session stopped
     // (ticks are a second apart when eBPF traces the program), still has
     // its end told, and recorded.
@@ -191,6 +183,19 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     if !finished && let Some(c) = child.as_mut() {
         terminate(c);
     }
+}
+
+/// Watches for the program's end alone, without snapshots, until the
+/// session stops; true when it came, told to whoever still listens.
+fn watch_for_end(pid: u32, child: &mut Option<Child>, tx: &SyncSender<Message>, stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(exit) = ended(pid, child) {
+            let _ = tx.send(Message::Events(vec![exit]));
+            return true;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 /// The program's end, if it has come: the exit status of a program mviewer
