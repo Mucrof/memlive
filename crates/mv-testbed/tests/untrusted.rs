@@ -1003,6 +1003,14 @@ int main(void) {
 }
 "#;
 
+/// How the program's allocations are traced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Ebpf,
+    Run,
+    Attach,
+}
+
 /// A program run from a directory whose name is not UTF-8, so that its
 /// path in its maps is not either: its allocations have whole stacks, and
 /// their frames are named (their sites). As root, through eBPF, whose
@@ -1015,7 +1023,28 @@ fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
         eprintln!("skipped: needs root for eBPF, or an mviewer built with the preload agent");
         return;
     }
-    let dir = scratch("utf8");
+    not_utf8(if root { Via::Ebpf } else { Via::Run });
+}
+
+/// The same with the agent loaded into the running program, as root:
+/// attach refused it, having read the maps as text to find a thread with
+/// stack to spare, which failed on the path.
+#[test]
+fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites_under_attach() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    not_utf8(Via::Attach);
+}
+
+/// See [`a_program_whose_path_is_not_utf8_has_its_stacks_and_sites`].
+fn not_utf8(via: Via) {
+    let dir = scratch(&format!("utf8-{via:?}"));
     let bin = dir.join(OsStr::from_bytes(b"\xff\xfe-not-utf8"));
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("chain");
@@ -1025,27 +1054,43 @@ fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
     }
     std::fs::rename(dir.join("chain"), &exe).unwrap();
     let (tx, rx) = mv_core::pipeline();
+    let mut tx = Some(tx);
     let mut cmd = Command::new(&exe);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    // Either collector, and the program, live until the end of the test.
-    let (child, collector): (Child, Box<dyn std::any::Any>) = if root {
-        let child = cmd.spawn().expect("starting the program");
-        let tracer = mv_trace::Tracer::start(child.id(), mv_trace::TraceConfig::default(), tx, None).expect("eBPF");
-        (child, Box::new(tracer))
-    } else {
-        let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-        for (k, v) in agent.env() {
-            cmd.env(k, v);
+    // The collector, and the program, live until the end of the test.
+    let (child, mut collector): (Child, Box<dyn std::any::Any>) = match via {
+        Via::Ebpf => {
+            let child = cmd.spawn().expect("starting the program");
+            let tracer =
+                mv_trace::Tracer::start(child.id(), mv_trace::TraceConfig::default(), tx.take().unwrap(), None)
+                    .expect("eBPF");
+            (child, Box::new(tracer))
         }
-        let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
-        agent.set_target(held.pid());
-        let reader = agent.start(held.pid(), tx, mv_proc::clock::monotonic_ns, None).expect("starting the reader");
-        (held.release().expect("starting the program"), Box::new(reader))
+        Via::Run => {
+            let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+            for (k, v) in agent.env() {
+                cmd.env(k, v);
+            }
+            let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+            agent.set_target(held.pid());
+            let reader = agent
+                .start(held.pid(), tx.take().unwrap(), mv_proc::clock::monotonic_ns, None)
+                .expect("starting the reader");
+            (held.release().expect("starting the program"), Box::new(reader))
+        }
+        Via::Attach => (cmd.spawn().expect("starting the program"), Box::new(())),
     };
     let mut child = Reap(child);
     let mut stdin = child.0.stdin.take().expect("piped");
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    if via == Via::Attach {
+        let pid = child.0.id();
+        let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+        let reader =
+            agent.start(pid, tx.take().unwrap(), mv_proc::clock::monotonic_ns, None).expect("starting the reader");
+        collector = Box::new(reader);
+    }
     stdin.write_all(b"g").unwrap();
     let mut frames: HashMap<_, Vec<u64>> = HashMap::new();
     let mut names: HashMap<_, Vec<Arc<str>>> = HashMap::new();
