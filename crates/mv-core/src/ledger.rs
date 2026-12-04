@@ -582,13 +582,22 @@ impl Ledger {
         self.method = Some((ts_ns, method));
     }
 
-    /// A comparison with /proc begun at `started_ns` made the model agree
-    /// with it, at `ts_ns`: the mappings and the threads heal if their last
-    /// loss came before the comparison began. The poller lists threads in
-    /// the same pass as the mappings.
+    /// A comparison with /proc begun at `started_ns` made the model agree with
+    /// it, at `ts_ns`: the mappings heal if their last loss came before the
+    /// comparison began, and so do the threads, unless a record of theirs did
+    /// not fit the eBPF ring since they degraded. The poller lists threads in
+    /// the same pass as the mappings, but tells only what changed since its own
+    /// last list: a thread that started and ended between two, whose end was
+    /// such a record, stays in the model, and no comparison finds it.
     pub fn synced(&mut self, ts_ns: u64, started_ns: u64) {
         self.heal(Layer::Mappings, started_ns, ts_ns, Heal::Synced);
-        self.heal(Layer::Threads, started_ns, ts_ns, Heal::Synced);
+        let since = self.layer(Layer::Threads).and_then(|st| st.degraded_since);
+        let unseen_end = since.is_some_and(|since| {
+            self.losses.iter().any(|(loss, t)| *loss == Loss::EbpfRing(Layer::Threads) && t.last_ns >= since)
+        });
+        if !unseen_end {
+            self.heal(Layer::Threads, started_ns, ts_ns, Heal::Synced);
+        }
     }
 
     /// A complete heap walk of the moment `ts_ns` corrected every block: the
@@ -762,6 +771,21 @@ mod tests {
         let st = *l.layer(Layer::Heap).unwrap();
         assert_eq!((st.degraded_since, st.lost), (Some(300), 2));
         assert_eq!(l.count(Loss::AgentRing), 9);
+    }
+
+    /// A thread's end lost in the eBPF ring is not found by a comparison
+    /// with /proc: the poller tells only what changed since its own last
+    /// list, and a thread that came and went between two stays in the
+    /// model. The threads stay degraded; the mappings heal (a review
+    /// found the threads healed).
+    #[test]
+    fn threads_whose_records_did_not_fit_do_not_heal_at_a_sync() {
+        let mut l = Ledger::default();
+        l.lost(100, Loss::EbpfRing(Layer::Threads), 1);
+        l.lost(100, Loss::EbpfRing(Layer::Mappings), 1);
+        l.synced(250, 101);
+        assert!(l.layer(Layer::Threads).unwrap().is_marked());
+        assert!(!l.layer(Layer::Mappings).unwrap().is_marked());
     }
 
     #[test]
