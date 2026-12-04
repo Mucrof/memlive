@@ -22,7 +22,8 @@
 //!
 //! The pidfd also says when the process has ended, by becoming readable, so
 //! that the poller learns it at once, and it cannot name another process
-//! that took the same pid since.
+//! that took the same pid since. A zombie's stat file, read by pid, is
+//! taken for the process's only if the zombie started when it did.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -69,6 +70,11 @@ struct Notes {
 #[derive(Debug)]
 pub struct ExitWatch {
     pid: u32,
+    /// When the process started (field 22 of its stat file, in clock ticks
+    /// since boot), read as its pidfd was opened: a zombie at its pid is it
+    /// only if it started then. None for a program mviewer launched, whose
+    /// status `wait` gives, or when it could not be read.
+    start: Option<u64>,
     /// The process's pidfd, for one mviewer did not launch, or why there
     /// is none.
     pidfd: Result<OwnedFd, String>,
@@ -79,13 +85,18 @@ impl ExitWatch {
     /// For a process mviewer attached to: opens its pidfd now, while it
     /// runs, so that the kernel keeps its status for mviewer.
     pub fn attached(pid: u32) -> ExitWatch {
-        ExitWatch { pid, pidfd: pidfd_open(pid), notes: Mutex::default() }
+        // Read on both sides of the pidfd's opening: should the pid go to
+        // another process in between, the two differ, and neither is kept.
+        let before = start_time(pid);
+        let pidfd = pidfd_open(pid);
+        let start = before.filter(|&t| start_time(pid) == Some(t));
+        ExitWatch { pid, start, pidfd, notes: Mutex::default() }
     }
 
     /// For a program mviewer launched, whose status `wait` gives: only what
     /// eBPF adds to it.
     pub fn launched(pid: u32) -> ExitWatch {
-        ExitWatch { pid, pidfd: Err("mviewer started it".into()), notes: Mutex::default() }
+        ExitWatch { pid, start: None, pidfd: Err("mviewer started it".into()), notes: Mutex::default() }
     }
 
     pub fn pid(&self) -> u32 {
@@ -194,11 +205,17 @@ impl ExitWatch {
         let deadline = Instant::now() + REAP_WAIT;
         let mut hidden = false;
         loop {
-            match zombie_status(self.pid) {
+            let zombie = match self.start {
+                Some(start) => zombie_status(self.pid, start),
+                // Nothing would tell the process's zombie from another's.
+                None => Zombie::None,
+            };
+            match zombie {
                 Zombie::Status(status) => return Ok(status),
                 // Its parent may reap it soon, and the pidfd then tell.
                 Zombie::Hidden => hidden = true,
-                Zombie::None => {}
+                // Reaped: the pidfd tells, where the kernel keeps it.
+                Zombie::None | Zombie::Another => {}
             }
             // A status the kernel hid comes first in why it is unknown.
             let why = |rest: String| if hidden { format!("{HIDDEN}; {rest}") } else { rest };
@@ -305,13 +322,30 @@ enum Zombie {
     Status(i32),
     /// Hidden from mviewer: the kernel wrote 0 in its place.
     Hidden,
+    /// Another process's: one that took the pid once the process's parent
+    /// had reaped it.
+    Another,
 }
 
-/// The status of `pid` while it is a zombie: `/proc/PID/stat`'s last field
-/// (the 52nd), the leader thread's status, which is the process's.
-fn zombie_status(pid: u32) -> Zombie {
+/// The status of `pid` while it is a zombie, if it started at `start`:
+/// `/proc/PID/stat`'s last field (the 52nd), the leader thread's status,
+/// which is the process's.
+fn zombie_status(pid: u32, start: u64) -> Zombie {
     let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else { return Zombie::None };
-    zombie_status_in(&String::from_utf8_lossy(&stat), || may_trace(pid))
+    zombie_status_in(&String::from_utf8_lossy(&stat), start, || may_trace(pid))
+}
+
+/// When process `pid` started: field 22 of its stat file, in clock ticks
+/// since boot.
+fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    stat_fields(&String::from_utf8_lossy(&stat))?.get(22 - 3)?.parse().ok()
+}
+
+/// The fields of a stat file from the third on: the name, second, is in
+/// parentheses and may hold anything, so they start after the last ')'.
+fn stat_fields(stat: &str) -> Option<Vec<&str>> {
+    Some(stat.rsplit_once(')')?.1.split_whitespace().collect())
 }
 
 /// [`zombie_status`] from the text of a stat file. The kernel writes the
@@ -323,16 +357,19 @@ fn zombie_status(pid: u32) -> Zombie {
 /// ssh-agent does). A 0 is a status only where the kernel says that this
 /// reader may trace the process: by a 1 in field 35 (`wchan`), which it
 /// writes for a zombie and that reader only (as Linux 5.16 and later do),
-/// else as `may_trace` asks it (None: the zombie is gone).
-fn zombie_status_in(stat: &str, may_trace: impl FnOnce() -> Option<bool>) -> Zombie {
-    // The name, second, is in parentheses and may hold anything: the
-    // fields that follow start after the last ')'.
-    let Some((_, rest)) = stat.rsplit_once(')') else { return Zombie::None };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
+/// else as `may_trace` asks it (None: the zombie is gone). A zombie that
+/// did not start at `start` (field 22) is another process's.
+fn zombie_status_in(stat: &str, start: u64, may_trace: impl FnOnce() -> Option<bool>) -> Zombie {
+    let Some(fields) = stat_fields(stat) else { return Zombie::None };
     // Field `n` of the file, counted from 1.
     let field = |n: usize| fields.get(n - 3).copied();
     if field(3) != Some("Z") {
         return Zombie::None;
+    }
+    // In clock ticks (10 ms), far less than the kernel takes to hand out
+    // every other pid before one comes round again.
+    if field(22).and_then(|s| s.parse().ok()) != Some(start) {
+        return Zombie::Another;
     }
     match field(52).and_then(|s| s.parse().ok()) {
         None => Zombie::None,
@@ -365,26 +402,36 @@ mod tests {
     /// last field; a running process's says nothing. To a reader that may
     /// not trace the process, the kernel writes 0 for the status and for
     /// field 35 (`wchan`): a 0 is a status only with a 1 there, or where the
-    /// kernel says otherwise that the reader may trace the process.
+    /// kernel says otherwise that the reader may trace the process. A
+    /// zombie that started at another time (field 22) is another process's.
     #[test]
     fn a_zombie_s_status_is_its_stat_file_s_last_field() {
-        // Fields 3 (the state) to 52 (the status, last), all 0 but three.
+        // Fields 3 (the state) to 52 (the status, last), all 0 but four:
+        // the process started at 777.
         let stat = |state: &'static str, wchan: &'static str, status: &'static str| {
             let mut fields = ["0"; 50];
-            (fields[3 - 3], fields[35 - 3], fields[52 - 3]) = (state, wchan, status);
+            (fields[3 - 3], fields[22 - 3], fields[35 - 3], fields[52 - 3]) = (state, "777", wchan, status);
             format!("4242 (a (b) c) {}", fields.join(" "))
         };
         // What the kernel says otherwise: the reader may not trace it.
-        let read = |stat: &str| zombie_status_in(stat, || Some(false));
+        let read = |stat: &str| zombie_status_in(stat, 777, || Some(false));
         assert_eq!(read(&stat("Z", "1", "139")), Zombie::Status(139));
         assert_eq!(ExitInfo::from_wait_status(139).signal, Some(11));
         assert_eq!(read(&stat("S", "1", "139")), Zombie::None);
-        assert_eq!(read("4242 (old) Z 1 0 0"), Zombie::None, "a kernel before 3.5 writes no status");
+        // A kernel before 3.5 wrote 44 fields, the status not among them.
+        let mut old = ["0"; 42];
+        (old[3 - 3], old[22 - 3]) = ("Z", "777");
+        assert_eq!(read(&format!("4242 (old) {}", old.join(" "))), Zombie::None, "a kernel before 3.5");
         assert_eq!(read(&stat("Z", "0", "0")), Zombie::Hidden);
         assert_eq!(read(&stat("Z", "1", "0")), Zombie::Status(0));
         assert_eq!(read(&stat("Z", "0", "768")), Zombie::Status(768), "never hidden as itself");
-        assert_eq!(zombie_status_in(&stat("Z", "0", "0"), || Some(true)), Zombie::Status(0), "a kernel before 5.16");
-        assert_eq!(zombie_status_in(&stat("Z", "0", "0"), || None), Zombie::None, "reaped meanwhile");
+        assert_eq!(
+            zombie_status_in(&stat("Z", "0", "0"), 777, || Some(true)),
+            Zombie::Status(0),
+            "a kernel before 5.16"
+        );
+        assert_eq!(zombie_status_in(&stat("Z", "0", "0"), 777, || None), Zombie::None, "reaped meanwhile");
+        assert_eq!(zombie_status_in(&stat("Z", "1", "139"), 778, || Some(true)), Zombie::Another, "started later");
     }
 
     /// A process of the test's own that a shell starts and reaps: its
@@ -468,6 +515,43 @@ mod tests {
             assert_eq!(info.code, Some(3), "{info:?} {why:?}");
         } else {
             assert!(info.code == Some(3) || why.is_some(), "{info:?} {why:?}");
+        }
+    }
+
+    /// The state of process `pid`, as the third field of its stat file
+    /// gives it ('Z' for a zombie).
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?.1.trim_start().chars().next()
+    }
+
+    /// Once the process watched has been reaped, a zombie at its pid is
+    /// another process's, one that took the pid since. Only root chooses a
+    /// pid, so a zombie of the test's own, at a pid of its own, stands for
+    /// it here: its status, code 42, is never taken for the watched one's.
+    #[test]
+    fn a_zombie_that_took_the_pid_is_not_taken_for_the_process() {
+        use std::process::Command;
+        let mut watched = Command::new("sleep").arg("30").spawn().expect("starting sleep");
+        let mut watch = ExitWatch::attached(watched.id());
+        // SAFETY: a signal to the test's own child.
+        unsafe { libc::kill(watched.id() as i32, libc::SIGTERM) };
+        watched.wait().unwrap();
+        // Start times count in clock ticks of 10 ms: the other process
+        // starts in a later one, as one that took the pid would.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut other = Command::new("sh").args(["-c", "exit 42"]).spawn().expect("starting sh");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state(other.id()) != Some('Z') {
+            assert!(Instant::now() < deadline, "sh did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        watch.pid = other.id();
+        let (info, why) = watch.info(None);
+        other.wait().unwrap();
+        assert_ne!(info.code, Some(42), "another process's status, taken for the watched one's: {why:?}");
+        if kernel_keeps_status() {
+            assert_eq!(info.signal, Some(libc::SIGTERM), "{info:?} {why:?}");
         }
     }
 }
