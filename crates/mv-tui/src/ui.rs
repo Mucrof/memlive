@@ -166,35 +166,8 @@ fn inspector_width(app: &App, body_width: u16) -> u16 {
 
 // ----- header ------------------------------------------------------------
 
-fn signal_name(sig: i32) -> &'static str {
-    match sig {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        4 => "SIGILL",
-        5 => "SIGTRAP",
-        6 => "SIGABRT",
-        7 => "SIGBUS",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        10 => "SIGUSR1",
-        11 => "SIGSEGV",
-        12 => "SIGUSR2",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        _ => "signal",
-    }
-}
-
 fn exit_text(app: &App) -> Option<String> {
-    let info = app.view().exited()?;
-    Some(match (info.code, info.signal) {
-        (Some(code), _) => format!("exited with code {code}"),
-        (None, Some(sig)) => format!("killed by {} ({sig})", signal_name(sig)),
-        // Only a parent can collect a process's exit status.
-        (None, None) => "exited (status unknown: not our child)".to_string(),
-    })
+    Some(app.view().exited()?.describe())
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {

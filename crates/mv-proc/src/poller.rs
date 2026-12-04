@@ -22,6 +22,7 @@ use mv_core::reconcile::diff_threads;
 use mv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
+use crate::exit::ExitWatch;
 use crate::launch::terminate;
 use crate::residency::SharedMaps;
 use crate::target::{self, MapsRead};
@@ -52,6 +53,9 @@ pub struct PollConfig {
     pub always_sync: bool,
     /// What to do when the collector that traces the address space fails.
     pub fallback: Option<Fallback>,
+    /// How the process ends: for one mviewer did not launch, its pidfd says
+    /// when, and the status is read there.
+    pub exit: Option<Arc<ExitWatch>>,
 }
 
 /// When the collector that traces the address space fails, the poller takes
@@ -74,6 +78,7 @@ impl Default for PollConfig {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            exit: None,
         }
     }
 }
@@ -155,15 +160,56 @@ impl Image {
     }
 }
 
-fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
+/// How a launched program ended, from `wait`, with what eBPF adds (the
+/// out-of-memory killer).
+fn exit_info(status: std::process::ExitStatus, exit: Option<&ExitWatch>) -> ExitInfo {
     use std::os::unix::process::ExitStatusExt;
-    ExitInfo { code: status.code(), signal: status.signal() }
+    match exit {
+        Some(w) => w.info(Some(status.into_raw())).0,
+        None => ExitInfo::from_wait_status(status.into_raw()),
+    }
+}
+
+/// How a process mviewer attached to ended, and a warning that says why it is
+/// unknown if it is.
+fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>) {
+    let (info, why) = match exit {
+        Some(w) => w.info(None),
+        None => (ExitInfo::default(), None),
+    };
+    (info, why.map(|why| format!("pid {pid} ended, and how is unknown: {why}")))
+}
+
+/// The end of a process mviewer attached to, as a tick.
+fn attached_exit(pid: u32, ts: u64, cfg: &PollConfig) -> Tick {
+    let (info, warning) = attached_end(pid, cfg.exit.as_deref());
+    Tick::Exited(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
+}
+
+/// The events that tell the end: the warning that says why how it ended is
+/// unknown, kept as the poller's, then the end itself.
+fn end_events(exit: Event, warning: Option<String>) -> Vec<Event> {
+    let mut events: Vec<Event> =
+        warning.map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).into_iter().collect();
+    events.push(exit);
+    events
+}
+
+/// Whether a process mviewer attached to still runs: its pidfd says so if
+/// it has one, which knows a process whose first thread ended while others
+/// go on, and a pid taken by another process since.
+fn attached_alive(pid: u32, exit: Option<&ExitWatch>) -> bool {
+    match exit.and_then(|w| w.ended()) {
+        Some(ended) => !ended,
+        None => target::is_alive(pid),
+    }
 }
 
 fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
     // Its fault stops the address space and the threads only when nothing
     // traces them.
     let stops = if cfg.always_sync { Layers::NONE } else { Layers::of(&[Layer::Mappings, Layer::Threads]) };
+    let watch = cfg.exit.clone();
     let finished = mv_core::fault::guard_sending(Collector::Poller, stops, monotonic_ns, &tx, || {
         poll(pid, cfg, &mut child, &tx, stop)
     });
@@ -171,13 +217,15 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
         // The program's end is still told, so that a session that ends
         // with the program does; a launched program goes on until then, or
         // until the session ends, as it would have with the poller.
+        let watch = watch.as_deref();
         while !stop.load(Ordering::Relaxed) {
             let exit = match child.as_mut() {
-                Some(c) => c.try_wait().ok().flatten().map(exit_info),
-                None => (!target::is_alive(pid)).then(ExitInfo::default),
+                Some(c) => c.try_wait().ok().flatten().map(|status| (exit_info(status, watch), None)),
+                None => (!attached_alive(pid, watch)).then(|| attached_end(pid, watch)),
             };
-            if let Some(info) = exit {
-                let _ = tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::ProcPoll, Body::Exit(info))]));
+            if let Some((info, warning)) = exit {
+                let end = Event::new(monotonic_ns(), Source::ProcPoll, Body::Exit(info));
+                let _ = tx.send(Message::Events(end_events(end, warning)));
                 return true;
             }
             thread::sleep(Duration::from_millis(100));
@@ -228,8 +276,8 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
                     break false;
                 }
             }
-            Tick::Exited(event) => {
-                let _ = tx.send(Message::Events(vec![event]));
+            Tick::Exited(event, warning) => {
+                let _ = tx.send(Message::Events(end_events(event, warning)));
                 break true;
             }
         }
@@ -253,7 +301,7 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
                 break false;
             }
         }
-        sleep_unless_stopped(pause, stop);
+        sleep_unless_stopped(pause, stop, cfg.exit.as_deref());
     }
 }
 
@@ -265,7 +313,9 @@ fn next_pause(interval: Duration, busy: Duration) -> (Duration, bool) {
     if minimum > wanted { (minimum, true) } else { (wanted, false) }
 }
 
-fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+/// Sleeps `total`, or until stopped, or until the process ends, which its
+/// pidfd tells at once (an attached process's).
+fn sleep_unless_stopped(total: Duration, stop: &AtomicBool, exit: Option<&ExitWatch>) {
     let step = Duration::from_millis(10);
     let deadline = Instant::now() + total;
     while !stop.load(Ordering::Relaxed) {
@@ -273,13 +323,21 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
         if now >= deadline {
             return;
         }
-        thread::sleep(step.min(deadline - now));
+        match exit {
+            Some(w) if w.ended().is_some() => {
+                if w.wait(step.min(deadline - now)) {
+                    return;
+                }
+            }
+            _ => thread::sleep(step.min(deadline - now)),
+        }
     }
 }
 
 enum Tick {
     Continue(Vec<Event>, Option<String>),
-    Exited(Event),
+    /// The process ended: its exit, and a warning to give first.
+    Exited(Event, Option<String>),
 }
 
 fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -> Tick {
@@ -294,7 +352,15 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             c.try_wait()
         }
     {
-        return Tick::Exited(Event::new(ts, Source::Launcher, Body::Exit(exit_info(status))));
+        return Tick::Exited(
+            Event::new(ts, Source::Launcher, Body::Exit(exit_info(status, cfg.exit.as_deref()))),
+            None,
+        );
+    }
+    // An attached process that ended: its pidfd says so at once, before
+    // its pid can name another process.
+    if child.is_none() && cfg.exit.as_ref().and_then(|w| w.ended()) == Some(true) {
+        return attached_exit(pid, ts, cfg);
     }
 
     let mut events = Vec::new();
@@ -339,8 +405,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 // A zombie child: its exit status is collected on the next tick.
                 return Tick::Continue(events, None);
             }
-            if !target::is_alive(pid) {
-                return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+            if !attached_alive(pid, cfg.exit.as_deref()) {
+                return attached_exit(pid, ts, cfg);
             }
         }
         Err(e) => {
@@ -349,8 +415,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 warning = Some(format!("{e:#}"));
                 st.warned = true;
             }
-            if !target::is_alive(pid) && child.is_none() {
-                return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+            if child.is_none() && !attached_alive(pid, cfg.exit.as_deref()) {
+                return attached_exit(pid, ts, cfg);
             }
         }
     }

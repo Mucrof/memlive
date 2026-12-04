@@ -7,6 +7,10 @@
 //! a process makes finds its block: none is "from before tracing". The parent
 //! is still traced once its children have exited.
 //!
+//! How a process ends: as root, the end of a process mviewer attached to, which
+//! only its parent learns from `wait`, is told by eBPF, with what no status
+//! says, that the out-of-memory killer killed it.
+//!
 //! Needs root (eBPF). Without it the test says so and passes; run the test
 //! binary under sudo.
 
@@ -20,9 +24,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
-use mv_core::{Message, Model, Source};
+use mv_core::{Body, Message, Model, Source};
+use mv_proc::exit::ExitWatch;
+use mv_proc::{PollConfig, Poller};
 use mv_trace::agent::{Agent, AgentConfig};
-use mv_trace::{Streams, TraceConfig, Tracer};
+use mv_trace::{AllocMode, Streams, TraceConfig, Tracer};
 
 /// A stream the tracer opened: parent, child, whether it is a fork, and
 /// the child's events.
@@ -257,6 +263,64 @@ fn forked_children_are_followed_by_the_agent() {
     let program = Program::run(held.release().expect("starting the program"));
     follow_and_check_with(program, rx, &streams, None);
     drop(reader);
+}
+
+/// python3, in a scope of its own whose memory is held to 64 MiB so that
+/// it cannot take the machine's: once watched, it writes 1 MiB after 1 MiB
+/// until the kernel kills it. Its parent, the test, reaps it at once; the
+/// tracer and the poller, attached as `mviewer record -p PID` attaches, say
+/// it was killed by SIGKILL, chosen by the out-of-memory killer.
+#[test]
+fn an_attached_program_killed_by_the_out_of_memory_killer_is_told_so() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    const EAT: &str = "import sys\nprint('ready', flush=True)\nsys.stdin.readline()\nheld = []\n\
+                       while True:\n    held.append(b'x' * (1 << 20))\n";
+    // `systemd-run --scope` puts itself in the new scope, then becomes
+    // python3: the pid stays the test's child.
+    let scope = ["--scope", "--collect", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "--"];
+    let mut victim = Command::new("systemd-run")
+        .args(scope)
+        .args(["python3", "-c", EAT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting python3 in a scope of its own");
+    let pid = victim.id();
+    let mut ready = String::new();
+    BufReader::new(victim.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let watch = Arc::new(ExitWatch::attached(pid));
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, exit: Some(watch.clone()), ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx.clone(), None).expect("starting eBPF tracing");
+    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+    let poller = Poller::spawn(pid, PollConfig { exit: Some(watch.clone()), ..PollConfig::default() }, None, tx);
+    let mut stdin = victim.stdin.take().unwrap();
+    stdin.write_all(b"go\n").unwrap();
+    drop(stdin);
+    let reaper = std::thread::spawn(move || victim.wait().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exit = loop {
+        assert!(Instant::now() < deadline, "no end of python3 came");
+        if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(100))
+            && let Some(info) = events.iter().find_map(|e| match e.body {
+                Body::Exit(info) => Some(info),
+                _ => None,
+            })
+        {
+            break info;
+        }
+    };
+    drop(poller);
+    drop(tracer);
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(reaper.join().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(watch.traced_status(), Some(libc::SIGKILL), "eBPF saw the last thread end");
+    assert_eq!((exit.signal, exit.oom_killed), (Some(libc::SIGKILL), true), "{exit:?}");
+    assert_eq!(exit.describe(), "killed by the out-of-memory killer (SIGKILL)");
 }
 
 #[cfg(not(forks_program))]

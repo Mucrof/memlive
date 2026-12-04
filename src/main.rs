@@ -573,6 +573,7 @@ impl PollArgs {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            exit: None,
         })
     }
 }
@@ -854,7 +855,7 @@ fn record(
         eprintln!("lost: {}", said.summary());
     }
     match exit {
-        Some(info) => eprintln!("the program {}", describe_exit(info)),
+        Some(info) => eprintln!("the program {}", info.sentence()),
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
         None => eprintln!("recorded for {:.0?}", started.elapsed()),
     }
@@ -903,14 +904,6 @@ fn record(
         bail!("the recording is incomplete");
     }
     Ok(())
-}
-
-fn describe_exit(info: mv_core::ExitInfo) -> String {
-    match (info.code, info.signal) {
-        (Some(code), _) => format!("exited with code {code}"),
-        (None, Some(sig)) => format!("was killed by signal {sig}"),
-        (None, None) => "exited".to_string(),
-    }
 }
 
 #[cfg(feature = "collect")]
@@ -1016,6 +1009,7 @@ fn start_tracer(
     injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
+    exit: &Arc<mv_proc::exit::ExitWatch>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
@@ -1038,6 +1032,7 @@ fn start_tracer(
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
+        exit: Some(exit.clone()),
         ..Default::default()
     };
     // Children are followed from their fork: by the tracer, and for a
@@ -1506,6 +1501,13 @@ impl Collectors {
         // Pages of 4 KiB, which mviewer counts in.
         mv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
+        // How the program ends: of one mviewer did not start, its pidfd, opened
+        // now while it runs.
+        let exit = Arc::new(match launch {
+            Some(_) => mv_proc::exit::ExitWatch::launched(pid),
+            None => mv_proc::exit::ExitWatch::attached(pid),
+        });
+        cfg.exit = Some(exit.clone());
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
@@ -1551,7 +1553,7 @@ impl Collectors {
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family)?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, &exit)?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks

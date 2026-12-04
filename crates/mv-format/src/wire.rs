@@ -90,10 +90,11 @@ pub struct Process {
 /// architecture and page size in each process's description, for the header of
 /// the viewer's recording; version 14, losses by kind, collectors' warnings and
 /// failures and the collection method as events, and the ledger they make in
-/// the model. New fields go into [`Process`], which comes after the version is
-/// checked, not into [`Hello`], whose fields an older or newer viewer must
-/// still decode to find the version.
-pub const VERSION: u32 = 14;
+/// the model; version 16, how a program ended beyond its status, a core dump
+/// and the out-of-memory killer. New fields go into [`Process`], which comes
+/// after the version is checked, not into [`Hello`], whose fields an older or
+/// newer viewer must still decode to find the version.
+pub const VERSION: u32 = 16;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

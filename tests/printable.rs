@@ -137,7 +137,7 @@ fn serve_prints_the_program_escaped() {
     loop {
         let line = lines.recv_timeout(Duration::from_secs(60)).expect("serve says when the program ends");
         printed.extend_from_slice(&line);
-        if String::from_utf8_lossy(&line).contains("exited with status") {
+        if String::from_utf8_lossy(&line).contains("exited with code") {
             break;
         }
     }

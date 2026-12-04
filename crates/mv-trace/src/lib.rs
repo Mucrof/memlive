@@ -14,6 +14,7 @@ pub mod agent;
 pub mod bpf_stack;
 pub mod calibrate;
 pub mod cfi;
+mod exits;
 pub mod frameless;
 pub mod inherit;
 pub mod inspect;
@@ -198,6 +199,8 @@ pub struct TraceConfig {
     /// (`ALLOC_STATE`, 16384 by default): set smaller only to test that the
     /// calls it loses are counted.
     pub alloc_state_entries: Option<u32>,
+    /// Where to tell how the target ends.
+    pub exit: Option<Arc<mv_proc::exit::ExitWatch>>,
 }
 
 impl Default for TraceConfig {
@@ -214,6 +217,7 @@ impl Default for TraceConfig {
             from_start: false,
             agent_allocs: false,
             alloc_state_entries: None,
+            exit: None,
         }
     }
 }
@@ -975,6 +979,7 @@ impl Tracer {
         layout.min_alloc = cfg.min_alloc;
         layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
         layout.follow_forks = streams.is_some() as u32;
+        exits::configure(&mut layout);
         Array::<_, Config>::try_from(ebpf.map_mut("CONFIG").context("CONFIG map")?)?.set(0, &layout, 0)?;
 
         let mut missing = Vec::new();
@@ -990,6 +995,9 @@ impl Tracer {
                 Err(e) if required => return Err(e.context(format!("eBPF program {prog}"))),
                 Err(e) => missing.push(format!("{prog}: {e:#}")),
             }
+        }
+        if let Some(watch) = &cfg.exit {
+            exits::attach(&mut ebpf, watch, &mut missing);
         }
 
         // Followed children need probes they inherit; without tracefs,
@@ -1104,6 +1112,7 @@ impl Tracer {
         let launch_exec = cfg.from_start;
         let target =
             Proc { tx: tx.clone(), translator, calls: CallCounts::default(), batch: Vec::new(), symbols: None };
+        let exits = exits::Exits::new(cfg.exit.clone());
         let reader = Reader {
             ebpf,
             ring,
@@ -1135,6 +1144,7 @@ impl Tracer {
             program_probed: true,
             verify_until,
             launch_exec,
+            exits,
         };
         let flag = stop.clone();
         let failed = Arc::new(AtomicBool::new(false));
@@ -1393,6 +1403,8 @@ struct Reader {
     /// A launched program is traced from before its exec, which is its
     /// start rather than a new program: that first exec is no epoch.
     launch_exec: bool,
+    /// How the target ends.
+    exits: exits::Exits,
 }
 
 /// Traced allocator calls so far, for what they cost the program.
@@ -1497,6 +1509,7 @@ impl Reader {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.calls.frees += (kind == kind::FREE) as u64;
                     p.translator.translate(&r, &mut p.batch);
+                    self.exits.see(&r);
                     if matches!(kind, kind::TASK_NEW | kind::TASK_EXIT | kind::EXEC) {
                         if kind == kind::EXEC && owner == self.pid && r.args[1] == 0 {
                             exec_at = Some(r.ts_ns);

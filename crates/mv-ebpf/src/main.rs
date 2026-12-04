@@ -45,6 +45,8 @@ use mv_ebpf_common::{
     MapRecord, NoteRecord, Record, WINDOW_WORDS, entered, func, kind, lost, role, rss,
 };
 
+mod exits;
+
 /// Thread group ids being watched, with their [`role`].
 #[map]
 static TARGETS: HashMap<u32, u32> = HashMap::with_max_entries(1024, 0);
