@@ -32,7 +32,13 @@ fn sample_app() -> App {
         ..TargetSummary::default()
     });
     app.truecolor = true;
-    app.ingest(Message::Events(vec![
+    app.ingest(Message::Events(sample_events()));
+    app
+}
+
+/// The events of [`sample_app`]'s process.
+fn sample_events() -> Vec<Event> {
+    vec![
         vma(0x5555_5555_4000, 0x5555_5555_6000, "r--p", 11, Some("/usr/bin/demo")),
         vma(0x5555_5555_6000, 0x5555_5555_9000, "r-xp", 11, Some("/usr/bin/demo")),
         vma(0x5555_5555_9000, 0x5555_5555_a000, "rw-p", 11, Some("/usr/bin/demo")),
@@ -44,8 +50,7 @@ fn sample_app() -> App {
         vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
         Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
         Event::new(1, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
-    ]));
-    app
+    ]
 }
 
 fn render(app: &mut App, w: u16, h: u16) -> String {
@@ -133,6 +138,86 @@ fn terminals_a_row_or_two_tall_do_not_panic() {
             render(&mut empty, w, h);
         }
     }
+}
+
+/// Terminals from 0×0 to 4×4 cells draw every tab, in every color mode, live,
+/// paused and replaying, with each of the views that take the place of the map
+/// or of the screen (the full-screen timeline, the hex view, a prompt, a
+/// biography, a selection, a difference), without a panic.
+#[test]
+fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
+    use mv_tui::palette::ColorMode;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    let heap = 0x5555_5557_0000u64;
+    let mut events = sample_events();
+    events.extend([
+        ebpf(Body::HeapTraced { from_start: true }),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000] }),
+        ebpf(Body::Alloc { addr: heap + 0x10, size: 4000, stack: 1 }),
+        ebpf(Body::Alloc { addr: heap + 0x2000, size: 100, stack: 1 }),
+    ]);
+    let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-tiny.mvr", std::process::id()));
+    let header = mv_format::Header { version: mv_format::file::VERSION, target_pid: 4242, ..Default::default() };
+    let mut w = mv_format::Writer::create(&path, &header, mv_format::WriterConfig::default()).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    w.finish().unwrap();
+    let modes = [
+        ColorMode::Kind,
+        ColorMode::Perms,
+        ColorMode::Object,
+        ColorMode::Pages,
+        ColorMode::Writes,
+        ColorMode::Accesses,
+        ColorMode::Sharing,
+        ColorMode::Site,
+        ColorMode::Thread,
+        ColorMode::Arena,
+        ColorMode::Age,
+        ColorMode::Size,
+    ];
+    let views: [&[char]; 7] = [&[], &['t'], &['x'], &['g'], &['B'], &['v', 'l'], &['d']];
+    for state in ["live", "paused", "replaying"] {
+        for tab in Tab::ALL {
+            for mode in modes {
+                for keys in views {
+                    let mut app = match state {
+                        "replaying" => {
+                            sample_app().replaying(mv_format::Player::new(mv_format::Reader::open(&path).unwrap()))
+                        }
+                        _ => sample_app(),
+                    };
+                    if state != "replaying" {
+                        app.ingest(Message::Events(events[sample_events().len()..].to_vec()));
+                    }
+                    if state == "paused" {
+                        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+                    }
+                    app.tab = tab;
+                    app.color_mode = mode;
+                    for &k in keys {
+                        app.handle_key(KeyEvent::from(KeyCode::Char(k)));
+                    }
+                    for w in 0..=4 {
+                        for h in 0..=4 {
+                            let screen =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| quiet_render(&mut app, w, h)));
+                            assert!(screen.is_ok(), "{w}×{h}, {state}, {tab:?}, {mode:?}, keys {keys:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Draws `app` on a terminal of `w` by `h` cells, printing nothing.
+fn quiet_render(app: &mut App, w: u16, h: u16) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
 }
 
 /// The cell holding the last byte of the address space ends at 2^64.
