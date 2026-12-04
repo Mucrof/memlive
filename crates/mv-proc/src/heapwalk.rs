@@ -980,10 +980,26 @@ fn find_arenas(
     // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info.
     // A heap's mapping may have been merged with an anonymous mapping just
     // below it (a block mapped on its own, a part of a main arena that is
-    // not contiguous), so every boundary inside a mapping is looked at.
+    // not contiguous), so every boundary inside a mapping is looked at;
+    // but only one the program wrote, as glibc writes a heap's record when
+    // it makes the heap. Reading the others made the kernel map them, with
+    // their page tables: 272 MiB charged to a program that reserved 4 TiB
+    // and touched none of it.
     let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
     for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
-        for at in (v.start.next_multiple_of(HEAP_MAX)..v.end).step_by(HEAP_MAX as usize) {
+        let first = v.start.next_multiple_of(HEAP_MAX);
+        if first >= v.end {
+            continue;
+        }
+        let written = mem.written(first, v.end);
+        for at in (first..v.end).step_by(HEAP_MAX as usize) {
+            let touched = match &written {
+                Some(runs) => runs.get(runs.partition_point(|r| r.1 <= at)).is_some_and(|r| r.0 <= at),
+                None => mem.written(at, at + PAGE).is_none_or(|r| !r.is_empty()),
+            };
+            if !touched {
+                continue;
+            }
             let Some(h) = read_bytes(mem, at, 40) else { continue };
             let (ar_ptr, prev, size, mprotect_size, pagesize) =
                 (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));

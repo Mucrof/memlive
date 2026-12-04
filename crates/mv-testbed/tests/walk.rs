@@ -382,3 +382,50 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
     assert!(cut > 0, "every budget walked the whole heap: the test reaches no budget's end");
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
 }
+
+/// The walker looks for the heaps of thread arenas at every 64 MiB boundary of
+/// the program's writable anonymous memory, and reads only the boundaries the
+/// program wrote. Reading the others made the kernel map them for the read,
+/// building page tables charged to the program for as long as the mapping
+/// lives: 4 MiB a walk for a reservation of 64 GiB the program never touched,
+/// 272 MiB for 4 TiB. The heaps are still found. It runs with the other tests
+/// here, as root, but needs none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn memory_the_program_reserved_and_never_touched_stays_untouched() {
+    use mv_proc::heapwalk::walk_process;
+
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["threads", "reserve=64"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    // Held open: the program waits on its input.
+    let _stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    let reserved = next_line(&lines, "reserved");
+    let (start, bytes) = (address(&reserved[1]), reserved[2].parse::<u64>().expect("a size"));
+    next_line(&lines, "ready");
+    // The program's page tables, in kB.
+    let page_tables = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the program's status");
+        let line = status.lines().find(|l| l.starts_with("VmPTE:")).expect("VmPTE");
+        line.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok()).expect("kB")
+    };
+    let before = page_tables();
+    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let after = page_tables();
+    eprintln!(
+        "{} GiB reserved at {start:#x}: page tables {before} kB before the walk, {after} kB after; {} arenas",
+        bytes >> 30,
+        walk.arenas.len()
+    );
+    assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
+    assert!(walk.arenas.iter().all(|a| !a.heaps.is_empty()), "an arena's heaps were not found");
+    assert!(after <= before + 256, "the walk built {} kB of page tables in the program", after - before);
+}

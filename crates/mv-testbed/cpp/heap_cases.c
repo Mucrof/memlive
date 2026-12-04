@@ -1,7 +1,7 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads] [stay] [many=N]
+ *   heap-cases [scattered] [threads] [stay] [many=N] [reserve=GIB]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -13,6 +13,10 @@
  * walk within a short budget. With "scattered", the main arena's memory is made
  * not contiguous first: after its first allocation a page is mapped where the
  * brk heap would grow, so that glibc has to take mappings of its own instead.
+ * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
+ * swap for them and never touched, as sanitizers and some runtimes reserve
+ * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
+ * walker must not touch them either.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
  * malloc_usable_size says), then "ready", and waits for lines on its
@@ -53,6 +57,8 @@ static size_t *changed[2];
 static size_t kept[2];
 /* With "many=N": the blocks each thread allocated, and how many. */
 static long many;
+/* With "reserve=GIB": the GiB mapped and never touched. */
+static long reserve_gib;
 static void **many_blocks[3];
 static long many_count[3];
 
@@ -146,6 +152,8 @@ int main(int argc, char **argv) {
         stay |= strcmp(argv[i], "stay") == 0;
         if (strncmp(argv[i], "many=", 5) == 0)
             many = atol(argv[i] + 5);
+        if (strncmp(argv[i], "reserve=", 8) == 0)
+            reserve_gib = atol(argv[i] + 8);
     }
     /* stdout's buffer, before anything is measured. */
     printf("heap-cases%s%s\n", scattered ? " scattered" : "", threads ? " threads" : "");
@@ -182,6 +190,15 @@ int main(int argc, char **argv) {
         for (long i = 0; i < many_count[k]; i++)
             if (many_blocks[k][i])
                 printf("block %p %zu\n", many_blocks[k][i], malloc_usable_size(many_blocks[k][i]));
+    if (reserve_gib > 0) {
+        size_t bytes = (size_t)reserve_gib << 30;
+        void *at = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (at == MAP_FAILED) {
+            perror("reserving memory");
+            return 1;
+        }
+        printf("reserved %p %zu\n", at, bytes);
+    }
     puts("ready");
     fflush(stdout);
     char line[64];
