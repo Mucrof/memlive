@@ -477,11 +477,11 @@ fn rust_programs_on_allocator_crates_say_what_is_not_traced_without_root() {
     }
 }
 
-/// The same programs stripped of their symbol tables, as release builds
+/// The same programs stripped of their symbol tables, as packaged programs
 /// often are: no symbol names the crate's functions, so neither uprobes nor
 /// the agent see its calls. mviewer finds the allocator by its messages,
-/// launched as the user or as root, and says that its allocations are not
-/// traced, and why.
+/// launched as the user or as root, and attached as root, and says that its
+/// allocations are not traced, and why.
 #[test]
 fn stripped_rust_programs_say_what_is_not_traced() {
     for (name, program) in rust_programs() {
@@ -489,8 +489,16 @@ fn stripped_rust_programs_say_what_is_not_traced() {
         // strip comes with the linker Rust builds with (binutils).
         let out = Command::new("strip").arg("-o").arg(&stripped.0).arg(program).output().expect("running strip");
         assert!(out.status.success(), "strip: {}", String::from_utf8_lossy(&out.stderr));
-        let (printed, _, _) = record_rust(stripped.0.to_str().unwrap(), false);
         let said = format!("the allocations of {name}, linked into the program");
-        assert!(printed.contains(&said) && printed.contains("no symbol table"), "{name}, stripped: {printed}");
+        // Attached, only root traces allocations, with the agent here.
+        let ways: &[bool] = if common::is_root() { &[false, true] } else { &[false] };
+        for &attach in ways {
+            let (printed, _, _) = record_rust(stripped.0.to_str().unwrap(), attach);
+            let how = if attach { "attached" } else { "launched" };
+            assert!(
+                printed.contains(&said) && printed.contains("no symbol table"),
+                "{name}, stripped, {how}: {printed}"
+            );
+        }
     }
 }
