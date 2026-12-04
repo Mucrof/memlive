@@ -4,6 +4,7 @@
  *   untrusted forge SIBLING
  *   untrusted images N
  *   untrusted forks N
+ *   untrusted orphan
  *   untrusted idle
  *   untrusted dlmopen
  *
@@ -50,6 +51,13 @@
  * own. It writes them in two halves: after the first it prints "half" and
  * waits for a line on its input. Then it prints "forged N", allocates and
  * frees the ten blocks, prints "done", and waits for its input to close.
+ *
+ * `orphan` forks a child with fork(), which the agent reports, prints
+ * "child PID" and ends. The child finds its ring as above and waits for a
+ * line "forge CHILD PARENT" on its input; it then takes a free ring and
+ * writes a record into it that says process PARENT forked CHILD, written
+ * as CHILD's own, allocates and frees the ten blocks, prints "done", and
+ * waits for its input to close.
  *
  * `idle` prints "waiting", then allocates and frees a block every 10 ms
  * while it waits for a line on its input (the test meanwhile replaces its
@@ -445,6 +453,48 @@ static void forge(pid_t sibling) {
     exit(0);
 }
 
+/* A ring of this process's own, taken from the free ones; prints "no free
+ * ring" and ends if there is none. */
+static struct ring *take_ring(struct rings found) {
+    struct header *h = (struct header *)found.base;
+    uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
+    if (i >= h->slots) {
+        puts("no free ring");
+        exit(1);
+    }
+    struct ring *r = ring_at(found.base, i, h->ring_bytes);
+    r->pid = getpid();
+    r->tid = gettid();
+    __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
+    return r;
+}
+
+/* See the comment at the top. */
+static void orphan(void) {
+    puts("waiting");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        exit(1);
+    }
+    if (child > 0) {
+        printf("child %d\n", child);
+        fflush(stdout);
+        exit(0);
+    }
+    struct rings found = find_rings();
+    char line[128];
+    unsigned named, parent;
+    if (!fgets(line, sizeof line, stdin) || sscanf(line, "forge %u %u", &named, &parent) != 2) {
+        puts("no orders");
+        exit(1);
+    }
+    struct header *h = (struct header *)found.base;
+    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, named, parent, named);
+    finish();
+}
+
 /* See the comment at the top. */
 static void idle(void) {
     puts("waiting");
@@ -466,7 +516,7 @@ static void idle(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|idle|dlmopen\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|idle|dlmopen\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
@@ -477,6 +527,8 @@ int main(int argc, char **argv) {
         images(atoi(argv[2]));
     else if (strcmp(argv[1], "forks") == 0 && argc == 3)
         forks(strtoull(argv[2], NULL, 10));
+    else if (strcmp(argv[1], "orphan") == 0)
+        orphan();
     else if (strcmp(argv[1], "idle") == 0)
         idle();
     else if (strcmp(argv[1], "dlmopen") == 0) {

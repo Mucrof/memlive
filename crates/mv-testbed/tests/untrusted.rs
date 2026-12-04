@@ -9,10 +9,10 @@
 //! agent, and counts what it could not read as lost. `untrusted forge` writes
 //! records that name processes as its children which are not, or not as the
 //! records say: mviewer follows only the children the kernel confirms, and
-//! counts the records of the others as lost. `untrusted images` and `forks`
-//! write records that would have the reader read one ring inside another
-//! without end, and a new child in every record: mviewer reads on, and its
-//! memory stays small.
+//! counts the records of the others as lost, also when a later process has the
+//! pid of the program. `untrusted images` and `forks` write records that would
+//! have the reader read one ring inside another without end, and a new child in
+//! every record: mviewer reads on, and its memory stays small.
 //!
 //! The files the program maps are the program's to replace: a C library
 //! replaced on disk, or replaced by links to `/dev/zero`, to a FIFO and to a
@@ -536,6 +536,115 @@ fn processes_named_as_children_are_followed_once_the_kernel_confirms_them_under_
         return;
     }
     forged_children(Load::Attach);
+}
+
+/// Starts `cmd` as process `pid`, which no process has, by setting the pid
+/// the kernel gave last (as root); `None` when others keep taking it first.
+#[cfg(untrusted_program)]
+fn spawn_with_pid(pid: u32, cmd: &mut Command) -> Option<Child> {
+    for _ in 0..1000 {
+        std::fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).ok()?;
+        let mut child = cmd.spawn().ok()?;
+        if child.id() == pid {
+            return Some(child);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return None;
+        }
+    }
+    None
+}
+
+/// When process `pid` started, in clock ticks since boot (field 22 of its
+/// stat file).
+#[cfg(untrusted_program)]
+fn start_tick(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(22 - 3)?.parse().ok()
+}
+
+/// Reads what the reader sends and the program's lines until the program
+/// said "done", a warning holds `why` and a refused record was counted, or
+/// `child` is followed: whether it was, and what was sent. Gives up after
+/// 30 s.
+#[cfg(untrusted_program)]
+fn refused_or_followed(
+    why: &str,
+    child: u32,
+    children: &Children,
+    lines: &Receiver<String>,
+    rx: &Receiver<Message>,
+) -> (bool, Tally) {
+    let (mut seen, mut done) = (Tally::default(), false);
+    let followed = || children.opened.lock().unwrap().iter().any(|(_, c, _)| *c == child);
+    let said = |seen: &Tally| seen.warnings.iter().any(|w| w.contains(why)) && seen.lost(Loss::AgentRefused) > 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(done && said(&seen)) && !followed() && Instant::now() < deadline {
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+        }
+        assert!(seen.take(rx), "the reader stopped: {seen:?}");
+    }
+    (followed(), seen)
+}
+
+/// `untrusted orphan`, as root: the program forks a child and ends, and a
+/// process started next under the program's pid starts one of its own,
+/// which the program's child then names, in a record written as that
+/// process's, as a child of the program's pid. The kernel confirms it as a
+/// child of that pid, but not of the process followed under it, which ended: it
+/// is refused. Before, the program's start was not recorded, and any process
+/// running under its pid passed for it.
+#[cfg(untrusted_program)]
+#[test]
+fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root to start a process under a given pid (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let children = Arc::new(Children::default());
+    let (mut child, mut stdin, lines, reader, rx) = launched(&["orphan"], Some(&children));
+    let pid = child.0.id();
+    let line = lines.recv_timeout(Duration::from_secs(30)).expect("the program's child");
+    assert!(line.starts_with("child "), "the program said {line}");
+    // Its start, while it is a zombie, not reaped yet.
+    let started = start_tick(pid).expect("the program's start");
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+    // The kernel gives a process's start to the clock tick (10 ms), by
+    // which the reader tells processes with one pid apart: a process
+    // started under the program's pid within the tick the program started
+    // in would pass for it, which a program cannot bring about without the
+    // privilege to choose pids, nor the pid come back to it that soon.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 600 & echo $!; wait"]).stdout(Stdio::piped());
+    let Some(later) = spawn_with_pid(pid, &mut cmd) else {
+        eprintln!("skipped: other processes took pid {pid} first");
+        return;
+    };
+    let mut later = Reap(later);
+    assert_ne!(start_tick(pid), Some(started), "the later process started in the program's tick");
+    let line = lines_of(&mut later.0).recv_timeout(Duration::from_secs(30)).expect("the pid of sleep");
+    let grandchild: u32 = line.parse().expect("a pid");
+    writeln!(stdin, "forge {grandchild} {pid}").expect("writing to the program's child");
+    let why = format!("{grandchild} (its parent, process {pid}, is not the process followed)");
+    let (followed, seen) = refused_or_followed(&why, grandchild, &children, &lines, &rx);
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(grandchild as i32, libc::SIGKILL) };
+    eprintln!("{seen:?}");
+    assert!(!followed, "process {grandchild}, a child of the later process {pid}, was followed");
+    assert!(seen.warnings.iter().any(|w| w.contains(&why)), "no warning says {why}: {seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
 }
 
 /// A directory of its own for a test, emptied first.

@@ -435,7 +435,9 @@ impl Agent {
         let shared = self.shared.clone();
         let detach = self.shared.clone();
         let fault_tx = tx.clone();
-        let target = Proc::new(tx, translator, None, None);
+        // When it started, as for a child: a later process with its pid,
+        // once it ended, is not the process followed (see `alive`).
+        let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t));
         let reader = Reader {
             shared: self.shared,
             stop: stop.clone(),
