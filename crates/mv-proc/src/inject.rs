@@ -209,6 +209,16 @@ pub struct Thread {
     /// Set once a call has not returned in time: the thread is left inside
     /// it, not given its own registers back (see the module documentation).
     stranded: bool,
+    /// Set as mviewer first sets the thread's registers, for a call: only
+    /// from then on are they put back through ptrace if need be, `saved`
+    /// holding them since the stop. Until a review found it, a stop that
+    /// failed before the registers were read put back the zeros `saved`
+    /// held then, should the thread have stopped meanwhile: on x86-64 the
+    /// kernel writes the instruction pointer, 0, before it refuses the
+    /// zero segment registers, and the thread, let go, dies of SIGSEGV
+    /// (seen by writing zeros into a stopped thread; the race itself,
+    /// under a millisecond wide, was not met).
+    borrowed: bool,
     /// Test-only (set by [`pause_after_first_call`]): the first call made
     /// through [`Thread::call`], once it has parked, hangs with the
     /// thread's registers still hijacked, so that a test can kill mviewer at
@@ -304,6 +314,7 @@ impl Thread {
             hangup: None,
             healthy: true,
             stranded: false,
+            borrowed: false,
             pause_test: PAUSE_AFTER_FIRST_CALL.load(std::sync::atomic::Ordering::Relaxed),
             calls: 0,
             running: false,
@@ -811,6 +822,9 @@ impl Thread {
             self.write(sp, &ret.to_ne_bytes())?;
         }
         regs::set_call(&mut r, func, values, sp, ret);
+        // Before the request: one the kernel refuses may have set some of
+        // the registers already.
+        self.borrowed = true;
         if !regs::set(self.tid, &r) {
             bail!("cannot set the registers of thread {}", self.tid);
         }
@@ -1383,9 +1397,10 @@ impl Drop for Thread {
     /// not return in time is let go inside, to park and leave by itself
     /// once mviewer's end of the pipe is closed; otherwise (a fault, a way
     /// out that did not bring it back, or a stop before the stub was made)
-    /// its registers and mask are put back through ptrace, and the page, if
-    /// any, is left in place. A thread that died meanwhile is collected
-    /// rather than detached (see `let_go`).
+    /// its registers, if a call has set them, and its mask are put back
+    /// through ptrace, and the page, if any, is left in place. A thread
+    /// that died meanwhile is collected rather than detached (see
+    /// `let_go`).
     fn drop(&mut self) {
         if self.stranded {
             self.hangup = None;
@@ -1406,8 +1421,12 @@ impl Drop for Thread {
             return;
         }
         self.hangup = None;
-        // The mask right after the registers, for the same reason.
-        self.restore();
+        // The mask right after the registers, for the same reason. The
+        // registers only once a call has set them: until then they are the
+        // thread's own, and `saved` may not hold them yet.
+        if self.borrowed {
+            self.restore();
+        }
         if self.masked {
             set_sigmask(self.tid, self.mask);
         }
