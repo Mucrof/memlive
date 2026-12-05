@@ -1674,17 +1674,19 @@ impl Reader {
     /// files it maps, and stopping its threads to read its memory when asked,
     /// as mviewer, which may be root; and the memory is the program's to write,
     /// so a record could name the init process, a process of another user or
-    /// one that started before the program. A child is confirmed when it wrote
-    /// the record itself; it still exists (a zombie too); its parent in the
-    /// kernel's eyes is `parent`, which mviewer follows and which still runs as
-    /// the process followed; it started after the agent's memory was made, as
-    /// every process the agent reports since does; and its files in /proc are
-    /// owned as the target's were when reading began, unless the target's were
-    /// root's. That owner is the process's effective user while that user may
-    /// read it, and root once it may not (it executed a setuid program, say):
-    /// mviewer never follows a process its program could not read itself. A
-    /// child whose parent ended before mviewer read its first record has
-    /// another parent by then, and is refused too.
+    /// one that started before the program. A child is confirmed when the
+    /// record names it as its writer (a field the program can write as it
+    /// likes: this keeps out only records not written as the agent writes them,
+    /// and against a forged one what follows is what holds); it still exists (a
+    /// zombie too); its parent in the kernel's eyes is `parent`, which mviewer
+    /// follows and which still runs as the process followed; it started after
+    /// the agent's memory was made, as every process the agent reports since
+    /// does; and its files in /proc are owned as the target's were when reading
+    /// began, unless the target's were root's. That owner is the process's
+    /// effective user while that user may read it, and root once it may not (it
+    /// executed a setuid program, say): mviewer never follows a process its
+    /// program could not read itself. A child whose parent ended before mviewer
+    /// read its first record has another parent by then, and is refused too.
     fn unconfirmed(&self, child: u32, parent: u32, writer: u32) -> Option<String> {
         if writer != child {
             return Some(format!("the record that names it is process {writer}'s"));
