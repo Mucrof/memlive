@@ -1420,7 +1420,8 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
     // The libraries its loader will map: asked only of glibc's loader, and
-    // not for a setuid program, since any other would run the program.
+    // not for a setuid program or one with file capabilities, since another
+    // loader, or glibc's in secure mode, would run the program.
     let objects = match &file {
         Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_objects(&path),
         _ => Vec::new(),
@@ -1445,6 +1446,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         _ if !mv_trace::agent::built_in() => Some("this mviewer was built without the preload agent".into()),
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
+        // Measured with glibc 2.43: a user without the program's file
+        // capabilities runs it in the loader's secure mode, which ignores
+        // LD_PRELOAD without a word.
+        Some(f) if f.capabilities => Some(
+            "the program has file capabilities (setcap), so for a user without them the loader runs it in secure \
+             mode, which ignores LD_PRELOAD"
+                .into(),
+        ),
         Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
         Some(_) if loader_blocker.is_some() => loader_blocker.clone(),
         // A malloc library the agent follows; a malloc the program defines

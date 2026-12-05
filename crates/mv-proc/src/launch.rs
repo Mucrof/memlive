@@ -217,10 +217,10 @@ pub fn resolve(program: &OsString) -> Option<PathBuf> {
 /// what `ldd` does. The loader finds them by the program's own search path
 /// and the environment mviewer passes on, which may lead to another C
 /// library than mviewer's own. Only glibc's loader is asked, and not for a
-/// setuid or setgid program: another loader (musl's reads no such
-/// variable), or glibc's for such a program, would run the program itself,
-/// an extra time before the launch. A loader that has not answered within
-/// two seconds is stopped.
+/// setuid or setgid program or one with file capabilities: another loader
+/// (musl's reads no such variable), or glibc's for such a program, would
+/// run the program itself, an extra time before the launch. A loader that
+/// has not answered within two seconds is stopped.
 pub fn c_library(program: &Path) -> Option<PathBuf> {
     loaded_objects(program).into_iter().find(|(name, _)| name.starts_with("libc.so")).map(|(_, path)| path)
 }
@@ -230,9 +230,9 @@ pub fn c_library(program: &Path) -> Option<PathBuf> {
 /// (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does): its needed libraries,
 /// theirs, and what LD_PRELOAD in this environment adds. Empty for a
 /// static program, or one that does not answer within two seconds. As
-/// for [`c_library`], never for a setuid or setgid program, nor for one
-/// whose dynamic loader is not glibc's (see [`is_glibc_loader`]): asking
-/// would run it.
+/// for [`c_library`], never for a setuid or setgid program or one with file
+/// capabilities, nor for one whose dynamic loader is not glibc's (see
+/// [`is_glibc_loader`]): asking would run it.
 pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
     match inspect_program(program) {
         Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
@@ -283,9 +283,15 @@ pub struct ProgramFile {
     /// It has a program interpreter (the dynamic loader), so LD_PRELOAD
     /// applies; a statically linked program has none.
     pub dynamic: bool,
-    /// Runs with other privileges (setuid or setgid): the loader ignores
-    /// LD_PRELOAD for it.
+    /// Runs with other privileges (setuid or setgid, or file capabilities):
+    /// run by a user who gains them, the loader is in secure mode, ignores
+    /// LD_PRELOAD, and runs the program whatever `LD_TRACE_LOADED_OBJECTS`
+    /// says. For a script, its interpreter's count too: the kernel gives
+    /// the program it runs that file's privileges.
     pub privileged: bool,
+    /// Of those, file capabilities (`setcap`: the `security.capability`
+    /// attribute), which the mode does not show.
+    pub capabilities: bool,
     /// A script (`#!`): the interpreter is what runs.
     pub script: bool,
     /// The dynamic loader the kernel starts for it: the program interpreter
@@ -347,7 +353,8 @@ const MAX_SCRIPTS: u32 = 4;
 fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path)?;
-    let privileged = meta.permissions().mode() & 0o6000 != 0;
+    let capabilities = has_capabilities(path);
+    let privileged = meta.permissions().mode() & 0o6000 != 0 || capabilities;
     let mut f = std::fs::File::open(path)?;
     // As much as the kernel reads of a `#!` line (`BINPRM_BUF_SIZE`).
     let mut head = [0u8; 256];
@@ -358,11 +365,15 @@ fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
         let line = head[2..n].split(|&b| b == b'\n').next().unwrap_or_default();
         let word = line.split(|&b| b == b' ' || b == b'\t' || b == 0).find(|w| !w.is_empty());
         use std::os::unix::ffi::OsStrExt;
-        let loader = word
+        let interpreter = word
             .filter(|_| depth < MAX_SCRIPTS)
-            .and_then(|w| inspect_at(Path::new(std::ffi::OsStr::from_bytes(w)), depth + 1).ok())
-            .and_then(|interpreter| interpreter.loader);
-        return Ok(ProgramFile { dynamic: true, privileged, script: true, loader });
+            .and_then(|w| inspect_at(Path::new(std::ffi::OsStr::from_bytes(w)), depth + 1).ok());
+        let (privileged, capabilities) = match &interpreter {
+            Some(i) => (privileged || i.privileged, capabilities || i.capabilities),
+            None => (privileged, capabilities),
+        };
+        let loader = interpreter.and_then(|i| i.loader);
+        return Ok(ProgramFile { dynamic: true, privileged, capabilities, script: true, loader });
     }
     let ehdr = &head[..n.min(64)];
     if n < 64 || &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
@@ -406,7 +417,23 @@ fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
         use std::os::unix::ffi::OsStrExt;
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
     });
-    Ok(ProgramFile { dynamic: interp.is_some(), privileged, script: false, loader })
+    Ok(ProgramFile { dynamic: interp.is_some(), privileged, capabilities, script: false, loader })
+}
+
+/// Whether the file at `path` has file capabilities: a `security.capability`
+/// extended attribute, which `setcap` writes. Run by a user without them,
+/// such a program gains them, and glibc's loader runs it in secure mode
+/// (`AT_SECURE`): measured with glibc 2.43, it then ignores LD_PRELOAD
+/// without a word and runs the program under `LD_TRACE_LOADED_OBJECTS`
+/// rather than list its libraries. An attribute that cannot be read counts
+/// as none.
+fn has_capabilities(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: two NUL-terminated strings; a null buffer of size 0 only asks
+    // for the attribute's size.
+    let size = unsafe { libc::getxattr(path.as_ptr(), c"security.capability".as_ptr(), std::ptr::null_mut(), 0) };
+    size > 0
 }
 
 #[cfg(test)]
@@ -519,6 +546,48 @@ mod tests {
         std::os::unix::fs::symlink(&loader, &disguised).unwrap();
         assert!(is_glibc_loader(&disguised));
         assert!(!is_glibc_loader(Path::new("/nonexistent/ld-linux-x86-64.so.2")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// File capabilities count as privileges, also through a script's
+    /// interpreter. Root alone can give them; the copies stay next to this
+    /// test, since a file system mounted `nosuid` (/tmp here) ignores them.
+    #[test]
+    fn file_capabilities_count_as_privileges() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to give a file capabilities (run the test binary with sudo)");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join(format!("mv-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let sh = std::fs::canonicalize(resolve(&"sh".into()).unwrap()).unwrap();
+        let (plain, capable) = (dir.join("plain"), dir.join("capable"));
+        std::fs::copy(&sh, &plain).unwrap();
+        std::fs::copy(&sh, &capable).unwrap();
+        // CAP_NET_RAW permitted and effective, as `setcap cap_net_raw+ep`
+        // writes it (VFS_CAP_REVISION_2, little-endian words).
+        let mut caps = Vec::new();
+        for word in [0x0200_0001u32, 1 << 13, 0, 0, 0] {
+            caps.extend_from_slice(&word.to_le_bytes());
+        }
+        let c = std::ffi::CString::new(capable.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings and a buffer of the length given.
+        let set =
+            unsafe { libc::setxattr(c.as_ptr(), c"security.capability".as_ptr(), caps.as_ptr().cast(), caps.len(), 0) };
+        assert_eq!(set, 0, "setting the capability: {}", io::Error::last_os_error());
+        let script = dir.join("script");
+        std::fs::write(&script, format!("#!{}\n", capable.display())).unwrap();
+        let p = inspect_program(&plain).unwrap();
+        assert!(!p.privileged && !p.capabilities, "{p:?}");
+        for path in [&capable, &script] {
+            let p = inspect_program(path).unwrap();
+            assert!(p.privileged && p.capabilities, "{path:?}: {p:?}");
+        }
+        assert!(loaded_objects(&capable).is_empty(), "the loader of a program with capabilities was asked");
+        assert!(!loaded_objects(&plain).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
