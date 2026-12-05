@@ -935,10 +935,6 @@ fn page_size() -> u64 {
 #[cfg(feature = "collect")]
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
-/// tracer, or why it is not used (for the header). For a launched program,
-/// which has not started yet, allocations are left to the agent if it is
-/// used, and the allocator of a static executable is probed in the file.
 /// Loads the preload agent into running process `pid` when attaching as
 /// root, unless uprobes were asked for, or allocations are not traced, or the
 /// program cannot take it: a statically linked one, or one whose executable
@@ -1054,6 +1050,10 @@ fn linked_untraced(linked: &[&str]) -> String {
     )
 }
 
+/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
+/// tracer, or why it is not used (for the header). For a launched program,
+/// which has not started yet, allocations are left to the agent if it is
+/// used, and the allocator of a static executable is probed in the file.
 #[cfg(feature = "collect")]
 fn start_tracer(
     pid: u32,
