@@ -365,7 +365,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(field("losses", "none".to_string()));
     }
     for (i, (loss, t)) in ledger.losses().iter().enumerate() {
-        let what = format!("{} {}: {}", t.count, loss.unit(), loss.describe());
+        let what = format!("{}: {}", loss.count_of(t.count), loss.describe());
         lines.push(field(if i == 0 { "losses" } else { "" }, what));
     }
     if ledger.notes().is_empty() {
@@ -2287,7 +2287,7 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} {} ", t.count, loss.unit()), style.bold()),
+            Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
             Span::raw(loss.describe()),
             Span::styled(format!("  ({when})"), dim()),
         ]));

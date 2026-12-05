@@ -297,7 +297,12 @@ impl Loss {
         }
     }
 
-    /// What its count counts.
+    /// `n` of what its count counts: "1 record", "3 records".
+    pub fn count_of(self, n: u64) -> String {
+        counted(n, self.unit())
+    }
+
+    /// What its count counts, in the plural.
     pub fn unit(self) -> &'static str {
         match self {
             Loss::EbpfRing(_)
@@ -398,6 +403,15 @@ impl Loss {
     /// that says more.
     pub fn noted(self) -> bool {
         !matches!(self, Loss::FirstFreeTwice | Loss::AgentStopped | Loss::AgentSealed)
+    }
+}
+
+/// `n` of `unit`, a unit of [`Loss::unit`]: in the singular for one.
+fn counted(n: u64, unit: &str) -> String {
+    match (n, unit) {
+        (1, "children") => "1 child".into(),
+        (1, unit) => format!("1 {}", unit.strip_suffix('s').unwrap_or(unit)),
+        (n, unit) => format!("{n} {unit}"),
     }
 }
 
@@ -714,9 +728,9 @@ impl Ledger {
         }
         let parts: Vec<String> = match &units[..] {
             [] => return st.lost.to_string(),
-            [(unit, _)] => return format!("{} {unit}", st.lost),
+            [(unit, _)] => return counted(st.lost, unit),
             _ if kinds.iter().all(|(_, t)| t.first_ns >= since) => {
-                units.iter().map(|(unit, n)| format!("{n} {unit}")).collect()
+                units.iter().map(|(unit, n)| counted(*n, unit)).collect()
             }
             _ => units.iter().map(|(unit, _)| unit.to_string()).collect(),
         };
@@ -767,7 +781,7 @@ impl Ledger {
     pub fn summary(&self) -> String {
         self.losses
             .iter()
-            .map(|(l, t)| format!("{} {}: {}", t.count, l.unit(), l.describe()))
+            .map(|(l, t)| format!("{}: {}", l.count_of(t.count), l.describe()))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -858,7 +872,7 @@ mod tests {
         assert_eq!(l.lost_since(Layer::Heap), "9 records");
         l.lost(30, Loss::EbpfLive, 3);
         l.lost(31, Loss::AgentSealed, 1);
-        assert_eq!(l.lost_since(Layer::Heap), "9 records, 3 blocks and 1 slots");
+        assert_eq!(l.lost_since(Layer::Heap), "9 records, 3 blocks and 1 slot");
         // Healed, then degraded again by one kind: its count since.
         l.walked(40);
         l.lost(50, Loss::AgentRing, 4);
