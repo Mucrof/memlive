@@ -35,6 +35,20 @@ impl Drop for Reap {
     }
 }
 
+/// The tests here measure how long a program stands still, and their
+/// programs keep the processors busy (millions of blocks, thousands of
+/// threads): side by side, as `cargo test` runs a binary's tests unless
+/// told otherwise, one test's program slows another's stop past what that
+/// test allows. Each takes this lock first, so that they run one at a time
+/// however they are run.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`ONE_AT_A_TIME`]; a test that failed holding it leaves it
+/// poisoned, which the next takes as it is.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The blocks the program reports until its next quiet line: address and
 /// usable size.
 fn blocks_until_quiet(lines: &mpsc::Receiver<String>, phase: i32, mut pump: impl FnMut()) -> BTreeMap<u64, u64> {
@@ -62,6 +76,7 @@ fn blocks_until_quiet(lines: &mpsc::Receiver<String>, phase: i32, mut pump: impl
 #[cfg(heap_workers)]
 #[test]
 fn a_walk_completes_the_heap_of_a_running_program() {
+    let _one = one_at_a_time();
     if !common::is_root() {
         eprintln!("skipped: needs root for ptrace and eBPF (run the test binary with sudo)");
         return;
@@ -175,6 +190,7 @@ fn a_walk_completes_the_heap_of_a_running_program() {
 #[cfg(not(heap_workers))]
 #[test]
 fn a_walk_completes_the_heap_of_a_running_program() {
+    let _one = one_at_a_time();
     eprintln!("skipped: g++ was not available to build heap-workers");
 }
 
@@ -219,6 +235,7 @@ fn address(word: &str) -> u64 {
 #[cfg(heap_cases)]
 #[test]
 fn a_heap_the_program_damaged_is_walked_within_the_budget() {
+    let _one = one_at_a_time();
     use mv_core::walk::WalkBound;
     use mv_proc::heapwalk::{WALK_BUDGET, walk_process};
 
@@ -294,6 +311,7 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
 #[cfg(heap_cases)]
 #[test]
 fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
+    let _one = one_at_a_time();
     use mv_core::walk::HeapWalk;
     use mv_proc::heapwalk::{WALK_BUDGET, check_glibc, walk_process_within};
     use mv_proc::target::{MapsRead, read_maps};
@@ -394,6 +412,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
 #[cfg(heap_cases)]
 #[test]
 fn memory_the_program_reserved_and_never_touched_stays_untouched() {
+    let _one = one_at_a_time();
     use mv_core::walk::WalkBound;
     use mv_proc::heapwalk::walk_process;
 
@@ -449,6 +468,7 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
 #[cfg(heap_cases)]
 #[test]
 fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_demand() {
+    let _one = one_at_a_time();
     use mv_core::Message;
     use mv_core::walk::{ATTACH_BUDGET, Chunk, DOES_NOT_FIT, HeapWalk, WalkBound};
     use mv_proc::heapwalk::HeapWalker;
@@ -590,6 +610,7 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
 #[cfg(heap_cases)]
 #[test]
 fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it() {
+    let _one = one_at_a_time();
     use mv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mv_proc::heapwalk::walk_process;
 
@@ -650,6 +671,7 @@ fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it()
 #[cfg(heap_cases)]
 #[test]
 fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
+    let _one = one_at_a_time();
     use mv_core::walk::{ATTACH_BUDGET, DOES_NOT_FIT, WalkBound};
     use mv_proc::heapwalk::walk_process;
 
@@ -708,6 +730,7 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
 #[cfg(heap_cases)]
 #[test]
 fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
+    let _one = one_at_a_time();
     use mv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mv_proc::heapwalk::walk_process;
 
@@ -767,6 +790,7 @@ fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
 #[cfg(heap_cases)]
 #[test]
 fn memory_the_program_only_read_is_not_looked_at_page_by_page() {
+    let _one = one_at_a_time();
     use mv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mv_proc::heapwalk::walk_process;
 
