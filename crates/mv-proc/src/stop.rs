@@ -10,6 +10,11 @@
 //! two more reasons, which `Refusal` tells apart: a thread that has
 //! exited, and a thread that has a tracer already.
 //!
+//! Each stop is made by a thread of mviewer's own, its tracer (see
+//! `Tracer`), which lets the threads go when told to and then ends: only
+//! the thread that attached to a thread may let it go, and when it ends,
+//! the kernel lets go of every thread it still traces.
+//!
 //! The stops are collected with `waitid` for stopped threads only, which
 //! never collects an exit status: that of a launched program belongs to
 //! the poller, which reaps it. In turn the poller must not wait while
@@ -18,10 +23,12 @@
 //! [`WAIT_LOCK`].
 
 use std::io;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// Held while threads of a program are stopped by ptrace, and by whoever
 /// waits for the exit of a launched program.
@@ -61,80 +68,52 @@ impl StoppedThread {
 
 /// Every thread of a process, stopped until this is dropped.
 pub struct Stopped {
+    pid: u32,
     threads: Vec<StoppedThread>,
-    /// Threads attached but not (yet) seen stopped, which are detached too.
-    attached: Vec<u32>,
+    /// When the first thread was asked to stop.
     since: Instant,
+    tracer: Tracer,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl Stopped {
     /// Stops every thread of `pid`, including threads created while doing
-    /// so. Fails if the process cannot be traced, saying why (see
-    /// `Refusal`), or if it has exited. A thread that exits in the
-    /// meantime is left out, and so is one that had exited: the main thread
-    /// of a program stays a zombie while its other threads run on.
+    /// so, within `timeout`. Fails if the process cannot be traced, saying
+    /// why (see `Refusal`), if it has exited, or if a thread did not stop
+    /// in time; the threads stopped then go on at once. A thread that exits
+    /// in the meantime is left out, and so is one that had exited: the
+    /// main thread of a program stays a zombie while its other threads run
+    /// on.
     pub fn all(pid: u32, timeout: Duration) -> Result<Stopped> {
         let guard = wait_lock();
-        let mut stopped = Stopped { threads: Vec::new(), attached: Vec::new(), since: Instant::now(), _guard: guard };
-        let deadline = Instant::now() + timeout;
-        // Threads found to have exited, which are not tried again.
-        let mut exited: Vec<u32> = Vec::new();
-        // A thread that was not stopped yet may create another: list the
-        // threads again until no new one appears.
-        loop {
-            let mut new = 0;
-            for tid in task_ids(pid)? {
-                if stopped.attached.contains(&tid) || exited.contains(&tid) {
-                    continue;
-                }
-                // SAFETY: plain ptrace requests on a thread id.
-                if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid as libc::pid_t, 0, 0) } != 0 {
-                    let err = io::Error::last_os_error();
-                    match err.raw_os_error() {
-                        // It exited.
-                        Some(libc::ESRCH) => continue,
-                        // Not only a lack of permission.
-                        Some(libc::EPERM) => match Refusal::of(pid, tid) {
-                            Refusal::Exited => {
-                                exited.push(tid);
-                                continue;
-                            }
-                            refusal => bail!("{refusal}"),
-                        },
-                        _ => bail!("stopping thread {tid}: {err}"),
-                    }
-                }
-                stopped.attached.push(tid);
-                // SAFETY: as above.
-                unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid as libc::pid_t, 0, 0) };
-                new += 1;
+        let since = Instant::now();
+        let deadline = since + timeout;
+        let (sent, stopped) = sync_channel(1);
+        let (go, until_go) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("mv-stop".into())
+            .spawn(move || trace(pid, deadline, sent, until_go))
+            .context("starting a thread to stop the program's threads")?;
+        let mut tracer = Tracer { go: Some(go), thread: Some(thread) };
+        match stopped.recv() {
+            Ok(Ok(threads)) => Ok(Stopped { pid, threads, since, tracer, _guard: guard }),
+            Ok(Err(e)) => {
+                tracer.end(pid);
+                Err(e)
             }
-            if new == 0 {
-                break;
-            }
-            let waiting: Vec<u32> =
-                stopped.attached.iter().copied().filter(|t| !stopped.threads.iter().any(|s| s.tid == *t)).collect();
-            for tid in waiting {
-                if let Some(t) = wait_stopped(tid, deadline)? {
-                    stopped.threads.push(t);
-                }
+            Err(_) => {
+                tracer.end(pid);
+                Err(anyhow!("the thread that stops the program's threads ended"))
             }
         }
-        // Every thread had exited, or did meanwhile: the process is a zombie
-        // that its parent has not reaped yet, or it is ending.
-        if stopped.threads.is_empty() {
-            bail!("the process has exited");
-        }
-        stopped.since = Instant::now();
-        Ok(stopped)
     }
 
     pub fn threads(&self) -> &[StoppedThread] {
         &self.threads
     }
 
-    /// How long the threads have been stopped.
+    /// How long the program has been stopped: since its first thread was
+    /// asked to stop.
     pub fn elapsed(&self) -> Duration {
         self.since.elapsed()
     }
@@ -142,14 +121,135 @@ impl Stopped {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        for &tid in &self.attached {
-            let signal = self.threads.iter().find(|t| t.tid == tid).map_or(0, |t| t.signal);
-            // SAFETY: detaching resumes the thread, delivering `signal` if
-            // one arrived while it was stopped. A thread that exited is gone
-            // already (ESRCH), which is fine.
-            unsafe { libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, signal as libc::c_long) };
+        self.tracer.end(self.pid);
+    }
+}
+
+/// The thread of mviewer's that stops a program's threads, and lets them
+/// go when told to. It is a thread of its own for each stop, which ends
+/// with it: only the thread that attached to a thread may let it go, and
+/// when it ends, the kernel lets go of every thread it still traces. Among
+/// those, a thread interrupted that had not stopped by the deadline, one in
+/// an uninterruptible wait, say: it would stop once the wait ended, and
+/// stay stopped until its tracer let it go; and a thread that exited while
+/// traced, which stays a zombie, and keeps its process from being reaped,
+/// until its tracer waits for it.
+struct Tracer {
+    /// Dropped to let the threads go.
+    go: Option<SyncSender<()>>,
+    thread: Option<JoinHandle<(u32, Vec<u32>)>>,
+}
+
+impl Tracer {
+    /// Lets the threads go, and waits until the kernel has let go of those
+    /// that the tracer could not, once it ended: a wait of a moment, which
+    /// keeps the poller from taking the stop of such a thread, were it to
+    /// stop meanwhile, for the program's exit (see [`WAIT_LOCK`]).
+    fn end(&mut self, pid: u32) {
+        self.go.take();
+        let Some(Ok((tracer, held))) = self.thread.take().map(|t| t.join()) else { return };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        for tid in held {
+            while traced_by(pid, tid) == Some(tracer) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(20));
+            }
         }
     }
+}
+
+/// What the tracer of a stop does (see [`Tracer`]): it stops every thread
+/// of `pid` by `deadline`, sends them, or why it could not, and waits until
+/// told to let them go, or not if it could not; lets them go, each with the
+/// signal it stopped for, if any; and returns its own thread id and the
+/// threads it could not let go, which the kernel lets go once it ends.
+fn trace(
+    pid: u32,
+    deadline: Instant,
+    sent: SyncSender<Result<Vec<StoppedThread>>>,
+    go: Receiver<()>,
+) -> (u32, Vec<u32>) {
+    let (mut attached, mut threads) = (Vec::new(), Vec::new());
+    let result = stop_threads(pid, deadline, &mut attached, &mut threads);
+    let stopped = result.is_ok();
+    let _ = sent.send(result.map(|()| threads.clone()));
+    if stopped {
+        // A message, or the sender dropped.
+        let _ = go.recv();
+    }
+    let mut held = Vec::new();
+    for tid in attached {
+        // A thread interrupted that had not been seen stopped may have
+        // stopped since.
+        let signal = match threads.iter().find(|t| t.tid == tid) {
+            Some(t) => Some(t.signal),
+            None => stop_of(tid).map(|t| t.signal),
+        };
+        // SAFETY: detaching resumes the thread, delivering `signal` if one
+        // arrived while it was stopped. One that is not stopped, or has
+        // exited, cannot be let go (ESRCH): the kernel does once this
+        // thread ends.
+        let let_go = signal.is_some_and(|signal| unsafe {
+            libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, signal as libc::c_long) == 0
+        });
+        if !let_go {
+            held.push(tid);
+        }
+    }
+    // SAFETY: gettid has no preconditions.
+    (unsafe { libc::gettid() } as u32, held)
+}
+
+/// Stops every thread of `pid` by `deadline` (see [`Stopped::all`]): the
+/// threads attached go into `attached`, those seen stopped into `threads`.
+fn stop_threads(pid: u32, deadline: Instant, attached: &mut Vec<u32>, threads: &mut Vec<StoppedThread>) -> Result<()> {
+    // Threads found to have exited, which are not tried again.
+    let mut exited: Vec<u32> = Vec::new();
+    // A thread that was not stopped yet may create another: list the
+    // threads again until no new one appears.
+    loop {
+        let mut new = 0;
+        for tid in task_ids(pid)? {
+            if attached.contains(&tid) || exited.contains(&tid) {
+                continue;
+            }
+            // SAFETY: plain ptrace requests on a thread id.
+            if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid as libc::pid_t, 0, 0) } != 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    // It exited.
+                    Some(libc::ESRCH) => continue,
+                    // Not only a lack of permission.
+                    Some(libc::EPERM) => match Refusal::of(pid, tid) {
+                        Refusal::Exited => {
+                            exited.push(tid);
+                            continue;
+                        }
+                        refusal => bail!("{refusal}"),
+                    },
+                    _ => bail!("stopping thread {tid}: {err}"),
+                }
+            }
+            attached.push(tid);
+            // SAFETY: as above.
+            unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid as libc::pid_t, 0, 0) };
+            new += 1;
+        }
+        if new == 0 {
+            break;
+        }
+        let waiting: Vec<u32> = attached.iter().copied().filter(|t| !threads.iter().any(|s| s.tid == *t)).collect();
+        for tid in waiting {
+            if let Some(t) = wait_stopped(pid, tid, deadline)? {
+                threads.push(t);
+            }
+        }
+    }
+    // Every thread had exited, or did meanwhile: the process is a zombie
+    // that its parent has not reaped yet, or it is ending.
+    if threads.is_empty() {
+        bail!("the process has exited");
+    }
+    Ok(())
 }
 
 /// The threads of `pid`.
@@ -247,32 +347,51 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Waits until `tid`, which was interrupted, is stopped, and reads its
-/// registers. `None` if it exited first.
-fn wait_stopped(tid: u32, deadline: Instant) -> Result<Option<StoppedThread>> {
+/// Waits until thread `tid` of `pid`, which was interrupted, is stopped,
+/// and reads its registers. `None` if it exited first: a thread that exits
+/// while traced stays a zombie until its tracer waits for it or ends, which
+/// the kernel shows in its state.
+fn wait_stopped(pid: u32, tid: u32, deadline: Instant) -> Result<Option<StoppedThread>> {
     loop {
-        // SAFETY: siginfo_t is plain data, which waitid fills.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // Stopped threads only: an exit status is never collected here.
-        // SAFETY: valid out-parameter.
-        let r = unsafe {
-            libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::__WALL)
-        };
-        // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
-        if r == 0 && unsafe { info.si_pid() } != 0 {
-            return Ok(Some(read_thread(tid)));
+        if let Some(t) = stop_of(tid) {
+            return Ok(Some(t));
         }
-        if r != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            return Ok(None);
-        }
-        if !std::path::Path::new(&format!("/proc/{tid}")).exists() {
+        if !matches!(thread_state(pid, tid), Some(state) if state != 'Z' && state != 'X') {
             return Ok(None);
         }
         if Instant::now() > deadline {
-            bail!("thread {tid} did not stop in time");
+            bail!("thread {tid} of the program did not stop in time");
         }
         std::thread::sleep(Duration::from_micros(200));
     }
+}
+
+/// Thread `tid`, attached, if it is stopped: its registers, and the signal
+/// it stopped for. Never waits.
+fn stop_of(tid: u32) -> Option<StoppedThread> {
+    // SAFETY: siginfo_t is plain data, which waitid fills.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // Stopped threads only: an exit status is never collected here.
+    // SAFETY: valid out-parameter.
+    let r = unsafe {
+        libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::__WALL)
+    };
+    // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
+    (r == 0 && unsafe { info.si_pid() } != 0).then(|| read_thread(tid))
+}
+
+/// The state letter of thread `tid` of `pid` ('Z' for a zombie), if it is
+/// still there.
+fn thread_state(pid: u32, tid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// The thread id of the tracer of thread `tid` of `pid`, 0 for none, if it
+/// is still there.
+fn traced_by(pid: u32, tid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).ok()?;
+    status.lines().find_map(|l| l.strip_prefix("TracerPid:"))?.trim().parse().ok()
 }
 
 /// The general registers of a stopped thread, its instruction pointer and
@@ -340,23 +459,36 @@ mod tests {
 
     /// A child process of the test, which the test may trace (where
     /// ptrace_scope is 1, a process may trace its descendants): killed and
-    /// reaped when dropped.
+    /// reaped when dropped, unless it was.
     struct Child(u32);
 
-    impl Drop for Child {
-        fn drop(&mut self) {
-            // SAFETY: kills and reaps the test's own child.
-            unsafe {
-                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
-                libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), libc::__WALL);
+    impl Child {
+        /// Whether it could be reaped within `limit`: its exit status taken.
+        fn reaped_within(&self, limit: Duration) -> bool {
+            let deadline = Instant::now() + limit;
+            loop {
+                // SAFETY: waits for the test's own child, without blocking.
+                let r =
+                    unsafe { libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG | libc::__WALL) };
+                if r == self.0 as libc::pid_t || r < 0 {
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
     }
 
-    /// The state letter of thread `tid` of `pid` ('Z' for a zombie).
-    fn state(pid: u32, tid: u32) -> Option<char> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
-        stat.rsplit_once(") ")?.1.chars().next()
+    impl Drop for Child {
+        fn drop(&mut self) {
+            // SAFETY: kills the test's own child.
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+            // Not for ever: a thread of it still traced would keep it from
+            // being reaped.
+            self.reaped_within(Duration::from_secs(2));
+        }
     }
 
     /// Waits at most 10 s for `ready` to hold.
@@ -414,7 +546,7 @@ mod tests {
         }
         let child = Child(pid as u32);
         until("the child's main thread ends, its other thread running", || {
-            state(child.0, child.0) == Some('Z') && task_ids(child.0).is_ok_and(|t| t.len() == 2)
+            thread_state(child.0, child.0) == Some('Z') && task_ids(child.0).is_ok_and(|t| t.len() == 2)
         });
         child
     }
@@ -447,7 +579,7 @@ mod tests {
             unsafe { libc::_exit(0) };
         }
         let child = Child(pid as u32);
-        until("the child ends", || state(child.0, child.0) == Some('Z'));
+        until("the child ends", || thread_state(child.0, child.0) == Some('Z'));
         let Err(e) = Stopped::all(child.0, Duration::from_secs(2)) else { panic!("a zombie's threads were stopped") };
         assert_eq!(format!("{e:#}"), "the process has exited");
     }
@@ -485,5 +617,75 @@ mod tests {
         let text = format!("{:#}", result.expect_err("a thread traced by another was stopped"));
         assert!(text.contains(&format!("thread {} of the program is still traced", child.0)), "{text}");
         assert!(text.contains("of mviewer itself"), "{text}");
+    }
+
+    /// A child that waits in a system call nothing can interrupt but the
+    /// end of a child of its own, which it starts with CLONE_VFORK (its
+    /// parent waits until it ends or executes a program) and which sleeps
+    /// for `sleep` first: the child's one thread cannot stop until then.
+    fn child_in_vfork(sleep: Duration) -> Child {
+        // SAFETY: the child makes system calls only, as a child of a process
+        // of several threads may, and never returns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                // Its own copy of the memory (no CLONE_VM), on the stack it
+                // returns to: the grandchild sleeps and ends.
+                let flags = (libc::CLONE_VFORK | libc::SIGCHLD) as libc::c_ulong;
+                if libc::syscall(libc::SYS_clone, flags, 0usize, 0usize, 0usize, 0usize) == 0 {
+                    let t =
+                        libc::timespec { tv_sec: sleep.as_secs() as libc::time_t, tv_nsec: sleep.subsec_nanos() as _ };
+                    libc::syscall(libc::SYS_nanosleep, &t as *const libc::timespec, 0usize);
+                    libc::_exit(0);
+                }
+                loop {
+                    libc::syscall(libc::SYS_ppoll, 0usize, 0usize, 0usize, 0usize, 0usize);
+                }
+            }
+        }
+        let child = Child(pid as u32);
+        // 'D': a wait the kernel lets nothing interrupt but a fatal signal.
+        until("the child waits for its own", || thread_state(child.0, child.0) == Some('D'));
+        child
+    }
+
+    /// A thread that does not stop in time, here one waiting for its own
+    /// child started with CLONE_VFORK, which the kernel stops only once
+    /// that wait ends: the stop fails, and the thread, once its wait ends,
+    /// is neither stopped nor traced. Before, only the threads seen stopped
+    /// were let go; that one, still attached, stopped once its wait ended,
+    /// and stayed stopped as long as the thread that had tried lived (the
+    /// heap walker's, for the whole session).
+    #[test]
+    fn a_thread_that_does_not_stop_in_time_is_let_go() {
+        let child = child_in_vfork(Duration::from_millis(300));
+        let begun = Instant::now();
+        let result = Stopped::all(child.0, Duration::from_millis(50)).map(|_| ());
+        let text = format!("{:#}", result.expect_err("a thread in a wait nothing interrupts was stopped"));
+        assert!(text.contains("did not stop in time"), "{text}");
+        assert!(begun.elapsed() < Duration::from_millis(250), "the stop took {:?}", begun.elapsed());
+        until("the wait for the grandchild ends", || thread_state(child.0, child.0) != Some('D'));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(thread_state(child.0, child.0), Some('S'), "the thread goes on");
+        assert_eq!(traced_by(child.0, child.0), Some(0), "the thread is traced still");
+    }
+
+    /// A program killed while its threads are stopped: its threads end
+    /// while traced, and the kernel keeps a thread that ends so, but for
+    /// the main one, until its tracer waits for it, the process with it.
+    /// Its parent, here the test, can reap it once the stop ends. Before,
+    /// letting the threads go failed for those, and the process could not
+    /// be reaped as long as the thread that had stopped it lived.
+    #[test]
+    fn a_program_killed_while_stopped_can_be_reaped() {
+        let child = child_without_main_thread();
+        let stopped = Stopped::all(child.0, Duration::from_secs(2)).expect("the running thread is stopped");
+        // SAFETY: kills the test's own child.
+        unsafe { libc::kill(child.0 as libc::pid_t, libc::SIGKILL) };
+        let tid = stopped.threads()[0].tid;
+        until("the stopped thread ends", || matches!(thread_state(child.0, tid), Some('Z' | 'X') | None));
+        drop(stopped);
+        assert!(child.reaped_within(Duration::from_secs(1)), "the program could not be reaped");
     }
 }
