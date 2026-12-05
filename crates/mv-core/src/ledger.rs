@@ -496,9 +496,11 @@ impl Ledger {
             return;
         }
         match self.losses.iter_mut().find(|(l, _)| *l == loss) {
+            // Saturating: the agent's counts come from memory the program
+            // can write over, and must not wrap.
             Some((_, t)) => {
-                t.count += count;
-                t.reports += 1;
+                t.count = t.count.saturating_add(count);
+                t.reports = t.reports.saturating_add(1);
                 t.first_ns = t.first_ns.min(ts_ns);
                 t.last_ns = t.last_ns.max(ts_ns);
             }
@@ -515,7 +517,7 @@ impl Ledger {
                 st.degraded_since = Some(ts_ns);
                 st.lost = 0;
             }
-            st.lost += count;
+            st.lost = st.lost.saturating_add(count);
             st.last_loss_ns = st.last_loss_ns.max(ts_ns);
         }
     }
@@ -655,7 +657,7 @@ impl Ledger {
 
     /// Losses that made a layer of the model wrong, in their units.
     pub fn layer_losses(&self) -> u64 {
-        self.losses.iter().filter(|(l, _)| l.layer().is_some()).map(|(_, t)| t.count).sum()
+        self.losses.iter().filter(|(l, _)| l.layer().is_some()).fold(0, |n, (_, t)| n.saturating_add(t.count))
     }
 
     /// Each layer that lost something or was stopped.
@@ -837,6 +839,20 @@ mod tests {
         l.lost(60, Loss::EbpfLive, 5);
         assert_eq!(l.lost_since(Layer::Heap), "records and blocks");
         assert_eq!(l.lost_since(Layer::Threads), "");
+    }
+
+    /// The agent's counts come from memory the program can write over: what it
+    /// reports stops at the largest count rather than wrapping round to a small
+    /// one.
+    #[test]
+    fn counts_saturate() {
+        let mut l = Ledger::default();
+        l.lost(1, Loss::AgentRing, u64::MAX);
+        l.lost(2, Loss::AgentRing, 5);
+        assert_eq!(l.count(Loss::AgentRing), u64::MAX);
+        assert_eq!(l.layer(Layer::Heap).map(|st| st.lost), Some(u64::MAX));
+        l.lost(3, Loss::EbpfLive, 5);
+        assert_eq!(l.layer_losses(), u64::MAX);
     }
 
     #[test]
