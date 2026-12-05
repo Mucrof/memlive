@@ -263,7 +263,9 @@ pub mod rss {
 pub mod lost {
     /// A record of the address space did not fit in the ring buffer.
     pub const RING_MAPS: u32 = 0;
-    /// A record of threads (start, exit, exec, name, stack pointer).
+    /// A record of threads whose loss can leave the model with a thread
+    /// that is not there, which no comparison with /proc finds: a thread's
+    /// start or end, or an exec (see [`thread_ring`]).
     pub const RING_THREADS: u32 = 1;
     /// A record of the heap: an allocation, a free, an annotation.
     pub const RING_HEAP: u32 = 2;
@@ -289,7 +291,29 @@ pub mod lost {
     pub const CHILDREN: u32 = 10;
     /// A call of a thread `ENTERED` had no room to mark.
     pub const UNMARKED: u32 = 11;
-    pub const SLOTS: u32 = 12;
+    /// A record of a thread's details, whose loss the next comparison with
+    /// /proc or the next record corrects: a new name, a stack pointer, the
+    /// stack a clone gave a thread (see [`thread_ring`]).
+    pub const RING_THREAD_DETAILS: u32 = 12;
+    pub const SLOTS: u32 = 13;
+
+    /// The slot that counts a record of threads of `kind` that did not fit
+    /// in the ring. The threads, once degraded, heal at the next comparison
+    /// with /proc only if they lost nothing that comparison cannot find: the
+    /// poller tells what changed since its own last list, so a thread that
+    /// started and ended between two, its end lost, would stay in the model;
+    /// and a process that shared the target's memory, which the poller never
+    /// lists, would stay a thread after it executed a program, its exec lost.
+    /// Those count in [`RING_THREADS`], and so does a kind not named here,
+    /// whose loss then keeps the threads degraded until it is named; the
+    /// details, in [`RING_THREAD_DETAILS`].
+    pub const fn thread_ring(kind: u32) -> u32 {
+        use crate::kind;
+        match kind {
+            kind::TASK_RENAME | kind::STACK_POINTER | kind::CLONE | kind::CLONE3 => RING_THREAD_DETAILS,
+            _ => RING_THREADS,
+        }
+    }
 }
 
 /// Bits of the `ENTERED` map's value: what a thread was seen entering since

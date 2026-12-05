@@ -266,6 +266,14 @@ pub enum Loss {
     /// with `mseal`, which the agent loaded into it could not take: calls
     /// through them are not traced. Counted as they appear.
     AgentSealed,
+    /// Records of threads' details did not fit in the eBPF ring buffer: a
+    /// new name, a stack pointer, the stack a clone gave a thread. The
+    /// next comparison with /proc or the next record corrects them, and
+    /// the threads heal at a comparison (see [`Ledger::synced`]), which
+    /// they do not after a thread's start, end or exec lost
+    /// (`EbpfRing(Layer::Threads)`). Appended, so that the kinds before
+    /// it keep their numbers in recordings of format 24.
+    EbpfThreadDetails,
 }
 
 impl Loss {
@@ -273,6 +281,7 @@ impl Loss {
     pub fn layer(self) -> Option<Layer> {
         match self {
             Loss::EbpfRing(l) | Loss::EbpfState(l) | Loss::EbpfInFlight(l) => Some(l),
+            Loss::EbpfThreadDetails => Some(Layer::Threads),
             Loss::EbpfLive
             | Loss::AgentRing
             | Loss::AgentDamaged
@@ -292,6 +301,7 @@ impl Loss {
     pub fn unit(self) -> &'static str {
         match self {
             Loss::EbpfRing(_)
+            | Loss::EbpfThreadDetails
             | Loss::AgentRing
             | Loss::AgentDamaged
             | Loss::AgentBroken
@@ -315,7 +325,15 @@ impl Loss {
             other => other.name(),
         };
         match self {
+            Loss::EbpfRing(Layer::Threads) => {
+                "records of threads' starts, ends or execs did not fit in the eBPF ring buffer".into()
+            }
             Loss::EbpfRing(l) => format!("records of {} did not fit in the eBPF ring buffer", of(l)),
+            Loss::EbpfThreadDetails => {
+                "records of threads' names, stacks or stack pointers did not fit in the eBPF ring buffer: the next \
+                 comparison with /proc corrects them"
+                    .into()
+            }
             Loss::EbpfState(l) => {
                 format!("calls of {} lost between entry and return: the eBPF programs' state map was full", of(l))
             }
@@ -586,11 +604,14 @@ impl Ledger {
 
     /// A comparison with /proc begun at `started_ns` made the model agree with
     /// it, at `ts_ns`: the mappings heal if their last loss came before the
-    /// comparison began, and so do the threads, unless a record of theirs did
-    /// not fit the eBPF ring since they degraded. The poller lists threads in
-    /// the same pass as the mappings, but tells only what changed since its own
-    /// last list: a thread that started and ended between two, whose end was
-    /// such a record, stays in the model, and no comparison finds it.
+    /// comparison began, and so do the threads, unless a record of a thread's
+    /// start or end, or of an exec, did not fit the eBPF ring since they
+    /// degraded. The poller lists threads in the same pass as the mappings, but
+    /// tells only what changed since its own last list: a thread that started
+    /// and ended between two, whose end was such a record, stays in the model,
+    /// and no comparison finds it. A record of a thread's details lost
+    /// ([`Loss::EbpfThreadDetails`]) does not keep them degraded: the
+    /// comparison corrects a name, and the next record a stack pointer.
     pub fn synced(&mut self, ts_ns: u64, started_ns: u64) {
         self.heal(Layer::Mappings, started_ns, ts_ns, Heal::Synced);
         let since = self.layer(Layer::Threads).and_then(|st| st.degraded_since);
@@ -817,6 +838,14 @@ mod tests {
         l.synced(250, 101);
         assert!(l.layer(Layer::Threads).unwrap().is_marked());
         assert!(!l.layer(Layer::Mappings).unwrap().is_marked());
+        // Their details lost as well, or alone, change nothing to that.
+        l.lost(260, Loss::EbpfThreadDetails, 1);
+        l.synced(300, 270);
+        assert!(l.layer(Layer::Threads).unwrap().is_marked());
+        let mut l = Ledger::default();
+        l.lost(100, Loss::EbpfThreadDetails, 4);
+        l.synced(250, 101);
+        assert!(!l.layer(Layer::Threads).unwrap().is_marked());
     }
 
     /// What a layer lost is said in the units of the kinds that degraded it,

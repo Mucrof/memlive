@@ -221,6 +221,13 @@ fn emit(r: &Record, slot: u32) {
     }
 }
 
+/// Writes a record of threads, counted where the loss of its kind belongs
+/// (`lost::thread_ring`) when the ring has no room.
+#[inline(always)]
+fn emit_thread(r: &Record) {
+    emit(r, lost::thread_ring(r.kind));
+}
+
 #[inline(always)]
 fn arg(ctx: &TracePointContext, i: usize) -> u64 {
     // SAFETY: syscall tracepoint records hold six 8-byte arguments.
@@ -276,7 +283,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
     let ts_ns = unsafe { bpf_ktime_get_ns() };
     if matches!(kind, kind::CLONE | kind::CLONE3) {
         let r = Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret };
-        emit(&r, lost::RING_THREADS);
+        emit_thread(&r);
         return;
     }
     // A change of the address space, with the stack of the code that made
@@ -489,7 +496,7 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
         }
     }
     let [c0, c1] = comm(&ctx, cfg.newtask_comm);
-    emit(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]));
     0
 }
 
@@ -517,7 +524,7 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     if (shares && (group_dead != 0 || tid == tgid)) || ended {
         let _ = TARGETS.remove(&tgid);
     }
-    emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]));
     0
 }
 
@@ -540,7 +547,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let name = bpf_get_current_comm().unwrap_or_default();
     let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
     let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
-    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]));
     0
 }
 
@@ -552,7 +559,7 @@ pub fn task_rename(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let renamed: i32 = field(&ctx, cfg.rename_pid);
     let [c0, c1] = comm(&ctx, cfg.rename_newcomm);
-    emit(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]));
     0
 }
 
@@ -584,7 +591,7 @@ pub fn sched_switch(_ctx: TracePointContext) -> u32 {
     if sp != 0 {
         let mut r = simple(kind::STACK_POINTER, tid, tgid, [sp, 0, 0, 0, 0, 0]);
         r.ts_ns = now;
-        emit(&r, lost::RING_THREADS);
+        emit_thread(&r);
     }
     0
 }

@@ -2054,6 +2054,7 @@ fn ebpf_loss(slot: u32) -> Loss {
     match slot {
         lost::RING_MAPS => Loss::EbpfRing(Layer::Mappings),
         lost::RING_THREADS => Loss::EbpfRing(Layer::Threads),
+        lost::RING_THREAD_DETAILS => Loss::EbpfThreadDetails,
         lost::RING_HEAP => Loss::EbpfRing(Layer::Heap),
         lost::STATE_MAPS => Loss::EbpfState(Layer::Mappings),
         lost::STATE_THREADS => Loss::EbpfState(Layer::Threads),
@@ -2077,6 +2078,31 @@ fn mv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record of threads that did not fit in the eBPF ring keeps the
+    /// threads degraded past a comparison with /proc only if no comparison
+    /// can find what it lost: a thread's start or end, an exec. A name, a
+    /// stack pointer or the stack a clone gave a thread, the next
+    /// comparison or record corrects (a review found that the loss of any
+    /// kept them degraded for the rest of the session).
+    #[test]
+    fn only_a_lost_start_end_or_exec_keeps_the_threads_degraded_past_a_sync() {
+        let heals = [
+            (kind::TASK_NEW, false),
+            (kind::TASK_EXIT, false),
+            (kind::EXEC, false),
+            (kind::TASK_RENAME, true),
+            (kind::STACK_POINTER, true),
+            (kind::CLONE, true),
+            (kind::CLONE3, true),
+        ];
+        for (k, heals) in heals {
+            let mut ledger = mv_core::Ledger::default();
+            ledger.lost(100, ebpf_loss(lost::thread_ring(k)), 1);
+            ledger.synced(250, 101);
+            assert_eq!(!ledger.layer(Layer::Threads).unwrap().is_marked(), heals, "a record of kind {k}");
+        }
+    }
 
     /// A reader that fails tells the target and every child it reports,
     /// which lose what it collected for them too (a review found the
