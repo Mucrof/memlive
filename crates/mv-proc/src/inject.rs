@@ -201,10 +201,10 @@ pub struct Thread {
     /// Set once a call has not returned in time: the thread is left inside
     /// it, not given its own registers back (see the module documentation).
     stranded: bool,
-    /// Test-only (set by the `MV_INJECT_PAUSE` environment variable): the
-    /// first call made through [`Thread::call`], once it has parked, hangs
-    /// with the thread's registers still hijacked, so that a test can kill
-    /// mviewer at that moment.
+    /// Test-only (set by [`pause_after_first_call`]): the first call made
+    /// through [`Thread::call`], once it has parked, hangs with the
+    /// thread's registers still hijacked, so that a test can kill mviewer at
+    /// that moment.
     pause_test: bool,
     /// Calls made through [`Thread::call`] so far.
     calls: u32,
@@ -216,6 +216,21 @@ pub struct Thread {
     /// Holds `stop::WAIT_LOCK` while the thread is stopped: the poller must
     /// not wait meanwhile (see `stop`).
     _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// See [`pause_after_first_call`].
+static PAUSE_AFTER_FIRST_CALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests only: from now on, the first call made through a thread
+/// stopped later hangs for ever once parked in the stub, its registers
+/// still hijacked, so that a test can kill mviewer at that moment and see
+/// the program get its thread back. Never set by mviewer itself: until a
+/// review found it, the environment variable `MV_INJECT_PAUSE` set it, in
+/// every build, so that it hung every injection of an mviewer started with
+/// it.
+#[doc(hidden)]
+pub fn pause_after_first_call() {
+    PAUSE_AFTER_FIRST_CALL.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Bytes of the thread's stack left alone below its stack pointer: the red
@@ -261,7 +276,7 @@ impl Thread {
             hangup: None,
             healthy: true,
             stranded: false,
-            pause_test: std::env::var_os("MV_INJECT_PAUSE").is_some(),
+            pause_test: PAUSE_AFTER_FIRST_CALL.load(std::sync::atomic::Ordering::Relaxed),
             calls: 0,
             running: false,
             _lock: lock,
@@ -1669,6 +1684,35 @@ mod tests {
         assert!(asleep(), "the child is not back in its sleep");
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
         assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
+    }
+
+    /// The environment does not hang an injection: this test program, run
+    /// again with `MV_INJECT_PAUSE` set, makes its call in another process
+    /// and ends (found by a review: the variable hung every injection at
+    /// its first call, in release builds too; tests set the pause with
+    /// [`pause_after_first_call`] now).
+    #[test]
+    fn the_environment_does_not_pause_an_injection() {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["--exact", "inject::tests::a_call_in_another_process_returns_its_result", "--test-threads=1"])
+            .env("MV_INJECT_PAUSE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("running this test program again");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = run.try_wait().expect("waiting for the test program") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = run.kill();
+                let _ = run.wait();
+                panic!("with MV_INJECT_PAUSE set, the call did not return within 30 s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.success(), "the call made with MV_INJECT_PAUSE set failed: {status}");
     }
 
     /// The parking stub, run in this process: entered as a call returning

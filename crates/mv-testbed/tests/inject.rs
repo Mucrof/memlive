@@ -71,7 +71,8 @@ fn able() -> bool {
 
 /// A program with piped input and output, its output read line by line.
 /// Both standard output and standard error go to the channel, so a marker
-/// the injector prints to standard error (`MV_INJECT_PAUSE`) is seen.
+/// the injector prints to standard error (the stand-in's pause, asked for
+/// with `MV_INJECT_PAUSE`) is seen.
 fn spawn(mut cmd: Command) -> (Reap, std::process::ChildStdin, Receiver<String>) {
     let mut child = Reap(
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("starting the program"),
@@ -508,6 +509,11 @@ fn stand_in_for_mviewer() {
     let clock = mv_proc::clock::monotonic_ns;
     let (reader, pid) = if mode == "inject" {
         let pid = arg.parse().expect("a pid");
+        // A test asks for the first call to hang once parked, to kill this
+        // stand-in at that moment.
+        if std::env::var_os("MV_INJECT_PAUSE").is_some() {
+            mv_proc::inject::pause_after_first_call();
+        }
         let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
         (agent.start(pid, tx, clock, None).expect("starting the agent reader"), pid)
     } else {
