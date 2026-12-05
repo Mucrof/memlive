@@ -2575,3 +2575,120 @@ fn a_load_that_did_not_return_in_time_leaves_the_program_its_loader() {
     assert_eq!(opened, "opened", "a dlopen of another thread after the load was left to finish");
     assert!(runs(pid), "the program died");
 }
+
+/// Waits for lines; "sandbox" starts a worker thread that puts itself
+/// alone (no `SECCOMP_FILTER_FLAG_TSYNC`) under a seccomp filter that kills
+/// the process at an `mmap` of executable memory, as a sandbox that keeps
+/// writable memory from being run does, says "sandboxed", then allocates
+/// every millisecond; "spin N" keeps the main thread computing, with no
+/// system call, for N seconds, then says "spun"; any other line, "ok".
+const LATE_SANDBOX: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <stddef.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#if defined(__x86_64__)
+#define ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define ARCH AUDIT_ARCH_AARCH64
+#else
+#define ARCH 0
+#endif
+static void *volatile kept;
+static void *worker(void *arg) {
+    (void)arg;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 0, 5),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = sizeof f / sizeof f[0], .filter = f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { perror("no_new_privs"); exit(1); }
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) { perror("seccomp"); exit(1); }
+    printf("sandboxed\n");
+    fflush(stdout);
+    for (;;) { kept = malloc(64); free(kept); usleep(1000); }
+    return 0;
+}
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+int main(void) {
+    printf("ready\n");
+    fflush(stdout);
+    char line[64];
+    while (fgets(line, sizeof line, stdin)) {
+        if (strncmp(line, "sandbox", 7) == 0) {
+            pthread_t t;
+            pthread_create(&t, 0, worker, 0);
+            continue;
+        }
+        if (strncmp(line, "spin ", 5) == 0) {
+            double end = now() + atoi(line + 5);
+            volatile unsigned long n = 0;
+            /* clock_gettime is a vDSO call: no system call. */
+            while (now() < end) n++;
+            printf("spun\n");
+        } else {
+            printf("ok\n");
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// A thread that has put itself under seccomp since the load is passed over
+/// for the detach's calls: until a review found it, the detach, as mviewer
+/// ended, did not look, chose such a thread when the others were busy, and
+/// its filter killed the program with SIGSYS as the parking page was mapped
+/// executable. With no other thread at a safe point, nothing is called, and
+/// the agent stops by itself at the program's next call into it, having
+/// seen the stop word.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_put_under_seccomp_after_the_load_is_passed_over_at_the_detach() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("late_sandbox", LATE_SANDBOX, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    std::thread::spawn(move || for _ in rx {});
+    writeln!(stdin, "sandbox").unwrap();
+    wait_for(&lines, "sandboxed");
+    // The main thread computes through the detach: the sandboxed thread is
+    // the only one blocked in a system call.
+    writeln!(stdin, "spin 4").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(reader);
+    wait_for(&lines, "spun");
+    assert!(runs(pid), "the program died at the detach");
+    writeln!(stdin, "again").unwrap();
+    wait_for(&lines, "ok");
+    assert!(runs(pid), "the program died after the detach");
+}

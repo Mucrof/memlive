@@ -344,9 +344,11 @@ impl Agent {
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
-        // Stopped, the chosen thread can no longer put itself under a
-        // filter: looked at again, the moment before the first call.
-        if let Some(why) = thread_seccomp(pid, thread.tid()) {
+        // The chosen thread, stopped, can no longer put itself under a
+        // filter, and `safe_thread` passes over one that has; the others may
+        // have since the first look: all are looked at again, the moment
+        // before the first call.
+        if let Some(why) = seccomp_blocker(pid) {
             bail!("{why}{SECCOMP_REFUSED}");
         }
         let (mmap, pause, munmap, sigreturn) = calls.park;
@@ -800,9 +802,18 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
     }
 }
 
-/// A thread of `pid` stopped at a safe point (see `mv_proc::inject`): each
-/// thread in turn, the main one first, then all again a few milliseconds
-/// later, for at most a second.
+/// A thread of `pid` stopped at a safe point (see `mv_proc::inject`), and
+/// under no seccomp filter: each thread in turn, the main one first, then
+/// all again a few milliseconds later, for at most a second.
+///
+/// A thread under seccomp is passed over, looked at once it is stopped and
+/// can no longer put itself under a filter: the calls made through it, the
+/// executable mapping of the parking page first, may be ones its filter
+/// kills the program for. The load refuses a program with such a thread
+/// before it gets here, but the detach, as mviewer ends, did not look: a thread
+/// that had put itself under a filter since the load was chosen, and the
+/// program killed with SIGSYS as the page was mapped (found by a review, with a
+/// filter that kills on an executable `mmap`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread> {
     use crate::cfi::Rule;
@@ -825,6 +836,7 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
         tids.sort_by_key(|&t| t != pid);
         for tid in tids {
             if let Ok(t) = mv_proc::inject::Thread::stop(pid, tid)
+                && thread_seccomp(pid, tid).is_none()
                 && t.at_safe_point(avoid, &mut rule)
                 && t.has_stack_room()
             {
@@ -928,8 +940,10 @@ impl Drop for AgentReader {
                 .unwrap_or_default();
             let mut avoid = avoid;
             avoid.extend(loader_code(i.pid));
-            // If no thread can make the call, the agent sees the stop word
-            // at the program's next call into it, and detaches by itself.
+            // If no thread can make the call (none at a safe point, or each
+            // one under seccomp, which a thread may have put itself under
+            // since the load), the agent sees the stop word at the
+            // program's next call into it, and detaches by itself.
             let _ = detach(&i, &avoid);
         }
         release_rings(&self.rings);
