@@ -594,35 +594,56 @@ impl Process {
         drop(lock(&self.handles).take());
     }
 
-    /// Takes out of `events` the copies of memory and the heap walks made of
-    /// the process, by its pid, if it has ended by now: those may be of the
-    /// process that has the pid next. A copy goes with the mark it was asked
-    /// for, as when a copy fails; gives the warnings that say what was not
-    /// kept.
+    /// Takes out of `events` what may be of another process than this one
+    /// (found by a review): the copies of memory and the heap walks made by
+    /// its pid, if it has ended by now, since the pid may name the process
+    /// that got it next; and everything after its end, in this batch or
+    /// since an earlier one, which as root eBPF goes on tracing by the pid.
+    /// A copy goes with the mark it was asked for, as when a copy fails.
+    /// Gives the warnings that say what was not kept, and that a viewer's
+    /// mark after the end was not set.
     fn unless_ended(&self, events: &mut Vec<mv_core::Event>) -> Vec<ToViewer> {
+        // Where what follows the end starts.
+        let end = if self.exited.load(Ordering::Relaxed) {
+            0
+        } else {
+            events.iter().position(|e| matches!(e.body, Body::Exit(_))).map_or(events.len(), |at| at + 1)
+        };
         let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
-        if !events.iter().any(made) || !self.pin.ended() {
+        let by_pid = events[..end].iter().any(made) && self.pin.ended();
+        if end == events.len() && !by_pid {
             return Vec::new();
         }
         let copies: Vec<(u64, Arc<str>)> = events
             .iter()
-            .filter_map(|e| match &e.body {
-                Body::Contents(c) => Some((e.ts_ns, c.label.clone())),
+            .enumerate()
+            .filter_map(|(at, e)| match &e.body {
+                Body::Contents(c) if at >= end || by_pid => Some((e.ts_ns, c.label.clone())),
                 _ => None,
             })
             .collect();
         let mut notes = Vec::new();
-        events.retain(|e| match &e.body {
-            Body::Contents(c) => {
-                notes.push(format!("{} at {}: {ENDED}", mv_core::contents::NOT_KEPT, c.label));
-                false
+        let mut at = 0;
+        events.retain(|e| {
+            let after = at >= end;
+            at += 1;
+            match &e.body {
+                Body::Contents(c) if after || by_pid => {
+                    notes.push(format!("{} at {}: {ENDED}", mv_core::contents::NOT_KEPT, c.label));
+                    false
+                }
+                Body::HeapWalk(_) if after || by_pid => {
+                    notes.push(format!("the heap could not be walked: {ENDED}"));
+                    false
+                }
+                Body::Mark { label } if copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label) => false,
+                // A viewer's, which serve took as the process ended.
+                Body::Mark { .. } if after && e.src == mv_core::Source::Launcher => {
+                    notes.push(format!("{}: {ENDED}", mv_core::MARK_NOT_SET));
+                    false
+                }
+                _ => !after,
             }
-            Body::HeapWalk(_) => {
-                notes.push(format!("the heap could not be walked: {ENDED}"));
-                false
-            }
-            Body::Mark { label } => !copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label),
-            _ => true,
         });
         notes.into_iter().map(|text| ToViewer::Warning { pid: self.pid, text }).collect()
     }
@@ -780,7 +801,11 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             }
             Message::Warning(text) => ToViewer::Warning { pid: p.pid, text },
         };
-        s.viewers.retain(|v| v.send(&frame));
+        // Nothing is sent of a batch with nothing left: after the end, even
+        // when one came would tell of another process.
+        if !matches!(&frame, ToViewer::Events { events, .. } if events.is_empty()) {
+            s.viewers.retain(|v| v.send(&frame));
+        }
         for note in &notes {
             s.viewers.retain(|v| v.send(note));
         }
@@ -2644,6 +2669,81 @@ mod tests {
                 format!("the heap could not be walked: {ENDED}")
             ]
         );
+    }
+
+    /// Nothing of a process's stream after its end reaches a viewer (found
+    /// checking the fixes of a review): as root, eBPF goes on tracing by
+    /// the pid of a process that has ended, and serve sent what it traced
+    /// of the process given that pid next, root's maybe, to every viewer.
+    /// What follows the end, in its batch and in later ones, is taken out;
+    /// of what a viewer waits for, a copy and a heap walk are said not to
+    /// be made, and a viewer's mark not to be set.
+    #[test]
+    fn nothing_after_the_end_reaches_a_viewer() {
+        let live = Program::sleep();
+        let pid = live.pid();
+        let (marks, _stream) = mpsc::sync_channel(16);
+        let p = Process {
+            pid,
+            pin: Arc::new(target::Pin::new(pid).unwrap()),
+            target: super::super::summary(&target::inspect(pid).unwrap(), false),
+            from_fork: false,
+            can: (false, false, false),
+            memory: ProcessMemory::new(pid),
+            handles: Mutex::new(Some(Handles {
+                focus: Arc::new(Focus::default()),
+                marks,
+                walker: None,
+                capturer: None,
+                pointers: None,
+            })),
+            stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+            collectors: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            forwarder: Mutex::new(None),
+        };
+        let at = mv_core::Event::new;
+        let (launcher, ebpf) = (mv_core::Source::Launcher, mv_core::Source::Ebpf);
+        let copy = mv_core::contents::Capture::new(0x1000, 0x2000, "copy".into());
+        let mut events = vec![
+            at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 0 }),
+            at(6, mv_core::Source::ProcPoll, Body::Exit(mv_core::ExitInfo::default())),
+            // Of the process that got the pid next.
+            at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 0 }),
+            // Of a viewer's, which serve took as the process ended.
+            at(8, launcher, Body::Mark { label: "late".into() }),
+            at(9, launcher, Body::Mark { label: "copy".into() }),
+            at(9, launcher, Body::Contents(Arc::new(copy))),
+            at(10, launcher, Body::HeapWalk(Arc::default())),
+        ];
+        let texts = |notes: Vec<ToViewer>| -> Vec<String> {
+            notes
+                .into_iter()
+                .map(|n| match n {
+                    ToViewer::Warning { pid: from, text } if from == pid => text,
+                    other => panic!("not a warning of the process: {other:?}"),
+                })
+                .collect()
+        };
+        let notes = texts(p.unless_ended(&mut events));
+        assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5, 6], "{events:?}");
+        assert_eq!(
+            notes,
+            [
+                format!("{}: {ENDED}", mv_core::MARK_NOT_SET),
+                format!("{} at copy: {ENDED}", mv_core::contents::NOT_KEPT),
+                format!("the heap could not be walked: {ENDED}")
+            ]
+        );
+        // Once forward has sent the end, nothing of later batches either.
+        p.exited();
+        let mut later = vec![
+            at(11, ebpf, Body::Alloc { addr: 0x3000, size: 64, stack: 0 }),
+            mv_core::Event::warning(12, mv_core::Collector::Ebpf, "about the process that got the pid"),
+        ];
+        assert_eq!(texts(p.unless_ended(&mut later)), Vec::<String>::new());
+        assert!(later.is_empty(), "{later:?}");
     }
 
     /// The viewer's side never waits for a reply that cannot come: a

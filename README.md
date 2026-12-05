@@ -133,15 +133,22 @@ served; and slow the program and the other viewers down, since the
 stream waits for room with a viewer that reads slowly, and the program
 with it, as with a full ring: one that has read nothing for 30 seconds
 is let go, but may connect again. The processes served are the program
-and those children only: serve follows a process only while the kernel
-names a process served as its parent, so a child whose parent has ended
-is not followed, and it loads no agent into a child it did not follow
-from its fork. Once a process served has ended, nothing is read, copied,
-walked or stopped through its pid, which the kernel later gives to
-another process, root's maybe: every request about it is answered that
-the program has ended. A process served that executes a setuid program
-is still read, as root under sudo: where programs of yours are not to be
-trusted, do not serve one that may execute a setuid program.
+and those children only: serve starts to follow a process only if the
+kernel names a process served as its parent when a viewer asks, so a
+child whose parent has ended is not followed, and it loads no agent into
+a child it did not follow from its fork. Once a process served has
+ended, nothing read, copied or walked by its pid, which the kernel later
+gives to another process, root's maybe, reaches a viewer, nor anything
+collected after its end: every request about it is answered that the
+program has ended. Two gaps remain until the collectors hold a process
+by more than its pid: a scan under way as it ends may stop, for a
+moment, the threads of a process given the pid at once; and of a process
+serve did not start, the end is seen only at the next look at /proc, a
+tenth of a second later, or a second beside eBPF, so that a process
+given the pid within that time would be collected in its place. A
+process served that executes a setuid program is still read, as root
+under sudo: where programs of yours are not to be trusted, do not serve
+one that may execute a setuid program.
 
 What a viewer cannot do: put anything into the stream but marks and
 copies of memory at marks, with labels of at most 256 bytes; have more
