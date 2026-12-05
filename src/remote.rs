@@ -131,14 +131,23 @@ struct Viewer {
 
 /// The frames waiting to be written to a viewer, encoded.
 #[cfg(feature = "collect")]
-#[derive(Default)]
 struct Outbox {
     frames: std::collections::VecDeque<Vec<u8>>,
     /// Their bytes, with those of the frame being written.
     bytes: usize,
-    /// The bytes written so far: what tells a viewer that reads slowly from
-    /// one that has stopped.
-    written: u64,
+    /// When the viewer last took something of what waited for it: when a
+    /// piece of a frame was last written to its connection, or when a frame
+    /// came while nothing waited. It tells a viewer that reads slowly from
+    /// one that has stopped, whoever waits for room with it and since when
+    /// (see [`Viewer::wait_for_room`]).
+    progress: std::time::Instant,
+}
+
+#[cfg(feature = "collect")]
+impl Default for Outbox {
+    fn default() -> Outbox {
+        Outbox { frames: std::collections::VecDeque::new(), bytes: 0, progress: std::time::Instant::now() }
+    }
 }
 
 /// An outbox that holds more than this makes the streams wait for room in
@@ -213,7 +222,7 @@ impl Viewer {
                     self.leave(None);
                     return;
                 }
-                lock(&self.out).written += piece.len() as u64;
+                lock(&self.out).progress = std::time::Instant::now();
             }
             let mut out = lock(&self.out);
             out.bytes = out.bytes.saturating_sub(frame.len());
@@ -238,29 +247,33 @@ impl Viewer {
         if self.gone.load(Ordering::Relaxed) {
             return false;
         }
+        // Nothing waited: the viewer had read everything until now.
+        if out.bytes == 0 {
+            out.progress = std::time::Instant::now();
+        }
         out.bytes += bytes.len();
         out.frames.push_back(bytes);
         self.moved.notify_all();
         true
     }
 
-    /// Waits until the outbox has room (see [`ROOM`]), or the viewer has
-    /// gone. A viewer that reads nothing for [`STALL`] meanwhile is let go.
+    /// Waits until the outbox has room (see [`ROOM`]), or the viewer has gone.
+    /// A viewer that has taken nothing of what waited for it for [`STALL`] is
+    /// let go, counted from when it last did (see [`Outbox::progress`]), not
+    /// from when the wait began: the streams wait for each viewer in turn, and
+    /// K viewers that read nothing held the program K times [`STALL`].
     fn wait_for_room(&self) {
         let mut out = lock(&self.out);
-        let (mut written, mut since) = (out.written, std::time::Instant::now());
         while out.bytes > ROOM && !self.gone.load(Ordering::Relaxed) {
-            out = match self.moved.wait_timeout(out, Duration::from_millis(100)) {
-                Ok((out, _)) => out,
-                Err(e) => e.into_inner().0,
-            };
-            if out.written != written {
-                (written, since) = (out.written, std::time::Instant::now());
-            } else if since.elapsed() >= STALL {
+            if out.progress.elapsed() >= STALL {
                 drop(out);
                 self.leave(Some(&format!("it read nothing for {} s", STALL.as_secs())));
                 return;
             }
+            out = match self.moved.wait_timeout(out, Duration::from_millis(100)) {
+                Ok((out, _)) => out,
+                Err(e) => e.into_inner().0,
+            };
         }
     }
 
@@ -2510,6 +2523,32 @@ mod tests {
         reader.join().unwrap();
         drop((reads, stalled));
         server.join().unwrap().unwrap();
+    }
+
+    /// Viewers that read nothing hold the stream for [`STALL`] in all, not
+    /// for [`STALL`] each (found by a review): the streams wait for room
+    /// with each viewer in turn, and each wait gave its viewer [`STALL`]
+    /// from its own start, so that the second viewer, which had stopped
+    /// reading as early as the first, was let go [`STALL`] after the
+    /// first. Now the time is counted from when each last read.
+    #[test]
+    fn viewers_that_read_nothing_hold_the_stream_for_one_stall_in_all() {
+        let (first, _first_end) = viewer_pair();
+        let (second, _second_end) = viewer_pair();
+        // More than their connections and outboxes hold, which neither
+        // reads.
+        let frame = ToViewer::Warning { pid: 0, text: "x".repeat(1 << 20) };
+        for _ in 0..(ROOM >> 20) + 4 {
+            assert!(first.send(&frame) && second.send(&frame));
+        }
+        let start = Instant::now();
+        // As a stream waits for each of its viewers in turn.
+        for viewer in [&first, &second] {
+            viewer.wait_for_room();
+        }
+        let held = start.elapsed();
+        assert!(first.gone.load(Ordering::Relaxed) && second.gone.load(Ordering::Relaxed));
+        assert!(held < STALL + STALL / 2, "the stream waited {held:?} for two viewers that read nothing");
     }
 
     /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
