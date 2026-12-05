@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::mapped;
 use crate::stop::wait_lock;
 
 /// An argument of a remote call: a number, or bytes copied below the
@@ -167,21 +168,14 @@ impl Thread {
 
     /// Whether the thread's stack has [`STACK_ROOM`] mapped below its stack
     /// pointer, so the injected calls have room to run. A thread without it is
-    /// passed over for another.
+    /// passed over for another. The maps are read as bytes: a path in them need
+    /// not be UTF-8.
     pub fn has_stack_room(&self) -> bool {
         let sp = regs::sp(&self.saved);
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/task/{}/maps", self.pid, self.tid)) else {
+        let Ok(maps) = std::fs::read(format!("/proc/{}/task/{}/maps", self.pid, self.tid)) else {
             return false;
         };
-        for line in maps.lines() {
-            let Some((range, _)) = line.split_once(' ') else { continue };
-            let Some((lo, hi)) = range.split_once('-') else { continue };
-            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
-            if (lo..hi).contains(&sp) {
-                return sp - lo >= STACK_ROOM;
-            }
-        }
-        false
+        mapped::parse(&maps).iter().find(|m| (m.start..m.end).contains(&sp)).is_some_and(|m| sp - m.start >= STACK_ROOM)
     }
 
     /// Makes the parking trampoline (see the module documentation), ready
@@ -231,25 +225,12 @@ impl Thread {
 
     /// The start addresses of the program's readable, writable and
     /// executable anonymous mappings: the parking page is one, told from
-    /// those there before it by the difference.
+    /// those there before it by the difference. The maps are read as bytes,
+    /// as in [`Thread::has_stack_room`].
     fn rwx_pages(&self) -> BTreeSet<u64> {
-        let mut set = BTreeSet::new();
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else {
-            return set;
-        };
-        for line in maps.lines() {
-            let mut f = line.split_whitespace();
-            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-            // Anonymous: no pathname in the sixth field.
-            if perms == "rwxp"
-                && f.nth(3).is_none()
-                && let Some(lo) = range.split('-').next()
-                && let Ok(lo) = u64::from_str_radix(lo, 16)
-            {
-                set.insert(lo);
-            }
-        }
-        set
+        let maps = mapped::read(self.pid).unwrap_or_default();
+        // Anonymous: no pathname after the inode.
+        maps.iter().filter(|m| &m.perms == b"rwxp" && m.path.is_empty()).map(|m| m.start).collect()
     }
 
     /// Waits for one new readable, writable and executable page to appear

@@ -243,7 +243,7 @@ fn records_full_rings_dropped_are_counted_live_and_in_replay() {
     assert_eq!(st.lost, dropped);
     assert!(!heap.checks_frees(), "the checks of frees stop once records are lost");
     // A complete walk of the quiet program, after the last loss, heals it.
-    walker.requester().send(()).unwrap();
+    walker.requester().send(mv_core::walk::WalkBound::Budget).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while p.model.heap().last_walk.is_none() {
         assert!(Instant::now() < deadline, "no heap walk came");

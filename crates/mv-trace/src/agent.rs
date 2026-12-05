@@ -453,9 +453,10 @@ impl Agent {
             shared: self.shared,
             stop: stop.clone(),
             procs: FastMap::from_iter([(pid, target)]),
-            ignored: FastMap::default(),
-            refused: FastMap::default(),
+            ignored: SetApart::default(),
+            refused: SetApart::default(),
             refusals: Vec::new(),
+            more_refusals: 0,
             refused_records: 0,
             owner: kin(pid).and_then(|k| k.owner),
             streams,
@@ -469,6 +470,7 @@ impl Agent {
             first_ring: 0,
             round: 0,
             unknown: 0,
+            draining: Vec::new(),
             pin: self.pin.clone(),
         };
         let thread = thread::Builder::new()
@@ -1019,6 +1021,57 @@ fn boot_ticks() -> u64 {
     (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / (1_000_000_000 / hz).max(1)
 }
 
+/// The processes refused that a report names, each by its pid and why;
+/// the others it counts.
+const NAMED: usize = 8;
+
+/// Processes set apart by pid (children not followed, or processes
+/// refused), each with when it started, or `None` when no process had its
+/// pid then: a later process with its pid is not one of them. The program
+/// can name a new process in every record of the agent's memory, so past a
+/// limit the processes that are gone, or are others by now, are forgotten: a
+/// record of one of them then goes where a record of an unknown process goes,
+/// which is nowhere either. The limit is twice what is left after that, and
+/// [`SetApart::LIMIT`] at least.
+#[derive(Default)]
+struct SetApart {
+    pids: FastMap<u32, Option<u64>>,
+    limit: usize,
+}
+
+impl SetApart {
+    const LIMIT: usize = 1024;
+
+    fn insert(&mut self, pid: u32, started: Option<u64>) {
+        self.pids.insert(pid, started);
+        if self.pids.len() > self.limit.max(Self::LIMIT) {
+            self.pids.retain(|&pid, started| {
+                started.is_some_and(|started| process_state(pid).is_some_and(|(t, _)| t == started))
+            });
+            self.limit = 2 * self.pids.len();
+        }
+    }
+
+    fn remove(&mut self, pid: u32) {
+        self.pids.remove(&pid);
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        self.pids.contains_key(&pid)
+    }
+
+    /// Whether `pid` is a process set apart, rather than a later process
+    /// with its pid: one gone, or with the same start, when that is known;
+    /// otherwise as long as no process has the pid.
+    fn holds(&self, pid: u32) -> bool {
+        match self.pids.get(&pid) {
+            None => false,
+            Some(None) => process_state(pid).is_none(),
+            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
+        }
+    }
+}
+
 struct Reader {
     shared: Arc<Shared>,
     /// Set when the [`AgentReader`] is dropped: one last round, then the
@@ -1026,16 +1079,17 @@ struct Reader {
     stop: Arc<AtomicBool>,
     /// The processes followed, by pid: the target and its children.
     procs: FastMap<u32, Proc>,
-    /// Children that are not followed, whose records are dropped, with
-    /// when each started, to tell it from a later process with its pid.
-    ignored: FastMap<u32, Option<u64>>,
+    /// Children that are not followed, whose records are dropped.
+    ignored: SetApart,
     /// Processes the agent's memory named as children that the kernel did
-    /// not confirm (see [`Reader::unconfirmed`]), with when each started:
-    /// their records are dropped and counted lost.
-    refused: FastMap<u32, Option<u64>>,
-    /// The processes refused since the last report, and why, for its
-    /// warning; and the records of refused processes dropped since.
+    /// not confirm (see [`Reader::unconfirmed`]): their records are
+    /// dropped and counted lost.
+    refused: SetApart,
+    /// The first processes refused since the last report, and why, for its
+    /// warning ([`NAMED`] at most), and how many more; and the records of
+    /// refused processes dropped since.
     refusals: Vec<(u32, String)>,
+    more_refusals: u64,
     refused_records: u64,
     /// Who owned the target's files in /proc when reading began (see
     /// [`Kin::owner`]).
@@ -1059,6 +1113,10 @@ struct Reader {
     round: usize,
     /// Records of a process the reader did not know, which went nowhere.
     unknown: u64,
+    /// The rings being read, the outermost first: reading a record can
+    /// read other rings (see `adopt` and `image`), never one of these,
+    /// which their reader reads on once the record is done.
+    draining: Vec<u32>,
     /// The program, pinned when collection started (see [`Agent::with_pin`]).
     pin: Option<Arc<mv_proc::target::Pin>>,
 }
@@ -1215,16 +1273,6 @@ impl Reader {
         self.ignored.insert(pid, process_state(pid).map(|(t, _)| t));
     }
 
-    /// Whether `pid` is a child not followed, rather than a later process
-    /// with its pid.
-    fn is_ignored(&self, pid: u32) -> bool {
-        match self.ignored.get(&pid) {
-            None => false,
-            Some(None) => true,
-            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
-        }
-    }
-
     /// Sleeps for `timeout`, or until a thread bumps the wake word past
     /// `seen` (at once if it already has).
     fn sleep(&self, seen: u32, timeout: Duration) {
@@ -1317,7 +1365,9 @@ impl Reader {
         r.state.store(RING_FREE, Ordering::Release);
     }
 
-    /// Reads ring `i` until the round holds `quota` records.
+    /// Reads ring `i` until the round holds `quota` records, or the ring is
+    /// read to its end, a ring's size at most: a writer that keeps writing,
+    /// or sets the tail back, cannot hold the reader in one ring.
     ///
     /// The program can write anything into its rings: a record that is none, or
     /// a head and tail no writer leaves, are damage, counted as a lost record
@@ -1327,14 +1377,20 @@ impl Reader {
         let shared = self.shared.clone();
         let size = shared.size(i);
         let r = shared.ring(i);
+        if self.draining.contains(&i) {
+            return 0;
+        }
         if broken(&shared, i) {
             self.discard(i);
             return 0;
         }
-        let head = r.head.load(Ordering::Acquire);
-        let mut records = 0;
+        self.draining.push(i);
+        let (mut records, mut read) = (0, 0u64);
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
-        while self.round < quota {
+        while self.round < quota && read < size {
+            // The head as it is now, for each record: what the writer added
+            // since is read in this round too, a ring's size at most.
+            let head = r.head.load(Ordering::Acquire);
             let tail = r.tail.load(Ordering::Relaxed);
             if tail == head {
                 break;
@@ -1358,7 +1414,7 @@ impl Reader {
             let len = len as usize;
             shared.read(i, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
             // The record is consumed before it is translated: translating
-            // may read other rings, and this one again (see `adopt`).
+            // may read other rings (see `adopt` and `image`).
             r.tail.store(tail + len as u64, Ordering::Release);
             let mut stack = [0u64; MAX_FRAMES];
             for (k, f) in stack[..frames].iter_mut().enumerate() {
@@ -1372,7 +1428,9 @@ impl Reader {
             self.translate(i, &h, &stack[..frames], &text);
             self.round += 1;
             records += 1;
+            read += len as u64;
         }
+        self.draining.pop();
         records
     }
 
@@ -1416,11 +1474,14 @@ impl Reader {
         }
     }
 
-    /// Reads every ring of process `pid` but `skip`, and the fallback ring,
-    /// to their end.
+    /// Reads every ring of process `pid` but `skip`, and the fallback ring
+    /// unless it is `skip`, to their end; but not a ring being read already
+    /// (see [`Reader::draining`]): the program can write records that make
+    /// each ring read lead to the next, which read one inside another without
+    /// end until mviewer's stack overflowed.
     fn drain_rings_of(&mut self, pid: u32, skip: u32) {
         let slots = self.shared.slots;
-        for i in (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots)) {
+        for i in (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip) {
             if i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid {
                 self.drain_ring(i, usize::MAX);
             }
@@ -1430,10 +1491,12 @@ impl Reader {
     /// A record of a process the reader does not know: its first record,
     /// which says it was forked or started a program, is the next unread
     /// one of one of its rings, which the reader has not reached yet in
-    /// this round. Reads that one now; true if the process is followed.
+    /// this round. Reads that one now, unless its ring is being read
+    /// already; true if the process is followed.
     fn adopt(&mut self, pid: u32, skip: u32) -> bool {
         let slots = self.shared.slots;
-        let rings = (0..self.used()).filter(|&i| i != skip).chain(std::iter::once(slots).filter(|&i| i != skip));
+        let rings =
+            (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip && !self.draining.contains(&i));
         let first = rings.into_iter().find(|&i| {
             (i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid)
                 && self
@@ -1459,7 +1522,7 @@ impl Reader {
                 self.refused_records += 1;
                 return;
             }
-            if self.ignored.contains_key(&pid) {
+            if self.ignored.contains(pid) {
                 return;
             }
             if !self.adopt(pid, ring) {
@@ -1544,7 +1607,7 @@ impl Reader {
     fn forked(&mut self, h: &RecordHeader, name: &str) {
         let (child, parent, forking) = (h.args[0] as u32, h.args[1] as u32, h.args[2] as u32);
         // A fork makes a new process, also where an earlier one had its pid.
-        self.ignored.remove(&child);
+        self.ignored.remove(child);
         if self.procs.contains_key(&child) {
             return;
         }
@@ -1557,7 +1620,7 @@ impl Reader {
         if let Some(why) = self.unconfirmed(child, parent, h.pid) {
             return self.refuse(child, why);
         }
-        self.refused.remove(&child);
+        self.refused.remove(child);
         let Some(p) = self.procs.get_mut(&parent) else { return };
         let fork = Body::Fork { child, name: name.into() };
         p.held.push(Event { ts_ns: h.ts_ns, tid: forking, src: Source::Agent, body: fork });
@@ -1590,10 +1653,10 @@ impl Reader {
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
         }
-        if self.is_ignored(pid) {
+        if self.ignored.holds(pid) {
             return;
         }
-        self.ignored.remove(&pid);
+        self.ignored.remove(pid);
         if self.is_refused(parent) {
             return self.refuse(pid, format!("its parent, process {parent}, was not followed either"));
         }
@@ -1603,7 +1666,7 @@ impl Reader {
         if let Some(why) = self.unconfirmed(pid, parent, h.pid) {
             return self.refuse(pid, why);
         }
-        self.refused.remove(&pid);
+        self.refused.remove(pid);
         let Some(p) = self.procs.get_mut(&parent) else { return };
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::Fork { child: pid, name: name.into() }));
         let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, pid, false, Source::Agent)) else {
@@ -1627,17 +1690,19 @@ impl Reader {
     /// files it maps, and stopping its threads to read its memory when asked,
     /// as mviewer, which may be root; and the memory is the program's to write,
     /// so a record could name the init process, a process of another user or
-    /// one that started before the program. A child is confirmed when it wrote
-    /// the record itself; it still exists (a zombie too); its parent in the
-    /// kernel's eyes is `parent`, which mviewer follows and which still runs as
-    /// the process followed; it started after the agent's memory was made, as
-    /// every process the agent reports since does; and its files in /proc are
-    /// owned as the target's were when reading began, unless the target's were
-    /// root's. That owner is the process's effective user while that user may
-    /// read it, and root once it may not (it executed a setuid program, say):
-    /// mviewer never follows a process its program could not read itself. A
-    /// child whose parent ended before mviewer read its first record has
-    /// another parent by then, and is refused too.
+    /// one that started before the program. A child is confirmed when the
+    /// record names it as its writer (a field the program can write as it
+    /// likes: this keeps out only records not written as the agent writes them,
+    /// and against a forged one what follows is what holds); it still exists (a
+    /// zombie too); its parent in the kernel's eyes is `parent`, which mviewer
+    /// follows and which still runs as the process followed; it started after
+    /// the agent's memory was made, as every process the agent reports since
+    /// does; and its files in /proc are owned as the target's were when reading
+    /// began, unless the target's were root's. That owner is the process's
+    /// effective user while that user may read it, and root once it may not (it
+    /// executed a setuid program, say): mviewer never follows a process its
+    /// program could not read itself. A child whose parent ended before mviewer
+    /// read its first record has another parent by then, and is refused too.
     fn unconfirmed(&self, child: u32, parent: u32, writer: u32) -> Option<String> {
         if writer != child {
             return Some(format!("the record that names it is process {writer}'s"));
@@ -1665,17 +1730,17 @@ impl Reader {
     fn refuse(&mut self, pid: u32, why: String) {
         self.refused.insert(pid, process_state(pid).map(|(t, _)| t));
         self.refused_records += 1;
-        self.refusals.push((pid, why));
+        if self.refusals.len() < NAMED {
+            self.refusals.push((pid, why));
+        } else {
+            self.more_refusals += 1;
+        }
     }
 
     /// Whether `pid` is a process refused, rather than a later process
     /// with its pid.
     fn is_refused(&self, pid: u32) -> bool {
-        match self.refused.get(&pid) {
-            None => false,
-            Some(None) => true,
-            Some(Some(started)) => process_state(pid).is_none_or(|(t, _)| t == *started),
-        }
+        self.refused.holds(pid)
     }
 
     /// Whether `pid` still runs, as the process followed under that pid.
@@ -1868,16 +1933,16 @@ impl Reader {
         }
         let count = std::mem::take(&mut self.refused_records);
         let refusals = std::mem::take(&mut self.refusals);
+        let more = std::mem::take(&mut self.more_refusals);
         let now = (self.clock)();
         let Some(target) = self.procs.get_mut(&self.pid) else { return };
         if count > 0 {
             target.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentRefused, count }));
         }
         // Each by its pid and why, up to a few.
-        const NAMED: usize = 8;
-        let mut named: Vec<String> = refusals.iter().take(NAMED).map(|(pid, why)| format!("{pid} ({why})")).collect();
-        if refusals.len() > NAMED {
-            named.push(format!("{} more", refusals.len() - NAMED));
+        let mut named: Vec<String> = refusals.iter().map(|(pid, why)| format!("{pid} ({why})")).collect();
+        if more > 0 {
+            named.push(format!("{more} more"));
         }
         let warning = if refusals.is_empty() {
             format!("mviewer dropped {count} more records of processes it did not follow")
@@ -1945,5 +2010,36 @@ pub fn self_test() -> Result<String> {
         (true, 1) => Ok(format!("started inside {program}")),
         (false, _) => bail!("{program} failed with the agent loaded ({status})"),
         (true, _) => bail!("{program} ran, but the agent did not start in it"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program can name a new process in every record of the agent's
+    /// memory: the processes set apart that are gone are forgotten past the
+    /// limit, one that still runs as it did is kept, and a process that has the
+    /// pid of one set apart, which had none or started at another time, is not
+    /// taken for it.
+    #[test]
+    fn processes_set_apart_are_forgotten_once_gone() {
+        let me = std::process::id();
+        let started = process_state(me).map(|(t, _)| t);
+        assert!(started.is_some(), "this process's start");
+        let mut set = SetApart::default();
+        set.insert(me, started);
+        // Above any pid_max: no process has these.
+        for pid in 5_000_000..5_100_000 {
+            set.insert(pid, None);
+            assert!(set.pids.len() <= SetApart::LIMIT + 1, "{} kept", set.pids.len());
+        }
+        assert!(set.contains(me) && set.holds(me), "this process, running as it did");
+        assert!(set.holds(5_099_999), "a pid no process has");
+        let mut later = SetApart::default();
+        later.insert(me, None);
+        assert!(!later.holds(me), "a process with a pid that had none");
+        later.insert(me, started.map(|t| t + 1));
+        assert!(!later.holds(me), "a process that started at another time");
     }
 }

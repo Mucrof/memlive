@@ -16,10 +16,10 @@ styles, 256 colors:
 04|│                                                                                                                      │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1
-05|│ No heap walk yet. W walks the heap: mviewer stops the program's threads for a few milliseconds and reads glibc's own │
+05|│ No heap walk yet. W walks the heap: mviewer stops the program's threads while it reads glibc's own records of its    │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1
-06|│records of its memory (it needs root, or a program started with `mviewer run`).                                       │
+06|│memory, 1 s at most (A: for as long as the whole heap takes). It needs root, or a program started with `mviewer run`. │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1
 07|│                                                                                                                      │

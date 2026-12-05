@@ -81,6 +81,14 @@ fn main() {
         println!("cargo::rustc-env=MV_THREADS={}", out.display());
         println!("cargo::rustc-cfg=threads_program");
     }
+    // More threads than the agent has rings, then an exec.
+    println!("cargo::rustc-check-cfg=cfg(crowded_program)");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("crowded");
+    let status = compiler(false).args(["-O2", "-pthread"]).arg("cpp/crowded.c").arg("-o").arg(&out).status();
+    if status.is_ok_and(|s| s.success()) {
+        println!("cargo::rustc-env=MV_CROWDED={}", out.display());
+        println!("cargo::rustc-cfg=crowded_program");
+    }
     println!("cargo::rerun-if-changed=../../include");
     println!("cargo::rustc-check-cfg=cfg(pools_program)");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("pools");

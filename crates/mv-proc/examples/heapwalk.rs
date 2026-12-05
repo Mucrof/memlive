@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let mut last = None;
     for _ in 0..walks {
         let t0 = Instant::now();
-        let (_, walk) = heapwalk::walk_process(pid, 50, mv_proc::clock::monotonic_ns)?;
+        let (_, walk) = heapwalk::walk_process(pid, mv_core::walk::WalkBound::Budget, mv_proc::clock::monotonic_ns)?;
         let took = t0.elapsed();
         let mut by: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for c in &walk.chunks {
