@@ -461,8 +461,35 @@ struct Process {
     /// It came to run as another user (see [`target::Pin::changed_owner`]),
     /// and its stream was cut there: nothing more of it is sent.
     foreign: AtomicBool,
+    /// The copies and marks viewers asked for that have not come back in
+    /// the stream yet, the most recent [`ASKED_MAX`].
+    asked: Mutex<Vec<Asked>>,
     forwarder: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// A copy or a mark a viewer asked for, which comes back in the stream:
+/// whom to tell if it does not (see [`Process::unless_ended`]). The
+/// interface counts the marks it waits for, and numbers its next one
+/// after them: told of another viewer's, it would count one too few.
+#[cfg(feature = "collect")]
+struct Asked {
+    what: Asking,
+    viewer: std::sync::Weak<Viewer>,
+}
+
+#[cfg(feature = "collect")]
+enum Asking {
+    /// A copy, its mark with it.
+    Copy(CaptureRequest),
+    /// A mark, with the time serve gave it, and its label.
+    Mark(u64, Arc<str>),
+}
+
+/// The most copies and marks kept waiting for a process (see
+/// [`Process::asked`]): a copy waits while it is made, one at a time, and
+/// a mark while the collectors catch up.
+#[cfg(feature = "collect")]
+const ASKED_MAX: usize = 64;
 
 #[cfg(feature = "collect")]
 impl Process {
@@ -498,6 +525,7 @@ impl Process {
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         });
         let (server_, p_) = (server.clone(), p.clone());
@@ -543,6 +571,25 @@ impl Process {
         if viewer.send(&frame) {
             s.viewers.push(viewer.clone());
         }
+    }
+
+    /// Keeps whom to tell if what `viewer` asked for does not come back.
+    fn ask(&self, what: Asking, viewer: &Arc<Viewer>) {
+        let mut asked = lock(&self.asked);
+        asked.retain(|a| a.viewer.strong_count() > 0);
+        if asked.len() >= ASKED_MAX {
+            asked.remove(0);
+        }
+        asked.push(Asked { what, viewer: Arc::downgrade(viewer) });
+    }
+
+    /// Who asked for `what`, which came back or will not, kept waiting no
+    /// more: `None` if serve does not know (more were asked since), and
+    /// `Some(None)` if the viewer that asked went.
+    fn asker(&self, what: impl Fn(&Asking) -> bool) -> Option<Option<Arc<Viewer>>> {
+        let mut asked = lock(&self.asked);
+        let at = asked.iter().position(|a| what(&a.what))?;
+        Some(asked.remove(at).viewer.upgrade())
     }
 
     /// The model at `child`'s fork, if one was kept.
@@ -595,8 +642,13 @@ impl Process {
             // too.
             Request::Mark(e) => {
                 let why = match mark_from_viewer(e) {
-                    Ok(mark) => match h.marks.try_send(Message::Events(vec![mark])) {
-                        Ok(()) => None,
+                    Ok(mark) => match h.marks.try_send(Message::Events(vec![mark.clone()])) {
+                        Ok(()) => {
+                            if let Body::Mark { label } = mark.body {
+                                self.ask(Asking::Mark(mark.ts_ns, label), viewer);
+                            }
+                            None
+                        }
                         Err(mpsc::TrySendError::Full(_)) => {
                             Some("serve is busy catching up with the program: set it again in a moment".to_string())
                         }
@@ -620,10 +672,13 @@ impl Process {
                 let kept = mv_core::contents::NOT_KEPT;
                 let refused = match (capture_from_viewer(&req), &h.capturer) {
                     (Err(why), _) => Some(format!("{kept}: {why}")),
-                    (Ok(()), Some(k)) => k
-                        .try_send(req.clone())
-                        .err()
-                        .map(|_| format!("{kept} at {}: still copying the one asked for before", req.label)),
+                    (Ok(()), Some(k)) => match k.try_send(req.clone()) {
+                        Ok(()) => {
+                            self.ask(Asking::Copy(req.clone()), viewer);
+                            None
+                        }
+                        Err(_) => Some(format!("{kept} at {}: still copying the one asked for before", req.label)),
+                    },
                     (Ok(()), None) => Some(format!("{kept} at {}: this collector cannot stop the program", req.label)),
                 };
                 if let Some(text) = refused {
@@ -710,6 +765,24 @@ impl Process {
     fn unless_ended(&self, events: &mut Vec<mv_core::Event>, model: &Model) -> TakenOut {
         let lost = lost(&self.pin);
         let mut notes = Vec::new();
+        // Who asked for each copy and viewer's mark of the batch, which is
+        // waited for no more: it came, or will not.
+        let askers: Vec<Option<Option<Arc<Viewer>>>> = if lock(&self.asked).is_empty() {
+            Vec::new()
+        } else {
+            events
+                .iter()
+                .map(|e| match &e.body {
+                    Body::Contents(c) => self.asker(
+                        |a| matches!(a, Asking::Copy(r) if r.label == c.label && c.start <= r.start && r.end <= c.end),
+                    ),
+                    Body::Mark { label } if e.src == mv_core::Source::Launcher => {
+                        self.asker(|a| matches!(a, Asking::Mark(ts, l) if *ts == e.ts_ns && l == label))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         // Where what is not sent starts, and why.
         let (end, why_after) = if self.exited.load(Ordering::Relaxed) {
             (0, ENDED)
@@ -725,7 +798,7 @@ impl Process {
         let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
         let by_pid = events[..end].iter().any(made) && lost.is_some();
         let why_by_pid = lost.unwrap_or(ENDED);
-        let mut out = TakenOut { notes: Vec::new(), unsent: 0, why: why_after };
+        let mut out = TakenOut { notes: Vec::new(), answers: Vec::new(), unsent: 0, why: why_after };
         if end == events.len() && !by_pid && notes.is_empty() {
             return out;
         }
@@ -745,6 +818,15 @@ impl Process {
                 _ => None,
             })
             .collect();
+        // What a viewer asked for is said to it alone, as a refusal is; to none
+        // if it went; to every viewer, as before, if serve no longer knows who
+        // asked.
+        let mut answers = Vec::new();
+        let mut tell = |at: Option<usize>, text: String| match at.and_then(|at| askers.get(at).cloned()).flatten() {
+            Some(Some(viewer)) => answers.push((viewer, text)),
+            Some(None) => {}
+            None => notes.push(text),
+        };
         let mut at = 0;
         events.retain(|e| {
             let after = at >= end;
@@ -752,17 +834,17 @@ impl Process {
             let why = if after { why_after } else { why_by_pid };
             match &e.body {
                 Body::Contents(c) if after || by_pid => {
-                    notes.push(format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, c.label));
+                    tell(Some(at - 1), format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, c.label));
                     false
                 }
                 Body::HeapWalk(_) if after || by_pid => {
-                    notes.push(format!("the heap could not be walked: {why}"));
+                    tell(None, format!("the heap could not be walked: {why}"));
                     false
                 }
                 Body::Mark { label } if copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label) => false,
                 // A viewer's, which serve took as the process ended.
                 Body::Mark { .. } if after && e.src == mv_core::Source::Launcher => {
-                    notes.push(format!("{}: {why}", mv_core::MARK_NOT_SET));
+                    tell(Some(at - 1), format!("{}: {why}", mv_core::MARK_NOT_SET));
                     false
                 }
                 Body::StackNames { id, .. } if after && why_after == ENDED && named(*id) => true,
@@ -774,6 +856,7 @@ impl Process {
             }
         });
         out.notes = notes.into_iter().map(|text| ToViewer::Warning { pid: self.pid, text }).collect();
+        out.answers = answers.into_iter().map(|(v, text)| (v, ToViewer::Warning { pid: self.pid, text })).collect();
         out
     }
 
@@ -803,8 +886,11 @@ impl Process {
 /// What [`Process::unless_ended`] took out of a batch of events.
 #[cfg(feature = "collect")]
 struct TakenOut {
-    /// Warnings for the viewers: what they asked for that was not made.
+    /// Warnings for every viewer: that nothing more is served, and what
+    /// was asked for and not made, whose asker serve no longer knows.
     notes: Vec<ToViewer>,
+    /// Warnings for one viewer: what it asked for that was not made.
+    answers: Vec<(Arc<Viewer>, ToViewer)>,
     /// Events taken out without a warning of their own (see [`Unsent`]).
     unsent: u64,
     /// Why they were: the program ended, or runs as another user now.
@@ -995,7 +1081,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
         let viewers = lock(&p.stream).viewers.clone();
         viewers.iter().for_each(|v| v.wait_for_room());
         let mut exit = None;
-        let mut notes = Vec::new();
+        let (mut notes, mut answers) = (Vec::new(), Vec::new());
         let foreign = p.foreign.load(Ordering::Relaxed);
         let mut s = lock(&p.stream);
         let frame = match message {
@@ -1004,6 +1090,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             Message::Events(mut events) => {
                 let out = p.unless_ended(&mut events, &s.model);
                 notes = out.notes;
+                answers = out.answers;
                 if let Some(text) = unsent.add(out.unsent, out.why) {
                     notes.push(ToViewer::Warning { pid: p.pid, text });
                 }
@@ -1030,19 +1117,32 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                         exit = Some(*info);
                     }
                 }
-                ToViewer::Events { pid: p.pid, events }
+                Some(ToViewer::Events { pid: p.pid, events })
             }
-            Message::Warning(text) => ToViewer::Warning { pid: p.pid, text },
+            // A copy that failed, said to the viewer that asked for it alone,
+            // as one refused is.
+            Message::Warning(text) => {
+                match p.asker(|a| matches!(a, Asking::Copy(r) if text.starts_with(&r.not_kept("")))) {
+                    Some(asker) => {
+                        answers.extend(asker.map(|v| (v, ToViewer::Warning { pid: p.pid, text })));
+                        None
+                    }
+                    None => Some(ToViewer::Warning { pid: p.pid, text }),
+                }
+            }
         };
         // Nothing is sent of a batch with nothing left: after the end, even
         // when one came would tell of another process.
-        if !matches!(&frame, ToViewer::Events { events, .. } if events.is_empty()) {
+        if let Some(frame) = frame.filter(|f| !matches!(f, ToViewer::Events { events, .. } if events.is_empty())) {
             s.viewers.retain(|v| v.send(&frame));
         }
         for note in &notes {
             s.viewers.retain(|v| v.send(note));
         }
         drop(s);
+        for (viewer, answer) in &answers {
+            viewer.answer(answer);
+        }
         if !foreign && p.foreign.load(Ordering::Relaxed) {
             // Run as another user from now on: nothing more is asked of it,
             // and what collects from it can go, in the background. Not
@@ -2389,6 +2489,7 @@ mod tests {
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         };
         let (viewer, mut theirs) = viewer_pair();
@@ -3123,6 +3224,7 @@ mod tests {
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         };
         let (viewer, mut theirs) = viewer_pair();
@@ -3198,6 +3300,7 @@ mod tests {
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         };
         let at = mv_core::Event::new;
@@ -3265,6 +3368,79 @@ mod tests {
         assert_eq!(out.unsent, 2);
     }
 
+    /// What a viewer asked for and that is not made is said to it alone, as a
+    /// refusal is: a copy and a mark taken out as after the process's end went
+    /// to every viewer, whose interfaces count the marks they wait for, and a
+    /// copy that failed too. Here one viewer asks for a copy and another for a
+    /// mark of the same label, both of which come after the end.
+    #[test]
+    fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
+        let live = Program::sleep();
+        let pid = live.pid();
+        let (marks, marked) = mpsc::sync_channel(16);
+        let (capturer, _copies) = mpsc::sync_channel(4);
+        let p = Process {
+            pid,
+            pin: Arc::new(target::Pin::new(pid).unwrap()),
+            target: super::super::summary(&target::inspect(pid).unwrap(), false),
+            from_fork: false,
+            can: (false, false, true),
+            memory: ProcessMemory::new(pid),
+            handles: Mutex::new(Some(Handles {
+                focus: Arc::new(Focus::default()),
+                marks,
+                walker: None,
+                capturer: Some(capturer),
+                pointers: None,
+            })),
+            stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+            collectors: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
+            forwarder: Mutex::new(None),
+        };
+        let ((copier, _copier_end), (marker, _marker_end)) = (viewer_pair(), viewer_pair());
+        let label: Arc<str> = "mark 1".into();
+        let copy = CaptureRequest { start: 0x1010, end: 0x1800, label: label.clone() };
+        p.handle(&copier, Request::Capture(copy.clone()));
+        let mark = mv_core::Event::new(0, mv_core::Source::Launcher, Body::Mark { label: label.clone() });
+        p.handle(&marker, Request::Mark(mark));
+        let Ok(Message::Events(mut mark)) = marked.try_recv() else { panic!("the mark was not taken") };
+        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Launcher, body);
+        let made = mv_core::contents::Capture::new(0x1000, 0x2000, label.clone());
+        let mut events = vec![
+            at(5, Body::Exit(mv_core::ExitInfo::default())),
+            at(6, Body::Mark { label: label.clone() }),
+            at(6, Body::Contents(Arc::new(made))),
+            mark.remove(0),
+        ];
+        let out = p.unless_ended(&mut events, &Model::default());
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(out.notes.is_empty(), "said to every viewer: {:?}", out.notes);
+        let told: Vec<(bool, String)> = out
+            .answers
+            .into_iter()
+            .map(|(v, frame)| match frame {
+                ToViewer::Warning { text, .. } => (Arc::ptr_eq(&v, &copier), text),
+                other => panic!("not a warning: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                (true, format!("{} at mark 1: {ENDED}", mv_core::contents::NOT_KEPT)),
+                (false, format!("{}: {ENDED}", mv_core::MARK_NOT_SET)),
+            ]
+        );
+        // A copy that failed, as the copier says it, is known by its asker.
+        p.handle(&copier, Request::Capture(copy.clone()));
+        let failed = copy.not_kept("the process has exited");
+        let asker = p.asker(|a| matches!(a, Asking::Copy(r) if failed.starts_with(&r.not_kept(""))));
+        assert!(asker.flatten().is_some_and(|v| Arc::ptr_eq(&v, &copier)));
+    }
+
     /// What serve did not send for coming after a process's end is said,
     /// how many in all, at most once a second while more comes, and what
     /// is left once the stream ends.
@@ -3330,6 +3506,7 @@ mod tests {
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             foreign: AtomicBool::new(false),
+            asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         };
         let (viewer, mut theirs) = viewer_pair();

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 pub use mv_core::contents::CaptureRequest;
-use mv_core::contents::{Capture, MAX_CAPTURE_BYTES, NOT_KEPT, PageCopy};
+use mv_core::contents::{Capture, MAX_CAPTURE_BYTES, PageCopy};
 use mv_core::memory::MemoryReader;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::units::format_size;
@@ -150,10 +150,7 @@ impl Capturer {
                                 Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
                                 Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
                             ]),
-                            Err(e) => Message::Warning(format!(
-                                "{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}",
-                                req.label, req.start, req.end
-                            )),
+                            Err(e) => Message::Warning(req.not_kept(format_args!("{e:#}"))),
                         };
                         if out.send(message).is_err() {
                             return;
