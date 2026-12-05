@@ -183,6 +183,15 @@ const ANSWER_ROOM: usize = 2 << 20;
 #[cfg(feature = "collect")]
 const STALL: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(30) };
 
+/// The most processes serve collects from at once, the target with the
+/// children it follows: as many as the interface shows.
+#[cfg(feature = "collect")]
+const MAX_PROCESSES: usize = mv_tui::sessions::MAX_PROCESSES;
+
+/// Why serve follows no more children (see [`MAX_PROCESSES`]).
+#[cfg(feature = "collect")]
+const FOLLOWS_ENOUGH: &str = "serve collects from as many processes as the interface shows already";
+
 /// The most viewers serve serves at once: each has threads of its own and
 /// an outbox, and may make serve stop the program for its scans.
 #[cfg(feature = "collect")]
@@ -1177,6 +1186,16 @@ impl Server {
             // from the fork saves.
             if !family.followable(child) {
                 refuse("its parent's tracer had no room for it at its fork");
+                return;
+            }
+            // As many as the interface shows, the target with them: each has
+            // collectors of its own, threads and descriptors, which a viewer
+            // naming children without end would multiply. One that ended and
+            // that no viewer shows any more makes room. A child started is
+            // among the processes before it leaves those pending.
+            let started = lock(&self.processes).iter().filter(|p| !pending.contains_key(&p.pid)).count();
+            if started + pending.len() >= MAX_PROCESSES {
+                refuse(FOLLOWS_ENOUGH);
                 return;
             }
             pending.insert(child, vec![viewer.clone()]);
@@ -2467,6 +2486,49 @@ mod tests {
         let followed = answer(&mut reader, child.0).expect("serve follows the target's child");
         assert_eq!(followed.parent, Some(pid));
         drop((stream, reader));
+        server.join().unwrap().unwrap();
+    }
+
+    /// Serve follows as many processes as the interface shows, the target
+    /// with them, and refuses more, saying why (found by a review): each
+    /// has collectors of its own, and a viewer named any number.
+    #[test]
+    fn serve_follows_no_more_processes_than_the_interface_shows() {
+        let shell = Program::shell(&format!("for i in $(seq {MAX_PROCESSES}); do sleep 1000 & done; wait"));
+        let pid = shell.pid();
+        let deadline = Instant::now() + PATIENCE;
+        let children: Vec<Killed> = loop {
+            let children = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
+            let children: Vec<u32> = children.split_whitespace().filter_map(|c| c.parse().ok()).collect();
+            if children.len() == MAX_PROCESSES {
+                break children.into_iter().map(Killed).collect();
+            }
+            assert!(Instant::now() < deadline, "{pid} started {} children", children.len());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-follows.sock", std::process::id()));
+        let pid_arg = pid.to_string();
+        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let (_, path, poll, _, _, stay) = serve_args(&args);
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+        let stream = connect(&socket);
+        let mut reader = stream.try_clone().unwrap();
+        greeting(&mut reader);
+        for child in &children {
+            let follow = ToServer::Follow { child: child.0, parent: pid };
+            assert!(wire::write_frame(&mut stream.try_clone().unwrap(), &follow).is_ok());
+        }
+        let (mut followed, mut refused) = (0, Vec::new());
+        while followed + refused.len() < children.len() {
+            match wire::read_frame::<ToViewer>(&mut reader).expect("an answer to each follow") {
+                ToViewer::Process(p) if p.parent == Some(pid) => followed += 1,
+                ToViewer::NotFollowed { why, .. } => refused.push(why),
+                _ => {}
+            }
+        }
+        assert_eq!((followed, refused), (MAX_PROCESSES - 1, vec![FOLLOWS_ENOUGH.to_string()]));
+        drop((stream, reader, children));
         server.join().unwrap().unwrap();
     }
 
