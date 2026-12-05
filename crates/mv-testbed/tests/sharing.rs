@@ -127,7 +127,7 @@ fn pages_copied_after_a_fork_become_private() {
     let focus = Arc::new(Focus::default());
     focus.set(base, end);
     focus.set_sharing(true);
-    let watcher = SharingWatcher::spawn(pid, maps, focus, tx);
+    let watcher = SharingWatcher::spawn(pid, None, maps, focus, tx);
     // Without root the watcher says once that counts need it, which the
     // tests' pipeline would take for a failure: keep only the events.
     let deadline = std::time::Instant::now() + Duration::from_millis(1200);

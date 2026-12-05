@@ -354,6 +354,11 @@ pub fn walk_process_within(
         }
         spent += stopped.resume();
         match result {
+            // What could not be read of a program that was killed meanwhile
+            // is no part of its heap left out: the walk failed.
+            Ok(Ok(unfinished)) if !unfinished.walk.complete() && crate::target::is_ending(pid) => {
+                bail!("the program ended during the walk")
+            }
             Ok(Ok(unfinished)) => {
                 // Once the threads go on: it reads nothing of the program.
                 let mut walk = unfinished.finish();

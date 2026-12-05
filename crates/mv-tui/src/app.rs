@@ -1146,7 +1146,17 @@ impl App {
                     }
                     let said = self.message_of(&e);
                     self.live.apply_ref(&e);
-                    if let Some(text) = said {
+                    // What the model draws from a heap walk, the parts it
+                    // left out, is said as the warnings that come as
+                    // events are.
+                    let drawn = match &e.body {
+                        Body::HeapWalk(walk) => walk
+                            .left_out()
+                            .map(|t| format!("warning: {}: {t}", mv_core::Collector::Walker.describe()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for text in said.into_iter().chain(drawn) {
                         if let Some(log) = &self.log {
                             log.write(&e, self.target.pid, &self.target.name, &text);
                         }
@@ -1159,8 +1169,12 @@ impl App {
                         Body::Mark { .. } if e.src == mv_core::Source::Launcher => {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
-                        // A mark serve could not set, kept as a warning.
-                        Body::Warning { text, .. } if text.starts_with(mv_core::MARK_NOT_SET) => {
+                        // A mark serve could not set, or whose contents
+                        // were not kept, kept as a warning.
+                        Body::Warning { text, .. }
+                            if text.starts_with(mv_core::MARK_NOT_SET)
+                                || text.starts_with(mv_core::contents::NOT_KEPT) =>
+                        {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
                         Body::Contents(c) => self.announce_capture(c),
@@ -1230,6 +1244,9 @@ impl App {
         }
         if !self.following() {
             self.set_status("contents are kept from the present only: $ returns to live");
+            return;
+        }
+        if self.refused_at_end("there are no contents to keep any more") {
             return;
         }
         if self.capturer.is_none() {
@@ -1318,11 +1335,25 @@ impl App {
         self.set_status(text);
     }
 
+    /// Once the program has ended, its pid may name another process, which the
+    /// collectors that stop and read the program by its pid would stop and read
+    /// in its place: what asks them is refused, saying `why`. True if it was.
+    fn refused_at_end(&mut self, why: &str) -> bool {
+        if self.live.exited().is_none() {
+            return false;
+        }
+        self.set_status(format!("the program has ended: {why}"));
+        true
+    }
+
     /// `W`: walks the heap now, within 1 s; `A`: walks it whole, however long
     /// the program then stands still.
     fn request_walk(&mut self, bound: WalkBound) {
         if self.replay {
             self.set_status("a heap walk reads the running program: not possible in a replay");
+            return;
+        }
+        if self.refused_at_end("there is no heap to walk any more") {
             return;
         }
         if bound == WalkBound::Whole && self.walker.is_some() && !self.walk_whole {
@@ -1743,6 +1774,9 @@ impl App {
     fn scan_pointers(&mut self, what: FindingsKind) {
         if self.replay || !self.following() {
             self.set_status("pointer scans read the running program: go back to live ($) first");
+            return;
+        }
+        if self.refused_at_end("its memory can no longer be scanned for pointers") {
             return;
         }
         let Some(scanner) = self.pointers.clone() else {
@@ -2503,6 +2537,9 @@ impl App {
             self.set_status("this session has no access to memory contents");
             return;
         }
+        if !past && self.refused_at_end("its memory can no longer be read; contents kept at marks show in the past") {
+            return;
+        }
         // Where `g` went, in this cell; or the cell's first mapped byte: a
         // cell can start before its mapping.
         let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
@@ -2594,10 +2631,14 @@ impl App {
     /// `len` bytes at `addr`, within one page, for the hex view. In the
     /// present, read from the program, and only where its page is in RAM:
     /// reading any other page would bring it in, changing the very thing
-    /// observed. In the past, from the capture [`App::hex_source`] picks,
-    /// whose bytes the player reads from the recording.
+    /// observed; not at all once it has ended, when its pid may name
+    /// another process. In the past, from the capture [`App::hex_source`]
+    /// picks, whose bytes the player reads from the recording.
     pub fn hex_read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
         let (ts, capture) = match self.hex_source() {
+            HexSource::Present if self.live.exited().is_some() => {
+                return Err("the program has ended: its memory is no longer read".into());
+            }
             HexSource::Present => return read_resident(self.view(), self.memory.as_deref(), addr, len),
             HexSource::NotCaptured => return Err("not kept: no contents were kept here up to this moment".into()),
             HexSource::Captured { ts, capture } => (ts, capture),
@@ -3394,6 +3435,58 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Once the program has ended, its pid may name another process: a walk
+    /// (`W`, or `A` for the whole heap), a copy of contents, a pointer scan or
+    /// a read of its memory is refused with a message, rather than asked of the
+    /// collectors that stop and read the program by its pid. They were asked,
+    /// and a walk asked for 2 s after the end stopped the threads of the
+    /// process given the pid.
+    #[test]
+    fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Scans(Arc<AtomicUsize>);
+        impl PointerScanner for Scans {
+            fn who_points(&self, _: u64, _: u64, _: usize) -> Result<Vec<PointerHit>, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            fn reachability(&self, _: &[(u64, u64)]) -> Result<Reachability, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Reachability::default())
+            }
+        }
+        struct Reads(Arc<AtomicUsize>);
+        impl MemoryReader for Reads {
+            fn read(&self, _: u64, buf: &mut [u8]) -> Result<usize, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let (scans, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (walk_tx, walks) = std::sync::mpsc::sync_channel(1);
+        let (copy_tx, copies) = std::sync::mpsc::sync_channel(4);
+        let mut app = app_with(&[(0x10000, 0x30000, "")])
+            .with_heap_walker(walk_tx, true)
+            .with_capturer(copy_tx)
+            .with_pointer_scanner(Arc::new(Scans(scans.clone())))
+            .with_memory(Box::new(Reads(reads.clone())));
+        fixed_grid(&mut app);
+        app.apply_live(Event::new(5, Source::ProcPoll, Body::Exit(mv_core::ExitInfo::default())));
+        for k in ['W', 'A', 'X', 'p', 'R', 'x'] {
+            app.status = None;
+            app.handle_key(key(KeyCode::Char(k)));
+            let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(status.starts_with("the program has ended: "), "{k}: {status}");
+        }
+        assert!(walks.try_recv().is_err(), "a walk was asked for");
+        assert!(copies.try_recv().is_err(), "a copy was asked for");
+        assert!(app.findings.is_none(), "a pointer scan was started");
+        assert!(app.hex.is_none(), "the hex view opened on the program's memory");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(scans.load(Ordering::Relaxed), 0, "the program was scanned for pointers");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "the program's memory was read");
     }
 
     fn app_with(ranges: &[(u64, u64, &str)]) -> App {

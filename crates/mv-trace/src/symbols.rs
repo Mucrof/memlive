@@ -8,6 +8,11 @@
 //! file mapped; blazesym's own reading of the process names the others. The
 //! names are recorded like any other event, so a recording can be replayed with
 //! names on a machine that does not have the binaries.
+//!
+//! Names come after the stacks, often after the process has ended (a short
+//! program's arrive after its end nearly all). Once a pinned process has
+//! ended, its pid may name another process: nothing is read by the pid any
+//! more, and its stacks are named from the mappings read before the end.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,6 +27,7 @@ use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mv_core::heap::StackId;
 use mv_core::{Body, Collector, Event, Layer, Layers, Message, Source as EventSource};
 use mv_proc::mapped::{self, Mapping};
+use mv_proc::target::Pin;
 
 pub struct Symbols {
     tx: Option<Sender<(StackId, Vec<u64>)>>,
@@ -29,9 +35,20 @@ pub struct Symbols {
 }
 
 impl Symbols {
-    /// Names stacks of `pid`; the names go to `out` as events from `source`.
-    pub fn spawn(pid: u32, out: SyncSender<Message>, clock: fn() -> u64, source: EventSource) -> Symbols {
+    /// Names stacks of `pid`, pinned by `pin` if it was; the names go to
+    /// `out` as events from `source`.
+    pub fn spawn(
+        pid: u32,
+        pin: Option<Arc<Pin>>,
+        out: SyncSender<Message>,
+        clock: fn() -> u64,
+        source: EventSource,
+    ) -> Symbols {
         let (tx, rx) = mpsc::channel();
+        // A process the caller did not pin (a child) is pinned here.
+        // Without a pin, the process was gone already: nothing is read by
+        // its pid.
+        let pin = pin.or_else(|| Pin::new(pid).ok().map(Arc::new));
         let thread = thread::Builder::new()
             .name("mv-symbols".into())
             .spawn(move || {
@@ -39,7 +56,7 @@ impl Symbols {
                 let fault_out = out.clone();
                 let stops = Layers::of(&[Layer::Names]);
                 mv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
-                    run(pid, rx, out, clock, source)
+                    run(pid, pin.as_deref(), rx, out, clock, source)
                 });
             })
             .expect("spawning the symbolizer thread");
@@ -96,11 +113,16 @@ const MAX_OPEN_FILES: usize = 256;
 struct Files(HashMap<((u32, u32), u64), mapped::MappedFile>);
 
 impl Files {
-    /// The file mapping `m` of `pid` maps, if it could be confirmed.
-    fn get(&mut self, pid: u32, m: &Mapping) -> Option<&mapped::MappedFile> {
+    /// The file mapping `m` of `pid` maps, if it could be confirmed; once
+    /// the process has ended (`pid` None), by its path alone.
+    fn get(&mut self, pid: Option<u32>, m: &Mapping) -> Option<&mapped::MappedFile> {
         let key = (m.dev, m.inode);
         if !self.0.contains_key(&key) {
-            let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES).ok()?;
+            let file = match pid {
+                Some(pid) => mapped::open(pid, m, mapped::MAX_FILE_BYTES),
+                None => mapped::open_here(m, mapped::MAX_FILE_BYTES),
+            }
+            .ok()?;
             if self.0.len() >= MAX_OPEN_FILES {
                 self.0.clear();
             }
@@ -123,9 +145,11 @@ impl Files {
 /// that is found is read through the descriptor opened, so that an ending
 /// process, which loses its mappings before its root (the kernel's
 /// `exit_mm` comes before `exit_fs`), cannot take it away in between.
+/// `pid` is None once the process has ended: its files are then found by
+/// their paths alone.
 fn names_from_files(
     symbolizer: &Symbolizer,
-    pid: u32,
+    pid: Option<u32>,
     maps: &[Mapping],
     files: &mut Files,
     frames: &[u64],
@@ -169,7 +193,14 @@ fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>
     }
 }
 
-fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, clock: fn() -> u64, source: EventSource) {
+fn run(
+    pid: u32,
+    pin: Option<&Pin>,
+    rx: Receiver<(StackId, Vec<u64>)>,
+    out: SyncSender<Message>,
+    clock: fn() -> u64,
+    source: EventSource,
+) {
     let symbolizer = Symbolizer::new();
     let mut process = Process::new(Pid::from(pid));
     // Files through /proc/<pid>/map_files only (the default), which needs
@@ -182,41 +213,72 @@ fn run(pid: u32, rx: Receiver<(StackId, Vec<u64>)>, out: SyncSender<Message>, cl
     process.perf_map = unsafe { libc::geteuid() } != 0;
     let src = Source::Process(process);
     // The target's mappings as last seen, refreshed while it runs, and the
-    // files opened to name frames in them.
+    // files opened to name frames in them. What is read by the pid is the
+    // pinned process's only if it had not ended when reading was over:
+    // until then no other process can have its pid. Once it has (`over`),
+    // nothing is read by the pid any more.
+    let ended = || pin.is_none_or(Pin::ended);
+    let mut over = false;
     let mut maps: Vec<Mapping> = Vec::new();
     let mut files = Files::default();
-    let refresh = |maps: &mut Vec<Mapping>, files: &mut Files| {
-        if let Ok(fresh) = file_mappings(pid)
-            && !fresh.is_empty()
-        {
-            *maps = fresh;
-            files.keep(maps);
-        }
-    };
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                refresh(&mut maps, &mut files);
+                refresh(pid, pin, &mut maps, &mut files, &mut over);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        refresh(&mut maps, &mut files);
-        // Resolve everything that is waiting in one go.
+        refresh(pid, pin, &mut maps, &mut files, &mut over);
+        // Resolve everything that is waiting in one go: from the files the
+        // process maps, each opened as the very file mapped, and through
+        // blazesym's reading of the process by its pid, while it runs.
         let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
         let now = clock();
+        let mut name = |frames: &[u64], by_pid: bool| {
+            let mut n: Vec<Arc<str>> = frames.iter().map(|a| Arc::from(format!("{a:#x}"))).collect();
+            names_from_files(&symbolizer, by_pid.then_some(pid), &maps, &mut files, frames, &mut n);
+            if by_pid {
+                names_elsewhere(&symbolizer, &src, &maps, frames, &mut n);
+            }
+            n
+        };
+        let by_pid = !over;
+        let mut named: Vec<Vec<Arc<str>>> = batch.iter().map(|(_, frames)| name(frames, by_pid)).collect();
+        if by_pid && ended() {
+            over = true;
+            named = batch.iter().map(|(_, frames)| name(frames, false)).collect();
+        }
         let events: Vec<Event> = batch
             .into_iter()
-            .map(|(id, frames)| {
-                let mut n: Vec<Arc<str>> = frames.iter().map(|a| Arc::from(format!("{a:#x}"))).collect();
-                names_from_files(&symbolizer, pid, &maps, &mut files, &frames, &mut n);
-                names_elsewhere(&symbolizer, &src, &maps, &frames, &mut n);
-                Event::new(now, source, Body::StackNames { id, names: n })
-            })
+            .zip(named)
+            .map(|((id, _), names)| Event::new(now, source, Body::StackNames { id, names }))
             .collect();
         if out.send(Message::Events(events)).is_err() {
             return;
+        }
+    }
+}
+
+/// Reads the mappings of `pid` again into `maps`, keeping the files they
+/// name, while the pinned process runs: what is read by the pid is its own
+/// only if it had not ended once the reading was over, since until then no
+/// other process can have its pid. Once it has (`over`), or with no pin
+/// (it was gone already), nothing more is read by the pid.
+fn refresh(pid: u32, pin: Option<&Pin>, maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool) {
+    let ended = || pin.is_none_or(Pin::ended);
+    *over = *over || ended();
+    if *over {
+        return;
+    }
+    if let Ok(fresh) = file_mappings(pid)
+        && !fresh.is_empty()
+    {
+        *over = ended();
+        if !*over {
+            *maps = fresh;
+            files.keep(maps);
         }
     }
 }
@@ -232,7 +294,7 @@ mod tests {
         let symbolizer = Symbolizer::new();
         let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
         // As a return address: one byte past the start of the function.
-        names_from_files(&symbolizer, std::process::id(), &maps, &mut Files::default(), &[here + 1], &mut n);
+        names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut Files::default(), &[here + 1], &mut n);
         assert!(n[0].contains("functions_of_this_test_binary"), "{}", n[0]);
     }
 
@@ -242,11 +304,33 @@ mod tests {
         // are found by their paths here, if they are still the files mapped.
         let maps = file_mappings(std::process::id()).unwrap();
         let here = a_process_that_ended_is_named_from_the_paths_of_its_files as fn() as usize as u64;
-        // No process has this id (it is above the kernel's largest).
+        // No process has this id (it is above the kernel's largest). Once
+        // the process has ended, its files are found by their paths alone
+        // (no pid), nothing being read by its pid any more.
         let gone = 1 << 23;
-        let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
-        names_from_files(&Symbolizer::new(), gone, &maps, &mut Files::default(), &[here + 1], &mut n);
-        assert!(n[0].contains("named_from_the_paths_of_its_files"), "{}", n[0]);
+        for pid in [Some(gone), None] {
+            let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+            names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
+            assert!(n[0].contains("named_from_the_paths_of_its_files"), "{pid:?}: {}", n[0]);
+        }
+    }
+
+    /// Once the process has ended, its mappings are not read again by its
+    /// pid, which may name another process by then: here the pid is this
+    /// test's own, which runs, and the pin is of a process that ended.
+    #[test]
+    fn the_mappings_of_a_process_that_ended_are_not_read_again() {
+        let mut ended = std::process::Command::new("true").spawn().expect("starting true");
+        let pin = Pin::new(ended.id()).unwrap();
+        ended.wait().unwrap();
+        let alive = Pin::new(std::process::id()).unwrap();
+        let (mut maps, mut files) = (Vec::new(), Files::default());
+        refresh(std::process::id(), Some(&pin), &mut maps, &mut files, &mut false);
+        assert!(maps.is_empty(), "read by the pid of a process that ended");
+        refresh(std::process::id(), None, &mut maps, &mut files, &mut false);
+        assert!(maps.is_empty(), "read by the pid of a process gone at the start");
+        refresh(std::process::id(), Some(&alive), &mut maps, &mut files, &mut false);
+        assert!(!maps.is_empty(), "the mappings of a process that runs");
     }
 
     #[test]
@@ -258,8 +342,10 @@ mod tests {
             m.inode += 1;
         }
         let here = a_file_that_is_not_the_mapped_one_names_nothing as fn() as usize as u64;
-        let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
-        names_from_files(&Symbolizer::new(), std::process::id(), &maps, &mut Files::default(), &[here + 1], &mut n);
-        assert!(n[0].starts_with("0x"), "{}", n[0]);
+        for pid in [Some(std::process::id()), None] {
+            let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+            names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
+            assert!(n[0].starts_with("0x"), "{pid:?}: {}", n[0]);
+        }
     }
 }

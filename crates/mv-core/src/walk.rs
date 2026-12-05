@@ -166,6 +166,12 @@ impl HeapWalk {
     pub fn complete(&self) -> bool {
         self.skipped.is_empty()
     }
+
+    /// What the walk left out, and why, as the walker's warnings say it: one
+    /// for each part in `skipped`.
+    pub fn left_out(&self) -> impl Iterator<Item = String> + '_ {
+        self.skipped.iter().map(|part| format!("the heap walk left out {part}"))
+    }
 }
 
 /// One arena as the walk found it.

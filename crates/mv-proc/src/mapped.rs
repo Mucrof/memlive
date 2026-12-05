@@ -385,6 +385,17 @@ fn shares_mounts(pid: u32) -> bool {
     }
 }
 
+/// As [`open`], for a process that has ended, whose pid may name another
+/// process by now: by the mapping's path here alone, which outside a container
+/// is the same file, and only if the file there has the mapping's device and
+/// inode. Nothing of `/proc/PID` is read.
+pub fn open_here(m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
+    if !m.is_file() {
+        return Err(refused("not a file"));
+    }
+    take(open_path(None, &m.path, 0)?, Some(m.dev), Some(m.inode), max_bytes)
+}
+
 /// Opens the executable of process `pid` (its `/proc/PID/exe`), if it is a
 /// regular file of at most `max_bytes`.
 pub fn open_exe(pid: u32, max_bytes: u64) -> io::Result<MappedFile> {

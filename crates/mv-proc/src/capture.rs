@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 pub use mv_core::contents::CaptureRequest;
-use mv_core::contents::{Capture, MAX_CAPTURE_BYTES, NOT_KEPT, PageCopy};
+use mv_core::contents::{Capture, MAX_CAPTURE_BYTES, PageCopy};
 use mv_core::memory::MemoryReader;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::units::format_size;
@@ -24,7 +24,7 @@ use mv_core::{Body, Event, Message, Source};
 use crate::ProcessMemory;
 use crate::pagemap::PageScanner;
 use crate::stop::Stopped;
-use crate::target::{MapsRead, read_maps};
+use crate::target::{MapsRead, Pin, read_maps};
 
 /// Memory is copied in pieces of at most this size.
 const PIECE: u64 = 1 << 20;
@@ -40,16 +40,26 @@ fn kernels(v: &Vma) -> bool {
 /// copies those, and lets the threads go. Returns the time the threads were
 /// stopped at (CLOCK_MONOTONIC) and the capture. Fails if the threads
 /// cannot be stopped, or if the range holds more than
-/// [`MAX_CAPTURE_BYTES`] in RAM, before anything is copied.
-pub fn capture(pid: u32, req: &CaptureRequest, clock: fn() -> u64) -> Result<(u64, Capture)> {
+/// [`MAX_CAPTURE_BYTES`] in RAM, before anything is copied. With `pin`, a
+/// program that has ended is neither stopped nor read: its pid may name
+/// another process by then; and what is read by the pid is kept only if the
+/// program had not ended when it was read.
+pub fn capture(pid: u32, pin: Option<&Pin>, req: &CaptureRequest, clock: fn() -> u64) -> Result<(u64, Capture)> {
     let (start, end) = (req.start - req.start % PAGE_SIZE, req.end.next_multiple_of(PAGE_SIZE));
     if end <= start {
         bail!("the range is empty");
+    }
+    let ended = || pin.is_some_and(Pin::ended);
+    if ended() {
+        bail!("the program has ended");
     }
     let mut scanner = PageScanner::open(pid)?;
     let stopped = Stopped::all(pid, Duration::from_secs(2))?;
     let ts = clock();
     let MapsRead::Live(maps) = read_maps(pid)? else { bail!("the process has exited") };
+    if ended() {
+        bail!("the program ended as its threads were stopped");
+    }
     // First what each page is, then the copy, once it is known to fit.
     let mut parts: Vec<(u64, u64, Option<PageCopy>)> = Vec::new();
     let mut runs: Vec<PageRun> = Vec::new();
@@ -96,7 +106,7 @@ pub fn capture(pid: u32, req: &CaptureRequest, clock: fn() -> u64) -> Result<(u6
     for (s, e, state) in parts {
         match state {
             Some(state) => capture.push_missing(s, e, state),
-            None => copy(&mem, &mut capture, s, e, &mut buf),
+            None => copy(&mem, pin, &mut capture, s, e, &mut buf),
         }
     }
     capture.stopped_ns = stopped.elapsed().as_nanos() as u64;
@@ -106,13 +116,18 @@ pub fn capture(pid: u32, req: &CaptureRequest, clock: fn() -> u64) -> Result<(u6
 
 /// Copies the pages `[start, end)`, which pagemap found in RAM. A page the
 /// kernel will not read (no access) is kept as unreadable, and the copy
-/// goes on after it.
-fn copy(mem: &dyn MemoryReader, capture: &mut Capture, start: u64, end: u64, buf: &mut Vec<u8>) {
+/// goes on after it. A piece read once the pinned program had ended may be
+/// another process's: it and the rest are kept as unreadable.
+fn copy(mem: &dyn MemoryReader, pin: Option<&Pin>, capture: &mut Capture, start: u64, end: u64, buf: &mut Vec<u8>) {
     let mut pos = start;
     while pos < end {
         let len = (end - pos).min(PIECE);
         buf.resize(len as usize, 0);
         let n = mem.read(pos, buf).map_or(0, |n| n as u64 - n as u64 % PAGE_SIZE);
+        if pin.is_some_and(Pin::ended) {
+            capture.push_missing(pos, end, PageCopy::Unreadable);
+            return;
+        }
         if n > 0 {
             capture.push_copied(pos, &buf[..n as usize]);
             pos += n;
@@ -135,7 +150,9 @@ pub struct Capturer {
 }
 
 impl Capturer {
-    pub fn spawn(pid: u32, out: SyncSender<Message>, clock: fn() -> u64) -> Capturer {
+    /// Copies from process `pid`, pinned by `pin` if it was (see
+    /// [`capture`]).
+    pub fn spawn(pid: u32, pin: Option<Arc<Pin>>, out: SyncSender<Message>, clock: fn() -> u64) -> Capturer {
         // A few requests may wait: each is a mark the user set.
         let (tx, rx) = sync_channel::<CaptureRequest>(4);
         let thread = std::thread::Builder::new()
@@ -145,15 +162,34 @@ impl Capturer {
                 let stops = mv_core::Layers::of(&[mv_core::Layer::Contents]);
                 mv_core::fault::guard_sending(mv_core::Collector::Capture, stops, clock, &out, || {
                     for req in rx {
-                        let message = match capture(pid, &req, clock) {
-                            Ok((ts, c)) => Message::Events(vec![
-                                Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
-                                Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
-                            ]),
-                            Err(e) => Message::Warning(format!(
-                                "{NOT_KEPT} at {} ({:#x}-{:#x}): {e:#}",
-                                req.label, req.start, req.end
-                            )),
+                        // Each copy that fails, or that the program's end
+                        // cut short, says so as a warning of the session.
+                        let message = match capture(pid, pin.as_deref(), &req, clock) {
+                            Ok((ts, c)) => {
+                                let unreadable = c.bytes_by_state().0[PageCopy::Unreadable as usize];
+                                // Its pin first: once the program has
+                                // ended, its pid may name another process.
+                                let ending = || pin.as_deref().is_some_and(Pin::ended) || crate::target::is_ending(pid);
+                                let cut = (unreadable > 0 && ending()).then(|| {
+                                    let text = format!(
+                                        "{}: the program ended during the copy of its contents: {} were not read",
+                                        req.label,
+                                        format_size(unreadable)
+                                    );
+                                    Event::warning(ts, mv_core::Collector::Capture, text)
+                                });
+                                let mut events = vec![
+                                    Event::new(ts, Source::Launcher, Body::Mark { label: req.label.clone() }),
+                                    Event::new(ts, Source::Launcher, Body::Contents(Arc::new(c))),
+                                ];
+                                events.extend(cut);
+                                Message::Events(events)
+                            }
+                            Err(e) => Message::warning(
+                                clock(),
+                                mv_core::Collector::Capture,
+                                req.not_kept(format_args!("{e:#}")),
+                            ),
                         };
                         if out.send(message).is_err() {
                             return;
@@ -212,7 +248,7 @@ mod tests {
         let mem = Fake { ok: vec![(0x10 * P, 0x12 * P), (0x13 * P, 0x15 * P)] };
         let mut c = Capture::new(0x10 * P, 0x15 * P, "m".into());
         let mut buf = Vec::new();
-        copy(&mem, &mut c, 0x10 * P, 0x15 * P, &mut buf);
+        copy(&mem, None, &mut c, 0x10 * P, 0x15 * P, &mut buf);
         let runs: Vec<_> = c.runs.iter().map(|r| (r.start / P, r.end / P, r.state)).collect();
         assert_eq!(
             runs,
@@ -220,5 +256,22 @@ mod tests {
         );
         assert_eq!(c.read(0x14 * P + 5, 1), Ok(&[0x14u8][..]));
         assert_eq!(c.read(0x11 * P, 1), Ok(&[0x11u8][..]));
+    }
+
+    /// What is read once the pinned program has ended may be another
+    /// process's, which its pid may name by then: it is kept as unreadable.
+    #[test]
+    fn what_is_read_once_the_program_has_ended_is_not_kept() {
+        const P: u64 = PAGE_SIZE;
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pin = Pin::new(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mem = Fake { ok: vec![(0x10 * P, 0x15 * P)] };
+        let mut c = Capture::new(0x10 * P, 0x15 * P, "m".into());
+        let mut buf = Vec::new();
+        copy(&mem, Some(&pin), &mut c, 0x10 * P, 0x15 * P, &mut buf);
+        let runs: Vec<_> = c.runs.iter().map(|r| (r.start / P, r.end / P, r.state)).collect();
+        assert_eq!(runs, [(0x10, 0x15, PageCopy::Unreadable)]);
     }
 }

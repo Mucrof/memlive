@@ -123,6 +123,11 @@ pub const STACK_ROOM: u64 = 64 * 1024;
 impl Thread {
     /// Stops thread `tid` of process `pid` (root, or mviewer its ancestor).
     pub fn stop(pid: u32, tid: u32) -> Result<Thread> {
+        // Not a process given the pid of one that ended (see
+        // `target::Pin::guard`).
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
+        }
         let lock = wait_lock();
         let t = tid as libc::pid_t;
         // SAFETY: plain ptrace requests on a thread id; results checked.
@@ -152,6 +157,12 @@ impl Thread {
         };
         thread.wait_stop(Duration::from_secs(2))?;
         thread.saved = regs::get(tid).with_context(|| format!("reading the registers of thread {tid}"))?;
+        // Asked again with the thread held: had the process ended before it
+        // was stopped, it may be another process's, let go at once as
+        // `thread` is dropped.
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
+        }
         Ok(thread)
     }
 

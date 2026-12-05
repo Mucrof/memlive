@@ -142,10 +142,12 @@ impl Stopped {
     /// Stops every thread of `pid`, including threads created while doing
     /// so, so that they can all be let go within `limit` of the first being
     /// asked to stop (see [`let_go_time`]). Fails if the process cannot be
-    /// traced, saying why (see `Refusal`), if it has exited, if a thread did
-    /// not stop in time, or with [`TooLong`] if stopping one more thread
-    /// would leave too little time to let them go; the threads stopped then
-    /// go on at once. A thread that exits in the meantime is left out, and
+    /// traced, saying why (see `Refusal`), if it has exited, if the pin that
+    /// guards its pid says it has ended (see [`crate::target::unstoppable`]:
+    /// asked before the first thread is stopped and once all are), if a
+    /// thread did not stop in time, or with [`TooLong`] if stopping one more
+    /// thread would leave too little time to let them go; the threads
+    /// stopped then go on at once. A thread that exits in the meantime is left out, and
     /// so is one that had exited: the main thread of a program stays a
     /// zombie while its other threads run on.
     pub fn all(pid: u32, limit: Duration) -> Result<Stopped> {
@@ -327,6 +329,11 @@ fn stop_threads(
         let stopping = since.elapsed();
         stopping + let_go_estimate(seen, n - seen, stopping) <= limit
     };
+    // Not a process given the pid of one that ended (see
+    // `target::Pin::guard`).
+    if let Some(why) = crate::target::unstoppable(pid) {
+        bail!("{why}");
+    }
     // The threads attached, those seen stopped, and those found to have
     // exited, which are not tried again.
     let (mut tried, mut seen): (HashSet<u32>, HashSet<u32>) = (HashSet::new(), HashSet::new());
@@ -383,6 +390,12 @@ fn stop_threads(
     // that its parent has not reaped yet, or it is ending.
     if threads.is_empty() {
         bail!("the process has exited");
+    }
+    // Asked again with the threads held: had the process ended before
+    // they were stopped, they may be another process's, let go at once as
+    // `trace` is told they could not be stopped.
+    if let Some(why) = crate::target::unstoppable(pid) {
+        bail!("{why}");
     }
     Ok(())
 }

@@ -125,7 +125,7 @@ fn pages_in_use_and_pages_left_alone_are_told_apart() {
     let focus = Arc::new(Focus::default());
     focus.set(base, end);
     focus.set_access_heat(true);
-    let watcher = AccessWatcher::spawn(pid, maps, focus, tx);
+    let watcher = AccessWatcher::spawn(pid, None, maps, focus, tx);
     p.settle(&rx, Duration::from_millis(3500));
     drop(watcher);
     let r = p.model.residency();

@@ -353,7 +353,9 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     for (layer, st) in ledger.layers() {
         states.push(match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
-            (None, Some(since), _) => format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), st.lost),
+            (None, Some(since), _) => {
+                format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), ledger.lost_since(layer))
+            }
             (None, None, Some((at, _))) => format!("{}: healed at {}", layer.name(), rel(at)),
             (None, None, None) => format!("{}: whole", layer.name()),
         });
@@ -363,7 +365,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(field("losses", "none".to_string()));
     }
     for (i, (loss, t)) in ledger.losses().iter().enumerate() {
-        let what = format!("{} {}: {}", t.count, loss.unit(), loss.describe());
+        let what = format!("{}: {}", loss.count_of(t.count), loss.describe());
         lines.push(field(if i == 0 { "losses" } else { "" }, what));
     }
     if ledger.notes().is_empty() {
@@ -383,9 +385,10 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 /// The header's badges for the layers of the model shown that a loss made
-/// possibly wrong ("DEGRADED heap: 1204 lost · W heals"), and for those a
-/// collector's failure stopped, or the collector when it stopped none
-/// ("FAILED heap (the agent) · the heap walker"). Empty when all is whole.
+/// possibly wrong ("DEGRADED heap: 1204 records lost · W heals"), and for
+/// those a collector's failure stopped, or the collector when it stopped
+/// none ("FAILED heap (the agent) · the heap walker"). Empty when all is
+/// whole.
 fn marked_layers(app: &App) -> Vec<Span<'static>> {
     let ledger = app.view().ledger();
     let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
@@ -399,7 +402,7 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
                 mv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W heals",
                 _ => "",
             };
-            degraded.push(format!("{}: {} lost{heals}", layer.name(), st.lost));
+            degraded.push(format!("{}: {} lost{heals}", layer.name(), ledger.lost_since(layer)));
         }
     }
     // A collector that failed with no layer of its own to stop (the heap
@@ -975,13 +978,12 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             }
         }
     }
-    buf.set_stringn(
-        inner.x,
-        inner.bottom().saturating_sub(1),
-        footer,
-        inner.width as usize,
-        Style::new().fg(Color::Yellow),
-    );
+    // On the last row inside the border. A view too low to have a row
+    // inside shows none: that row would lie outside it, and outside the
+    // screen when the terminal has no row (3 cells by 0 found it).
+    if inner.height > 0 {
+        buf.set_stringn(inner.x, inner.bottom() - 1, footer, inner.width as usize, Style::new().fg(Color::Yellow));
+    }
     seen
 }
 
@@ -2290,7 +2292,7 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} {} ", t.count, loss.unit()), style.bold()),
+            Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
             Span::raw(loss.describe()),
             Span::styled(format!("  ({when})"), dim()),
         ]));
@@ -2298,7 +2300,7 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
     for (layer, st) in ledger.layers() {
         let state = match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("stopped at {}: {} failed", rel(at), by.describe()),
-            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), st.lost),
+            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), ledger.lost_since(layer)),
             (None, None, Some((at, how))) => format!(
                 "healed at {} by {}",
                 rel(at),
