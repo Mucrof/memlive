@@ -245,10 +245,15 @@ fn ended(pid: u32, pin: Option<&Pin>, child: &mut Option<Child>) -> Option<Event
 }
 
 /// Whether a process mviewer did not start has ended: its pin says so,
-/// which a process that got its pid since cannot hide, or no live process
-/// has its pid (a zombie has, or none).
+/// which a process that got its pid since cannot hide; unpinned, no live
+/// process has its pid (a zombie has, or none). The pin is asked alone: a
+/// process whose first thread has exited while others run on (it called
+/// `pthread_exit`) shows as a zombie under its pid, and has not ended.
 fn gone(pid: u32, pin: Option<&Pin>) -> bool {
-    pin.is_some_and(Pin::ended) || !target::is_alive(pid)
+    match pin {
+        Some(pin) => pin.ended(),
+        None => !target::is_alive(pid),
+    }
 }
 
 /// Polls until stopped, or until the process exits (true).

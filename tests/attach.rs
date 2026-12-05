@@ -4,8 +4,9 @@
 //! a small C program, built here with gcc, with `mviewer record -p` for a few
 //! seconds. The tests of a pid given away record `sleep`, and give its pid to
 //! another process once it has ended, or record a program that had ended before
-//! (a zombie) and give its pid away then. All but the last need root (run the
-//! test binary with sudo); the last runs without it.
+//! (a zombie) and give its pid away then. Most need root (run the test binary
+//! with sudo); the attach without root runs only without it, and the test of a
+//! program whose first thread has exited either way.
 #![cfg(feature = "collect")]
 
 use std::io::{BufRead, BufReader, Read};
@@ -468,4 +469,55 @@ fn an_attach_without_root_says_the_agent_needs_root() {
     );
     assert!(!agent_mapped(pid));
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
+}
+
+/// Its first thread exits, and its other thread runs on for 30 s: a
+/// process whose pid shows a zombie in /proc although it runs.
+const FIRST_THREAD_GONE: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+static void *worker(void *arg) {
+    (void)arg;
+    sleep(30);
+    return NULL;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    printf("ready\n");
+    fflush(stdout);
+    pthread_exit(NULL);
+}
+"#;
+
+/// A program whose first thread has exited while another runs on is recorded
+/// until the recording's end: its pin says it has not ended. The poller took a
+/// zombie under its pid for its end, and `record -p` stopped 0.1 s after it
+/// started.
+#[test]
+fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
+    let dir = Dir::new("first-thread");
+    let (src, exe) = (dir.0.join("gone.c"), dir.0.join("gone"));
+    std::fs::write(&src, FIRST_THREAD_GONE).unwrap();
+    let built = Command::new("gcc").args(["-O2", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+    if !built.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: gcc could not build the test program");
+        return;
+    }
+    let mut program = Reap(Command::new(&exe).stdout(Stdio::piped()).spawn().expect("starting the program"));
+    let mut line = String::new();
+    BufReader::new(program.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let pid = program.0.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_zombie(pid) {
+        assert!(Instant::now() < deadline, "the first thread did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let (ok, printed) = record(pid, &dir.0.join("r.mvr"), 2, &["--via", "poll"]);
+    assert!(ok, "{printed}");
+    assert!(!printed.contains("the program exited"), "taken for ended after {:?}:\n{printed}", started.elapsed());
+    assert!(started.elapsed() >= Duration::from_secs(2), "recorded for {:?} only:\n{printed}", started.elapsed());
 }
