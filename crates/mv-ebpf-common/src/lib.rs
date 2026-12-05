@@ -72,7 +72,9 @@ pub mod kind {
     /// An allocation function returned without the state of its entry
     /// (eBPF only): the call is counted lost, and this record tells the
     /// translator that an allocation of the thread came between its last free
-    /// and its next, which is then no repeat. No args.
+    /// and its next, which is then no repeat. No args; `ret` is what the call
+    /// returned: the block's address, but for posix_memalign, which returns 0
+    /// or an error number.
     pub const ALLOC_LOST: u32 = 27;
     /// A thread of the target ends (a kprobe on `do_exit`): args are the tid
     /// and the status it exits with, as `wait` reports it; the last thread's is
@@ -270,7 +272,9 @@ pub mod rss {
 pub mod lost {
     /// A record of the address space did not fit in the ring buffer.
     pub const RING_MAPS: u32 = 0;
-    /// A record of threads (start, exit, exec, name, stack pointer).
+    /// A record of threads whose loss can leave the model with a thread
+    /// that is not there, which no comparison with /proc finds: a thread's
+    /// start or end, or an exec (see [`thread_ring`]).
     pub const RING_THREADS: u32 = 1;
     /// A record of the heap: an allocation, a free, an annotation.
     pub const RING_HEAP: u32 = 2;
@@ -280,8 +284,10 @@ pub mod lost {
     pub const STATE_MAPS: u32 = 3;
     /// A clone lost its state between its entry and its exit.
     pub const STATE_THREADS: u32 = 4;
-    /// An allocation call lost its state (`ALLOC_STATE`) between its entry
-    /// and its return.
+    /// An allocation call had no state at its return: the table of calls
+    /// in progress (`ALLOC_STATE`) was full at its entry; or it returned at
+    /// depth 0, its state given up when an exception unwound through it
+    /// (`exception_raised`), or made again by a later call since.
     pub const STATE_HEAP: u32 = 5;
     /// A system call of the address space in flight when tracing started:
     /// its exit came from a thread not yet seen entering one (`ENTERED`).
@@ -296,7 +302,29 @@ pub mod lost {
     pub const CHILDREN: u32 = 10;
     /// A call of a thread `ENTERED` had no room to mark.
     pub const UNMARKED: u32 = 11;
-    pub const SLOTS: u32 = 12;
+    /// A record of a thread's details, whose loss the next comparison with
+    /// /proc or the next record corrects: a new name, a stack pointer, the
+    /// stack a clone gave a thread (see [`thread_ring`]).
+    pub const RING_THREAD_DETAILS: u32 = 12;
+    pub const SLOTS: u32 = 13;
+
+    /// The slot that counts a record of threads of `kind` that did not fit
+    /// in the ring. The threads, once degraded, heal at the next comparison
+    /// with /proc only if they lost nothing that comparison cannot find: the
+    /// poller tells what changed since its own last list, so a thread that
+    /// started and ended between two, its end lost, would stay in the model;
+    /// and a process that shared the target's memory, which the poller never
+    /// lists, would stay a thread after it executed a program, its exec lost.
+    /// Those count in [`RING_THREADS`], and so does a kind not named here,
+    /// whose loss then keeps the threads degraded until it is named; the
+    /// details, in [`RING_THREAD_DETAILS`].
+    pub const fn thread_ring(kind: u32) -> u32 {
+        use crate::kind;
+        match kind {
+            kind::TASK_RENAME | kind::STACK_POINTER | kind::CLONE | kind::CLONE3 => RING_THREAD_DETAILS,
+            _ => RING_THREADS,
+        }
+    }
 }
 
 /// Bits of the `ENTERED` map's value: what a thread was seen entering since
@@ -571,6 +599,15 @@ pub mod agent {
         /// when the program closes a library that held some); mviewer
         /// reports a rise as a loss.
         pub skipped_slots: AtomicU32,
+        /// Global-offset-table slots of the functions the agent takes over
+        /// bound to another definition of the function than the program's
+        /// (an allocator of a library's own, opened with `RTLD_DEEPBIND`, or
+        /// the C library of another namespace), which they keep: calls
+        /// through them are not traced. How many there are now, set after
+        /// each pass as `skipped_slots` is; mviewer warns of a rise. It lies
+        /// where the header had padding, so that an agent or an mviewer
+        /// from before it leaves it 0 or reads nothing.
+        pub foreign_slots: AtomicU32,
     }
 
     /// The control block of a ring, followed by its data. Fields written by

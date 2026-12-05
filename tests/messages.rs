@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mv_core::ledger::NoteKind;
+use mv_core::ledger::{Loss, NoteKind};
 use mv_core::{Collector, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
@@ -27,6 +27,20 @@ impl Dir {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
+    }
+
+    /// The C program `source`, built here as `name`, or None without gcc
+    /// (without optimization, which could remove what it does).
+    fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
+        let (src, exe) = (self.0.join(format!("{name}.c")), self.0.join(name));
+        std::fs::write(&src, source).unwrap();
+        let built = Command::new("gcc").args(["-O0", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+        if built.is_ok_and(|s| s.success()) {
+            Some(exe)
+        } else {
+            println!("skipped: gcc builds no {name}");
+            None
+        }
     }
 }
 
@@ -84,6 +98,78 @@ fn two_warnings_given_at_start_are_printed_and_kept() {
         .collect();
     assert_eq!(warnings, [STATE, MIN_ALLOC], "the replay lists both");
     assert!(model.ledger().method().is_some_and(|(_, m)| m.starts_with("agent (malloc")), "{:?}", model.ledger());
+}
+
+/// Threads that allocate and free as fast as they can for a tenth of a
+/// second, then the program's end at once: with `--on-full drop` their
+/// rings overflow, and the agent's reader, which counts what was dropped
+/// once a second, says so as it stops, after the program's end.
+const BURST: &str = r#"
+#include <pthread.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static void *work(void *arg) {
+    void *volatile keep[64] = {0};
+    double end = now() + 0.1;
+    for (unsigned i = 0; now() < end;) {
+        for (int k = 0; k < 1000; k++, i++) {
+            free(keep[i % 64]);
+            keep[i % 64] = malloc(16 + i % 200);
+        }
+    }
+    return arg;
+}
+int main(void) {
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, work, 0);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    _exit(0);
+}
+"#;
+
+/// What collection says after the program's end, here the losses of the
+/// agent reader's last round, is printed and logged by `record` as the
+/// recording keeps it (found by a review): what `record` reports lost
+/// is the recording's ledger, whole.
+#[test]
+fn losses_said_after_the_programs_end_are_printed_and_logged() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 || !mv_trace::agent::built_in() {
+        println!("skipped: the losses are those of the agent's rings, which a launch without root uses");
+        return;
+    }
+    let dir = Dir::new("late");
+    let Some(program) = dir.program("burst", BURST) else { return };
+    let (path, log) = (dir.0.join("r.mvr"), dir.0.join("messages.log"));
+    let out = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--on-full", "drop", "--"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{printed}");
+    let model = replayed(&path);
+    let ledger = model.ledger();
+    assert!(ledger.count(Loss::AgentRing) > 0, "the rings never overflowed, which the test needs:\n{printed}");
+    let total = format!("lost: {}", ledger.summary());
+    assert!(printed.lines().any(|l| l == total), "record says {total:?}:\n{printed}");
+    let note = ledger.notes().iter().find(|n| n.kind == NoteKind::Loss(Loss::AgentRing)).expect("the loss's message");
+    let said = format!("lost: {}", note.text);
+    assert!(printed.lines().any(|l| l == said), "record says {said:?}:\n{printed}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.lines().any(|l| l.ends_with(&format!("): {said}"))), "the log has {said:?}:\n{logged}");
 }
 
 /// `serve` shows nothing, so it keeps no log: `--log` is refused there,

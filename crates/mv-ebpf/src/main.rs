@@ -3,7 +3,13 @@
 //!
 //! Every program first checks that the current task belongs to the target:
 //! its thread group id must be in `TARGETS`. That check is a single hash
-//! lookup, so the programs cost other processes almost nothing.
+//! lookup, so the programs cost other processes almost nothing, except
+//! `sched_process_exit`, which first removes the exiting thread's entries
+//! from five hash maps, for every thread that exits on the machine. They
+//! cannot wait for the check: a process sharing the target's memory leaves
+//! `TARGETS` at its first thread's exit, or as it executes a program when
+//! children are not followed, while threads of its own that hold entries
+//! may still run.
 //!
 //! System calls are traced in two halves. At entry the arguments and the
 //! time are stashed in `STASH`, keyed by thread id. At exit, if the call
@@ -191,12 +197,14 @@ fn syscall_slot(kind: u32, in_flight: bool) -> u32 {
     }
 }
 
-/// Tells the translator that thread `tid` returned from an allocation call
-/// whose state was lost (`kind::ALLOC_LOST`), so that the free of its block
-/// is not taken for a repeat of the thread's previous free. Nothing is
-/// counted when the ring has no room for it: the call itself is counted.
+/// Tells the translator that thread `tid` returned `ret` from an allocation
+/// call whose state was lost (`kind::ALLOC_LOST`), so that the free of its
+/// block is not taken for a repeat of the thread's previous free, nor of the
+/// previous free of another thread that freed the block it returned.
+/// Nothing is counted when the ring has no room for it: the call itself is
+/// counted.
 #[inline(always)]
-fn allocation_lost(tid: u32, tgid: u32) {
+fn allocation_lost(tid: u32, tgid: u32, ret: u64) {
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else { return };
     let r = entry.as_mut_ptr();
     // SAFETY: `r` points to a reserved, writable record in the ring.
@@ -208,7 +216,7 @@ fn allocation_lost(tid: u32, tgid: u32) {
         (*r).entry_ns = 0;
         (*r).ts_ns = bpf_ktime_get_ns();
         (*r).args = [0; 6];
-        (*r).ret = 0;
+        (*r).ret = ret as i64;
     }
     entry.submit(wake_flags());
 }
@@ -219,6 +227,13 @@ fn emit(r: &Record, slot: u32) {
     if EVENTS.output(r, wake_flags()).is_err() {
         count_lost(slot);
     }
+}
+
+/// Writes a record of threads, counted where the loss of its kind belongs
+/// (`lost::thread_ring`) when the ring has no room.
+#[inline(always)]
+fn emit_thread(r: &Record) {
+    emit(r, lost::thread_ring(r.kind));
 }
 
 #[inline(always)]
@@ -276,7 +291,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
     let ts_ns = unsafe { bpf_ktime_get_ns() };
     if matches!(kind, kind::CLONE | kind::CLONE3) {
         let r = Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret };
-        emit(&r, lost::RING_THREADS);
+        emit_thread(&r);
         return;
     }
     // A change of the address space, with the stack of the code that made
@@ -489,25 +504,35 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
         }
     }
     let [c0, c1] = comm(&ctx, cfg.newtask_comm);
-    emit(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]));
     0
 }
 
 #[tracepoint]
 pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
-    let Some((tid, tgid, role)) = tracked() else { return 0 };
-    let Some(cfg) = config() else { return 0 };
-    let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
-    let shares = matches!(role, role::SHARES_MEMORY | role::SHARES_FORKED);
-    if (shares && (group_dead != 0 || tid == tgid)) || (role == role::FORKED && group_dead != 0) {
-        let _ = TARGETS.remove(&tgid);
-    }
+    // A thread's entries go with it, also when its process is no longer
+    // watched, as a child mviewer does not follow, or one sharing the
+    // target's memory whose first thread ended first: a plain hash map
+    // keeps an entry until it is removed.
+    let tid = bpf_get_current_pid_tgid() as u32;
     let _ = LAST_SP.remove(&tid);
     let _ = LIVE_SCRATCH.remove(&tid);
     let _ = ENTERED.remove(&tid);
     let _ = STASH.remove(&tid);
     let _ = ALLOC_STATE.remove(&tid);
-    emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]), lost::RING_THREADS);
+    let Some((tid, tgid, role)) = tracked() else { return 0 };
+    let Some(cfg) = config() else { return 0 };
+    let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
+    let shares = matches!(role, role::SHARES_MEMORY | role::SHARES_FORKED);
+    // A process goes with its last thread, the target too: once its parent
+    // has reaped it, its pid may name another process, which is not to be
+    // traced in its place. Where the tracepoint does not say which thread is
+    // the last, the target stays one until the tracer stops.
+    let ended = group_dead != 0 && matches!(role, role::TARGET | role::FORKED);
+    if (shares && (group_dead != 0 || tid == tgid)) || ended {
+        let _ = TARGETS.remove(&tgid);
+    }
+    emit_thread(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]));
     0
 }
 
@@ -530,7 +555,7 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let name = bpf_get_current_comm().unwrap_or_default();
     let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
     let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
-    emit(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]));
     0
 }
 
@@ -542,7 +567,7 @@ pub fn task_rename(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let renamed: i32 = field(&ctx, cfg.rename_pid);
     let [c0, c1] = comm(&ctx, cfg.rename_newcomm);
-    emit(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]), lost::RING_THREADS);
+    emit_thread(&simple(kind::TASK_RENAME, tid, tgid, [renamed as u64, c0, c1, 0, 0, 0]));
     0
 }
 
@@ -574,7 +599,7 @@ pub fn sched_switch(_ctx: TracePointContext) -> u32 {
     if sp != 0 {
         let mut r = simple(kind::STACK_POINTER, tid, tgid, [sp, 0, 0, 0, 0, 0]);
         r.ts_ns = now;
-        emit(&r, lost::RING_THREADS);
+        emit_thread(&r);
     }
     0
 }
@@ -627,8 +652,19 @@ struct AllocState {
     ret_addr: u64,
 }
 
+/// The allocation calls in progress, by thread: an entry is made at the
+/// entry of a thread's outermost call and removed at its return, or at the
+/// thread's exit for a call that never returned. An exception that unwinds
+/// through a call gives its state up (`exception_raised`): the thread's
+/// entry stays then, at depth 0, until its next call takes it again or the
+/// thread exits. A plain hash map, not an LRU one: a full LRU map makes
+/// room for an insert by taking another thread's element and reusing it at
+/// once, while that thread's programs may still hold it, and two threads
+/// then share one state, which hides frees and allocations without counting
+/// them. Here an element is only used by its own thread. A call that finds
+/// the map full keeps no state, and is counted lost at its return.
 #[map]
-static ALLOC_STATE: LruHashMap<u32, AllocState> = LruHashMap::with_max_entries(16384, 0);
+static ALLOC_STATE: HashMap<u32, AllocState> = HashMap::with_max_entries(16384, 0);
 
 /// Live blocks in state mode. Not preallocated (flag 1, BPF_F_NO_PREALLOC),
 /// so it costs nothing in the default event mode. The loader sets its size.
@@ -909,11 +945,11 @@ fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
 pub fn alloc_return(ctx: RetProbeContext) -> u32 {
     let Some((tid, tgid, _)) = tracked() else { return 0 };
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else {
-        // The call's state is gone: evicted, or never made, since its
-        // entry; or the call was in flight when tracing started, which a
-        // thread never seen entering one shows.
+        // The call has no state: the table was full at its entry, or the
+        // call was in flight when tracing started, which a thread never
+        // seen entering one shows.
         count_lost(if has_entered(tid, entered::ALLOC) { lost::STATE_HEAP } else { lost::FLIGHT_HEAP });
-        allocation_lost(tid, tgid);
+        allocation_lost(tid, tgid, ctx.ret());
         return 0;
     };
     // SAFETY: this thread's own entry; nothing else writes it.
@@ -922,7 +958,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             // A return no entry accounts for: its state was given up (see
             // `exception_raised`) or made again since.
             count_lost(lost::STATE_HEAP);
-            allocation_lost(tid, tgid);
+            allocation_lost(tid, tgid, ctx.ret());
             return 0;
         }
         (*st).depth -= 1;
@@ -930,25 +966,36 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             return 0;
         }
     }
+    report_allocation(&ctx, tid, st);
+    // The outermost call returned: its entry goes, so that the table holds
+    // the calls in progress, and the entries exceptions left at depth 0.
+    let _ = ALLOC_STATE.remove(&tid);
+    0
+}
+
+/// Reports the allocation whose outermost call returns, from its state
+/// `st` and its result: a record, or in state mode a block of `LIVE`.
+#[inline(always)]
+fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
     let (size, addr) = size_and_addr(st, ctx.ret());
-    // SAFETY: as above.
+    // SAFETY: the calling thread's own `ALLOC_STATE` entry.
     let realloc = matches!(unsafe { (*st).func }, func::REALLOC | func::REALLOCARRAY);
     if addr == 0 && !(realloc && size == 0) {
         // Failed (realloc(p, 0) returning NULL is a free, not a failure).
-        return 0;
+        return;
     }
-    let Some(cfg) = config() else { return 0 };
+    let Some(cfg) = config() else { return };
     if !realloc && size < cfg.min_alloc {
-        return 0;
+        return;
     }
     if cfg.alloc_state_mode != 0 {
-        live_update(&ctx, tid, st, addr, size, realloc);
-        return 0;
+        live_update(ctx, tid, st, addr, size, realloc);
+        return;
     }
     if cfg.stack_window != 0 {
         let Some(mut entry) = EVENTS.reserve::<AllocWindowRecord>(0) else {
             count_lost(lost::RING_HEAP);
-            return 0;
+            return;
         };
         let w = entry.as_mut_ptr();
         let regs = ctx.as_ptr() as *const u8;
@@ -957,7 +1004,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         // safely, and write at most the given number of bytes (zeros on a
         // failure) into the record, never onto this program's stack.
         unsafe {
-            fill_alloc(&ctx, st, addr, &mut (*w).a);
+            fill_alloc(ctx, st, addr, &mut (*w).a);
             (*w).bp = if cfg.pt_regs_bp == u32::MAX {
                 0
             } else {
@@ -970,17 +1017,16 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
             }
         }
         entry.submit(wake_flags());
-        return 0;
+        return;
     }
     let Some(mut entry) = EVENTS.reserve::<AllocRecord>(0) else {
         count_lost(lost::RING_HEAP);
-        return 0;
+        return;
     };
     let r = entry.as_mut_ptr();
     // SAFETY: `r` points to a reserved, writable record in the ring.
-    unsafe { fill_alloc(&ctx, st, addr, r) };
+    unsafe { fill_alloc(ctx, st, addr, r) };
     entry.submit(wake_flags());
-    0
 }
 
 /// Fills the record `r` of the allocation that returns `addr`, as

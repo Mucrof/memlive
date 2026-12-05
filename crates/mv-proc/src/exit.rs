@@ -20,17 +20,20 @@
 //!   whether the out-of-memory killer chose it, which no status tells apart
 //!   from `kill -9`.
 //!
-//! The pidfd also says when the process has ended, by becoming readable, so
-//! that the poller learns it at once, and it cannot name another process
-//! that took the same pid since. A zombie's stat file, read by pid, is
-//! taken for the process's only if the zombie started when it did.
+//! That pidfd is the program's pin ([`Pin`]), made as collection starts,
+//! which also tells the poller when the process has ended, and cannot name
+//! another process that took the same pid since. A zombie's stat file,
+//! read by pid, is taken for the process's only if the zombie started when
+//! it did.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Mutex;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mv_core::ExitInfo;
+
+use crate::target::Pin;
 
 /// How long the poller waits for eBPF's word on the target's last thread
 /// once the process has ended: the tracer reads its records every 10 ms,
@@ -71,32 +74,38 @@ struct Notes {
 pub struct ExitWatch {
     pid: u32,
     /// When the process started (field 22 of its stat file, in clock ticks
-    /// since boot), read as its pidfd was opened: a zombie at its pid is it
-    /// only if it started then. None for a program mviewer launched, whose
+    /// since boot), read once it was pinned: a zombie at its pid is it only
+    /// if it started then. None for a program mviewer launched, whose
     /// status `wait` gives, or when it could not be read.
     start: Option<u64>,
-    /// The process's pidfd, for one mviewer did not launch, or why there
-    /// is none.
-    pidfd: Result<OwnedFd, String>,
+    /// The process's pin, for one mviewer did not launch, or why there is
+    /// none.
+    pin: Result<Arc<Pin>, String>,
     notes: Mutex<Notes>,
 }
 
 impl ExitWatch {
-    /// For a process mviewer attached to: opens its pidfd now, while it
-    /// runs, so that the kernel keeps its status for mviewer.
-    pub fn attached(pid: u32) -> ExitWatch {
-        // Read on both sides of the pidfd's opening: should the pid go to
-        // another process in between, the two differ, and neither is kept.
-        let before = start_time(pid);
-        let pidfd = pidfd_open(pid);
-        let start = before.filter(|&t| start_time(pid) == Some(t));
-        ExitWatch { pid, start, pidfd, notes: Mutex::default() }
+    /// For a process mviewer attached to, pinned while it ran: the pin's
+    /// pidfd has the kernel keep its status for mviewer once its parent
+    /// reaps it (Linux 6.15 on).
+    pub fn attached(pin: Arc<Pin>) -> ExitWatch {
+        let pid = pin.pid();
+        // Read by pid: the pin still holding once it is read says that the
+        // pid named the pinned process then.
+        let start = start_time(pid).filter(|_| pin.holds());
+        ExitWatch { pid, start, pin: Ok(pin), notes: Mutex::default() }
+    }
+
+    /// For a process mviewer attached to but could not pin (`why`): its
+    /// status comes from eBPF alone.
+    pub fn unpinned(pid: u32, why: &io::Error) -> ExitWatch {
+        ExitWatch { pid, start: None, pin: Err(explain(why)), notes: Mutex::default() }
     }
 
     /// For a program mviewer launched, whose status `wait` gives: only what
     /// eBPF adds to it.
     pub fn launched(pid: u32) -> ExitWatch {
-        ExitWatch { pid, start: None, pidfd: Err("mviewer started it".into()), notes: Mutex::default() }
+        ExitWatch { pid, start: None, pin: Err("mviewer started it".into()), notes: Mutex::default() }
     }
 
     pub fn pid(&self) -> u32 {
@@ -137,24 +146,6 @@ impl ExitWatch {
     pub fn traced_status(&self) -> Option<i32> {
         let n = self.notes();
         n.status.filter(|_| n.last)
-    }
-
-    /// Whether the process has ended, when its pidfd can say it.
-    pub fn ended(&self) -> Option<bool> {
-        let fd = self.pidfd.as_ref().ok()?;
-        Some(poll_in(fd, 0))
-    }
-
-    /// Waits up to `timeout` for the process to end, and says whether it
-    /// did; without a pidfd, sleeps `timeout` and says no.
-    pub fn wait(&self, timeout: Duration) -> bool {
-        match &self.pidfd {
-            Ok(fd) => poll_in(fd, timeout.as_millis().min(i32::MAX as u128) as i32),
-            Err(_) => {
-                std::thread::sleep(timeout);
-                false
-            }
-        }
     }
 
     /// How the process ended, once it has. `waited` is the status `wait`
@@ -227,7 +218,10 @@ impl ExitWatch {
             }
             // A status the kernel hid comes first in why it is unknown.
             let why = |rest: String| if hidden { format!("{HIDDEN}; {rest}") } else { rest };
-            let fd = self.pidfd.as_ref().map_err(|e| why(format!("no pidfd could name it ({e})")))?;
+            let pin = self.pin.as_ref().map_err(|e| why(format!("no pidfd could name it ({e})")))?;
+            let fd = pin.fd().ok_or_else(|| {
+                why(format!("no pidfd could name it ({})", explain(&io::Error::from_raw_os_error(libc::ENOSYS))))
+            })?;
             match pidfd_exit_status(fd) {
                 Ok(Some(status)) => return Ok(status),
                 // Not reaped yet.
@@ -256,27 +250,6 @@ impl ExitWatch {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-}
-
-/// `pidfd_open(pid, 0)`: a descriptor that names the process for as long
-/// as it is open.
-fn pidfd_open(pid: u32) -> Result<OwnedFd, String> {
-    // SAFETY: a system call with integer arguments.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if fd < 0 {
-        return Err(explain(&io::Error::last_os_error()));
-    }
-    // SAFETY: the kernel just made the descriptor, and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-}
-
-/// Whether `fd` is readable within `timeout_ms`: a pidfd is once its
-/// process has ended (all its threads), and stays so.
-fn poll_in(fd: &OwnedFd, timeout_ms: i32) -> bool {
-    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    let n = unsafe { libc::poll(&mut p, 1, timeout_ms) };
-    n > 0 && p.revents & (libc::POLLIN | libc::POLLHUP) != 0
 }
 
 fn explain(e: &io::Error) -> String {
@@ -309,7 +282,7 @@ const _: () = assert!(std::mem::size_of::<PidfdInfo>() == 64);
 
 /// The status the kernel kept for the process `fd` names, once its parent
 /// reaped it; `None` before. An error where the kernel keeps none.
-fn pidfd_exit_status(fd: &OwnedFd) -> io::Result<Option<i32>> {
+fn pidfd_exit_status(fd: BorrowedFd<'_>) -> io::Result<Option<i32>> {
     let mut info = PidfdInfo { mask: PIDFD_INFO_EXIT, ..PidfdInfo::default() };
     // SAFETY: the ioctl writes at most the 64 bytes its number gives, into
     // a struct of that size.
@@ -458,13 +431,14 @@ mod tests {
         let mut line = String::new();
         BufReader::new(sh.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let pid: u32 = line.trim().parse().unwrap();
-        let watch = ExitWatch::attached(pid);
-        assert_eq!(watch.ended(), Some(false));
-        assert!(!watch.wait(Duration::from_millis(50)));
+        let pin = Arc::new(Pin::new(pid).expect("pinning sleep"));
+        let watch = ExitWatch::attached(pin.clone());
+        assert!(!pin.ended());
+        assert!(!pin.wait(Duration::from_millis(50)));
         // SIGTERM, which dumps no core: a crash report of `sleep` is none
         // of the test's business. SAFETY: a signal to its own grandchild.
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        assert!(watch.wait(Duration::from_secs(10)), "the pidfd says the process ended");
+        assert!(pin.wait(Duration::from_secs(10)), "the pidfd says the process ended");
         let (info, why) = watch.info(None);
         let _ = sh.kill();
         let _ = sh.wait();
@@ -507,8 +481,9 @@ mod tests {
                 libc::_exit(3);
             }
         }
-        let watch = ExitWatch::attached(pid as u32);
-        assert!(watch.wait(Duration::from_secs(10)), "the pidfd says the process ended");
+        let pin = Arc::new(Pin::new(pid as u32).expect("pinning the child"));
+        let watch = ExitWatch::attached(pin.clone());
+        assert!(pin.wait(Duration::from_secs(10)), "the pidfd says the process ended");
         let reaper = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             let mut status = 0;
@@ -541,7 +516,7 @@ mod tests {
     fn a_zombie_that_took_the_pid_is_not_taken_for_the_process() {
         use std::process::Command;
         let mut watched = Command::new("sleep").arg("30").spawn().expect("starting sleep");
-        let mut watch = ExitWatch::attached(watched.id());
+        let mut watch = ExitWatch::attached(Arc::new(Pin::new(watched.id()).expect("pinning sleep")));
         // SAFETY: a signal to the test's own child.
         unsafe { libc::kill(watched.id() as i32, libc::SIGTERM) };
         watched.wait().unwrap();

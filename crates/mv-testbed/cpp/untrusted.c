@@ -2,8 +2,13 @@
  *
  *   untrusted rings
  *   untrusted forge SIBLING
+ *   untrusted images N
+ *   untrusted forks N
+ *   untrusted orphan
+ *   untrusted setuid PROGRAM
  *   untrusted idle
  *   untrusted dlmopen
+ *   untrusted stop
  *
  * `rings` damages the preload agent's shared memory. It allocates and frees
  * blocks until it finds the agent's rings, printing "waiting" first: the
@@ -33,6 +38,37 @@
  * allocates and frees ten blocks of 12345 bytes, prints "done", and waits
  * for its input to close, then ends its children.
  *
+ * `images` says, N times over in every ring it can take and in the
+ * fallback ring, that it started a program: it finds its ring as above,
+ * takes every free ring as its own, writes N records into each that say
+ * it started a program (IMAGE, naming itself), and only then moves their
+ * heads past them, all at once. It prints "images RINGS N" (RINGS counts
+ * the fallback ring), allocates and frees the ten blocks of 12345 bytes,
+ * prints "done", and waits for its input to close.
+ *
+ * `forks` names a new process as its child in each of N records: it finds
+ * its ring as above, then writes into the fallback ring, as fast as the
+ * ring takes them, N records that say it forked a child, each naming
+ * another pid from 5000000 up (above any pid_max), written as that child's
+ * own. It writes them in two halves: after the first it prints "half" and
+ * waits for a line on its input. Then it prints "forged N", allocates and
+ * frees the ten blocks, prints "done", and waits for its input to close.
+ *
+ * `orphan` forks a child with fork(), which the agent reports, prints
+ * "child PID" and ends. The child finds its ring as above and waits for a
+ * line "forge CHILD PARENT" on its input; it then takes a free ring and
+ * writes a record into it that says process PARENT forked CHILD, written
+ * as CHILD's own, allocates and frees the ten blocks, prints "done", and
+ * waits for its input to close.
+ *
+ * `setuid` finds its ring as above, then starts PROGRAM, a copy of sleep
+ * meant to be setuid root, as "PROGRAM 600" with _Fork(), which the agent
+ * does not see; once the child's files in /proc are root's, it takes a
+ * free ring and writes a record into it that says it forked the child,
+ * written as the child's own. It prints "child PID", allocates and frees
+ * the ten blocks, prints "done", waits for its input to close, and ends
+ * the child.
+ *
  * `idle` prints "waiting", then allocates and frees a block every 10 ms
  * while it waits for a line on its input (the test meanwhile replaces its
  * files, or loads the agent into it); at each line it allocates and frees
@@ -41,14 +77,23 @@
  * a namespace of its own (printing "no namespace: WHY" and ending if it
  * cannot).
  *
- * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted */
+ * `stop` says its agent stopped by itself. It finds its ring as `rings`
+ * does, printing "waiting" first, then writes into the header what an
+ * agent that stops by itself leaves there, with counts no agent reaches: 7
+ * slots sealed, and records never read and records dropped, each the
+ * largest count there is; then sets `detached` to say the agent stopped,
+ * prints "done", and waits for its input to close.
+ *
+ * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted -ldl */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,7 +112,13 @@ struct header {
     uint64_t clock_ns;
     uint32_t slots_used, fallback_lock, wake;
     uint64_t heartbeat_ns;
+    uint64_t stopped_ns, unread, ring_lost;
+    uint32_t skipped_slots, foreign_slots;
 };
+_Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
+_Static_assert(sizeof(struct header) == 112, "the agent's header");
+/* mv_ebpf_common::agent::SILENT, in `detached`: the agent stopped by itself. */
+#define SILENT 2
 struct ring {
     uint64_t head;
     uint32_t state, tid;
@@ -98,6 +149,7 @@ _Static_assert(sizeof(struct record) == 64, "the agent's record header");
 #define FUNC_MALLOC 1
 /* Above any pid_max Linux allows. */
 #define NO_PID 4194311
+#define FORGED_PIDS 5000000
 
 static struct ring *ring_at(char *base, uint32_t i, uint32_t ring_bytes) {
     return (struct ring *)(base + HEADER_BYTES + (size_t)i * (sizeof(struct ring) + ring_bytes));
@@ -244,9 +296,10 @@ static void rings(void) {
 }
 
 /* Writes a record of `kind` with `args`, as process `pid`'s, into ring `r`
- * of `size` bytes at its head, and moves the head past it. Records that say
- * a process forked or started carry a name. */
-static void forge_record(struct ring *r, uint32_t size, uint8_t kind, uint64_t a0, uint64_t a1, uint32_t pid) {
+ * of `size` bytes at `at`, without moving the head; returns where it ends.
+ * Records that say a process forked or started carry a name. */
+static uint64_t put_record(struct ring *r, uint32_t size, uint64_t at, uint8_t kind, uint64_t a0, uint64_t a1,
+                           uint32_t pid) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint64_t ns = (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
@@ -269,8 +322,99 @@ static void forge_record(struct ring *r, uint32_t size, uint8_t kind, uint64_t a
     memcpy(bytes, &rec, sizeof rec);
     memcpy(bytes + sizeof rec, name, sizeof name);
     for (size_t k = 0; k < rec.len; k++)
-        data[(r->head + k) & (size - 1)] = bytes[k];
-    __atomic_store_n(&r->head, r->head + rec.len, __ATOMIC_RELEASE);
+        data[(at + k) & (size - 1)] = bytes[k];
+    return at + rec.len;
+}
+
+/* Writes such a record at ring `r`'s head, and moves the head past it. */
+static void forge_record(struct ring *r, uint32_t size, uint8_t kind, uint64_t a0, uint64_t a1, uint32_t pid) {
+    __atomic_store_n(&r->head, put_record(r, size, r->head, kind, a0, a1, pid), __ATOMIC_RELEASE);
+}
+
+/* The ten blocks of 12345 bytes the tests look for, then "done", then the
+ * wait for the input to close. */
+static void finish(void) {
+    for (int k = 0; k < 10; k++)
+        churn(12345);
+    puts("done");
+    fflush(stdout);
+    char c;
+    while (read(0, &c, 1) > 0) {
+    }
+    exit(0);
+}
+
+/* See the comment at the top. */
+static void images(int n) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    struct header *h = (struct header *)found.base;
+    uint32_t slots = h->slots, ring_bytes = h->ring_bytes, fallback_bytes = h->fallback_bytes;
+    pid_t me = getpid();
+    static struct ring *taken[1 << 12];
+    static uint32_t sizes[1 << 12];
+    int count = 0;
+    while (count < (1 << 12) - 1) {
+        uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
+        if (i >= slots)
+            break;
+        struct ring *r = ring_at(found.base, i, ring_bytes);
+        r->pid = me;
+        r->tid = gettid();
+        __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
+        sizes[count] = ring_bytes;
+        taken[count++] = r;
+    }
+    sizes[count] = fallback_bytes;
+    taken[count++] = ring_at(found.base, slots, ring_bytes);
+    static uint64_t ends[1 << 12];
+    for (int k = 0; k < count; k++) {
+        uint64_t at = taken[k]->head;
+        for (int j = 0; j < n && at + 128 - taken[k]->tail <= sizes[k]; j++)
+            at = put_record(taken[k], sizes[k], at, KIND_IMAGE, me, getppid(), me);
+        ends[k] = at;
+    }
+    for (int k = 0; k < count; k++)
+        __atomic_store_n(&taken[k]->head, ends[k], __ATOMIC_RELEASE);
+    printf("images %d %d\n", count, n);
+    finish();
+}
+
+/* See the comment at the top. */
+static void forks(uint64_t count) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    struct header *h = (struct header *)found.base;
+    struct ring *fallback = ring_at(found.base, h->slots, h->ring_bytes);
+    uint32_t size = h->fallback_bytes;
+    pid_t me = getpid();
+    uint64_t n = 0;
+    for (uint64_t end = count / 2;; end = count) {
+        while (n < end) {
+            uint64_t head = fallback->head, tail = __atomic_load_n(&fallback->tail, __ATOMIC_ACQUIRE);
+            int k = 0;
+            for (; k < 256 && n < end && head + 128 - tail <= size; k++, n++) {
+                uint32_t child = FORGED_PIDS + (uint32_t)n;
+                head = put_record(fallback, size, head, KIND_FORK, child, me, child);
+            }
+            __atomic_store_n(&fallback->head, head, __ATOMIC_RELEASE);
+            if (k == 0)
+                sched_yield();
+        }
+        if (end == count)
+            break;
+        puts("half");
+        fflush(stdout);
+        char line[64];
+        if (!fgets(line, sizeof line, stdin)) {
+            puts("no line after the first half");
+            exit(1);
+        }
+    }
+    printf("forged %llu\n", (unsigned long long)n);
+    finish();
 }
 
 /* A child forked with _Fork, which runs no fork handler: it waits without
@@ -333,6 +477,89 @@ static void forge(pid_t sibling) {
     exit(0);
 }
 
+/* A ring of this process's own, taken from the free ones; prints "no free
+ * ring" and ends if there is none. */
+static struct ring *take_ring(struct rings found) {
+    struct header *h = (struct header *)found.base;
+    uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
+    if (i >= h->slots) {
+        puts("no free ring");
+        exit(1);
+    }
+    struct ring *r = ring_at(found.base, i, h->ring_bytes);
+    r->pid = getpid();
+    r->tid = gettid();
+    __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
+    return r;
+}
+
+/* See the comment at the top. */
+static void orphan(void) {
+    puts("waiting");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        exit(1);
+    }
+    if (child > 0) {
+        printf("child %d\n", child);
+        fflush(stdout);
+        exit(0);
+    }
+    struct rings found = find_rings();
+    char line[128];
+    unsigned named, parent;
+    if (!fgets(line, sizeof line, stdin) || sscanf(line, "forge %u %u", &named, &parent) != 2) {
+        puts("no orders");
+        exit(1);
+    }
+    struct header *h = (struct header *)found.base;
+    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, named, parent, named);
+    finish();
+}
+
+/* See the comment at the top. */
+static void setuid_child(const char *program) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    pid_t child = _Fork();
+    if (child == 0) {
+        execl(program, program, "600", (char *)NULL);
+        _exit(127);
+    }
+    if (child < 0) {
+        perror("_Fork");
+        exit(1);
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d", child);
+    struct stat st;
+    const struct timespec pause = {0, 1000 * 1000};
+    for (int tries = 0; stat(path, &st) != 0 || st.st_uid != 0; tries++) {
+        if (tries == 10000) {
+            puts("no setuid child");
+            kill(child, SIGKILL);
+            exit(1);
+        }
+        nanosleep(&pause, NULL);
+    }
+    struct header *h = (struct header *)found.base;
+    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, child, getpid(), child);
+    printf("child %d\n", child);
+    for (int k = 0; k < 10; k++)
+        churn(12345);
+    puts("done");
+    fflush(stdout);
+    char c;
+    while (read(0, &c, 1) > 0) {
+    }
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    exit(0);
+}
+
 /* See the comment at the top. */
 static void idle(void) {
     puts("waiting");
@@ -352,15 +579,39 @@ static void idle(void) {
     }
 }
 
+/* See the comment at the top. */
+static void stop(void) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    struct header *h = (struct header *)found.base;
+    __atomic_store_n(&h->skipped_slots, 7, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->unread, UINT64_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->ring_lost, UINT64_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->detached, SILENT, __ATOMIC_RELEASE);
+    puts("done");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|idle|dlmopen\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
         rings();
+    else if (strcmp(argv[1], "stop") == 0)
+        stop();
     else if (strcmp(argv[1], "forge") == 0 && argc == 3)
         forge(atoi(argv[2]));
+    else if (strcmp(argv[1], "images") == 0 && argc == 3)
+        images(atoi(argv[2]));
+    else if (strcmp(argv[1], "forks") == 0 && argc == 3)
+        forks(strtoull(argv[2], NULL, 10));
+    else if (strcmp(argv[1], "orphan") == 0)
+        orphan();
+    else if (strcmp(argv[1], "setuid") == 0 && argc == 3)
+        setuid_child(argv[2]);
     else if (strcmp(argv[1], "idle") == 0)
         idle();
     else if (strcmp(argv[1], "dlmopen") == 0) {

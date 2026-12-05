@@ -81,8 +81,9 @@ fn next_of(i: usize) -> usize {
 /// those it does not define stay unknown, and no slot of theirs is taken.
 pub fn look_up_in_program() {
     for (i, name) in NAMES.iter().enumerate() {
-        // SAFETY: a valid name, looked up in the program's global scope.
-        let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } as usize;
+        // SAFETY: a valid name, looked up in the program's global scope,
+        // past an executable's canonical PLT entries.
+        let f = unsafe { crate::got::definition(name) };
         NEXT[i].store(f, Ordering::Release);
         if f != 0 && next::glibc() {
             FORWARD[i].store(f, Ordering::Release);

@@ -29,15 +29,18 @@
 //! The main arena's state is not an exported symbol. With other arenas, the
 //! ring leads to it; without, it is found by its shape: an empty bin is a
 //! pair of pointers to just before itself, and most bins of a program's
-//! arena are empty. Which thread owns which cache structure, and which
-//! arena each thread uses, is found in the threads' thread-local storage:
-//! glibc keeps both in thread-local variables, at the same offset from each
-//! thread's thread pointer, which the walker finds by looking for the
-//! known structures there.
+//! arena are empty. Each thread's cache structure, and the arena each
+//! thread uses, are found through the threads' thread-local storage: glibc
+//! keeps a pointer to each in a thread-local variable, at the same offset
+//! from every thread's thread pointer, which the walker finds by looking
+//! there for words that point at a block of a structure's size and at a
+//! known arena's state. A block shaped like a cache structure that no
+//! thread names is not taken for one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,10 +49,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use mv_core::memory::MemoryReader;
 use mv_core::pages::PageFlags;
 use mv_core::vma::Vma;
-use mv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
+pub use mv_core::walk::{ATTACH_BUDGET, WALK_BUDGET};
+use mv_core::walk::{
+    BinTally, Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, MallocParams, TrimRange, WalkBound, WalkedArena, WalkedCache,
+};
 use mv_core::{Body, Event, Message, Source};
 
-use crate::stop::{Stopped, StoppedThread};
+use crate::stop::{Stopped, StoppedThread, TooLong};
 
 /// Reserved size and alignment of a heap of a thread arena
 /// (`HEAP_MAX_SIZE`: twice the largest mmap threshold, 32 MiB).
@@ -245,41 +251,118 @@ pub enum Busy {
     Arena(u64),
 }
 
-/// Walks the heap of process `pid`: stops its threads, reads, resumes them.
-/// While a stopped thread holds an arena's lock, the threads are resumed
-/// for a moment and stopped again, up to `retries` times; after that, the
-/// arenas still locked are left out. Returns the time the threads were
-/// stopped at (CLOCK_MONOTONIC) and what was found.
-pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
+/// Walks the heap of process `pid` within `bound`: stops its threads, reads,
+/// resumes them. While a stopped thread holds an arena's lock, the threads are
+/// resumed for a moment and stopped again, up to [`RETRIES`] times, each try
+/// counted against the bound; after that, the arenas still locked are left out.
+/// Returns the time the threads were stopped at (CLOCK_MONOTONIC) and what was
+/// found.
+pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
     let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
         bail!("the process has exited");
     };
     let glibc = check_glibc(pid, &maps)?;
-    walk_process_with(pid, &glibc, retries, clock)
+    walk_process_within(pid, &glibc, RETRIES, clock, bound.budget())
 }
 
-/// [`walk_process`] for a program whose malloc is known already.
-pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
+/// [`walk_process`] for a program whose malloc is known already, within
+/// `budget`: how long the walk may keep the program's threads still in
+/// all, every try included, each from its first thread asked to stop to its
+/// last let go; `None` for as long as the walk takes. A heap the walk cannot
+/// finish in time is left out and named; when stopping the threads and letting
+/// them go would take longer than what is left, or leave no time to walk,
+/// nothing is walked, which the walk says. A try that finds an arena's lock
+/// held lets the threads go and stops them again 2 ms later, up to `retries`
+/// times, and within a budget only while such tries take half of it at most:
+/// the try after them walks the arenas not locked and names the others, in the
+/// rest (a test lowers the budget to reach its end on a heap it can afford to
+/// build).
+pub fn walk_process_within(
+    pid: u32,
+    glibc: &Glibc,
+    retries: u32,
+    clock: fn() -> u64,
+    budget: Option<Duration>,
+) -> Result<(u64, HeapWalk)> {
+    // How long the program stood still in the tries so far.
+    let mut spent = Duration::ZERO;
     let mut tried = 0;
     loop {
-        let stopped = Stopped::all(pid, Duration::from_secs(2))?;
+        let left = budget.map(|b| b.saturating_sub(spent));
+        // The threads must be let go within what is left too: a stop that
+        // would take longer gives up, and then nothing is walked, which the
+        // walk says.
+        let stopped = match Stopped::all(pid, left.unwrap_or(STOP_TIMEOUT)) {
+            Ok(stopped) => stopped,
+            Err(e) => match e.downcast::<TooLong>() {
+                Ok(too_long) if budget.is_some() => {
+                    let walk = HeapWalk {
+                        skipped: vec![format!(
+                            "the heap: {DOES_NOT_FIT} {}: stopping the program's {} threads and letting them go \
+                             would take longer",
+                            stop_limit(budget),
+                            too_long.threads
+                        )],
+                        stopped_ns: (spent + too_long.stood).as_nanos() as u64,
+                        retries: tried,
+                        ..HeapWalk::default()
+                    };
+                    return Ok((clock(), walk));
+                }
+                Ok(too_long) => return Err(too_long.into()),
+                Err(e) => return Err(e),
+            },
+        };
         let ts = clock();
-        // The stop's own deadline covers only the stopping: the walk has a
-        // budget of its own from here.
-        let deadline = Instant::now() + WALK_BUDGET;
+        // The walk ends where what is left of the budget does, less what
+        // letting the threads go is counted to take: from the first thread
+        // stopped to the last let go, the program stands still within it.
+        let deadline = match left {
+            Some(left) => stopped.since() + left.saturating_sub(stopped.let_go_time()),
+            None => Instant::now() + UNBOUNDED,
+        };
+        // Stopping many threads can leave no time to walk.
+        if deadline <= Instant::now() {
+            let (threads, took, let_go) = (stopped.threads().len(), stopped.elapsed(), stopped.let_go_time());
+            let walk = HeapWalk {
+                skipped: vec![format!(
+                    "the heap: {DOES_NOT_FIT} {}: stopping the program's {threads} threads took {} ms, and letting \
+                     them go is counted to take {} ms",
+                    stop_limit(budget),
+                    took.as_millis(),
+                    let_go.as_millis()
+                )],
+                stopped_ns: (spent + stopped.resume()).as_nanos() as u64,
+                retries: tried,
+                ..HeapWalk::default()
+            };
+            return Ok((ts, walk));
+        }
         let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        let mut result = walk(&mem, &maps, stopped.threads(), glibc, tried >= retries, deadline);
-        if let Ok(Ok(walk)) = &mut result {
-            measure_trim(pid, walk);
+        // Whether a locked arena is a reason to try again: the tries that
+        // find one may take half the budget, this one and the next counted
+        // as long as this one is so far, letting the threads go included.
+        let may_wait = || {
+            tried < retries && budget.is_none_or(|b| spent + (stopped.elapsed() + stopped.let_go_time()) * 2 <= b / 2)
+        };
+        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &may_wait, deadline, budget);
+        if let Ok(Ok(unfinished)) = &mut result {
+            measure_trim(pid, &mut unfinished.walk, deadline);
         }
-        let stopped_ns = stopped.elapsed().as_nanos() as u64;
-        drop(stopped);
+        spent += stopped.resume();
         match result {
-            Ok(Ok(mut walk)) => {
-                walk.stopped_ns = stopped_ns;
+            // What could not be read of a program that was killed meanwhile
+            // is no part of its heap left out: the walk failed.
+            Ok(Ok(unfinished)) if !unfinished.walk.complete() && crate::target::is_ending(pid) => {
+                bail!("the program ended during the walk")
+            }
+            Ok(Ok(unfinished)) => {
+                // Once the threads go on: it reads nothing of the program.
+                let mut walk = unfinished.finish();
+                walk.stopped_ns = spent.as_nanos() as u64;
                 walk.retries = tried;
                 return Ok((ts, walk));
             }
@@ -292,20 +375,39 @@ pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u
     }
 }
 
+/// How long the threads of a walk without a time limit may take to stop
+/// and, after the walk, to be let go.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How far the deadline of a walk without a time limit is, which no walk
+/// reaches: at about 0.15 µs a chunk, an hour is 24 billion chunks. Its
+/// steps still bound it (see [`SEARCH_STEPS`]).
+const UNBOUNDED: Duration = Duration::from_secs(3600);
+
 /// How often a walk starts again while a stopped thread holds an arena's
-/// lock, 2 ms apart, before the locked arenas are left out.
+/// lock, 2 ms apart, before the locked arenas are left out (within a
+/// budget, fewer: see [`walk_process_within`]).
 const RETRIES: u32 = 50;
 
 /// Reads which pages of the ranges `malloc_trim(0)` would give back are in
 /// RAM, while the threads are still stopped, so that the figure is of the same
 /// moment as the records. Pages of the kernel's shared zero page cost no RAM
-/// and are not counted.
-fn measure_trim(pid: u32, walk: &mut HeapWalk) {
+/// and are not counted. Past the walk's `deadline`, what is left stays unknown.
+fn measure_trim(pid: u32, walk: &mut HeapWalk, deadline: Instant) {
     let Ok(mut scanner) = crate::pagemap::PageScanner::open(pid) else { return };
     let mut runs = Vec::new();
     for arena in &mut walk.arenas {
-        let mut known = true;
+        // Past the deadline nothing more is read, and an arena whose heaps
+        // were not all classified has no ranges worked out: either way, what
+        // malloc_trim would give back of it is not known.
+        let mut in_time = Instant::now() < deadline;
+        let mut known = in_time;
         for r in &mut arena.trim {
+            in_time = in_time && Instant::now() < deadline;
+            if !in_time {
+                known = false;
+                break;
+            }
             runs.clear();
             match scanner.scan(r.start, r.end, 0, &mut runs) {
                 Ok(_) => {
@@ -323,31 +425,45 @@ fn measure_trim(pid: u32, walk: &mut HeapWalk) {
 }
 
 /// Walks the heap of a process in a thread of its own: once at the start
-/// if asked to, and whenever a request comes through [`HeapWalker::requester`].
-/// Each result goes into `out` as a [`Body::HeapWalk`] event stamped with
-/// the moment the threads were stopped; a failure, with its reason, as a
-/// warning.
+/// if asked to, and whenever a request comes through
+/// [`HeapWalker::requester`], within the bound it asks for. Each result goes
+/// into `out` as a [`Body::HeapWalk`] event stamped with the moment the threads
+/// were stopped; a failure, with its reason, as a warning.
 pub struct HeapWalker {
-    requests: Option<SyncSender<()>>,
+    requests: Option<SyncSender<WalkBound>>,
+    /// Set when the walker is dropped: a walk still asked for then is not
+    /// made.
+    quitting: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl HeapWalker {
+    /// Starts the walker of `pid`'s heap. With `at_start` it walks at once,
+    /// within [`ATTACH_BUDGET`]: attaching, the blocks from before tracing
+    /// are found so.
     pub fn spawn(pid: u32, at_start: bool, out: SyncSender<Message>, clock: fn() -> u64) -> HeapWalker {
         // One request waiting at most: asking again during a walk asks for
         // one more, not for many.
-        let (tx, rx) = sync_channel::<()>(1);
+        let (tx, rx) = sync_channel::<WalkBound>(1);
         if at_start {
-            let _ = tx.try_send(());
+            let _ = tx.try_send(WalkBound::Attach);
         }
+        let quitting = Arc::new(AtomicBool::new(false));
+        let quit = quitting.clone();
         let thread = std::thread::Builder::new()
             .name("mv-heapwalk".into())
             .spawn(move || {
                 // A walk that panics ends the walker, said as its fault; the
                 // heap is still traced, so no layer stops.
                 mv_core::fault::guard_sending(mv_core::Collector::Walker, mv_core::Layers::NONE, clock, &out, || {
-                    while rx.recv().is_ok() {
-                        let message = match walk_once(pid, clock) {
+                    while let Ok(bound) = rx.recv() {
+                        // Asked for before the session ended: no one is
+                        // left to see it, and the session would wait for it
+                        // (a walk of the whole heap takes seconds).
+                        if quit.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let message = match walk_process(pid, bound, clock) {
                             Ok((ts, walk)) => {
                                 Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
                             }
@@ -364,39 +480,26 @@ impl HeapWalker {
                 });
             })
             .expect("spawning the heap walker thread");
-        HeapWalker { requests: Some(tx), thread: Some(thread) }
+        HeapWalker { requests: Some(tx), quitting, thread: Some(thread) }
     }
 
-    /// Sending on this asks for a walk.
-    pub fn requester(&self) -> SyncSender<()> {
+    /// Sending a bound on this asks for a walk within it.
+    pub fn requester(&self) -> SyncSender<WalkBound> {
         self.requests.clone().expect("present until dropped")
     }
 }
 
 impl Drop for HeapWalker {
-    /// Waits for a walk under way; the thread ends once every requester is
-    /// gone.
+    /// Waits for a walk under way; a walk still asked for is dropped, and
+    /// the thread ends once every requester is gone.
     fn drop(&mut self) {
+        self.quitting.store(true, Ordering::Release);
         self.requests.take();
         if let Some(t) = self.thread.take() {
             mv_core::fault::join(t);
         }
     }
 }
-
-/// One walk, with the C library checked again: the program may have
-/// executed another since the last.
-fn walk_once(pid: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
-    walk_process(pid, RETRIES, clock)
-}
-
-/// How long a walk may keep the program's threads stopped: past it, every part
-/// not walked yet is left out and named, and the threads go on. A heap whose
-/// records are damaged ends a walk much sooner, at the first record that cannot
-/// be (each walk along chunks is bounded), so this bounds the walk of a very
-/// large heap, or a search through memory that looks like chunks. Walks were 8
-/// ms long for 8 850 chunks.
-pub const WALK_BUDGET: Duration = Duration::from_secs(1);
 
 /// Chunk steps a walk may take beyond two passes over the memory chunks
 /// can be in, at [`MINSIZE`] bytes a chunk: searches (a static program's
@@ -409,21 +512,109 @@ const SEARCH_STEPS: u64 = 1 << 18;
 /// reading.
 const STEPS_PER_CLOCK: u32 = 4096;
 
+/// The share of a walk's time, in percent, that its steps along chunks may
+/// take: classifying the chunks they found takes the rest. That took about 0.6
+/// times as long as the steps for 4 million chunks, so half leaves it room.
+const STEPS_SHARE: u32 = 50;
+
 /// What the walks of one walk of the heap may spend while the program's
-/// threads stand still: chunk steps, and time.
+/// threads stand still: chunk steps, and time. The steps along chunks end by
+/// [`STEPS_SHARE`] of the time; classifying the chunks they found ends by the
+/// deadline.
 struct Budget {
+    /// When the steps along chunks must end.
+    steps_until: Instant,
+    /// When the walk must end, its chunks classified.
     deadline: Instant,
     steps_left: u64,
-    /// Steps until the clock is read again.
+    /// Steps, or units of classifying, until the clock is read again.
     until_clock: u32,
-    /// Where a walk was when the budget ran out, once it has.
-    spent_at: Option<u64>,
+    /// Where a walk was when the budget ran out, once it has, and what ran
+    /// out.
+    spent_at: Option<(u64, Spent)>,
+    /// Whether the deadline passed while the chunks were classified.
+    late: bool,
+    /// How long the walk may keep the program stopped, for its messages
+    /// (`None` where only the deadline is known).
+    limit: Option<Duration>,
+}
+
+/// What ran out of a walk's budget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Spent {
+    /// Its time: what is left does not fit in it.
+    Time,
+    /// Its steps, which only searches through memory that looks like
+    /// chunks, or damaged records, use up (see [`SEARCH_STEPS`]).
+    Steps,
 }
 
 impl Budget {
     /// A budget until `deadline`, for at most `steps` chunk steps.
     fn new(deadline: Instant, steps: u64) -> Budget {
-        Budget { deadline, steps_left: steps, until_clock: 0, spent_at: None }
+        let now = Instant::now();
+        let steps_until = now + deadline.saturating_duration_since(now) * STEPS_SHARE / 100;
+        Budget { steps_until, deadline, steps_left: steps, until_clock: 0, spent_at: None, late: false, limit: None }
+    }
+
+    /// The time the walk may keep the program stopped, as its messages say
+    /// it: "the 100 ms the walk may stop the program for".
+    fn time(&self) -> String {
+        stop_limit(self.limit)
+    }
+
+    /// Why a part is left out once the budget has run out, after its name:
+    /// it does not fit in the walk's time ([`DOES_NOT_FIT`]), or the walk's
+    /// steps had run out.
+    fn left_out(&self) -> String {
+        match self.spent_at {
+            Some((_, Spent::Steps)) => "not walked: the walk's steps had run out".into(),
+            _ => format!("{DOES_NOT_FIT} {}: the time had run out", self.time()),
+        }
+    }
+
+    /// What ran out: "the 100 ms the walk may stop the program for", or its
+    /// steps.
+    fn what_ran_out(&self) -> String {
+        match self.spent_at {
+            Some((_, Spent::Steps)) => "the walk's steps".into(),
+            _ => self.time(),
+        }
+    }
+
+    /// Whether the deadline has passed, then or before, the clock read now:
+    /// for work whose units each cost a system call (a read of the
+    /// program's memory), far more than a reading of the clock.
+    fn late_now(&mut self) -> bool {
+        self.late = self.late || Instant::now() >= self.deadline;
+        self.late
+    }
+
+    /// Counts a unit of the work that classifies the chunks walked (a chunk
+    /// indexed by address, a link of a list followed, a chunk classified):
+    /// whether the deadline has passed, then or before. The clock is read
+    /// every [`STEPS_PER_CLOCK`] units.
+    fn late(&mut self) -> bool {
+        if !self.late {
+            match self.until_clock.checked_sub(1) {
+                Some(n) => self.until_clock = n,
+                None => {
+                    self.until_clock = STEPS_PER_CLOCK - 1;
+                    self.late = Instant::now() >= self.deadline;
+                }
+            }
+        }
+        self.late
+    }
+}
+
+/// How long a walk may keep the program stopped, as its messages say it:
+/// "the 100 ms the walk may stop the program for".
+fn stop_limit(limit: Option<Duration>) -> String {
+    match limit {
+        Some(d) if d < Duration::from_secs(1) => format!("the {} ms the walk may stop the program for", d.as_millis()),
+        Some(d) => format!("the {} s the walk may stop the program for", d.as_secs_f64()),
+        None => "the time the walk may stop the program for".into(),
     }
 }
 
@@ -462,19 +653,23 @@ impl<'a> Window<'a> {
         Some(u64::from_le_bytes(self.buf[at..at + 8].try_into().expect("8 bytes")))
     }
 
-    /// `n` bytes at `addr` (8-aligned), through the window.
-    fn bytes(&mut self, addr: u64, n: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(n);
-        for at in (addr..addr.checked_add(n as u64)?).step_by(8) {
-            out.extend_from_slice(&self.u64(at)?.to_le_bytes());
+    /// The word at `addr`, from the window when it holds it, else read on
+    /// its own: for words far apart, where moving the window would read
+    /// 64 KiB for each.
+    fn word(&self, addr: u64) -> Option<u64> {
+        let end = addr.checked_add(8)?;
+        if addr >= self.base && end <= self.base.saturating_add(self.buf.len() as u64) {
+            let at = (addr - self.base) as usize;
+            return Some(u64::from_le_bytes(self.buf[at..at + 8].try_into().expect("8 bytes")));
         }
-        out.truncate(n);
-        Some(out)
+        let mut b = [0u8; 8];
+        (self.mem.read(addr, &mut b) == Ok(8)).then(|| u64::from_le_bytes(b))
     }
 
     /// Counts one step of a walk along chunks, at `p`: an error once the
     /// walk's budget has run out, here or before. The clock is read at the
-    /// first step and every [`STEPS_PER_CLOCK`] steps after it.
+    /// first step and every [`STEPS_PER_CLOCK`] steps after it; the steps
+    /// end at the budget's share for them, `steps_until`.
     fn step(&mut self, p: u64) -> Result<(), String> {
         let b = &mut self.budget;
         if b.spent_at.is_none() {
@@ -486,19 +681,25 @@ impl<'a> Window<'a> {
                 }
                 None => {
                     b.until_clock = STEPS_PER_CLOCK - 1;
-                    Instant::now() >= b.deadline
+                    Instant::now() >= b.steps_until
                 }
             };
-            if b.steps_left == 0 || late {
-                b.spent_at = Some(p);
+            if late {
+                b.spent_at = Some((p, Spent::Time));
+            } else if b.steps_left == 0 {
+                b.spent_at = Some((p, Spent::Steps));
             }
         }
         match b.spent_at {
             None => Ok(()),
-            Some(at) if at == p => Err(format!(
-                "damaged at {p:#x}, or too large to walk while the program waits: the walk's budget ran out there"
+            Some((at, Spent::Time)) if at == p => {
+                Err(format!("{DOES_NOT_FIT} {}: the time ran out at {p:#x}", b.time()))
+            }
+            Some((at, Spent::Steps)) if at == p => Err(format!(
+                "damaged at {p:#x}, or searched too long: the walk's steps ran out there (twice as many as its memory \
+                 holds chunks)"
             )),
-            Some(at) => Err(format!("not walked: the walk's budget ran out before, at {at:#x}")),
+            Some((at, _)) => Err(format!("{}, at {at:#x}", b.left_out())),
         }
     }
 
@@ -593,84 +794,166 @@ impl State {
     }
 }
 
-/// A chunk as the header walk sees it, before the caches are known.
+/// A chunk as the walk over the headers sees it, before the caches are
+/// known: 24 bytes, as many as the [`Chunk`] it becomes in the walk's
+/// result, which takes its place in memory once the program's threads go
+/// on (see [`Unfinished`]).
 #[derive(Clone, Copy, Debug)]
 struct Raw {
     addr: u64,
-    size: u64,
-    /// Whether the chunk is in use as far as the arena knows (the next
-    /// chunk's lowest bit); chunks in a thread's cache count as in use.
-    in_use: bool,
-    top: bool,
-    /// The first two words of its block: in a cached chunk, the masked link
-    /// to the next one and the tcache key.
-    words: [u64; 2],
+    /// Its size, flags in the low bits a size leaves clear ([`IN_USE`],
+    /// [`TOP`]), and in the highest 16 bits a fingerprint of its block's
+    /// second word, which in a cached chunk is the tcache key (see
+    /// [`fingerprint`]).
+    bits: u64,
+    /// The first word of its block: in a free or cached chunk, the link to
+    /// the next one (masked in a cached chunk).
+    link: u64,
+}
+
+/// In [`Raw::bits`]: the chunk is in use as far as its arena knows (the
+/// next chunk's lowest bit); chunks in a thread's cache or a fast bin
+/// count as in use.
+const IN_USE: u64 = 1;
+/// In [`Raw::bits`]: the top chunk of its arena.
+const TOP: u64 = 2;
+/// In [`Raw::bits`]: the chunk is in a fast bin, free though it looks in
+/// use.
+const FAST: u64 = 4;
+/// The bits of [`Raw::bits`] that hold the size, whose lowest three bits
+/// are the flags of its header (see [`SIZE_BITS`]): below 2^48, which no
+/// mapping that holds a heap reaches (see [`chunk_end`]).
+const RAW_SIZE: u64 = (1 << 48) - 8;
+/// Where the fingerprint starts in [`Raw::bits`].
+const FINGERPRINT_AT: u32 = 48;
+
+// The walk's result takes the place of the chunks read (see `Unfinished`).
+const _: () = assert!(size_of::<Raw>() == size_of::<Chunk>() && align_of::<Raw>() == align_of::<Chunk>());
+
+/// 16 bits of `word`, mixed from all of its: a chunk keeps them of its
+/// block's second word instead of the word, 8 bytes less a chunk. A chunk
+/// whose fingerprint is the key's has the word read again, which tells:
+/// one chunk in 65 536 of the others has it too.
+fn fingerprint(word: u64) -> u64 {
+    word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> FINGERPRINT_AT
+}
+
+impl Raw {
+    /// The chunk at `addr` of `size` bytes, with `flags`, whose block
+    /// starts with the words `link` and `second`.
+    fn new(addr: u64, size: u64, flags: u64, link: u64, second: u64) -> Raw {
+        Raw { addr, bits: size | flags | fingerprint(second) << FINGERPRINT_AT, link }
+    }
+
+    fn size(&self) -> u64 {
+        self.bits & RAW_SIZE
+    }
+
+    /// Whether the chunk is in use as far as the arena knows.
+    fn in_use(&self) -> bool {
+        self.bits & IN_USE != 0
+    }
+
+    fn set_in_use(&mut self, in_use: bool) {
+        self.bits = self.bits & !IN_USE | in_use as u64;
+    }
+
+    fn top(&self) -> bool {
+        self.bits & TOP != 0
+    }
+
+    fn fast(&self) -> bool {
+        self.bits & FAST != 0
+    }
+
+    /// The fingerprint of its block's second word.
+    fn fingerprint(&self) -> u64 {
+        self.bits >> FINGERPRINT_AT
+    }
 }
 
 /// The end of the chunk at `p` whose size field is `field`, if its size is
 /// one glibc could have made (at least [`MINSIZE`], a multiple of 16) and it
 /// ends by `end`. The sum is checked: the program's records can hold any
 /// value, and a size that wrapped around the address space would move the
-/// walk back. So each step moves forward by [`MINSIZE`] at least.
+/// walk back. So each step moves forward by [`MINSIZE`] at least. A size of
+/// 2^48 or more is none either: [`Raw`] has no room for it.
 fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
     let size = field & !SIZE_BITS;
-    if size < MINSIZE || !size.is_multiple_of(16) {
+    if size < MINSIZE || !size.is_multiple_of(16) || size > RAW_SIZE {
         return None;
     }
     p.checked_add(size).filter(|&next| next <= end)
 }
 
-/// Walks the chunks of `[start, end)` from `start`. In the heap holding the
-/// arena's top chunk the walk must end exactly at `top`; an older heap of a
-/// thread arena ends in a fencepost (a 16-byte chunk and a header of size
-/// 0). Returns the chunks, or where the sequence broke. Each step moves
+/// Walks the chunks of `[start, end)` from `start`, adding them to `out`.
+/// In the heap holding the arena's top chunk the walk must end exactly at
+/// `top`; an older heap of a thread arena ends in a fencepost in its last
+/// 32 bytes (a 16-byte chunk and a header of size 0). Returns where the
+/// sequence broke, if it did, `out` then as it was. Each step moves
 /// forward (see [`chunk_end`]), so at most (end − start) / MINSIZE chunks
 /// are read, and the walk's budget is counted (see [`Window::step`]).
-fn walk_chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result<Vec<Raw>, String> {
-    let mut out: Vec<Raw> = Vec::new();
-    let mut p = start;
-    // Chunks of MINSIZE bytes, then the top chunk or a fencepost.
-    for _ in 0..=end.saturating_sub(start) / MINSIZE + 1 {
-        w.step(p)?;
-        let Some(field) = p.checked_add(8).and_then(|h| w.u64(h)) else {
-            return Err(format!("unreadable chunk header at {p:#x}"));
-        };
-        let size = field & !SIZE_BITS;
-        if let Some(last) = out.last_mut() {
-            last.in_use = field & PREV_INUSE != 0;
-        }
-        if Some(p) == top {
-            if p.checked_add(size) != Some(end) {
-                return Err(format!(
-                    "damaged at {p:#x}: the top chunk's size field {field:#x} does not end at {end:#x}"
-                ));
-            }
-            out.push(Raw { addr: p, size, in_use: false, top: true, words: [0; 2] });
-            return Ok(out);
-        }
-        if top.is_none() && (size == CHUNK_HDR || size == 0) {
-            // The fencepost at the end of an older heap: a 16-byte chunk
-            // and a header of size 0, or the latter alone when there was
-            // no room for more.
-            return Ok(out);
-        }
-        let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
-            return Err(format!("damaged at {p:#x}: the chunk's size field {field:#x} is impossible"));
-        };
-        // Read now, while the window holds them: chains of cached chunks
-        // jump across the heap, and following them through memory would
-        // read a window per link.
-        let words = [w.u64(p + CHUNK_HDR).unwrap_or(0), w.u64(p + CHUNK_HDR + 8).unwrap_or(0)];
-        out.push(Raw { addr: p, size, in_use: true, top: false, words });
-        p = next;
-        if p >= end {
-            return match top {
-                Some(t) => Err(format!("the chunks end at {p:#x} without reaching the top chunk at {t:#x}")),
-                None => Ok(out),
+fn walk_chunks(w: &mut Window, out: &mut Vec<Raw>, start: u64, end: u64, top: Option<u64>) -> Result<(), String> {
+    let first = out.len();
+    let mut walk = || {
+        let mut p = start;
+        // Chunks of MINSIZE bytes, then the top chunk or a fencepost.
+        for _ in 0..=end.saturating_sub(start) / MINSIZE + 1 {
+            w.step(p)?;
+            let Some(field) = p.checked_add(8).and_then(|h| w.u64(h)) else {
+                return Err(format!("unreadable chunk header at {p:#x}"));
             };
+            let size = field & !SIZE_BITS;
+            if out.len() > first {
+                out.last_mut().expect("a chunk of this walk").set_in_use(field & PREV_INUSE != 0);
+            }
+            if Some(p) == top {
+                if p.checked_add(size) != Some(end) || size > RAW_SIZE {
+                    return Err(format!(
+                        "damaged at {p:#x}: the top chunk's size field {field:#x} does not end at {end:#x}"
+                    ));
+                }
+                out.push(Raw::new(p, size, TOP, 0, 0));
+                return Ok(());
+            }
+            if top.is_none()
+                && (size == CHUNK_HDR && p.checked_add(2 * CHUNK_HDR) == Some(end)
+                    || size == 0 && p.checked_add(CHUNK_HDR) == Some(end))
+            {
+                // The fencepost glibc leaves at the end of an older heap when
+                // it moves on to a newer one: a 16-byte chunk and a header of
+                // size 0 in the heap's last 32 bytes, or the latter alone in
+                // its last 16 when there was no room for more. A header of
+                // size 0 or 16 anywhere else is damage (zeros written over a
+                // header, say): taken for the heap's end, it would leave what
+                // follows it unwalked and unnamed, and the chunk before it
+                // taken for free.
+                return Ok(());
+            }
+            let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
+                return Err(format!("damaged at {p:#x}: the chunk's size field {field:#x} is impossible"));
+            };
+            // Read now, while the window holds them: chains of cached chunks
+            // jump across the heap, and following them through memory would
+            // read a window per link.
+            let link = w.u64(p + CHUNK_HDR).unwrap_or(0);
+            let second = w.u64(p + CHUNK_HDR + 8).unwrap_or(0);
+            out.push(Raw::new(p, size, IN_USE, link, second));
+            p = next;
+            if p >= end {
+                return match top {
+                    Some(t) => Err(format!("the chunks end at {p:#x} without reaching the top chunk at {t:#x}")),
+                    None => Ok(()),
+                };
+            }
         }
+        Err(format!("damaged at {p:#x}: more chunks than fit between {start:#x} and {end:#x}"))
+    };
+    let walked = walk();
+    if walked.is_err() {
+        out.truncate(first);
     }
-    Err(format!("damaged at {p:#x}: more chunks than fit between {start:#x} and {end:#x}"))
+    walked
 }
 
 /// Walks a segment of a main arena whose memory is not contiguous, from
@@ -692,7 +975,7 @@ fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Result<(Vec<R
         };
         let size = field & !SIZE_BITS;
         match out.last_mut() {
-            Some(last) => last.in_use = field & PREV_INUSE != 0,
+            Some(last) => last.set_in_use(field & PREV_INUSE != 0),
             None if field & PREV_INUSE == 0 => return Err(format!("no segment starts at {p:#x}")),
             None => {}
         }
@@ -705,7 +988,7 @@ fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Result<(Vec<R
                     "damaged at {p:#x}: the top chunk's size field {field:#x} does not fit before {end:#x}"
                 ));
             };
-            out.push(Raw { addr: p, size, in_use: false, top: true, words: [0; 2] });
+            out.push(Raw::new(p, size, TOP, 0, 0));
             return Ok((out, next));
         }
         if size == CHUNK_HDR && !out.is_empty() && p.checked_add(2 * CHUNK_HDR).is_some_and(|e| e <= end) {
@@ -717,8 +1000,9 @@ fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Result<(Vec<R
         let Some(next) = chunk_end(p, field, end) else {
             return Err(format!("damaged at {p:#x}: the chunk's size field {field:#x} is impossible"));
         };
-        let words = [w.u64(p + CHUNK_HDR).unwrap_or(0), w.u64(p + CHUNK_HDR + 8).unwrap_or(0)];
-        out.push(Raw { addr: p, size, in_use: true, top: false, words });
+        let link = w.u64(p + CHUNK_HDR).unwrap_or(0);
+        let second = w.u64(p + CHUNK_HDR + 8).unwrap_or(0);
+        out.push(Raw::new(p, size, IN_USE, link, second));
         p = next;
         if p >= end {
             return Err(format!("the chunks from {start:#x} run past {end:#x}"));
@@ -768,27 +1052,81 @@ fn struct_sized(size: u64, l: &Layout) -> bool {
 /// key was found in their chunks.
 type Heads = (Vec<(usize, u64)>, HashMap<u64, u32>);
 
-/// A thread's cache structure, if the chunk whose block is at `block`
-/// holds one: every non-empty list starts at a chunk of its bin's size,
-/// which looks in use. Returns the list heads with their bins, and the key
-/// found in them.
-fn tcache_heads(w: &mut Window, block: u64, chunks: &HashMap<u64, Raw>, l: &Layout) -> Option<Heads> {
-    let b = w.bytes(block, l.tcache_struct_bytes)?;
+/// Key words read at most in a walk, from the chunks its caches list first
+/// (see [`read_cache`]): one key marks every cached chunk (glibc 2.34 on),
+/// or each cache's own, its structure's address (2.29 to 2.33), which a few
+/// tell.
+const KEY_READS: u32 = 256;
+
+/// How many words of threads' storage that point outside the memory a
+/// walk read it follows at most, reading the size field there, to tell
+/// whether they can name a cache structure (see [`walk_arenas`]).
+const TLS_POINTER_READS: u32 = 1024;
+
+/// The cache structure whose block is at `block`, as a thread's storage
+/// names it, wherever it lies, in a heap the walk read or not: a chunk of
+/// a structure's size, in use where the walk read it (`chunks`, in the
+/// memory read, `walked`); each of its list heads that lies in the memory
+/// read starts a chunk of its bin's size that looks in use. A head
+/// elsewhere is kept as it is: its chunks are not in the walk, but its key
+/// word is read all the same. Returns the list heads with their bins, and
+/// how often each key was found, read at [`KEY_READS`] heads at most across
+/// the walk (`key_reads`); `None` when no chunk of a structure's size is
+/// there, outside the memory read (the C library's own empty structure,
+/// which a thread names while caches are turned off); and why, when a
+/// structure there cannot be taken. Each head counts as a unit of the
+/// walk's work.
+fn read_cache(
+    w: &mut Window,
+    block: u64,
+    chunks: &Chunks,
+    walked: &dyn Fn(u64) -> bool,
+    l: &Layout,
+    key_reads: &mut u32,
+) -> Result<Option<Heads>, String> {
+    let in_walk = walked(block);
+    match chunks.get(block.wrapping_sub(CHUNK_HDR)) {
+        Some(c) if c.in_use() && struct_sized(c.size(), l) => {}
+        _ if in_walk => return Err(format!("no cache structure is at {block:#x}")),
+        _ => {}
+    }
+    if !block.is_multiple_of(16) {
+        return Err(format!("{block:#x} is no block's address"));
+    }
+    let b = read_bytes(w.mem, block - 8, 8 + l.tcache_struct_bytes)
+        .ok_or_else(|| format!("its cache structure at {block:#x} could not be read"))?;
+    if !in_walk && !struct_sized(word(&b, 0) & !SIZE_BITS, l) {
+        return Ok(None);
+    }
     let mut heads = Vec::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
     for i in 0..l.tcache_bins {
-        let e = word(&b, l.tcache_entries + 8 * i);
+        let e = word(&b, 8 + l.tcache_entries + 8 * i);
         if e == 0 {
             continue;
         }
-        let c = chunks.get(&e.wrapping_sub(CHUNK_HDR))?;
-        if !c.in_use || tcache_bin(c.size, l.tcache_bins) != Some(i) {
-            return None;
+        if w.budget.late() {
+            return Err("the time ran out while its cache structure was read".into());
         }
-        *keys.entry(c.words[1]).or_default() += 1;
+        match chunks.get(e.wrapping_sub(CHUNK_HDR)) {
+            Some(c) if c.in_use() && tcache_bin(c.size(), l.tcache_bins) == Some(i) => {}
+            _ if walked(e) => {
+                return Err(format!(
+                    "its cache structure at {block:#x} lists {e:#x}, which is no block of its list's size in use"
+                ));
+            }
+            _ => {}
+        }
+        if *key_reads < KEY_READS {
+            *key_reads += 1;
+            // The chunk keeps only a fingerprint of its block's second word.
+            if let Some(key) = w.word(e.wrapping_add(8)) {
+                *keys.entry(key).or_default() += 1;
+            }
+        }
         heads.push((i, e));
     }
-    Some((heads, keys))
+    Ok(Some((heads, keys)))
 }
 
 /// Whether the static thread-local blocks lie below the thread pointer, as
@@ -820,40 +1158,102 @@ fn tls_window(mem: &dyn MemoryReader, maps: &[Vma], tp: u64) -> Option<Vec<u8>> 
     }
 }
 
-/// The distance from the thread pointer (below it or above it, see
-/// [`TLS_BELOW`]) at which most threads hold one of `targets`, and what
-/// each thread holds there. Thread-local variables of the C library are at
-/// the same distance in every thread.
-fn tls_offset(
-    mem: &dyn MemoryReader,
+/// Threads whose thread-local storage is read whole, [`TLS_WINDOW`] bytes
+/// of it, to find where the C library's variables lie (see
+/// [`tls_offsets`]): they lie at the same distance from the thread pointer
+/// in every thread, so a few threads tell it, and then one word is read
+/// from each thread. Reading every thread's whole storage kept a program of 4
+/// 000 threads stopped 0.36 s, and the walker held 64 MiB.
+const TLS_SAMPLE: usize = 16;
+
+/// Threads read whole at most while a variable has not been found in any:
+/// threads that never allocated hold nothing there.
+const TLS_SAMPLE_MAX: usize = 256;
+
+/// The distances from the thread pointer (below it or above it, see
+/// [`TLS_BELOW`]) at which the most of a few threads hold a word that
+/// `targets[k]` takes, for each `k`; among equals, the nearest to the
+/// thread pointer, where the C library's variables are. The threads are
+/// read in order, the main thread first: [`TLS_SAMPLE`] of them, and more,
+/// up to [`TLS_SAMPLE_MAX`], while a target has no vote, until the walk's
+/// deadline. Also says how many threads' storage it looked at (the first
+/// so many), and how many of those it could not read.
+fn tls_offsets<const K: usize>(
+    w: &mut Window,
     maps: &[Vma],
     threads: &[StoppedThread],
-    targets: &HashSet<u64>,
-) -> Option<(u64, HashMap<u32, u64>)> {
-    // The word `offset` bytes from the thread pointer, in a thread's window.
-    let at = |b: &[u8], offset: u64| -> Option<usize> {
-        match TLS_BELOW {
-            true => (b.len() as u64 >= offset).then(|| b.len() - offset as usize),
-            false => (b.len() as u64 >= offset + 8).then_some(offset as usize),
+    targets: [&dyn Fn(u64) -> bool; K],
+) -> ([Option<u64>; K], usize, usize) {
+    let mut votes: [BTreeMap<u64, u32>; K] = std::array::from_fn(|_| BTreeMap::new());
+    let (mut looked, mut unreadable) = (0, 0);
+    for (n, t) in threads.iter().enumerate() {
+        if n >= TLS_SAMPLE_MAX || n >= TLS_SAMPLE && votes.iter().all(|v| !v.is_empty()) || w.budget.late_now() {
+            break;
         }
-    };
-    let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut tls: HashMap<u32, Vec<u8>> = HashMap::new();
-    for t in threads {
-        let Some(b) = tls_window(mem, maps, t.tp) else { continue };
-        for i in (0..b.len()).step_by(8) {
-            if targets.contains(&word(&b, i)) {
-                let offset = if TLS_BELOW { b.len() - i } else { i };
-                *votes.entry(offset as u64).or_default() += 1;
+        looked += 1;
+        let Some(b) = tls_window(w.mem, maps, t.tp) else {
+            unreadable += 1;
+            continue;
+        };
+        for i in (0..b.len() / 8 * 8).step_by(8) {
+            let v = word(&b, i);
+            if v == 0 {
+                continue;
+            }
+            let offset = if TLS_BELOW { b.len() - i } else { i } as u64;
+            for (k, target) in targets.iter().enumerate() {
+                if target(v) {
+                    *votes[k].entry(offset).or_default() += 1;
+                }
             }
         }
-        tls.insert(t.tid, b);
     }
-    // The most threads; among equals, the nearest to the thread pointer,
-    // where the C library's variables are.
-    let (&offset, _) = votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))?;
-    let held = tls.iter().filter_map(|(&tid, b)| Some((tid, word(b, at(b, offset)?)))).collect();
-    Some((offset, held))
+    let offsets = votes.map(|v| v.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(&offset, _)| offset));
+    (offsets, looked, unreadable)
+}
+
+/// The words each thread holds at `offsets` from its thread pointer (see
+/// [`tls_offsets`]): one read for each thread when they lie close together,
+/// until the walk's deadline. The threads read, in order.
+fn tls_words<const K: usize>(
+    w: &mut Window,
+    threads: &[StoppedThread],
+    offsets: [Option<u64>; K],
+) -> Vec<(u32, [Option<u64>; K])> {
+    let (lo, hi) = offsets.iter().flatten().fold((u64::MAX, 0), |(l, h), &o| (l.min(o), h.max(o)));
+    if lo > hi {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(threads.len());
+    for t in threads {
+        if w.budget.late_now() {
+            break;
+        }
+        // Where the word `o` bytes from the thread pointer is.
+        let at = |o: u64| if TLS_BELOW { t.tp.checked_sub(o) } else { t.tp.checked_add(o) };
+        let mut words = [None; K];
+        let span = match TLS_BELOW {
+            true => at(hi).zip(at(lo)),
+            false => at(lo).zip(at(hi)),
+        };
+        match span
+            .filter(|(start, end)| end - start < PAGE)
+            .and_then(|(s, e)| Some((s, read_bytes(w.mem, s, (e + 8 - s) as usize)?)))
+        {
+            Some((start, b)) => {
+                for (k, o) in offsets.iter().enumerate() {
+                    words[k] = o.and_then(at).map(|a| word(&b, (a - start) as usize));
+                }
+            }
+            None => {
+                for (k, o) in offsets.iter().enumerate() {
+                    words[k] = o.and_then(at).and_then(|a| read_bytes(w.mem, a, 8)).map(|b| word(&b, 0));
+                }
+            }
+        }
+        out.push((t.tid, words));
+    }
+    out
 }
 
 /// The brk heap: its `[heap]` mappings, which the kernel can show as
@@ -886,6 +1286,68 @@ fn anonymous_areas(maps: &[Vma]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// How far past a 64 MiB boundary the search for the heaps of thread
+/// arenas asks the kernel about at most in one question (see
+/// [`heap_records`]): the kernel looks at the entry of every page there
+/// that has a page table, 262 144 of them at most.
+const SEARCH_SLICE: u64 = 16 * HEAP_MAX;
+
+/// The records that may start the heaps of thread arenas: at each 64 MiB
+/// boundary of the program's writable anonymous memory that the program
+/// wrote, the boundary and the first five words there (see
+/// [`heap_records`]).
+struct HeapRecords {
+    records: Vec<(u64, [u64; 5])>,
+    /// Where the search stopped when its time ran out, before it was done.
+    cut: Option<u64>,
+}
+
+/// Looks for the records that may start the heaps of thread arenas (see
+/// [`HeapRecords`]), until `until`. A heap's mapping may have been merged
+/// with an anonymous mapping just below it (a block mapped on its own, a
+/// part of a main arena that is not contiguous), so every boundary inside a
+/// mapping is looked at; but only one the program wrote, as glibc writes a
+/// heap's record when it makes the heap. Reading the others made the
+/// kernel map them, with their page tables: 272 MiB charged to a program
+/// that reserved 4 TiB and touched none of it. The kernel is asked about the
+/// page at each boundary, from which it goes on to the first page the program
+/// touched, past boundaries untouched, in one question: asked about a whole
+/// mapping, it looked at every page mapped there and listed each run of them,
+/// 0.55 s and 198 MB for a reservation of 64 GiB the program had read every
+/// other page of. Each question goes [`SEARCH_SLICE`] at most past its
+/// boundary, and the clock is read before each.
+fn heap_records(mem: &dyn MemoryReader, maps: &[Vma], until: Instant) -> HeapRecords {
+    let mut records = Vec::new();
+    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
+        let mut at = v.start.next_multiple_of(HEAP_MAX);
+        while at < v.end {
+            if Instant::now() >= until {
+                return HeapRecords { records, cut: Some(at) };
+            }
+            let to = v.end.min(at.saturating_add(SEARCH_SLICE));
+            let written = match mem.first_touched(at, to) {
+                // Nothing touched up to `to`, nor its boundaries.
+                Some(None) => {
+                    at = to.next_multiple_of(HEAP_MAX);
+                    continue;
+                }
+                // Nothing touched up to `p`, nor its boundaries.
+                Some(Some((p, _))) if p > at => {
+                    at = p.next_multiple_of(HEAP_MAX);
+                    continue;
+                }
+                Some(Some((_, written))) => written,
+                None => mem.written(at, at + PAGE).is_none_or(|r| !r.is_empty()),
+            };
+            if written && let Some(h) = read_bytes(mem, at, 40) {
+                records.push((at, std::array::from_fn(|i| word(&h, 8 * i))));
+            }
+            at += HEAP_MAX;
+        }
+    }
+    HeapRecords { records, cut: None }
+}
+
 /// A program's arenas, found before their chunks are walked.
 struct Arenas {
     /// The heaps of thread arenas: start -> (arena, previous heap, size).
@@ -899,34 +1361,28 @@ struct Arenas {
 /// Finds a program's arenas with layout `l`: thread arenas by their heaps,
 /// the ring of arena states from one of them or, without, from the main
 /// arena found by its shape in `data` (the writable data of the file that
-/// holds glibc's malloc), and malloc's parameters in `data`. `force` takes
-/// arenas whose lock is held as they are; otherwise such an arena makes
-/// this return `Busy`.
+/// holds glibc's malloc), and malloc's parameters in `data`. An arena whose
+/// lock is held makes this return `Busy` when `may_wait` says so; otherwise
+/// it is taken as it is (and not walked).
 fn find_arenas(
     mem: &dyn MemoryReader,
     w: &mut Window,
     maps: &[Vma],
     data: &[(u64, u64)],
+    found: &HeapRecords,
     l: &Layout,
-    force: bool,
+    may_wait: &dyn Fn() -> bool,
 ) -> Result<Result<Arenas, Busy>> {
-    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info.
-    // A heap's mapping may have been merged with an anonymous mapping just
-    // below it (a block mapped on its own, a part of a main arena that is
-    // not contiguous), so every boundary inside a mapping is looked at.
+    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info
+    // (see `heap_records`).
     let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
-    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
-        for at in (v.start.next_multiple_of(HEAP_MAX)..v.end).step_by(HEAP_MAX as usize) {
-            let Some(h) = read_bytes(mem, at, 40) else { continue };
-            let (ar_ptr, prev, size, mprotect_size, pagesize) =
-                (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));
-            let sane = size <= HEAP_MAX
-                && size <= mprotect_size
-                && (!l.heap_pagesize || pagesize.is_power_of_two())
-                && prev % HEAP_MAX == 0;
-            if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
-                heaps.insert(at, (ar_ptr, prev, size));
-            }
+    for &(at, [ar_ptr, prev, size, mprotect_size, pagesize]) in &found.records {
+        let sane = size <= HEAP_MAX
+            && size <= mprotect_size
+            && (!l.heap_pagesize || pagesize.is_power_of_two())
+            && prev % HEAP_MAX == 0;
+        if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
+            heaps.insert(at, (ar_ptr, prev, size));
         }
     }
     // Where chunks can be: the thread arenas' heaps and the brk heap.
@@ -938,8 +1394,14 @@ fn find_arenas(
     let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - l.heap_info)));
     let first = match first {
         Some(a) => a,
-        None => find_main_arena(mem, data, &heap_ranges, &anon, l)
-            .context("no glibc arena found in the program's memory")?,
+        None => match find_main_arena(mem, data, &heap_ranges, &anon, l, w.budget.steps_until) {
+            Scan::Found(a) => a,
+            Scan::Whole => bail!("no glibc arena found in the program's memory"),
+            Scan::Late => bail!(
+                "no glibc arena found in the program's memory: {} ran out while glibc's data was searched for it",
+                w.budget.time()
+            ),
+        },
     };
     let mut states: Vec<State> = Vec::new();
     let mut at = first;
@@ -948,7 +1410,7 @@ fn find_arenas(
         // A thread stopped while holding the arena's lock may have left it
         // half changed; only an unlocked arena must look right. Its `next`
         // is changed under another lock, only when arenas are created.
-        if s.mutex != 0 && !force {
+        if s.mutex != 0 && may_wait() {
             return Ok(Err(Busy::Arena(s.addr)));
         }
         if s.mutex == 0
@@ -963,7 +1425,7 @@ fn find_arenas(
         }
     }
     let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
-    let par = main.and_then(|m| find_par(mem, w, data, l, m));
+    let par = main.and_then(|m| find_par(w, data, l, m));
     Ok(Ok(Arenas { heaps, states, par }))
 }
 
@@ -993,29 +1455,82 @@ fn writable_data(maps: &[Vma], name: &str) -> Vec<(u64, u64)> {
     out
 }
 
+/// How a search through glibc's data ended (see [`scan_data`]).
+enum Scan<T> {
+    Found(T),
+    /// The data was searched whole.
+    Whole,
+    /// The walk's time for its steps ran out first.
+    Late,
+}
+
+/// Goes through the bytes of `ranges` the program can have written (see
+/// [`MemoryReader::written`]: pages never touched hold zeros, in which no
+/// record of glibc's is) a piece of [`WINDOW`] bytes at a time, each
+/// followed by the `overlap` bytes after it, so that a record of up to
+/// `overlap` bytes that starts in the piece is whole in it. `f` gets each
+/// piece and its address, and looks at the records starting in its first
+/// [`WINDOW`] bytes; it returns what it found, which ends the search.
+/// Gives up once `until` has passed: a program's writable data can be gigabytes
+/// (a program linked statically has its whole .bss there), and was read whole
+/// into mviewer's memory, for as long as that took, while the program waited.
+fn scan_data<T>(
+    mem: &dyn MemoryReader,
+    ranges: &[(u64, u64)],
+    overlap: usize,
+    until: Instant,
+    f: &mut dyn FnMut(u64, &[u8]) -> Option<T>,
+) -> Scan<T> {
+    let mut buf = vec![0u8; WINDOW as usize + overlap];
+    for &(start, end) in ranges {
+        let parts = mem.written(start & !(PAGE - 1), end.next_multiple_of(PAGE)).unwrap_or_else(|| vec![(start, end)]);
+        for (s, e) in parts.into_iter().map(|(s, e)| (s.max(start), e.min(end))).filter(|(s, e)| s < e) {
+            let mut at = s;
+            while at < e {
+                if Instant::now() >= until {
+                    return Scan::Late;
+                }
+                let want = buf.len().min((e - at) as usize);
+                let n = mem.read(at, &mut buf[..want]).unwrap_or(0);
+                if n == 0 {
+                    // An unreadable page: the next one may be readable.
+                    at = (at & !(PAGE - 1)) + PAGE;
+                    continue;
+                }
+                if let Some(found) = f(at, &buf[..n]) {
+                    return Scan::Found(found);
+                }
+                at += n.min(WINDOW as usize) as u64;
+            }
+        }
+    }
+    Scan::Whole
+}
+
 /// The main arena's state, found by its shape in glibc's data: its `next`
 /// points to itself (there is no other arena), and its bins and top chunk
-/// point into the brk heap or to themselves (see `State::check`).
+/// point into the brk heap or to themselves (see `State::check`). The
+/// search ends at `until` (see [`scan_data`]).
 fn find_main_arena(
     mem: &dyn MemoryReader,
     data: &[(u64, u64)],
     heaps: &[(u64, u64)],
     anon: &[(u64, u64)],
     l: &Layout,
-) -> Option<u64> {
-    for &(start, end) in data {
-        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
-        for at in (0..b.len().saturating_sub(l.state_size as usize)).step_by(8) {
+    until: Instant,
+) -> Scan<u64> {
+    let next = l.state_next + 8;
+    scan_data(mem, data, next, until, &mut |start, b| {
+        for at in (0..b.len().min(WINDOW as usize)).step_by(8).take_while(|at| at + next <= b.len()) {
             let addr = start + at as u64;
-            if word(&b, at + l.state_next) != addr {
-                continue;
-            }
-            if State::read(mem, addr, l).is_some_and(|s| s.check(heaps, anon).is_ok()) {
+            if word(b, at + l.state_next) == addr
+                && State::read(mem, addr, l).is_some_and(|s| s.check(heaps, anon).is_ok())
+            {
                 return Some(addr);
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// `mp_` read with layout `l` from `b`, if its fields agree with each
@@ -1065,18 +1580,14 @@ fn parse_par(b: &[u8], l: &Layout, addr: u64) -> Option<MallocParams> {
 /// variable is not exported: fields that agree with each other (see
 /// [`parse_par`]) and a `sbrk_base` where the main arena's memory starts,
 /// a plausible first chunk, or nothing while the main arena has no memory.
-/// Of several candidates, the nearest to the main arena's state.
-fn find_par(
-    mem: &dyn MemoryReader,
-    w: &mut Window,
-    data: &[(u64, u64)],
-    l: &Layout,
-    main: &State,
-) -> Option<MallocParams> {
+/// Of several candidates, the nearest to the main arena's state. The search
+/// ends when the walk's time for its steps does (see [`scan_data`]), with
+/// the best candidate found by then.
+fn find_par(w: &mut Window, data: &[(u64, u64)], l: &Layout, main: &State) -> Option<MallocParams> {
     let mut best: Option<MallocParams> = None;
-    for &(start, end) in data {
-        let Some(b) = read_bytes(mem, start, (end - start) as usize) else { continue };
-        for at in (0..=b.len().saturating_sub(l.par_size)).step_by(8) {
+    let (mem, until) = (w.mem, w.budget.steps_until);
+    scan_data::<()>(mem, data, l.par_size, until, &mut |start, b| {
+        for at in (0..b.len().min(WINDOW as usize)).step_by(8).take_while(|at| at + l.par_size <= b.len()) {
             let Some(p) = parse_par(&b[at..at + l.par_size], l, start + at as u64) else { continue };
             let base = match p.sbrk_base {
                 0 => main.unused(),
@@ -1086,7 +1597,8 @@ fn find_par(
                 best = Some(p);
             }
         }
-    }
+        None
+    });
     best
 }
 
@@ -1120,7 +1632,10 @@ const FIT_ALL: u32 = 3;
 ///
 /// The walk stops at `deadline`, or after two passes over the memory
 /// chunks can be in and [`SEARCH_STEPS`] more: what it had not reached is then
-/// left out and named in `skipped`.
+/// left out and named in `skipped`. Its steps along chunks end by
+/// [`STEPS_SHARE`] of the time to the deadline, and classifying the chunks they
+/// found by the deadline: a heap not classified by then is left out and named
+/// too.
 pub fn walk(
     mem: &dyn MemoryReader,
     maps: &[Vma],
@@ -1129,13 +1644,58 @@ pub fn walk(
     force: bool,
     deadline: Instant,
 ) -> Result<Result<HeapWalk, Busy>> {
-    let data = writable_data(maps, &glibc.file);
+    Ok(walk_unfinished(mem, maps, threads, glibc, &|| !force, deadline, None)?.map(Unfinished::finish))
+}
+
+/// [`walk`], all of it that reads the program's memory: the walk is made
+/// into its result after, once the program's threads go on (see
+/// [`Unfinished`]). `limit` is how long the walk may keep the program
+/// stopped, which its messages say.
+fn walk_unfinished(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    glibc: &Glibc,
+    may_wait: &dyn Fn() -> bool,
+    deadline: Instant,
+    limit: Option<Duration>,
+) -> Result<Result<Unfinished, Busy>> {
     let room = anonymous_areas(maps).iter().fold(0u64, |n, &(s, e)| n.saturating_add((e - s) / MINSIZE));
-    let mut w = Window::new(mem, Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS)));
+    let budget = Budget { limit, ..Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS)) };
+    walk_within(mem, maps, threads, glibc, may_wait, budget)
+}
+
+/// [`walk_unfinished`] within `budget`.
+fn walk_within(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    glibc: &Glibc,
+    may_wait: &dyn Fn() -> bool,
+    budget: Budget,
+) -> Result<Result<Unfinished, Busy>> {
+    let data = writable_data(maps, &glibc.file);
+    let mut w = Window::new(mem, budget);
     let mut chosen: Option<(u32, Layout, Arenas)> = None;
     let mut first_error = None;
+    // Once for every layout tried: the records are read whole.
+    let found = heap_records(mem, maps, w.budget.steps_until);
+    if let Some(cut) = found.cut {
+        // A thread arena whose heaps were not found would be left out
+        // without a word, and the others' records checked against heaps
+        // missing: nothing is walked, which the walk says.
+        let mut walk = HeapWalk::default();
+        walk.skipped.push(format!(
+            "the heap: {DOES_NOT_FIT} {}: the time ran out while the heaps of thread arenas were looked for, at \
+             {cut:#x}",
+            w.budget.time()
+        ));
+        if let Some(&l) = glibc.layouts.first() {
+            return Ok(Ok(Unfinished::nothing(walk, l)));
+        }
+    }
     for l in &glibc.layouts {
-        match find_arenas(mem, &mut w, maps, &data, l, force) {
+        match find_arenas(mem, &mut w, maps, &data, &found, l, may_wait) {
             Ok(Err(busy)) => return Ok(Err(busy)),
             Ok(Ok(arenas)) => {
                 let fit = if glibc.is_static() { fit(&mut w, l, &arenas) } else { FIT_ALL };
@@ -1154,13 +1714,178 @@ pub fn walk(
     let Some((_, l, arenas)) = chosen else {
         return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
     };
-    let mut walk = walk_arenas(mem, &mut w, maps, &data, threads, l, arenas, glibc.is_static());
-    walk.glibc = match &glibc.version {
+    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc.is_static());
+    unfinished.walk.glibc = match &glibc.version {
         Some(v) => v.clone(),
         None if glibc.is_static() => format!("linked statically, {}", l.versions),
         None => l.versions.to_string(),
     };
-    Ok(Ok(walk))
+    Ok(Ok(unfinished))
+}
+
+/// A heap of an arena to walk: the walk finds them all in the arenas'
+/// records first, and walks them in address order after (see
+/// [`walk_arenas`]).
+struct Planned {
+    /// Whose arena it is (an index into the walk's arenas), and its place
+    /// among the heaps found, which its arena's list of heaps keeps.
+    arena: usize,
+    order: usize,
+    /// Where its first chunk is, or, for the brk heap of a static program
+    /// whose `mp_` was not found, where to look for it: the first place in
+    /// `[from, search_end)`, 16 bytes apart, from which the chunks reach
+    /// the top chunk.
+    start: Option<u64>,
+    from: u64,
+    search_end: u64,
+    /// Where its chunks end, and the arena's top chunk when it holds it
+    /// (the walk must end there).
+    end: u64,
+    top: Option<u64>,
+    /// The main arena's brk heap, or the heap of a thread arena at `heap`
+    /// whose chunks end at `end`.
+    main: bool,
+    heap: u64,
+}
+
+/// A walk read while the program's threads stood still, not yet made into
+/// its result: that reads nothing of the program, and is done once the
+/// threads go on. The chunks read then become the result's in the memory they
+/// take (see [`Raw`]), so that a walk takes about 24 bytes a chunk, not the 80
+/// it took when they were copied.
+struct Unfinished {
+    walk: HeapWalk,
+    /// The chunks of the arenas' heaps, as read, a heap's after the
+    /// other's: in address order but for the parts of a main arena that is
+    /// not contiguous, and those of heaps that overlap. The first `keep`
+    /// are those of the heaps classified in time; `keyed` says which of
+    /// them hold the tcache key.
+    raws: Vec<Raw>,
+    keep: usize,
+    keyed: ChunkSet,
+    /// Chunks whose state the walk could not tell (see `walk_arenas`): left
+    /// out of its result, with their memory, which stays unknown.
+    unknown: ChunkSet,
+    /// The blocks mapped on their own, in address order.
+    mapped: Vec<Chunk>,
+    l: Layout,
+    /// The blocks holding a thread's cache structure, and the thread owning
+    /// each when known.
+    structs: HashSet<u64>,
+    owner: HashMap<u64, u32>,
+    /// The thread whose cache holds each cached chunk, when known.
+    cached_by: HashMap<u64, u32>,
+}
+
+impl Unfinished {
+    /// A walk that walked nothing, which `walk` says why.
+    fn nothing(walk: HeapWalk, l: Layout) -> Unfinished {
+        Unfinished {
+            walk,
+            raws: Vec::new(),
+            keep: 0,
+            keyed: ChunkSet::new(0),
+            unknown: ChunkSet::new(0),
+            mapped: Vec::new(),
+            l,
+            structs: HashSet::new(),
+            owner: HashMap::new(),
+            cached_by: HashMap::new(),
+        }
+    }
+
+    /// The walk's result: every chunk kept, with its state, in address
+    /// order.
+    fn finish(self) -> HeapWalk {
+        let Unfinished { mut walk, mut raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by } = self;
+        raws.truncate(keep);
+        // The memory of the chunks left unknown, runs of them joined.
+        let mut holes: Vec<(u64, u64)> = Vec::new();
+        // In place: a chunk read takes as much memory as the chunk it becomes.
+        let mut chunks: Vec<Chunk> = raws
+            .into_iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                if !unknown.contains(*i) {
+                    return true;
+                }
+                match holes.last_mut() {
+                    Some(last) if last.1 == r.addr => last.1 += r.size(),
+                    _ => holes.push((r.addr, r.addr + r.size())),
+                }
+                false
+            })
+            .map(|(i, r)| {
+                let block = r.addr + CHUNK_HDR;
+                let state = if r.top() {
+                    ChunkState::Top
+                } else if !r.in_use() || r.fast() {
+                    ChunkState::Binned
+                } else if struct_sized(r.size(), &l) && (owner.contains_key(&block) || structs.contains(&block)) {
+                    ChunkState::TcacheStruct { tid: owner.get(&block).copied().unwrap_or(0) }
+                } else if keyed.contains(i) {
+                    ChunkState::Tcache { tid: cached_by.get(&r.addr).copied().unwrap_or(0) }
+                } else {
+                    ChunkState::InUse
+                };
+                Chunk { addr: r.addr, size: r.size(), state }
+            })
+            .collect();
+        merge(&mut chunks, mapped);
+        // Heaps that overlap, which only damaged records make, a block that
+        // looked mapped on its own inside a part of a scattered main arena
+        // found later, or such parts, which lie anywhere.
+        if !chunks.is_sorted_by_key(|c| c.addr) {
+            chunks.sort_unstable_by_key(|c| c.addr);
+        }
+        // The room asked for at the start, beyond the chunks found, is given
+        // back (in place: no chunk is copied).
+        chunks.shrink_to_fit();
+        walk.chunks = chunks;
+        // The memory of chunks left unknown is not the walk's to account
+        // for: it stays as it was.
+        if !holes.is_empty() {
+            holes.sort_unstable();
+            walk.regions = without(&walk.regions, &holes);
+        }
+        walk
+    }
+}
+
+/// `regions` less `holes` (in address order, apart), each region's parts
+/// where it was.
+fn without(regions: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(regions.len());
+    for &(start, end) in regions {
+        let mut at = start;
+        for &(s, e) in holes[holes.partition_point(|h| h.1 <= start)..].iter().take_while(|h| h.0 < end) {
+            if s > at {
+                out.push((at, s));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end));
+        }
+    }
+    out
+}
+
+/// Adds `mapped` to `chunks`, both in address order, in place: from the
+/// end, each of `mapped`, of which there are few, goes after the chunks
+/// above it, which move up to make room.
+fn merge(chunks: &mut Vec<Chunk>, mapped: Vec<Chunk>) {
+    let mut i = chunks.len();
+    chunks.extend_from_slice(&mapped);
+    let mut k = chunks.len();
+    for m in mapped.into_iter().rev() {
+        while i > 0 && chunks[i - 1].addr > m.addr {
+            (i, k) = (i - 1, k - 1);
+            chunks[k] = chunks[i];
+        }
+        k -= 1;
+        chunks[k] = m;
+    }
 }
 
 /// A main arena whose memory is not contiguous, whose segments are looked
@@ -1175,11 +1900,192 @@ struct Scattered {
     binned: Vec<u64>,
 }
 
-/// Walks the chunks of every arena found and classifies them; then the
-/// blocks mapped on their own.
+/// Chunks walked in one go: a heap of a thread arena, the main arena's brk
+/// heap, or a segment of a main arena that is not contiguous.
+struct Seg {
+    /// Whose arena it is (an index into the walk's arenas).
+    arena: usize,
+    /// Its chunks in the walk's list of them.
+    chunks: std::ops::Range<usize>,
+    /// The memory the walk accounts for with it, and what its arena's
+    /// heaps list of it.
+    region: (u64, u64),
+    heap: (u64, u64),
+    /// How the walk's report names it.
+    name: String,
+}
+
+/// The chunks a walk read, by address. For a run of chunks close together, as a
+/// heap of small blocks is, a bit for every 16 bytes says whether a chunk
+/// starts there, and a count for every 64 bits how many start before them: an
+/// address leads to its chunk in two reads of a map 1/128 the size of the
+/// memory, built in one pass. A map of the chunks by address outgrew the
+/// processor's caches: it took 0.6 s to build for 4 million chunks. A run whose
+/// chunks lie farther apart, where the bits and their counts (12 bytes for 64
+/// bits) would take more than 4 bytes a chunk, is cut into spans instead, no
+/// more of them than chunks: an address leads to the chunks that start in its
+/// span, among which its own is found by halves, as they are in address order.
+/// Either takes 4 bytes a chunk at most, where a map took 20 to 40.
+struct Chunks<'a> {
+    raws: &'a [Raw],
+    /// The runs in address order: where the first chunk and the last start,
+    /// and how a chunk between is found.
+    runs: Vec<(u64, u64, Find)>,
+    /// The bits of the runs that have them, and the chunks of the run
+    /// before each word of them.
+    bits: Vec<u64>,
+    before: Vec<u32>,
+    /// For each span of the runs cut into spans, the first of the run's
+    /// chunks that starts in it or after it; after a run's last span, its
+    /// number of chunks.
+    spans: Vec<u32>,
+}
+
+/// How a chunk of a run is found by its address. The run's first chunk is
+/// at `first` in the walk's list.
+enum Find {
+    /// Through the bits from `word` on.
+    Bits { first: usize, word: usize },
+    /// Through the spans from `span` on, each `1 << shift` bytes long.
+    Spans { first: usize, span: usize, shift: u32 },
+}
+
+impl<'a> Chunks<'a> {
+    /// The index of the chunks of `segs` (in address order) in `raws`, or
+    /// `None` once `late` says the walk's deadline has passed.
+    fn new(raws: &'a [Raw], segs: &[&Seg], late: &mut dyn FnMut() -> bool) -> Option<Chunks<'a>> {
+        let mut out = Chunks {
+            raws,
+            runs: Vec::with_capacity(segs.len()),
+            bits: Vec::new(),
+            before: Vec::new(),
+            spans: Vec::new(),
+        };
+        for s in segs {
+            let chunks = &raws[s.chunks.clone()];
+            let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else { continue };
+            // Chunks are multiples of 16 bytes long (`chunk_end`). A word of
+            // bits and its count take 12 bytes.
+            let words = (last.addr - first.addr) / (16 * 64) + 1;
+            let find = if 3 * words <= chunks.len() as u64 {
+                let word = out.bits.len();
+                out.bits.resize(word + words as usize, 0);
+                for r in chunks {
+                    if late() {
+                        return None;
+                    }
+                    let bit = (r.addr - first.addr) / 16;
+                    out.bits[word + (bit / 64) as usize] |= 1 << (bit % 64);
+                }
+                let mut n = 0;
+                for w in &out.bits[word..] {
+                    out.before.push(n);
+                    n += w.count_ones();
+                }
+                Find::Bits { first: s.chunks.start, word }
+            } else {
+                // Spans of 1 KiB or more, a power of two, no more of them
+                // than chunks.
+                let range = last.addr - first.addr;
+                let mut shift = 10;
+                while (range >> shift) + 1 > chunks.len() as u64 {
+                    shift += 1;
+                }
+                let span = out.spans.len();
+                let mut k = 0;
+                for g in 0..=range >> shift {
+                    if late() {
+                        return None;
+                    }
+                    while k < chunks.len() && (chunks[k].addr - first.addr) >> shift < g {
+                        k += 1;
+                    }
+                    out.spans.push(k as u32);
+                }
+                out.spans.push(chunks.len() as u32);
+                Find::Spans { first: s.chunks.start, span, shift }
+            };
+            out.runs.push((first.addr, last.addr, find));
+        }
+        Some(out)
+    }
+
+    /// The chunk at `addr`, with its place in the walk's list.
+    fn at(&self, addr: u64) -> Option<(usize, &'a Raw)> {
+        let (start, last, find) = &self.runs[self.runs.partition_point(|r| r.0 <= addr).checked_sub(1)?];
+        if addr > *last {
+            return None;
+        }
+        let i = match find {
+            Find::Bits { first, word } => {
+                let off = addr - start;
+                if !off.is_multiple_of(16) {
+                    return None;
+                }
+                let w = word + (off / 16 / 64) as usize;
+                let bit = off / 16 % 64;
+                let bits = self.bits[w];
+                if bits >> bit & 1 == 0 {
+                    return None;
+                }
+                first + self.before[w] as usize + (bits & ((1 << bit) - 1)).count_ones() as usize
+            }
+            Find::Spans { first, span, shift } => {
+                let g = span + ((addr - start) >> shift) as usize;
+                let (lo, hi) = (first + self.spans[g] as usize, first + self.spans[g + 1] as usize);
+                lo + self.raws[lo..hi].binary_search_by_key(&addr, |r| r.addr).ok()?
+            }
+        };
+        Some((i, &self.raws[i]))
+    }
+
+    /// The chunk at `addr`.
+    fn get(&self, addr: u64) -> Option<&'a Raw> {
+        self.at(addr).map(|(_, r)| r)
+    }
+}
+
+/// A set of a walk's chunks, by their place in its list: a bit each.
+struct ChunkSet(Vec<u64>);
+
+impl ChunkSet {
+    fn new(n: usize) -> ChunkSet {
+        ChunkSet(vec![0; n.div_ceil(64)])
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & 1 << (i % 64) != 0
+    }
+
+    /// The chunks in the set, in order.
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &bits)| {
+            let mut left = bits;
+            std::iter::from_fn(move || {
+                (left != 0).then(|| {
+                    let i = left.trailing_zeros() as usize;
+                    left &= left - 1;
+                    w * 64 + i
+                })
+            })
+        })
+    }
+
+    /// Adds chunk `i`: whether it was not in the set yet.
+    fn insert(&mut self, i: usize) -> bool {
+        let (w, bit) = (i / 64, 1u64 << (i % 64));
+        let new = self.0[w] & bit == 0;
+        self.0[w] |= bit;
+        new
+    }
+}
+
+/// Walks the chunks of every arena found, then the blocks mapped on their
+/// own, and classifies the chunks read: all that reads the program's
+/// memory, while its threads stand still. Making the chunks read into the
+/// walk's result is left to [`Unfinished::finish`], once they go on.
 #[allow(clippy::too_many_arguments)]
 fn walk_arenas(
-    mem: &dyn MemoryReader,
     w: &mut Window,
     maps: &[Vma],
     data: &[(u64, u64)],
@@ -1187,15 +2093,15 @@ fn walk_arenas(
     mut l: Layout,
     arenas: Arenas,
     is_static: bool,
-) -> HeapWalk {
+) -> Unfinished {
     let mut out = HeapWalk::default();
     let Arenas { heaps, states, par } = arenas;
     let heap_vma = brk_heap(maps);
     let sbrk_base = par.map(|p| p.sbrk_base).filter(|&b| b != 0);
-    let mut raws: Vec<Raw> = Vec::new();
-    // Which chunks of `raws` each heap or segment holds, and whose arena it
-    // is (an index into the walk's arenas).
-    let mut segs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    // The heaps to walk, as the arenas' records give them: walked once all
+    // are found, in address order, so that the chunks read are in address
+    // order too (see `Unfinished`).
+    let mut plan: Vec<Planned> = Vec::new();
     let mut scattered: Option<Scattered> = None;
     for s in &states {
         let main = is_main(s.addr, &heaps, data);
@@ -1208,7 +2114,10 @@ fn walk_arenas(
             arena.top_size = s.top.checked_add(8).and_then(|h| w.u64(h)).map_or(0, |f| f & !SIZE_BITS);
         }
         if s.mutex != 0 {
-            out.skipped.push(format!("arena at {:#x}: a thread held its lock at every try; not walked", s.addr));
+            out.skipped.push(format!(
+                "arena at {:#x}: a thread held its lock at every try the walk had time for; not walked",
+                s.addr
+            ));
             out.arenas.push(arena);
             continue;
         }
@@ -1234,10 +2143,20 @@ fn walk_arenas(
         } else if main {
             match heap_vma.clone().filter(|v| v.contains(&s.top)) {
                 Some(v) => {
-                    // Where the top chunk ends, as its size field says (a
-                    // size that wraps around ends nowhere: the walk then
-                    // fails at the top chunk, which must end there).
-                    let top_end = s.top.saturating_add(arena.top_size);
+                    // Where the top chunk ends, as its size field says, when
+                    // that is inside [heap] and no more than the memory the
+                    // arena has from the system (glibc checks the same
+                    // before it takes from the top: "corrupted top size").
+                    // Otherwise the field was written over, typically by a
+                    // block that ran past its end into the top's header:
+                    // the end of [heap] is taken instead, and the walk then
+                    // fails at the top chunk, which must end there, rather
+                    // than take memory far past the heap for a free chunk.
+                    let top_end = s
+                        .top
+                        .checked_add(arena.top_size)
+                        .filter(|&e| e <= v.end && arena.top_size <= s.system_mem)
+                        .unwrap_or(v.end);
                     // The first chunk: where `sbrk_base` says, after the
                     // thread-local storage a static program keeps at the
                     // start of its brk heap; without `mp_`, at the heap's
@@ -1247,34 +2166,19 @@ fn walk_arenas(
                     let start = match sbrk_base.filter(|b| v.contains(b)) {
                         Some(b) => Some(b.next_multiple_of(16)),
                         None if !is_static => Some(v.start),
-                        None => {
-                            let mut found = None;
-                            for p in (v.start..v.start.saturating_add(64 << 10).min(s.top)).step_by(16) {
-                                if w.spent() {
-                                    break;
-                                }
-                                if walk_chunks(w, p, top_end, Some(s.top)).is_ok() {
-                                    found = Some(p);
-                                    break;
-                                }
-                            }
-                            found
-                        }
+                        None => None,
                     };
-                    match start.map(|start| (start, walk_chunks(w, start, top_end, Some(s.top)))) {
-                        Some((start, Ok(chunks))) => {
-                            segs.push((out.arenas.len(), raws.len()..raws.len() + chunks.len()));
-                            raws.extend(chunks);
-                            out.regions.push((start, v.end));
-                            arena.heaps.push((start, v.end));
-                        }
-                        Some((_, Err(why))) => out.skipped.push(format!("main arena: {why}")),
-                        None if w.spent() => out.skipped.push(
-                            "main arena: not walked: the walk's budget ran out while its first chunk was looked for"
-                                .into(),
-                        ),
-                        None => out.skipped.push("main arena: its first chunk was not found".into()),
-                    }
+                    plan.push(Planned {
+                        arena: out.arenas.len(),
+                        order: plan.len(),
+                        start,
+                        from: start.unwrap_or(v.start),
+                        search_end: v.start.saturating_add(64 << 10).min(s.top),
+                        end: top_end,
+                        top: Some(s.top),
+                        main: true,
+                        heap: v.end,
+                    });
                 }
                 None => out.skipped.push(format!("main arena: its top chunk {:#x} is outside [heap]", s.top)),
             }
@@ -1284,6 +2188,7 @@ fn walk_arenas(
             let mut h = s.top & !(HEAP_MAX - 1);
             let mut top = Some(s.top);
             let mut seen: HashSet<u64> = HashSet::new();
+            let planned = plan.len();
             while let Some(&(ar_ptr, prev, size)) = heaps.get(&h).filter(|&&(a, _, _)| a == s.addr) {
                 if !seen.insert(h) {
                     out.skipped.push(format!(
@@ -1299,26 +2204,84 @@ fn walk_arenas(
                 } else {
                     h + l.heap_info
                 };
-                match walk_chunks(w, start, h + size, top) {
-                    Ok(chunks) => {
-                        segs.push((out.arenas.len(), raws.len()..raws.len() + chunks.len()));
-                        raws.extend(chunks);
-                        out.regions.push((h, h + HEAP_MAX));
-                        arena.heaps.push((h, h + size));
-                    }
-                    Err(why) => out.skipped.push(format!("heap at {h:#x}: {why}")),
-                }
+                plan.push(Planned {
+                    arena: out.arenas.len(),
+                    order: plan.len(),
+                    start: Some(start),
+                    from: start,
+                    search_end: start,
+                    end: h + size,
+                    top,
+                    main: false,
+                    heap: h,
+                });
                 if prev == 0 || prev == h {
                     break;
                 }
                 (h, top) = (prev, None);
             }
-            if arena.heaps.is_empty() && !out.skipped.iter().any(|m| m.starts_with("heap at")) {
+            if plan.len() == planned {
                 out.skipped.push(format!("arena at {:#x}: the heap holding its top chunk was not found", s.addr));
             }
         }
         out.arenas.push(arena);
     }
+    // The heaps, in address order, their chunks one after the other in
+    // `raws`. Room for as many as their memory can hold is asked for at
+    // once, and taken only as the chunks come: growing the list would copy
+    // it where the allocator keeps it in its heap rather than in a mapping
+    // of its own.
+    plan.sort_by_key(|p| p.from);
+    let room = plan.iter().fold(0u64, |n, p| n.saturating_add(p.end.saturating_sub(p.from) / MINSIZE + 2));
+    let mut raws: Vec<Raw> = Vec::new();
+    let _ = raws.try_reserve(usize::try_from(room).unwrap_or(usize::MAX));
+    // Which chunks of `raws` each heap or segment holds.
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut walked_heaps: Vec<(usize, usize, (u64, u64))> = Vec::new();
+    for p in &plan {
+        let first = raws.len();
+        let walked = match p.start {
+            Some(start) => walk_chunks(w, &mut raws, start, p.end, p.top).map(|()| start),
+            None => {
+                let mut found = None;
+                for at in (p.from..p.search_end).step_by(16) {
+                    if w.spent() {
+                        break;
+                    }
+                    if walk_chunks(w, &mut raws, at, p.end, p.top).is_ok() {
+                        found = Some(at);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| match w.spent() {
+                    true => format!("{} while its first chunk was looked for", w.budget.left_out()),
+                    false => "its first chunk was not found".into(),
+                })
+            }
+        };
+        let (name, region, heap) = match walked {
+            Ok(start) if p.main => ("main arena".to_string(), (start, p.heap), (start, p.heap)),
+            Ok(_) => (format!("heap at {:#x}", p.heap), (p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
+            Err(why) if p.main => {
+                out.skipped.push(format!("main arena: {why}"));
+                continue;
+            }
+            Err(why) => {
+                out.skipped.push(format!("heap at {:#x}: {why}", p.heap));
+                continue;
+            }
+        };
+        segs.push(Seg { arena: p.arena, chunks: first..raws.len(), region, heap, name });
+        out.regions.push(region);
+        walked_heaps.push((p.order, p.arena, heap));
+    }
+    // Each arena lists its heaps as they were found: a thread arena's from
+    // the one holding its top chunk back.
+    walked_heaps.sort_unstable_by_key(|h| h.0);
+    for (_, arena, heap) in walked_heaps {
+        out.arenas[arena].heaps.push(heap);
+    }
+    let mut mapped: Vec<Chunk> = Vec::new();
     // Anonymous areas outside the arenas walked so far: blocks too large
     // for an arena, each in a mapping of its own, which the kernel merges
     // with its neighbours into one area when they touch, and the segments
@@ -1360,13 +2323,15 @@ fn walk_arenas(
     let mut pages_left = MAPPED_SCAN_PAGES;
     for &(start, end) in &areas {
         let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
-        while pos < end && search > 0 && pages_left > 0 && !w.spent() {
+        // Each block found, or page looked at, counts as a step: a program can
+        // hold many blocks mapped on their own.
+        while pos < end && search > 0 && pages_left > 0 && w.step(pos).is_ok() {
             if let Some(&(_, seg_end, _)) = segments.iter().find(|(s, e, _)| (*s..*e).contains(&pos)) {
                 (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
                 continue;
             }
             if let Some((chunk, usable, block_end)) = mapped_block(w, pos, end) {
-                out.chunks.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
+                mapped.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
                 out.regions.push((pos, block_end));
                 (pos, search) = (block_end, MAPPED_RESYNC_PAGES);
                 continue;
@@ -1401,7 +2366,13 @@ fn walk_arenas(
         segments.sort_unstable_by_key(|s| s.0);
         let arena = &mut out.arenas[sc.arena];
         for (start, end, chunks) in segments {
-            segs.push((sc.arena, raws.len()..raws.len() + chunks.len()));
+            segs.push(Seg {
+                arena: sc.arena,
+                chunks: raws.len()..raws.len() + chunks.len(),
+                region: (start, end),
+                heap: (start, end),
+                name: format!("main arena, its part at {start:#x}"),
+            });
             raws.extend(chunks);
             out.regions.push((start, end));
             arena.heaps.push((start, end));
@@ -1420,25 +2391,134 @@ fn walk_arenas(
             ));
         }
     }
-    if let Some(at) = w.budget.spent_at {
+    if let Some((at, _)) = w.budget.spent_at {
         out.skipped.push(format!(
-            "the walk's budget ran out at {at:#x}: blocks mapped on their own, and parts of a main arena that is not \
-             contiguous, that it had not reached are not walked"
+            "{} ran out at {at:#x}: blocks mapped on their own, and parts of a main arena that is not contiguous, \
+             that it had not reached are not walked",
+            w.budget.what_ran_out()
         ));
     }
-    let by_addr: HashMap<u64, Raw> = raws.iter().map(|r| (r.addr, *r)).collect();
-    // Threads' cache structures, and the key that marks cached chunks.
-    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
-    let mut keys: HashMap<u64, u32> = HashMap::new();
-    for r in raws.iter().filter(|r| r.in_use && struct_sized(r.size, &l)) {
-        if let Some((heads, k)) = tcache_heads(w, r.addr + CHUNK_HDR, &by_addr, &l)
-            && !heads.is_empty()
-        {
-            structs.insert(r.addr + CHUNK_HDR, heads);
-            for (key, n) in k {
-                *keys.entry(key).or_default() += n;
+    // The chunks read are classified next, within the same budget. None can be
+    // told from a cached one before the caches and the fast bins are known,
+    // which takes every chunk: past the deadline before then, none is
+    // classified. Past it later, the heaps not classified yet are left out,
+    // each named. The clock is read at once: the steps may have taken all their
+    // share.
+    w.budget.until_clock = 0;
+    let mut by_region: Vec<&Seg> = segs.iter().collect();
+    by_region.sort_unstable_by_key(|s| s.region.0);
+    let by_addr = Chunks::new(&raws, &by_region, &mut || w.budget.late()).unwrap_or(Chunks {
+        raws: &raws,
+        runs: Vec::new(),
+        bits: Vec::new(),
+        before: Vec::new(),
+        spans: Vec::new(),
+    });
+    // Threads' cache structures, and the key that marks cached chunks: each
+    // thread's structure where its storage says it is, read wherever it
+    // lies, in a heap walked or not (a heap left out can hold the cache of
+    // a thread whose cached chunks lie in heaps walked). The C library
+    // keeps it in a thread-local variable (`tcache`), at the same distance
+    // from the thread pointer in every thread, which a few threads tell
+    // (see `tls_offsets`), then a read of each thread's. A block shaped
+    // like a structure that no thread names is not taken: a program can
+    // make any number of them, their lists running anywhere. Which arena each
+    // thread uses comes the same way (`thread_arena`).
+    let mem = w.mem;
+    let anon = anonymous_areas(maps);
+    let in_anon = |v: u64| anon.get(anon.partition_point(|&(_, e)| e <= v)).is_some_and(|&(s, _)| s <= v);
+    let walked =
+        |v: u64| by_region.get(by_region.partition_point(|g| g.region.1 <= v)).is_some_and(|g| g.region.0 <= v);
+    // The chunks that could hold one (by the layout as found: the sizes do
+    // not change with what the caches tell below).
+    let shape = l;
+    let candidate = move |r: &Raw| r.in_use() && struct_sized(r.size(), &shape);
+    // Whether a word in a thread's storage can name a structure: a block in
+    // anonymous memory, at a chunk of a structure's size that looks in use
+    // where the walk read it, or whose size field says so elsewhere.
+    let pointer_reads = std::cell::Cell::new(0u32);
+    let names_struct = |v: u64| {
+        v.is_multiple_of(16)
+            && in_anon(v)
+            && match by_addr.get(v.wrapping_sub(CHUNK_HDR)) {
+                Some(r) => candidate(r),
+                None if walked(v) => false,
+                None => {
+                    pointer_reads.set(pointer_reads.get() + 1);
+                    pointer_reads.get() <= TLS_POINTER_READS
+                        && read_bytes(mem, v - 8, 8).is_some_and(|b| struct_sized(word(&b, 0) & !SIZE_BITS, &shape))
+                }
             }
+    };
+    let arena_of: HashMap<u64, usize> = out.arenas.iter().enumerate().map(|(i, a)| (a.state, i)).collect();
+    let ([struct_at, state_at], looked, unreadable) =
+        tls_offsets(w, maps, threads, [&names_struct, &|v| arena_of.contains_key(&v)]);
+    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
+    let mut owner: HashMap<u64, u32> = HashMap::new();
+    let mut keys: HashMap<u64, u32> = HashMap::new();
+    let mut key_reads = 0;
+    // How many threads have a cache the walk could not read, and why, the
+    // first's.
+    let (mut unread, mut why): (usize, Option<String>) = (0, None);
+    let words = tls_words(w, threads, [struct_at, state_at]);
+    for (n, &(tid, [block, state])) in words.iter().enumerate() {
+        // A structure is read whole, a system call: the clock is read for
+        // each.
+        if struct_at.is_some() && w.budget.late_now() {
+            unread += words.len() - n;
+            why.get_or_insert("the time ran out before it was read".into());
+            break;
         }
+        if let Some(&i) = state.and_then(|s| arena_of.get(&s)) {
+            out.arenas[i].threads.push(tid);
+        }
+        if struct_at.is_none() {
+            continue;
+        }
+        let failed = match block {
+            None => "its storage could not be read".to_string(),
+            // No cache yet, or the C library's own, outside the heap.
+            Some(b) if b == 0 || !in_anon(b) => continue,
+            Some(b) => match read_cache(w, b, &by_addr, &walked, &l, &mut key_reads) {
+                Ok(Some((heads, k))) => {
+                    for (key, n) in k {
+                        *keys.entry(key).or_default() += n;
+                    }
+                    structs.insert(b, heads);
+                    owner.insert(b, tid);
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(e) => {
+                    // A chunk of a structure's size the thread names is its
+                    // structure, though its lists do not hold together.
+                    if by_addr.get(b - CHUNK_HDR).is_some_and(candidate) {
+                        owner.insert(b, tid);
+                    }
+                    e
+                }
+            },
+        };
+        unread += 1;
+        why.get_or_insert(format!("thread {tid}: {failed}"));
+    }
+    if struct_at.is_some() && words.len() < threads.len() {
+        // The threads the deadline left out (then no heap is classified).
+        unread += threads.len() - words.len();
+        why.get_or_insert("the time ran out before it was read".into());
+    } else if struct_at.is_none() && looked - unreadable < threads.len() {
+        // No thread looked at has a cache; those not looked at, or whose
+        // storage could not be read, may.
+        unread += threads.len() - (looked - unreadable);
+        why.get_or_insert(match unreadable == looked {
+            true => "the threads' storage could not be read".into(),
+            false => {
+                format!("no cache was found in the storage of the first {looked} threads, which the others may have")
+            }
+        });
+    }
+    for a in &mut out.arenas {
+        a.threads.sort_unstable();
     }
     let key = keys.into_iter().max_by_key(|&(_, n)| n).map(|(k, _)| k);
     if is_static && l.versions == GLIBC_2_30.versions {
@@ -1450,87 +2530,158 @@ fn walk_arenas(
             l.safe_linking = masked;
         }
     }
-    // Which thread owns which structure, and uses which arena.
-    let mut owner: HashMap<u64, u32> = HashMap::new();
-    let candidates: HashSet<u64> =
-        raws.iter().filter(|r| r.in_use && struct_sized(r.size, &l)).map(|r| r.addr + CHUNK_HDR).collect();
-    let known: HashSet<u64> = structs.keys().copied().collect();
-    if let Some((_, held)) = tls_offset(mem, maps, threads, &known) {
-        for (tid, block) in held.into_iter().filter(|(_, b)| candidates.contains(b)) {
-            owner.insert(block, tid);
-        }
-    }
-    let state_addrs: HashSet<u64> = states.iter().map(|s| s.addr).collect();
-    if let Some((_, held)) = tls_offset(mem, maps, threads, &state_addrs) {
-        for (tid, state) in held {
-            if let Some(a) = out.arenas.iter_mut().find(|a| a.state == state) {
-                a.threads.push(tid);
-            }
-        }
-    }
-    for a in &mut out.arenas {
-        a.threads.sort_unstable();
-    }
     // Which cache each cached chunk is in: follow the masked chains.
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
     for (block, heads) in &structs {
         let tid = owner.get(block).copied().unwrap_or(0);
         for &(_, head) in heads {
             let mut e = head;
-            while let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use) {
+            while let Some(c) = by_addr.get(e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use()) {
+                if w.budget.late() {
+                    break;
+                }
                 if cached_by.insert(c.addr, tid).is_some() {
                     // A loop: only a damaged heap has one.
                     break;
                 }
-                e = if l.safe_linking { (e >> 12) ^ c.words[0] } else { c.words[0] };
+                e = if l.safe_linking { (e >> 12) ^ c.link } else { c.link };
             }
         }
     }
     // The fast bins' chunks (glibc before 2.43) look in use too: each list
     // starts in the arena's state and goes on through the chunks' first
     // words, masked like the cache's.
-    let mut fast: HashSet<u64> = HashSet::new();
+    let mut fast = ChunkSet::new(raws.len());
     for s in &states {
         for &head in &s.fastbins {
             let mut p = head;
-            while let Some(c) = by_addr.get(&p).filter(|c| c.in_use) {
-                if !fast.insert(c.addr) {
+            while let Some((i, c)) = by_addr.at(p).filter(|(_, c)| c.in_use()) {
+                if w.budget.late() || !fast.insert(i) {
                     break;
                 }
                 let at = c.addr + CHUNK_HDR;
-                p = if l.safe_linking { (at >> 12) ^ c.words[0] } else { c.words[0] };
+                p = if l.safe_linking { (at >> 12) ^ c.link } else { c.link };
             }
         }
     }
     // The key that marks a cached chunk: one random value, or (glibc 2.29
-    // to 2.33) the address of its thread's cache structure.
+    // to 2.33) the address of its thread's cache structure. A chunk keeps
+    // only a fingerprint of the word that would hold it (see `Raw`): where
+    // that is the key's, the word is read again.
     let is_key = |k: u64| if l.key_is_struct { structs.contains_key(&k) } else { key == Some(k) };
-    for r in &raws {
-        let block = r.addr + CHUNK_HDR;
-        let state = if r.top {
-            ChunkState::Top
-        } else if !r.in_use || fast.contains(&r.addr) {
-            ChunkState::Binned
-        } else if owner.contains_key(&block) || structs.contains_key(&block) {
-            ChunkState::TcacheStruct { tid: owner.get(&block).copied().unwrap_or(0) }
-        } else if r.size >= MINSIZE && is_key(r.words[1]) {
-            ChunkState::Tcache { tid: cached_by.get(&r.addr).copied().unwrap_or(0) }
-        } else {
-            ChunkState::InUse
+    let mut prints = vec![0u64; 1 << (64 - FINGERPRINT_AT - 6)];
+    let keys: Vec<u64> = match l.key_is_struct {
+        true => structs.keys().copied().collect(),
+        false => key.into_iter().collect(),
+    };
+    for k in keys {
+        prints[(fingerprint(k) / 64) as usize] |= 1 << (fingerprint(k) % 64);
+    }
+    // A cache the walk could not read can hold chunks that look in use. The
+    // key tells them, though not whose they are, where one key marks every
+    // cache's (glibc 2.34 on) and another cache gave it; otherwise each
+    // chunk such a cache could hold is left unknown, and the walk says so.
+    let unsure = unread > 0 && (l.key_is_struct || key.is_none());
+    let could_be_cached = |i: usize, r: &Raw| {
+        tcache_bin(r.size(), l.tcache_bins).is_some()
+            && !fast.contains(i)
+            && !(struct_sized(r.size(), &l) && owner.contains_key(&(r.addr + CHUNK_HDR)))
+    };
+    let mut unknown = ChunkSet::new(raws.len());
+    // How many of the heaps classified hold, for a cache not read, and for
+    // a word that could not be read again.
+    let (mut unknown_kept, mut unread_kept) = (0, 0);
+    // Heap by heap, in the order read, so that the heaps classified in time
+    // are the first chunks read, kept, and the others left out.
+    let mut keyed = ChunkSet::new(raws.len());
+    let mut classified = 0;
+    // A word near the last one read again comes through the window, which
+    // then holds those after it; one far from it is read alone, 8 bytes
+    // instead of a window's 64 KiB.
+    let mut near = 0u64;
+    if !w.budget.late {
+        'segs: for s in &segs {
+            let (mut here, mut unread_here) = (0, 0);
+            for i in s.chunks.clone() {
+                if w.budget.late() {
+                    break 'segs;
+                }
+                let r = &raws[i];
+                if r.top() || !r.in_use() {
+                    continue;
+                }
+                let print = r.fingerprint();
+                // `None` where the fingerprint is no key's; `Some(None)`
+                // where the word could not be read again.
+                let word = (prints[(print / 64) as usize] >> (print % 64) & 1 != 0).then(|| {
+                    let at = r.addr + CHUNK_HDR + 8;
+                    let close = at.wrapping_sub(near) < WINDOW;
+                    near = at;
+                    if close { w.u64(at) } else { w.word(at) }
+                });
+                match word {
+                    Some(Some(k)) if is_key(k) => {
+                        keyed.insert(i);
+                    }
+                    Some(None) if could_be_cached(i, r) => {
+                        unknown.insert(i);
+                        unread_here += 1;
+                    }
+                    _ if unsure && could_be_cached(i, r) => {
+                        unknown.insert(i);
+                        here += 1;
+                    }
+                    _ => {}
+                }
+            }
+            unknown_kept += here;
+            unread_kept += unread_here;
+            classified += 1;
+        }
+    }
+    if unread > 0 && classified > 0 {
+        let why = why.unwrap_or_default();
+        let (whose, them) = match unread {
+            1 => ("a thread's cache was".to_string(), "it"),
+            n => (format!("the caches of {n} threads were"), "them"),
         };
-        out.chunks.push(Chunk { addr: r.addr, size: r.size, state });
+        out.skipped.push(match unsure {
+            true => format!("{whose} not read ({why}): {unknown_kept} chunks that could be in {them} are left unknown"),
+            false => format!(
+                "{whose} not read ({why}): the chunks in {them} are told by the key that marks cached chunks, \
+                 but not whose they are"
+            ),
+        });
+    }
+    match unread_kept {
+        0 => {}
+        1 => out
+            .skipped
+            .push("a chunk is left unknown: the word that says whether it is cached could not be read again".into()),
+        n => out.skipped.push(format!(
+            "{n} chunks are left unknown: the word that says whether each is cached could not be read again"
+        )),
+    }
+    for s in &segs[classified..] {
+        out.regions.retain(|&r| r != s.region);
+        out.arenas[s.arena].heaps.retain(|&h| h != s.heap);
+        out.skipped.push(format!(
+            "{}: {DOES_NOT_FIT} {}: the time ran out before its chunks were classified",
+            s.name,
+            w.budget.time()
+        ));
     }
     // What glibc's records hold: each arena's bins along their lists, its fast
     // bins, each thread's cache. A chunk is in one list at most: one met a
     // second time means damaged lists (a loop, or two lists that join), and the
     // list is cut there, so that all of them together take a step a chunk at
     // most.
-    let mut listed: HashSet<u64> = HashSet::new();
+    let mut listed = ChunkSet::new(raws.len());
     let mut joined: Option<u64> = None;
-    let mut list = |c: &Raw| {
-        let first = listed.insert(c.addr);
+    let mut list = |i: usize, addr: u64| {
+        let first = listed.insert(i);
         if !first {
-            joined.get_or_insert(c.addr);
+            joined.get_or_insert(addr);
         }
         first
     };
@@ -1538,12 +2689,14 @@ fn walk_arenas(
         for (i, &(fd, _)) in s.bins.iter().enumerate() {
             let mut tally = BinTally::new(i as u16 + 1);
             let mut p = fd;
-            while p != s.bin_self(i) {
+            while p != s.bin_self(i) && !w.budget.late() {
                 // A list that leaves the chunks read (a part not walked)
                 // is cut there.
-                let Some(c) = by_addr.get(&p).filter(|c| !c.in_use && !c.top && list(c)) else { break };
-                tally.add(c.size);
-                p = c.words[0];
+                let Some((_, c)) = by_addr.at(p).filter(|&(i, c)| !c.in_use() && !c.top() && list(i, c.addr)) else {
+                    break;
+                };
+                tally.add(c.size());
+                p = c.link;
             }
             if tally.count > 0 {
                 arena.bins.push(tally);
@@ -1552,10 +2705,12 @@ fn walk_arenas(
         for (j, &head) in s.fastbins.iter().enumerate() {
             let mut tally = BinTally::new(j as u16);
             let mut p = head;
-            while let Some(c) = by_addr.get(&p).filter(|c| c.in_use && list(c)) {
-                tally.add(c.size);
+            while !w.budget.late()
+                && let Some((_, c)) = by_addr.at(p).filter(|&(i, c)| c.in_use() && list(i, c.addr))
+            {
+                tally.add(c.size());
                 let at = c.addr + CHUNK_HDR;
-                p = if l.safe_linking { (at >> 12) ^ c.words[0] } else { c.words[0] };
+                p = if l.safe_linking { (at >> 12) ^ c.link } else { c.link };
             }
             if tally.count > 0 {
                 arena.fast.push(tally);
@@ -1563,13 +2718,22 @@ fn walk_arenas(
         }
     }
     for (&block, heads) in &structs {
+        if w.budget.late() {
+            break;
+        }
+        if heads.is_empty() {
+            continue;
+        }
         let mut bins = Vec::new();
         for &(i, head) in heads {
             let mut tally = BinTally::new(i as u16);
             let mut e = head;
-            while let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use && list(c)) {
-                tally.add(c.size);
-                e = if l.safe_linking { (e >> 12) ^ c.words[0] } else { c.words[0] };
+            while !w.budget.late()
+                && let Some((_, c)) =
+                    by_addr.at(e.wrapping_sub(CHUNK_HDR)).filter(|&(i, c)| c.in_use() && list(i, c.addr))
+            {
+                tally.add(c.size());
+                e = if l.safe_linking { (e >> 12) ^ c.link } else { c.link };
             }
             if tally.count > 0 {
                 bins.push(tally);
@@ -1584,6 +2748,12 @@ fn walk_arenas(
              glibc's bins and caches stop there"
         ));
     }
+    if w.budget.late {
+        out.skipped.push(format!(
+            "{} ran out before glibc's bins and caches were all counted: their counts stop there",
+            w.budget.time()
+        ));
+    }
     out.caches.sort_unstable_by_key(|c| (c.tid, c.addr));
     // What malloc_trim(0) would give back.
     let trim = Trim {
@@ -1596,18 +2766,33 @@ fn walk_arenas(
         brk_end: heap_vma.as_ref().map(|v| v.end),
         heaps: &heaps,
     };
-    let free = |r: &Raw| !r.top && (!r.in_use || fast.contains(&r.addr));
+    // The index is done with: the fast bins' chunks are flagged in place.
+    drop(by_addr);
+    for i in fast.iter() {
+        raws[i].bits |= FAST;
+    }
+    let free = |r: &Raw| !r.top() && (!r.in_use() || r.fast());
     for (ai, (s, arena)) in states.iter().zip(out.arenas.iter_mut()).enumerate() {
         if s.mutex != 0 || s.unused() {
             continue;
         }
-        let chunks = segs.iter().filter(|(a, _)| *a == ai).map(|(_, r)| &raws[r.clone()]);
-        arena.trim = trim.ranges(arena.main, chunks, &free);
+        let parts = segs[..classified].iter().filter(|g| g.arena == ai).map(|g| &raws[g.chunks.clone()]);
+        match trim.ranges(arena.main, parts, &free, &mut || w.budget.late()) {
+            Some(ranges) => arena.trim = ranges,
+            None => {
+                out.skipped.push(format!(
+                    "{} ran out before what malloc_trim would give back was worked out",
+                    w.budget.time()
+                ));
+                break;
+            }
+        }
     }
     out.params = par;
-    out.chunks.sort_unstable_by_key(|c| c.addr);
     out.regions.sort_unstable();
-    out
+    let keep = segs.get(classified).map_or(raws.len(), |s| s.chunks.start);
+    let structs = structs.into_keys().collect();
+    Unfinished { walk: out, raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by }
 }
 
 /// glibc's default trim threshold, used when `mp_` was not found.
@@ -1638,13 +2823,15 @@ impl Trim<'_> {
     /// moving brk back, when brk still ends where the top does, to 33 bytes
     /// (in whole pages); a thread arena's by unmapping its newest heaps
     /// while they hold nothing but the top, then by the end of its top in
-    /// whole pages, when the top is at least the trim threshold.
+    /// whole pages, when the top is at least the trim threshold. `None` once
+    /// `late` says the walk's deadline has passed.
     fn ranges<'r>(
         &self,
         main: bool,
         parts: impl Iterator<Item = &'r [Raw]>,
         free: &dyn Fn(&Raw) -> bool,
-    ) -> Vec<TrimRange> {
+        late: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<TrimRange>> {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let mut top: Option<(u64, u64)> = None;
         // Per thread heap, the free chunk that ends it, before its
@@ -1653,10 +2840,13 @@ impl Trim<'_> {
         for chunks in parts {
             let mut run: Option<(u64, u64)> = None;
             for r in chunks {
+                if late() {
+                    return None;
+                }
                 if free(r) {
-                    run = Some(run.map_or((r.addr, r.size), |(p, n)| (p, n + r.size)));
-                } else if r.top {
-                    top = Some(run.take().map_or((r.addr, r.size), |(p, n)| (p, n + r.size)));
+                    run = Some(run.map_or((r.addr, r.size()), |(p, n)| (p, n + r.size())));
+                } else if r.top() {
+                    top = Some(run.take().map_or((r.addr, r.size()), |(p, n)| (p, n + r.size())));
                 } else if let Some((p, n)) = run.take() {
                     ranges.extend(free_pages(p, n));
                 }
@@ -1707,7 +2897,7 @@ impl Trim<'_> {
                 _ => merged.push(TrimRange { start, end, resident: 0 }),
             }
         }
-        merged
+        Some(merged)
     }
 }
 
@@ -1727,12 +2917,12 @@ fn free_pages(p: u64, size: u64) -> Option<(u64, u64)> {
 /// Whether the caches' links are masked (safe-linking), as their chains
 /// say: each list's first chunk links to a cached chunk, or ends the list,
 /// either way or the other. `None` when no chain tells.
-fn masked_links(structs: &HashMap<u64, Vec<(usize, u64)>>, by_addr: &HashMap<u64, Raw>) -> Option<bool> {
+fn masked_links(structs: &HashMap<u64, Vec<(usize, u64)>>, by_addr: &Chunks) -> Option<bool> {
     let (mut masked, mut plain) = (0u32, 0u32);
-    let cached = |e: u64| by_addr.get(&e.wrapping_sub(CHUNK_HDR)).is_some_and(|c| c.in_use);
+    let cached = |e: u64| by_addr.get(e.wrapping_sub(CHUNK_HDR)).is_some_and(|c| c.in_use());
     for &(_, e) in structs.values().flatten() {
-        let Some(c) = by_addr.get(&e.wrapping_sub(CHUNK_HDR)) else { continue };
-        let link = c.words[0];
+        let Some(c) = by_addr.get(e.wrapping_sub(CHUNK_HDR)) else { continue };
+        let link = c.link;
         masked += (link == e >> 12 || cached((e >> 12) ^ link)) as u32;
         plain += (link == 0 || cached(link)) as u32;
     }
@@ -1919,6 +3109,35 @@ mod tests {
     use super::*;
 
     const L: Layout = GLIBC_2_43;
+
+    /// A walk asked for while the session ends is dropped, not made: the
+    /// session waits for a walk under way only, not for one of the whole
+    /// heap asked for just before, which takes seconds. Here the walks fail
+    /// at once (no such process), and the walker waits to hand each result
+    /// over: one under way when the walker is dropped, one more asked for.
+    #[test]
+    fn a_walk_still_asked_for_when_the_walker_is_dropped_is_not_made() {
+        let (out, results) = sync_channel(0);
+        let walker = HeapWalker::spawn(u32::MAX, true, out, || 0);
+        results.recv().expect("the walk at the start");
+        let requests = walker.requester();
+        requests.send(WalkBound::Budget).expect("asking for a walk");
+        // Waits until the walker has taken the first: one request waits at
+        // most.
+        requests.send(WalkBound::Whole).expect("asking for another");
+        drop(requests);
+        let quitting = walker.quitting.clone();
+        let dropping = std::thread::spawn(move || drop(walker));
+        while !quitting.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        results.recv().expect("the walk under way");
+        assert!(
+            results.recv_timeout(Duration::from_secs(10)).is_err(),
+            "the walk asked for before the walker was dropped was made"
+        );
+        dropping.join().expect("dropping the walker");
+    }
     use std::cell::RefCell;
 
     use crate::stop::REGISTER_NAMES;
@@ -1927,6 +3146,56 @@ mod tests {
     /// `tp` is: below it on x86-64, above it on aarch64 (see [`TLS_BELOW`]).
     fn tls_at(tp: u64, offset: u64) -> u64 {
         if TLS_BELOW { tp - offset } else { tp + offset }
+    }
+
+    /// The chunks [`walk_chunks`] reads.
+    fn chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result<Vec<Raw>, String> {
+        let mut out = Vec::new();
+        walk_chunks(w, &mut out, start, end, top).map(|()| out)
+    }
+
+    /// The index of chunks by address, for a run of chunks close together
+    /// (bits) and one of chunks far apart, some of them close together (spans
+    /// searched by halves): every chunk is found at its address, nothing
+    /// between them, before them or after them, and the spans are no more than
+    /// the chunks.
+    #[test]
+    fn chunks_are_found_by_their_address_close_together_or_far_apart() {
+        let mut raws = Vec::new();
+        let run = |raws: &mut Vec<Raw>, start: u64, sizes: &mut dyn Iterator<Item = u64>| {
+            let (first, mut at) = (raws.len(), start);
+            for size in sizes {
+                raws.push(Raw::new(at, size, IN_USE, 0, 0));
+                at += size;
+            }
+            Seg { arena: 0, chunks: first..raws.len(), region: (start, at), heap: (start, at), name: String::new() }
+        };
+        let close = run(&mut raws, 0x10_0000, &mut (0..1000u64).map(|k| 32 + k % 5 * 16));
+        let apart =
+            run(&mut raws, 0x100_0000, &mut (0..500u64).map(|k| if k % 50 < 10 { 32 } else { 0x1000 << (k % 7) }));
+        // Chunks 512 bytes apart, whose bits and counts would take 6 bytes
+        // a chunk.
+        let wide = run(&mut raws, 0x1000_0000, &mut (0..300u64).map(|_| 512));
+        let segs = [&close, &apart, &wide];
+        let index = Chunks::new(&raws, &segs, &mut || false).expect("no deadline");
+        assert!(matches!(index.runs[0].2, Find::Bits { .. }) && matches!(index.runs[1].2, Find::Spans { .. }));
+        assert!(matches!(index.runs[2].2, Find::Spans { .. }));
+        // 4 bytes a chunk at most, and a span's end after each run.
+        for s in segs {
+            let one = Chunks::new(&raws, &[s], &mut || false).expect("no deadline");
+            let bytes = one.bits.len() * 8 + one.before.len() * 4 + one.spans.len() * 4;
+            assert!(bytes <= 4 * (s.chunks.len() + 1), "{bytes} bytes for {} chunks", s.chunks.len());
+        }
+        for (i, r) in raws.iter().enumerate() {
+            assert_eq!(index.at(r.addr).map(|(k, c)| (k, c.addr)), Some((i, r.addr)));
+            for off in [8, 16, r.size() - 16] {
+                assert!(off >= r.size() || index.at(r.addr + off).is_none(), "{:#x} + {off:#x}", r.addr);
+            }
+        }
+        let last = raws.last().expect("chunks");
+        for addr in [0, 0x10_0000 - 16, 0x100_0000 - 16, 0x1000_0000 - 16, last.addr + last.size(), u64::MAX - 15] {
+            assert!(index.at(addr).is_none(), "{addr:#x}");
+        }
     }
 
     /// A deadline no test reaches.
@@ -1939,9 +3208,9 @@ mod tests {
         Window::new(mem, Budget::new(far(), u64::MAX))
     }
 
-    /// Memory made of a few byte ranges.
+    /// Memory made of a few byte ranges, and the most bytes read at once.
     #[derive(Default)]
-    struct Fake(RefCell<BTreeMap<u64, Vec<u8>>>);
+    struct Fake(RefCell<BTreeMap<u64, Vec<u8>>>, std::cell::Cell<usize>);
 
     impl Fake {
         fn put(&self, addr: u64, bytes: &[u8]) {
@@ -1962,6 +3231,7 @@ mod tests {
 
     impl MemoryReader for Fake {
         fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+            self.1.set(self.1.get().max(buf.len()));
             let m = self.0.borrow();
             let Some((&base, bytes)) = m.range(..=addr).next_back() else { return Err("unmapped".into()) };
             let at = (addr - base) as usize;
@@ -2052,6 +3322,10 @@ mod tests {
         mem.put_u64(tc + 16 + l.tcache_entries as u64 + 8, cached + 16);
         mem.put_u64(cached + 16, if l.safe_linking { (cached + 16) >> 12 } else { 0 }); // last in its chain
         mem.put_u64(cached + 24, key);
+        // The block's second word is not the key but has its fingerprint
+        // (see `Raw`): read again, it is told from the key.
+        let decoy = (1u64..).map(|d| key ^ d).find(|&w| fingerprint(w) == fingerprint(key)).expect("a decoy");
+        mem.put_u64(block + 24, decoy);
         // Thread 42 holds its cache 0x40 bytes from its thread pointer, and
         // its arena 0x48 bytes from it.
         let tp = 0x7e00_0000_8000u64;
@@ -2281,9 +3555,7 @@ mod tests {
         mem.0.borrow_mut().insert(0x1000, vec![0; 0x1000]);
         header(&mem, 0x1000, 0x40, true);
         header(&mem, 0x1040, 0x7, true); // garbage
-        assert!(
-            walk_chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap_err().contains("damaged at 0x1040")
-        );
+        assert!(chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap_err().contains("damaged at 0x1040"));
     }
 
     #[test]
@@ -2315,10 +3587,10 @@ mod tests {
         // A chunk of 0x20 bytes, then one whose size leads back to it.
         header(&mem, 0x1000, 0x20, true);
         header(&mem, 0x1020, 0x20u64.wrapping_neg(), true);
-        let e = walk_chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap_err();
+        let e = chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap_err();
         assert!(e.contains("damaged at 0x1020"), "{e}");
         // As the top chunk.
-        let e = walk_chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1020)).unwrap_err();
+        let e = chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1020)).unwrap_err();
         assert!(e.contains("damaged at 0x1020"), "{e}");
         // In a part of a main arena that is not contiguous.
         main_header(&mem, 0x1000, 0x20, true);
@@ -2332,7 +3604,8 @@ mod tests {
     }
 
     /// Once the walk's budget has run out, a walk ends where it is and says so,
-    /// and every walk after it ends at once.
+    /// and every walk after it ends at once. Its time running out, the part
+    /// does not fit in it; its steps running out means damage or a long search.
     #[test]
     fn a_spent_budget_ends_the_walk_and_says_where() {
         let mem = Fake::default();
@@ -2341,17 +3614,21 @@ mod tests {
             header(&mem, p, 0x20, true);
         }
         header(&mem, 0x1800, 0x800, true);
-        assert_eq!(walk_chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap().len(), 65);
+        assert_eq!(chunks(&mut window(&mem), 0x1000, 0x2000, Some(0x1800)).unwrap().len(), 65);
         // Ten steps: the walk ends at the tenth chunk.
         let mut w = Window::new(&mem, Budget::new(far(), 10));
-        let e = walk_chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("damaged at 0x1120, or too large to walk"), "{e}");
-        let e = walk_chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("ran out before, at 0x1120"), "{e}");
+        let e = chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
+        assert!(e.contains("damaged at 0x1120, or searched too long"), "{e}");
+        let e = chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
+        assert!(e.contains("not walked: the walk's steps had run out, at 0x1120"), "{e}");
         // Past its deadline: the clock is read at the first step.
-        let mut w = Window::new(&mem, Budget::new(Instant::now(), u64::MAX));
-        let e = walk_chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("damaged at 0x1000"), "{e}");
+        let budget = Budget { limit: Some(Duration::from_millis(100)), ..Budget::new(Instant::now(), u64::MAX) };
+        let mut w = Window::new(&mem, budget);
+        let e = chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
+        let time = "not walked: it does not fit in the 100 ms the walk may stop the program for";
+        assert_eq!(e, format!("{time}: the time ran out at 0x1000"));
+        let e = chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
+        assert_eq!(e, format!("{time}: the time had run out, at 0x1000"));
     }
 
     /// The heaps of a thread arena that link back to one walked already were
@@ -2389,6 +3666,114 @@ mod tests {
         assert_eq!(walk.arenas[0].heaps, vec![(h2, h2 + 0x10000), (h1, h1 + 0x10000)]);
         assert_eq!(walk.skipped.len(), 1, "{:?}", walk.skipped);
         assert!(walk.skipped[0].contains(&format!("damaged at {h2:#x}")), "{:?}", walk.skipped);
+    }
+
+    /// The commonest overflow of the heap, a block written past its end,
+    /// reaches the top chunk's size when the block borders it; glibc aborts
+    /// only at the next malloc that takes from the top. A walk in between took
+    /// the top chunk as the size said, a free chunk running far past [heap],
+    /// and the model then evicted every block it knew above it: the main arena
+    /// is left out instead, damaged at its top, and the blocks the model knows
+    /// keep their stacks.
+    #[test]
+    fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
+        use mv_core::heap::Heap;
+        let (b, m) = (0x5600_0000_0000u64, 0x7d00_0000_0000u64);
+        for overflow in [false, true] {
+            let img = heap_image(&L, 3, false);
+            let main = b..b + IMAGE_BYTES / 2;
+            let top = img.chunks.iter().find(|(a, s)| *s == ChunkState::Top && main.contains(a)).unwrap().0;
+            if overflow {
+                img.mem.put_u64(top + 8, 0x4141_4141_4141_4141);
+            }
+            let glibc = Glibc::with_layout("libc.so.6", L);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            // The model knows a block of the thread arena (stack 7), the
+            // block mapped on its own (stack 8) and a block the walk does
+            // not reach (stack 9, another allocator's).
+            let thread = img.chunks.iter().find(|(a, s)| *s == ChunkState::InUse && *a >= 0x7f00_0000_0000).unwrap().0;
+            let elsewhere = 0x7e00_0100_0000u64;
+            let mut heap = Heap::default();
+            heap.alloc(thread + 16, 16, 42, 7, 10);
+            heap.alloc(m + 16, 0x1_0000 - 16, 42, 8, 10);
+            heap.alloc(elsewhere, 64, 42, 9, 10);
+            heap.apply_walk(&walk, 20);
+            let stack = |a: u64| heap.at(a).map(|(_, al)| al.stack);
+            assert_eq!((stack(thread + 16), stack(m + 16), stack(elsewhere)), (Some(7), Some(8), Some(9)));
+            assert_eq!(heap.inferred_frees, 0, "overflow {overflow}");
+            let free_bytes = heap.last_walk.map_or(0, |s| s.free_bytes);
+            assert!(free_bytes < IMAGE_BYTES, "overflow {overflow}: {free_bytes:#x} bytes free");
+            if overflow {
+                let damaged = format!("main arena: damaged at {top:#x}");
+                assert!(walk.skipped.iter().any(|s| s.starts_with(&damaged)), "{:?}", walk.skipped);
+                assert!(walk.chunks.iter().all(|c| !main.contains(&c.addr)), "a chunk of the main arena");
+                assert!(walk.regions.iter().all(|r| !main.contains(&r.0)));
+            } else {
+                assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+                assert!(walk.chunks.iter().any(|c| c.addr == top && c.state == ChunkState::Top));
+            }
+        }
+    }
+
+    /// An older heap of a thread arena ends in the fencepost glibc leaves in
+    /// its last 32 bytes. A header of size 0 or 16 elsewhere (zeros written
+    /// past a block over the next one's header, say) is damage, named where it
+    /// is, rather than the heap's end: the chunks after it went unwalked and
+    /// unnamed, and the block before it was taken for free.
+    #[test]
+    fn a_header_of_size_0_inside_an_older_heap_is_damage() {
+        let mem = Fake::default();
+        mem.0.borrow_mut().insert(0x1000, vec![0; 0x1000]);
+        // Blocks A, B and C, in use, then the fencepost.
+        header(&mem, 0x1000, 0x40, true);
+        header(&mem, 0x1040, 0x40, true);
+        header(&mem, 0x1080, 0xf60, true);
+        header(&mem, 0x1fe0, CHUNK_HDR, true);
+        header(&mem, 0x1ff0, 0, true);
+        let found = |mem: &Fake| {
+            chunks(&mut window(mem), 0x1000, 0x2000, None).map(|c| c.iter().map(|r| (r.addr, r.in_use())).collect())
+        };
+        let whole: Result<Vec<(u64, bool)>, String> = Ok(vec![(0x1000, true), (0x1040, true), (0x1080, true)]);
+        assert_eq!(found(&mem), whole);
+        // The header of size 0 alone, when there was no room for more.
+        header(&mem, 0x1080, 0xf70, true);
+        assert_eq!(found(&mem), whole);
+        header(&mem, 0x1080, 0xf60, true);
+        for field in [0, CHUNK_HDR | PREV_INUSE] {
+            mem.put_u64(0x1048, field);
+            assert_eq!(
+                found(&mem),
+                Err(format!("damaged at 0x1040: the chunk's size field {field:#x} is impossible")),
+                "B's header {field:#x}"
+            );
+        }
+    }
+
+    /// Glibc's data is searched for malloc's parameters (and, with no thread
+    /// arena, for the main arena's state) a window at a time. A program linked
+    /// statically has its whole .bss there, which was read whole into mviewer's
+    /// memory, for as long as that took, while the program waited; past the
+    /// walk's time for its steps, the search gives up.
+    #[test]
+    fn glibc_data_is_searched_a_window_at_a_time() {
+        let img = heap_image(&L, 2, false);
+        // A .bss of 64 MiB right after glibc's data.
+        let (bss, size) = (0x7f10_0000_2000u64, 64u64 << 20);
+        img.mem.0.borrow_mut().insert(bss, vec![0; size as usize]);
+        let mut maps = img.maps.clone();
+        maps.push(anon(bss, bss + size, "rw-p"));
+        let glibc = Glibc::with_layout("libc.so.6", L);
+        let piece = WINDOW as usize + L.par_size;
+        let walk = walk(&img.mem, &maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+        assert!(walk.params.is_some(), "malloc's parameters were not found");
+        assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
+        // The time for the steps spent, the search gives up at once.
+        img.mem.1.set(0);
+        let budget = Budget { steps_until: Instant::now(), ..Budget::new(far(), u64::MAX) };
+        let late = walk_within(&img.mem, &maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+        assert!(late.params.is_none(), "malloc's parameters found after the time for steps");
+        assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
     }
 
     /// A generator of numbers for the images below (xorshift).
@@ -2511,6 +3896,9 @@ mod tests {
             }
             chunks.push((p, ChunkState::Top));
             state(&mem, l, st, p, next);
+            // The memory the arena has from the system, which glibc keeps
+            // at least as large as its top chunk.
+            mem.put_u64(st + l.state_next as u64 + 24, HALF);
             // The unsorted bin's list, both ways.
             let bin = st + l.state_bins as u64 - 16;
             for (i, &c) in unsorted.iter().enumerate() {
@@ -2570,12 +3958,233 @@ mod tests {
                 found.sort_unstable_by_key(|c| c.0);
                 made.sort_unstable_by_key(|c| c.0);
                 assert_eq!(found, made, "{l:?}, seed {seed}, scattered {scattered}");
+                assert!(walk.chunks.is_sorted_by_key(|c| c.addr), "in address order");
                 assert_eq!(walk.arenas.iter().find(|a| a.main).map(|a| a.contiguous), Some(!scattered));
                 let unsorted: u32 =
                     walk.arenas.iter().flat_map(|a| &a.bins).filter(|t| t.index == 1).map(|t| t.count).sum();
                 assert_eq!(unsorted as usize, img.free.len());
             }
         }
+    }
+
+    /// The deadline bounds classifying the chunks walked too. Past it before
+    /// the caches are known, no heap is classified: each is left out and named,
+    /// with the memory the walk accounted for with it, and the blocks mapped on
+    /// their own, which need no classifying, are kept.
+    #[test]
+    fn a_walk_past_its_deadline_before_classifying_names_every_heap() {
+        for scattered in [false, true] {
+            let img = heap_image(&L, 5, scattered);
+            let glibc = Glibc::with_layout("libc.so.6", L);
+            let whole = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            // Time to spare for the steps; the deadline passed already.
+            let budget = Budget { deadline: Instant::now(), ..Budget::new(far(), u64::MAX) };
+            let cut =
+                walk_within(&img.mem, &img.maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+            let mapped: Vec<Chunk> = whole.chunks.iter().filter(|c| c.state == ChunkState::Mapped).copied().collect();
+            assert!(!mapped.is_empty());
+            assert_eq!(cut.chunks, mapped, "scattered {scattered}");
+            for &(s, e) in &cut.regions {
+                assert!(whole.regions.contains(&(s, e)));
+                assert!(whole.chunks.iter().all(|c| c.state == ChunkState::Mapped || !(s..e).contains(&c.addr)));
+            }
+            assert!(mapped.iter().all(|c| cut.regions.iter().any(|&(s, e)| (s..e).contains(&c.addr))));
+            let heaps: usize = whole.arenas.iter().map(|a| a.heaps.len()).sum();
+            assert!(heaps >= 2 && cut.arenas.iter().all(|a| a.heaps.is_empty()));
+            let named = "not walked: it does not fit in the time the walk may stop the program for: the time ran out \
+                         before its chunks were classified";
+            assert_eq!(cut.skipped.iter().filter(|m| m.ends_with(named)).count(), heaps, "{:?}", cut.skipped);
+            assert!(cut.arenas.iter().all(|a| a.bins.is_empty() && a.fast.is_empty()) && cut.caches.is_empty());
+            assert!(cut.skipped.iter().any(|m| m.contains("bins and caches were all counted")), "{:?}", cut.skipped);
+        }
+    }
+
+    /// The block of the cache structure of thread 42 in a heap image (see
+    /// [`heap_image`]), right after its arena's state.
+    fn image_cache(img: &Image, l: &Layout) -> u64 {
+        let h = img.parts[1].0;
+        (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16)
+    }
+
+    /// A thread's cache structure is read where its storage says it is, in a
+    /// heap the walk left out too: the chunks it lists in the heaps walked are
+    /// cached, not in use. Before, structures were looked for among the chunks
+    /// walked only, and with a thread's heap left out (damaged, or not reached
+    /// in time), its cached chunks in the main arena were taken for blocks in
+    /// use.
+    #[test]
+    fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
+        for l in image_layouts() {
+            let img = heap_image(&l, 3, false);
+            // The thread arena's heap damaged right after the structure:
+            // the walk leaves it out.
+            let (h, tc) = (img.parts[1].0, image_cache(&img, &l));
+            img.mem.put_u64(tc - CHUNK_HDR + l.tcache_struct_chunk + 8, 0xffff_ffff_ffff_ffc1);
+            let glibc = Glibc::with_layout("libc.so.6", l);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            let damaged = format!("heap at {h:#x}: damaged at");
+            assert!(walk.skipped.iter().any(|m| m.starts_with(&damaged)), "{l:?}: {:?}", walk.skipped);
+            assert!(!walk.skipped.iter().any(|m| m.contains("cache")), "{l:?}: {:?}", walk.skipped);
+            let (b, e) = img.parts[0];
+            let mut cached = 0;
+            for &(addr, made) in img.chunks.iter().filter(|c| (b..e).contains(&c.0)) {
+                let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);
+                match made {
+                    // Whose: the chain that lists it may run through the
+                    // heap left out.
+                    ChunkState::Tcache { .. } => {
+                        assert!(matches!(found, Some(ChunkState::Tcache { .. })), "{l:?}: {addr:#x} {found:?}");
+                        cached += 1;
+                    }
+                    s => assert_eq!(found, Some(s), "{l:?}: {addr:#x}"),
+                }
+            }
+            assert!(cached > 0, "{l:?}: no chunk of the main arena cached");
+            assert!(walk.caches.iter().any(|c| c.addr == tc && c.tid == 42), "{l:?}: {:?}", walk.caches);
+        }
+    }
+
+    /// A thread's cache that cannot be read (here its first list starts at a
+    /// chunk of another list's size), when no other cache gives the key that
+    /// marks cached chunks, leaves every chunk that looks in use and that it
+    /// could hold unknown: left out of the walk with its memory, which the walk
+    /// says. Before, they were taken for blocks in use, the cached ones among
+    /// them.
+    #[test]
+    fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
+        for l in image_layouts() {
+            let img = heap_image(&l, 4, false);
+            let tc = image_cache(&img, &l);
+            img.mem.put_u64(tc + l.tcache_entries as u64, tc);
+            let glibc = Glibc::with_layout("libc.so.6", l);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            let said: Vec<&String> =
+                walk.skipped.iter().filter(|m| m.starts_with("a thread's cache was not read")).collect();
+            assert_eq!(said.len(), 1, "{l:?}: {:?}", walk.skipped);
+            assert!(said[0].contains("thread 42") && said[0].ends_with("could be in it are left unknown"), "{said:?}");
+            assert_eq!(walk.skipped.len(), 1, "{l:?}: {:?}", walk.skipped);
+            let covered = |a: u64| walk.regions.iter().any(|&(s, e)| (s..e).contains(&a));
+            let (mut unknown, mut cached) = (0, 0);
+            for &(addr, made) in &img.chunks {
+                let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);
+                let size = img.mem.get_u64(addr + 8) & !SIZE_BITS;
+                let could = tcache_bin(size, l.tcache_bins).is_some();
+                match made {
+                    ChunkState::InUse | ChunkState::Tcache { .. } if could => {
+                        assert_eq!(found, None, "{l:?}: {addr:#x}, made {made:?}");
+                        assert!(!covered(addr), "{l:?}: {addr:#x}'s memory taken as known");
+                        unknown += 1;
+                        cached += matches!(made, ChunkState::Tcache { .. }) as u32;
+                    }
+                    s => {
+                        assert_eq!(found, Some(s), "{l:?}: {addr:#x}");
+                        assert!(covered(addr));
+                    }
+                }
+            }
+            assert!(cached > 0, "{l:?}: no cached chunk in the image");
+            assert!(said[0].contains(&format!(": {unknown} chunks")), "{l:?}: {unknown} left unknown: {said:?}");
+        }
+    }
+
+    /// A block shaped like a cache structure that no thread's storage names is
+    /// not taken for one, however its lists look: a program can make any number
+    /// of them. Before, every chunk of a structure's size whose lists start at
+    /// chunks of their bins' sizes was taken for one, its lists followed, and
+    /// the chunks in them taken for cached ones; and the structure of a thread
+    /// whose cache was empty for a block in use.
+    #[test]
+    fn a_block_shaped_like_a_cache_structure_that_no_thread_names_is_not_one() {
+        let l = L;
+        let h = 0x7f00_0000_0000u64;
+        let mem = Fake::default();
+        mem.0.borrow_mut().insert(h, vec![0; 0x10000]);
+        let maps = vec![anon(h, h + 0x10000, "rw-p"), anon(h + 0x10000, h + HEAP_MAX, "---p")];
+        for (i, v) in [h + l.heap_info, 0, 0x10000, 0x10000, 4096].into_iter().enumerate() {
+            mem.put_u64(h + 8 * i as u64, v);
+        }
+        // Thread 42's cache structure, empty; a block shaped like one; a
+        // block of 0x30 bytes that the shape lists, its second word a key;
+        // the top chunk.
+        let tc = (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16) - CHUNK_HDR;
+        let shape = tc + l.tcache_struct_chunk;
+        let block = shape + l.tcache_struct_chunk;
+        let top = block + 0x30;
+        header(&mem, tc, l.tcache_struct_chunk, true);
+        header(&mem, shape, l.tcache_struct_chunk, true);
+        header(&mem, block, 0x30, true);
+        header(&mem, top, h + 0x10000 - top, true);
+        state(&mem, &l, h + l.heap_info, top, h + l.heap_info);
+        mem.put_u64(shape + 16 + l.tcache_entries as u64 + 8, block + 16);
+        mem.put_u64(block + 16, (block + 16) >> 12);
+        mem.put_u64(block + 24, 0x5a5a_1234_9876_a5a5);
+        let tp = 0x7e00_0000_8000u64;
+        mem.0.borrow_mut().insert(if TLS_BELOW { tp - TLS_WINDOW } else { tp }, vec![0; TLS_WINDOW as usize]);
+        mem.put_u64(tls_at(tp, 0x40), tc + 16);
+        mem.put_u64(tls_at(tp, 0x48), h + l.heap_info);
+        let threads = [StoppedThread { tid: 42, tp, ip: 0, regs: [0; REGISTER_NAMES.len()], signal: 0 }];
+        let glibc = Glibc::with_layout("libc.so.6", l);
+        let walk = walk(&mem, &maps, &threads, &glibc, false, far()).unwrap().unwrap();
+        let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();
+        assert_eq!(
+            states,
+            vec![
+                (tc, ChunkState::TcacheStruct { tid: 42 }),
+                (shape, ChunkState::InUse),
+                (block, ChunkState::InUse),
+                (top, ChunkState::Top)
+            ]
+        );
+        assert!(walk.caches.is_empty(), "{:?}", walk.caches);
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+    }
+
+    /// Memory that fails every read of the word at `at` once a read of
+    /// the thread-local storage of the thread whose thread pointer is `tp`
+    /// has come: the walk along the headers, before it, reads the word;
+    /// classifying the chunks, after it, reads it again.
+    struct Failing {
+        mem: Fake,
+        at: u64,
+        tp: u64,
+        armed: std::cell::Cell<bool>,
+    }
+
+    impl MemoryReader for Failing {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+            let span = addr..addr.saturating_add(buf.len() as u64);
+            if span.start < self.tp + TLS_WINDOW && self.tp - TLS_WINDOW < span.end {
+                self.armed.set(true);
+            }
+            if self.armed.get() && span.contains(&self.at) {
+                return Err("gone".into());
+            }
+            self.mem.read(addr, buf)
+        }
+    }
+
+    /// A cached chunk whose second word, which says it is cached, cannot be
+    /// read again is left unknown, its memory with it, which the walk says.
+    /// Before, it was taken for a block in use.
+    #[test]
+    fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
+        let img = heap_image(&L, 2, false);
+        let (b, e) = img.parts[0];
+        let cached = img
+            .chunks
+            .iter()
+            .find(|c| (b..e).contains(&c.0) && matches!(c.1, ChunkState::Tcache { .. }))
+            .expect("a cached chunk in the main arena")
+            .0;
+        let tp = img.threads[0].tp;
+        let mem = Failing { mem: img.mem, at: cached + CHUNK_HDR + 8, tp, armed: std::cell::Cell::new(false) };
+        let glibc = Glibc::with_layout("libc.so.6", L);
+        let walk = walk(&mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        assert!(walk.chunks.iter().all(|c| c.addr != cached), "{cached:#x} kept");
+        assert!(!walk.regions.iter().any(|&(s, e)| (s..e).contains(&cached)), "its memory taken as known");
+        assert!(walk.chunks.iter().any(|c| matches!(c.state, ChunkState::Tcache { .. })), "no chunk cached");
+        let said = "a chunk is left unknown: the word that says whether it is cached could not be read again";
+        assert!(walk.skipped.iter().any(|m| m == said), "{:?}", walk.skipped);
     }
 
     /// A list of free chunks that loops is counted once through, and the walk

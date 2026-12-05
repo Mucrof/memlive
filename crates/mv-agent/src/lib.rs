@@ -86,6 +86,42 @@ static STATE: AtomicU8 = AtomicU8::new(UNINIT);
 /// The shared memory, its layout, and our process id. Written once before
 /// `STATE` becomes `ACTIVE`, read only after.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// The dynamic loader's code (start and end), set when the agent is loaded
+/// into a running program; 0 otherwise. See [`from_loader`].
+static LOADER_START: AtomicUsize = AtomicUsize::new(0);
+static LOADER_END: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the wrapper whose frame is `fp` was called by the dynamic
+/// loader itself: such a call goes straight to the next function, unrecorded
+/// and before the agent's thread-local storage is touched. The loader
+/// allocates through pointers of its own (`__rtld_malloc` and the like),
+/// found at the program's start by a lookup that, in an executable with
+/// canonical PLT entries (a non-PIE one that takes `malloc`'s address, as
+/// python3), gives the executable's PLT stub, which jumps through the
+/// executable's slot, which the agent points at itself. A thread's first
+/// touch of the agent's thread-local storage, which is dynamic since the
+/// agent is loaded late, has the loader allocate the thread's block of it
+/// that way: without this the loader called the agent, which touched the
+/// storage the loader was making, and so on until the stack ran out. Only
+/// when loaded into a running program: preloaded, the agent's storage is
+/// static, and the loader's calls, which reach the agent from the
+/// program's start, stay recorded as before. Loaded late, the agent so sees
+/// in such a program what it sees in a position-independent one, whose
+/// loader's calls never reach it. Asked first, before anything that could
+/// take a lock or touch the storage: the loader may hold its lock of the
+/// thread-local storage around such a call.
+#[inline(always)]
+unsafe fn from_loader(fp: usize) -> bool {
+    let end = LOADER_END.load(Ordering::Relaxed);
+    if end == 0 {
+        return false;
+    }
+    // The wrapper's frame record: its caller's frame pointer, then its
+    // return address.
+    let ret = strip_signature(*((fp + 8) as *const u64)) as usize;
+    (LOADER_START.load(Ordering::Relaxed)..end).contains(&ret)
+}
 static SLOTS: AtomicU32 = AtomicU32::new(0);
 static RING_BYTES: AtomicU32 = AtomicU32::new(0);
 static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -304,6 +340,11 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     if base == libc::MAP_FAILED {
         return false;
     }
+    // Left out of the program's core dumps: a dump reads every page of a
+    // shared mapping, and would make each page of the rings it reads (132
+    // MiB of them by default), charged to the program's memory, which can
+    // run out mid-dump.
+    sys(libc::SYS_madvise, [base as u64, len as u64, libc::MADV_DONTDUMP as u64, 0, 0, 0]);
     BASE.store(base as usize, Ordering::Relaxed);
     SLOTS.store(slots, Ordering::Relaxed);
     RING_BYTES.store(ring_bytes, Ordering::Relaxed);
@@ -624,17 +665,27 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
             }
             break;
         }
-        // Full. Wait while mviewer is reading (it looked in the last
-        // second), unless told to drop, or the agent stops. The reader was
-        // woken when the ring passed half full; it is woken again once per
-        // wait, in case it went back to sleep, but not per dropped record:
-        // a system call per call would cost more than the call.
+        // Full. Wait while mviewer is reading (its heartbeat moved in the
+        // last second, by this process's clock: see [`beat_still_ns`]),
+        // unless told to drop, or the agent stops; the heartbeat still for
+        // [`SILENT_NS`], the agent stops here, as [`check_heartbeat`] would,
+        // this record counted lost first. The reader was woken when the
+        // ring passed half full; it is woken again once per wait, in case
+        // it went back to sleep, but not per dropped record: a system call
+        // per call would cost more than the call.
+        let beat = header().heartbeat_ns.load(Ordering::Relaxed);
         let t = now();
-        let alive = t.saturating_sub(header().heartbeat_ns.load(Ordering::Relaxed)) < 1_000_000_000;
-        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0 || !alive || STATE.load(Ordering::Relaxed) != ACTIVE {
+        let still = beat_still_ns(beat, t);
+        if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0
+            || still >= 1_000_000_000
+            || STATE.load(Ordering::Relaxed) != ACTIVE
+        {
             r.lost.fetch_add(1, Ordering::Relaxed);
             let waited = if waited_since != 0 { t - waited_since } else { 0 };
             r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
+            if still > SILENT_NS {
+                stop(true);
+            }
             return waited;
         }
         if waited_since == 0 {
@@ -992,18 +1043,31 @@ impl Call<'_> {
 /// Looks at mviewer's heartbeat `beat`, read at time `now` or just before.
 /// mviewer's reader moves it at every round; if it stood still for
 /// [`SILENT_NS`], mviewer is gone (killed, or its terminal closed) or stopped,
-/// and the agent stops by itself. The heartbeat is compared with what the agent
-/// saw of it before rather than with the agent's clock, which in another time
-/// namespace may be offset from mviewer's. The time is stored before the value:
-/// a thread that sees the value sees when it moved, or later.
+/// and the agent stops by itself.
 #[inline(always)]
 unsafe fn check_heartbeat(beat: u64, now: u64) {
+    if beat_still_ns(beat, now) > SILENT_NS {
+        stop(true);
+    }
+}
+
+/// How long mviewer's heartbeat `beat`, read at time `now` or just before,
+/// has stood still by this process's clock: 0 if it moved since the agent
+/// last saw it. Its value, a time on mviewer's clock, is compared only with
+/// what the agent saw of it before, never with the agent's clock, which in
+/// another time namespace may be offset from mviewer's (the wait for room
+/// in a full ring compared them until a review found it: with the program's
+/// clock behind, its threads waited for as long as the clocks were apart
+/// once mviewer was gone). The time is stored before the value: a thread
+/// that sees the value sees when it moved, or later.
+#[inline(always)]
+fn beat_still_ns(beat: u64, now: u64) -> u64 {
     if beat != BEAT_SEEN.load(Ordering::Acquire) {
         BEAT_MOVED_NS.store(now, Ordering::Relaxed);
         BEAT_SEEN.store(beat, Ordering::Release);
-    } else if now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed)) > SILENT_NS {
-        stop(true);
+        return 0;
     }
+    now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed))
 }
 
 /// Another writer moved the head of the calling thread's ring `index`, or
@@ -1060,7 +1124,7 @@ fn new_record(kind_: u32, func_: u32, args: [u64; 3]) -> Local {
 /// An allocation function: `real` makes the call and returns the block.
 #[inline(always)]
 unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *mut c_void) -> *mut c_void {
-    if !active() {
+    if from_loader(fp) || !active() {
         return real();
     }
     THREAD.with(|t| {
@@ -1171,7 +1235,7 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
     let fp = frame_pointer();
-    if ptr.is_null() || !active() {
+    if ptr.is_null() || from_loader(fp) || !active() {
         return next::free(ptr);
     }
     THREAD.with(|t| {
@@ -1674,7 +1738,8 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
 /// forgotten once a library is closed. The C library's dlclose is found
 /// when the agent is loaded (or now, if a library closed earlier); loaded
 /// into a running program, the agent takes the program's slots of dlclose
-/// too (module `got`).
+/// too (module `got`), and passes the calls on to what they were bound to
+/// ([`look_up_dlclose_in_program`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let next = match real(DLCLOSE) {
@@ -1694,6 +1759,20 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let ret = next(handle);
     unwind::forget();
     ret
+}
+
+/// Loaded into a running program, the agent passes the program's calls of
+/// dlclose on to the definition they were bound to, found as
+/// `next::look_up_in_program` finds the malloc family's (found by a review):
+/// `RTLD_NEXT` from a library opened late gives the C library's dlclose, past a
+/// library that interposes it, whose own bookkeeping then missed every call the
+/// program made through the agent. Called before the program's calls can reach
+/// the agent, and before it points any symbol at itself.
+unsafe fn look_up_dlclose_in_program() {
+    let f = got::definition(c"dlclose");
+    if f != 0 {
+        REAL[DLCLOSE].store(f, Ordering::Release);
+    }
 }
 
 /// mviewer, as root, loaded the agent into the running program and calls
@@ -1718,14 +1797,30 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
     {
         return -1;
     }
+    let (start, end) = got::loader_code();
+    LOADER_START.store(start, Ordering::Relaxed);
+    LOADER_END.store(end, Ordering::Relaxed);
     next::look_up_in_program();
     cxx::look_up_in_program();
+    look_up_dlclose_in_program();
     let ok = setup_fd(fd);
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {
         return -1;
     }
-    got::attach(fd, lib_fd) as c_int
+    let slots = got::attach(fd, lib_fd);
+    if slots == 0 {
+        // No slot taken (all sealed, say): mviewer gives the load up and
+        // closes the memory files, so the agent stops now, without their
+        // descriptors (found by a review: it stayed started, libraries
+        // opened later bound to it, when it stopped by itself it closed the
+        // descriptors' numbers again, whatever files the program had opened
+        // under them since, and every later load found it started and
+        // failed).
+        got::forget_files();
+        stop(false);
+    }
+    slots as c_int
 }
 
 /// mviewer detaches: the program's slots get their old values back, and no
@@ -1875,6 +1970,16 @@ fn recording() -> bool {
 pub(crate) fn set_skipped_slots(n: u32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         header().skipped_slots.store(n, Ordering::Relaxed);
+    }
+}
+
+/// Sets in the shared header how many slots of the functions the agent
+/// takes over are bound to another definition than the program's, which
+/// they keep: calls through them are not traced, and mviewer warns of a
+/// rise. Called from `got` while the memory is mapped.
+pub(crate) fn set_foreign_slots(n: u32) {
+    if BASE.load(Ordering::Relaxed) != 0 {
+        header().foreign_slots.store(n, Ordering::Relaxed);
     }
 }
 

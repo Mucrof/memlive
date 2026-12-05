@@ -13,10 +13,13 @@
 //! that its input library does not spin on the end-of-file a dead terminal
 //! returns.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 /// What the handler sets: the flag last given to [`leave_on`].
 static FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The signal that set the flag last (0 before any).
+static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
 /// Has `flag` set when one of `signals` arrives. A signal ignored when
 /// mviewer started (`nohup` ignores SIGHUP) stays ignored.
@@ -39,13 +42,52 @@ pub fn leave_on(flag: &'static AtomicBool, signals: &[libc::c_int]) {
     }
 }
 
-extern "C" fn on_signal(_: libc::c_int) {
+extern "C" fn on_signal(signal: libc::c_int) {
     // SAFETY: errno is this thread's; the flag is static, set with Release.
     unsafe {
         let errno = *libc::__errno_location();
+        RECEIVED.store(signal, Ordering::Relaxed);
+        if signal == libc::SIGHUP {
+            quiet_if_hung_up();
+        }
         if let Some(flag) = FLAG.load(Ordering::Acquire).as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
         *libc::__errno_location() = errno;
+    }
+}
+
+/// Why mviewer stopped, when it was not its user's choice: a terminal that hung
+/// up (`hung_up`, when the interface found it so, or SIGHUP) or SIGTERM. Nobody
+/// may be there to read what mviewer prints then, so the session's recording
+/// and its `--log` keep this, as a warning of the interface.
+pub fn stopped_by(hung_up: bool) -> Option<&'static str> {
+    match RECEIVED.load(Ordering::Relaxed) {
+        libc::SIGHUP => Some("mviewer stopped: its terminal hung up (SIGHUP)"),
+        libc::SIGTERM => Some("mviewer stopped: told to by SIGTERM"),
+        _ if hung_up => Some("mviewer stopped: its terminal hung up"),
+        _ => None,
+    }
+}
+
+/// Points standard output and error at /dev/null when they are a terminal
+/// that hung up: what mviewer prints after, the report of a recording or of the
+/// messages at exit, would fail, and Rust's printing macros panic when a write
+/// fails, which ended mviewer with a panic after its terminal closed.
+/// Async-signal-safe: SIGHUP's handler calls it too.
+pub fn quiet_if_hung_up() {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+        // SAFETY: poll, open, dup2 and close on descriptors and a path that
+        // are valid; all four are async-signal-safe.
+        unsafe {
+            if libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLHUP != 0 {
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if null >= 0 {
+                    libc::dup2(null, fd);
+                    libc::close(null);
+                }
+            }
+        }
     }
 }

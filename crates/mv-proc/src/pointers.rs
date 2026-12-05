@@ -10,6 +10,7 @@
 //! of mviewer's own preload agent are left out: they hold the addresses of
 //! blocks the program allocated, and would keep every block reachable.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mv_core::memory::MemoryReader;
@@ -18,6 +19,7 @@ use mv_core::vma::Vma;
 
 use crate::ProcessMemory;
 use crate::stop::{Stopped, StoppedThread};
+use crate::target::Pin;
 
 /// Memory is read in pieces of this size.
 const PIECE: usize = 1 << 20;
@@ -29,17 +31,37 @@ const RED_ZONE: u64 = 128;
 
 pub struct ProcessPointers {
     pid: u32,
+    pin: Option<Arc<Pin>>,
 }
 
 impl ProcessPointers {
     pub fn new(pid: u32) -> ProcessPointers {
-        ProcessPointers { pid }
+        ProcessPointers { pid, pin: None }
+    }
+
+    /// The program is pinned by `pin`: once it has ended, a scan neither
+    /// stops nor reads anything by its pid, which may name another process
+    /// by then, and a scan it ended during is no scan.
+    pub fn with_pin(mut self, pin: Option<Arc<Pin>>) -> ProcessPointers {
+        self.pin = pin;
+        self
+    }
+
+    /// Whether the pinned program has ended; checked before a scan stops
+    /// it, and after the scan's reads, which are the program's only if it
+    /// had not ended then.
+    fn ended(&self) -> Result<(), String> {
+        match self.pin.as_deref().is_some_and(Pin::ended) {
+            true => Err("the program has ended".into()),
+            false => Ok(()),
+        }
     }
 
     fn stop_and_map(&self) -> Result<(Stopped, Vec<Vma>), String> {
+        self.ended()?;
         let stopped = Stopped::all(self.pid, Duration::from_secs(2)).map_err(|e| format!("{e:#}"))?;
         match crate::target::read_maps(self.pid) {
-            Ok(crate::target::MapsRead::Live(maps)) => Ok((stopped, maps)),
+            Ok(crate::target::MapsRead::Live(maps)) => self.ended().map(|()| (stopped, maps)),
             Ok(_) => Err("the process has exited".into()),
             Err(e) => Err(format!("{e:#}")),
         }
@@ -129,7 +151,8 @@ impl PointerScanner for ProcessPointers {
                 }
             });
         }
-        Ok(hits)
+        drop(stopped);
+        self.ended().map(|()| hits)
     }
 
     fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
@@ -164,6 +187,7 @@ impl PointerScanner for ProcessPointers {
         let images: Vec<(u64, Vec<u8>)> = heap.iter().map(|v| (v.start, read_all(&mem, v.start, v.end))).collect();
         out.stopped_ns = stopped.elapsed().as_nanos() as u64;
         drop(stopped);
+        self.ended()?;
         let starts: Vec<u64> = images.iter().map(|(s, _)| *s).collect();
         let mut block_bytes = 0u64;
         let reached = mark(blocks, roots, |i| {

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use common::{Pipeline, snapshot};
 use mv_core::{Body, Message, Model, Source};
 use mv_proc::exit::ExitWatch;
+use mv_proc::target::Pin;
 use mv_proc::{PollConfig, Poller};
 use mv_trace::agent::{Agent, AgentConfig};
 use mv_trace::{AllocMode, Streams, TraceConfig, Tracer};
@@ -292,12 +293,19 @@ fn an_attached_program_killed_by_the_out_of_memory_killer_is_told_so() {
     let mut ready = String::new();
     BufReader::new(victim.stdout.take().unwrap()).read_line(&mut ready).unwrap();
     assert_eq!(ready.trim(), "ready");
-    let watch = Arc::new(ExitWatch::attached(pid));
+    let pin = Arc::new(Pin::new(pid).expect("pinning python3"));
+    let watch = Arc::new(ExitWatch::attached(pin.clone()));
     let (tx, rx) = mpsc::sync_channel(1 << 16);
-    let cfg = TraceConfig { alloc: AllocMode::Off, exit: Some(watch.clone()), ..TraceConfig::default() };
+    let cfg = TraceConfig {
+        alloc: AllocMode::Off,
+        exit: Some(watch.clone()),
+        pin: Some(pin.clone()),
+        ..TraceConfig::default()
+    };
     let tracer = Tracer::start(pid, cfg, tx.clone(), None).expect("starting eBPF tracing");
     assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
-    let poller = Poller::spawn(pid, PollConfig { exit: Some(watch.clone()), ..PollConfig::default() }, None, tx);
+    let poller =
+        Poller::spawn(pid, PollConfig { exit: Some(watch.clone()), pin: Some(pin), ..PollConfig::default() }, None, tx);
     let mut stdin = victim.stdin.take().unwrap();
     stdin.write_all(b"go\n").unwrap();
     drop(stdin);
