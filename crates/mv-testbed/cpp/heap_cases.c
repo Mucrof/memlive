@@ -2,6 +2,7 @@
  * statically, and by the glibc matrix in containers:
  *
  *   heap-cases [scattered] [threads] [stay] [tick] [many=N] [reserve=GIB]
+ *              [idle=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -18,7 +19,11 @@
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
  * walker must not touch them either. With "tick", a thread that never allocates
  * wakes every 200 microseconds and keeps the longest time between two of its
- * wakings: how long the program stood still, as the program sees it.
+ * wakings: how long the program stood still, as the program sees it. With
+ * "idle=N" as well, N threads that wait for ever follow it, and a second such
+ * thread follows them: from the first's longest wait to the second's, the
+ * program stood still from its first thread stopped to its last let go, as
+ * mviewer stops threads in the order they were made.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
  * malloc_usable_size says), then "ready", and waits for lines on its
@@ -33,12 +38,14 @@
  * ADDRESS ADDRESS", the chunks changed; "restore" puts the fields back and
  * prints "restored". Between the two the program must not allocate, and
  * does not: its main thread reads its input, its other threads pause.
- * "gap" prints "gap MICROSECONDS", the ticking thread's longest time
- * between two wakings since the last "gap" (or its start), and starts
- * again. The
- * input closing ends the program, unless "stay" was given: then it waits
- * for a signal (for watching it under `mviewer run`, whose programs read
- * an empty input).
+ * "gap" prints "gap MICROSECONDS SPAN", the ticking thread's longest time
+ * between two wakings since the last "gap" (or its start), and, with
+ * "idle=N", the span from the start of the first ticking thread's longest
+ * wait to the end of the second's when the two overlap (else the longer
+ * of the two; without, the first's), in microseconds, and starts again.
+ * The input closing ends the program, unless "stay" was given: then it
+ * waits for a signal (for watching it under `mviewer run`, whose programs
+ * read an empty input).
  *
  * cc -O2 -pthread heap_cases.c -o heap-cases (and with -static) */
 #define _GNU_SOURCE
@@ -110,23 +117,64 @@ static void fill(int k, long n) {
     many_count[k] = b ? n : 0;
 }
 
-/* With "tick": the longest time between two wakings of the ticking
- * thread, in microseconds. */
-static long longest_gap;
+/* With "tick": each ticking thread's longest time between two wakings,
+ * where it started and ended (CLOCK_MONOTONIC, in microseconds); with
+ * "idle=N", the second follows the idle threads. */
+struct ticker {
+    pthread_mutex_t lock;
+    long start, end;
+};
+static struct ticker tickers[2] = {{PTHREAD_MUTEX_INITIALIZER, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, 0, 0}};
+static long idle;
+
+static long micros(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
 
 static void *ticker(void *arg) {
-    (void)arg;
-    struct timespec last, now, nap = {0, 200 * 1000};
-    clock_gettime(CLOCK_MONOTONIC, &last);
+    struct ticker *t = arg;
+    struct timespec nap = {0, 200 * 1000};
+    long last = micros();
     for (;;) {
         nanosleep(&nap, NULL);
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long gap = (now.tv_sec - last.tv_sec) * 1000000 + (now.tv_nsec - last.tv_nsec) / 1000;
-        if (gap > __atomic_load_n(&longest_gap, __ATOMIC_RELAXED))
-            __atomic_store_n(&longest_gap, gap, __ATOMIC_RELAXED);
+        long now = micros();
+        pthread_mutex_lock(&t->lock);
+        if (now - last > t->end - t->start) {
+            t->start = last;
+            t->end = now;
+        }
+        pthread_mutex_unlock(&t->lock);
         last = now;
     }
     return NULL;
+}
+
+static void *idle_thread(void *arg) {
+    (void)arg;
+    for (;;)
+        pause();
+    return NULL;
+}
+
+/* Prints "gap LONGEST SPAN" (see above) and starts again. */
+static void print_gap(void) {
+    struct ticker *a = &tickers[0], *z = &tickers[1];
+    pthread_mutex_lock(&a->lock);
+    pthread_mutex_lock(&z->lock);
+    long longest = a->end - a->start, span = longest;
+    if (idle > 0) {
+        long other = z->end - z->start;
+        span = a->start < z->end && z->start < a->end
+                   ? (a->end > z->end ? a->end : z->end) - (a->start < z->start ? a->start : z->start)
+                   : (longest > other ? longest : other);
+    }
+    printf("gap %ld %ld\n", longest, span);
+    a->start = a->end = z->start = z->end = 0;
+    pthread_mutex_unlock(&z->lock);
+    pthread_mutex_unlock(&a->lock);
+    fflush(stdout);
 }
 
 static void *worker(void *arg) {
@@ -180,6 +228,8 @@ int main(int argc, char **argv) {
             many = atol(argv[i] + 5);
         if (strncmp(argv[i], "reserve=", 8) == 0)
             reserve_gib = atol(argv[i] + 8);
+        if (strncmp(argv[i], "idle=", 5) == 0)
+            idle = atol(argv[i] + 5);
     }
     /* stdout's buffer, before anything is measured. */
     printf("heap-cases%s%s\n", scattered ? " scattered" : "", threads ? " threads" : "");
@@ -227,7 +277,17 @@ int main(int argc, char **argv) {
     }
     if (tick) {
         pthread_t t;
-        pthread_create(&t, NULL, ticker, NULL);
+        pthread_attr_t small;
+        pthread_attr_init(&small);
+        pthread_attr_setstacksize(&small, 64 << 10);
+        pthread_create(&t, &small, ticker, &tickers[0]);
+        for (long i = 0; i < idle; i++)
+            if (pthread_create(&t, &small, idle_thread, NULL) != 0) {
+                fprintf(stderr, "starting idle thread %ld\n", i);
+                return 1;
+            }
+        if (idle > 0)
+            pthread_create(&t, &small, ticker, &tickers[1]);
     }
     puts("ready");
     fflush(stdout);
@@ -255,8 +315,7 @@ int main(int argc, char **argv) {
             printf("corrupted %p %p\n", (void *)main_arena, (void *)thread_arena);
             fflush(stdout);
         } else if (strcmp(line, "gap") == 0) {
-            printf("gap %ld\n", __atomic_exchange_n(&longest_gap, 0, __ATOMIC_RELAXED));
-            fflush(stdout);
+            print_gap();
         } else if (strcmp(line, "restore") == 0) {
             for (int k = 0; k < 2; k++)
                 if (changed[k])

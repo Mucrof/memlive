@@ -559,3 +559,123 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     drop(walker);
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
 }
+
+/// The walk at attach keeps the program still 100 ms at most, from its first
+/// thread stopped to its last let go, however many threads it has. A program of
+/// 2 000 threads that wait for ever, between two threads that note the longest
+/// time between their wakings (200 µs apart), is walked as an attach walks it:
+/// from the start of the first's longest wait to the end of the second's, the
+/// program stood still no longer, and the walk says at least as long, letting
+/// the threads go included. The heap, small, is walked whole, and the main
+/// thread's cache and arena are found among the threads. Before, the walk read
+/// 16 KiB of every thread's storage, twice, and kept every copy: the program
+/// stood still about 0.25 s, the walk said less, without the time letting the
+/// threads go took, and it left the main arena out. It runs with the other
+/// tests here, as root, but needs none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it() {
+    use mv_core::walk::{ATTACH_BUDGET, WalkBound};
+    use mv_proc::heapwalk::walk_process;
+
+    const THREADS: usize = 2000;
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["tick".to_string(), format!("idle={THREADS}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    next_line(&lines, "ready");
+    // How long the program stood still since the last time asked: from the
+    // first ticking thread's longest wait to the second's.
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[2].parse().expect("microseconds"))
+    };
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the program's threads").count();
+    assert!(threads > THREADS, "{threads} threads");
+    stood_still();
+    let (_, walk) = walk_process(pid, WalkBound::Attach, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let still = stood_still();
+    let said = Duration::from_nanos(walk.stopped_ns);
+    eprintln!(
+        "{threads} threads: the walk at attach says the threads stood still {:.1} ms, the program saw {:.1} ms; {} \
+         chunks; not walked: {:?}",
+        said.as_secs_f64() * 1e3,
+        still.as_secs_f64() * 1e3,
+        walk.chunks.len(),
+        walk.skipped
+    );
+    assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
+    assert!(said <= ATTACH_BUDGET, "threads stopped {said:?}");
+    // The program wakes 200 µs apart: what it saw is longer than what it
+    // stood still by up to that, and a moment to be woken.
+    assert!(said + Duration::from_millis(1) >= still, "stopped {said:?}, the program stood still {still:?}");
+    assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    assert!(walk.caches.iter().any(|c| c.tid == pid), "the main thread's cache: {:?}", walk.caches);
+    assert!(walk.arenas.iter().any(|a| a.main && a.threads.contains(&pid)), "the main thread's arena");
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+}
+
+/// Where stopping a program's threads and letting them go cannot fit in the 100
+/// ms of the walk at attach, the stop gives up early enough that letting go of
+/// those it stopped still fits, and the walk says why it walked nothing. A
+/// program of 8 000 threads that wait for ever is walked as an attach walks it:
+/// the walk names its threads as the reason (or, on a machine fast enough,
+/// walks the heap), the threads stood still 100 ms at most from the first asked
+/// to stop to the last let go, as the walk says, and the first, as it sees it.
+/// Before, the stop gave up only when its time was over, and the walk then
+/// failed: the threads stood still about 0.2 s. It runs with the other tests
+/// here, as root, but needs none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
+    use mv_core::walk::{ATTACH_BUDGET, DOES_NOT_FIT, WalkBound};
+    use mv_proc::heapwalk::walk_process;
+
+    const THREADS: usize = 8000;
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["tick".to_string(), format!("idle={THREADS}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    next_line(&lines, "ready");
+    // How long the first ticking thread stood still at most since the last
+    // time asked.
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[1].parse().expect("microseconds"))
+    };
+    stood_still();
+    let (_, walk) = walk_process(pid, WalkBound::Attach, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let still = stood_still();
+    let said = Duration::from_nanos(walk.stopped_ns);
+    eprintln!(
+        "{THREADS} threads: the walk at attach says the threads stood still {:.1} ms, the first saw {:.1} ms; {} \
+         chunks; not walked: {:?}",
+        said.as_secs_f64() * 1e3,
+        still.as_secs_f64() * 1e3,
+        walk.chunks.len(),
+        walk.skipped
+    );
+    assert!(said <= ATTACH_BUDGET, "threads stopped {said:?}");
+    assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
+    if !walk.skipped.is_empty() {
+        let why =
+            format!("the heap: {DOES_NOT_FIT} the 100 ms the walk may stop the program for: stopping the program's");
+        assert!(walk.skipped.len() == 1 && walk.skipped[0].starts_with(&why), "{:?}", walk.skipped);
+        assert!(walk.chunks.is_empty() && walk.arenas.is_empty());
+    }
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+}

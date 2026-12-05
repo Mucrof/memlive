@@ -22,6 +22,7 @@
 //! ptrace stops of its threads to any thread of mviewer; both take
 //! [`WAIT_LOCK`].
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, MutexGuard};
@@ -29,6 +30,65 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+
+/// What letting the threads of a stop go is counted to take at least,
+/// whatever their number: a thread of mviewer's ends with it, and what a
+/// walk read is freed before they go.
+const LET_GO_FIXED: Duration = Duration::from_millis(5);
+
+/// What each system call that lets a stopped thread go is counted to take:
+/// twice what one took on the development machine. A thread seen stopped takes
+/// one, which lets it go and wakes it; a thread interrupted but not seen
+/// stopped yet takes two, the first asking whether it has stopped since, and
+/// for which signal.
+const LET_GO_PER_CALL: Duration = Duration::from_micros(8);
+
+/// How long letting `threads` threads seen stopped go is counted to take,
+/// when stopping them took `stopping` (see [`let_go_estimate`]).
+fn let_go_time(threads: usize, stopping: Duration) -> Duration {
+    let_go_estimate(threads, 0, stopping)
+}
+
+/// How long letting go of `seen` threads seen stopped and `unseen` threads
+/// interrupted but not seen stopped is counted to take, when stopping them
+/// took `stopping` so far: [`LET_GO_FIXED`], and [`LET_GO_PER_CALL`] for
+/// each system call it takes or, on a machine slower than the one
+/// measured, twice what each of the stop's took, if more: five for a
+/// thread seen stopped (attach, interrupt, wait, registers, signal), two
+/// for one not (attach, interrupt).
+fn let_go_estimate(seen: usize, unseen: usize, stopping: Duration) -> Duration {
+    let calls = seen as f64 + 2.0 * unseen as f64;
+    let stop_calls = 5.0 * seen as f64 + 2.0 * unseen as f64;
+    let measured = if stop_calls > 0.0 { stopping.mul_f64(2.0 * calls / stop_calls) } else { Duration::ZERO };
+    LET_GO_FIXED + LET_GO_PER_CALL.mul_f64(calls).max(measured)
+}
+
+/// Why a stop gave up: stopping the program's threads and letting them go
+/// would have taken longer than it was allowed. The threads stopped by then
+/// went on at once.
+#[derive(Debug)]
+pub struct TooLong {
+    /// The program's threads, as last listed.
+    pub threads: usize,
+    /// How long they were allowed to stand still.
+    pub limit: Duration,
+    /// How long those stopped stood still all the same: from the first
+    /// asked to stop to the last let go.
+    pub stood: Duration,
+}
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stopping the program's {} threads and letting them go would take longer than {} ms",
+            self.threads,
+            self.limit.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for TooLong {}
 
 /// Held while threads of a program are stopped by ptrace, and by whoever
 /// waits for the exit of a launched program.
@@ -70,35 +130,41 @@ impl StoppedThread {
 pub struct Stopped {
     pid: u32,
     threads: Vec<StoppedThread>,
-    /// When the first thread was asked to stop.
+    /// When the first thread was asked to stop, and how long stopping them
+    /// all took.
     since: Instant,
+    stopping: Duration,
     tracer: Tracer,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl Stopped {
     /// Stops every thread of `pid`, including threads created while doing
-    /// so, within `timeout`. Fails if the process cannot be traced, saying
-    /// why (see `Refusal`), if it has exited, or if a thread did not stop
-    /// in time; the threads stopped then go on at once. A thread that exits
-    /// in the meantime is left out, and so is one that had exited: the
-    /// main thread of a program stays a zombie while its other threads run
-    /// on.
-    pub fn all(pid: u32, timeout: Duration) -> Result<Stopped> {
+    /// so, so that they can all be let go within `limit` of the first being
+    /// asked to stop (see [`let_go_time`]). Fails if the process cannot be
+    /// traced, saying why (see `Refusal`), if it has exited, if a thread did
+    /// not stop in time, or with [`TooLong`] if stopping one more thread
+    /// would leave too little time to let them go; the threads stopped then
+    /// go on at once. A thread that exits in the meantime is left out, and
+    /// so is one that had exited: the main thread of a program stays a
+    /// zombie while its other threads run on.
+    pub fn all(pid: u32, limit: Duration) -> Result<Stopped> {
         let guard = wait_lock();
         let since = Instant::now();
-        let deadline = since + timeout;
         let (sent, stopped) = sync_channel(1);
         let (go, until_go) = sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("mv-stop".into())
-            .spawn(move || trace(pid, deadline, sent, until_go))
+            .spawn(move || trace(pid, since, limit, sent, until_go))
             .context("starting a thread to stop the program's threads")?;
         let mut tracer = Tracer { go: Some(go), thread: Some(thread) };
         match stopped.recv() {
-            Ok(Ok(threads)) => Ok(Stopped { pid, threads, since, tracer, _guard: guard }),
-            Ok(Err(e)) => {
-                tracer.end(pid);
+            Ok(Ok(threads)) => Ok(Stopped { pid, threads, since, stopping: since.elapsed(), tracer, _guard: guard }),
+            Ok(Err(mut e)) => {
+                let let_go = tracer.end(pid);
+                if let Some(too_long) = e.downcast_mut::<TooLong>() {
+                    too_long.stood = let_go.map_or_else(|| since.elapsed(), |t| t.saturating_duration_since(since));
+                }
                 Err(e)
             }
             Err(_) => {
@@ -116,6 +182,26 @@ impl Stopped {
     /// asked to stop.
     pub fn elapsed(&self) -> Duration {
         self.since.elapsed()
+    }
+
+    /// When the first thread was asked to stop.
+    pub fn since(&self) -> Instant {
+        self.since
+    }
+
+    /// How long letting the threads go is counted to take (see
+    /// [`let_go_time`]): what a walk keeps of its time for it.
+    pub fn let_go_time(&self) -> Duration {
+        let_go_time(self.threads.len(), self.stopping)
+    }
+
+    /// Lets the threads go, and returns how long the program stood still:
+    /// from its first thread asked to stop to its last let go.
+    pub fn resume(mut self) -> Duration {
+        match self.tracer.end(self.pid) {
+            Some(last) => last.saturating_duration_since(self.since),
+            None => self.since.elapsed(),
+        }
     }
 }
 
@@ -137,41 +223,65 @@ impl Drop for Stopped {
 struct Tracer {
     /// Dropped to let the threads go.
     go: Option<SyncSender<()>>,
-    thread: Option<JoinHandle<(u32, Vec<u32>)>>,
+    thread: Option<JoinHandle<Ended>>,
+}
+
+/// What the tracer returns when it ends: its own thread id, the threads it
+/// could not let go, which the kernel lets go once it ends, and when it had
+/// let the others go.
+struct Ended {
+    tracer: u32,
+    held: Vec<u32>,
+    let_go: Instant,
 }
 
 impl Tracer {
     /// Lets the threads go, and waits until the kernel has let go of those
     /// that the tracer could not, once it ended: a wait of a moment, which
     /// keeps the poller from taking the stop of such a thread, were it to
-    /// stop meanwhile, for the program's exit (see [`WAIT_LOCK`]).
-    fn end(&mut self, pid: u32) {
+    /// stop meanwhile, for the program's exit (see [`WAIT_LOCK`]). The
+    /// kernel lets go of them all at once (`exit_ptrace`, under one lock),
+    /// so one seen let go tells for all: a program can have thousands.
+    /// Returns when the tracer had let the threads go, the first time.
+    fn end(&mut self, pid: u32) -> Option<Instant> {
         self.go.take();
-        let Some(Ok((tracer, held))) = self.thread.take().map(|t| t.join()) else { return };
+        let Some(Ok(Ended { tracer, held, let_go })) = self.thread.take().map(|t| t.join()) else { return None };
         let deadline = Instant::now() + Duration::from_millis(100);
         for tid in held {
-            while traced_by(pid, tid) == Some(tracer) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_micros(20));
+            loop {
+                match traced_by(pid, tid) {
+                    Some(t) if t == tracer && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_micros(20))
+                    }
+                    Some(t) if t != tracer => return Some(let_go),
+                    // It has exited, or the wait is over: the next.
+                    _ => break,
+                }
             }
         }
+        Some(let_go)
     }
 }
 
 /// What the tracer of a stop does (see [`Tracer`]): it stops every thread
-/// of `pid` by `deadline`, sends them, or why it could not, and waits until
-/// told to let them go, or not if it could not; lets them go, each with the
-/// signal it stopped for, if any; and returns its own thread id and the
-/// threads it could not let go, which the kernel lets go once it ends.
+/// of `pid` so that they can be let go within `limit` of `since`, sends
+/// them, or why it could not, and waits until told to let them go, or not
+/// if it could not; lets them go, each with the signal it stopped for, if
+/// any; and says what it could not let go, and when it was done.
 fn trace(
     pid: u32,
-    deadline: Instant,
+    since: Instant,
+    limit: Duration,
     sent: SyncSender<Result<Vec<StoppedThread>>>,
     go: Receiver<()>,
-) -> (u32, Vec<u32>) {
+) -> Ended {
     let (mut attached, mut threads) = (Vec::new(), Vec::new());
-    let result = stop_threads(pid, deadline, &mut attached, &mut threads);
+    let result = stop_threads(pid, since, limit, &mut attached, &mut threads);
     let stopped = result.is_ok();
-    let _ = sent.send(result.map(|()| threads.clone()));
+    // The signal each thread seen stopped stopped for, by thread id: a
+    // program can have thousands of threads, and each is looked up.
+    let signals: HashMap<u32, i32> = threads.iter().map(|t| (t.tid, t.signal)).collect();
+    let _ = sent.send(result.map(|()| threads));
     if stopped {
         // A message, or the sender dropped.
         let _ = go.recv();
@@ -179,10 +289,10 @@ fn trace(
     let mut held = Vec::new();
     for tid in attached {
         // A thread interrupted that had not been seen stopped may have
-        // stopped since.
-        let signal = match threads.iter().find(|t| t.tid == tid) {
-            Some(t) => Some(t.signal),
-            None => stop_of(tid).map(|t| t.signal),
+        // stopped since: for which signal, without its registers.
+        let signal = match signals.get(&tid) {
+            Some(&signal) => Some(signal),
+            None => stop_signal(tid),
         };
         // SAFETY: detaching resumes the thread, delivering `signal` if one
         // arrived while it was stopped. One that is not stopped, or has
@@ -195,22 +305,43 @@ fn trace(
             held.push(tid);
         }
     }
+    let let_go = Instant::now();
     // SAFETY: gettid has no preconditions.
-    (unsafe { libc::gettid() } as u32, held)
+    Ended { tracer: unsafe { libc::gettid() } as u32, held, let_go }
 }
 
-/// Stops every thread of `pid` by `deadline` (see [`Stopped::all`]): the
-/// threads attached go into `attached`, those seen stopped into `threads`.
-fn stop_threads(pid: u32, deadline: Instant, attached: &mut Vec<u32>, threads: &mut Vec<StoppedThread>) -> Result<()> {
-    // Threads found to have exited, which are not tried again.
-    let mut exited: Vec<u32> = Vec::new();
+/// Stops every thread of `pid` so that they can be let go within `limit`
+/// of `since` (see [`Stopped::all`]): the threads attached go into
+/// `attached`, those seen stopped into `threads`. The threads are looked up
+/// by id in sets: a program can have thousands of them.
+fn stop_threads(
+    pid: u32,
+    since: Instant,
+    limit: Duration,
+    attached: &mut Vec<u32>,
+    threads: &mut Vec<StoppedThread>,
+) -> Result<()> {
+    // Whether `n` threads attached, `seen` of them seen stopped, could
+    // still all be let go in time.
+    let fits = |n: usize, seen: usize| {
+        let stopping = since.elapsed();
+        stopping + let_go_estimate(seen, n - seen, stopping) <= limit
+    };
+    // The threads attached, those seen stopped, and those found to have
+    // exited, which are not tried again.
+    let (mut tried, mut seen): (HashSet<u32>, HashSet<u32>) = (HashSet::new(), HashSet::new());
     // A thread that was not stopped yet may create another: list the
     // threads again until no new one appears.
     loop {
         let mut new = 0;
-        for tid in task_ids(pid)? {
-            if attached.contains(&tid) || exited.contains(&tid) {
+        let tids = task_ids(pid)?;
+        let listed = tids.len();
+        for tid in tids {
+            if tried.contains(&tid) {
                 continue;
+            }
+            if !fits(attached.len() + 1, seen.len()) {
+                return Err(TooLong { threads: listed.max(attached.len() + 1), limit, stood: Duration::ZERO }.into());
             }
             // SAFETY: plain ptrace requests on a thread id.
             if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid as libc::pid_t, 0, 0) } != 0 {
@@ -221,7 +352,7 @@ fn stop_threads(pid: u32, deadline: Instant, attached: &mut Vec<u32>, threads: &
                     // Not only a lack of permission.
                     Some(libc::EPERM) => match Refusal::of(pid, tid) {
                         Refusal::Exited => {
-                            exited.push(tid);
+                            tried.insert(tid);
                             continue;
                         }
                         refusal => bail!("{refusal}"),
@@ -230,6 +361,7 @@ fn stop_threads(pid: u32, deadline: Instant, attached: &mut Vec<u32>, threads: &
                 }
             }
             attached.push(tid);
+            tried.insert(tid);
             // SAFETY: as above.
             unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, tid as libc::pid_t, 0, 0) };
             new += 1;
@@ -237,11 +369,14 @@ fn stop_threads(pid: u32, deadline: Instant, attached: &mut Vec<u32>, threads: &
         if new == 0 {
             break;
         }
-        let waiting: Vec<u32> = attached.iter().copied().filter(|t| !threads.iter().any(|s| s.tid == *t)).collect();
+        let n = attached.len();
+        let waiting: Vec<u32> = attached.iter().copied().filter(|t| !seen.contains(t)).collect();
         for tid in waiting {
-            if let Some(t) = wait_stopped(pid, tid, deadline)? {
+            let n_seen = seen.len();
+            if let Some(t) = wait_stopped(pid, tid, &|| fits(n, n_seen))? {
                 threads.push(t);
             }
+            seen.insert(tid);
         }
     }
     // Every thread had exited, or did meanwhile: the process is a zombie
@@ -348,10 +483,10 @@ impl std::fmt::Display for Refusal {
 }
 
 /// Waits until thread `tid` of `pid`, which was interrupted, is stopped,
-/// and reads its registers. `None` if it exited first: a thread that exits
-/// while traced stays a zombie until its tracer waits for it or ends, which
-/// the kernel shows in its state.
-fn wait_stopped(pid: u32, tid: u32, deadline: Instant) -> Result<Option<StoppedThread>> {
+/// and reads its registers, for as long as `in_time` holds. `None` if it
+/// exited first: a thread that exits while traced stays a zombie until its
+/// tracer waits for it or ends, which the kernel shows in its state.
+fn wait_stopped(pid: u32, tid: u32, in_time: &dyn Fn() -> bool) -> Result<Option<StoppedThread>> {
     loop {
         if let Some(t) = stop_of(tid) {
             return Ok(Some(t));
@@ -359,7 +494,7 @@ fn wait_stopped(pid: u32, tid: u32, deadline: Instant) -> Result<Option<StoppedT
         if !matches!(thread_state(pid, tid), Some(state) if state != 'Z' && state != 'X') {
             return Ok(None);
         }
-        if Instant::now() > deadline {
+        if !in_time() {
             bail!("thread {tid} of the program did not stop in time");
         }
         std::thread::sleep(Duration::from_micros(200));
@@ -369,6 +504,13 @@ fn wait_stopped(pid: u32, tid: u32, deadline: Instant) -> Result<Option<StoppedT
 /// Thread `tid`, attached, if it is stopped: its registers, and the signal
 /// it stopped for. Never waits.
 fn stop_of(tid: u32) -> Option<StoppedThread> {
+    stop_signal(tid).map(|_| read_thread(tid))
+}
+
+/// The signal thread `tid`, attached, stopped for, if it is stopped: 0 for
+/// a stop for the interrupt, or a group stop, as [`read_thread`] tells it.
+/// One system call. Never waits.
+fn stop_signal(tid: u32) -> Option<i32> {
     // SAFETY: siginfo_t is plain data, which waitid fills.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // Stopped threads only: an exit status is never collected here.
@@ -377,7 +519,15 @@ fn stop_of(tid: u32) -> Option<StoppedThread> {
         libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WSTOPPED | libc::WNOHANG | libc::__WALL)
     };
     // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
-    (r == 0 && unsafe { info.si_pid() } != 0).then(|| read_thread(tid))
+    if r != 0 || unsafe { info.si_pid() } == 0 {
+        return None;
+    }
+    // What the thread stopped with (the kernel's `exit_code`): a signal on
+    // its way to it, or, for the interrupt and for a group stop, the event
+    // PTRACE_EVENT_STOP above the lowest 8 bits, and nothing to deliver.
+    // SAFETY: si_status is valid for the CLD_* codes waitid reports.
+    let status = unsafe { info.si_status() };
+    Some(if status >> 8 == 0 { status & 0x7f } else { 0 })
 }
 
 /// The state letter of thread `tid` of `pid` ('Z' for a zombie), if it is
@@ -549,6 +699,27 @@ mod tests {
             thread_state(child.0, child.0) == Some('Z') && task_ids(child.0).is_ok_and(|t| t.len() == 2)
         });
         child
+    }
+
+    /// Letting threads go is counted by its system calls, one for a thread seen
+    /// stopped and two for one not, or by twice what the stop's system calls
+    /// took, on a slower machine.
+    #[test]
+    fn letting_go_is_counted_by_its_system_calls_or_by_how_long_stopping_took() {
+        let ms = Duration::from_millis;
+        // To within a microsecond: counted in floating point.
+        let near = |a: Duration, b: Duration| assert!(a.abs_diff(b) < Duration::from_micros(1), "{a:?} != {b:?}");
+        // 1 000 threads seen stopped: 8 ms; stopping them took 1 ms.
+        near(let_go_estimate(1000, 0, ms(1)), ms(5) + ms(8));
+        // 1 000 not seen stopped: twice as many calls.
+        near(let_go_estimate(0, 1000, ms(1)), ms(5) + ms(16));
+        // Stopping 1 000 threads took 100 ms, five calls each: twice 20 ms.
+        near(let_go_estimate(1000, 0, ms(100)), ms(5) + ms(40));
+        // Attaching and interrupting them took 100 ms: two calls each, as
+        // many as letting them go.
+        near(let_go_estimate(0, 1000, ms(100)), ms(5) + ms(200));
+        near(let_go_estimate(0, 0, ms(100)), ms(5));
+        near(let_go_time(1000, ms(1)), let_go_estimate(1000, 0, ms(1)));
     }
 
     /// The kernel refuses to trace a thread that has exited with the error

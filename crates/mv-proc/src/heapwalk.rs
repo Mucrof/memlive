@@ -52,7 +52,7 @@ use mv_core::walk::{
 };
 use mv_core::{Body, Event, Message, Source};
 
-use crate::stop::{Stopped, StoppedThread};
+use crate::stop::{Stopped, StoppedThread, TooLong};
 
 /// Reserved size and alignment of a heap of a thread arena
 /// (`HEAP_MAX_SIZE`: twice the largest mmap threshold, 32 MiB).
@@ -262,12 +262,13 @@ pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u
 }
 
 /// [`walk_process`] for a program whose malloc is known already, within
-/// `budget`: how long each stop may keep the program's threads still, the
-/// time it takes to stop them included; `None` for as long as the walk takes. A
-/// stop that would take longer fails, and a heap the walk cannot finish in time
-/// is left out and named. The threads are stopped again for each of up to
-/// `retries` tries (a test lowers the budget to reach its end on a heap it can
-/// afford to build).
+/// `budget`: how long each stop may keep the program's threads still, from
+/// the first asked to stop to the last let go; `None` for as long as the walk
+/// takes. A heap the walk cannot finish in time is left out and named; when
+/// stopping the threads and letting them go would take longer than the budget,
+/// or leave no time to walk, nothing is walked, which the walk says. The
+/// threads are stopped again for each of up to `retries` tries (a test lowers
+/// the budget to reach its end on a heap it can afford to build).
 pub fn walk_process_within(
     pid: u32,
     glibc: &Glibc,
@@ -275,15 +276,57 @@ pub fn walk_process_within(
     clock: fn() -> u64,
     budget: Option<Duration>,
 ) -> Result<(u64, HeapWalk)> {
-    // The walk ends a moment before the budget does, which leaves the time
-    // to let the threads go.
-    let walk_time = budget.map(|b| b.saturating_sub(LET_GO));
     let mut tried = 0;
     loop {
-        let stopped = Stopped::all(pid, walk_time.unwrap_or(STOP_TIMEOUT))?;
+        // The threads must be let go within the budget too: a stop that
+        // would take longer gives up, and then nothing is walked, which the
+        // walk says.
+        let stopped = match Stopped::all(pid, budget.unwrap_or(STOP_TIMEOUT)) {
+            Ok(stopped) => stopped,
+            Err(e) => match e.downcast::<TooLong>() {
+                Ok(too_long) if budget.is_some() => {
+                    let walk = HeapWalk {
+                        skipped: vec![format!(
+                            "the heap: {DOES_NOT_FIT} {}: stopping the program's {} threads and letting them go \
+                             would take longer",
+                            stop_limit(budget),
+                            too_long.threads
+                        )],
+                        stopped_ns: too_long.stood.as_nanos() as u64,
+                        retries: tried,
+                        ..HeapWalk::default()
+                    };
+                    return Ok((clock(), walk));
+                }
+                Ok(too_long) => return Err(too_long.into()),
+                Err(e) => return Err(e),
+            },
+        };
         let ts = clock();
-        // The time the threads took to stop counts against the budget.
-        let deadline = Instant::now() + walk_time.map_or(UNBOUNDED, |t| t.saturating_sub(stopped.elapsed()));
+        // The walk ends where the budget does, less what letting the
+        // threads go is counted to take: from the first thread stopped to
+        // the last let go, the program stands still within the budget.
+        let deadline = match budget {
+            Some(b) => stopped.since() + b.saturating_sub(stopped.let_go_time()),
+            None => Instant::now() + UNBOUNDED,
+        };
+        // Stopping many threads can leave no time to walk.
+        if deadline <= Instant::now() {
+            let (threads, took, let_go) = (stopped.threads().len(), stopped.elapsed(), stopped.let_go_time());
+            let walk = HeapWalk {
+                skipped: vec![format!(
+                    "the heap: {DOES_NOT_FIT} {}: stopping the program's {threads} threads took {} ms, and letting \
+                     them go is counted to take {} ms",
+                    stop_limit(budget),
+                    took.as_millis(),
+                    let_go.as_millis()
+                )],
+                stopped_ns: stopped.resume().as_nanos() as u64,
+                retries: tried,
+                ..HeapWalk::default()
+            };
+            return Ok((ts, walk));
+        }
         let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
             bail!("the process has exited");
         };
@@ -293,13 +336,12 @@ pub fn walk_process_within(
         if let Ok(Ok(unfinished)) = &mut result {
             measure_trim(pid, &mut unfinished.walk, deadline);
         }
-        let stopped_ns = stopped.elapsed().as_nanos() as u64;
-        drop(stopped);
+        let stood = stopped.resume();
         match result {
             Ok(Ok(unfinished)) => {
                 // Once the threads go on: it reads nothing of the program.
                 let mut walk = unfinished.finish();
-                walk.stopped_ns = stopped_ns;
+                walk.stopped_ns = stood.as_nanos() as u64;
                 walk.retries = tried;
                 return Ok((ts, walk));
             }
@@ -312,12 +354,8 @@ pub fn walk_process_within(
     }
 }
 
-/// Of a walk's budget, what is kept for letting the threads go (a system
-/// call for each) and for freeing what the walk read before they go: the
-/// walk ends this much before the budget does.
-const LET_GO: Duration = Duration::from_millis(5);
-
-/// How long the threads of a walk without a time limit may take to stop.
+/// How long the threads of a walk without a time limit may take to stop
+/// and, after the walk, to be let go.
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How far the deadline of a walk without a time limit is, which no walk
@@ -488,13 +526,7 @@ impl Budget {
     /// The time the walk may keep the program stopped, as its messages say
     /// it: "the 100 ms the walk may stop the program for".
     fn time(&self) -> String {
-        match self.limit {
-            Some(d) if d < Duration::from_secs(1) => {
-                format!("the {} ms the walk may stop the program for", d.as_millis())
-            }
-            Some(d) => format!("the {} s the walk may stop the program for", d.as_secs_f64()),
-            None => "the time the walk may stop the program for".into(),
-        }
+        stop_limit(self.limit)
     }
 
     /// Why a part is left out once the budget has run out, after its name:
@@ -516,6 +548,14 @@ impl Budget {
         }
     }
 
+    /// Whether the deadline has passed, then or before, the clock read now:
+    /// for work whose units each cost a system call (a read of the
+    /// program's memory), far more than a reading of the clock.
+    fn late_now(&mut self) -> bool {
+        self.late = self.late || Instant::now() >= self.deadline;
+        self.late
+    }
+
     /// Counts a unit of the work that classifies the chunks walked (a chunk
     /// indexed by address, a link of a list followed, a chunk classified):
     /// whether the deadline has passed, then or before. The clock is read
@@ -531,6 +571,16 @@ impl Budget {
             }
         }
         self.late
+    }
+}
+
+/// How long a walk may keep the program stopped, as its messages say it:
+/// "the 100 ms the walk may stop the program for".
+fn stop_limit(limit: Option<Duration>) -> String {
+    match limit {
+        Some(d) if d < Duration::from_secs(1) => format!("the {} ms the walk may stop the program for", d.as_millis()),
+        Some(d) => format!("the {} s the walk may stop the program for", d.as_secs_f64()),
+        None => "the time the walk may stop the program for".into(),
     }
 }
 
@@ -1031,40 +1081,95 @@ fn tls_window(mem: &dyn MemoryReader, maps: &[Vma], tp: u64) -> Option<Vec<u8>> 
     }
 }
 
-/// The distance from the thread pointer (below it or above it, see
-/// [`TLS_BELOW`]) at which most threads hold one of `targets`, and what
-/// each thread holds there. Thread-local variables of the C library are at
-/// the same distance in every thread.
-fn tls_offset(
-    mem: &dyn MemoryReader,
+/// Threads whose thread-local storage is read whole, [`TLS_WINDOW`] bytes
+/// of it, to find where the C library's variables lie (see
+/// [`tls_offsets`]): they lie at the same distance from the thread pointer
+/// in every thread, so a few threads tell it, and then one word is read
+/// from each thread. Reading every thread's whole storage kept a program of 4
+/// 000 threads stopped 0.36 s, and the walker held 64 MiB.
+const TLS_SAMPLE: usize = 16;
+
+/// Threads read whole at most while a variable has not been found in any:
+/// threads that never allocated hold nothing there.
+const TLS_SAMPLE_MAX: usize = 256;
+
+/// The distances from the thread pointer (below it or above it, see
+/// [`TLS_BELOW`]) at which the most of a few threads hold a word that
+/// `targets[k]` takes, for each `k`; among equals, the nearest to the
+/// thread pointer, where the C library's variables are. The threads are
+/// read in order, the main thread first: [`TLS_SAMPLE`] of them, and more,
+/// up to [`TLS_SAMPLE_MAX`], while a target has no vote, until the walk's
+/// deadline.
+fn tls_offsets<const K: usize>(
+    w: &mut Window,
     maps: &[Vma],
     threads: &[StoppedThread],
-    targets: &HashSet<u64>,
-) -> Option<(u64, HashMap<u32, u64>)> {
-    // The word `offset` bytes from the thread pointer, in a thread's window.
-    let at = |b: &[u8], offset: u64| -> Option<usize> {
-        match TLS_BELOW {
-            true => (b.len() as u64 >= offset).then(|| b.len() - offset as usize),
-            false => (b.len() as u64 >= offset + 8).then_some(offset as usize),
+    targets: [&dyn Fn(u64) -> bool; K],
+) -> [Option<u64>; K] {
+    let mut votes: [BTreeMap<u64, u32>; K] = std::array::from_fn(|_| BTreeMap::new());
+    for (n, t) in threads.iter().enumerate() {
+        if n >= TLS_SAMPLE_MAX || n >= TLS_SAMPLE && votes.iter().all(|v| !v.is_empty()) || w.budget.late_now() {
+            break;
         }
-    };
-    let mut votes: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut tls: HashMap<u32, Vec<u8>> = HashMap::new();
-    for t in threads {
-        let Some(b) = tls_window(mem, maps, t.tp) else { continue };
-        for i in (0..b.len()).step_by(8) {
-            if targets.contains(&word(&b, i)) {
-                let offset = if TLS_BELOW { b.len() - i } else { i };
-                *votes.entry(offset as u64).or_default() += 1;
+        let Some(b) = tls_window(w.mem, maps, t.tp) else { continue };
+        for i in (0..b.len() / 8 * 8).step_by(8) {
+            let v = word(&b, i);
+            if v == 0 {
+                continue;
+            }
+            let offset = if TLS_BELOW { b.len() - i } else { i } as u64;
+            for (k, target) in targets.iter().enumerate() {
+                if target(v) {
+                    *votes[k].entry(offset).or_default() += 1;
+                }
             }
         }
-        tls.insert(t.tid, b);
     }
-    // The most threads; among equals, the nearest to the thread pointer,
-    // where the C library's variables are.
-    let (&offset, _) = votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))?;
-    let held = tls.iter().filter_map(|(&tid, b)| Some((tid, word(b, at(b, offset)?)))).collect();
-    Some((offset, held))
+    votes.map(|v| v.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(&offset, _)| offset))
+}
+
+/// The words each thread holds at `offsets` from its thread pointer (see
+/// [`tls_offsets`]): one read for each thread when they lie close together,
+/// until the walk's deadline. The threads read, in order.
+fn tls_words<const K: usize>(
+    w: &mut Window,
+    threads: &[StoppedThread],
+    offsets: [Option<u64>; K],
+) -> Vec<(u32, [Option<u64>; K])> {
+    let (lo, hi) = offsets.iter().flatten().fold((u64::MAX, 0), |(l, h), &o| (l.min(o), h.max(o)));
+    if lo > hi {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(threads.len());
+    for t in threads {
+        if w.budget.late_now() {
+            break;
+        }
+        // Where the word `o` bytes from the thread pointer is.
+        let at = |o: u64| if TLS_BELOW { t.tp.checked_sub(o) } else { t.tp.checked_add(o) };
+        let mut words = [None; K];
+        let span = match TLS_BELOW {
+            true => at(hi).zip(at(lo)),
+            false => at(lo).zip(at(hi)),
+        };
+        match span
+            .filter(|(start, end)| end - start < PAGE)
+            .and_then(|(s, e)| Some((s, read_bytes(w.mem, s, (e + 8 - s) as usize)?)))
+        {
+            Some((start, b)) => {
+                for (k, o) in offsets.iter().enumerate() {
+                    words[k] = o.and_then(at).map(|a| word(&b, (a - start) as usize));
+                }
+            }
+            None => {
+                for (k, o) in offsets.iter().enumerate() {
+                    words[k] = o.and_then(at).and_then(|a| read_bytes(w.mem, a, 8)).map(|b| word(&b, 0));
+                }
+            }
+        }
+        out.push((t.tid, words));
+    }
+    out
 }
 
 /// The brk heap: its `[heap]` mappings, which the kernel can show as
@@ -1469,7 +1574,7 @@ fn walk_within(
     let Some((_, l, arenas)) = chosen else {
         return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
     };
-    let mut unfinished = walk_arenas(mem, &mut w, maps, &data, threads, l, arenas, glibc.is_static());
+    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc.is_static());
     unfinished.walk.glibc = match &glibc.version {
         Some(v) => v.clone(),
         None if glibc.is_static() => format!("linked statically, {}", l.versions),
@@ -1785,7 +1890,6 @@ impl ChunkSet {
 /// walk's result is left to [`Unfinished::finish`], once they go on.
 #[allow(clippy::too_many_arguments)]
 fn walk_arenas(
-    mem: &dyn MemoryReader,
     w: &mut Window,
     maps: &[Vma],
     data: &[(u64, u64)],
@@ -2144,22 +2248,19 @@ fn walk_arenas(
             l.safe_linking = masked;
         }
     }
-    // Which thread owns which structure, and uses which arena.
+    // Which thread owns which structure, and uses which arena: where the C
+    // library keeps them in each thread's storage, which a few threads tell,
+    // then a read of each thread's.
     let mut owner: HashMap<u64, u32> = HashMap::new();
     let known: HashSet<u64> = structs.keys().copied().collect();
-    if let Some((_, held)) = tls_offset(mem, maps, threads, &known) {
-        for (tid, block) in
-            held.into_iter().filter(|(_, b)| by_addr.get(b.wrapping_sub(CHUNK_HDR)).is_some_and(candidate))
-        {
+    let arena_of: HashMap<u64, usize> = out.arenas.iter().enumerate().map(|(i, a)| (a.state, i)).collect();
+    let offsets = tls_offsets(w, maps, threads, [&|v| known.contains(&v), &|v| arena_of.contains_key(&v)]);
+    for (tid, [block, state]) in tls_words(w, threads, offsets) {
+        if let Some(block) = block.filter(|b| by_addr.get(b.wrapping_sub(CHUNK_HDR)).is_some_and(candidate)) {
             owner.insert(block, tid);
         }
-    }
-    let state_addrs: HashSet<u64> = states.iter().map(|s| s.addr).collect();
-    if let Some((_, held)) = tls_offset(mem, maps, threads, &state_addrs) {
-        for (tid, state) in held {
-            if let Some(a) = out.arenas.iter_mut().find(|a| a.state == state) {
-                a.threads.push(tid);
-            }
+        if let Some(&i) = state.and_then(|s| arena_of.get(&s)) {
+            out.arenas[i].threads.push(tid);
         }
     }
     for a in &mut out.arenas {
