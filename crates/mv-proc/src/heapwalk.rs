@@ -29,11 +29,13 @@
 //! The main arena's state is not an exported symbol. With other arenas, the
 //! ring leads to it; without, it is found by its shape: an empty bin is a
 //! pair of pointers to just before itself, and most bins of a program's
-//! arena are empty. Which thread owns which cache structure, and which
-//! arena each thread uses, is found in the threads' thread-local storage:
-//! glibc keeps both in thread-local variables, at the same offset from each
-//! thread's thread pointer, which the walker finds by looking for the
-//! known structures there.
+//! arena are empty. Each thread's cache structure, and the arena each
+//! thread uses, are found through the threads' thread-local storage: glibc
+//! keeps a pointer to each in a thread-local variable, at the same offset
+//! from every thread's thread pointer, which the walker finds by looking
+//! there for words that point at a block of a structure's size and at a
+//! known arena's state. A block shaped like a cache structure that no
+//! thread names is not taken for one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -646,16 +648,6 @@ impl<'a> Window<'a> {
         (self.mem.read(addr, &mut b) == Ok(8)).then(|| u64::from_le_bytes(b))
     }
 
-    /// `n` bytes at `addr` (8-aligned), through the window.
-    fn bytes(&mut self, addr: u64, n: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(n);
-        for at in (addr..addr.checked_add(n as u64)?).step_by(8) {
-            out.extend_from_slice(&self.u64(at)?.to_le_bytes());
-        }
-        out.truncate(n);
-        Some(out)
-    }
-
     /// Counts one step of a walk along chunks, at `p`: an error once the
     /// walk's budget has run out, here or before. The clock is read at the
     /// first step and every [`STEPS_PER_CLOCK`] steps after it; the steps
@@ -1042,28 +1034,81 @@ fn struct_sized(size: u64, l: &Layout) -> bool {
 /// key was found in their chunks.
 type Heads = (Vec<(usize, u64)>, HashMap<u64, u32>);
 
-/// A thread's cache structure, if the chunk whose block is at `block`
-/// holds one: every non-empty list starts at a chunk of its bin's size,
-/// which looks in use. Returns the list heads with their bins, and the key
-/// found in them.
-fn tcache_heads(w: &mut Window, block: u64, chunks: &Chunks, l: &Layout) -> Option<Heads> {
-    let b = w.bytes(block, l.tcache_struct_bytes)?;
+/// Key words read at most in a walk, from the chunks its caches list first
+/// (see [`read_cache`]): one key marks every cached chunk (glibc 2.34 on),
+/// or each cache's own, its structure's address (2.29 to 2.33), which a few
+/// tell.
+const KEY_READS: u32 = 256;
+
+/// How many words of threads' storage that point outside the memory a
+/// walk read it follows at most, reading the size field there, to tell
+/// whether they can name a cache structure (see [`walk_arenas`]).
+const TLS_POINTER_READS: u32 = 1024;
+
+/// The cache structure whose block is at `block`, as a thread's storage
+/// names it, wherever it lies, in a heap the walk read or not: a chunk of
+/// a structure's size, in use where the walk read it (`chunks`, in the
+/// memory read, `walked`); each of its list heads that lies in the memory
+/// read starts a chunk of its bin's size that looks in use. A head
+/// elsewhere is kept as it is: its chunks are not in the walk, but its key
+/// word is read all the same. Returns the list heads with their bins, and
+/// how often each key was found, read at [`KEY_READS`] heads at most across
+/// the walk (`key_reads`); `None` when no chunk of a structure's size is
+/// there, outside the memory read (the C library's own empty structure,
+/// which a thread names while caches are turned off); and why, when a
+/// structure there cannot be taken. Each head counts as a unit of the
+/// walk's work.
+fn read_cache(
+    w: &mut Window,
+    block: u64,
+    chunks: &Chunks,
+    walked: &dyn Fn(u64) -> bool,
+    l: &Layout,
+    key_reads: &mut u32,
+) -> Result<Option<Heads>, String> {
+    let in_walk = walked(block);
+    match chunks.get(block.wrapping_sub(CHUNK_HDR)) {
+        Some(c) if c.in_use() && struct_sized(c.size(), l) => {}
+        _ if in_walk => return Err(format!("no cache structure is at {block:#x}")),
+        _ => {}
+    }
+    if !block.is_multiple_of(16) {
+        return Err(format!("{block:#x} is no block's address"));
+    }
+    let b = read_bytes(w.mem, block - 8, 8 + l.tcache_struct_bytes)
+        .ok_or_else(|| format!("its cache structure at {block:#x} could not be read"))?;
+    if !in_walk && !struct_sized(word(&b, 0) & !SIZE_BITS, l) {
+        return Ok(None);
+    }
     let mut heads = Vec::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
     for i in 0..l.tcache_bins {
-        let e = word(&b, l.tcache_entries + 8 * i);
+        let e = word(&b, 8 + l.tcache_entries + 8 * i);
         if e == 0 {
             continue;
         }
-        let c = chunks.get(e.wrapping_sub(CHUNK_HDR))?;
-        if !c.in_use() || tcache_bin(c.size(), l.tcache_bins) != Some(i) {
-            return None;
+        if w.budget.late() {
+            return Err("the time ran out while its cache structure was read".into());
         }
-        // The chunk keeps only a fingerprint of its block's second word.
-        *keys.entry(w.word(e.wrapping_add(8)).unwrap_or(0)).or_default() += 1;
+        match chunks.get(e.wrapping_sub(CHUNK_HDR)) {
+            Some(c) if c.in_use() && tcache_bin(c.size(), l.tcache_bins) == Some(i) => {}
+            _ if walked(e) => {
+                return Err(format!(
+                    "its cache structure at {block:#x} lists {e:#x}, which is no block of its list's size in use"
+                ));
+            }
+            _ => {}
+        }
+        if *key_reads < KEY_READS {
+            *key_reads += 1;
+            // The chunk keeps only a fingerprint of its block's second word.
+            if let Some(key) = w.word(e.wrapping_add(8)) {
+                *keys.entry(key).or_default() += 1;
+            }
+        }
         heads.push((i, e));
     }
-    Some((heads, keys))
+    Ok(Some((heads, keys)))
 }
 
 /// Whether the static thread-local blocks lie below the thread pointer, as
@@ -1113,19 +1158,25 @@ const TLS_SAMPLE_MAX: usize = 256;
 /// thread pointer, where the C library's variables are. The threads are
 /// read in order, the main thread first: [`TLS_SAMPLE`] of them, and more,
 /// up to [`TLS_SAMPLE_MAX`], while a target has no vote, until the walk's
-/// deadline.
+/// deadline. Also says how many threads' storage it looked at (the first
+/// so many), and how many of those it could not read.
 fn tls_offsets<const K: usize>(
     w: &mut Window,
     maps: &[Vma],
     threads: &[StoppedThread],
     targets: [&dyn Fn(u64) -> bool; K],
-) -> [Option<u64>; K] {
+) -> ([Option<u64>; K], usize, usize) {
     let mut votes: [BTreeMap<u64, u32>; K] = std::array::from_fn(|_| BTreeMap::new());
+    let (mut looked, mut unreadable) = (0, 0);
     for (n, t) in threads.iter().enumerate() {
         if n >= TLS_SAMPLE_MAX || n >= TLS_SAMPLE && votes.iter().all(|v| !v.is_empty()) || w.budget.late_now() {
             break;
         }
-        let Some(b) = tls_window(w.mem, maps, t.tp) else { continue };
+        looked += 1;
+        let Some(b) = tls_window(w.mem, maps, t.tp) else {
+            unreadable += 1;
+            continue;
+        };
         for i in (0..b.len() / 8 * 8).step_by(8) {
             let v = word(&b, i);
             if v == 0 {
@@ -1139,7 +1190,8 @@ fn tls_offsets<const K: usize>(
             }
         }
     }
-    votes.map(|v| v.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(&offset, _)| offset))
+    let offsets = votes.map(|v| v.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(&offset, _)| offset));
+    (offsets, looked, unreadable)
 }
 
 /// The words each thread holds at `offsets` from its thread pointer (see
@@ -1693,6 +1745,9 @@ struct Unfinished {
     raws: Vec<Raw>,
     keep: usize,
     keyed: ChunkSet,
+    /// Chunks whose state the walk could not tell (see `walk_arenas`): left
+    /// out of its result, with their memory, which stays unknown.
+    unknown: ChunkSet,
     /// The blocks mapped on their own, in address order.
     mapped: Vec<Chunk>,
     l: Layout,
@@ -1712,6 +1767,7 @@ impl Unfinished {
             raws: Vec::new(),
             keep: 0,
             keyed: ChunkSet::new(0),
+            unknown: ChunkSet::new(0),
             mapped: Vec::new(),
             l,
             structs: HashSet::new(),
@@ -1723,12 +1779,24 @@ impl Unfinished {
     /// The walk's result: every chunk kept, with its state, in address
     /// order.
     fn finish(self) -> HeapWalk {
-        let Unfinished { mut walk, mut raws, keep, keyed, mapped, l, structs, owner, cached_by } = self;
+        let Unfinished { mut walk, mut raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by } = self;
         raws.truncate(keep);
+        // The memory of the chunks left unknown, runs of them joined.
+        let mut holes: Vec<(u64, u64)> = Vec::new();
         // In place: a chunk read takes as much memory as the chunk it becomes.
         let mut chunks: Vec<Chunk> = raws
             .into_iter()
             .enumerate()
+            .filter(|(i, r)| {
+                if !unknown.contains(*i) {
+                    return true;
+                }
+                match holes.last_mut() {
+                    Some(last) if last.1 == r.addr => last.1 += r.size(),
+                    _ => holes.push((r.addr, r.addr + r.size())),
+                }
+                false
+            })
             .map(|(i, r)| {
                 let block = r.addr + CHUNK_HDR;
                 let state = if r.top() {
@@ -1756,8 +1824,33 @@ impl Unfinished {
         // back (in place: no chunk is copied).
         chunks.shrink_to_fit();
         walk.chunks = chunks;
+        // The memory of chunks left unknown is not the walk's to account
+        // for: it stays as it was.
+        if !holes.is_empty() {
+            holes.sort_unstable();
+            walk.regions = without(&walk.regions, &holes);
+        }
         walk
     }
+}
+
+/// `regions` less `holes` (in address order, apart), each region's parts
+/// where it was.
+fn without(regions: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(regions.len());
+    for &(start, end) in regions {
+        let mut at = start;
+        for &(s, e) in holes[holes.partition_point(|h| h.1 <= start)..].iter().take_while(|h| h.0 < end) {
+            if s > at {
+                out.push((at, s));
+            }
+            at = at.max(e);
+        }
+        if at < end {
+            out.push((at, end));
+        }
+    }
+    out
 }
 
 /// Adds `mapped` to `chunks`, both in address order, in place: from the
@@ -2303,28 +2396,111 @@ fn walk_arenas(
         before: Vec::new(),
         spans: Vec::new(),
     });
-    // Threads' cache structures, and the key that marks cached chunks.
-    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
-    let mut keys: HashMap<u64, u32> = HashMap::new();
+    // Threads' cache structures, and the key that marks cached chunks: each
+    // thread's structure where its storage says it is, read wherever it
+    // lies, in a heap walked or not (a heap left out can hold the cache of
+    // a thread whose cached chunks lie in heaps walked). The C library
+    // keeps it in a thread-local variable (`tcache`), at the same distance
+    // from the thread pointer in every thread, which a few threads tell
+    // (see `tls_offsets`), then a read of each thread's. A block shaped
+    // like a structure that no thread names is not taken: a program can
+    // make any number of them, their lists running anywhere. Which arena each
+    // thread uses comes the same way (`thread_arena`).
+    let mem = w.mem;
+    let anon = anonymous_areas(maps);
+    let in_anon = |v: u64| anon.get(anon.partition_point(|&(_, e)| e <= v)).is_some_and(|&(s, _)| s <= v);
+    let walked =
+        |v: u64| by_region.get(by_region.partition_point(|g| g.region.1 <= v)).is_some_and(|g| g.region.0 <= v);
     // The chunks that could hold one (by the layout as found: the sizes do
     // not change with what the caches tell below).
     let shape = l;
     let candidate = move |r: &Raw| r.in_use() && struct_sized(r.size(), &shape);
-    for r in &raws {
-        if w.budget.late() {
+    // Whether a word in a thread's storage can name a structure: a block in
+    // anonymous memory, at a chunk of a structure's size that looks in use
+    // where the walk read it, or whose size field says so elsewhere.
+    let pointer_reads = std::cell::Cell::new(0u32);
+    let names_struct = |v: u64| {
+        v.is_multiple_of(16)
+            && in_anon(v)
+            && match by_addr.get(v.wrapping_sub(CHUNK_HDR)) {
+                Some(r) => candidate(r),
+                None if walked(v) => false,
+                None => {
+                    pointer_reads.set(pointer_reads.get() + 1);
+                    pointer_reads.get() <= TLS_POINTER_READS
+                        && read_bytes(mem, v - 8, 8).is_some_and(|b| struct_sized(word(&b, 0) & !SIZE_BITS, &shape))
+                }
+            }
+    };
+    let arena_of: HashMap<u64, usize> = out.arenas.iter().enumerate().map(|(i, a)| (a.state, i)).collect();
+    let ([struct_at, state_at], looked, unreadable) =
+        tls_offsets(w, maps, threads, [&names_struct, &|v| arena_of.contains_key(&v)]);
+    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
+    let mut owner: HashMap<u64, u32> = HashMap::new();
+    let mut keys: HashMap<u64, u32> = HashMap::new();
+    let mut key_reads = 0;
+    // How many threads have a cache the walk could not read, and why, the
+    // first's.
+    let (mut unread, mut why): (usize, Option<String>) = (0, None);
+    let words = tls_words(w, threads, [struct_at, state_at]);
+    for (n, &(tid, [block, state])) in words.iter().enumerate() {
+        // A structure is read whole, a system call: the clock is read for
+        // each.
+        if struct_at.is_some() && w.budget.late_now() {
+            unread += words.len() - n;
+            why.get_or_insert("the time ran out before it was read".into());
             break;
         }
-        if !candidate(r) {
+        if let Some(&i) = state.and_then(|s| arena_of.get(&s)) {
+            out.arenas[i].threads.push(tid);
+        }
+        if struct_at.is_none() {
             continue;
         }
-        if let Some((heads, k)) = tcache_heads(w, r.addr + CHUNK_HDR, &by_addr, &l)
-            && !heads.is_empty()
-        {
-            structs.insert(r.addr + CHUNK_HDR, heads);
-            for (key, n) in k {
-                *keys.entry(key).or_default() += n;
+        let failed = match block {
+            None => "its storage could not be read".to_string(),
+            // No cache yet, or the C library's own, outside the heap.
+            Some(b) if b == 0 || !in_anon(b) => continue,
+            Some(b) => match read_cache(w, b, &by_addr, &walked, &l, &mut key_reads) {
+                Ok(Some((heads, k))) => {
+                    for (key, n) in k {
+                        *keys.entry(key).or_default() += n;
+                    }
+                    structs.insert(b, heads);
+                    owner.insert(b, tid);
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(e) => {
+                    // A chunk of a structure's size the thread names is its
+                    // structure, though its lists do not hold together.
+                    if by_addr.get(b - CHUNK_HDR).is_some_and(candidate) {
+                        owner.insert(b, tid);
+                    }
+                    e
+                }
+            },
+        };
+        unread += 1;
+        why.get_or_insert(format!("thread {tid}: {failed}"));
+    }
+    if struct_at.is_some() && words.len() < threads.len() {
+        // The threads the deadline left out (then no heap is classified).
+        unread += threads.len() - words.len();
+        why.get_or_insert("the time ran out before it was read".into());
+    } else if struct_at.is_none() && looked - unreadable < threads.len() {
+        // No thread looked at has a cache; those not looked at, or whose
+        // storage could not be read, may.
+        unread += threads.len() - (looked - unreadable);
+        why.get_or_insert(match unreadable == looked {
+            true => "the threads' storage could not be read".into(),
+            false => {
+                format!("no cache was found in the storage of the first {looked} threads, which the others may have")
             }
-        }
+        });
+    }
+    for a in &mut out.arenas {
+        a.threads.sort_unstable();
     }
     let key = keys.into_iter().max_by_key(|&(_, n)| n).map(|(k, _)| k);
     if is_static && l.versions == GLIBC_2_30.versions {
@@ -2335,24 +2511,6 @@ fn walk_arenas(
         if let Some(masked) = masked_links(&structs, &by_addr) {
             l.safe_linking = masked;
         }
-    }
-    // Which thread owns which structure, and uses which arena: where the C
-    // library keeps them in each thread's storage, which a few threads tell,
-    // then a read of each thread's.
-    let mut owner: HashMap<u64, u32> = HashMap::new();
-    let known: HashSet<u64> = structs.keys().copied().collect();
-    let arena_of: HashMap<u64, usize> = out.arenas.iter().enumerate().map(|(i, a)| (a.state, i)).collect();
-    let offsets = tls_offsets(w, maps, threads, [&|v| known.contains(&v), &|v| arena_of.contains_key(&v)]);
-    for (tid, [block, state]) in tls_words(w, threads, offsets) {
-        if let Some(block) = block.filter(|b| by_addr.get(b.wrapping_sub(CHUNK_HDR)).is_some_and(candidate)) {
-            owner.insert(block, tid);
-        }
-        if let Some(&i) = state.and_then(|s| arena_of.get(&s)) {
-            out.arenas[i].threads.push(tid);
-        }
-    }
-    for a in &mut out.arenas {
-        a.threads.sort_unstable();
     }
     // Which cache each cached chunk is in: follow the masked chains.
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
@@ -2401,6 +2559,19 @@ fn walk_arenas(
     for k in keys {
         prints[(fingerprint(k) / 64) as usize] |= 1 << (fingerprint(k) % 64);
     }
+    // A cache the walk could not read can hold chunks that look in use. The
+    // key tells them, though not whose they are, where one key marks every
+    // cache's (glibc 2.34 on) and another cache gave it; otherwise each
+    // chunk such a cache could hold is left unknown, and the walk says so.
+    let unsure = unread > 0 && (l.key_is_struct || key.is_none());
+    let could_be_cached = |i: usize, r: &Raw| {
+        tcache_bin(r.size(), l.tcache_bins).is_some()
+            && !fast.contains(i)
+            && !(struct_sized(r.size(), &l) && owner.contains_key(&(r.addr + CHUNK_HDR)))
+    };
+    let mut unknown = ChunkSet::new(raws.len());
+    // How many of the heaps classified hold.
+    let mut unknown_kept = 0;
     // Heap by heap, in the order read, so that the heaps classified in time
     // are the first chunks read, kept, and the others left out.
     let mut keyed = ChunkSet::new(raws.len());
@@ -2411,24 +2582,48 @@ fn walk_arenas(
     let mut near = 0u64;
     if !w.budget.late {
         'segs: for s in &segs {
+            let mut here = 0;
             for i in s.chunks.clone() {
                 if w.budget.late() {
                     break 'segs;
                 }
                 let r = &raws[i];
-                let print = r.fingerprint();
-                if r.top() || !r.in_use() || prints[(print / 64) as usize] >> (print % 64) & 1 == 0 {
+                if r.top() || !r.in_use() {
                     continue;
                 }
-                let at = r.addr + CHUNK_HDR + 8;
-                let word = if at.wrapping_sub(near) < WINDOW { w.u64(at) } else { w.word(at) };
-                near = at;
+                let print = r.fingerprint();
+                let word = if prints[(print / 64) as usize] >> (print % 64) & 1 == 0 {
+                    None
+                } else {
+                    let at = r.addr + CHUNK_HDR + 8;
+                    let close = at.wrapping_sub(near) < WINDOW;
+                    near = at;
+                    if close { w.u64(at) } else { w.word(at) }
+                };
                 if word.is_some_and(is_key) {
                     keyed.insert(i);
+                } else if unsure && could_be_cached(i, r) {
+                    unknown.insert(i);
+                    here += 1;
                 }
             }
+            unknown_kept += here;
             classified += 1;
         }
+    }
+    if unread > 0 && classified > 0 {
+        let why = why.unwrap_or_default();
+        let (whose, them) = match unread {
+            1 => ("a thread's cache was".to_string(), "it"),
+            n => (format!("the caches of {n} threads were"), "them"),
+        };
+        out.skipped.push(match unsure {
+            true => format!("{whose} not read ({why}): {unknown_kept} chunks that could be in {them} are left unknown"),
+            false => format!(
+                "{whose} not read ({why}): the chunks in {them} are told by the key that marks cached chunks, \
+                 but not whose they are"
+            ),
+        });
     }
     for s in &segs[classified..] {
         out.regions.retain(|&r| r != s.region);
@@ -2488,6 +2683,9 @@ fn walk_arenas(
     for (&block, heads) in &structs {
         if w.budget.late() {
             break;
+        }
+        if heads.is_empty() {
+            continue;
         }
         let mut bins = Vec::new();
         for &(i, head) in heads {
@@ -2557,7 +2755,7 @@ fn walk_arenas(
     out.regions.sort_unstable();
     let keep = segs.get(classified).map_or(raws.len(), |s| s.chunks.start);
     let structs = structs.into_keys().collect();
-    Unfinished { walk: out, raws, keep, keyed, mapped, l, structs, owner, cached_by }
+    Unfinished { walk: out, raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by }
 }
 
 /// glibc's default trim threshold, used when `mp_` was not found.
@@ -3733,6 +3931,146 @@ mod tests {
             assert!(cut.arenas.iter().all(|a| a.bins.is_empty() && a.fast.is_empty()) && cut.caches.is_empty());
             assert!(cut.skipped.iter().any(|m| m.contains("bins and caches were all counted")), "{:?}", cut.skipped);
         }
+    }
+
+    /// The block of the cache structure of thread 42 in a heap image (see
+    /// [`heap_image`]), right after its arena's state.
+    fn image_cache(img: &Image, l: &Layout) -> u64 {
+        let h = img.parts[1].0;
+        (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16)
+    }
+
+    /// A thread's cache structure is read where its storage says it is, in a
+    /// heap the walk left out too: the chunks it lists in the heaps walked are
+    /// cached, not in use. Before, structures were looked for among the chunks
+    /// walked only, and with a thread's heap left out (damaged, or not reached
+    /// in time), its cached chunks in the main arena were taken for blocks in
+    /// use.
+    #[test]
+    fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
+        for l in image_layouts() {
+            let img = heap_image(&l, 3, false);
+            // The thread arena's heap damaged right after the structure:
+            // the walk leaves it out.
+            let (h, tc) = (img.parts[1].0, image_cache(&img, &l));
+            img.mem.put_u64(tc - CHUNK_HDR + l.tcache_struct_chunk + 8, 0xffff_ffff_ffff_ffc1);
+            let glibc = Glibc::with_layout("libc.so.6", l);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            let damaged = format!("heap at {h:#x}: damaged at");
+            assert!(walk.skipped.iter().any(|m| m.starts_with(&damaged)), "{l:?}: {:?}", walk.skipped);
+            assert!(!walk.skipped.iter().any(|m| m.contains("cache")), "{l:?}: {:?}", walk.skipped);
+            let (b, e) = img.parts[0];
+            let mut cached = 0;
+            for &(addr, made) in img.chunks.iter().filter(|c| (b..e).contains(&c.0)) {
+                let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);
+                match made {
+                    // Whose: the chain that lists it may run through the
+                    // heap left out.
+                    ChunkState::Tcache { .. } => {
+                        assert!(matches!(found, Some(ChunkState::Tcache { .. })), "{l:?}: {addr:#x} {found:?}");
+                        cached += 1;
+                    }
+                    s => assert_eq!(found, Some(s), "{l:?}: {addr:#x}"),
+                }
+            }
+            assert!(cached > 0, "{l:?}: no chunk of the main arena cached");
+            assert!(walk.caches.iter().any(|c| c.addr == tc && c.tid == 42), "{l:?}: {:?}", walk.caches);
+        }
+    }
+
+    /// A thread's cache that cannot be read (here its first list starts at a
+    /// chunk of another list's size), when no other cache gives the key that
+    /// marks cached chunks, leaves every chunk that looks in use and that it
+    /// could hold unknown: left out of the walk with its memory, which the walk
+    /// says. Before, they were taken for blocks in use, the cached ones among
+    /// them.
+    #[test]
+    fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
+        for l in image_layouts() {
+            let img = heap_image(&l, 4, false);
+            let tc = image_cache(&img, &l);
+            img.mem.put_u64(tc + l.tcache_entries as u64, tc);
+            let glibc = Glibc::with_layout("libc.so.6", l);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            let said: Vec<&String> =
+                walk.skipped.iter().filter(|m| m.starts_with("a thread's cache was not read")).collect();
+            assert_eq!(said.len(), 1, "{l:?}: {:?}", walk.skipped);
+            assert!(said[0].contains("thread 42") && said[0].ends_with("could be in it are left unknown"), "{said:?}");
+            assert_eq!(walk.skipped.len(), 1, "{l:?}: {:?}", walk.skipped);
+            let covered = |a: u64| walk.regions.iter().any(|&(s, e)| (s..e).contains(&a));
+            let (mut unknown, mut cached) = (0, 0);
+            for &(addr, made) in &img.chunks {
+                let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);
+                let size = img.mem.get_u64(addr + 8) & !SIZE_BITS;
+                let could = tcache_bin(size, l.tcache_bins).is_some();
+                match made {
+                    ChunkState::InUse | ChunkState::Tcache { .. } if could => {
+                        assert_eq!(found, None, "{l:?}: {addr:#x}, made {made:?}");
+                        assert!(!covered(addr), "{l:?}: {addr:#x}'s memory taken as known");
+                        unknown += 1;
+                        cached += matches!(made, ChunkState::Tcache { .. }) as u32;
+                    }
+                    s => {
+                        assert_eq!(found, Some(s), "{l:?}: {addr:#x}");
+                        assert!(covered(addr));
+                    }
+                }
+            }
+            assert!(cached > 0, "{l:?}: no cached chunk in the image");
+            assert!(said[0].contains(&format!(": {unknown} chunks")), "{l:?}: {unknown} left unknown: {said:?}");
+        }
+    }
+
+    /// A block shaped like a cache structure that no thread's storage names is
+    /// not taken for one, however its lists look: a program can make any number
+    /// of them. Before, every chunk of a structure's size whose lists start at
+    /// chunks of their bins' sizes was taken for one, its lists followed, and
+    /// the chunks in them taken for cached ones; and the structure of a thread
+    /// whose cache was empty for a block in use.
+    #[test]
+    fn a_block_shaped_like_a_cache_structure_that_no_thread_names_is_not_one() {
+        let l = L;
+        let h = 0x7f00_0000_0000u64;
+        let mem = Fake::default();
+        mem.0.borrow_mut().insert(h, vec![0; 0x10000]);
+        let maps = vec![anon(h, h + 0x10000, "rw-p"), anon(h + 0x10000, h + HEAP_MAX, "---p")];
+        for (i, v) in [h + l.heap_info, 0, 0x10000, 0x10000, 4096].into_iter().enumerate() {
+            mem.put_u64(h + 8 * i as u64, v);
+        }
+        // Thread 42's cache structure, empty; a block shaped like one; a
+        // block of 0x30 bytes that the shape lists, its second word a key;
+        // the top chunk.
+        let tc = (h + l.heap_info + l.state_size + CHUNK_HDR).next_multiple_of(16) - CHUNK_HDR;
+        let shape = tc + l.tcache_struct_chunk;
+        let block = shape + l.tcache_struct_chunk;
+        let top = block + 0x30;
+        header(&mem, tc, l.tcache_struct_chunk, true);
+        header(&mem, shape, l.tcache_struct_chunk, true);
+        header(&mem, block, 0x30, true);
+        header(&mem, top, h + 0x10000 - top, true);
+        state(&mem, &l, h + l.heap_info, top, h + l.heap_info);
+        mem.put_u64(shape + 16 + l.tcache_entries as u64 + 8, block + 16);
+        mem.put_u64(block + 16, (block + 16) >> 12);
+        mem.put_u64(block + 24, 0x5a5a_1234_9876_a5a5);
+        let tp = 0x7e00_0000_8000u64;
+        mem.0.borrow_mut().insert(if TLS_BELOW { tp - TLS_WINDOW } else { tp }, vec![0; TLS_WINDOW as usize]);
+        mem.put_u64(tls_at(tp, 0x40), tc + 16);
+        mem.put_u64(tls_at(tp, 0x48), h + l.heap_info);
+        let threads = [StoppedThread { tid: 42, tp, ip: 0, regs: [0; REGISTER_NAMES.len()], signal: 0 }];
+        let glibc = Glibc::with_layout("libc.so.6", l);
+        let walk = walk(&mem, &maps, &threads, &glibc, false, far()).unwrap().unwrap();
+        let states: Vec<(u64, ChunkState)> = walk.chunks.iter().map(|c| (c.addr, c.state)).collect();
+        assert_eq!(
+            states,
+            vec![
+                (tc, ChunkState::TcacheStruct { tid: 42 }),
+                (shape, ChunkState::InUse),
+                (block, ChunkState::InUse),
+                (top, ChunkState::Top)
+            ]
+        );
+        assert!(walk.caches.is_empty(), "{:?}", walk.caches);
+        assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
     }
 
     /// A list of free chunks that loops is counted once through, and the walk
