@@ -180,9 +180,17 @@ pub fn is_alive(pid: u32) -> bool {
 /// later process with the same pid differs in (by at least the 10 ms the
 /// kernel counts it in: far less than the pids of a machine take to come
 /// round).
+///
+/// It also keeps who owned the process's files in /proc when it was made
+/// (see [`owner`]), which says whether the process has come to run as
+/// another user since: one that executed a set-user-ID program, say, which
+/// its own user may no longer read.
 pub struct Pin {
     pid: u32,
     by: Held,
+    owner: Option<u32>,
+    /// The owner was seen to change: it stays changed.
+    changed: std::sync::atomic::AtomicBool,
 }
 
 enum Held {
@@ -203,20 +211,52 @@ impl Pin {
         if fd >= 0 {
             // SAFETY: a descriptor just opened, which nothing else owns.
             let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) };
-            return Ok(Pin { pid, by: Held::Descriptor(fd) });
+            return Ok(Pin::by(pid, Held::Descriptor(fd)));
         }
         let e = io::Error::last_os_error();
         if e.raw_os_error() != Some(libc::ENOSYS) {
             return Err(e);
         }
         match started(pid) {
-            Some((start, _)) => Ok(Pin { pid, by: Held::Start(start) }),
+            Some((start, _)) => Ok(Pin::by(pid, Held::Start(start))),
             None => Err(io::Error::from_raw_os_error(libc::ESRCH)),
         }
     }
 
+    /// A pin of `pid` by `by`, with the owner of its files in /proc now:
+    /// the pinned process's if the pin still holds once it is read, which
+    /// whoever made the pin asks before trusting anything read by the pid.
+    fn by(pid: u32, by: Held) -> Pin {
+        Pin { pid, by, owner: owner(pid), changed: std::sync::atomic::AtomicBool::new(false) }
+    }
+
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Who owned the process's files in /proc when it was pinned (see
+    /// [`owner`]); `None` if they could not be read.
+    pub fn owner(&self) -> Option<u32> {
+        self.owner
+    }
+
+    /// Whether the process, which has not ended, is now another user's
+    /// than when it was pinned: its files in /proc have another owner (see
+    /// [`owner`]), executing a set-user-ID program, say, or making itself
+    /// undumpable. Once seen, it stays so, also if the owner changes back.
+    /// A process that has ended has not changed its owner: it has ended.
+    pub fn changed_owner(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.changed.load(Relaxed) {
+            return true;
+        }
+        // Read first, then asked whether it ended: the owner read is the
+        // pinned process's if it had not ended by then.
+        if owner(self.pid) == self.owner || self.ended() {
+            return false;
+        }
+        self.changed.store(true, Relaxed);
+        true
     }
 
     /// Whether the process has ended: it exited, whether its parent has
@@ -268,6 +308,18 @@ impl Pin {
             Held::Start(start) => matches!(started(self.pid), Some((s, _)) if s == *start),
         }
     }
+}
+
+/// Who owns the files of process `pid` in /proc: the user it runs as (its
+/// effective user) while that user may read its memory, and root once it
+/// may not, as after it executed a set-user-ID program or made itself
+/// undumpable. The kernel lets a process of another user than root read
+/// or trace only those of the same user it may read. Not its directory,
+/// which is its effective user's whatever it may read (`task_dump_owner`
+/// in the kernel's fs/proc/base.c): a file in it, `stat`.
+pub fn owner(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(proc_path(pid, "stat")).ok().map(|m| m.uid())
 }
 
 /// The pins that guard their pid (see [`Pin::guard`]).
@@ -347,7 +399,7 @@ mod tests {
         assert!(matches!(pin.by, Held::Descriptor(_)), "this kernel has pidfds");
         let (start, running) = started(pid).expect("the start time of sleep");
         assert!(running);
-        let by_start = Pin { pid, by: Held::Start(start) };
+        let by_start = Pin::by(pid, Held::Start(start));
         for p in [&pin, &by_start] {
             assert_eq!((p.pid(), p.ended(), p.holds()), (pid, false, true));
         }
@@ -367,7 +419,7 @@ mod tests {
             assert_eq!((p.ended(), p.holds()), (true, false));
         }
         // A later process with that pid is not the one pinned.
-        let later = Pin { pid: std::process::id(), by: Held::Start(start) };
+        let later = Pin::by(std::process::id(), Held::Start(start));
         assert_eq!((later.ended(), later.holds()), (true, false));
         // No such process; a thread that does not lead its process.
         assert_eq!(Pin::new(u32::MAX >> 1).err().and_then(|e| e.raw_os_error()), Some(libc::ESRCH));

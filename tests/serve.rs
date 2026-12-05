@@ -228,3 +228,82 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A process served that comes to run as another user, one its own user
+/// may not read, is read no more (found by a review): before, a process
+/// of a user's that executed a set-user-ID program was read by root's
+/// serve for any process of that user. Here a process of nobody's makes
+/// itself undumpable, which gives its files in /proc to root as a
+/// set-user-ID program's are, and a read of its memory that serve made
+/// before is refused after, saying why. As root only.
+#[test]
+fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
+    use mv_format::wire::{self, Reply, Request, ToServer, ToViewer};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    if !is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mviewer-serve-owner-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("serve.sock");
+    let script = "import ctypes, sys, time\nprint('ready', flush=True)\nsys.stdin.readline()\n\
+                  ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nprint('undumpable', flush=True)\ntime.sleep(600)";
+    let mut program = Command::new("python3")
+        .args(["-c", script])
+        .uid(65534)
+        .gid(65534)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting python3 as nobody");
+    let pid = program.id();
+    let (mut tell, mut said) = (program.stdin.take().unwrap(), BufReader::new(program.stdout.take().unwrap()).lines());
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mviewer"));
+    cmd.args(["serve", &pid.to_string(), "--socket"]).arg(&socket).stdin(Stdio::null()).stdout(Stdio::null());
+    for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
+        cmd.env_remove(var);
+    }
+    let mut s = Serve { serve: cmd.spawn().expect("starting mviewer serve"), program: vec![pid] };
+    assert_eq!(said.next().unwrap().unwrap(), "ready");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut viewer = loop {
+        if let Ok(viewer) = UnixStream::connect(&socket) {
+            break viewer;
+        }
+        assert!(Instant::now() < deadline, "serve never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    viewer.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut reader = viewer.try_clone().unwrap();
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let stack = maps
+        .lines()
+        .find(|l| l.ends_with("[stack]"))
+        .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
+        .expect("the stack of python3");
+    let mut read = |id| {
+        let request = ToServer::For { pid, request: Request::Read { id, addr: stack, len: 16 } };
+        wire::write_frame(&mut viewer, &request).unwrap();
+        loop {
+            match wire::read_frame::<ToViewer>(&mut reader).expect("a frame from serve in time") {
+                ToViewer::Reply { id: of, reply } if of == id => return reply,
+                _ => continue,
+            }
+        }
+    };
+    assert!(matches!(read(1), Reply::Memory(Ok(ref bytes)) if bytes.len() == 16), "serve read nothing before");
+    writeln!(tell, "go").unwrap();
+    assert_eq!(said.next().unwrap().unwrap(), "undumpable");
+    match read(2) {
+        Reply::Memory(Err(why)) => assert!(why.contains("another user"), "{why}"),
+        other => panic!("serve read the process as another user's: {other:?}"),
+    }
+    drop(read);
+    let _ = s.serve.kill();
+    let _ = s.serve.wait();
+    let _ = program.kill();
+    let _ = program.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

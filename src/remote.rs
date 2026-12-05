@@ -384,6 +384,9 @@ struct Process {
     /// It exited: its handles are gone, and requests are answered that the
     /// program has ended.
     exited: AtomicBool,
+    /// It came to run as another user (see [`target::Pin::changed_owner`]),
+    /// and its stream was cut there: nothing more of it is sent.
+    foreign: AtomicBool,
     forwarder: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -420,6 +423,7 @@ impl Process {
             collectors: Mutex::new(Some(c)),
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
             forwarder: Mutex::new(None),
         });
         let (server_, p_) = (server.clone(), p.clone());
@@ -477,13 +481,19 @@ impl Process {
     /// Answers a request of a viewer: every request that waits for an answer
     /// gets one, its result or why it was not made. Nothing is asked of a
     /// process that has ended: by its pid, it would be asked of the process
-    /// that has the pid next.
+    /// that has the pid next; nor of one that runs as another user now, which
+    /// its own user may not read.
     fn handle(&self, viewer: &Arc<Viewer>, request: Request) {
         let handles = lock(&self.handles);
-        let Some(h) = handles.as_ref().filter(|_| !self.pin.ended()) else {
+        let unserved = lost(&self.pin);
+        let Some(h) = handles.as_ref().filter(|_| unserved.is_none()) else {
             drop(handles);
-            let ended = self.exited.load(Ordering::Relaxed) || self.pin.ended();
-            refuse(viewer, self.pid, request, if ended { ENDED } else { "serve no longer collects from this process" });
+            let why = match unserved {
+                Some(why) => why,
+                None if self.exited.load(Ordering::Relaxed) => ENDED,
+                None => "serve no longer collects from this process",
+            };
+            refuse(viewer, self.pid, request, why);
             return;
         };
         match request {
@@ -551,8 +561,12 @@ impl Process {
                     buf
                 });
                 // Read by pid: what was read is this process's only if it
-                // had not ended once read.
-                let read = if self.pin.ended() { Err(ENDED.into()) } else { read };
+                // had not ended once read, and its user's to read only if
+                // it did not run as another user by then.
+                let read = match lost(&self.pin) {
+                    Some(why) => Err(why.into()),
+                    None => read,
+                };
                 viewer.send(&ToViewer::Reply { id, reply: Reply::Memory(read) });
             }
             // Scans take a while: in the viewer's scan thread, so that focus
@@ -602,16 +616,32 @@ impl Process {
     /// A copy goes with the mark it was asked for, as when a copy fails.
     /// Gives the warnings that say what was not kept, and that a viewer's
     /// mark after the end was not set.
+    ///
+    /// Of a process that has come to run as another user (see
+    /// [`target::Pin::changed_owner`]), which its own user may no longer
+    /// read, nothing is sent from the program it executed as that user
+    /// on, nor, if no such program is in the batch, from the batch in
+    /// which the change was seen on (found by a review): its copies and
+    /// walks are taken out as after its end, and the viewers are told.
     fn unless_ended(&self, events: &mut Vec<mv_core::Event>) -> Vec<ToViewer> {
-        // Where what follows the end starts.
-        let end = if self.exited.load(Ordering::Relaxed) {
-            0
+        let lost = lost(&self.pin);
+        let mut notes = Vec::new();
+        // Where what is not sent starts, and why.
+        let (end, why_after) = if self.exited.load(Ordering::Relaxed) {
+            (0, ENDED)
+        } else if self.foreign.load(Ordering::Relaxed) {
+            (0, ANOTHER_USER)
+        } else if lost == Some(ANOTHER_USER) {
+            self.foreign.store(true, Ordering::Relaxed);
+            notes.push(format!("nothing more of this process is served: {ANOTHER_USER}"));
+            (events.iter().position(|e| matches!(e.body, Body::Exec { .. })).unwrap_or(0), ANOTHER_USER)
         } else {
-            events.iter().position(|e| matches!(e.body, Body::Exit(_))).map_or(events.len(), |at| at + 1)
+            (events.iter().position(|e| matches!(e.body, Body::Exit(_))).map_or(events.len(), |at| at + 1), ENDED)
         };
         let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
-        let by_pid = events[..end].iter().any(made) && self.pin.ended();
-        if end == events.len() && !by_pid {
+        let by_pid = events[..end].iter().any(made) && lost.is_some();
+        let why_by_pid = lost.unwrap_or(ENDED);
+        if end == events.len() && !by_pid && notes.is_empty() {
             return Vec::new();
         }
         let copies: Vec<(u64, Arc<str>)> = events
@@ -622,24 +652,24 @@ impl Process {
                 _ => None,
             })
             .collect();
-        let mut notes = Vec::new();
         let mut at = 0;
         events.retain(|e| {
             let after = at >= end;
             at += 1;
+            let why = if after { why_after } else { why_by_pid };
             match &e.body {
                 Body::Contents(c) if after || by_pid => {
-                    notes.push(format!("{} at {}: {ENDED}", mv_core::contents::NOT_KEPT, c.label));
+                    notes.push(format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, c.label));
                     false
                 }
                 Body::HeapWalk(_) if after || by_pid => {
-                    notes.push(format!("the heap could not be walked: {ENDED}"));
+                    notes.push(format!("the heap could not be walked: {why}"));
                     false
                 }
                 Body::Mark { label } if copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label) => false,
                 // A viewer's, which serve took as the process ended.
                 Body::Mark { .. } if after && e.src == mv_core::Source::Launcher => {
-                    notes.push(format!("{}: {ENDED}", mv_core::MARK_NOT_SET));
+                    notes.push(format!("{}: {why}", mv_core::MARK_NOT_SET));
                     false
                 }
                 _ => !after,
@@ -679,19 +709,43 @@ const SCANS_BUSY: &str = "still making the scans asked for before: ask again onc
 #[cfg(feature = "collect")]
 const ENDED: &str = "the program has ended";
 
+/// Why nothing of a process that ran as another user is sent any more.
+#[cfg(feature = "collect")]
+const ANOTHER_USER: &str = "the program now runs as another user (it executed a set-user-ID program, say)";
+
+/// Why nothing more is read of the process `pin` holds, if nothing is: it
+/// has ended (gone, or a zombie not reaped yet), and its pid may name
+/// another process; or it runs as another user now (see
+/// [`target::Pin::changed_owner`]), which its own user may not read, but
+/// serve, root maybe, could.
+#[cfg(feature = "collect")]
+fn lost(pin: &target::Pin) -> Option<&'static str> {
+    if pin.ended() {
+        Some(ENDED)
+    } else if pin.changed_owner() {
+        Some(ANOTHER_USER)
+    } else {
+        None
+    }
+}
+
 /// The result of `scan` of the process `pin` holds, which is not made once the
-/// program has ended (gone, or a zombie not reaped yet). The scan goes by the
-/// pid, which names another process once this one has been reaped: its result
-/// is this process's only if it had not ended once made. One that failed as the
-/// program ended says so, rather than how stopping a process that is gone
-/// failed.
+/// program has ended (gone, or a zombie not reaped yet), or runs as another
+/// user (see [`lost`]). The scan goes by the pid, which names another process
+/// once this one has been reaped: its result is this process's only if it had
+/// not ended once made, and its user's to see only if the process did not run
+/// as another user by then. One that failed as the program ended says so,
+/// rather than how stopping a process that is gone failed.
 #[cfg(feature = "collect")]
 fn scanned<T>(pin: &target::Pin, scan: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    if pin.ended() {
-        return Err(ENDED.into());
+    if let Some(why) = lost(pin) {
+        return Err(why.into());
     }
     let made = scan();
-    if pin.ended() { Err(ENDED.into()) } else { made }
+    match lost(pin) {
+        Some(why) => Err(why.into()),
+        None => made,
+    }
 }
 
 /// Answers `request` of `viewer` about `pid` with why it is not made: a
@@ -768,6 +822,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
         viewers.iter().for_each(|v| v.wait_for_room());
         let mut exit = None;
         let mut notes = Vec::new();
+        let foreign = p.foreign.load(Ordering::Relaxed);
         let mut s = lock(&p.stream);
         let frame = match message {
             // Only a recorder without a model asks it, which serve has not.
@@ -810,6 +865,16 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             s.viewers.retain(|v| v.send(note));
         }
         drop(s);
+        if !foreign && p.foreign.load(Ordering::Relaxed) {
+            // Run as another user from now on: nothing more is asked of it,
+            // and what collects from it can go, in the background. Not
+            // for the program serve started, which goes with its poller.
+            drop(lock(&p.handles).take());
+            if !p.target.launched {
+                let p = p.clone();
+                std::thread::spawn(move || p.release());
+            }
+        }
         if let Some(info) = exit {
             p.exited();
             if p.target.parent.is_some() {
@@ -840,6 +905,9 @@ struct Server {
     descendants: bool,
     /// Keep collecting when the last viewer goes (`--stay`).
     stay: bool,
+    /// Who owned the target's files in /proc as serve pinned it (see
+    /// [`target::owner`]): the user whose children serve follows.
+    owner: Option<u32>,
     processes: Mutex<Vec<Arc<Process>>>,
     /// Children being started, with the viewers that wait for them.
     pending: Mutex<HashMap<u32, Vec<Arc<Viewer>>>>,
@@ -1009,7 +1077,8 @@ impl Server {
     /// kernel gives is the parent serve collects from if that one has not
     /// ended by then, since a process keeps its pid until it has ended (a
     /// child whose parent ended has another parent by then, and is refused
-    /// too).
+    /// too). Its owner, which the pin keeps, is read by the pid before the
+    /// pin is asked whether it holds.
     fn confirm(&self, child: u32, parent: u32) -> Result<target::Pin, String> {
         let Some(p) = self.find(parent) else {
             return Err(format!("its parent, process {parent}, is not one serve collects from"));
@@ -1029,7 +1098,16 @@ impl Server {
         if p.pin.ended() {
             return Err(format!("its parent, process {parent}, has ended"));
         }
-        Ok(pin)
+        // Nor a child of another user than the program's, which executed a
+        // set-user-ID program, say: serve would read what that user may not, as
+        // the agent's reader refuses it. The children of a program of root's
+        // are any user's.
+        match (self.owner, pin.owner()) {
+            (Some(0), _) => Ok(pin),
+            (Some(program), Some(owner)) if owner == program => Ok(pin),
+            (Some(program), Some(owner)) => Err(format!("it is user {owner}'s, the program user {program}'s")),
+            _ => Err("who owns it is not known".into()),
+        }
     }
 
     /// `viewer` no longer shows `child`: once no viewer does and the child
@@ -1179,6 +1257,11 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     if pin.ended() {
         bail!("process {pid} ended before collection started");
     }
+    // Nor for one that came to run as another user meanwhile, which its own may
+    // not read.
+    if pin.changed_owner() {
+        bail!("process {pid} came to run as another user before collection started: {ANOTHER_USER}");
+    }
     let c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     if !pin.holds() {
         c.stop();
@@ -1189,6 +1272,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
         family,
         descendants: started,
         stay,
+        owner: pin.owner(),
         processes: Mutex::new(Vec::new()),
         pending: Mutex::new(HashMap::new()),
         viewers: Mutex::new(Vec::new()),
@@ -2096,6 +2180,7 @@ mod tests {
             collectors: Mutex::new(None),
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
             forwarder: Mutex::new(None),
         };
         let (viewer, mut theirs) = viewer_pair();
@@ -2221,6 +2306,48 @@ mod tests {
         ask(child.0, pid);
         let followed = answer(&mut reader, child.0).expect("serve follows the target's child");
         assert_eq!(followed.parent, Some(pid));
+        drop((stream, reader));
+        server.join().unwrap().unwrap();
+    }
+
+    /// Serve follows no child of another user than the program's, as the
+    /// agent's reader follows none: serve, root maybe, would read what that
+    /// user may not. A child that made itself undumpable, whose files in /proc
+    /// are root's as a set-user-ID program's are, is refused, saying whose it
+    /// is.
+    #[test]
+    fn serve_follows_no_child_of_another_user() {
+        let shell = Program::shell(
+            "python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(1000)' & wait",
+        );
+        let pid = shell.pid();
+        let child = shell.child();
+        let deadline = Instant::now() + PATIENCE;
+        while target::owner(child.0) != Some(0) {
+            assert!(Instant::now() < deadline, "the child never made itself undumpable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-owner.sock", std::process::id()));
+        let pid_arg = pid.to_string();
+        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let (_, path, poll, _, _, stay) = serve_args(&args);
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+        let stream = connect(&socket);
+        let mut reader = stream.try_clone().unwrap();
+        let (hello, _) = greeting(&mut reader);
+        assert!(hello.follows);
+        let follow = ToServer::Follow { child: child.0, parent: pid };
+        assert!(wire::write_frame(&mut stream.try_clone().unwrap(), &follow).is_ok());
+        let why = wait_for(&mut reader, |frame| match frame {
+            ToViewer::Process(p) if p.pid == child.0 => Some(Ok(p)),
+            ToViewer::NotFollowed { pid, why } if pid == child.0 => Some(Err(why)),
+            _ => None,
+        })
+        .expect_err("serve followed a child of another user");
+        // SAFETY: getuid has no preconditions.
+        let user = unsafe { libc::getuid() };
+        assert_eq!(why, format!("it is user 0's, the program user {user}'s"));
         drop((stream, reader));
         server.join().unwrap().unwrap();
     }
@@ -2639,6 +2766,7 @@ mod tests {
             collectors: Mutex::new(None),
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
             forwarder: Mutex::new(None),
         };
         let (viewer, mut theirs) = viewer_pair();
@@ -2711,6 +2839,7 @@ mod tests {
             collectors: Mutex::new(None),
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
             forwarder: Mutex::new(None),
         };
         let at = mv_core::Event::new;
@@ -2753,6 +2882,86 @@ mod tests {
             mv_core::Event::warning(12, mv_core::Collector::Ebpf, "about the process that got the pid"),
         ];
         assert_eq!(texts(p.unless_ended(&mut later)), Vec::<String>::new());
+        assert!(later.is_empty(), "{later:?}");
+    }
+
+    /// A process that comes to run as another user, one its own may not
+    /// read, is served no more from then on (found by a review): a process
+    /// served that executed a set-user-ID program was read, as root, by
+    /// any process of its user. Here the program makes itself undumpable,
+    /// which gives its files in /proc to root as a set-user-ID program's
+    /// are: a read of its memory is refused, saying why, its stream is cut
+    /// at the program it executed, and nothing of later batches is sent.
+    #[test]
+    fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
+        use std::io::{BufRead, Write};
+        let script = "import ctypes, sys, time\nprint('ready', flush=True)\nsys.stdin.readline()\n\
+                      ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\nprint('undumpable', flush=True)\ntime.sleep(1000)";
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting python3");
+        let (mut said, mut tell) = (std::io::BufReader::new(child.stdout.take().unwrap()).lines(), child.stdin.take());
+        let program = Program(child);
+        assert_eq!(said.next().unwrap().unwrap(), "ready");
+        let pid = program.pid();
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        let stack = maps
+            .lines()
+            .find(|l| l.ends_with("[stack]"))
+            .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
+            .expect("the stack of python3");
+        let (marks, _stream) = mpsc::sync_channel(16);
+        let p = Process {
+            pid,
+            pin: Arc::new(target::Pin::new(pid).unwrap()),
+            target: super::super::summary(&target::inspect(pid).unwrap(), false),
+            from_fork: false,
+            can: (false, false, false),
+            memory: ProcessMemory::new(pid),
+            handles: Mutex::new(Some(Handles {
+                focus: Arc::new(Focus::default()),
+                marks,
+                walker: None,
+                capturer: None,
+                pointers: None,
+            })),
+            stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+            collectors: Mutex::new(None),
+            ended: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            foreign: AtomicBool::new(false),
+            forwarder: Mutex::new(None),
+        };
+        let (viewer, mut theirs) = viewer_pair();
+        let mut read = |id| {
+            p.handle(&viewer, Request::Read { id, addr: stack, len: 16 });
+            wait_for(&mut theirs, |frame| match frame {
+                ToViewer::Reply { id: of, reply } if of == id => Some(reply),
+                _ => None,
+            })
+        };
+        assert!(matches!(read(1), Reply::Memory(Ok(ref bytes)) if bytes.len() == 16));
+        writeln!(tell.as_mut().unwrap(), "go").unwrap();
+        assert_eq!(said.next().unwrap().unwrap(), "undumpable");
+        assert_eq!(read(2), Reply::Memory(Err(ANOTHER_USER.into())));
+        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Ebpf, body);
+        let alloc = |addr| Body::Alloc { addr, size: 16, stack: 0 };
+        let mut events = vec![at(5, alloc(0x1000)), at(6, Body::Exec { name: "sudo".into() }), at(7, alloc(0x2000))];
+        let notes: Vec<String> = p
+            .unless_ended(&mut events)
+            .into_iter()
+            .map(|n| match n {
+                ToViewer::Warning { pid: from, text } if from == pid => text,
+                other => panic!("not a warning of the process: {other:?}"),
+            })
+            .collect();
+        assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5], "{events:?}");
+        assert_eq!(notes, [format!("nothing more of this process is served: {ANOTHER_USER}")]);
+        let mut later = vec![at(8, alloc(0x3000)), at(9, Body::Exec { name: "sleep".into() }), at(10, alloc(0x4000))];
+        assert!(p.unless_ended(&mut later).is_empty());
         assert!(later.is_empty(), "{later:?}");
     }
 
