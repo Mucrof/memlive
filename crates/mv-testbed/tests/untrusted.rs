@@ -202,6 +202,75 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     eprintln!("skipped: gcc was not available to build the program");
 }
 
+/// `untrusted stop`: the program says in the agent's header that its agent
+/// stopped by itself, sealed slots and losses no agent reaches with it.
+/// The reader reports the sealed slots, which the report of each second
+/// had pending, and the losses as large as they are (found by a review:
+/// what that report had pending was dropped, and the count of losses
+/// wrapped).
+#[cfg(untrusted_program)]
+#[test]
+fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_UNTRUSTED"));
+    cmd.arg("stop").stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting the program"));
+    let stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    // The reader's last word on the stop is its warning that the agent
+    // stopped.
+    let stopped = |w: &String| w.starts_with("the agent stopped recording by itself");
+    let (mut losses, mut warnings) = (Vec::new(), Vec::<String>::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !warnings.iter().any(stopped) {
+        assert!(Instant::now() < deadline, "the reader did not report the stop: {losses:?} {warnings:#?}");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Events(events)) => {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::Lost { loss, count } => losses.push((loss, count)),
+                        Body::Warning { text, .. } => warnings.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the reader stopped: {losses:?} {warnings:#?}"),
+        }
+    }
+    let mut said: Vec<String> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !said.iter().any(|l| l == "done") && Instant::now() < until {
+        if let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) {
+            said.push(line);
+        }
+    }
+    eprintln!("{said:?} {losses:?} {warnings:#?}");
+    assert!(said.iter().any(|l| l == "done"), "the program did not write the header: {said:?}");
+    assert!(losses.contains(&(Loss::AgentSealed, 7)), "the sealed slots: {losses:?}");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("7 of the program's")),
+        "no warning of the sealed slots: {warnings:#?}"
+    );
+    assert!(losses.contains(&(Loss::AgentStopped, u64::MAX)), "the losses the header gives: {losses:?}");
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
 /// The children the agent's reader follows, as it opens their streams: the
 /// parent and the child, and the stream, kept open.
 #[derive(Default)]

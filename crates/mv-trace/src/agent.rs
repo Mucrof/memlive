@@ -1170,20 +1170,28 @@ impl Reader {
     /// The agent stopped by itself, mviewer's heartbeat having stood still
     /// for [`SILENT_NS`]: mviewer was stopped, or starved of processor time.
     /// Calls pass straight on in the program since, and the rings' pages, with
-    /// what they held, went back to the system. Sends what was read before,
-    /// then the losses the agent left in the header (records never read, and
-    /// drops not reported yet), and says that allocations are no longer traced.
+    /// what they held, went back to the system. Reports the losses that the
+    /// header and the reader keep, as the report of each second does
+    /// ([`Reader::report_losses`]), sends what was read before, then the losses
+    /// the agent left in the header (records never read, and drops not reported
+    /// yet), and says that allocations are no longer traced.
     fn agent_stopped(&mut self) {
+        // Until a review found it, what the next report would have said
+        // was dropped: up to a second of records of unknown processes,
+        // slots sealed, and processes refused.
+        self.report_losses();
         self.send(true);
         let h = self.shared.header();
         let (unread, ring_lost) = (h.unread.load(Ordering::Relaxed), h.ring_lost.load(Ordering::Relaxed));
         // Drops reported so far that the rings in use still counted.
         let reported: i128 = self.procs.values().map(|p| p.reported_lost as i128 - p.retired.lost as i128).sum();
-        let count = (unread as i128 + ring_lost as i128 - reported).max(0) as u64;
+        // The header is the program's to write: the count saturates rather than
+        // wrapping to a small one.
+        let count = u64::try_from((unread as i128 + ring_lost as i128 - reported).max(0)).unwrap_or(u64::MAX);
         let (clock, shared, stop) = (self.clock, self.shared.clone(), self.stop.clone());
         let Some(p) = self.procs.get_mut(&self.pid) else { return };
         if count > 0 {
-            p.reported_lost += count;
+            p.reported_lost = p.reported_lost.saturating_add(count);
             let lost = vec![Event::new(clock(), Source::Agent, Body::Lost { loss: Loss::AgentStopped, count })];
             send_waiting(&p.tx, Message::Events(lost), &shared, clock, &stop);
         }
@@ -1832,6 +1840,13 @@ impl Reader {
         for pid in pids {
             self.report_costs(pid);
         }
+        self.warn_absent();
+        self.report_losses();
+    }
+
+    /// Warns, once, if the preload agent has not started in the program
+    /// within its first 3 s.
+    fn warn_absent(&mut self) {
         let target = self.procs.get(&self.pid).expect("the target is always followed");
         if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
             self.warned_absent = true;
@@ -1846,6 +1861,14 @@ impl Reader {
                 send_waiting(&target.tx, warning, &self.shared, self.clock, &self.stop);
             }
         }
+    }
+
+    /// Reports what the agent's header and the reader keep, rather than the
+    /// rings: records of processes the reader did not know, slots sealed (a
+    /// loss) or bound to another definition (a warning), and processes
+    /// refused. Each second, and when the agent stopped by itself, its rings
+    /// gone.
+    fn report_losses(&mut self) {
         if self.unknown > 0 {
             let count = std::mem::take(&mut self.unknown);
             let now = (self.clock)();
