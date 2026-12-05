@@ -213,6 +213,8 @@ pub struct Agent {
     library: OwnedFd,
     shared: Arc<Shared>,
     injected: Option<Injected>,
+    /// The program, pinned when collection started (see [`Agent::with_pin`]).
+    pin: Option<Arc<mv_proc::target::Pin>>,
 }
 
 /// An agent loaded into a running program: what detaching it calls there
@@ -289,7 +291,7 @@ impl Agent {
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
-        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None })
+        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None, pin: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -404,6 +406,14 @@ impl Agent {
         unsafe { (*(self.shared.ptr as *mut Header)).target_pid = pid };
     }
 
+    /// The program is pinned by `pin`: once it has ended, the symbolizer of
+    /// its stacks reads nothing more by its pid, which may name another
+    /// process by then.
+    pub fn with_pin(mut self, pin: Option<Arc<mv_proc::target::Pin>>) -> Agent {
+        self.pin = pin;
+        self
+    }
+
     /// Has the agent go on recording in the program's children, which
     /// `streams` then follows from their fork. Must be called before the
     /// program is released.
@@ -422,7 +432,7 @@ impl Agent {
         clock: fn() -> u64,
         streams: Option<Arc<dyn crate::Streams>>,
     ) -> Result<AgentReader> {
-        let symbols = Symbols::spawn(pid, tx.clone(), clock, Source::Agent);
+        let symbols = Symbols::spawn(pid, self.pin.clone(), tx.clone(), clock, Source::Agent);
         let translator =
             Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
         // From here on every allocation is seen: from the start when the
@@ -1550,7 +1560,7 @@ impl Reader {
             self.ignore(child);
             return;
         };
-        let symbols = Symbols::spawn(child, tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(child, None, tx.clone(), self.clock, Source::Agent);
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()));
         let started = process_state(child).map(|(t, _)| t);
         self.procs.insert(child, Proc::new(tx, translator, Some(symbols), started));
@@ -1595,7 +1605,7 @@ impl Reader {
             self.ignore(pid);
             return;
         };
-        let symbols = Symbols::spawn(pid, tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(pid, None, tx.clone(), self.clock, Source::Agent);
         let translator =
             Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
         let started = process_state(pid).map(|(t, _)| t);

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -168,11 +168,12 @@ pub fn is_alive(pid: u32) -> bool {
     }
 }
 
-/// A process mviewer did not start, held by a pidfd (Linux 5.3 on): a file
-/// descriptor that names the process itself, not its pid. Once the process
-/// has ended and its parent has reaped it, another process may get the
-/// pid, and reading `/proc/PID` then reads that one; the pidfd still names
-/// the process that ended, and says it has.
+/// A process held by a pidfd (Linux 5.3 on): a file descriptor that names
+/// the process itself, not its pid. Once the process has ended and its
+/// parent has reaped it, another process may get the pid, and reading
+/// `/proc/PID` then reads that one; the pidfd still names the process that
+/// ended, and says it has. Its descriptor can be waited on with others
+/// (`poll`): it becomes readable when the process ends.
 #[derive(Debug)]
 pub struct Pin(OwnedFd);
 
@@ -203,6 +204,12 @@ impl Pin {
         let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         // SAFETY: one pollfd, which outlives the call.
         unsafe { libc::poll(&mut fd, 1, ms) > 0 && fd.revents & libc::POLLIN != 0 }
+    }
+}
+
+impl AsFd for Pin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
     }
 }
 

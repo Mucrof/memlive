@@ -1098,6 +1098,7 @@ fn start_tracer(
     injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
+    pin: Option<&Arc<mv_proc::target::Pin>>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
@@ -1146,6 +1147,7 @@ fn start_tracer(
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
+        pin: pin.cloned(),
         ..Default::default()
     };
     // Children are followed from their fork: by the tracer, and for a
@@ -1698,11 +1700,12 @@ impl Collectors {
         // Pages of 4 KiB, which mviewer counts in.
         mv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
-        // A process mviewer did not start is pinned before anything collects
-        // from it: should it end, another process may get its pid, which the
-        // poller then does not take for it.
+        // The program is pinned before anything collects from it: should it
+        // end, another process may get its pid, which nothing is then to
+        // take for it. The poller has a launched program's exit status instead.
+        let pin = mv_proc::target::Pin::new(pid).ok().map(Arc::new);
         if launch.is_none() {
-            cfg.pin = mv_proc::target::Pin::new(pid).ok().map(Arc::new);
+            cfg.pin = pin.clone();
         }
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
@@ -1745,11 +1748,11 @@ impl Collectors {
                 f.set_streaming();
             }
             let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-            agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+            agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family)?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, pin.as_ref())?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks
@@ -1796,7 +1799,7 @@ impl Collectors {
                         f.set_streaming();
                     }
                     let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-                    agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+                    agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {

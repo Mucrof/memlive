@@ -199,6 +199,13 @@ impl Translator {
         self.stacks.clear();
     }
 
+    /// The process has ended, and its pid may name another process by now: no
+    /// descriptor is looked up by its pid any more, and a file it mapped is
+    /// named by its descriptor's number only.
+    pub fn forget_descriptors(&mut self) {
+        self.resolve_fd = |_, _| None;
+    }
+
     /// Sends each new stack to the symbolizer.
     pub fn with_symbolizer(mut self, tx: Sender<(StackId, Vec<u64>)>) -> Translator {
         self.symbolize = Some(tx);

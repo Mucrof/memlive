@@ -3,8 +3,9 @@
 //! and what mviewer says when nothing traces them. Each of those tests records
 //! a small C program, built here with gcc, with `mviewer record -p` for a few
 //! seconds. The tests of a pid given away record `sleep`, and give its pid to
-//! another process once it has ended. All but the last need root (run the test
-//! binary with sudo); the last runs without it.
+//! another process once it has ended, or record a program that had ended before
+//! (a zombie) and give its pid away then. All but the last need root (run the
+//! test binary with sudo); the last runs without it.
 #![cfg(feature = "collect")]
 
 use std::io::{BufRead, BufReader, Read};
@@ -261,11 +262,21 @@ fn lines_of(child: &mut Child) -> mpsc::Receiver<String> {
 /// has its pid (as root): the recording ends with the program, and holds
 /// nothing of the other process: no exec, and no map or unmap of its mark,
 /// whether eBPF traced it or the poller found it (a recording keeps the
-/// reconciler's corrections in place of the poller's snapshots).
-fn the_pid_given_away(what: &str, args: &[&str]) {
+/// reconciler's corrections in place of the poller's snapshots). With
+/// `zombie`, the program has ended before mviewer starts, and its parent
+/// (the test) reaps it only once mviewer records.
+fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     let dir = Dir::new(what);
-    let mut program = Reap(Command::new("sleep").arg("1000").spawn().expect("starting sleep"));
+    let mut program = Reap(match zombie {
+        true => Command::new("true").spawn().expect("starting true"),
+        false => Command::new("sleep").arg("1000").spawn().expect("starting sleep"),
+    });
     let pid = program.0.id();
+    let ends_by = Instant::now() + Duration::from_secs(10);
+    while zombie && !is_zombie(pid) {
+        assert!(Instant::now() < ends_by, "true did not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let out = dir.0.join("r.mvr");
     let mut mviewer = Reap(record_command(pid, &out, 10, args).spawn().expect("starting mviewer"));
     let lines = lines_of(&mut mviewer.0);
@@ -277,10 +288,12 @@ fn the_pid_given_away(what: &str, args: &[&str]) {
             Err(_) => panic!("mviewer did not start recording:\n{printed}"),
         }
     }
-    std::thread::sleep(Duration::from_millis(500));
-    // The program ends, its parent (the test) reaps it, and another process
-    // gets its pid at once.
-    program.0.kill().unwrap();
+    // The program ends, if it has not, its parent (the test) reaps it, and
+    // another process gets its pid at once.
+    if !zombie {
+        std::thread::sleep(Duration::from_millis(500));
+        program.0.kill().unwrap();
+    }
     program.0.wait().unwrap();
     let taker = Taker::take(pid).expect("giving the pid away");
     assert_eq!(taker.0 as u32, pid);
@@ -318,7 +331,7 @@ fn another_process_given_the_pid_is_not_taken_for_the_program_when_polling() {
         eprintln!("skipped: needs root to give a pid away (run the test binary with sudo)");
         return;
     }
-    the_pid_given_away("pid-poll", &["--via", "poll"]);
+    the_pid_given_away("pid-poll", &["--via", "poll"], false);
 }
 
 /// Traced with eBPF, as root attaches by default, the program leaves the
@@ -335,7 +348,27 @@ fn another_process_given_the_pid_is_not_taken_for_the_program_by_ebpf() {
         eprintln!("skipped: this kernel's sched_process_exit does not say which thread is a process's last");
         return;
     }
-    the_pid_given_away("pid-ebpf", &["--no-heap-walk"]);
+    the_pid_given_away("pid-ebpf", &["--no-heap-walk"], false);
+}
+
+/// A program whose last thread had exited before eBPF traced it, a zombie when
+/// mviewer attached, leaves the kernel side's targets as its pin tells its end:
+/// the kernel side's exit handler ran before the program was a target. It
+/// stayed one until the tracer stopped, and eBPF traced the process that got
+/// its pid.
+#[test]
+fn another_process_given_the_pid_of_a_program_that_ended_before_tracing_is_not_traced() {
+    if !able_as_root() {
+        return;
+    }
+    the_pid_given_away("pid-zombie", &["--no-heap-walk"], true);
+}
+
+/// Whether process `pid` is a zombie: it has ended, and its parent has not
+/// reaped it yet.
+fn is_zombie(pid: u32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
 }
 
 /// Attached as root with no `--alloc-via`, mviewer traces the program's
