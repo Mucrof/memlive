@@ -556,8 +556,6 @@ impl Ledger {
         }
     }
 
-    /// Changes are collected by `method` from `ts_ns` on. Only a change is
-    /// a message: the first method is the session's.
     /// The ledger of a child followed from its fork, which starts from a
     /// copy of its parent's model. The layers that copy holds, the mappings and
     /// the heap, stay as wrong as they were, with the kinds of loss that made
@@ -592,6 +590,8 @@ impl Ledger {
         }
     }
 
+    /// Changes are collected by `method` from `ts_ns` on. Only a change is
+    /// a message: the first method is the session's.
     pub fn collection(&mut self, ts_ns: u64, method: Arc<str>) {
         if self.method.as_ref().is_some_and(|(_, m)| *m == method) {
             return;
