@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mv_core::Vma;
@@ -164,6 +166,74 @@ pub fn is_alive(pid: u32) -> bool {
         Ok(st) => !matches!(st.state, 'Z' | 'X'),
         Err(_) => false,
     }
+}
+
+/// A process held by a pidfd (Linux 5.3 on): a file descriptor that names
+/// the process itself, not its pid. Once the process has ended and its
+/// parent has reaped it, another process may get the pid, and reading
+/// `/proc/PID` then reads that one; the pidfd still names the process that
+/// ended, and says it has. Its descriptor can be waited on with others
+/// (`poll`): it becomes readable when the process ends.
+#[derive(Debug)]
+pub struct Pin(OwnedFd);
+
+impl Pin {
+    /// Pins the process that has `pid` now.
+    pub fn new(pid: u32) -> io::Result<Pin> {
+        // SAFETY: pidfd_open takes a pid and flags, and returns a new
+        // descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, which nothing else owns.
+        Ok(Pin(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// Whether the process has ended: every thread of it has exited. Until
+    /// then no other process can have its pid, so that what was read of
+    /// `/proc/PID` before this says false was the pinned process's.
+    pub fn ended(&self) -> bool {
+        self.wait(Duration::ZERO)
+    }
+
+    /// Waits up to `timeout` for the process to end, and says whether it
+    /// has: the kernel makes the pidfd readable then.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        // SAFETY: one pollfd, which outlives the call.
+        unsafe { libc::poll(&mut fd, 1, ms) > 0 && fd.revents & libc::POLLIN != 0 }
+    }
+}
+
+impl AsFd for Pin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// Whether process `pid` has ended or is ending: gone, a zombie, killed
+/// (SIGKILL pending), or with its exit begun. A program killed while mviewer
+/// had its threads stopped is still tearing its memory down for a while after
+/// they resume, and reads of its memory fail meanwhile, which says nothing of
+/// the memory.
+pub fn is_ending(pid: u32) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    let killed = |status: &str| {
+        status
+            .lines()
+            .filter_map(|l| l.strip_prefix("SigPnd:").or_else(|| l.strip_prefix("ShdPnd:")))
+            .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (libc::SIGKILL - 1)) != 0))
+    };
+    let exiting = |stat: &str| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_EXITING != 0)
+    };
+    !is_alive(pid)
+        || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s))
+        || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| exiting(&s))
 }
 
 /// Reads the first byte of the first readable mapping with

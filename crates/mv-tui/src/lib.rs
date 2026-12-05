@@ -43,6 +43,10 @@ const APPLY_BUDGET: Duration = Duration::from_millis(40);
 /// had quit: mviewer then stops what it collects as when the user quits.
 pub static LEAVE: AtomicBool = AtomicBool::new(false);
 
+/// Set when the interface left because its terminal hung up, for mviewer to
+/// keep that in the recording and the log, which are all that remain to read.
+pub static HUNG_UP: AtomicBool = AtomicBool::new(false);
+
 /// Redraw at least this often, so that transient messages expire on time.
 const IDLE_REDRAW: Duration = Duration::from_millis(250);
 /// Shortest time between two frames drawn for new data alone (input
@@ -108,7 +112,12 @@ pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Res
     // its input is read; a terminal that knows none of the questions may
     // have printed them.
     graphics::detect();
-    let _ = terminal.clear();
+    // Cleared through the backend: the terminal's own clear first asks the
+    // terminal where its cursor is (ratatui-core 0.1), and crossterm waits
+    // for the answer for ever, at full speed, when the terminal hangs up
+    // meanwhile: it retries on the error the dead terminal gives, so that
+    // mviewer never left. The alternate screen has no cursor worth keeping.
+    let _ = ratatui::backend::Backend::clear(terminal.backend_mut());
     let mouse = std::env::var_os("MVIEWER_NO_MOUSE").is_none();
     if mouse {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
@@ -222,7 +231,10 @@ fn event_loop(
         // giving the loop back to leave. A direct poll instead returns the
         // hangup, so mviewer leaves as its SIGHUP (which also sets LEAVE) asks.
         match wait_for_input(&input, if flowing { Duration::ZERO } else { INPUT_POLL }) {
-            Input::HungUp => return Ok(()),
+            Input::HungUp => {
+                HUNG_UP.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             Input::Idle => {}
             Input::Ready => {
                 // Handle every queued input event before the next frame, so

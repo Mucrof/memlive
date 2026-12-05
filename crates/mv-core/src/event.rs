@@ -196,9 +196,10 @@ pub enum Body {
     },
     /// A collector lost `count` of something, in the units of the kind of
     /// loss: records that did not fit in a ring, calls whose state was lost,
-    /// bytes of a damaged ring. Stamped with the time of the latest loss where
-    /// the collector knows it, else when it counted them. The layer the kind
-    /// makes wrong is degraded until it heals (see `ledger`).
+    /// one record for each place a damaged ring was skipped from (see
+    /// `Loss::unit`). Stamped with the time of the latest loss where the
+    /// collector knows it, else when it counted them. The layer the kind makes
+    /// wrong is degraded until it heals (see `ledger`).
     Lost {
         loss: Loss,
         count: u64,

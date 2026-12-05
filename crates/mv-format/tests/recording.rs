@@ -98,8 +98,18 @@ fn header() -> Header {
     Header { version: mv_format::file::VERSION, origin, target_pid: 42, ..Default::default() }
 }
 
+/// The writer's configuration for tests that count keyframes or seek: a
+/// keyframe at least every 4 000 events, by the count of events alone. The
+/// default rule also takes one once 2 s of events have passed and the
+/// events written since the last keyframe outweigh it, compressed; but how
+/// much the writer's thread has compressed so far depends on the machine's
+/// load, so the keyframes it allows differ from one run to the next.
+fn keyframed() -> WriterConfig {
+    WriterConfig { keyframe_every_events: 4_000, ..WriterConfig::default() }
+}
+
 fn write(path: &Path, events: &[Event]) {
-    let mut w = Writer::create(path, &header(), WriterConfig::default()).unwrap();
+    let mut w = Writer::create(path, &header(), keyframed()).unwrap();
     for e in events {
         w.push(e.clone()).unwrap();
     }
@@ -182,7 +192,7 @@ fn the_ledger_replays_through_keyframes() {
 fn keyframes_from_outside_replay_like_the_writers_own() {
     let events = session(20_000, 9);
     let path = temp_path("outside");
-    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
     w.keyframes_from_outside();
     let mut model = Model::default();
     for batch in events.chunks(97) {
@@ -219,7 +229,7 @@ fn keyframes_from_outside_replay_like_the_writers_own() {
 fn a_writer_goes_on_from_a_model_handed_over() {
     let events = session(20_000, 11);
     let path = temp_path("take-over");
-    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
     w.keyframes_from_outside();
     let mut model = Model::default();
     let cut = 9_991;
@@ -263,7 +273,7 @@ fn a_writer_goes_on_from_a_model_handed_over() {
 fn keyframes_that_come_late_replay_exactly() {
     let events = session(30_000, 17);
     let path = temp_path("late");
-    let cfg = WriterConfig { chunk_events: 512, ..WriterConfig::default() };
+    let cfg = WriterConfig { chunk_events: 512, ..keyframed() };
     let mut w = Writer::create(&path, &header(), cfg).unwrap();
     w.keyframes_from_outside();
     let mut model = Model::default();

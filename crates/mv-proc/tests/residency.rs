@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 use mv_core::focus::Focus;
 use mv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mv_core::{Body, Message};
+use mv_proc::idle::AccessWatcher;
 use mv_proc::pagemap::{Method, PageScanner};
-use mv_proc::target::{self, MapsRead};
+use mv_proc::sharing::SharingWatcher;
+use mv_proc::target::{self, MapsRead, Pin};
 use mv_proc::{ResidencyConfig, ResidencyWatcher, SharedMaps};
 
 /// 64 private anonymous pages: pages 0-3 written, page 10 only read.
@@ -107,7 +109,7 @@ fn watcher_scans_the_focus_range() {
     let focus = Arc::new(Focus::default());
     focus.set(region.addr, region.addr + region.len);
     let (tx, rx) = mpsc::sync_channel(1 << 16);
-    let _watcher = ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps, focus, tx).unwrap();
+    let _watcher = ResidencyWatcher::spawn(pid, None, ResidencyConfig::default(), maps, focus, tx).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(200)) {
@@ -122,4 +124,82 @@ fn watcher_scans_the_focus_range() {
         }
     }
     panic!("no scan of the focus range arrived");
+}
+
+/// Once the pinned program has ended, its pid may name another process: the
+/// watcher stops, and sends nothing it scanned after the end. Its page map,
+/// opened while the program ran, read as empty after the end, and it went on
+/// sending what it read, and clearing the soft-dirty bits of whichever process
+/// had the pid while write heat was on, until the session stopped.
+#[test]
+fn watcher_stops_once_the_program_has_ended() {
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let pin = Arc::new(Pin::new(pid).unwrap());
+    // Its mappings, once sleep runs: its executable and its C library.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let vmas = loop {
+        if let Ok(MapsRead::Live(v)) = target::read_maps(pid)
+            && v.iter().any(|v| v.name.as_deref().is_some_and(|n| n.contains("libc")))
+        {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "sleep did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let maps = Arc::new(SharedMaps::default());
+    maps.publish(&vmas);
+    let focus = Arc::new(Focus::default());
+    focus.set(vmas[0].start, vmas[0].end);
+    focus.set_heat(true);
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let _watcher = ResidencyWatcher::spawn(pid, Some(pin), ResidencyConfig::default(), maps, focus, tx).unwrap();
+    let scan = |e: &mv_core::Event| matches!(e.body, Body::PageRuns { .. });
+    loop {
+        assert!(Instant::now() < deadline, "no scan of the program arrived");
+        if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(200))
+            && evs.iter().any(scan)
+        {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let end = mv_proc::clock::monotonic_ns();
+    let mut after = 0;
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok(Message::Events(evs)) => after += evs.iter().filter(|e| e.ts_ns > end && scan(e)).count(),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(after, 0, "scans made after the program's end were sent");
+}
+
+/// Access and sharing heat open the program's page map by its pid when first
+/// shown. Once the pinned program has ended, that pid may name another process:
+/// they open nothing, and say nothing. They opened the page map of whichever
+/// process had the pid; here none has it, and they said that it could not be
+/// opened.
+#[test]
+fn access_and_sharing_heat_open_nothing_once_the_program_has_ended() {
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let pin = Arc::new(Pin::new(pid).unwrap());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let maps = Arc::new(SharedMaps::default());
+    let focus = Arc::new(Focus::default());
+    focus.set(0x10000, 0x20000);
+    focus.set_access_heat(true);
+    focus.set_sharing(true);
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let access = AccessWatcher::spawn(pid, Some(pin.clone()), maps.clone(), focus.clone(), tx.clone());
+    let sharing = SharingWatcher::spawn(pid, Some(pin), maps, focus, tx);
+    std::thread::sleep(Duration::from_millis(500));
+    drop((access, sharing));
+    let said: Vec<String> = rx.try_iter().map(|m| format!("{m:?}")).collect();
+    assert!(said.is_empty(), "{said:#?}");
 }

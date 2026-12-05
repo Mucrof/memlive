@@ -1,0 +1,781 @@
+//! Failures in the environment: each ends in a message the user can read, a
+//! warning of the session's ledger kept in the log of `--log` and in the
+//! recording, rather than in a hang or a panic, and leaves a recording that
+//! opens. Terminals of a few cells are drawn in mv-tui
+//! (`terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode`). The tests
+//! that need root, or gcc for their programs, are passed over without; run this
+//! test binary with sudo for those of root.
+#![cfg(feature = "collect")]
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use mv_core::ledger::NoteKind;
+use mv_core::{Collector, Model};
+
+const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+
+/// Keeps N blocks of 32 bytes, says "ready", and sleeps: a heap whose walk
+/// takes long, and a heap to copy.
+const BIG_HEAP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    long n = argc > 1 ? atol(argv[1]) : 1000;
+    void **p = malloc(n * sizeof *p);
+    for (long i = 0; i < n; i++) p[i] = malloc(32);
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
+
+/// Damages its heap where the heap walker finds it, the size of a block's
+/// chunk leading past the end of the heap, says "ready", and sleeps; it
+/// allocates nothing after, so it runs on.
+const DAMAGED_HEAP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+    void *p[100];
+    for (int i = 0; i < 100; i++) p[i] = malloc(32);
+    printf("damaging\n"); /* stdout's buffer is allocated here */
+    ((size_t *)p[50])[-1] = ((size_t)1 << 40) | 1;
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
+
+/// Allocates and frees without end: events without end.
+const CHURN: &str = r#"
+#include <stdlib.h>
+#include <unistd.h>
+int main(void) {
+    void *p[64] = {0};
+    for (unsigned long i = 0;; i++) {
+        free(p[i % 64]);
+        p[i % 64] = malloc(16 + i % 2000);
+        if (i % 100000 == 0) usleep(1000);
+    }
+}
+"#;
+
+/// Threads and mappings that come and go without end: entries of /proc
+/// that vanish between their listing and their reading.
+const THREADS: &str = r#"
+#include <pthread.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+static void *work(void *arg) {
+    char *m = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    m[0] = 1;
+    munmap(m, 1 << 16);
+    free(malloc(100));
+    return arg;
+}
+int main(void) {
+    for (;;) {
+        pthread_t t[16];
+        for (int i = 0; i < 16; i++) pthread_create(&t[i], 0, work, 0);
+        for (int i = 0; i < 16; i++) pthread_join(t[i], 0);
+    }
+}
+"#;
+
+/// A directory of the test's own, removed when dropped. Anyone may write
+/// in it: as root, mviewer writes its files as the user who ran sudo.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("mviewer-r97-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        Dir(dir)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The C program `source`, built here as `name`, or None without gcc.
+    /// Without optimization, so that it makes every call and write its
+    /// source makes: at `-O1`, gcc 15 removes blocks that nothing reads,
+    /// with what is written into them, and so the damage of `DAMAGED_HEAP`.
+    fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
+        let (src, exe) = (self.join(&format!("{name}.c")), self.join(name));
+        std::fs::write(&src, source).unwrap();
+        let built = Command::new("gcc").args(["-O0", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+        if built.is_ok_and(|s| s.success()) {
+            Some(exe)
+        } else {
+            println!("skipped: gcc builds no {name}");
+            None
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The model at the end of the recording at `path`, which must open.
+fn replayed(path: &Path) -> Model {
+    let reader = mv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mv_format::Player::new(reader);
+    player.seek_index(player.total_events()).expect("replaying to the end");
+    player.model().clone()
+}
+
+/// Whether the ledger of `model` holds a note of `kind` whose text holds
+/// `text`.
+fn noted(model: &Model, kind: NoteKind, text: &str) -> bool {
+    model.ledger().notes().iter().any(|n| n.kind == kind && n.text.contains(text))
+}
+
+/// The log at `path`, once a line of it holds `text`; panics after 20 s.
+fn logged(path: &Path, text: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(path).unwrap_or_default();
+        if log.lines().any(|l| l.contains(text)) {
+            return log;
+        }
+        assert!(Instant::now() < deadline, "the log has no {text:?}:\n{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a command printed, both streams.
+fn printed(out: &Output) -> String {
+    String::from_utf8_lossy(&[&out.stdout[..], &out.stderr[..]].concat()).into_owned()
+}
+
+/// Whether process `pid` runs (neither gone nor a zombie).
+fn runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
+}
+
+/// The children of process `pid`.
+fn children(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    tasks
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+/// Waits up to 30 s for process `pid` to have a thread stopped by a tracer
+/// (mviewer stops them to walk the heap, to copy memory and to load the
+/// agent), then waits `delay` and kills it. Returns whether it did.
+fn kill_when_stopped(pid: u32, delay: Duration) -> JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+            let traced = tasks.flatten().any(|t| {
+                std::fs::read_to_string(t.path().join("stat"))
+                    .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('t')))
+            });
+            if traced {
+                std::thread::sleep(delay);
+                // SAFETY: a plain system call.
+                return unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    })
+}
+
+/// mviewer in a terminal of its own (a pseudo-terminal whose session it
+/// leads, as a shell's job does), killed with its program when dropped
+/// (a test that failed).
+struct Session {
+    mviewer: Child,
+    /// The program mviewer started, once found (0 before, and once gone).
+    program: u32,
+    /// The terminal's other end.
+    terminal: Option<File>,
+    /// What mviewer wrote to its terminal so far.
+    seen: Vec<u8>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.mviewer.kill();
+        let _ = self.mviewer.wait();
+        // Never 0: that would kill the test's own process group.
+        if self.program != 0 {
+            // SAFETY: a plain system call.
+            unsafe { libc::kill(self.program as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+/// A new terminal of 100 by 30: the end the test reads and writes, which
+/// does not block, and the end a program gets. Neither is inherited across
+/// exec: a copy of the test's end in mviewer would keep the terminal from
+/// hanging up.
+fn terminal() -> (File, OwnedFd) {
+    let (mut master, mut slave) = (0, 0);
+    let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: valid out-pointers; the descriptors are owned below.
+    unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    }
+}
+
+/// Runs `cmd` on `terminal` as the leader of a session of its own, whose
+/// controlling terminal it is.
+fn on_terminal(cmd: &mut Command, terminal: OwnedFd) {
+    cmd.stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal));
+    // SAFETY: only system calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Whether `seen` holds `what`.
+fn contains(seen: &[u8], what: &[u8]) -> bool {
+    seen.windows(what.len()).any(|w| w == what)
+}
+
+/// The interface is up: it took the alternate screen.
+fn interface_up(seen: &[u8]) -> bool {
+    contains(seen, b"\x1b[?1049h")
+}
+
+/// No interface to wait for.
+fn started(_: &[u8]) -> bool {
+    true
+}
+
+impl Session {
+    /// `mviewer ARGS` in a terminal of 100 by 30, once the program it
+    /// starts runs and what mviewer wrote to the terminal is `up`. The
+    /// questions about images are not asked: nothing answers them here, and
+    /// they would wait two seconds for an answer.
+    fn start<S: AsRef<OsStr>>(args: &[S], up: fn(&[u8]) -> bool) -> Session {
+        let (master, slave) = terminal();
+        let mut cmd = Command::new(MVIEWER);
+        cmd.args(args).env("MVIEWER_GRAPHICS", "off");
+        on_terminal(&mut cmd, slave);
+        let mviewer = cmd.spawn().expect("starting mviewer");
+        let mut session = Session { mviewer, program: 0, terminal: Some(master), seen: Vec::new() };
+        let pid = session.mviewer.id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            session.drain();
+            if let Some(&program) = children(pid).first()
+                && up(&session.seen)
+            {
+                session.program = program;
+                break;
+            }
+            assert!(Instant::now() < deadline, "mviewer did not start: {}", session.screen());
+            assert!(session.mviewer.try_wait().unwrap().is_none(), "mviewer ended: {}", session.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        session
+    }
+
+    /// Reads what mviewer wrote to its terminal so far, without waiting.
+    fn drain(&mut self) {
+        let Some(terminal) = self.terminal.as_mut() else { return };
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = terminal.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            self.seen.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// What mviewer wrote, as text, for a failure's message.
+    fn screen(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    /// Types `keys` into the terminal, and gives the interface a moment.
+    fn keys(&mut self, keys: &str) {
+        self.terminal.as_mut().expect("the terminal").write_all(keys.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        self.drain();
+    }
+
+    /// Waits up to 30 s for mviewer to end, reading its terminal meanwhile
+    /// if it is still there; panics if it does not.
+    fn ended(&mut self, after: &str) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.drain();
+            if let Some(status) = self.mviewer.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "mviewer still runs 30 s after {after}: {}", self.screen());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Waits up to 10 s for the program to be gone.
+    fn program_gone(&mut self, after: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs(self.program) {
+            assert!(Instant::now() < deadline, "the program still runs after {after}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.program = 0;
+    }
+}
+
+/// The first line of the file at `path` that holds "ready", waited for up
+/// to 30 s: the program allocated what it was asked to.
+fn ready(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(path).is_ok_and(|s| s.contains("ready")) {
+        assert!(Instant::now() < deadline, "the program never said it was ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The interface asks the terminal where its cursor is, and waits for the
+/// answer, or it drew its first frame, which names the program.
+fn asking_or_drawn(seen: &[u8]) -> bool {
+    contains(seen, b"\x1b[6n") || (interface_up(seen) && contains(seen, b"sleep"))
+}
+
+/// A terminal that hangs up ends `mviewer run --record` and `mviewer
+/// record` as quitting does, and the recording and the log say why the
+/// session ended. The interface's terminal hangs up as soon as it asks the
+/// terminal where its cursor is, if it does, which it once did as it
+/// started, waiting then for ever; `record` printed its report to the
+/// terminal gone, and Rust's printing panics when a write fails.
+#[test]
+fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
+    let dir = Dir::new("hangup");
+    for (mode, up) in [("run", asking_or_drawn as fn(&[u8]) -> bool), ("record", started)] {
+        let (path, log) = (dir.join(&format!("{mode}.mvr")), dir.join(&format!("{mode}.log")));
+        let output = if mode == "run" { "--record" } else { "-o" };
+        let args = [OsStr::new(mode), OsStr::new(output), path.as_os_str(), OsStr::new("--log"), log.as_os_str()];
+        let program = [OsStr::new("--"), OsStr::new("sleep"), OsStr::new("600")];
+        let mut session = Session::start(&[&args[..], &program[..]].concat(), up);
+        if mode == "record" {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // Closing the terminal's other end hangs it up: its descriptors go
+        // dead, and the kernel sends SIGHUP to mviewer, which leads its
+        // session.
+        drop(session.terminal.take());
+        let status = session.ended("the terminal hung up");
+        assert!(status.success(), "{mode}: mviewer ended with {status}");
+        session.program_gone("mviewer left");
+        const WHY: &str = "mviewer stopped: its terminal hung up";
+        let model = replayed(&path);
+        let notes = model.ledger().notes();
+        assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
+        logged(&log, &format!("warning: the interface: {WHY}"));
+    }
+}
+
+/// A terminal that hangs up without a word to mviewer: the shell that leads
+/// its session ignores SIGHUP (`trap "" HUP`), so the kernel's SIGHUP, which
+/// goes to the leader, never reaches `record`. It goes on recording while
+/// what it prints goes to a dead terminal, finishes its recording as its
+/// program ends, and exits with success: a write that fails is no panic (a
+/// review found it ending with one at its next line).
+#[test]
+fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
+    let dir = Dir::new("hangup-unsaid");
+    let (path, status) = (dir.join("r.mvr"), dir.join("status"));
+    let (mut terminal, slave) = terminal();
+    let script = r#"trap "" HUP; "$0" record -o "$1" -- sleep 3; echo $? > "$2""#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script]).arg(MVIEWER).arg(&path).arg(&status);
+    on_terminal(&mut cmd, slave);
+    let mut shell = cmd.spawn().expect("starting sh");
+    let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !contains(&seen, b"Ctrl-C stops") {
+        assert!(Instant::now() < deadline, "record did not start: {}", String::from_utf8_lossy(&seen));
+        match terminal.read(&mut buf) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    drop(terminal);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while shell.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "record still runs 30 s after its terminal hung up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let code = std::fs::read_to_string(&status).unwrap_or_default();
+    assert_eq!(code.trim(), "0", "record's exit status");
+    // It went on until its program ended by itself: no SIGHUP stopped it.
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.code), Some(0), "the program's end is recorded");
+}
+
+/// What a heap walk left out is printed by `record` and logged as it
+/// comes, as the warnings that come as events are (found by this file's walk
+/// test): as root, `record -p` walks the heap of the program it attaches to as
+/// it starts, and the walk leaves out the main arena of a program that damaged
+/// it.
+#[test]
+fn what_a_heap_walk_left_out_is_printed_and_logged() {
+    if !root() {
+        println!("skipped: `record -p` walks the heap as it starts as root only");
+        return;
+    }
+    let dir = Dir::new("left-out");
+    let Some(program) = dir.program("damaged-heap", DAMAGED_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut target = Command::new(&program).stdout(File::create(&out).unwrap()).spawn().unwrap();
+    ready(&out);
+    let run = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-p")
+        .arg(target.id().to_string())
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--duration", "3s"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = target.kill();
+    let _ = target.wait();
+    let text = printed(&run);
+    assert!(run.status.success(), "{text}");
+    const WHY: &str = "the heap walk left out main arena: damaged at";
+    assert!(text.contains(&format!("warning: the heap walker: {WHY}")), "record prints it:\n{text}");
+    logged(&log, &format!("warning: the heap walker: {WHY}"));
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
+}
+
+/// A program that ends as its session stops, after the poller last looked
+/// at it (a second before, at most, as root, where eBPF traces), still has
+/// its end in the recording.
+#[test]
+fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
+    let dir = Dir::new("end");
+    let path = dir.join("r.mvr");
+    let args = [OsStr::new("run"), OsStr::new("--record"), path.as_os_str(), OsStr::new("--")];
+    let mut session = Session::start(&[&args[..], &[OsStr::new("sleep"), OsStr::new("600")]].concat(), interface_up);
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(session.program as i32, libc::SIGKILL) };
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    session.program_gone("mviewer left");
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
+/// The program killed while `W` walks its heap: the walk fails, and says
+/// that the program ended, rather than naming as left out the parts it
+/// could no longer read.
+#[test]
+fn a_program_killed_during_a_heap_walk_is_said_so() {
+    let dir = Dir::new("walk");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut session = Session::start(
+        &[
+            OsStr::new("run"),
+            OsStr::new("--alloc"),
+            OsStr::new("off"),
+            OsStr::new("--record"),
+            path.as_os_str(),
+            OsStr::new("--log"),
+            log.as_os_str(),
+            OsStr::new("-o"),
+            out.as_os_str(),
+            OsStr::new("--"),
+            program.as_os_str(),
+            // A walk of three million blocks keeps the threads stopped
+            // for about 1.6 s on the development machine, long past the kill.
+            OsStr::new("3000000"),
+        ],
+        interface_up,
+    );
+    ready(&out);
+    let killer = kill_when_stopped(session.program, Duration::from_millis(50));
+    session.keys("W");
+    assert!(killer.join().unwrap(), "the walk never stopped the program's threads");
+    session.program_gone("SIGKILL");
+    const WHY: &str = "the heap could not be walked: the program ended during the walk";
+    logged(&log, &format!("warning: the heap walker: {WHY}"));
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
+    let walker = model.ledger().notes().iter().filter(|n| n.kind == NoteKind::Warning(Collector::Walker));
+    assert_eq!(walker.count(), 1, "nothing else of the walker's: {:?}", model.ledger().notes());
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
+/// The program killed while `X` copies its heap: the copy says how much
+/// the program's end left unread, or that nothing was kept.
+#[test]
+fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
+    let dir = Dir::new("capture");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut session = Session::start(
+        &[
+            OsStr::new("run"),
+            OsStr::new("--alloc"),
+            OsStr::new("off"),
+            OsStr::new("--record"),
+            path.as_os_str(),
+            OsStr::new("--log"),
+            log.as_os_str(),
+            OsStr::new("-o"),
+            out.as_os_str(),
+            OsStr::new("--"),
+            program.as_os_str(),
+            // About 46 MiB of heap, under the 64 MiB a copy keeps.
+            OsStr::new("1000000"),
+        ],
+        interface_up,
+    );
+    ready(&out);
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", session.program)).unwrap();
+    let heap = maps.lines().find(|l| l.ends_with("[heap]")).expect("a heap");
+    let (start, end) = heap.split_whitespace().next().unwrap().split_once('-').unwrap();
+    let last = u64::from_str_radix(end, 16).unwrap() - 0x1000;
+    // Selects the heap, from its first page to its last.
+    session.keys("g");
+    session.keys(&format!("0x{start}\r"));
+    session.keys("v");
+    session.keys("g");
+    session.keys(&format!("{last:#x}\r"));
+    let killer = kill_when_stopped(session.program, Duration::ZERO);
+    session.keys("X");
+    assert!(killer.join().unwrap(), "the copy never stopped the program's threads: {}", session.screen());
+    session.program_gone("SIGKILL");
+    let log_text = logged(&log, "warning: captures: ");
+    let cut = "mark 1: the program ended during the copy of its contents";
+    assert!(log_text.contains(cut) || log_text.contains("contents not kept at mark 1"), "{log_text}");
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    let model = replayed(&path);
+    let notes = model.ledger().notes();
+    assert!(notes.iter().any(|n| n.kind == NoteKind::Warning(Collector::Capture)), "{notes:?}");
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
+/// Entries of /proc that vanish as they are read, threads and mappings
+/// that come and go, then the whole program killed: `record` says how it
+/// ended, warns of nothing, and its recording opens. As root, eBPF reads
+/// the threads' names from /proc as they start.
+#[test]
+fn entries_of_proc_that_vanish_end_in_the_programs_end() {
+    let dir = Dir::new("proc");
+    let Some(program) = dir.program("threads", THREADS) else { return };
+    let path = dir.join("r.mvr");
+    let mut child = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--")
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let threads = children(child.id());
+    assert_eq!(threads.len(), 1, "the program runs: {threads:?}");
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(threads[0] as i32, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "record still runs 30 s after its program was killed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = printed(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("the program was killed by signal 9"), "{text}");
+    assert!(!text.contains("warning") && !text.contains("failed"), "nothing went wrong: {text}");
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL));
+    let wrong = |k: NoteKind| matches!(k, NoteKind::Warning(_) | NoteKind::Fault(_));
+    let notes = model.ledger().notes();
+    assert!(!notes.iter().any(|n| wrong(n.kind)), "{notes:?}");
+}
+
+/// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):
+/// `record` warns as the recorder stops, in what it prints and in its log,
+/// goes on until the program ends, and the recording opens with what it
+/// holds.
+#[test]
+fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
+    if !root() {
+        println!("skipped: a full disk needs root, to mount a small tmpfs");
+        return;
+    }
+    let dir = Dir::new("full");
+    let Some(program) = dir.program("churn", CHURN) else { return };
+    let disk = dir.join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    let mounted = Command::new("mount").args(["-t", "tmpfs", "-o", "size=1m,mode=1777", "tmpfs"]).arg(&disk).status();
+    assert!(mounted.is_ok_and(|s| s.success()), "mounting a tmpfs");
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+    let _mounted = Mounted(disk.clone());
+    let (path, log) = (disk.join("r.mvr"), dir.join("messages.log"));
+    let out = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--duration", "8s", "--"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = printed(&out);
+    const WHY: &str = "recording stopped: writing the recording failed: No space left on device";
+    assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
+    assert!(text.contains("is incomplete"), "{text}");
+    assert!(!out.status.success(), "an incomplete recording is a failure: {text}");
+    logged(&log, &format!("warning: the recorder: {WHY}"));
+    let reader = mv_format::Reader::open(&path).expect("the recording opens");
+    assert!(reader.was_recovered(), "without its index, read chunk by chunk");
+    let model = replayed(&path);
+    assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
+}
+
+/// The program killed while the agent is loaded into it (as root, with
+/// `record -p`): mviewer says the program ended, and its recording opens.
+#[test]
+fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
+    if !root() || !mv_trace::agent::built_in() {
+        println!("skipped: loading the agent into a running program needs root, and the agent");
+        return;
+    }
+    let dir = Dir::new("inject");
+    let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
+    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let mut target = Command::new(&program).arg("1000").stdout(File::create(&out).unwrap()).spawn().unwrap();
+    ready(&out);
+    let killer = kill_when_stopped(target.id(), Duration::ZERO);
+    let run = Command::new(MVIEWER)
+        .arg("record")
+        .arg("-p")
+        .arg(target.id().to_string())
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--alloc-via", "agent"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let _ = target.wait();
+    let text = printed(&run);
+    assert!(killer.join().unwrap(), "loading the agent never stopped the program: {text}");
+    assert!(run.status.success(), "{text}");
+    const WHY: &str = "the program ended while the agent was being loaded into it";
+    assert!(text.contains(&format!("warning: setting up: {WHY}")), "record says so:\n{text}");
+    logged(&log, &format!("warning: setting up: {WHY}"));
+    let model = replayed(&path);
+    assert!(noted(&model, NoteKind::Warning(Collector::Setup), WHY), "{:?}", model.ledger().notes());
+    assert!(model.exited().is_some(), "the program's end is recorded");
+}
+
+/// eBPF refused to root (without CAP_BPF, CAP_PERFMON and CAP_SYS_ADMIN, as
+/// in a container): `--via auto` warns and polls /proc, in what it prints,
+/// its log and its recording; `--via ebpf` says why it cannot start, and
+/// starts no recording.
+#[test]
+fn ebpf_refused_is_said_and_polling_takes_over() {
+    if !root() {
+        println!("skipped: eBPF is refused here already: the test takes it away from root");
+        return;
+    }
+    let dir = Dir::new("ebpf");
+    for via in ["auto", "ebpf"] {
+        let (path, log) = (dir.join(&format!("{via}.mvr")), dir.join(&format!("{via}.log")));
+        let mut cmd = Command::new(MVIEWER);
+        cmd.arg("record")
+            .arg("-o")
+            .arg(&path)
+            .arg("--log")
+            .arg(&log)
+            .args(["--via", via, "--duration", "2s", "--", "sleep", "10"])
+            .stdin(Stdio::null());
+        // SAFETY: only system calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                for cap in [39, 38, 21] {
+                    // CAP_BPF, CAP_PERFMON, CAP_SYS_ADMIN: out of the
+                    // bounding set, they are not root's after exec.
+                    if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let text = printed(&out);
+        if via == "auto" {
+            const WHY: &str = "eBPF unavailable, polling /proc instead";
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains(&format!("warning: setting up: {WHY}")), "{text}");
+            logged(&log, &format!("warning: setting up: {WHY}"));
+            let model = replayed(&path);
+            assert!(noted(&model, NoteKind::Warning(Collector::Setup), WHY), "{:?}", model.ledger().notes());
+        } else {
+            assert!(!out.status.success(), "{text}");
+            assert!(text.contains("eBPF"), "says what failed: {text}");
+            assert!(!path.exists(), "and leaves no recording, as it never started");
+        }
+    }
+}
