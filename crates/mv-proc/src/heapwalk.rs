@@ -1216,6 +1216,68 @@ fn anonymous_areas(maps: &[Vma]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// How far past a 64 MiB boundary the search for the heaps of thread
+/// arenas asks the kernel about at most in one question (see
+/// [`heap_records`]): the kernel looks at the entry of every page there
+/// that has a page table, 262 144 of them at most.
+const SEARCH_SLICE: u64 = 16 * HEAP_MAX;
+
+/// The records that may start the heaps of thread arenas: at each 64 MiB
+/// boundary of the program's writable anonymous memory that the program
+/// wrote, the boundary and the first five words there (see
+/// [`heap_records`]).
+struct HeapRecords {
+    records: Vec<(u64, [u64; 5])>,
+    /// Where the search stopped when its time ran out, before it was done.
+    cut: Option<u64>,
+}
+
+/// Looks for the records that may start the heaps of thread arenas (see
+/// [`HeapRecords`]), until `until`. A heap's mapping may have been merged
+/// with an anonymous mapping just below it (a block mapped on its own, a
+/// part of a main arena that is not contiguous), so every boundary inside a
+/// mapping is looked at; but only one the program wrote, as glibc writes a
+/// heap's record when it makes the heap. Reading the others made the
+/// kernel map them, with their page tables: 272 MiB charged to a program
+/// that reserved 4 TiB and touched none of it. The kernel is asked about the
+/// page at each boundary, from which it goes on to the first page the program
+/// touched, past boundaries untouched, in one question: asked about a whole
+/// mapping, it looked at every page mapped there and listed each run of them,
+/// 0.55 s and 198 MB for a reservation of 64 GiB the program had read every
+/// other page of. Each question goes [`SEARCH_SLICE`] at most past its
+/// boundary, and the clock is read before each.
+fn heap_records(mem: &dyn MemoryReader, maps: &[Vma], until: Instant) -> HeapRecords {
+    let mut records = Vec::new();
+    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
+        let mut at = v.start.next_multiple_of(HEAP_MAX);
+        while at < v.end {
+            if Instant::now() >= until {
+                return HeapRecords { records, cut: Some(at) };
+            }
+            let to = v.end.min(at.saturating_add(SEARCH_SLICE));
+            let written = match mem.first_touched(at, to) {
+                // Nothing touched up to `to`, nor its boundaries.
+                Some(None) => {
+                    at = to.next_multiple_of(HEAP_MAX);
+                    continue;
+                }
+                // Nothing touched up to `p`, nor its boundaries.
+                Some(Some((p, _))) if p > at => {
+                    at = p.next_multiple_of(HEAP_MAX);
+                    continue;
+                }
+                Some(Some((_, written))) => written,
+                None => mem.written(at, at + PAGE).is_none_or(|r| !r.is_empty()),
+            };
+            if written && let Some(h) = read_bytes(mem, at, 40) {
+                records.push((at, std::array::from_fn(|i| word(&h, 8 * i))));
+            }
+            at += HEAP_MAX;
+        }
+    }
+    HeapRecords { records, cut: None }
+}
+
 /// A program's arenas, found before their chunks are walked.
 struct Arenas {
     /// The heaps of thread arenas: start -> (arena, previous heap, size).
@@ -1237,42 +1299,20 @@ fn find_arenas(
     w: &mut Window,
     maps: &[Vma],
     data: &[(u64, u64)],
+    found: &HeapRecords,
     l: &Layout,
     may_wait: &dyn Fn() -> bool,
 ) -> Result<Result<Arenas, Busy>> {
-    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info.
-    // A heap's mapping may have been merged with an anonymous mapping just
-    // below it (a block mapped on its own, a part of a main arena that is
-    // not contiguous), so every boundary inside a mapping is looked at;
-    // but only one the program wrote, as glibc writes a heap's record when
-    // it makes the heap. Reading the others made the kernel map them, with
-    // their page tables: 272 MiB charged to a program that reserved 4 TiB
-    // and touched none of it.
+    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info
+    // (see `heap_records`).
     let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
-    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
-        let first = v.start.next_multiple_of(HEAP_MAX);
-        if first >= v.end {
-            continue;
-        }
-        let written = mem.written(first, v.end);
-        for at in (first..v.end).step_by(HEAP_MAX as usize) {
-            let touched = match &written {
-                Some(runs) => runs.get(runs.partition_point(|r| r.1 <= at)).is_some_and(|r| r.0 <= at),
-                None => mem.written(at, at + PAGE).is_none_or(|r| !r.is_empty()),
-            };
-            if !touched {
-                continue;
-            }
-            let Some(h) = read_bytes(mem, at, 40) else { continue };
-            let (ar_ptr, prev, size, mprotect_size, pagesize) =
-                (word(&h, 0), word(&h, 8), word(&h, 16), word(&h, 24), word(&h, 32));
-            let sane = size <= HEAP_MAX
-                && size <= mprotect_size
-                && (!l.heap_pagesize || pagesize.is_power_of_two())
-                && prev % HEAP_MAX == 0;
-            if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
-                heaps.insert(at, (ar_ptr, prev, size));
-            }
+    for &(at, [ar_ptr, prev, size, mprotect_size, pagesize]) in &found.records {
+        let sane = size <= HEAP_MAX
+            && size <= mprotect_size
+            && (!l.heap_pagesize || pagesize.is_power_of_two())
+            && prev % HEAP_MAX == 0;
+        if sane && ar_ptr % 16 == 0 && ar_ptr & !(HEAP_MAX - 1) != 0 {
+            heaps.insert(at, (ar_ptr, prev, size));
         }
     }
     // Where chunks can be: the thread arenas' heaps and the brk heap.
@@ -1568,8 +1608,24 @@ fn walk_within(
     let mut w = Window::new(mem, budget);
     let mut chosen: Option<(u32, Layout, Arenas)> = None;
     let mut first_error = None;
+    // Once for every layout tried: the records are read whole.
+    let found = heap_records(mem, maps, w.budget.steps_until);
+    if let Some(cut) = found.cut {
+        // A thread arena whose heaps were not found would be left out
+        // without a word, and the others' records checked against heaps
+        // missing: nothing is walked, which the walk says.
+        let mut walk = HeapWalk::default();
+        walk.skipped.push(format!(
+            "the heap: {DOES_NOT_FIT} {}: the time ran out while the heaps of thread arenas were looked for, at \
+             {cut:#x}",
+            w.budget.time()
+        ));
+        if let Some(&l) = glibc.layouts.first() {
+            return Ok(Ok(Unfinished::nothing(walk, l)));
+        }
+    }
     for l in &glibc.layouts {
-        match find_arenas(mem, &mut w, maps, &data, l, may_wait) {
+        match find_arenas(mem, &mut w, maps, &data, &found, l, may_wait) {
             Ok(Err(busy)) => return Ok(Err(busy)),
             Ok(Ok(arenas)) => {
                 let fit = if glibc.is_static() { fit(&mut w, l, &arenas) } else { FIT_ALL };
@@ -1649,6 +1705,21 @@ struct Unfinished {
 }
 
 impl Unfinished {
+    /// A walk that walked nothing, which `walk` says why.
+    fn nothing(walk: HeapWalk, l: Layout) -> Unfinished {
+        Unfinished {
+            walk,
+            raws: Vec::new(),
+            keep: 0,
+            keyed: ChunkSet::new(0),
+            mapped: Vec::new(),
+            l,
+            structs: HashSet::new(),
+            owner: HashMap::new(),
+            cached_by: HashMap::new(),
+        }
+    }
+
     /// The walk's result: every chunk kept, with its state, in address
     /// order.
     fn finish(self) -> HeapWalk {

@@ -737,3 +737,70 @@ fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
     next_line(&lines, "unlocked");
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
 }
+
+/// Looking for the heaps of thread arenas at every 64 MiB boundary, the walk
+/// asks the kernel about the page at each, and goes on to the next page the
+/// program touched in one question. Asked about a whole mapping, the kernel
+/// looked at every page mapped there and listed each run of them, without the
+/// walk's clock: 0.55 s and 198 MB for a reservation of 64 GiB the program had
+/// read every other page of. A program that reserved 32 GiB and read every
+/// other page (the kernel's page of zeros then mapped there) is walked as an
+/// attach walks it: it stands still 100 ms at most, as it sees it and as the
+/// walk says, its three arenas are found and walked whole, and the walk builds
+/// no page tables in it. It runs with the other tests here, as root, but needs
+/// none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn memory_the_program_only_read_is_not_looked_at_page_by_page() {
+    use mv_core::walk::{ATTACH_BUDGET, WalkBound};
+    use mv_proc::heapwalk::walk_process;
+
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["threads", "tick", "reserve=32", "zeros"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    let reserved = next_line(&lines, "reserved");
+    let (start, bytes) = (address(&reserved[1]), reserved[2].parse::<u64>().expect("a size"));
+    next_line(&lines, "ready");
+    // The program's page tables, in kB.
+    let page_tables = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the program's status");
+        let line = status.lines().find(|l| l.starts_with("VmPTE:")).expect("VmPTE");
+        line.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok()).expect("kB")
+    };
+    // The longest time the program stood still since the last time asked.
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[1].parse().expect("microseconds"))
+    };
+    stood_still();
+    let before = page_tables();
+    let (_, walk) = walk_process(pid, WalkBound::Attach, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let still = stood_still();
+    let after = page_tables();
+    let said = Duration::from_nanos(walk.stopped_ns);
+    eprintln!(
+        "{} GiB reserved at {start:#x}, every other page read: the walk at attach says the threads stood still \
+         {:.1} ms, the program saw {:.1} ms; page tables {before} kB before the walk, {after} kB after; {} arenas; \
+         not walked: {:?}",
+        bytes >> 30,
+        said.as_secs_f64() * 1e3,
+        still.as_secs_f64() * 1e3,
+        walk.arenas.len(),
+        walk.skipped
+    );
+    assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
+    assert!(said <= ATTACH_BUDGET, "threads stopped {said:?}");
+    assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
+    assert!(walk.arenas.iter().all(|a| !a.heaps.is_empty()), "an arena's heaps were not found");
+    assert!(after <= before + 256, "the walk built {} kB of page tables in the program", after - before);
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+}

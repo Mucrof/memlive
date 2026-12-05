@@ -2,7 +2,7 @@
  * statically, and by the glibc matrix in containers:
  *
  *   heap-cases [scattered] [threads] [stay] [tick] [many=N] [reserve=GIB]
- *              [idle=N]
+ *              [zeros] [idle=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -17,13 +17,16 @@
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
- * walker must not touch them either. With "tick", a thread that never allocates
- * wakes every 200 microseconds and keeps the longest time between two of its
- * wakings: how long the program stood still, as the program sees it. With
- * "idle=N" as well, N threads that wait for ever follow it, and a second such
- * thread follows them: from the first's longest wait to the second's, the
- * program stood still from its first thread stopped to its last let go, as
- * mviewer stops threads in the order they were made.
+ * walker must not touch them either. With "zeros" as well, every other page of
+ * them is read, which maps the kernel's page of zeros there, as a program does
+ * that reads memory it never wrote: the walker must not have the kernel look at
+ * each of those pages. With "tick", a thread that never allocates wakes every
+ * 200 microseconds and keeps the longest time between two of its wakings: how
+ * long the program stood still, as the program sees it. With "idle=N" as well,
+ * N threads that wait for ever follow it, and a second such thread follows
+ * them: from the first's longest wait to the second's, the program stood still
+ * from its first thread stopped to its last let go, as mviewer stops threads in
+ * the order they were made.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
  * malloc_usable_size says), then "ready", and waits for lines on its
@@ -77,8 +80,10 @@ static size_t *changed[2];
 static size_t kept[2];
 /* With "many=N": the blocks each thread allocated, and how many. */
 static long many;
-/* With "reserve=GIB": the GiB mapped and never touched. */
+/* With "reserve=GIB": the GiB mapped and never touched; with "zeros",
+ * every other page of them read. */
 static long reserve_gib;
+static int zeros;
 static void **many_blocks[3];
 static long many_count[3];
 
@@ -286,6 +291,7 @@ int main(int argc, char **argv) {
             many = atol(argv[i] + 5);
         if (strncmp(argv[i], "reserve=", 8) == 0)
             reserve_gib = atol(argv[i] + 8);
+        zeros |= strcmp(argv[i], "zeros") == 0;
         if (strncmp(argv[i], "idle=", 5) == 0)
             idle = atol(argv[i] + 5);
     }
@@ -330,6 +336,11 @@ int main(int argc, char **argv) {
         if (at == MAP_FAILED) {
             perror("reserving memory");
             return 1;
+        }
+        if (zeros) {
+            long page = sysconf(_SC_PAGESIZE);
+            for (size_t off = 0; off < bytes; off += 2 * page)
+                (void)((volatile char *)at)[off];
         }
         printf("reserved %p %zu\n", at, bytes);
     }

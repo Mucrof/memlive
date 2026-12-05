@@ -19,4 +19,17 @@ pub trait MemoryReader: Send {
         let _ = (start, end);
         None
     }
+
+    /// The first page of `[start, end)` (whole pages, in one mapping) that
+    /// the program touched: in RAM, the kernel's page of zeros included, or
+    /// swapped out; and whether it can hold anything but zeros (as
+    /// [`MemoryReader::written`] says). `Some(None)` when it touched none
+    /// there, `None` when that is not known. One question to the kernel,
+    /// however far that page is: [`MemoryReader::written`] over the same
+    /// range has the kernel look at every page mapped there, and lists each
+    /// run of them.
+    fn first_touched(&self, start: u64, end: u64) -> Option<Option<(u64, bool)>> {
+        let _ = (start, end);
+        None
+    }
 }

@@ -71,7 +71,6 @@ impl MemoryReader for ProcessMemory {
         if scanner.scan(start, end, 0, &mut runs).ok()? < end {
             return None;
         }
-        let written = |f: PageFlags| f.has(PageFlags::SWAPPED) || f.has(PageFlags::PRESENT) && !f.has(PageFlags::ZERO);
         let mut out: Vec<(u64, u64)> = Vec::new();
         for r in runs.into_iter().filter(|r| written(r.flags)) {
             match out.last_mut() {
@@ -81,4 +80,28 @@ impl MemoryReader for ProcessMemory {
         }
         Some(out)
     }
+
+    /// From the program's page map, through PAGEMAP_SCAN only (kernel 6.7
+    /// and later), told to stop at the first page it reports: its slow
+    /// fallback reads eight bytes per page up to there.
+    fn first_touched(&self, start: u64, end: u64) -> Option<Option<(u64, bool)>> {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let scanner = pages.get_or_insert_with(|| PageScanner::open(self.pid).ok()).as_mut()?;
+        if scanner.method() != Method::Scan {
+            return None;
+        }
+        let mut runs = Vec::new();
+        let stopped = scanner.scan(start, end, 1, &mut runs).ok()?;
+        match runs.first() {
+            Some(r) => Some(Some((r.start.max(start), written(r.flags)))),
+            None if stopped >= end => Some(None),
+            None => None,
+        }
+    }
+}
+
+/// Whether a page in these states can hold anything but zeros: in RAM,
+/// other than the kernel's page of zeros, or swapped out.
+fn written(f: PageFlags) -> bool {
+    f.has(PageFlags::SWAPPED) || f.has(PageFlags::PRESENT) && !f.has(PageFlags::ZERO)
 }
