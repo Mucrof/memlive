@@ -652,13 +652,15 @@ struct AllocState {
 
 /// The allocation calls in progress, by thread: an entry is made at the
 /// entry of a thread's outermost call and removed at its return, or at the
-/// thread's exit for a call that never returned. A plain hash map, not an
-/// LRU one: a full LRU map makes room for an insert by taking another
-/// thread's element and reusing it at once, while that thread's programs
-/// may still hold it, and two threads then share one state, which hides
-/// frees and allocations without counting them. Here an element is only
-/// used by its own thread. A call that finds the map full keeps no state,
-/// and is counted lost at its return.
+/// thread's exit for a call that never returned. An exception that unwinds
+/// through a call gives its state up (`exception_raised`): the thread's
+/// entry stays then, at depth 0, until its next call takes it again or the
+/// thread exits. A plain hash map, not an LRU one: a full LRU map makes
+/// room for an insert by taking another thread's element and reusing it at
+/// once, while that thread's programs may still hold it, and two threads
+/// then share one state, which hides frees and allocations without counting
+/// them. Here an element is only used by its own thread. A call that finds
+/// the map full keeps no state, and is counted lost at its return.
 #[map]
 static ALLOC_STATE: HashMap<u32, AllocState> = HashMap::with_max_entries(16384, 0);
 
@@ -964,7 +966,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
     }
     report_allocation(&ctx, tid, st);
     // The outermost call returned: its entry goes, so that the table holds
-    // only the calls in progress.
+    // the calls in progress, and the entries exceptions left at depth 0.
     let _ = ALLOC_STATE.remove(&tid);
     0
 }
