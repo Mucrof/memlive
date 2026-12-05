@@ -106,6 +106,13 @@ fn record_command(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> Command 
     cmd
 }
 
+/// Whether `record` told the program's end: its line "the program exited
+/// with code 3", "the program was killed by SIGKILL (9)" or "the program
+/// ended (how is unknown)".
+fn told_the_end(printed: &str) -> bool {
+    printed.lines().any(|l| l.starts_with("the program "))
+}
+
 /// `mviewer record -p PID` into `out` with `args`, for `seconds`: whether
 /// it succeeded, and what it printed.
 fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
@@ -320,7 +327,7 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
         })
         .expect("reading the recording");
     assert!(taken.is_empty(), "the other process was taken for the program: {taken:#?}\n{printed}");
-    assert!(printed.contains("the program exited"), "the recording did not end with the program:\n{printed}");
+    assert!(told_the_end(&printed), "the recording did not end with the program:\n{printed}");
 }
 
 /// Polling alone, mviewer pins the program (a pidfd) and reads /proc of
@@ -518,6 +525,6 @@ fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
     let started = Instant::now();
     let (ok, printed) = record(pid, &dir.0.join("r.mvr"), 2, &["--via", "poll"]);
     assert!(ok, "{printed}");
-    assert!(!printed.contains("the program exited"), "taken for ended after {:?}:\n{printed}", started.elapsed());
+    assert!(!told_the_end(&printed), "taken for ended after {:?}:\n{printed}", started.elapsed());
     assert!(started.elapsed() >= Duration::from_secs(2), "recorded for {:?} only:\n{printed}", started.elapsed());
 }

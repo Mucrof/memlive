@@ -635,7 +635,7 @@ fn entries_of_proc_that_vanish_end_in_the_programs_end() {
     let out = child.wait_with_output().unwrap();
     let text = printed(&out);
     assert!(out.status.success(), "{text}");
-    assert!(text.contains("the program was killed by signal 9"), "{text}");
+    assert!(text.contains("the program was killed by SIGKILL (9)"), "{text}");
     assert!(!text.contains("warning") && !text.contains("failed"), "nothing went wrong: {text}");
     let model = replayed(&path);
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL));
