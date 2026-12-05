@@ -244,10 +244,31 @@ fn the_agent_loaded_into_programs_on_malloc_libraries_matches_them() {
     }
 }
 
+/// The directory of this test process's programs: `/tmp/mv-inject-PID`,
+/// removed as the process ends. Each program once had a directory of its
+/// own there that nothing removed, and runs as root had left 342 that only
+/// root could.
+fn programs() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("mv-inject-{}", std::process::id()))
+}
+
+/// The directory to build program `name` into (see [`programs`]).
+fn build_dir(name: &str) -> std::path::PathBuf {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    extern "C" fn remove() {
+        let _ = std::fs::remove_dir_all(programs());
+    }
+    // SAFETY: registers a function that takes no argument, once.
+    ONCE.call_once(|| unsafe {
+        libc::atexit(remove);
+    });
+    programs().join(name)
+}
+
 /// Builds the C program `source` into a temporary directory; None without
 /// gcc.
 fn build(name: &str, source: &str) -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    let dir = build_dir(name);
     std::fs::create_dir_all(&dir).ok()?;
     let (src, exe) = (dir.join(format!("{name}.c")), dir.join(name));
     std::fs::write(&src, source).ok()?;
@@ -738,7 +759,7 @@ fn kill_and_wait(helper: &mut Reap, pid: u32, page: u64) -> f64 {
 /// Builds the C program `source` with `flags` besides `-O2` (full RELRO,
 /// say): the executable's path, or `None` if gcc could not build it.
 fn build_with(name: &str, source: &str, flags: &[&str]) -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    let dir = build_dir(name);
     std::fs::create_dir_all(&dir).ok()?;
     let (src, exe) = (dir.join(format!("{name}.c")), dir.join(name));
     std::fs::write(&src, source).ok()?;
@@ -2158,7 +2179,7 @@ void give(void *p) { free(p); }
 /// Builds the C library `source` as `lib{name}.so`, with `flags` besides
 /// `-O2 -fPIC -shared`: its path, or `None` if gcc could not build it.
 fn build_library(name: &str, source: &str, flags: &[&str]) -> Option<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("mv-inject-{}-{name}", std::process::id()));
+    let dir = build_dir(name);
     std::fs::create_dir_all(&dir).ok()?;
     let (src, lib) = (dir.join(format!("{name}.c")), dir.join(format!("lib{name}.so")));
     std::fs::write(&src, source).ok()?;
