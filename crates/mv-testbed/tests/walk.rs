@@ -444,11 +444,12 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
 /// its wakings, 200 µs apart), and the walk names the arena it left out, and
 /// why. A walk of the whole heap, as `A` asks for, then finds every block the
 /// program holds, with its size, the program stopped as long as that takes,
-/// which the walk says. A heap that fits is walked whole at attach (the first
-/// test of this file). It runs with the other tests here, as root, but needs
-/// none: the program is its child. The program holds about 0.5 GB of heap, the
-/// test a list of its blocks (64 MB) and the walks: the root tests' scope of
-/// 1.5 GB holds them.
+/// which the walk says; meanwhile the walker's memory grows by 32 bytes a chunk
+/// at most. A heap that fits is walked whole at attach (the first test of this
+/// file). It runs with the other tests here, as root, but needs none: the
+/// program is its child. The program holds about 0.5 GB of heap, the test a
+/// list of its blocks (64 MB) and the walks: the root tests' scope of 1.5 GB
+/// holds them.
 #[cfg(heap_cases)]
 #[test]
 fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_demand() {
@@ -513,20 +514,31 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     let why = format!("main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for");
     assert!(at_attach.skipped.iter().any(|s| s.starts_with(&why)), "{why:?} not said: {:?}", at_attach.skipped);
     assert!(at_attach.arenas.iter().all(|a| a.heaps.is_empty()), "the main arena was not left out");
-    // `A`: the whole heap, however long it takes.
+    // `A`: the whole heap, however long it takes. How much the walker's
+    // memory grows meanwhile: this process's peak resident memory, which
+    // writing 5 to clear_refs brings down to what it holds now, less that.
+    let kb = |field: &str| -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("reading /proc/self/status");
+        status.lines().find_map(|l| l.strip_prefix(field)?.trim().strip_suffix(" kB")?.parse().ok()).expect(field)
+    };
+    std::fs::write("/proc/self/clear_refs", "5").expect("resetting the peak of resident memory");
+    let before = kb("VmRSS:");
     walker.requester().send(WalkBound::Whole).expect("asking for a walk of the whole heap");
     let whole = walk("the walk of the whole heap");
+    let grew = kb("VmHWM:").saturating_sub(before) * 1024;
     let still = stood_still();
     let in_use: Vec<&Chunk> = whole.chunks.iter().filter(|c| c.state == ChunkState::InUse).collect();
     eprintln!(
         "the walk of the whole heap: threads stopped {:.1} ms, the program stood still {:.1} ms at most, {} chunks, \
-         {} in use",
+         {} in use; the walker's memory grew by {:.1} bytes a chunk at most",
         whole.stopped_ns as f64 / 1e6,
         still.as_secs_f64() * 1e3,
         whole.chunks.len(),
-        in_use.len()
+        in_use.len(),
+        grew as f64 / whole.chunks.len() as f64
     );
     assert!(whole.skipped.is_empty(), "parts not walked: {:?}", whole.skipped);
+    assert!(grew <= 32 * whole.chunks.len() as u64, "the walker's memory grew by {grew} bytes");
     assert!(whole.stopped_ns > ATTACH_BUDGET.as_nanos() as u64, "the whole heap fitted in the walk at attach");
     // The time it says is how long the program stood still.
     let said = Duration::from_nanos(whole.stopped_ns);
