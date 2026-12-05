@@ -38,11 +38,18 @@
  * ADDRESS ADDRESS", the chunks changed; "restore" puts the fields back and
  * prints "restored". Between the two the program must not allocate, and
  * does not: its main thread reads its input, its other threads pause.
- * "gap" prints "gap MICROSECONDS SPAN", the ticking thread's longest time
- * between two wakings since the last "gap" (or its start), and, with
- * "idle=N", the span from the start of the first ticking thread's longest
- * wait to the end of the second's when the two overlap (else the longer
- * of the two; without, the first's), in microseconds, and starts again.
+ * "gap" prints "gap MICROSECONDS SPAN TOTAL", the ticking thread's
+ * longest time between two wakings since the last "gap" (or its start);
+ * with "idle=N", the span from the start of the first ticking thread's
+ * longest wait to the end of the second's when the two overlap (else the
+ * longer of the two; without, the first's); and the time covered by the
+ * ticking threads' waits longer than 2 ms, those that overlap joined: how
+ * long the program stood still in all, however many times it was
+ * stopped; in microseconds, and starts again. With "threads", "lock"
+ * makes the first thread's arena look locked, its lock word set while no
+ * thread holds it (that thread, the only one to use the arena, waits for
+ * ever), and prints "locked ADDRESS", the arena's state; "unlock" sets
+ * the word back and prints "unlocked".
  * The input closing ends the program, unless "stay" was given: then it
  * waits for a signal (for watching it under `mviewer run`, whose programs
  * read an empty input).
@@ -118,13 +125,18 @@ static void fill(int k, long n) {
 }
 
 /* With "tick": each ticking thread's longest time between two wakings,
- * where it started and ended (CLOCK_MONOTONIC, in microseconds); with
- * "idle=N", the second follows the idle threads. */
+ * where it started and ended (CLOCK_MONOTONIC, in microseconds), and its
+ * waits longer than 2 ms, the first LONG_WAITS of them (the time of the
+ * others added up); with "idle=N", the second follows the idle threads. */
+#define LONG_WAITS 256
 struct ticker {
     pthread_mutex_t lock;
     long start, end;
+    long waits[LONG_WAITS][2];
+    int count;
+    long more;
 };
-static struct ticker tickers[2] = {{PTHREAD_MUTEX_INITIALIZER, 0, 0}, {PTHREAD_MUTEX_INITIALIZER, 0, 0}};
+static struct ticker tickers[2] = {{.lock = PTHREAD_MUTEX_INITIALIZER}, {.lock = PTHREAD_MUTEX_INITIALIZER}};
 static long idle;
 
 static long micros(void) {
@@ -145,6 +157,15 @@ static void *ticker(void *arg) {
             t->start = last;
             t->end = now;
         }
+        if (now - last > 2000) {
+            if (t->count < LONG_WAITS) {
+                t->waits[t->count][0] = last;
+                t->waits[t->count][1] = now;
+                t->count++;
+            } else {
+                t->more += now - last;
+            }
+        }
         pthread_mutex_unlock(&t->lock);
         last = now;
     }
@@ -158,8 +179,14 @@ static void *idle_thread(void *arg) {
     return NULL;
 }
 
-/* Prints "gap LONGEST SPAN" (see above) and starts again. */
+static int by_start(const void *a, const void *b) {
+    long x = ((const long *)a)[0], y = ((const long *)b)[0];
+    return (x > y) - (x < y);
+}
+
+/* Prints "gap LONGEST SPAN TOTAL" (see above) and starts again. */
 static void print_gap(void) {
+    static long waits[2 * LONG_WAITS][2];
     struct ticker *a = &tickers[0], *z = &tickers[1];
     pthread_mutex_lock(&a->lock);
     pthread_mutex_lock(&z->lock);
@@ -170,8 +197,28 @@ static void print_gap(void) {
                    ? (a->end > z->end ? a->end : z->end) - (a->start < z->start ? a->start : z->start)
                    : (longest > other ? longest : other);
     }
-    printf("gap %ld %ld\n", longest, span);
+    int n = 0;
+    for (int k = 0; k < (idle > 0 ? 2 : 1); k++)
+        for (int i = 0; i < tickers[k].count; i++, n++) {
+            waits[n][0] = tickers[k].waits[i][0];
+            waits[n][1] = tickers[k].waits[i][1];
+        }
+    qsort(waits, n, sizeof waits[0], by_start);
+    long total = a->more + z->more, from = 0, to = 0;
+    for (int i = 0; i < n; i++) {
+        if (i == 0 || waits[i][0] > to) {
+            total += to - from;
+            from = waits[i][0];
+            to = waits[i][1];
+        } else if (waits[i][1] > to) {
+            to = waits[i][1];
+        }
+    }
+    total += to - from;
+    printf("gap %ld %ld %ld\n", longest, span, total);
     a->start = a->end = z->start = z->end = 0;
+    a->count = z->count = 0;
+    a->more = z->more = 0;
     pthread_mutex_unlock(&z->lock);
     pthread_mutex_unlock(&a->lock);
     fflush(stdout);
@@ -198,6 +245,17 @@ static char *lead_back(void *b, int k) {
     kept[k] = *changed[k];
     *changed[k] = -size | (kept[k] & 7);
     return next;
+}
+
+/* With "lock": the lock word of the first thread's arena, the first word
+ * of its state, which the record at the start of the arena's heap (its
+ * 64 MiB) names. */
+static int *arena_lock(void) {
+    void *b = many ? many_blocks[1][1] : blocks[1][1];
+    if (!b)
+        return NULL;
+    char *heap = (char *)((unsigned long)b & ~((64ul << 20) - 1));
+    return *(int **)heap;
 }
 
 /* Resident anonymous bytes: resident less shared (file) pages, from
@@ -316,6 +374,14 @@ int main(int argc, char **argv) {
             fflush(stdout);
         } else if (strcmp(line, "gap") == 0) {
             print_gap();
+        } else if (strcmp(line, "lock") == 0 && threads && arena_lock()) {
+            *arena_lock() = 1;
+            printf("locked %p\n", (void *)arena_lock());
+            fflush(stdout);
+        } else if (strcmp(line, "unlock") == 0 && threads && arena_lock()) {
+            *arena_lock() = 0;
+            puts("unlocked");
+            fflush(stdout);
         } else if (strcmp(line, "restore") == 0) {
             for (int k = 0; k < 2; k++)
                 if (changed[k])

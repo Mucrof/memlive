@@ -679,3 +679,61 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
     }
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
 }
+
+/// Every try of the walk at attach counts against its 100 ms. A thread arena
+/// whose lock looks held at every try (the program sets its lock word, which no
+/// thread then takes: the thread that uses the arena waits for ever), in a
+/// program of 500 threads, so that each try stops and lets go of them all: the
+/// walk tries again while those tries take half the bound at most, then walks
+/// the arenas not locked and names the locked one, and the program stood still
+/// 100 ms at most in all, as it sees it and as the walk says. Before, each of
+/// the walk's 51 tries was a stop of its own within 100 ms, and the program
+/// stood still for several hundred milliseconds in all. It runs with the other
+/// tests here, as root, but needs none: the program is its child.
+#[cfg(heap_cases)]
+#[test]
+fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
+    use mv_core::walk::{ATTACH_BUDGET, WalkBound};
+    use mv_proc::heapwalk::walk_process;
+
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["threads", "tick", "idle=500"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    next_line(&lines, "ready");
+    writeln!(stdin, "lock").expect("asking heap-cases to lock an arena");
+    let locked = address(&next_line(&lines, "locked")[1]);
+    // How long the program stood still in all since the last time asked.
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[3].parse().expect("microseconds"))
+    };
+    stood_still();
+    let (_, walk) = walk_process(pid, WalkBound::Attach, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let still = stood_still();
+    let said = Duration::from_nanos(walk.stopped_ns);
+    eprintln!(
+        "{} tries: the walk at attach says the threads stood still {:.1} ms in all, the program saw {:.1} ms; not \
+         walked: {:?}",
+        walk.retries + 1,
+        said.as_secs_f64() * 1e3,
+        still.as_secs_f64() * 1e3,
+        walk.skipped
+    );
+    assert!(walk.retries > 0, "the walk did not try again");
+    assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} in all");
+    assert!(said <= ATTACH_BUDGET, "threads stopped {said:?} in all");
+    let why = format!("arena at {locked:#x}: a thread held its lock");
+    assert!(walk.skipped.iter().any(|s| s.starts_with(&why)), "{why:?} not said: {:?}", walk.skipped);
+    assert_eq!(walk.skipped.len(), 1, "{:?}", walk.skipped);
+    writeln!(stdin, "unlock").expect("asking heap-cases to unlock the arena");
+    next_line(&lines, "unlocked");
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+}

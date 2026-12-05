@@ -250,9 +250,10 @@ pub enum Busy {
 
 /// Walks the heap of process `pid` within `bound`: stops its threads, reads,
 /// resumes them. While a stopped thread holds an arena's lock, the threads are
-/// resumed for a moment and stopped again, up to [`RETRIES`] times; after that,
-/// the arenas still locked are left out. Returns the time the threads were
-/// stopped at (CLOCK_MONOTONIC) and what was found.
+/// resumed for a moment and stopped again, up to [`RETRIES`] times, each try
+/// counted against the bound; after that, the arenas still locked are left out.
+/// Returns the time the threads were stopped at (CLOCK_MONOTONIC) and what was
+/// found.
 pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
     let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
         bail!("the process has exited");
@@ -262,13 +263,17 @@ pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u
 }
 
 /// [`walk_process`] for a program whose malloc is known already, within
-/// `budget`: how long each stop may keep the program's threads still, from
-/// the first asked to stop to the last let go; `None` for as long as the walk
-/// takes. A heap the walk cannot finish in time is left out and named; when
-/// stopping the threads and letting them go would take longer than the budget,
-/// or leave no time to walk, nothing is walked, which the walk says. The
-/// threads are stopped again for each of up to `retries` tries (a test lowers
-/// the budget to reach its end on a heap it can afford to build).
+/// `budget`: how long the walk may keep the program's threads still in
+/// all, every try included, each from its first thread asked to stop to its
+/// last let go; `None` for as long as the walk takes. A heap the walk cannot
+/// finish in time is left out and named; when stopping the threads and letting
+/// them go would take longer than what is left, or leave no time to walk,
+/// nothing is walked, which the walk says. A try that finds an arena's lock
+/// held lets the threads go and stops them again 2 ms later, up to `retries`
+/// times, and within a budget only while such tries take half of it at most:
+/// the try after them walks the arenas not locked and names the others, in the
+/// rest (a test lowers the budget to reach its end on a heap it can afford to
+/// build).
 pub fn walk_process_within(
     pid: u32,
     glibc: &Glibc,
@@ -276,12 +281,15 @@ pub fn walk_process_within(
     clock: fn() -> u64,
     budget: Option<Duration>,
 ) -> Result<(u64, HeapWalk)> {
+    // How long the program stood still in the tries so far.
+    let mut spent = Duration::ZERO;
     let mut tried = 0;
     loop {
-        // The threads must be let go within the budget too: a stop that
+        let left = budget.map(|b| b.saturating_sub(spent));
+        // The threads must be let go within what is left too: a stop that
         // would take longer gives up, and then nothing is walked, which the
         // walk says.
-        let stopped = match Stopped::all(pid, budget.unwrap_or(STOP_TIMEOUT)) {
+        let stopped = match Stopped::all(pid, left.unwrap_or(STOP_TIMEOUT)) {
             Ok(stopped) => stopped,
             Err(e) => match e.downcast::<TooLong>() {
                 Ok(too_long) if budget.is_some() => {
@@ -292,7 +300,7 @@ pub fn walk_process_within(
                             stop_limit(budget),
                             too_long.threads
                         )],
-                        stopped_ns: too_long.stood.as_nanos() as u64,
+                        stopped_ns: (spent + too_long.stood).as_nanos() as u64,
                         retries: tried,
                         ..HeapWalk::default()
                     };
@@ -303,11 +311,11 @@ pub fn walk_process_within(
             },
         };
         let ts = clock();
-        // The walk ends where the budget does, less what letting the
-        // threads go is counted to take: from the first thread stopped to
-        // the last let go, the program stands still within the budget.
-        let deadline = match budget {
-            Some(b) => stopped.since() + b.saturating_sub(stopped.let_go_time()),
+        // The walk ends where what is left of the budget does, less what
+        // letting the threads go is counted to take: from the first thread
+        // stopped to the last let go, the program stands still within it.
+        let deadline = match left {
+            Some(left) => stopped.since() + left.saturating_sub(stopped.let_go_time()),
             None => Instant::now() + UNBOUNDED,
         };
         // Stopping many threads can leave no time to walk.
@@ -321,7 +329,7 @@ pub fn walk_process_within(
                     took.as_millis(),
                     let_go.as_millis()
                 )],
-                stopped_ns: stopped.resume().as_nanos() as u64,
+                stopped_ns: (spent + stopped.resume()).as_nanos() as u64,
                 retries: tried,
                 ..HeapWalk::default()
             };
@@ -331,17 +339,22 @@ pub fn walk_process_within(
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        let force = tried >= retries;
-        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, force, deadline, budget);
+        // Whether a locked arena is a reason to try again: the tries that
+        // find one may take half the budget, this one and the next counted
+        // as long as this one is so far, letting the threads go included.
+        let may_wait = || {
+            tried < retries && budget.is_none_or(|b| spent + (stopped.elapsed() + stopped.let_go_time()) * 2 <= b / 2)
+        };
+        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &may_wait, deadline, budget);
         if let Ok(Ok(unfinished)) = &mut result {
             measure_trim(pid, &mut unfinished.walk, deadline);
         }
-        let stood = stopped.resume();
+        spent += stopped.resume();
         match result {
             Ok(Ok(unfinished)) => {
                 // Once the threads go on: it reads nothing of the program.
                 let mut walk = unfinished.finish();
-                walk.stopped_ns = stood.as_nanos() as u64;
+                walk.stopped_ns = spent.as_nanos() as u64;
                 walk.retries = tried;
                 return Ok((ts, walk));
             }
@@ -364,7 +377,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const UNBOUNDED: Duration = Duration::from_secs(3600);
 
 /// How often a walk starts again while a stopped thread holds an arena's
-/// lock, 2 ms apart, before the locked arenas are left out.
+/// lock, 2 ms apart, before the locked arenas are left out (within a
+/// budget, fewer: see [`walk_process_within`]).
 const RETRIES: u32 = 50;
 
 /// Reads which pages of the ranges `malloc_trim(0)` would give back are in
@@ -1215,16 +1229,16 @@ struct Arenas {
 /// Finds a program's arenas with layout `l`: thread arenas by their heaps,
 /// the ring of arena states from one of them or, without, from the main
 /// arena found by its shape in `data` (the writable data of the file that
-/// holds glibc's malloc), and malloc's parameters in `data`. `force` takes
-/// arenas whose lock is held as they are; otherwise such an arena makes
-/// this return `Busy`.
+/// holds glibc's malloc), and malloc's parameters in `data`. An arena whose
+/// lock is held makes this return `Busy` when `may_wait` says so; otherwise
+/// it is taken as it is (and not walked).
 fn find_arenas(
     mem: &dyn MemoryReader,
     w: &mut Window,
     maps: &[Vma],
     data: &[(u64, u64)],
     l: &Layout,
-    force: bool,
+    may_wait: &dyn Fn() -> bool,
 ) -> Result<Result<Arenas, Busy>> {
     // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info.
     // A heap's mapping may have been merged with an anonymous mapping just
@@ -1286,7 +1300,7 @@ fn find_arenas(
         // A thread stopped while holding the arena's lock may have left it
         // half changed; only an unlocked arena must look right. Its `next`
         // is changed under another lock, only when arenas are created.
-        if s.mutex != 0 && !force {
+        if s.mutex != 0 && may_wait() {
             return Ok(Err(Busy::Arena(s.addr)));
         }
         if s.mutex == 0
@@ -1520,7 +1534,7 @@ pub fn walk(
     force: bool,
     deadline: Instant,
 ) -> Result<Result<HeapWalk, Busy>> {
-    Ok(walk_unfinished(mem, maps, threads, glibc, force, deadline, None)?.map(Unfinished::finish))
+    Ok(walk_unfinished(mem, maps, threads, glibc, &|| !force, deadline, None)?.map(Unfinished::finish))
 }
 
 /// [`walk`], all of it that reads the program's memory: the walk is made
@@ -1532,13 +1546,13 @@ fn walk_unfinished(
     maps: &[Vma],
     threads: &[StoppedThread],
     glibc: &Glibc,
-    force: bool,
+    may_wait: &dyn Fn() -> bool,
     deadline: Instant,
     limit: Option<Duration>,
 ) -> Result<Result<Unfinished, Busy>> {
     let room = anonymous_areas(maps).iter().fold(0u64, |n, &(s, e)| n.saturating_add((e - s) / MINSIZE));
     let budget = Budget { limit, ..Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS)) };
-    walk_within(mem, maps, threads, glibc, force, budget)
+    walk_within(mem, maps, threads, glibc, may_wait, budget)
 }
 
 /// [`walk_unfinished`] within `budget`.
@@ -1547,7 +1561,7 @@ fn walk_within(
     maps: &[Vma],
     threads: &[StoppedThread],
     glibc: &Glibc,
-    force: bool,
+    may_wait: &dyn Fn() -> bool,
     budget: Budget,
 ) -> Result<Result<Unfinished, Busy>> {
     let data = writable_data(maps, &glibc.file);
@@ -1555,7 +1569,7 @@ fn walk_within(
     let mut chosen: Option<(u32, Layout, Arenas)> = None;
     let mut first_error = None;
     for l in &glibc.layouts {
-        match find_arenas(mem, &mut w, maps, &data, l, force) {
+        match find_arenas(mem, &mut w, maps, &data, l, may_wait) {
             Ok(Err(busy)) => return Ok(Err(busy)),
             Ok(Ok(arenas)) => {
                 let fit = if glibc.is_static() { fit(&mut w, l, &arenas) } else { FIT_ALL };
@@ -1918,7 +1932,10 @@ fn walk_arenas(
             arena.top_size = s.top.checked_add(8).and_then(|h| w.u64(h)).map_or(0, |f| f & !SIZE_BITS);
         }
         if s.mutex != 0 {
-            out.skipped.push(format!("arena at {:#x}: a thread held its lock at every try; not walked", s.addr));
+            out.skipped.push(format!(
+                "arena at {:#x}: a thread held its lock at every try the walk had time for; not walked",
+                s.addr
+            ));
             out.arenas.push(arena);
             continue;
         }
@@ -3419,7 +3436,7 @@ mod tests {
         // The time for the steps spent, the search gives up at once.
         img.mem.1.set(0);
         let budget = Budget { steps_until: Instant::now(), ..Budget::new(far(), u64::MAX) };
-        let late = walk_within(&img.mem, &maps, &img.threads, &glibc, false, budget).unwrap().unwrap().finish();
+        let late = walk_within(&img.mem, &maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
         assert!(late.params.is_none(), "malloc's parameters found after the time for steps");
         assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
     }
@@ -3627,7 +3644,8 @@ mod tests {
             let whole = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
             // Time to spare for the steps; the deadline passed already.
             let budget = Budget { deadline: Instant::now(), ..Budget::new(far(), u64::MAX) };
-            let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, false, budget).unwrap().unwrap().finish();
+            let cut =
+                walk_within(&img.mem, &img.maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
             let mapped: Vec<Chunk> = whole.chunks.iter().filter(|c| c.state == ChunkState::Mapped).copied().collect();
             assert!(!mapped.is_empty());
             assert_eq!(cut.chunks, mapped, "scattered {scattered}");
