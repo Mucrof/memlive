@@ -1738,7 +1738,8 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
 /// forgotten once a library is closed. The C library's dlclose is found
 /// when the agent is loaded (or now, if a library closed earlier); loaded
 /// into a running program, the agent takes the program's slots of dlclose
-/// too (module `got`).
+/// too (module `got`), and passes the calls on to what they were bound to
+/// ([`look_up_dlclose_in_program`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let next = match real(DLCLOSE) {
@@ -1758,6 +1759,20 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let ret = next(handle);
     unwind::forget();
     ret
+}
+
+/// Loaded into a running program, the agent passes the program's calls of
+/// dlclose on to the definition they were bound to, found as
+/// `next::look_up_in_program` finds the malloc family's (found by a review):
+/// `RTLD_NEXT` from a library opened late gives the C library's dlclose, past a
+/// library that interposes it, whose own bookkeeping then missed every call the
+/// program made through the agent. Called before the program's calls can reach
+/// the agent, and before it points any symbol at itself.
+unsafe fn look_up_dlclose_in_program() {
+    let f = got::definition(c"dlclose");
+    if f != 0 {
+        REAL[DLCLOSE].store(f, Ordering::Release);
+    }
 }
 
 /// mviewer, as root, loaded the agent into the running program and calls
@@ -1787,6 +1802,7 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
     LOADER_END.store(end, Ordering::Relaxed);
     next::look_up_in_program();
     cxx::look_up_in_program();
+    look_up_dlclose_in_program();
     let ok = setup_fd(fd);
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {

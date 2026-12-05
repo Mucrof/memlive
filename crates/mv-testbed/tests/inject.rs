@@ -1556,6 +1556,88 @@ fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
     assert!(runs(pid), "the program ended");
 }
 
+/// A library that interposes dlclose, as a profiler or a sanitizer may:
+/// it counts the calls and passes them on to the C library's.
+const DLCLOSE_COUNTER: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+static int closes;
+int dlclose(void *handle) {
+    static int (*next)(void *);
+    if (!next) next = (int (*)(void *))dlsym(RTLD_NEXT, "dlclose");
+    closes++;
+    return next(handle);
+}
+int counted_closes(void) { return closes; }
+"#;
+
+/// Linked with `DLCLOSE_COUNTER`, which its calls of dlclose are bound to.
+/// Says "ready", then at each line opens the library named by its
+/// argument, closes it, and says "closed R N": what dlclose returned, and
+/// how many calls the interposed dlclose has counted.
+const DLCLOSER: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+int counted_closes(void);
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    printf("ready\n");
+    fflush(stdout);
+    char line[16];
+    while (fgets(line, sizeof line, stdin)) {
+        void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+        if (!h) { printf("error %s\n", dlerror()); fflush(stdout); return 1; }
+        int r = dlclose(h);
+        printf("closed %d %d\n", r, counted_closes());
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// The program's calls of dlclose, bound to a library that interposes it,
+/// still reach that library while the agent is loaded (found by a review): the
+/// agent passed them on to the C library's dlclose, which `RTLD_NEXT` gives a
+/// library opened late, and the interposer counted none of them.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn an_interposed_dlclose_keeps_its_calls_under_the_agent() {
+    if !able() {
+        return;
+    }
+    let Some(counter) = build_library("dlclose_counter", DLCLOSE_COUNTER, &[]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let dir = counter.parent().expect("a directory").display().to_string();
+    let (Some(exe), Some(lib)) = (
+        build_with("dlcloser", DLCLOSER, &[&format!("-L{dir}"), "-ldlclose_counter", &format!("-Wl,-rpath,{dir}")]),
+        build_library("dlcloser_lib", TAKE_GIVE, &[]),
+    ) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&lib);
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let mut close = |when: &str, want: u32| {
+        writeln!(stdin).unwrap();
+        let said = next_line(&lines);
+        assert!(runs(pid), "{when}: the program died");
+        assert_eq!(said, format!("closed 0 {want}"), "{when}: what dlclose returned, and the interposer's count");
+    };
+    close("before the agent", 1);
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    close("with the agent loaded", 2);
+    drop(rx);
+    drop(reader);
+    close("after the agent detached", 3);
+}
+
 /// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
 /// (so that only main can take it), read what comes in: at "setuid" the one
 /// that reads it sets the program's user id to the one it has, which the C
