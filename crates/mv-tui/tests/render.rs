@@ -274,6 +274,24 @@ fn the_hex_view_at_the_top_of_the_address_space() {
     }
 }
 
+/// The hex view on terminals of up to 4 by 4 cells: its footer goes on the
+/// last row inside its border, and a view without one shows none (opening the
+/// view in the test of terminals of up to four by four cells found it written
+/// outside a terminal 3 cells wide and 0 high, a panic).
+#[test]
+fn the_hex_view_draws_on_terminals_without_rows() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app().with_memory(Box::new(Counting));
+    render(&mut app, 80, 24);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    assert!(app.hex.is_some(), "the hex view is open");
+    for w in 0..=4 {
+        for h in 0..=4 {
+            quiet_render(&mut app, w, h);
+        }
+    }
+}
+
 #[test]
 fn narrow_terminals_drop_the_inspector() {
     let mut app = sample_app();

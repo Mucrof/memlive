@@ -978,13 +978,12 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             }
         }
     }
-    buf.set_stringn(
-        inner.x,
-        inner.bottom().saturating_sub(1),
-        footer,
-        inner.width as usize,
-        Style::new().fg(Color::Yellow),
-    );
+    // On the last row inside the border. A view too low to have a row
+    // inside shows none: that row would lie outside it, and outside the
+    // screen when the terminal has no row (3 cells by 0 found it).
+    if inner.height > 0 {
+        buf.set_stringn(inner.x, inner.bottom() - 1, footer, inner.width as usize, Style::new().fg(Color::Yellow));
+    }
     seen
 }
 
