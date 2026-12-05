@@ -623,7 +623,15 @@ impl Process {
     /// on, nor, if no such program is in the batch, from the batch in
     /// which the change was seen on (found by a review): its copies and
     /// walks are taken out as after its end, and the viewers are told.
-    fn unless_ended(&self, events: &mut Vec<mv_core::Event>) -> Vec<ToViewer> {
+    ///
+    /// The names of a stack seen before an end (in `model`, or earlier in
+    /// the batch), which the symbolizer gives once it has read the files
+    /// mapped, often after the end, are kept: the symbolizer reads by the
+    /// pid no more once the program has ended (not so once it runs as
+    /// another user). Everything else taken out without a warning of
+    /// its own is counted, for [`Unsent`] to say (a review found nearly
+    /// every stack served without its names).
+    fn unless_ended(&self, events: &mut Vec<mv_core::Event>, model: &Model) -> TakenOut {
         let lost = lost(&self.pin);
         let mut notes = Vec::new();
         // Where what is not sent starts, and why.
@@ -641,9 +649,18 @@ impl Process {
         let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
         let by_pid = events[..end].iter().any(made) && lost.is_some();
         let why_by_pid = lost.unwrap_or(ENDED);
+        let mut out = TakenOut { notes: Vec::new(), unsent: 0, why: why_after };
         if end == events.len() && !by_pid && notes.is_empty() {
-            return Vec::new();
+            return out;
         }
+        let seen: std::collections::HashSet<mv_core::heap::StackId> = events[..end]
+            .iter()
+            .filter_map(|e| match e.body {
+                Body::Stack { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let named = |id| seen.contains(&id) || model.heap().stack(id).is_some();
         let copies: Vec<(u64, Arc<str>)> = events
             .iter()
             .enumerate()
@@ -672,10 +689,16 @@ impl Process {
                     notes.push(format!("{}: {why}", mv_core::MARK_NOT_SET));
                     false
                 }
-                _ => !after,
+                Body::StackNames { id, .. } if after && why_after == ENDED && named(*id) => true,
+                _ if after => {
+                    out.unsent += 1;
+                    false
+                }
+                _ => true,
             }
         });
-        notes.into_iter().map(|text| ToViewer::Warning { pid: self.pid, text }).collect()
+        out.notes = notes.into_iter().map(|text| ToViewer::Warning { pid: self.pid, text }).collect();
+        out
     }
 
     /// Stops what collects from the process, keeping its stream: a child
@@ -698,6 +721,65 @@ impl Process {
         if let Some(f) = lock(&self.forwarder).take() {
             let _ = f.join();
         }
+    }
+}
+
+/// What [`Process::unless_ended`] took out of a batch of events.
+#[cfg(feature = "collect")]
+struct TakenOut {
+    /// Warnings for the viewers: what they asked for that was not made.
+    notes: Vec<ToViewer>,
+    /// Events taken out without a warning of their own (see [`Unsent`]).
+    unsent: u64,
+    /// Why they were: the program ended, or runs as another user now.
+    why: &'static str,
+}
+
+/// The events of a process's stream that serve did not send for coming
+/// after its end, or after it came to run as another user (see
+/// [`Process::unless_ended`]): counted, and said to its viewers, how many
+/// in all so far, at most once a second while more come, and once more
+/// when the stream ends if some were not said yet. Losses are counted and
+/// shown, never hidden.
+#[cfg(feature = "collect")]
+#[derive(Default)]
+struct Unsent {
+    count: u64,
+    said: u64,
+    at: Option<std::time::Instant>,
+    why: &'static str,
+}
+
+#[cfg(feature = "collect")]
+impl Unsent {
+    /// Counts `n` more, taken out for `why`, and gives what to say, if
+    /// anything is to be said now.
+    fn add(&mut self, n: u64, why: &'static str) -> Option<String> {
+        self.count += n;
+        if n > 0 {
+            self.why = why;
+        }
+        if self.at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return None;
+        }
+        self.rest()
+    }
+
+    /// What is left to say, if anything.
+    fn rest(&mut self) -> Option<String> {
+        if self.count == self.said {
+            return None;
+        }
+        (self.said, self.at) = (self.count, Some(std::time::Instant::now()));
+        let (n, s) = (self.count, if self.count == 1 { "" } else { "s" });
+        Some(if self.why == ANOTHER_USER {
+            format!("serve sent no viewer {n} event{s} of this process collected after it came to run as another user")
+        } else {
+            format!(
+                "serve sent no viewer {n} event{s} of this process collected after its end: the program's last, or \
+                 a process's given its pid since, which serve cannot tell apart"
+            )
+        })
     }
 }
 
@@ -815,6 +897,7 @@ fn mark_from_viewer(e: mv_core::Event) -> Result<mv_core::Event, String> {
 #[cfg(feature = "collect")]
 fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Message>) {
     let copies = |child: u32| server.family.as_ref().is_some_and(|f| f.copies(child));
+    let mut unsent = Unsent::default();
     for message in collected {
         // Room with every viewer first, outside the stream lock, which a
         // viewer that joins takes (see `Viewer::wait_for_room`).
@@ -828,7 +911,11 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             // Only a recorder without a model asks it, which serve has not.
             Message::KeyframeWanted(_) => continue,
             Message::Events(mut events) => {
-                notes = p.unless_ended(&mut events);
+                let out = p.unless_ended(&mut events, &s.model);
+                notes = out.notes;
+                if let Some(text) = unsent.add(out.unsent, out.why) {
+                    notes.push(ToViewer::Warning { pid: p.pid, text });
+                }
                 for e in &events {
                     // A child collected from its fork starts from its
                     // parent's model then, as the interface copies it
@@ -891,6 +978,11 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                 eprintln!("{} {how}; mviewer serve goes on until {until}", mv_core::text::printable(&p.target.name));
             }
         }
+    }
+    // The stream ended: what was left unsaid, to the viewers still there.
+    if let Some(text) = unsent.rest() {
+        let frame = ToViewer::Warning { pid: p.pid, text };
+        lock(&p.stream).viewers.retain(|v| v.send(&frame));
     }
 }
 
@@ -2791,7 +2883,7 @@ mod tests {
             at(7, Body::HeapWalk(Arc::default())),
             at(8, Body::Alloc { addr: 0x1000, size: 16, stack: 0 }),
         ];
-        let notes = p.unless_ended(&mut events);
+        let notes = p.unless_ended(&mut events, &Model::default()).notes;
         assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5, 8], "{events:?}");
         let texts: Vec<String> = notes
             .into_iter()
@@ -2810,12 +2902,14 @@ mod tests {
     }
 
     /// Nothing of a process's stream after its end reaches a viewer (found
-    /// checking the fixes of a review): as root, eBPF goes on tracing by
-    /// the pid of a process that has ended, and serve sent what it traced
-    /// of the process given that pid next, root's maybe, to every viewer.
-    /// What follows the end, in its batch and in later ones, is taken out;
-    /// of what a viewer waits for, a copy and a heap walk are said not to
-    /// be made, and a viewer's mark not to be set.
+    /// checking the fixes of a review): as root, eBPF goes on tracing by the
+    /// pid of a process that has ended, and serve sent what it traced of the
+    /// process given that pid next, root's maybe, to every viewer. What follows
+    /// the end, in its batch and in later ones, is taken out; of what a viewer
+    /// waits for, a copy and a heap walk are said not to be made, and a
+    /// viewer's mark not to be set. The names of the stacks seen before the end
+    /// stay, which the symbolizer gives later, after the end for most stacks of
+    /// a program that ends at once; what else is taken out is counted.
     #[test]
     fn nothing_after_the_end_reaches_a_viewer() {
         let live = Program::sleep();
@@ -2845,16 +2939,26 @@ mod tests {
         let at = mv_core::Event::new;
         let (launcher, ebpf) = (mv_core::Source::Launcher, mv_core::Source::Ebpf);
         let copy = mv_core::contents::Capture::new(0x1000, 0x2000, "copy".into());
+        let names = |id, name: &str| Body::StackNames { id, names: vec![name.into()] };
+        // A stack an earlier batch brought.
+        let mut model = Model::default();
+        model.apply_ref(&at(1, ebpf, Body::Stack { id: 3, frames: vec![0x40_1000] }));
         let mut events = vec![
-            at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 0 }),
+            at(4, ebpf, Body::Stack { id: 1, frames: vec![0x40_1010] }),
+            at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 1 }),
             at(6, mv_core::Source::ProcPoll, Body::Exit(mv_core::ExitInfo::default())),
             // Of the process that got the pid next.
-            at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 0 }),
+            at(7, ebpf, Body::Stack { id: 2, frames: vec![0x50_1000] }),
+            at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 2 }),
+            // Names of the stacks seen before the end, and of one after.
+            at(8, ebpf, names(1, "main")),
+            at(8, ebpf, names(2, "other")),
+            at(8, ebpf, names(3, "work")),
             // Of a viewer's, which serve took as the process ended.
-            at(8, launcher, Body::Mark { label: "late".into() }),
-            at(9, launcher, Body::Mark { label: "copy".into() }),
-            at(9, launcher, Body::Contents(Arc::new(copy))),
-            at(10, launcher, Body::HeapWalk(Arc::default())),
+            at(9, launcher, Body::Mark { label: "late".into() }),
+            at(10, launcher, Body::Mark { label: "copy".into() }),
+            at(10, launcher, Body::Contents(Arc::new(copy))),
+            at(11, launcher, Body::HeapWalk(Arc::default())),
         ];
         let texts = |notes: Vec<ToViewer>| -> Vec<String> {
             notes
@@ -2865,10 +2969,19 @@ mod tests {
                 })
                 .collect()
         };
-        let notes = texts(p.unless_ended(&mut events));
-        assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5, 6], "{events:?}");
+        let out = p.unless_ended(&mut events, &model);
+        let kept: Vec<(u64, Option<u32>)> = events
+            .iter()
+            .map(|e| match e.body {
+                Body::StackNames { id, .. } => (e.ts_ns, Some(id)),
+                _ => (e.ts_ns, None),
+            })
+            .collect();
+        assert_eq!(kept, [(4, None), (5, None), (6, None), (8, Some(1)), (8, Some(3))], "{events:?}");
+        // The other stack, its names and its allocation.
+        assert_eq!((out.unsent, out.why), (3, ENDED));
         assert_eq!(
-            notes,
+            texts(out.notes),
             [
                 format!("{}: {ENDED}", mv_core::MARK_NOT_SET),
                 format!("{} at copy: {ENDED}", mv_core::contents::NOT_KEPT),
@@ -2878,11 +2991,31 @@ mod tests {
         // Once forward has sent the end, nothing of later batches either.
         p.exited();
         let mut later = vec![
-            at(11, ebpf, Body::Alloc { addr: 0x3000, size: 64, stack: 0 }),
-            mv_core::Event::warning(12, mv_core::Collector::Ebpf, "about the process that got the pid"),
+            at(12, ebpf, Body::Alloc { addr: 0x3000, size: 64, stack: 0 }),
+            mv_core::Event::warning(13, mv_core::Collector::Ebpf, "about the process that got the pid"),
+            at(14, ebpf, names(3, "work")),
         ];
-        assert_eq!(texts(p.unless_ended(&mut later)), Vec::<String>::new());
-        assert!(later.is_empty(), "{later:?}");
+        let out = p.unless_ended(&mut later, &model);
+        assert_eq!(texts(out.notes), Vec::<String>::new());
+        assert_eq!(later.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [14], "{later:?}");
+        assert_eq!(out.unsent, 2);
+    }
+
+    /// What serve did not send for coming after a process's end is said,
+    /// how many in all, at most once a second while more comes, and what
+    /// is left once the stream ends.
+    #[test]
+    fn events_not_sent_after_the_end_are_counted_and_said() {
+        let mut unsent = Unsent::default();
+        assert_eq!(unsent.add(0, ENDED), None);
+        let said = unsent.add(2, ENDED).expect("said at once");
+        assert!(said.contains(" 2 events ") && said.contains("after its end"), "{said}");
+        assert_eq!(unsent.add(3, ENDED), None, "said again within the second");
+        let rest = unsent.rest().expect("the rest, as the stream ends");
+        assert!(rest.contains(" 5 events "), "{rest}");
+        assert_eq!(unsent.rest(), None);
+        let other = Unsent::default().add(1, ANOTHER_USER).unwrap();
+        assert!(other.contains(" 1 event ") && other.contains("another user"), "{other}");
     }
 
     /// A process that comes to run as another user, one its own may not
@@ -2950,8 +3083,10 @@ mod tests {
         let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Ebpf, body);
         let alloc = |addr| Body::Alloc { addr, size: 16, stack: 0 };
         let mut events = vec![at(5, alloc(0x1000)), at(6, Body::Exec { name: "sudo".into() }), at(7, alloc(0x2000))];
-        let notes: Vec<String> = p
-            .unless_ended(&mut events)
+        let out = p.unless_ended(&mut events, &Model::default());
+        assert_eq!((out.unsent, out.why), (2, ANOTHER_USER));
+        let notes: Vec<String> = out
+            .notes
             .into_iter()
             .map(|n| match n {
                 ToViewer::Warning { pid: from, text } if from == pid => text,
@@ -2961,7 +3096,8 @@ mod tests {
         assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5], "{events:?}");
         assert_eq!(notes, [format!("nothing more of this process is served: {ANOTHER_USER}")]);
         let mut later = vec![at(8, alloc(0x3000)), at(9, Body::Exec { name: "sleep".into() }), at(10, alloc(0x4000))];
-        assert!(p.unless_ended(&mut later).is_empty());
+        let out = p.unless_ended(&mut later, &Model::default());
+        assert_eq!((out.notes.len(), out.unsent), (0, 3));
         assert!(later.is_empty(), "{later:?}");
     }
 
