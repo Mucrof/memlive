@@ -1,7 +1,8 @@
 //! A collector that fails says so: `MVIEWER_PANIC` makes a collector panic as
 //! it starts. The recording of the session keeps the page scanner's failure,
 //! with the panic's message and place, and the layer it stopped; the
-//! sequencer's stops every layer, and `record` fails.
+//! sequencer's stops every layer, and `record` fails; the recorder's, which the
+//! recording it stopped cannot keep, `record` prints and logs.
 #![cfg(feature = "collect")]
 
 use std::path::{Path, PathBuf};
@@ -63,6 +64,32 @@ fn a_fault_that_stops_every_layer_fails_the_recording() {
     assert_eq!(ledger.failed(), [Collector::Sequencer]);
     let stopped = |l: Layer| ledger.layer(l).is_some_and(|st| st.stopped.is_some());
     assert!(Layer::ALL.into_iter().all(stopped), "{ledger:?}");
+}
+
+/// The recorder's fault is kept as a collector's is, although the
+/// recording it stopped cannot keep it: `record` prints it and logs it, and
+/// fails (a review found it only printed, as a warning).
+#[test]
+fn the_recorders_fault_is_printed_and_logged() {
+    let dir = Dir::new("recorder");
+    let (path, log) = (dir.0.join("r.mvr"), dir.0.join("messages.log"));
+    let out = Command::new(MVIEWER)
+        .env("MVIEWER_PANIC", "recorder")
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--", "sleep", "1"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "the recording is incomplete:\n{printed}");
+    let said = "the recorder failed: panicked at crates/mv-core/src/fault.rs:";
+    assert!(printed.lines().any(|l| l.starts_with(said)), "record prints the fault:\n{printed}");
+    let logged = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(logged.lines().any(|l| l.contains(&format!("): {said}"))), "the log has the fault:\n{logged}");
 }
 
 #[test]

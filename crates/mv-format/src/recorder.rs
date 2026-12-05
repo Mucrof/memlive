@@ -7,7 +7,7 @@
 //! because the disk is full, the recorder tells the user once and keeps
 //! forwarding, so a broken recording never breaks the live view.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
@@ -174,26 +174,30 @@ impl Recorder {
             .name("mv-recorder".into())
             .spawn(move || {
                 let flight = flight.map(Flight::new);
-                // A panic stops the recording, which the stream passed on
-                // says; that stream goes on without it, so that the
-                // interface still shows the session. The recording cannot keep
-                // its own fault. The way on is held in one place, which the
-                // loop empties when the interface leaves: a copy kept here
-                // would keep the interface's stream open, and its hand-over
-                // waits for that stream's end.
+                // A panic stops the recording. Its fault goes on in the
+                // stream passed on, as a collector's does, so that the
+                // session's ledger keeps it, which the recording cannot;
+                // that stream goes on without the recording, so that the
+                // interface still shows the session. It takes the time of the
+                // latest event, so that the stream stays in order. The way on
+                // is held in one place, which the loop empties when the
+                // interface leaves: a copy kept here would keep the interface's
+                // stream open, and its hand-over waits for that stream's end.
                 let output = RefCell::new(Some(output));
-                let told = |fault: Event| match (fault.body, &*output.borrow()) {
-                    (Body::Fault { text, .. }, Some(out)) => {
-                        out.send(Message::Warning(format!("the recording stopped: the recorder {text}"))).is_ok()
+                let last_ts = Cell::new(0);
+                let told = |mut fault: Event| match &*output.borrow() {
+                    Some(out) => {
+                        fault.ts_ns = last_ts.get();
+                        out.send(Message::Events(vec![fault])).is_ok()
                     }
-                    _ => false,
+                    None => false,
                 };
                 let ran = mv_core::fault::guard(
                     Collector::Recorder,
                     Layers::NONE,
                     || 0,
                     told,
-                    || run(writer, &input, &output, &thread_stats, limit, exit_only, outside, flight),
+                    || run(writer, &input, &output, &thread_stats, limit, exit_only, outside, flight, &last_ts),
                 );
                 ran.unwrap_or_else(|| {
                     for m in input.iter() {
@@ -238,14 +242,13 @@ fn run(
     exit_only: bool,
     mut outside: Option<Receiver<FromViewer>>,
     mut flight: Option<Flight>,
+    last_ts: &Cell<u64>,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
     // file has neither its last events nor its index.
     let mut failed: Option<anyhow::Error> = None;
     let mut full = false;
     let mut said_rolling = false;
-    // The time of the latest event, for the recorder's own warnings.
-    let mut last_ts = 0;
     // When the flight recorder last gave back what is older than its window.
     let mut window_kept = Instant::now();
     loop {
@@ -255,7 +258,9 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         if let Some(Message::Events(events)) = &msg {
-            last_ts = events.iter().fold(last_ts, |t, e| t.max(e.ts_ns));
+            // The time of the latest event, for the recorder's own
+            // warnings and its fault.
+            last_ts.set(events.iter().fold(last_ts.get(), |t, e| t.max(e.ts_ns)));
         }
         let mut result = Ok(());
         // What the interface sent: the keyframes it made, before the events
@@ -373,7 +378,7 @@ fn run(
                         };
                         warn(
                             output,
-                            last_ts,
+                            last_ts.get(),
                             format!(
                                 "the recording reached its size limit ({size}): later events are shown but not \
                                  kept{why}"
@@ -415,7 +420,7 @@ fn run(
             }
         }
         if let Err(e) = result {
-            warn(output, last_ts, format!("recording stopped: {e:#}"));
+            warn(output, last_ts.get(), format!("recording stopped: {e:#}"));
             failed = Some(e);
         }
         if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty())) {
