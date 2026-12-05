@@ -321,6 +321,23 @@ fn another_process_given_the_pid_is_not_taken_for_the_program_when_polling() {
     the_pid_given_away("pid-poll", &["--via", "poll"]);
 }
 
+/// Traced with eBPF, as root attaches by default, the program leaves the
+/// kernel side's targets with its last thread. It stayed, and eBPF traced
+/// the process that got its pid until the tracer stopped.
+#[test]
+fn another_process_given_the_pid_is_not_taken_for_the_program_by_ebpf() {
+    if !able_as_root() {
+        return;
+    }
+    let format = std::fs::read_to_string("/sys/kernel/tracing/events/sched/sched_process_exit/format")
+        .or_else(|_| std::fs::read_to_string("/sys/kernel/debug/tracing/events/sched/sched_process_exit/format"));
+    if !format.is_ok_and(|f| f.contains("group_dead")) {
+        eprintln!("skipped: this kernel's sched_process_exit does not say which thread is a process's last");
+        return;
+    }
+    the_pid_given_away("pid-ebpf", &["--no-heap-walk"]);
+}
+
 /// Attached as root with no `--alloc-via`, mviewer traces the program's
 /// allocations with eBPF uprobes and leaves the agent out of it.
 #[test]

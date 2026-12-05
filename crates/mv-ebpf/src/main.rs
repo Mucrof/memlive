@@ -509,7 +509,12 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
     let shares = matches!(role, role::SHARES_MEMORY | role::SHARES_FORKED);
-    if (shares && (group_dead != 0 || tid == tgid)) || (role == role::FORKED && group_dead != 0) {
+    // A process goes with its last thread, the target too: once its parent
+    // has reaped it, its pid may name another process, which is not to be
+    // traced in its place. Where the tracepoint does not say which thread is
+    // the last, the target stays one until the tracer stops.
+    let ended = group_dead != 0 && matches!(role, role::TARGET | role::FORKED);
+    if (shares && (group_dead != 0 || tid == tgid)) || ended {
         let _ = TARGETS.remove(&tgid);
     }
     emit(&simple(kind::TASK_EXIT, tid, tgid, [tid as u64, group_dead as u64, 0, 0, 0, 0]), lost::RING_THREADS);
