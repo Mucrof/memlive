@@ -129,9 +129,17 @@ struct Viewer {
     scans: Mutex<Option<mpsc::SyncSender<Scan>>>,
 }
 
-/// The frames waiting to be written to a viewer, encoded.
+/// The frames waiting to be written to a viewer, encoded: the answers to
+/// its requests, which go first, and its processes' streams.
 #[cfg(feature = "collect")]
 struct Outbox {
+    /// Answers: replies, refusals and warnings to this viewer alone, and its
+    /// greeting. They wait for one frame at most, the one being written, not
+    /// behind [`ROOM`] of stream; none tells of a stream's events, so none
+    /// needs to come after them.
+    answers: std::collections::VecDeque<Vec<u8>>,
+    /// Their bytes, with those of the answer being written.
+    answer_bytes: usize,
     frames: std::collections::VecDeque<Vec<u8>>,
     /// Their bytes, with those of the frame being written.
     bytes: usize,
@@ -146,14 +154,26 @@ struct Outbox {
 #[cfg(feature = "collect")]
 impl Default for Outbox {
     fn default() -> Outbox {
-        Outbox { frames: std::collections::VecDeque::new(), bytes: 0, progress: std::time::Instant::now() }
+        Outbox {
+            answers: std::collections::VecDeque::new(),
+            answer_bytes: 0,
+            frames: std::collections::VecDeque::new(),
+            bytes: 0,
+            progress: std::time::Instant::now(),
+        }
     }
 }
 
-/// An outbox that holds more than this makes the streams wait for room in
-/// it, and the viewer's requests wait to be answered.
+/// An outbox that holds more than this of the streams makes them wait for
+/// room in it.
 #[cfg(feature = "collect")]
 const ROOM: usize = 8 << 20;
+
+/// An outbox that holds more than this of answers makes the viewer's
+/// requests wait to be answered: a viewer that reads none of its answers
+/// gets no more. Two of the largest reads (1 MiB each) may wait.
+#[cfg(feature = "collect")]
+const ANSWER_ROOM: usize = 2 << 20;
 
 /// How long a viewer may read nothing while serve waits for room in its
 /// outbox, before serve lets it go. A viewer reads all the time, in a
@@ -199,20 +219,24 @@ impl Viewer {
         Ok(viewer)
     }
 
-    /// Writes the outbox to the connection, frame after frame, until the
-    /// viewer goes. A frame goes in pieces, each counted once written, so
-    /// that a viewer that reads a large one slowly is seen to read.
+    /// Writes the outbox to the connection, frame after frame, the answers
+    /// first, until the viewer goes. A frame goes in pieces, each counted
+    /// once written, so that a viewer that reads a large one slowly is seen
+    /// to read.
     fn write(&self, socket: &mut UnixStream) {
         use std::io::Write;
         loop {
-            let frame = {
+            let (frame, answer) = {
                 let mut out = lock(&self.out);
                 loop {
                     if self.gone.load(Ordering::Relaxed) {
                         return;
                     }
+                    if let Some(frame) = out.answers.pop_front() {
+                        break (frame, true);
+                    }
                     if let Some(frame) = out.frames.pop_front() {
-                        break frame;
+                        break (frame, false);
                     }
                     out = self.moved.wait(out).unwrap_or_else(|e| e.into_inner());
                 }
@@ -225,14 +249,26 @@ impl Viewer {
                 lock(&self.out).progress = std::time::Instant::now();
             }
             let mut out = lock(&self.out);
-            out.bytes = out.bytes.saturating_sub(frame.len());
+            let bytes = if answer { &mut out.answer_bytes } else { &mut out.bytes };
+            *bytes = bytes.saturating_sub(frame.len());
             self.moved.notify_all();
         }
     }
 
-    /// Puts `frame` into the outbox, without waiting; false once the
-    /// viewer has gone.
+    /// Puts `frame`, of a process's stream, into the outbox, without
+    /// waiting; false once the viewer has gone.
     fn send(&self, frame: &ToViewer) -> bool {
+        self.put(frame, false)
+    }
+
+    /// Puts `frame`, an answer to this viewer, into the outbox, ahead of
+    /// the streams' frames, without waiting; false once the viewer has
+    /// gone.
+    fn answer(&self, frame: &ToViewer) -> bool {
+        self.put(frame, true)
+    }
+
+    fn put(&self, frame: &ToViewer, answer: bool) -> bool {
         if self.gone.load(Ordering::Relaxed) {
             return false;
         }
@@ -248,11 +284,16 @@ impl Viewer {
             return false;
         }
         // Nothing waited: the viewer had read everything until now.
-        if out.bytes == 0 {
+        if out.bytes == 0 && out.answer_bytes == 0 {
             out.progress = std::time::Instant::now();
         }
-        out.bytes += bytes.len();
-        out.frames.push_back(bytes);
+        if answer {
+            out.answer_bytes += bytes.len();
+            out.answers.push_back(bytes);
+        } else {
+            out.bytes += bytes.len();
+            out.frames.push_back(bytes);
+        }
         self.moved.notify_all();
         true
     }
@@ -263,8 +304,18 @@ impl Viewer {
     /// from when the wait began: the streams wait for each viewer in turn, and
     /// K viewers that read nothing held the program K times [`STALL`].
     fn wait_for_room(&self) {
+        self.wait_while(|out| out.bytes > ROOM);
+    }
+
+    /// Waits until the outbox has room for answers (see [`ANSWER_ROOM`]),
+    /// or the viewer has gone, as [`Viewer::wait_for_room`] does.
+    fn wait_for_answer_room(&self) {
+        self.wait_while(|out| out.answer_bytes > ANSWER_ROOM);
+    }
+
+    fn wait_while(&self, full: impl Fn(&Outbox) -> bool) {
         let mut out = lock(&self.out);
-        while out.bytes > ROOM && !self.gone.load(Ordering::Relaxed) {
+        while full(&out) && !self.gone.load(Ordering::Relaxed) {
             if out.progress.elapsed() >= STALL {
                 drop(out);
                 self.leave(Some(&format!("it read nothing for {} s", STALL.as_secs())));
@@ -286,8 +337,9 @@ impl Viewer {
         }
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
         let mut out = lock(&self.out);
+        out.answers.clear();
         out.frames.clear();
-        out.bytes = 0;
+        (out.answer_bytes, out.bytes) = (0, 0);
         self.moved.notify_all();
         drop(out);
         if let Some(why) = why {
@@ -323,14 +375,14 @@ impl Viewer {
                             .unwrap_or_default();
                         not_made(&format!("the scan failed: {what}"))
                     });
-                    viewer.send(&reply);
+                    viewer.answer(&reply);
                 }
             });
             match started {
                 Ok(_) => *scans = Some(tx),
                 Err(e) => {
                     drop(scans);
-                    self.send(&(scan.not_made)(&format!("serve could not start a thread for scans: {e}")));
+                    self.answer(&(scan.not_made)(&format!("serve could not start a thread for scans: {e}")));
                     return;
                 }
             }
@@ -346,7 +398,7 @@ impl Viewer {
         };
         drop(scans);
         if let Some((scan, why)) = refused {
-            self.send(&(scan.not_made)(why));
+            self.answer(&(scan.not_made)(why));
         }
     }
 }
@@ -544,8 +596,10 @@ impl Process {
                     Err(why) => Some(why),
                 };
                 if let Some(why) = why {
-                    viewer
-                        .send(&ToViewer::Warning { pid: self.pid, text: format!("{}: {why}", mv_core::MARK_NOT_SET) });
+                    viewer.answer(&ToViewer::Warning {
+                        pid: self.pid,
+                        text: format!("{}: {why}", mv_core::MARK_NOT_SET),
+                    });
                 }
             }
             Request::Capture(req) => {
@@ -564,7 +618,7 @@ impl Process {
                     (Ok(()), None) => Some(format!("{kept} at {}: this collector cannot stop the program", req.label)),
                 };
                 if let Some(text) = refused {
-                    viewer.send(&ToViewer::Warning { pid: self.pid, text });
+                    viewer.answer(&ToViewer::Warning { pid: self.pid, text });
                 }
             }
             Request::Read { id, addr, len } => {
@@ -580,7 +634,7 @@ impl Process {
                     Some(why) => Err(why.into()),
                     None => read,
                 };
-                viewer.send(&ToViewer::Reply { id, reply: Reply::Memory(read) });
+                viewer.answer(&ToViewer::Reply { id, reply: Reply::Memory(read) });
             }
             // Scans take a while: in the viewer's scan thread, so that focus
             // and reads go on meanwhile.
@@ -861,7 +915,7 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         }
         Request::Focus { .. } | Request::Heat { .. } | Request::Sharing(_) => return,
     };
-    viewer.send(&frame);
+    viewer.answer(&frame);
 }
 
 /// The longest label a viewer's mark may have: the interface's are "mark N".
@@ -1044,7 +1098,8 @@ impl Server {
             follows: self.family.is_some(),
             processes: processes.len() as u32,
         };
-        if !viewer.send(&ToViewer::Hello(hello)) {
+        // An answer, which goes before any frame of a stream.
+        if !viewer.answer(&ToViewer::Hello(hello)) {
             bail!("the viewer went away");
         }
         for p in &processes {
@@ -1056,7 +1111,7 @@ impl Server {
             let (viewer, mut reader) = (requester, stream);
             while let Ok(request) = wire::read_frame::<ToServer>(&mut reader) {
                 // A viewer that reads none of its answers gets no more.
-                viewer.wait_for_room();
+                viewer.wait_for_answer_room();
                 server.handle(&viewer, request);
             }
             viewer.leave(None);
@@ -1106,7 +1161,7 @@ impl Server {
             p.join(viewer);
             return;
         }
-        let refuse = |why: &str| viewer.send(&ToViewer::NotFollowed { pid: child, why: why.into() });
+        let refuse = |why: &str| viewer.answer(&ToViewer::NotFollowed { pid: child, why: why.into() });
         let Some(family) = self.family.clone() else {
             refuse("mviewer serve was started without -f");
             return;
@@ -1160,7 +1215,7 @@ impl Server {
                     family.close(child);
                     let why = format!("{e:#}");
                     for v in waiting {
-                        v.send(&ToViewer::NotFollowed { pid: child, why: why.clone() });
+                        v.answer(&ToViewer::NotFollowed { pid: child, why: why.clone() });
                     }
                 }
             }
@@ -2549,6 +2604,26 @@ mod tests {
         let held = start.elapsed();
         assert!(first.gone.load(Ordering::Relaxed) && second.gone.load(Ordering::Relaxed));
         assert!(held < STALL + STALL / 2, "the stream waited {held:?} for two viewers that read nothing");
+    }
+
+    /// An answer waits for the frame being written at most, not behind
+    /// the streams' frames (found by a review): with four frames of stream
+    /// waiting, the first of them being written, a reply put into the
+    /// outbox after them comes second.
+    #[test]
+    fn answers_go_ahead_of_the_streams() {
+        let (viewer, mut theirs) = viewer_pair();
+        let frame = ToViewer::Warning { pid: 0, text: "x".repeat(1 << 20) };
+        for _ in 0..4 {
+            assert!(viewer.send(&frame));
+        }
+        // The first is being written, more than the connection holds.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(viewer.answer(&ToViewer::Reply { id: 7, reply: Reply::Memory(Ok(vec![1, 2, 3])) }));
+        let order: Vec<bool> = (0..5)
+            .map(|_| matches!(wire::read_frame::<ToViewer>(&mut theirs).unwrap(), ToViewer::Reply { id: 7, .. }))
+            .collect();
+        assert_eq!(order, [false, true, false, false, false]);
     }
 
     /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
