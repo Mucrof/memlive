@@ -461,6 +461,25 @@ unsafe fn is_own(info: &libc::dl_phdr_info) -> bool {
     })
 }
 
+/// The system's page size: 4 KiB on x86-64, 4, 16 or 64 KiB on aarch64.
+fn page_size() -> usize {
+    // SAFETY: no argument to check; the C library returns a number it
+    // keeps, taking no lock.
+    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize
+}
+
+/// The pages the dynamic loader made read-only for a RELRO segment from
+/// `start` to `end`: both ends rounded down to a page, as the loader
+/// rounds them, so that the segment's last page, which it shares with the
+/// data that follows when the segment does not end on a page boundary,
+/// stays writable. Until a review found it, the agent took the segment's
+/// own end and a page of 4 KiB: with 64 KiB pages it would have made that
+/// shared page read-only again after writing a slot in it, and the
+/// program would have faulted at its next write to that data.
+fn relro_pages(start: usize, end: usize, page: usize) -> (usize, usize) {
+    (start & !(page - 1), end & !(page - 1))
+}
+
 /// What an object's dynamic section says, its addresses made absolute.
 struct Dynamic {
     base: usize,
@@ -471,6 +490,7 @@ struct Dynamic {
     jmpsz: usize,
     rela: usize,
     relasz: usize,
+    /// The pages of its RELRO segment that are read-only ([`relro_pages`]).
     relro: (usize, usize),
 }
 
@@ -495,7 +515,9 @@ unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
                 dynamic = Some(base + p.p_vaddr as usize);
                 relocated = p.p_flags & libc::PF_W != 0;
             }
-            libc::PT_GNU_RELRO => relro = (base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize),
+            libc::PT_GNU_RELRO => {
+                relro = relro_pages(base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize, page_size())
+            }
             _ => {}
         }
     }
@@ -895,7 +917,7 @@ pub(crate) unsafe fn loader_code() -> (usize, usize) {
 /// would fault and kill the program); false then, and the caller counts it.
 #[must_use]
 unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
-    let page = 4096usize;
+    let page = page_size();
     let start = (at as usize) & !(page - 1);
     if let Some(p) = prot
         && sys_mprotect(start, page, p | libc::PROT_WRITE) != 0
@@ -939,6 +961,54 @@ mod tests {
             assert_eq!(first_definition(b"malloc"), in_c);
             assert_eq!(first_definition(b"mv_agent_no_such_function"), 0);
             libc::dlclose(c);
+        }
+    }
+
+    /// The pages taken as read-only for a RELRO segment are those the
+    /// dynamic loader protected, both ends rounded down to the system's
+    /// page: with 64 KiB pages (aarch64), a segment that ends inside a page
+    /// leaves that page, which holds data, writable, and one that fits in a
+    /// page leaves nothing read-only. In this process, every page taken so
+    /// is read-only.
+    #[test]
+    fn relro_pages_are_those_the_loader_protected() {
+        assert_eq!(relro_pages(0x2_0d10, 0x2_ff00, 0x1_0000), (0x2_0000, 0x2_0000));
+        assert_eq!(relro_pages(0x2_0d10, 0x4_0100, 0x1_0000), (0x2_0000, 0x4_0000));
+        assert_eq!(relro_pages(0x2_0d10, 0x2_ff00, 4096), (0x2_0000, 0x2_f000));
+        assert_eq!(relro_pages(0x2_0000, 0x3_0000, 4096), (0x2_0000, 0x3_0000));
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("reading this process's mappings");
+        let writable: Vec<(usize, usize)> = maps
+            .lines()
+            .filter_map(|l| {
+                let (range, rest) = l.split_once(' ')?;
+                if rest.as_bytes().get(1) != Some(&b'w') {
+                    return None;
+                }
+                let (lo, hi) = range.split_once('-')?;
+                Some((usize::from_str_radix(lo, 16).ok()?, usize::from_str_radix(hi, 16).ok()?))
+            })
+            .collect();
+        unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+            let found = &mut *(data as *mut Vec<(usize, usize)>);
+            if let Some(d) = dynamic(&*info)
+                && d.relro.0 < d.relro.1
+            {
+                found.push(d.relro);
+            }
+            0
+        }
+        let mut relro: Vec<(usize, usize)> = Vec::new();
+        // SAFETY: the callback only reads the program headers and dynamic
+        // sections the loader lists.
+        unsafe { libc::dl_iterate_phdr(Some(visit), &mut relro as *mut Vec<(usize, usize)> as *mut c_void) };
+        assert!(!relro.is_empty(), "no loaded object has a RELRO segment");
+        let page = page_size();
+        for (lo, hi) in relro {
+            assert!(lo % page == 0 && hi % page == 0, "{lo:#x}..{hi:#x} is not made of whole pages");
+            assert!(
+                !writable.iter().any(|&(a, b)| a < hi && lo < b),
+                "{lo:#x}..{hi:#x}, taken as read-only, overlaps a writable mapping"
+            );
         }
     }
 
