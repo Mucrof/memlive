@@ -132,32 +132,47 @@ each time; set marks; with `-f`, have serve follow a child of a process
 served; and slow the program and the other viewers down, since the
 stream waits for room with a viewer that reads slowly, and the program
 with it, as with a full ring: one that has read nothing for 30 seconds
-is let go, but may connect again. The processes served are the program
-and those children only: serve starts to follow a process only if the
-kernel names a process served as its parent when a viewer asks, so a
-child whose parent has ended is not followed, nor one of another user
-than the program's (unless the program is root's), and it loads no agent
-into a child it did not follow from its fork. Once a process served has
-ended, nothing read, copied or walked by its pid, which the kernel later
-gives to another process, root's maybe, reaches a viewer, nor anything
-collected after its end: every request about it is answered that the
-program has ended. Nor is anything of a process sent from the moment it
-runs as another user, one its own may not read, as after it executed a
-set-user-ID program. Two gaps remain until the collectors hold a process
-by more than its pid: a scan under way as it ends may stop, for a
-moment, the threads of a process given the pid at once; and of a process
-serve did not start, the end is seen only at the next look at /proc, a
-tenth of a second later, or a second beside eBPF, so that a process
-given the pid within that time would be collected in its place.
+is let go, so that viewers that stop reading hold the stream for 30
+seconds however many they are, but each may connect again. The processes
+served are the program and those children only: serve starts to follow a
+process only if the kernel names a process served as its parent when a
+viewer asks, so a child whose parent has ended is not followed, nor one
+of another user than the program's (unless the program is root's), and
+it loads no agent into a child it did not follow from its fork. Once a
+process served has ended, nothing read, copied or walked by its pid,
+which the kernel later gives to another process, root's maybe, reaches a
+viewer, nor anything collected after its end but the names of call
+stacks seen before it, which come from the program's own files (serve
+says how many events it left out), and every request about it is
+answered that the program has ended. Nor is anything of a process sent
+from the moment it runs as another user, one its own may not read, as
+after it executed a set-user-ID program. Two gaps remain until the
+collectors hold a process by more than its pid. A pointer scan, a heap
+walk or a copy of memory stops the program's threads by its pid, and
+looks at the pin just before and once it holds them: a process given the
+pid in the instant between the program's end and the stop would be
+stopped, and let go once serve sees the end, at most the stop's 2
+seconds later and mostly within a millisecond; the kernel gives an ended
+program's pid to another process that soon only once the pids have come
+round, or to a process root starts with that pid. And of a process serve
+did not start, the end is seen only at the next look at /proc, a tenth
+of a second later, or a second beside eBPF, so that a process given the
+pid within that time would be collected in its place.
 
 What a viewer cannot do: put anything into the stream but marks and
-copies of memory at marks, with labels of at most 256 bytes; have more
-than one scan made at a time for it, with 4 more waiting (and serve
-stops the program for one scan at a time, whatever the number of
-viewers); be one of more than 8 viewers at once; or keep another viewer
-from being greeted, or serve from ending when told to by SIGTERM, a
-hangup or Ctrl-C. Serve ends with its last viewer unless `--stay` keeps
-it.
+copies of memory at marks, with labels of at most 256 bytes; send a
+request of more than 64 KiB, but for a leak scan of at most 2 097 152
+blocks, which takes up to 40 MiB; have more than one scan made at a time
+for it, with 4 more waiting (and serve stops the program for one scan at
+a time, whatever the number of viewers); have serve follow more than 16
+processes, the program with them, as many as the interface shows; be one
+of more than 8 viewers at once; or keep serve from ending when told to
+by SIGTERM, a hangup or Ctrl-C. Eight viewers hold every place for as
+long as they stay connected, whether they read or not, and no other
+viewer is greeted meanwhile: serve lets one that reads nothing go only
+once the stream has waited 30 seconds for it, which it never does while
+the program is too quiet to fill the 8 MiB waiting for that viewer.
+Serve ends with its last viewer unless `--stay` keeps it.
 
 Until mviewer gives up root where it does not need it, never start a program you
 do not trust with `sudo mviewer run`, or with `record` or `serve` and the
