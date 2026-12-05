@@ -919,9 +919,10 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mv_core::MARK_NOT_SET) },
         // As the walker says when a walk fails.
         Request::Walk => ToViewer::Warning { pid, text: format!("the heap could not be walked: {why}") },
-        Request::Capture(req) => {
-            ToViewer::Warning { pid, text: format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, req.label) }
-        }
+        Request::Capture(req) => ToViewer::Warning {
+            pid,
+            text: format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, said_back(&req.label)),
+        },
         Request::Focus { .. } | Request::Heat { .. } | Request::Sharing(_) => return,
     };
     viewer.answer(&frame);
@@ -930,6 +931,20 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
 /// The longest label a viewer's mark may have: the interface's are "mark N".
 #[cfg(feature = "collect")]
 const MARK_LABEL_MAX: usize = 256;
+
+/// `label`, of a viewer's copy, as a refusal says it back to the viewer:
+/// cut to [`MARK_LABEL_MAX`] bytes, at a character's boundary, with an
+/// ellipsis. A copy is refused before its label is looked at, about a
+/// process that ended or that serve does not serve (a review had a label
+/// of 64 MiB said back whole).
+#[cfg(feature = "collect")]
+fn said_back(label: &str) -> std::borrow::Cow<'_, str> {
+    if label.len() <= MARK_LABEL_MAX {
+        return label.into();
+    }
+    let end = (0..=MARK_LABEL_MAX).rev().find(|&i| label.is_char_boundary(i)).unwrap_or(0);
+    format!("{}…", &label[..end]).into()
+}
 
 /// Where the addresses of programs end on any machine Linux runs on (57
 /// bits, with five levels of page tables): a range past it holds nothing
@@ -1118,7 +1133,9 @@ impl Server {
         let (server, requester) = (self.clone(), viewer.clone());
         let started = std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
             let (viewer, mut reader) = (requester, stream);
-            while let Ok(request) = wire::read_frame::<ToServer>(&mut reader) {
+            // A request larger than serve takes ends the connection, as
+            // one it cannot decode does: the viewer's own are never larger.
+            while let Ok(request) = wire::read_request(&mut reader) {
                 // A viewer that reads none of its answers gets no more.
                 viewer.wait_for_answer_room();
                 server.handle(&viewer, request);
@@ -1638,6 +1655,14 @@ impl PointerScanner for RemotePointers {
     }
 
     fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
+        // Serve takes no more (see `wire::read_request`).
+        if blocks.len() > wire::MAX_REACH_BLOCKS {
+            return Err(format!(
+                "a leak scan through serve takes at most {} blocks: the program has {} known",
+                wire::MAX_REACH_BLOCKS,
+                blocks.len()
+            ));
+        }
         let blocks = blocks.to_vec();
         match self.0.call(self.1, |id| Request::Reach { id, blocks }, SCAN_TIMEOUT)? {
             Reply::Reach(r) => r,
@@ -2686,6 +2711,26 @@ mod tests {
             .map(|_| matches!(wire::read_frame::<ToViewer>(&mut theirs).unwrap(), ToViewer::Reply { id: 7, .. }))
             .collect();
         assert_eq!(order, [false, true, false, false, false]);
+    }
+
+    /// A copy refused before its label is looked at says the label back
+    /// cut to [`MARK_LABEL_MAX`] bytes, at a character's boundary (a
+    /// review had one of 64 MiB said back whole).
+    #[test]
+    fn a_refused_copy_says_its_label_back_cut() {
+        let (viewer, mut theirs) = viewer_pair();
+        // The second cut inside a character, which starts at an odd byte.
+        for label in ["x".repeat(1 << 20), format!("x{}", "é".repeat(MARK_LABEL_MAX))] {
+            let req = mv_core::contents::CaptureRequest { start: 0x1000, end: 0x2000, label: label.as_str().into() };
+            refuse(&viewer, 7, Request::Capture(req), "why");
+            let ToViewer::Warning { pid: 7, text } = wire::read_frame::<ToViewer>(&mut theirs).unwrap() else {
+                panic!("not a warning about the process")
+            };
+            let cut = text.strip_prefix(&format!("{} at ", mv_core::contents::NOT_KEPT)).unwrap();
+            let cut = cut.strip_suffix("…: why").expect("the label cut, and why");
+            assert!(cut.len() <= MARK_LABEL_MAX && label.starts_with(cut), "{} bytes", cut.len());
+            assert!(cut.len() > MARK_LABEL_MAX - 4, "{} bytes", cut.len());
+        }
     }
 
     /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
