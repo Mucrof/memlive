@@ -224,9 +224,10 @@ struct Injected {
     pid: u32,
     /// The address of `mviewer_agent_detach` in the program.
     detach: u64,
-    /// The program's `mmap`, `pause` and `munmap`, with which a thread is
-    /// prepared for calls (see `mv_proc::inject`).
-    park: (u64, u64, u64),
+    /// The program's `mmap`, `pause` and `munmap`, and its code of
+    /// `rt_sigreturn`, with which a thread is prepared for calls (see
+    /// `mv_proc::inject`).
+    park: (u64, u64, u64, u64),
 }
 
 impl Agent {
@@ -267,6 +268,11 @@ impl Agent {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("mapping the agent's rings");
         }
+        // Left out of mviewer's core dumps, as the program's mapping is out
+        // of the program's: a dump reads every page of the file, and so
+        // makes each one it reads.
+        // SAFETY: advice on the mapping just made; it changes no contents.
+        unsafe { libc::madvise(ptr, len, libc::MADV_DONTDUMP) };
         let shared = Shared {
             ptr: ptr.cast(),
             len,
@@ -302,23 +308,20 @@ impl Agent {
     /// are read with [`Agent::start`] as for a launched program; dropping the
     /// reader detaches the agent.
     ///
-    /// Each call into the program returns into a parking trampoline, so
-    /// that the program lives even if mviewer dies mid-injection. A program
-    /// under a seccomp filter is refused unless `force`, since an injected
-    /// system call it forbids might kill it.
+    /// Each call into the program returns into a parking stub, which gives
+    /// the thread back to the program, its own state put back, even if
+    /// mviewer dies mid-injection. A program any thread of which runs under a
+    /// seccomp filter is refused, whoever asks, since the filter could kill it
+    /// at a system call the injection or the agent makes (see
+    /// [`seccomp_blocker`]).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn inject(pid: u32, cfg: &AgentConfig, force: bool) -> Result<Agent> {
+    pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         use mv_proc::inject::Arg;
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
         }
-        if let Some(mode) = seccomp_filter(pid)
-            && !force
-        {
-            bail!(
-                "the program runs under a seccomp filter (Seccomp: {mode}); a system call the injection makes could \
-                 be killed. Use --alloc-via agent to load the agent anyway"
-            );
+        if let Some(why) = seccomp_blocker(pid) {
+            bail!("{why}{SECCOMP_REFUSED}");
         }
         let c = ProgramLibrary::find(pid, "libc.so").context("finding the program's C library")?;
         let need = |name: &str| c.symbol(name).with_context(|| format!("the program's C library has no {name}"));
@@ -326,17 +329,30 @@ impl Agent {
             dlopen: need("dlopen")?,
             dlsym: need("dlsym")?,
             dlerror: need("dlerror")?,
-            // For the parking trampoline (`mv_proc::inject`): the page's
-            // call, its return address while the page is being made, and
-            // its freeing.
-            park: (need("mmap")?, need("pause")?, need("munmap")?),
+            // For the parking stub (`mv_proc::inject`): the page's call,
+            // its return address while the page is being made, its
+            // freeing, and the code of `rt_sigreturn` the stub's way out
+            // returns into.
+            park: (
+                need("mmap")?,
+                need("pause")?,
+                need("munmap")?,
+                mv_proc::inject::signal_return(pid).context("finding the code of rt_sigreturn in the program")?,
+            ),
         };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
         let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
         avoid.extend(loader_code(pid));
         let mut thread = safe_thread(pid, &avoid)?;
-        let (mmap, pause, munmap) = calls.park;
-        thread.prepare(mmap, pause, munmap).context("preparing a thread of the program for calls")?;
+        // The chosen thread, stopped, can no longer put itself under a
+        // filter, and `safe_thread` passes over one that has; the others may
+        // have since the first look: all are looked at again, the moment
+        // before the first call.
+        if let Some(why) = seccomp_blocker(pid) {
+            bail!("{why}{SECCOMP_REFUSED}");
+        }
+        let (mmap, pause, munmap, sigreturn) = calls.park;
+        thread.prepare(mmap, pause, munmap, sigreturn).context("preparing a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
         // agent from them. Sealed once sized.
         let sealing = libc::MFD_ALLOW_SEALING as u64;
@@ -467,6 +483,7 @@ impl Agent {
             injected: self.injected.is_some(),
             warned_exec: false,
             skipped_seen: 0,
+            foreign_seen: 0,
             first_ring: 0,
             round: 0,
             unknown: 0,
@@ -503,8 +520,12 @@ impl Agent {
 /// Functions of the C library a thread must not be stopped in, nor be
 /// called from, to call dlopen: the malloc family (its arena locks), the
 /// dynamic loader's entry points (its lock), and fork (which takes both).
+/// And the wait for one of the C library's own locks, an arena's among
+/// them, which malloc's internal functions reach with no return address
+/// into malloc (found by a review; see
+/// `mv_proc::inject::Thread::at_safe_point`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const UNSAFE_FUNCTIONS: [&str; 30] = [
+const UNSAFE_FUNCTIONS: [&str; 31] = [
     "malloc",
     "free",
     "calloc",
@@ -535,6 +556,7 @@ const UNSAFE_FUNCTIONS: [&str; 30] = [
     "dl_iterate_phdr",
     "fork",
     "_Fork",
+    "__lll_lock_wait_private",
 ];
 
 /// A shared library as process `pid` maps it: where it is loaded, and its
@@ -673,7 +695,7 @@ struct LoadCalls {
     dlopen: u64,
     dlsym: u64,
     dlerror: u64,
-    park: (u64, u64, u64),
+    park: (u64, u64, u64, u64),
 }
 
 /// With `thread` stopped in process `pid`, which made the memory files
@@ -687,7 +709,7 @@ fn load(
     (lib_fd, rings_fd): (i32, i32),
     calls: &LoadCalls,
 ) -> Result<Agent> {
-    use mv_proc::inject::Arg;
+    use mv_proc::inject::{Arg, copy_fd};
     let mut agent = Agent::in_files(cfg, copy_fd(pid, rings_fd)?, copy_fd(pid, lib_fd)?)?;
     agent.set_target(pid);
     let path = format!("/proc/self/fd/{lib_fd}\0");
@@ -705,6 +727,8 @@ fn load(
     let slots = thread.call(entry, &[Arg::Int(rings_fd as u64), Arg::Int(lib_fd as u64)])? as i64 as i32;
     match slots {
         ..0 => bail!("the agent did not start in the program"),
+        // The agent has stopped again, its descriptors left to the caller
+        // to close.
         0 => bail!("the agent found no calls of the program's allocator to take over"),
         _ => {}
     }
@@ -740,21 +764,72 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
     })
 }
 
-/// The program's seccomp mode, if it runs under a filter: 0 none, 1 strict, 2 a
-/// filter. Read from `/proc/PID/status`; a filter can kill a system call the
-/// injection makes.
+/// Said after the reason a program's seccomp state rules the agent out.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn seccomp_filter(pid: u32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let mode: u32 = status.lines().find_map(|l| l.strip_prefix("Seccomp:"))?.trim().parse().ok()?;
-    (mode != 0).then_some(mode)
+const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent is asked for by name, since a \
+                               seccomp filter could kill it at a system call the injection or the agent makes";
+
+/// Why the program's seccomp state rules the agent out, if it does: a thread
+/// under seccomp (mode 1, strict, or 2, a filter), whose filter may kill the
+/// program at a system call the injection or the agent makes in it, or a thread
+/// whose mode cannot be read. Every thread's `/proc/PID/task/TID/status` is
+/// read, as bytes: a filter may be one thread's own (a sandboxed worker's), and
+/// a name that is not UTF-8 is no reason to see none (both found by a review,
+/// when the process's status alone was read, as text, which such a name failed,
+/// and the check passed).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn seccomp_blocker(pid: u32) -> Option<String> {
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(tasks) => tasks,
+        Err(e) => return Some(format!("the program's threads could not be listed ({e})")),
+    };
+    tasks.filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok()).find_map(|tid| thread_seccomp(pid, tid))
 }
 
-/// A thread of `pid` stopped at a safe point (see `mv_proc::inject`): each
-/// thread in turn, the main one first, then all again a few milliseconds
-/// later, for at most a second.
+/// Why thread `tid`'s seccomp state rules the agent out, if it does (see
+/// [`seccomp_blocker`]); a thread that has ended does not.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
+    let status = match std::fs::read(format!("/proc/{pid}/task/{tid}/status")) {
+        Ok(status) => status,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return None,
+        Err(e) => return Some(format!("the seccomp mode of thread {tid} of the program could not be read ({e})")),
+    };
+    let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"Seccomp:"));
+    match field.map(|v| std::str::from_utf8(v).ok().and_then(|v| v.trim().parse::<u32>().ok())) {
+        // A kernel without seccomp, or no filter.
+        None | Some(Some(0)) => None,
+        Some(Some(mode)) => Some(format!("thread {tid} of the program runs under seccomp (Seccomp: {mode})")),
+        Some(None) => Some(format!("the seccomp mode of thread {tid} of the program could not be read")),
+    }
+}
+
+/// A thread of `pid` stopped at a safe point (see `mv_proc::inject`), and
+/// under no seccomp filter: each thread in turn, the main one first, then
+/// all again a few milliseconds later, for at most a second.
+///
+/// A thread under seccomp is passed over, looked at once it is stopped and
+/// can no longer put itself under a filter: the calls made through it, the
+/// executable mapping of the parking page first, may be ones its filter
+/// kills the program for. The load refuses a program with such a thread
+/// before it gets here, but the detach, as mviewer ends, did not look: a thread
+/// that had put itself under a filter since the load was chosen, and the
+/// program killed with SIGSYS as the page was mapped (found by a review, with a
+/// filter that kills on an executable `mmap`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread> {
+    use crate::cfi::Rule;
+    use mv_proc::inject::FrameRule;
+    // The rules by which each thread's stack is walked, read from the
+    // program's files once for all threads.
+    let mut unwinder = crate::cfi::Unwinder::new(pid);
+    let mut rule = |at: u64| match unwinder.rule(at) {
+        Rule::Frameless { cfa, ra, fp } => FrameRule::Frameless { cfa, ra, fp },
+        Rule::LinkRegister { cfa, fp } => FrameRule::LinkRegister { cfa, fp },
+        Rule::Framed { cfa } => FrameRule::Framed { cfa },
+        Rule::Outermost => FrameRule::Outermost,
+        Rule::Unknown => FrameRule::Unknown,
+    };
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))?
@@ -763,35 +838,20 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mv_proc::inject::Thread
         tids.sort_by_key(|&t| t != pid);
         for tid in tids {
             if let Ok(t) = mv_proc::inject::Thread::stop(pid, tid)
-                && t.at_safe_point(avoid)
+                && thread_seccomp(pid, tid).is_none()
+                && t.at_safe_point(avoid, &mut rule)
                 && t.has_stack_room()
             {
                 return Ok(t);
             }
         }
         if Instant::now() >= deadline {
-            bail!("no thread of the program was at a safe point, with stack to spare, to load the agent");
+            bail!(
+                "no thread of the program was at a safe point (blocked in a system call that waits, outside malloc \
+                 and the dynamic loader), with stack to spare, to load the agent"
+            );
         }
         thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// A copy of descriptor `fd` of process `pid` (pidfd_getfd, as root).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
-    // SAFETY: plain system calls; results checked, descriptors owned.
-    unsafe {
-        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0) as i32;
-        if pidfd < 0 {
-            return Err(std::io::Error::last_os_error()).context("pidfd_open");
-        }
-        let pidfd = OwnedFd::from_raw_fd(pidfd);
-        let copy =
-            libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd() as libc::c_long, fd as libc::c_long, 0) as i32;
-        if copy < 0 {
-            return Err(std::io::Error::last_os_error()).context("pidfd_getfd");
-        }
-        Ok(OwnedFd::from_raw_fd(copy))
     }
 }
 
@@ -802,8 +862,8 @@ fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     let mut t = safe_thread(i.pid, avoid)?;
-    let (mmap, pause, munmap) = i.park;
-    t.prepare(mmap, pause, munmap)?;
+    let (mmap, pause, munmap, sigreturn) = i.park;
+    t.prepare(mmap, pause, munmap, sigreturn)?;
     t.call(i.detach, &[])?;
     Ok(())
 }
@@ -882,8 +942,10 @@ impl Drop for AgentReader {
                 .unwrap_or_default();
             let mut avoid = avoid;
             avoid.extend(loader_code(i.pid));
-            // If no thread can make the call, the agent sees the stop word
-            // at the program's next call into it, and detaches by itself.
+            // If no thread can make the call (none at a safe point, or each
+            // one under seccomp, which a thread may have put itself under
+            // since the load), the agent sees the stop word at the
+            // program's next call into it, and detaches by itself.
             let _ = detach(&i, &avoid);
         }
         release_rings(&self.rings);
@@ -1107,6 +1169,8 @@ struct Reader {
     /// Slots the agent reported it could not redirect (sealed), as last
     /// seen: the rise is reported as a loss.
     skipped_seen: u32,
+    /// The header's `foreign_slots` when last warned of.
+    foreign_seen: u32,
     /// The ring read first in the current round.
     first_ring: u32,
     /// Records read in the current round, against `MAX_BATCH`.
@@ -1196,20 +1260,28 @@ impl Reader {
     /// The agent stopped by itself, mviewer's heartbeat having stood still
     /// for [`SILENT_NS`]: mviewer was stopped, or starved of processor time.
     /// Calls pass straight on in the program since, and the rings' pages, with
-    /// what they held, went back to the system. Sends what was read before,
-    /// then the losses the agent left in the header (records never read, and
-    /// drops not reported yet), and says that allocations are no longer traced.
+    /// what they held, went back to the system. Reports the losses that the
+    /// header and the reader keep, as the report of each second does
+    /// ([`Reader::report_losses`]), sends what was read before, then the losses
+    /// the agent left in the header (records never read, and drops not reported
+    /// yet), and says that allocations are no longer traced.
     fn agent_stopped(&mut self) {
+        // Until a review found it, what the next report would have said
+        // was dropped: up to a second of records of unknown processes,
+        // slots sealed, and processes refused.
+        self.report_losses();
         self.send(true);
         let h = self.shared.header();
         let (unread, ring_lost) = (h.unread.load(Ordering::Relaxed), h.ring_lost.load(Ordering::Relaxed));
         // Drops reported so far that the rings in use still counted.
         let reported: i128 = self.procs.values().map(|p| p.reported_lost as i128 - p.retired.lost as i128).sum();
-        let count = (unread as i128 + ring_lost as i128 - reported).max(0) as u64;
+        // The header is the program's to write: the count saturates rather than
+        // wrapping to a small one.
+        let count = u64::try_from((unread as i128 + ring_lost as i128 - reported).max(0)).unwrap_or(u64::MAX);
         let (clock, shared, stop) = (self.clock, self.shared.clone(), self.stop.clone());
         let Some(p) = self.procs.get_mut(&self.pid) else { return };
         if count > 0 {
-            p.reported_lost += count;
+            p.reported_lost = p.reported_lost.saturating_add(count);
             let lost = vec![Event::new(clock(), Source::Agent, Body::Lost { loss: Loss::AgentStopped, count })];
             send_waiting(&p.tx, Message::Events(lost), &shared, clock, &stop);
         }
@@ -1873,6 +1945,13 @@ impl Reader {
         for pid in pids {
             self.report_costs(pid);
         }
+        self.warn_absent();
+        self.report_losses();
+    }
+
+    /// Warns, once, if the preload agent has not started in the program
+    /// within its first 3 s.
+    fn warn_absent(&mut self) {
         let target = self.procs.get(&self.pid).expect("the target is always followed");
         if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
             self.warned_absent = true;
@@ -1887,6 +1966,14 @@ impl Reader {
                 send_waiting(&target.tx, warning, &self.shared, self.clock, &self.stop);
             }
         }
+    }
+
+    /// Reports what the agent's header and the reader keep, rather than the
+    /// rings: records of processes the reader did not know, slots sealed (a
+    /// loss) or bound to another definition (a warning), and processes
+    /// refused. Each second, and when the agent stopped by itself, its rings
+    /// gone.
+    fn report_losses(&mut self) {
         if self.unknown > 0 {
             let count = std::mem::take(&mut self.unknown);
             let now = (self.clock)();
@@ -1911,6 +1998,32 @@ impl Reader {
                 let warning = format!(
                     "{skipped} of the program's allocator entry points are sealed (mseal) and could not be \
                      redirected to the agent: calls through them are not traced"
+                );
+                send_waiting(
+                    &p.tx,
+                    Message::warning(now, Collector::Agent, warning),
+                    &self.shared,
+                    self.clock,
+                    &self.stop,
+                );
+            }
+        }
+        // Slots bound to another definition than the program's, which
+        // keep it: an allocator of a library's own, say. Their calls are not
+        // the program's allocator's; a rise is warned of, since they are not
+        // traced.
+        let foreign = self.shared.header().foreign_slots.load(Ordering::Relaxed);
+        if foreign < self.foreign_seen {
+            self.foreign_seen = foreign;
+        }
+        if foreign > self.foreign_seen {
+            self.foreign_seen = foreign;
+            let now = (self.clock)();
+            if let Some(p) = self.procs.get(&self.pid) {
+                let warning = format!(
+                    "{foreign} of the program's slots for the functions the agent takes over are bound to another \
+                     definition than the program's (an allocator of a library's own, or a C library of another \
+                     namespace), and keep it: calls through them are not traced"
                 );
                 send_waiting(
                     &p.tx,

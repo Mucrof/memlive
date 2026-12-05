@@ -169,6 +169,75 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     check(&seen, child, stdin, reader);
 }
 
+/// `untrusted stop`: the program says in the agent's header that its agent
+/// stopped by itself, sealed slots and losses no agent reaches with it.
+/// The reader reports the sealed slots, which the report of each second
+/// had pending, and the losses as large as they are (found by a review:
+/// what that report had pending was dropped, and the count of losses
+/// wrapped).
+#[cfg(untrusted_program)]
+#[test]
+fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_UNTRUSTED"));
+    cmd.arg("stop").stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting the program"));
+    let stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    // The reader's last word on the stop is its warning that the agent
+    // stopped.
+    let stopped = |w: &String| w.starts_with("the agent stopped recording by itself");
+    let (mut losses, mut warnings) = (Vec::new(), Vec::<String>::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !warnings.iter().any(stopped) {
+        assert!(Instant::now() < deadline, "the reader did not report the stop: {losses:?} {warnings:#?}");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Events(events)) => {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::Lost { loss, count } => losses.push((loss, count)),
+                        Body::Warning { text, .. } => warnings.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the reader stopped: {losses:?} {warnings:#?}"),
+        }
+    }
+    let mut said: Vec<String> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !said.iter().any(|l| l == "done") && Instant::now() < until {
+        if let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) {
+            said.push(line);
+        }
+    }
+    eprintln!("{said:?} {losses:?} {warnings:#?}");
+    assert!(said.iter().any(|l| l == "done"), "the program did not write the header: {said:?}");
+    assert!(losses.contains(&(Loss::AgentSealed, 7)), "the sealed slots: {losses:?}");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("7 of the program's")),
+        "no warning of the sealed slots: {warnings:#?}"
+    );
+    assert!(losses.contains(&(Loss::AgentStopped, u64::MAX)), "the losses the header gives: {losses:?}");
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
 /// `attach`: the agent loaded into the program as it runs, as root.
 #[cfg(untrusted_program)]
 #[test]
@@ -193,7 +262,7 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let seen = watch(&lines, &rx);
@@ -426,7 +495,7 @@ fn forged_children(load: Load) {
             let mut child = Reap(cmd.spawn().expect("starting the program"));
             let lines = lines_of(&mut child.0);
             assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
-            let agent = Agent::inject(child.0.id(), &AgentConfig::default(), false).expect("loading the agent");
+            let agent = Agent::inject(child.0.id(), &AgentConfig::default()).expect("loading the agent");
             agent.follow_forks();
             let reader = agent
                 .start(child.0.id(), tx, mv_proc::clock::monotonic_ns, streams)
@@ -692,7 +761,7 @@ fn a_setuid_child_of_the_program_is_refused() {
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     agent.follow_forks();
     let children = Arc::new(Children::default());
     let streams = Some(children.clone() as Arc<dyn mv_trace::Streams>);
@@ -920,7 +989,7 @@ fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_w
     assert!(m.path().starts_with(&dir), "the program maps {}, not the copy", m.name());
     std::fs::rename(&other, &library).expect("replacing the C library");
     let map_files = std::fs::metadata(format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end)).is_ok();
-    match Agent::inject(pid, &AgentConfig::default(), false) {
+    match Agent::inject(pid, &AgentConfig::default()) {
         Ok(agent) => {
             let (tx, rx) = mv_core::pipeline();
             let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
@@ -969,7 +1038,7 @@ fn the_agent_is_loaded_through_the_c_library_of_the_programs_own_namespace() {
         .filter(|m| m.is_file() && m.offset == 0 && mapped::is_libc(m.file_name()))
         .count();
     assert_eq!(loads, 2, "two C libraries mapped");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     assert_eq!(markers_seen(&mut stdin, &lines, Some(&rx)), 10, "the program's blocks through the agent");
@@ -1086,7 +1155,7 @@ fn not_utf8(via: Via) {
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     if via == Via::Attach {
         let pid = child.0.id();
-        let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
         let reader =
             agent.start(pid, tx.take().unwrap(), mv_proc::clock::monotonic_ns, None).expect("starting the reader");
         collector = Box::new(reader);

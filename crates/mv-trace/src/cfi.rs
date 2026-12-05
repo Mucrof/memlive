@@ -64,9 +64,18 @@ pub enum Rule {
     /// caller's frame pointer, if the function saved it, at the canonical
     /// frame address plus `fp`.
     Frameless { cfa: i64, ra: i64, fp: Option<i64> },
+    /// As `Frameless`, but the return address is still in the link register
+    /// (aarch64: a function that has not saved it yet, or calls nothing),
+    /// so only the first frame of a stack, whose registers are known, can
+    /// be unwound past it.
+    LinkRegister { cfa: i64, fp: Option<i64> },
     /// It keeps a frame pointer: the canonical frame address is the frame
-    /// pointer plus a constant.
-    Framed,
+    /// pointer plus `cfa`.
+    Framed { cfa: i64 },
+    /// The outermost frame: its call frame information says it has no
+    /// return address (`.cfi_undefined`), as a program's start and a
+    /// thread's have it.
+    Outermost,
     /// No call frame information for it.
     Unknown,
 }
@@ -107,11 +116,11 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
                 sp = cfa;
                 ip = ret;
             }
-            Rule::Framed => {
+            Rule::Framed { .. } => {
                 ended_framed = true;
                 break;
             }
-            Rule::Unknown => break,
+            Rule::LinkRegister { .. } | Rule::Outermost | Rule::Unknown => break,
         }
     }
     if out.len() == 1 {
@@ -198,22 +207,31 @@ impl FileCfi {
         let Ok(fde) = fde else { return Rule::Unknown };
         let mut ctx = Box::new(UnwindContext::new());
         let Ok(row) = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at) else { return Rule::Unknown };
+        let ra = row.register(fde.cie().return_address_register());
+        if ra == Some(RegisterRule::Undefined) {
+            return Rule::Outermost;
+        }
         match *row.cfa() {
             CfaRule::RegisterAndOffset { register, offset } if register == STACK_POINTER => {
                 // Where the return address is: saved relative to the
                 // canonical frame address (x86-64's call put it there; on
-                // aarch64 the function saved its link register). A return
-                // address still in a register cannot be read here.
-                let Some(RegisterRule::Offset(ra)) = row.register(fde.cie().return_address_register()) else {
-                    return Rule::Unknown;
-                };
+                // aarch64 the function saved its link register), or, on
+                // aarch64, still in the link register if no rule moved it.
                 let fp = match row.register(FRAME_POINTER) {
                     Some(RegisterRule::Offset(o)) => Some(o),
                     _ => None,
                 };
-                Rule::Frameless { cfa: offset, ra, fp }
+                match ra {
+                    Some(RegisterRule::Offset(ra)) => Rule::Frameless { cfa: offset, ra, fp },
+                    None | Some(RegisterRule::SameValue) if cfg!(target_arch = "aarch64") => {
+                        Rule::LinkRegister { cfa: offset, fp }
+                    }
+                    _ => Rule::Unknown,
+                }
             }
-            CfaRule::RegisterAndOffset { register, .. } if register == FRAME_POINTER => Rule::Framed,
+            CfaRule::RegisterAndOffset { register, offset } if register == FRAME_POINTER => {
+                Rule::Framed { cfa: offset }
+            }
             _ => Rule::Unknown,
         }
     }
@@ -271,7 +289,8 @@ impl Unwinder {
         walk(frames, window, bp, |ip| self.rule(ip))
     }
 
-    fn rule(&mut self, ip: u64) -> Rule {
+    /// How the function at `ip` of the process keeps its frame there.
+    pub fn rule(&mut self, ip: u64) -> Rule {
         if let Some(&r) = self.rules.get(&ip) {
             return r;
         }
@@ -340,7 +359,7 @@ mod tests {
         match ip {
             0x100 => Rule::Frameless { cfa: 16, ra: -8, fp: None },
             0x200 => Rule::Frameless { cfa: 32, ra: -8, fp: Some(-16) },
-            0x300 => Rule::Framed,
+            0x300 => Rule::Framed { cfa: 16 },
             _ => Rule::Unknown,
         }
     }
@@ -371,5 +390,26 @@ mod tests {
         // _M_construct's return address would be beyond these four words.
         let window = [7, 0x200, 0, 0];
         assert_eq!(walk(&[0x100, 0x400], &window, 0, rules), Some(vec![0x100, 0x200]));
+    }
+
+    /// The rules of this process, read from its own files: at a function's
+    /// first instruction the return address is where the call left it
+    /// (x86-64) or still in the link register (aarch64), and the program's
+    /// start, which the C library marks so, is the outermost frame.
+    #[test]
+    fn the_rules_of_this_process_are_read_from_its_files() {
+        unsafe extern "C" {
+            fn _start();
+        }
+        #[inline(never)]
+        extern "C" fn leaf() {}
+        let mut u = Unwinder::new(std::process::id());
+        let entry = leaf as extern "C" fn() as usize as u64;
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(u.rule(entry), Rule::Frameless { cfa: 8, ra: -8, fp: None });
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(u.rule(entry), Rule::LinkRegister { cfa: 0, fp: None });
+        let start = _start as unsafe extern "C" fn() as usize as u64;
+        assert_eq!(u.rule(start + 4), Rule::Outermost);
     }
 }

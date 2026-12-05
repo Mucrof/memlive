@@ -8,9 +8,13 @@
 //! forgets the rules of module `unwind`), and the exec family, whose
 //! wrappers start the program executed with the agent preloaded. Every
 //! loaded object but the agent and the dynamic loader is looked at: its
-//! relocations of the types that fill GOT slots that name one of them. The
-//! C library's own calls to malloc go through its slots too, as they reach
-//! a preloaded malloc. Objects loaded later, however (the C library opens
+//! relocations of the types that fill GOT slots that name one of them, of
+//! which those that hold the program's definition are taken. A slot bound
+//! to another definition of the name keeps it (an allocator of a library's
+//! own, opened with `RTLD_DEEPBIND`, whose blocks the C library's `free`
+//! cannot take), and is counted for mviewer, which warns that calls
+//! through it are not traced. The C library's own calls to malloc go
+//! through its slots too, as they reach a preloaded malloc. Objects loaded later, however (the C library opens
 //! some itself: NSS, iconv), bind to the agent too: the entries of those
 //! functions in the symbol table of the object that defines them are
 //! pointed at it. A slot in a RELRO segment, read-only once relocated, and
@@ -18,8 +22,10 @@
 //! writable for the moment.
 //!
 //! Detaching writes the symbols' old values back, then gives every slot
-//! that points at the agent, whoever wrote it, the program's definition;
-//! the agent stays loaded, since a thread may still be inside it. The agent
+//! that points at the agent, whoever wrote it, the program's definition,
+//! which is what each held (one bound through a symbol the agent wrote
+//! would have been bound to that definition); the agent stays loaded,
+//! since a thread may still be inside it. The agent
 //! detaches by itself when mviewer is gone, from inside whatever call of the
 //! program noticed it.
 //!
@@ -28,6 +34,13 @@
 //! dlopen wrapper may patch in several threads at once, and the lock is
 //! recursive, so a thread that detaches from inside a call the program made
 //! in such a callback does not wait for itself.
+//!
+//! Nothing called back takes the loader's other lock, of loading, as `dladdr`,
+//! `dlsym` and `dlopen` do: `dlopen` and `dlclose` take that one first and the
+//! list's second, so a callback that took it could wait for a thread waiting
+//! for the callback's own. The loader lists an object it opens before it
+//! relocates it, so slots are written only once no listed object can still be
+//! awaiting its relocation ([`settled`]).
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
@@ -127,15 +140,61 @@ fn publish_skipped() {
 }
 
 /// Runs `f` with the dynamic loader's lock of its list of objects held: it
-/// is called back by `dl_iterate_phdr`, for the first object only.
-unsafe fn locked(f: &mut dyn FnMut()) {
-    unsafe extern "C" fn first(_: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-        let f = &mut *(data as *mut &mut dyn FnMut());
-        f();
+/// is called back by `dl_iterate_phdr`, for the first object only, with the
+/// count of objects the loader has ever added to its lists (`dlpi_adds`).
+unsafe fn locked(f: &mut dyn FnMut(u64)) {
+    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let f = &mut *(data as *mut &mut dyn FnMut(u64));
+        f((*info).dlpi_adds);
         1
     }
     let mut f = f;
-    libc::dl_iterate_phdr(Some(first), &mut f as *mut &mut dyn FnMut() as *mut c_void);
+    libc::dl_iterate_phdr(Some(first), &mut f as *mut &mut dyn FnMut(u64) as *mut c_void);
+}
+
+/// How many times [`settled`] tries before it gives up.
+const SETTLE_TRIES: u32 = 1000;
+
+/// Runs `f` as [`locked`] does, once no object on the loader's lists can
+/// still be awaiting its relocation; false if it could not (`f` did not
+/// run). The loader lists an object it opens before it relocates it: a
+/// slot written then would be written over, or, bound lazily, have the
+/// object's base added to the agent's address, a jump into nowhere, and a
+/// RELRO page the agent made read-only again would fault the loader still
+/// writing it. The loader holds its lock of loading from before it lists an
+/// object until it is done relocating it. So the count of objects ever
+/// listed is read, that lock taken and let go (outside any callback), and
+/// `f` runs only if the count has not moved meanwhile: every object listed
+/// then was listed before the lock was taken, by a load that had ended.
+/// Otherwise all again: a thread that opened a library in between.
+unsafe fn settled(f: &mut dyn FnMut()) -> bool {
+    let mut before = 0u64;
+    locked(&mut |adds| before = adds);
+    for _ in 0..SETTLE_TRIES {
+        wait_for_loading();
+        let (mut ran, mut now) = (false, before);
+        locked(&mut |adds| {
+            now = adds;
+            if adds == before {
+                f();
+                ran = true;
+            }
+        });
+        if ran {
+            return true;
+        }
+        before = now;
+    }
+    false
+}
+
+/// Waits for a `dlopen` or `dlclose` under way in another thread to end:
+/// `dladdr` takes the loader's lock of loading, which they hold throughout.
+/// Never from a callback of `dl_iterate_phdr` (see the module's
+/// documentation).
+unsafe fn wait_for_loading() {
+    let mut info: libc::Dl_info = core::mem::zeroed();
+    libc::dladdr(wait_for_loading as unsafe fn() as *const c_void, &mut info);
 }
 
 /// Whether the program's slots point at the agent.
@@ -148,25 +207,39 @@ pub fn attached() -> bool {
 /// the agent's memory files.
 pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     for (i, name) in NAMES.iter().enumerate() {
-        REAL[i].store(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize, Ordering::Relaxed);
+        REAL[i].store(definition(name), Ordering::Relaxed);
     }
     RINGS_FD.store(rings_fd, Ordering::Relaxed);
     LIB_FD.store(lib_fd, Ordering::Relaxed);
     ATTACHED.store(1, Ordering::Release);
     SKIPPED_SYMS.store(0, Ordering::Relaxed);
     let n = patch();
-    locked(&mut || {
+    // The symbols are those of the objects that hold the program's
+    // definitions, loaded before: none is awaiting its relocation.
+    locked(&mut |_| {
         each_name(|name| bind(name));
         publish_skipped();
     });
     n
 }
 
+/// Forgets the memory files' descriptors, which mviewer closes itself: an
+/// agent that took no slot stops without closing them (see
+/// `mviewer_agent_attach`).
+pub fn forget_files() {
+    RINGS_FD.store(-1, Ordering::Relaxed);
+    LIB_FD.store(-1, Ordering::Relaxed);
+}
+
 /// Writes the old values back: the symbols, then every slot that points at
 /// the agent; closes the memory files. The number of slots restored.
 pub unsafe fn detach() -> usize {
     let mut restored = 0usize;
-    locked(&mut || {
+    // Only slots and symbols that hold the agent's address are written,
+    // which it wrote itself into objects then relocated: no need to wait
+    // for the loader, which a thread that stops the agent from inside a
+    // callback of the program's could not do (see `wait_for_loading`).
+    locked(&mut |_| {
         ATTACHED.store(0, Ordering::Release);
         for k in 0..SYMS.load(Ordering::Relaxed) {
             let at = SYM_AT[k].load(Ordering::Relaxed);
@@ -191,24 +264,27 @@ pub unsafe fn detach() -> usize {
 /// attached (it may have detached since the caller looked).
 unsafe fn patch() -> usize {
     let mut pass = Pass::default();
-    locked(&mut || {
+    settled(&mut || {
         if ATTACHED.load(Ordering::Acquire) != 0 {
             libc::dl_iterate_phdr(Some(patch_object), &mut pass as *mut Pass as *mut c_void);
             // Every object was visited: the slots it left are all those
-            // sealed now.
+            // sealed now, and all those bound to another definition.
             SKIPPED_SLOTS.store(pass.skipped, Ordering::Relaxed);
             publish_skipped();
+            crate::set_foreign_slots(pass.foreign);
         }
     });
     pass.written
 }
 
 /// What a pass of [`patch_object`] over the loaded objects counts: the
-/// slots it pointed at the agent, and those it could not, sealed.
+/// slots it pointed at the agent, those it could not, sealed, and those
+/// bound to another definition than the program's, which it left.
 #[derive(Default)]
 struct Pass {
     written: usize,
     skipped: u32,
+    foreign: u32,
 }
 
 unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_void {
@@ -217,7 +293,8 @@ unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_vo
         core::mem::transmute(REAL[DLOPEN].load(Ordering::Relaxed));
     let h = real(name, flags);
     // Its slots bind to the agent through the symbols already; this also
-    // takes those it bound to another definition of the same name.
+    // takes those it bound to the program's definition all the same (its
+    // symbol sealed, say), and counts those bound to another.
     if !h.is_null() && ATTACHED.load(Ordering::Acquire) != 0 {
         patch();
     }
@@ -371,20 +448,39 @@ unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {
 // ----- the tables -----------------------------------------------------------------
 
 /// The agent's own base address, whose object is left alone.
-fn own_base() -> usize {
-    let mut info = libc::Dl_info {
-        dli_fname: core::ptr::null(),
-        dli_fbase: core::ptr::null_mut(),
-        dli_sname: core::ptr::null(),
-        dli_saddr: core::ptr::null_mut(),
-    };
-    // SAFETY: dladdr fills `info` for an address of this library.
-    unsafe { libc::dladdr(own_base as fn() -> usize as *const c_void, &mut info) };
-    info.dli_fbase as usize
+/// Whether `info` describes the agent's own object: one of its loaded
+/// segments holds this function. From the program headers alone: `dladdr`,
+/// which would say it, takes the loader's lock of loading, never taken in a
+/// callback (see the module's documentation).
+unsafe fn is_own(info: &libc::dl_phdr_info) -> bool {
+    let here = is_own as unsafe fn(&libc::dl_phdr_info) -> bool as usize;
+    let base = info.dlpi_addr as usize;
+    core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize).iter().any(|p| {
+        p.p_type == libc::PT_LOAD
+            && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&here)
+    })
 }
 
-/// What an object's dynamic section says, as the dynamic loader left it
-/// (its addresses made absolute).
+/// The system's page size: 4 KiB on x86-64, 4, 16 or 64 KiB on aarch64.
+fn page_size() -> usize {
+    // SAFETY: no argument to check; the C library returns a number it
+    // keeps, taking no lock.
+    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize
+}
+
+/// The pages the dynamic loader made read-only for a RELRO segment from
+/// `start` to `end`: both ends rounded down to a page, as the loader
+/// rounds them, so that the segment's last page, which it shares with the
+/// data that follows when the segment does not end on a page boundary,
+/// stays writable. Until a review found it, the agent took the segment's
+/// own end and a page of 4 KiB: with 64 KiB pages it would have made that
+/// shared page read-only again after writing a slot in it, and the
+/// program would have faulted at its next write to that data.
+fn relro_pages(start: usize, end: usize, page: usize) -> (usize, usize) {
+    (start & !(page - 1), end & !(page - 1))
+}
+
+/// What an object's dynamic section says, its addresses made absolute.
 struct Dynamic {
     base: usize,
     symtab: usize,
@@ -394,6 +490,7 @@ struct Dynamic {
     jmpsz: usize,
     rela: usize,
     relasz: usize,
+    /// The pages of its RELRO segment that are read-only ([`relro_pages`]).
     relro: (usize, usize),
 }
 
@@ -401,16 +498,26 @@ struct Dynamic {
 /// agent or the dynamic loader, or has none.
 unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let base = info.dlpi_addr as usize;
-    if base == own_base() || is_loader(info.dlpi_name) {
+    if is_own(info) || is_loader(info.dlpi_name) {
         return None;
     }
     let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
     let mut dynamic = None;
+    // Whether the dynamic loader made the section's addresses absolute in
+    // place, which it does only where the section's segment is writable:
+    // the kernel's vDSO has it read-only (`PF_R` alone), and its addresses
+    // stay offsets from its base (0x248 for its symbols here).
+    let mut relocated = true;
     let mut relro = (0usize, 0usize);
     for p in phdrs {
         match p.p_type {
-            libc::PT_DYNAMIC => dynamic = Some(base + p.p_vaddr as usize),
-            libc::PT_GNU_RELRO => relro = (base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize),
+            libc::PT_DYNAMIC => {
+                dynamic = Some(base + p.p_vaddr as usize);
+                relocated = p.p_flags & libc::PF_W != 0;
+            }
+            libc::PT_GNU_RELRO => {
+                relro = relro_pages(base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize, page_size())
+            }
             _ => {}
         }
     }
@@ -418,13 +525,14 @@ unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let mut e = dynamic? as *const Dyn;
     while (*e).d_tag != DT_NULL {
         let v = (*e).d_un as usize;
+        let at = if relocated || v == 0 { v } else { base + v };
         match (*e).d_tag {
-            DT_SYMTAB => d.symtab = v,
-            DT_STRTAB => d.strtab = v,
-            DT_GNU_HASH => d.gnu_hash = v,
-            DT_JMPREL => d.jmprel = v,
+            DT_SYMTAB => d.symtab = at,
+            DT_STRTAB => d.strtab = at,
+            DT_GNU_HASH => d.gnu_hash = at,
+            DT_JMPREL => d.jmprel = at,
             DT_PLTRELSZ => d.jmpsz = v,
-            DT_RELA => d.rela = v,
+            DT_RELA => d.rela = at,
             DT_RELASZ => d.relasz = v,
             _ => {}
         }
@@ -460,6 +568,20 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
         let Some((target, real)) = hook(name) else { return };
         let old = *at;
         if real == 0 || old == target || old == 0 {
+            return;
+        }
+        // Only a slot that holds the program's definition (found by a
+        // review: a slot bound to an allocator of a library's own was
+        // taken, the agent passed its calls on to the C library, whose free
+        // aborted on the library's blocks, and detaching wrote the C
+        // library's functions into it for good). One bound to another
+        // definition keeps it, counted; one not bound yet, which holds its
+        // object's PLT code, binds to the agent through the definition's
+        // symbol at its first call ([`bind`]).
+        if old != real {
+            if defines(old, name) {
+                pass.foreign += 1;
+            }
             return;
         }
         let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
@@ -585,6 +707,119 @@ unsafe fn each_symbol(d: &Dynamic, name: &[u8], mut f: impl FnMut(*mut libc::Elf
     }
 }
 
+/// Where the program's calls of `name` end up: the definition the dynamic
+/// loader's lookup in the program finds (`dlsym` with `RTLD_DEFAULT`), or,
+/// when that is an executable's canonical PLT entry, the first other
+/// loaded object that defines the name. A non-PIE executable that takes
+/// the address of a function it imports (python3 takes `malloc`'s and
+/// `free`'s) carries an undefined symbol whose value is the PLT stub it
+/// calls the function through, so that the function has one address
+/// everywhere, and the lookup returns that stub. The stub jumps through
+/// the executable's own slot for the function, which the agent points at
+/// itself: called as the next function, it led back into the agent, which
+/// called it again, until the thread's stack ran out. The object the
+/// executable's slot was bound to is the first in load order, after the
+/// executable, that defines the name; the agent and the dynamic loader are
+/// passed over. Calls the dynamic loader, which must not be busy in this
+/// thread.
+pub(crate) unsafe fn definition(name: &CStr) -> usize {
+    let found = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize;
+    if found == 0 || !plt_entry(found, name.to_bytes()) {
+        return found;
+    }
+    first_definition(name.to_bytes())
+}
+
+/// Whether `addr` is a definition of `name` in a loaded object (but the
+/// agent and the dynamic loader): the value of a defined entry of that name
+/// in its symbol table. A slot that holds such an address is bound to that
+/// definition; one that holds an executable's canonical PLT entry, or its
+/// own object's PLT code (not bound yet), is not.
+unsafe fn defines(addr: usize, name: &[u8]) -> bool {
+    struct Look<'a> {
+        addr: usize,
+        name: &'a [u8],
+        found: bool,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let look = &mut *(data as *mut Look);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, look.name, |sym| {
+            if (*sym).st_shndx != SHN_UNDEF && d.base.wrapping_add((*sym).st_value as usize) == look.addr {
+                look.found = true;
+            }
+        });
+        look.found as c_int
+    }
+    let mut look = Look { addr, name, found: false };
+    // Called back by `dl_iterate_phdr` already: the loader's lock of its
+    // list is recursive, and no other is taken.
+    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    look.found
+}
+
+/// Whether `addr` is the value of an undefined symbol named `name` in a
+/// loaded object: an executable's canonical PLT entry for the function.
+unsafe fn plt_entry(addr: usize, name: &[u8]) -> bool {
+    struct Look<'a> {
+        addr: usize,
+        name: &'a [u8],
+        stub: bool,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let look = &mut *(data as *mut Look);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, look.name, |sym| {
+            if (*sym).st_shndx == SHN_UNDEF && d.base.wrapping_add((*sym).st_value as usize) == look.addr {
+                look.stub = true;
+            }
+        });
+        look.stub as c_int
+    }
+    let mut look = Look { addr, name, stub: false };
+    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    look.stub
+}
+
+/// The address of the first definition of `name` among the loaded objects,
+/// in load order, the agent and the dynamic loader aside; 0 if there is
+/// none, or if it is an indirect function (`STT_GNU_IFUNC`), whose address
+/// only its resolver knows: the name is then not taken over.
+unsafe fn first_definition(name: &[u8]) -> usize {
+    struct Find<'a> {
+        name: &'a [u8],
+        found: Option<usize>,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let find = &mut *(data as *mut Find);
+        let Some(d) = dynamic(&*info) else { return 0 };
+        if d.gnu_hash == 0 {
+            return 0;
+        }
+        each_symbol(&d, find.name, |sym| {
+            let s = &*sym;
+            // STB_GLOBAL (1) or STB_WEAK (2); STT_GNU_IFUNC is type 10.
+            let binding = s.st_info >> 4;
+            if find.found.is_none() && s.st_shndx != SHN_UNDEF && s.st_value != 0 && (binding == 1 || binding == 2) {
+                find.found = Some(if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize });
+            }
+        });
+        find.found.is_some() as c_int
+    }
+    let mut find = Find { name, found: None };
+    libc::dl_iterate_phdr(Some(visit), &mut find as *mut Find as *mut c_void);
+    find.found.unwrap_or(0)
+}
+
+/// An undefined symbol's section index.
+const SHN_UNDEF: u16 = 0;
+
 /// The protection of a loaded segment with program header flags `flags`.
 fn prot_of(flags: u32) -> c_int {
     // ELF's PF_X, PF_W and PF_R.
@@ -645,6 +880,32 @@ unsafe fn is_loader(name: *const c_char) -> bool {
     file.starts_with(b"ld-linux") || file.starts_with(b"ld.so")
 }
 
+/// The dynamic loader's code, its executable segment (start and end), or
+/// (0, 0) if no loaded object is named as the loader. Found by name, as
+/// [`dynamic`] passes the loader over: the auxiliary vector's `AT_BASE`,
+/// the kernel's word for where the loader is, is 0 in a program started
+/// through the loader (`ld-linux-x86-64.so.2 ./program`), which lists it
+/// under its usual name all the same.
+pub(crate) unsafe fn loader_code() -> (usize, usize) {
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let info = &*info;
+        if !is_loader(info.dlpi_name) {
+            return 0;
+        }
+        let base = info.dlpi_addr as usize;
+        for p in core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) {
+            if p.p_type == libc::PT_LOAD && p.p_flags & libc::PF_X != 0 {
+                *(data as *mut (usize, usize)) = (base + p.p_vaddr as usize, base + (p.p_vaddr + p.p_memsz) as usize);
+                return 1;
+            }
+        }
+        0
+    }
+    let mut code = (0usize, 0usize);
+    libc::dl_iterate_phdr(Some(visit), &mut code as *mut (usize, usize) as *mut c_void);
+    code
+}
+
 /// Writes a word that threads may be reading or calling through, its page
 /// made writable for the moment when it has protection `prot` (`None`:
 /// writable already). Through the system call itself: the C library's
@@ -656,7 +917,7 @@ unsafe fn is_loader(name: *const c_char) -> bool {
 /// would fault and kill the program); false then, and the caller counts it.
 #[must_use]
 unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
-    let page = 4096usize;
+    let page = page_size();
     let start = (at as usize) & !(page - 1);
     if let Some(p) = prot
         && sys_mprotect(start, page, p | libc::PROT_WRITE) != 0
@@ -672,4 +933,95 @@ unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
 
 unsafe fn sys_mprotect(start: usize, len: usize, prot: c_int) -> libc::c_long {
     libc::syscall(libc::SYS_mprotect, start, len, prot as libc::c_long)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookups read the symbols of every loaded object, the kernel's
+    /// vDSO included, whose dynamic section holds offsets where the others
+    /// hold addresses (read as addresses, they faulted in every program the
+    /// agent was loaded into): in this position-independent test program,
+    /// the C library's `malloc` is what the dynamic loader finds, no
+    /// canonical PLT entry stands in for it, and it is the first definition
+    /// in load order.
+    #[test]
+    fn the_c_librarys_malloc_is_found_through_every_loaded_object() {
+        // SAFETY: valid names and a valid handle; the dynamic loader is not
+        // busy in this thread.
+        unsafe {
+            let c = libc::dlopen(c"libc.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            assert!(!c.is_null(), "the C library is loaded");
+            let in_c = libc::dlsym(c, c"malloc".as_ptr()) as usize;
+            let found = libc::dlsym(libc::RTLD_DEFAULT, c"malloc".as_ptr()) as usize;
+            assert_ne!(in_c, 0);
+            assert!(!plt_entry(found, b"malloc"), "no undefined symbol has the value of malloc");
+            assert_eq!(definition(c"malloc"), found);
+            assert_eq!(first_definition(b"malloc"), in_c);
+            assert_eq!(first_definition(b"mv_agent_no_such_function"), 0);
+            libc::dlclose(c);
+        }
+    }
+
+    /// The pages taken as read-only for a RELRO segment are those the
+    /// dynamic loader protected, both ends rounded down to the system's
+    /// page: with 64 KiB pages (aarch64), a segment that ends inside a page
+    /// leaves that page, which holds data, writable, and one that fits in a
+    /// page leaves nothing read-only. In this process, every page taken so
+    /// is read-only.
+    #[test]
+    fn relro_pages_are_those_the_loader_protected() {
+        assert_eq!(relro_pages(0x2_0d10, 0x2_ff00, 0x1_0000), (0x2_0000, 0x2_0000));
+        assert_eq!(relro_pages(0x2_0d10, 0x4_0100, 0x1_0000), (0x2_0000, 0x4_0000));
+        assert_eq!(relro_pages(0x2_0d10, 0x2_ff00, 4096), (0x2_0000, 0x2_f000));
+        assert_eq!(relro_pages(0x2_0000, 0x3_0000, 4096), (0x2_0000, 0x3_0000));
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("reading this process's mappings");
+        let writable: Vec<(usize, usize)> = maps
+            .lines()
+            .filter_map(|l| {
+                let (range, rest) = l.split_once(' ')?;
+                if rest.as_bytes().get(1) != Some(&b'w') {
+                    return None;
+                }
+                let (lo, hi) = range.split_once('-')?;
+                Some((usize::from_str_radix(lo, 16).ok()?, usize::from_str_radix(hi, 16).ok()?))
+            })
+            .collect();
+        unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+            let found = &mut *(data as *mut Vec<(usize, usize)>);
+            if let Some(d) = dynamic(&*info)
+                && d.relro.0 < d.relro.1
+            {
+                found.push(d.relro);
+            }
+            0
+        }
+        let mut relro: Vec<(usize, usize)> = Vec::new();
+        // SAFETY: the callback only reads the program headers and dynamic
+        // sections the loader lists.
+        unsafe { libc::dl_iterate_phdr(Some(visit), &mut relro as *mut Vec<(usize, usize)> as *mut c_void) };
+        assert!(!relro.is_empty(), "no loaded object has a RELRO segment");
+        let page = page_size();
+        for (lo, hi) in relro {
+            assert!(lo % page == 0 && hi % page == 0, "{lo:#x}..{hi:#x} is not made of whole pages");
+            assert!(
+                !writable.iter().any(|&(a, b)| a < hi && lo < b),
+                "{lo:#x}..{hi:#x}, taken as read-only, overlaps a writable mapping"
+            );
+        }
+    }
+
+    /// The dynamic loader's code is found, and holds the function through
+    /// which this test program reaches a thread's dynamic thread-local
+    /// storage, which the loader exports.
+    #[test]
+    fn the_loaders_code_is_found() {
+        // SAFETY: the dynamic loader is not busy in this thread.
+        let (start, end) = unsafe { loader_code() };
+        assert!(start != 0 && start < end, "the loader's code: {start:#x}..{end:#x}");
+        // SAFETY: a valid name.
+        let get = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"__tls_get_addr".as_ptr()) } as usize;
+        assert!((start..end).contains(&get), "__tls_get_addr at {get:#x}, the loader's code at {start:#x}..{end:#x}");
+    }
 }

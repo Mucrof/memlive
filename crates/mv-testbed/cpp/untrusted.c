@@ -8,6 +8,7 @@
  *   untrusted setuid PROGRAM
  *   untrusted idle
  *   untrusted dlmopen
+ *   untrusted stop
  *
  * `rings` damages the preload agent's shared memory. It allocates and frees
  * blocks until it finds the agent's rings, printing "waiting" first: the
@@ -76,6 +77,13 @@
  * a namespace of its own (printing "no namespace: WHY" and ending if it
  * cannot).
  *
+ * `stop` says its agent stopped by itself. It finds its ring as `rings`
+ * does, printing "waiting" first, then writes into the header what an
+ * agent that stops by itself leaves there, with counts no agent reaches: 7
+ * slots sealed, and records never read and records dropped, each the
+ * largest count there is; then sets `detached` to say the agent stopped,
+ * prints "done", and waits for its input to close.
+ *
  * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted -ldl */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -85,6 +93,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +112,13 @@ struct header {
     uint64_t clock_ns;
     uint32_t slots_used, fallback_lock, wake;
     uint64_t heartbeat_ns;
+    uint64_t stopped_ns, unread, ring_lost;
+    uint32_t skipped_slots, foreign_slots;
 };
+_Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
+_Static_assert(sizeof(struct header) == 112, "the agent's header");
+/* mv_ebpf_common::agent::SILENT, in `detached`: the agent stopped by itself. */
+#define SILENT 2
 struct ring {
     uint64_t head;
     uint32_t state, tid;
@@ -564,13 +579,29 @@ static void idle(void) {
     }
 }
 
+/* See the comment at the top. */
+static void stop(void) {
+    puts("waiting");
+    fflush(stdout);
+    struct rings found = find_rings();
+    struct header *h = (struct header *)found.base;
+    __atomic_store_n(&h->skipped_slots, 7, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->unread, UINT64_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->ring_lost, UINT64_MAX, __ATOMIC_RELAXED);
+    __atomic_store_n(&h->detached, SILENT, __ATOMIC_RELEASE);
+    puts("done");
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
         rings();
+    else if (strcmp(argv[1], "stop") == 0)
+        stop();
     else if (strcmp(argv[1], "forge") == 0 && argc == 3)
         forge(atoi(argv[2]));
     else if (strcmp(argv[1], "images") == 0 && argc == 3)

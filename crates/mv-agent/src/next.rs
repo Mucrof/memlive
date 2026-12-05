@@ -73,13 +73,14 @@ pub fn look_up() -> bool {
 /// defines that name too. `dladdr` does not allocate.
 /// Loaded into the running program, the next definitions are what the program
 /// called until then: its own lookup, from which the agent, opened with
-/// RTLD_LOCAL, is absent. RTLD_NEXT from a library opened late would find the C
+/// RTLD_LOCAL, is absent, past an executable's canonical PLT entries (see
+/// `got::definition`). RTLD_NEXT from a library opened late would find the C
 /// library's even for a program with a malloc of its own. Called before the
 /// program's calls can reach the agent.
 pub fn look_up_in_program() {
     for (slot, name) in NEXT.iter().zip(NAMES) {
         // SAFETY: a valid name, looked up in the program's global scope.
-        slot.store(unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) } as usize, Ordering::Relaxed);
+        slot.store(unsafe { crate::got::definition(name) }, Ordering::Relaxed);
     }
     GLIBC.store(in_c_library(NEXT[MALLOC].load(Ordering::Relaxed)), Ordering::Relaxed);
     STATE.store(KNOWN, Ordering::Release);
