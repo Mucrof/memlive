@@ -440,11 +440,12 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
 /// why. A walk of the whole heap, as `A` asks for, then finds every block the
 /// program holds, with its size, the program stopped as long as that takes,
 /// which the walk says; meanwhile the walker's memory grows by 32 bytes a chunk
-/// at most. A heap that fits is walked whole at attach (the first test of this
-/// file). It runs with the other tests here, as root, but needs none: the
-/// program is its child. The program holds about 0.5 GB of heap, the test a
-/// list of its blocks (64 MB) and the walks: the root tests' scope of 1.5 GB
-/// holds them.
+/// at most. Killed during another such walk, the program is said to have ended,
+/// not to have a heap the walk could not read. A heap that fits is walked whole
+/// at attach (the first test of this file). It runs with the other tests here,
+/// as root, but needs none: the program is its child. The program holds about
+/// 0.5 GB of heap, the test a list of its blocks (64 MB) and the walks: the
+/// root tests' scope of 1.5 GB holds them.
 #[cfg(heap_cases)]
 #[test]
 fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_demand() {
@@ -551,8 +552,27 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
         "{} chunks in use that the program does not hold",
         in_use.len() - blocks.len()
     );
-    drop(walker);
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
+    // Killed a quarter of the way through a walk of the whole heap, by the
+    // time the walk before took: the walk reads part of the heap, then
+    // nothing (a review saw "damaged at ADDRESS: unreadable chunk
+    // header").
+    walker.requester().send(WalkBound::Whole).expect("asking for another walk of the whole heap");
+    std::thread::sleep(said / 4);
+    child.0.kill().expect("killing heap-cases");
+    match rx.recv_timeout(Duration::from_secs(300)).expect("the walk during which heap-cases was killed") {
+        Message::Events(events) => match &events[0].body {
+            Body::Warning { text, .. } => assert!(text.ends_with("the program ended during the walk"), "{text}"),
+            Body::HeapWalk(walk) => panic!(
+                "the walk during which heap-cases was killed: {} chunks; not walked: {:?}",
+                walk.chunks.len(),
+                walk.skipped
+            ),
+            other => panic!("the walk during which heap-cases was killed: {other:?}"),
+        },
+        other => panic!("the walk during which heap-cases was killed: {other:?}"),
+    }
+    drop(walker);
 }
 
 /// The walk at attach keeps the program still 100 ms at most, from its first
