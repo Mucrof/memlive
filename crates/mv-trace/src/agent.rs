@@ -707,6 +707,8 @@ fn load(
     let slots = thread.call(entry, &[Arg::Int(rings_fd as u64), Arg::Int(lib_fd as u64)])? as i64 as i32;
     match slots {
         ..0 => bail!("the agent did not start in the program"),
+        // The agent has stopped again, its descriptors left to the caller
+        // to close.
         0 => bail!("the agent found no calls of the program's allocator to take over"),
         _ => {}
     }

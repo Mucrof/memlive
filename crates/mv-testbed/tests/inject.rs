@@ -1442,6 +1442,120 @@ fn values_in_vector_registers_survive_an_injection() {
     assert!(runs(pid), "the program ended");
 }
 
+/// Seals (`mseal`) every read-only mapping of its executable and of the C
+/// library, the global offset tables of both (full RELRO) and the C
+/// library's symbol table among them, so that no slot of the malloc family
+/// can be pointed at the agent; says "ready N", N the mappings sealed. It
+/// opens libgcc_s first, which the agent's library needs, bound lazily: its
+/// slots, in a page that stays writable, point at its own code until a
+/// call binds them, where opened along with the agent they would be bound
+/// at once, and taken. At a line, opens the library named by its argument,
+/// whose calls of malloc go through a slot of its own, says "loaded", then
+/// allocates through it every millisecond.
+const SEALED_ALL: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifndef SYS_mseal
+#define SYS_mseal 462
+#endif
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    if (!dlopen("libgcc_s.so.1", RTLD_LAZY)) { printf("error %s\n", dlerror()); fflush(stdout); return 1; }
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return 1;
+    self[n] = 0;
+    FILE *m = fopen("/proc/self/maps", "r");
+    if (!m) return 1;
+    char line[4096];
+    int sealed = 0;
+    while (fgets(line, sizeof line, m)) {
+        unsigned long lo, hi;
+        char perms[8], path[4096];
+        path[0] = 0;
+        if (sscanf(line, "%lx-%lx %7s %*x %*x:%*x %*u %4095[^\n]", &lo, &hi, perms, path) < 4) continue;
+        char *p = path;
+        while (*p == ' ') p++;
+        if (strcmp(perms, "r--p") == 0 && (strcmp(p, self) == 0 || strstr(p, "/libc.so"))) {
+            if (syscall(SYS_mseal, lo, hi - lo, 0) == 0) sealed++;
+        }
+    }
+    fclose(m);
+    printf("ready %d\n", sealed);
+    fflush(stdout);
+    if (!fgets(line, sizeof line, stdin)) return 1;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) { printf("error %s\n", dlerror()); fflush(stdout); return 1; }
+    void *(*take)(size_t) = (void *(*)(size_t))dlsym(h, "take");
+    void (*give)(void *) = (void (*)(void *))dlsym(h, "give");
+    printf("loaded\n");
+    fflush(stdout);
+    for (;;) {
+        give(take(64));
+        usleep(1000);
+    }
+}
+"#;
+
+/// An agent that could take over no slot of the program (all sealed) is
+/// stopped before mviewer gives up on it, so that a later load starts it
+/// anew (found by a review): it stayed in the program started, its memory
+/// files' descriptors closed by mviewer under it (the agent closes them again
+/// when it stops, whatever files the program has opened with those numbers
+/// since), and every later load found it started and failed. Here the program
+/// then opens a library with slots of its own, and the second load traces its
+/// allocations.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
+    if !able() {
+        return;
+    }
+    let (Some(exe), Some(lib)) = (
+        build_with("sealed_all", SEALED_ALL, &["-Wl,-z,relro,-z,now"]),
+        build_library("sealed_all_lib", TAKE_GIVE, &[]),
+    ) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&lib);
+    let (child, mut stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    if wait_for(&lines, "ready") == 0 {
+        eprintln!("skipped: the program could not seal its mappings (mseal may be unsupported)");
+        return;
+    }
+    let first = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
+    assert!(
+        first.as_deref().is_some_and(|e| e.contains("no calls")),
+        "the agent took slots over in a program whose slots are all sealed: {first:?}"
+    );
+    writeln!(stdin).unwrap();
+    wait_for(&lines, "loaded");
+    let agent = Agent::inject(pid, &AgentConfig::default())
+        .unwrap_or_else(|e| panic!("loading the agent again, once the program has a slot of its own: {e:#}"));
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut allocs = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while allocs < 100 && Instant::now() < deadline {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
+            allocs += batch.iter().filter(|e| matches!(e.body, Body::Alloc { .. })).count();
+        }
+    }
+    assert!(allocs >= 100, "only {allocs} allocations of the library arrived through the agent");
+    drop(rx);
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(runs(pid), "the program ended");
+}
+
 /// Main says "tick N" every 20 ms. Two other threads, which block SIGTERM
 /// (so that only main can take it), read what comes in: at "setuid" the one
 /// that reads it sets the program's user id to the one it has, which the C

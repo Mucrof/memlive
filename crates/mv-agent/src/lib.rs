@@ -1792,7 +1792,19 @@ pub unsafe extern "C" fn mviewer_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
     if !ok {
         return -1;
     }
-    got::attach(fd, lib_fd) as c_int
+    let slots = got::attach(fd, lib_fd);
+    if slots == 0 {
+        // No slot taken (all sealed, say): mviewer gives the load up and
+        // closes the memory files, so the agent stops now, without their
+        // descriptors (found by a review: it stayed started, libraries
+        // opened later bound to it, when it stopped by itself it closed the
+        // descriptors' numbers again, whatever files the program had opened
+        // under them since, and every later load found it started and
+        // failed).
+        got::forget_files();
+        stop(false);
+    }
+    slots as c_int
 }
 
 /// mviewer detaches: the program's slots get their old values back, and no

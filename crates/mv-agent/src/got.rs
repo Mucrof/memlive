@@ -223,6 +223,14 @@ pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     n
 }
 
+/// Forgets the memory files' descriptors, which mviewer closes itself: an
+/// agent that took no slot stops without closing them (see
+/// `mviewer_agent_attach`).
+pub fn forget_files() {
+    RINGS_FD.store(-1, Ordering::Relaxed);
+    LIB_FD.store(-1, Ordering::Relaxed);
+}
+
 /// Writes the old values back: the symbols, then every slot that points at
 /// the agent; closes the memory files. The number of slots restored.
 pub unsafe fn detach() -> usize {
