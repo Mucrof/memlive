@@ -2241,7 +2241,7 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let walk = match heap.last_walk {
         Some(w) => format!(
             " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
-             threads stopped {:.1} ms{}{}{} (W walks again)",
+             threads stopped {:.1} ms{}{}{} (W walks again; A walks the whole heap)",
             app.timeline.rel(w.ts_ns),
             w.chunks,
             blocks(w.found),
@@ -2351,8 +2351,9 @@ fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         let why = if app.replay {
             "No heap walk before this moment of the recording."
         } else {
-            "No heap walk yet. W walks the heap: mviewer stops the program's threads for a few milliseconds and \
-             reads glibc's own records of its memory (it needs root, or a program started with `mviewer run`)."
+            "No heap walk yet. W walks the heap: mviewer stops the program's threads while it reads glibc's own \
+             records of its memory, 1 s at most (A: for as long as the whole heap takes). It needs root, or a \
+             program started with `mviewer run`."
         };
         let text = vec![
             Line::raw(""),
@@ -3048,8 +3049,11 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
         key(
             "W",
-            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept",
+            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept.",
         ),
+        key("", "The program's threads stand still while it walks: 1 s at most (100 ms for the walk when attaching);"),
+        key("", "a heap too large to walk in that time is left out, named, its blocks from before tracing unknown"),
+        key("A", "walk the whole heap, however long the program then stands still: the status says how long"),
         key(
             "B",
             "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",

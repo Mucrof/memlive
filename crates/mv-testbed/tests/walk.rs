@@ -101,7 +101,10 @@ fn a_walk_completes_the_heap_of_a_running_program() {
         _ => panic!("heap-workers is gone"),
     };
     mv_proc::heapwalk::check_glibc(pid, &maps).expect("a glibc the walker knows");
-    let (ts, walk) = mv_proc::heapwalk::walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    // The walk at attach, within its 100 ms: this heap fits.
+    let (ts, walk) =
+        mv_proc::heapwalk::walk_process(pid, mv_core::walk::WalkBound::Attach, mv_proc::clock::monotonic_ns)
+            .expect("walking the heap");
     let complete = attach.elapsed();
     let count = |f: fn(ChunkState) -> bool| walk.chunks.iter().filter(|c| f(c.state)).count();
     eprintln!(
@@ -216,6 +219,7 @@ fn address(word: &str) -> u64 {
 #[cfg(heap_cases)]
 #[test]
 fn a_heap_the_program_damaged_is_walked_within_the_budget() {
+    use mv_core::walk::WalkBound;
     use mv_proc::heapwalk::{WALK_BUDGET, walk_process};
 
     let mut child = Reap(
@@ -243,7 +247,8 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
     writeln!(stdin, "corrupt").expect("asking heap-cases to damage its heap");
     let changed: Vec<u64> = next_line(&lines, "corrupted")[1..].iter().map(|w| address(w)).collect();
     let t0 = Instant::now();
-    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the damaged heap");
+    let (_, walk) =
+        walk_process(pid, WalkBound::Budget, mv_proc::clock::monotonic_ns).expect("walking the damaged heap");
     let took = t0.elapsed();
     eprintln!(
         "damaged heap: walk {:.1} ms, threads stopped {:.1} ms, {} chunks, {} arenas; not walked: {:?}",
@@ -264,7 +269,8 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
     writeln!(stdin, "restore").expect("asking heap-cases to put its heap back");
     next_line(&lines, "restored");
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
-    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap put back");
+    let (_, walk) =
+        walk_process(pid, WalkBound::Budget, mv_proc::clock::monotonic_ns).expect("walking the heap put back");
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
     let chunks: BTreeMap<u64, (u64, ChunkState)> =
         walk.chunks.iter().map(|c| (c.block(), (c.usable(), c.state))).collect();
@@ -338,7 +344,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
         n
     };
     let t0 = Instant::now();
-    let (_, whole) = walk_process_within(pid, &glibc, 50, clock, WALK_BUDGET).expect("walking the heap");
+    let (_, whole) = walk_process_within(pid, &glibc, 50, clock, Some(WALK_BUDGET)).expect("walking the heap");
     eprintln!(
         "{} blocks; whole walk: {:.1} ms, threads stopped {:.1} ms, {} chunks",
         blocks.len(),
@@ -353,7 +359,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
     let mut cut = 0;
     for ms in [10, 25, 50, 100, 200] {
         let budget = Duration::from_millis(ms);
-        let (_, walk) = walk_process_within(pid, &glibc, 50, clock, budget).expect("walking within a budget");
+        let (_, walk) = walk_process_within(pid, &glibc, 50, clock, Some(budget)).expect("walking within a budget");
         let found = exact(&walk, &format!("{ms} ms"));
         eprintln!(
             "budget {ms} ms: threads stopped {:.1} ms, {} of {} heaps walked, {found} blocks found; not walked: {:?}",
@@ -372,7 +378,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
         for &(main, (start, _)) in all.iter().filter(|h| !walked.contains(h)) {
             let name = if main { "main arena".to_string() } else { format!("heap at {start:#x}") };
             assert!(
-                walk.skipped.iter().any(|m| m.starts_with(&name) && m.contains("budget ran out")),
+                walk.skipped.iter().any(|m| m.starts_with(&name) && m.contains(mv_core::walk::DOES_NOT_FIT)),
                 "budget {ms} ms: {name} not walked and not named: {:?}",
                 walk.skipped
             );
@@ -393,6 +399,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
 #[cfg(heap_cases)]
 #[test]
 fn memory_the_program_reserved_and_never_touched_stays_untouched() {
+    use mv_core::walk::WalkBound;
     use mv_proc::heapwalk::walk_process;
 
     let mut child = Reap(
@@ -417,7 +424,7 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
         line.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok()).expect("kB")
     };
     let before = page_tables();
-    let (_, walk) = walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let (_, walk) = walk_process(pid, WalkBound::Budget, mv_proc::clock::monotonic_ns).expect("walking the heap");
     let after = page_tables();
     eprintln!(
         "{} GiB reserved at {start:#x}: page tables {before} kB before the walk, {after} kB after; {} arenas",
@@ -428,4 +435,115 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
     assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
     assert!(walk.arenas.iter().all(|a| !a.heaps.is_empty()), "an arena's heaps were not found");
     assert!(after <= before + 256, "the walk built {} kB of page tables in the program", after - before);
+}
+
+/// Attaching, the walk stops the program for 100 ms at most, the time it takes
+/// to stop its threads included. A program whose main arena holds 4 million
+/// blocks, far more than such a walk reaches, stands still no longer, as the
+/// program itself sees it (a thread of its own notes the longest time between
+/// its wakings, 200 µs apart), and the walk names the arena it left out, and
+/// why. A walk of the whole heap, as `A` asks for, then finds every block the
+/// program holds, with its size, the program stopped as long as that takes,
+/// which the walk says. A heap that fits is walked whole at attach (the first
+/// test of this file). It runs with the other tests here, as root, but needs
+/// none: the program is its child. The program holds about 0.5 GB of heap, the
+/// test a list of its blocks (64 MB) and the walks: the root tests' scope of
+/// 1.5 GB holds them.
+#[cfg(heap_cases)]
+#[test]
+fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_demand() {
+    use mv_core::Message;
+    use mv_core::walk::{ATTACH_BUDGET, Chunk, DOES_NOT_FIT, HeapWalk, WalkBound};
+    use mv_proc::heapwalk::HeapWalker;
+
+    const BLOCKS: usize = 4_000_000;
+    let mut child = Reap(
+        Command::new(env!("MV_HEAP_CASES"))
+            .args(["tick".to_string(), format!("many={BLOCKS}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    // The blocks, address and usable size, in address order: a list, which
+    // takes far less memory than a map of 4 million.
+    let mut blocks: Vec<(u64, u64)> = Vec::with_capacity(BLOCKS);
+    loop {
+        let line = lines.recv_timeout(Duration::from_secs(300)).expect("heap-cases stopped talking");
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["block", addr, usable] => blocks.push((address(addr), usable.parse().expect("a size"))),
+            ["ready"] => break,
+            _ => {}
+        }
+    }
+    blocks.sort_unstable();
+    // The longest time the program stood still since the last time asked.
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[1].parse().expect("microseconds"))
+    };
+    let (tx, rx) = mpsc::sync_channel(4);
+    stood_still();
+    let walker = HeapWalker::spawn(pid, true, tx, mv_proc::clock::monotonic_ns);
+    let walk = |what: &str| -> Arc<HeapWalk> {
+        match rx.recv_timeout(Duration::from_secs(300)).unwrap_or_else(|_| panic!("{what}: nothing came")) {
+            Message::Events(events) => match &events[0].body {
+                Body::HeapWalk(walk) => walk.clone(),
+                other => panic!("{what}: {other:?}"),
+            },
+            other => panic!("{what}: {other:?}"),
+        }
+    };
+    let at_attach = walk("the walk at attach");
+    let still = stood_still();
+    eprintln!(
+        "{} blocks; the walk at attach: threads stopped {:.1} ms, the program stood still {:.1} ms at most, {} \
+         chunks; not walked: {:?}",
+        blocks.len(),
+        at_attach.stopped_ns as f64 / 1e6,
+        still.as_secs_f64() * 1e3,
+        at_attach.chunks.len(),
+        at_attach.skipped
+    );
+    assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
+    assert!(at_attach.stopped_ns <= ATTACH_BUDGET.as_nanos() as u64, "threads stopped {} ns", at_attach.stopped_ns);
+    let why = format!("main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for");
+    assert!(at_attach.skipped.iter().any(|s| s.starts_with(&why)), "{why:?} not said: {:?}", at_attach.skipped);
+    assert!(at_attach.arenas.iter().all(|a| a.heaps.is_empty()), "the main arena was not left out");
+    // `A`: the whole heap, however long it takes.
+    walker.requester().send(WalkBound::Whole).expect("asking for a walk of the whole heap");
+    let whole = walk("the walk of the whole heap");
+    let still = stood_still();
+    let in_use: Vec<&Chunk> = whole.chunks.iter().filter(|c| c.state == ChunkState::InUse).collect();
+    eprintln!(
+        "the walk of the whole heap: threads stopped {:.1} ms, the program stood still {:.1} ms at most, {} chunks, \
+         {} in use",
+        whole.stopped_ns as f64 / 1e6,
+        still.as_secs_f64() * 1e3,
+        whole.chunks.len(),
+        in_use.len()
+    );
+    assert!(whole.skipped.is_empty(), "parts not walked: {:?}", whole.skipped);
+    assert!(whole.stopped_ns > ATTACH_BUDGET.as_nanos() as u64, "the whole heap fitted in the walk at attach");
+    // The time it says is how long the program stood still.
+    let said = Duration::from_nanos(whole.stopped_ns);
+    assert!(still.abs_diff(said) < Duration::from_millis(10), "stopped {said:?}, the program stood still {still:?}");
+    // Every block the program holds, in use, with its size: both lists are
+    // in address order. The walk's other chunks in use are glibc's own
+    // (stdout's buffer, the ticking thread's records).
+    let mut found = in_use.iter().map(|c| (c.block(), c.usable())).peekable();
+    for &(addr, usable) in &blocks {
+        while found.next_if(|&(a, _)| a < addr).is_some() {}
+        assert_eq!(found.next(), Some((addr, usable)), "the block at {addr:#x} ({usable} bytes)");
+    }
+    assert!(
+        in_use.len() - blocks.len() <= 4,
+        "{} chunks in use that the program does not hold",
+        in_use.len() - blocks.len()
+    );
+    drop(walker);
+    assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
 }

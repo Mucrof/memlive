@@ -1,7 +1,7 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads] [stay] [many=N] [reserve=GIB]
+ *   heap-cases [scattered] [threads] [stay] [tick] [many=N] [reserve=GIB]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -16,7 +16,9 @@
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
- * walker must not touch them either.
+ * walker must not touch them either. With "tick", a thread that never allocates
+ * wakes every 200 microseconds and keeps the longest time between two of its
+ * wakings: how long the program stood still, as the program sees it.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
  * malloc_usable_size says), then "ready", and waits for lines on its
@@ -30,7 +32,10 @@
  * around the address space, as 2^64 - 32 does), and it prints "corrupted
  * ADDRESS ADDRESS", the chunks changed; "restore" puts the fields back and
  * prints "restored". Between the two the program must not allocate, and
- * does not: its main thread reads its input, its other threads pause. The
+ * does not: its main thread reads its input, its other threads pause.
+ * "gap" prints "gap MICROSECONDS", the ticking thread's longest time
+ * between two wakings since the last "gap" (or its start), and starts
+ * again. The
  * input closing ends the program, unless "stay" was given: then it waits
  * for a signal (for watching it under `mviewer run`, whose programs read
  * an empty input).
@@ -45,6 +50,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define N 3000
@@ -104,6 +110,25 @@ static void fill(int k, long n) {
     many_count[k] = b ? n : 0;
 }
 
+/* With "tick": the longest time between two wakings of the ticking
+ * thread, in microseconds. */
+static long longest_gap;
+
+static void *ticker(void *arg) {
+    (void)arg;
+    struct timespec last, now, nap = {0, 200 * 1000};
+    clock_gettime(CLOCK_MONOTONIC, &last);
+    for (;;) {
+        nanosleep(&nap, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long gap = (now.tv_sec - last.tv_sec) * 1000000 + (now.tv_nsec - last.tv_nsec) / 1000;
+        if (gap > __atomic_load_n(&longest_gap, __ATOMIC_RELAXED))
+            __atomic_store_n(&longest_gap, gap, __ATOMIC_RELAXED);
+        last = now;
+    }
+    return NULL;
+}
+
 static void *worker(void *arg) {
     if (many)
         fill((int)(long)arg, many / 3);
@@ -145,11 +170,12 @@ static long resident(void) {
 }
 
 int main(int argc, char **argv) {
-    int scattered = 0, threads = 0, stay = 0;
+    int scattered = 0, threads = 0, stay = 0, tick = 0;
     for (int i = 1; i < argc; i++) {
         scattered |= strcmp(argv[i], "scattered") == 0;
         threads |= strcmp(argv[i], "threads") == 0;
         stay |= strcmp(argv[i], "stay") == 0;
+        tick |= strcmp(argv[i], "tick") == 0;
         if (strncmp(argv[i], "many=", 5) == 0)
             many = atol(argv[i] + 5);
         if (strncmp(argv[i], "reserve=", 8) == 0)
@@ -199,6 +225,10 @@ int main(int argc, char **argv) {
         }
         printf("reserved %p %zu\n", at, bytes);
     }
+    if (tick) {
+        pthread_t t;
+        pthread_create(&t, NULL, ticker, NULL);
+    }
     puts("ready");
     fflush(stdout);
     char line[64];
@@ -223,6 +253,9 @@ int main(int argc, char **argv) {
             char *main_arena = lead_back(blocks[0][1], 0);
             char *thread_arena = threads ? lead_back(blocks[1][1], 1) : NULL;
             printf("corrupted %p %p\n", (void *)main_arena, (void *)thread_arena);
+            fflush(stdout);
+        } else if (strcmp(line, "gap") == 0) {
+            printf("gap %ld\n", __atomic_exchange_n(&longest_gap, 0, __ATOMIC_RELAXED));
             fflush(stdout);
         } else if (strcmp(line, "restore") == 0) {
             for (int k = 0; k < 2; k++)

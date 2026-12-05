@@ -47,7 +47,10 @@ use mv_core::heap::FastMap;
 use mv_core::memory::MemoryReader;
 use mv_core::pages::PageFlags;
 use mv_core::vma::Vma;
-use mv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
+pub use mv_core::walk::{ATTACH_BUDGET, WALK_BUDGET};
+use mv_core::walk::{
+    BinTally, Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, MallocParams, TrimRange, WalkBound, WalkedArena, WalkedCache,
+};
 use mv_core::{Body, Event, Message, Source};
 
 use crate::stop::{Stopped, StoppedThread};
@@ -246,47 +249,49 @@ pub enum Busy {
     Arena(u64),
 }
 
-/// Walks the heap of process `pid`: stops its threads, reads, resumes them.
-/// While a stopped thread holds an arena's lock, the threads are resumed
-/// for a moment and stopped again, up to `retries` times; after that, the
-/// arenas still locked are left out. Returns the time the threads were
+/// Walks the heap of process `pid` within `bound`: stops its threads, reads,
+/// resumes them. While a stopped thread holds an arena's lock, the threads are
+/// resumed for a moment and stopped again, up to [`RETRIES`] times; after that,
+/// the arenas still locked are left out. Returns the time the threads were
 /// stopped at (CLOCK_MONOTONIC) and what was found.
-pub fn walk_process(pid: u32, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
+pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
     let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
         bail!("the process has exited");
     };
     let glibc = check_glibc(pid, &maps)?;
-    walk_process_with(pid, &glibc, retries, clock)
+    walk_process_within(pid, &glibc, RETRIES, clock, bound.budget())
 }
 
-/// [`walk_process`] for a program whose malloc is known already.
-pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
-    walk_process_within(pid, glibc, retries, clock, WALK_BUDGET)
-}
-
-/// [`walk_process_with`] in `budget` instead of [`WALK_BUDGET`]: how long
-/// each stop may keep the threads still once they are stopped (a test
-/// lowers it to reach its end on a heap it can afford to build).
+/// [`walk_process`] for a program whose malloc is known already, within
+/// `budget`: how long each stop may keep the program's threads still, the
+/// time it takes to stop them included; `None` for as long as the walk takes. A
+/// stop that would take longer fails, and a heap the walk cannot finish in time
+/// is left out and named. The threads are stopped again for each of up to
+/// `retries` tries (a test lowers the budget to reach its end on a heap it can
+/// afford to build).
 pub fn walk_process_within(
     pid: u32,
     glibc: &Glibc,
     retries: u32,
     clock: fn() -> u64,
-    budget: Duration,
+    budget: Option<Duration>,
 ) -> Result<(u64, HeapWalk)> {
+    // The walk ends a moment before the budget does, which leaves the time
+    // to let the threads go.
+    let walk_time = budget.map(|b| b.saturating_sub(LET_GO));
     let mut tried = 0;
     loop {
-        let stopped = Stopped::all(pid, Duration::from_secs(2))?;
+        let stopped = Stopped::all(pid, walk_time.unwrap_or(STOP_TIMEOUT))?;
         let ts = clock();
-        // The stop's own deadline covers only the stopping: the walk has a
-        // budget of its own from here.
-        let deadline = Instant::now() + budget;
+        // The time the threads took to stop counts against the budget.
+        let deadline = Instant::now() + walk_time.map_or(UNBOUNDED, |t| t.saturating_sub(stopped.elapsed()));
         let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
         let mut left = Vec::new();
-        let mut result = walk_leaving(&mem, &maps, stopped.threads(), glibc, tried >= retries, deadline, &mut left);
+        let force = tried >= retries;
+        let mut result = walk_leaving(&mem, &maps, stopped.threads(), glibc, force, deadline, budget, &mut left);
         if let Ok(Ok(walk)) = &mut result {
             measure_trim(pid, walk, deadline);
         }
@@ -307,6 +312,19 @@ pub fn walk_process_within(
         }
     }
 }
+
+/// Of a walk's budget, what is kept for letting the threads go (a system
+/// call for each) and for freeing what the walk read before they go: the
+/// walk ends this much before the budget does.
+const LET_GO: Duration = Duration::from_millis(5);
+
+/// How long the threads of a walk without a time limit may take to stop.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How far the deadline of a walk without a time limit is, which no walk
+/// reaches: at about 0.15 µs a chunk, an hour is 24 billion chunks. Its
+/// steps still bound it (see [`SEARCH_STEPS`]).
+const UNBOUNDED: Duration = Duration::from_secs(3600);
 
 /// How often a walk starts again while a stopped thread holds an arena's
 /// lock, 2 ms apart, before the locked arenas are left out.
@@ -348,22 +366,25 @@ fn measure_trim(pid: u32, walk: &mut HeapWalk, deadline: Instant) {
 }
 
 /// Walks the heap of a process in a thread of its own: once at the start
-/// if asked to, and whenever a request comes through [`HeapWalker::requester`].
-/// Each result goes into `out` as a [`Body::HeapWalk`] event stamped with
-/// the moment the threads were stopped; a failure, with its reason, as a
-/// warning.
+/// if asked to, and whenever a request comes through
+/// [`HeapWalker::requester`], within the bound it asks for. Each result goes
+/// into `out` as a [`Body::HeapWalk`] event stamped with the moment the threads
+/// were stopped; a failure, with its reason, as a warning.
 pub struct HeapWalker {
-    requests: Option<SyncSender<()>>,
+    requests: Option<SyncSender<WalkBound>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl HeapWalker {
+    /// Starts the walker of `pid`'s heap. With `at_start` it walks at once,
+    /// within [`ATTACH_BUDGET`]: attaching, the blocks from before tracing
+    /// are found so.
     pub fn spawn(pid: u32, at_start: bool, out: SyncSender<Message>, clock: fn() -> u64) -> HeapWalker {
         // One request waiting at most: asking again during a walk asks for
         // one more, not for many.
-        let (tx, rx) = sync_channel::<()>(1);
+        let (tx, rx) = sync_channel::<WalkBound>(1);
         if at_start {
-            let _ = tx.try_send(());
+            let _ = tx.try_send(WalkBound::Attach);
         }
         let thread = std::thread::Builder::new()
             .name("mv-heapwalk".into())
@@ -371,8 +392,8 @@ impl HeapWalker {
                 // A walk that panics ends the walker, said as its fault; the
                 // heap is still traced, so no layer stops.
                 mv_core::fault::guard_sending(mv_core::Collector::Walker, mv_core::Layers::NONE, clock, &out, || {
-                    while rx.recv().is_ok() {
-                        let message = match walk_once(pid, clock) {
+                    while let Ok(bound) = rx.recv() {
+                        let message = match walk_process(pid, bound, clock) {
                             Ok((ts, walk)) => {
                                 Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
                             }
@@ -392,8 +413,8 @@ impl HeapWalker {
         HeapWalker { requests: Some(tx), thread: Some(thread) }
     }
 
-    /// Sending on this asks for a walk.
-    pub fn requester(&self) -> SyncSender<()> {
+    /// Sending a bound on this asks for a walk within it.
+    pub fn requester(&self) -> SyncSender<WalkBound> {
         self.requests.clone().expect("present until dropped")
     }
 }
@@ -408,22 +429,6 @@ impl Drop for HeapWalker {
         }
     }
 }
-
-/// One walk, with the C library checked again: the program may have
-/// executed another since the last.
-fn walk_once(pid: u32, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
-    walk_process(pid, RETRIES, clock)
-}
-
-/// How long a walk may keep the program's threads stopped: past it, every part
-/// not walked yet is left out and named, and the threads go on. A heap whose
-/// records are damaged ends a walk much sooner, at the first record that cannot
-/// be (each walk along chunks is bounded), so this bounds the walk of a very
-/// large heap, or a search through memory that looks like chunks. Walks were 8
-/// ms long for 8 850 chunks, and 0.58 s for 4 million. It covers the whole
-/// walk: the steps along chunks take the first [`STEPS_SHARE`] of it,
-/// classifying the chunks found the rest.
-pub const WALK_BUDGET: Duration = Duration::from_secs(1);
 
 /// Chunk steps a walk may take beyond two passes over the memory chunks
 /// can be in, at [`MINSIZE`] bytes a chunk: searches (a static program's
@@ -453,10 +458,24 @@ struct Budget {
     steps_left: u64,
     /// Steps, or units of classifying, until the clock is read again.
     until_clock: u32,
-    /// Where a walk was when the budget ran out, once it has.
-    spent_at: Option<u64>,
+    /// Where a walk was when the budget ran out, once it has, and what ran
+    /// out.
+    spent_at: Option<(u64, Spent)>,
     /// Whether the deadline passed while the chunks were classified.
     late: bool,
+    /// How long the walk may keep the program stopped, for its messages
+    /// (`None` where only the deadline is known).
+    limit: Option<Duration>,
+}
+
+/// What ran out of a walk's budget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Spent {
+    /// Its time: what is left does not fit in it.
+    Time,
+    /// Its steps, which only searches through memory that looks like
+    /// chunks, or damaged records, use up (see [`SEARCH_STEPS`]).
+    Steps,
 }
 
 impl Budget {
@@ -464,7 +483,38 @@ impl Budget {
     fn new(deadline: Instant, steps: u64) -> Budget {
         let now = Instant::now();
         let steps_until = now + deadline.saturating_duration_since(now) * STEPS_SHARE / 100;
-        Budget { steps_until, deadline, steps_left: steps, until_clock: 0, spent_at: None, late: false }
+        Budget { steps_until, deadline, steps_left: steps, until_clock: 0, spent_at: None, late: false, limit: None }
+    }
+
+    /// The time the walk may keep the program stopped, as its messages say
+    /// it: "the 100 ms the walk may stop the program for".
+    fn time(&self) -> String {
+        match self.limit {
+            Some(d) if d < Duration::from_secs(1) => {
+                format!("the {} ms the walk may stop the program for", d.as_millis())
+            }
+            Some(d) => format!("the {} s the walk may stop the program for", d.as_secs_f64()),
+            None => "the time the walk may stop the program for".into(),
+        }
+    }
+
+    /// Why a part is left out once the budget has run out, after its name:
+    /// it does not fit in the walk's time ([`DOES_NOT_FIT`]), or the walk's
+    /// steps had run out.
+    fn left_out(&self) -> String {
+        match self.spent_at {
+            Some((_, Spent::Steps)) => "not walked: the walk's steps had run out".into(),
+            _ => format!("{DOES_NOT_FIT} {}: the time had run out", self.time()),
+        }
+    }
+
+    /// What ran out: "the 100 ms the walk may stop the program for", or its
+    /// steps.
+    fn what_ran_out(&self) -> String {
+        match self.spent_at {
+            Some((_, Spent::Steps)) => "the walk's steps".into(),
+            _ => self.time(),
+        }
     }
 
     /// Counts a unit of the work that classifies the chunks walked (a chunk
@@ -548,16 +598,22 @@ impl<'a> Window<'a> {
                     Instant::now() >= b.steps_until
                 }
             };
-            if b.steps_left == 0 || late {
-                b.spent_at = Some(p);
+            if late {
+                b.spent_at = Some((p, Spent::Time));
+            } else if b.steps_left == 0 {
+                b.spent_at = Some((p, Spent::Steps));
             }
         }
         match b.spent_at {
             None => Ok(()),
-            Some(at) if at == p => Err(format!(
-                "damaged at {p:#x}, or too large to walk while the program waits: the walk's budget ran out there"
+            Some((at, Spent::Time)) if at == p => {
+                Err(format!("{DOES_NOT_FIT} {}: the time ran out at {p:#x}", b.time()))
+            }
+            Some((at, Spent::Steps)) if at == p => Err(format!(
+                "damaged at {p:#x}, or searched too long: the walk's steps ran out there (twice as many as its memory \
+                 holds chunks)"
             )),
-            Some(at) => Err(format!("not walked: the walk's budget ran out before, at {at:#x}")),
+            Some((at, _)) => Err(format!("{}, at {at:#x}", b.left_out())),
         }
     }
 
@@ -1025,8 +1081,8 @@ fn find_arenas(
             Scan::Found(a) => a,
             Scan::Whole => bail!("no glibc arena found in the program's memory"),
             Scan::Late => bail!(
-                "no glibc arena found in the program's memory: the walk's budget ran out while glibc's data was \
-                 searched for it"
+                "no glibc arena found in the program's memory: {} ran out while glibc's data was searched for it",
+                w.budget.time()
             ),
         },
     };
@@ -1271,13 +1327,15 @@ pub fn walk(
     force: bool,
     deadline: Instant,
 ) -> Result<Result<HeapWalk, Busy>> {
-    walk_leaving(mem, maps, threads, glibc, force, deadline, &mut Vec::new())
+    walk_leaving(mem, maps, threads, glibc, force, deadline, None, &mut Vec::new())
 }
 
 /// [`walk`], handing the chunks it read, which it no longer needs, to
 /// `left`: freeing them takes a while for a large heap (tens of
 /// milliseconds for millions of chunks), which the caller can do once the
-/// threads go on.
+/// threads go on. `limit` is how long the walk may keep the program
+/// stopped, which its messages say.
+#[allow(clippy::too_many_arguments)]
 fn walk_leaving(
     mem: &dyn MemoryReader,
     maps: &[Vma],
@@ -1285,10 +1343,11 @@ fn walk_leaving(
     glibc: &Glibc,
     force: bool,
     deadline: Instant,
+    limit: Option<Duration>,
     left: &mut Vec<Raw>,
 ) -> Result<Result<HeapWalk, Busy>> {
     let room = anonymous_areas(maps).iter().fold(0u64, |n, &(s, e)| n.saturating_add((e - s) / MINSIZE));
-    let budget = Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS));
+    let budget = Budget { limit, ..Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS)) };
     walk_within(mem, maps, threads, glibc, force, budget, left)
 }
 
@@ -1589,10 +1648,9 @@ fn walk_arenas(
                             arena.heaps.push((start, v.end));
                         }
                         Some((_, Err(why))) => out.skipped.push(format!("main arena: {why}")),
-                        None if w.spent() => out.skipped.push(
-                            "main arena: not walked: the walk's budget ran out while its first chunk was looked for"
-                                .into(),
-                        ),
+                        None if w.spent() => out
+                            .skipped
+                            .push(format!("main arena: {} while its first chunk was looked for", w.budget.left_out())),
                         None => out.skipped.push("main arena: its first chunk was not found".into()),
                     }
                 }
@@ -1754,10 +1812,11 @@ fn walk_arenas(
             ));
         }
     }
-    if let Some(at) = w.budget.spent_at {
+    if let Some((at, _)) = w.budget.spent_at {
         out.skipped.push(format!(
-            "the walk's budget ran out at {at:#x}: blocks mapped on their own, and parts of a main arena that is not \
-             contiguous, that it had not reached are not walked"
+            "{} ran out at {at:#x}: blocks mapped on their own, and parts of a main arena that is not contiguous, \
+             that it had not reached are not walked",
+            w.budget.what_ran_out()
         ));
     }
     // The chunks read are classified next, within the same budget. None can be
@@ -1906,8 +1965,11 @@ fn walk_arenas(
     for s in &segs[classified..] {
         out.regions.retain(|&r| r != s.region);
         out.arenas[s.arena].heaps.retain(|&h| h != s.heap);
-        out.skipped
-            .push(format!("{}: not walked: the walk's budget ran out before its chunks were classified", s.name));
+        out.skipped.push(format!(
+            "{}: {DOES_NOT_FIT} {}: the time ran out before its chunks were classified",
+            s.name,
+            w.budget.time()
+        ));
     }
     // What glibc's records hold: each arena's bins along their lists, its fast
     // bins, each thread's cache. A chunk is in one list at most: one met a
@@ -1984,9 +2046,10 @@ fn walk_arenas(
         ));
     }
     if w.budget.late {
-        out.skipped.push(
-            "the walk's budget ran out before glibc's bins and caches were all counted: their counts stop there".into(),
-        );
+        out.skipped.push(format!(
+            "{} ran out before glibc's bins and caches were all counted: their counts stop there",
+            w.budget.time()
+        ));
     }
     out.caches.sort_unstable_by_key(|c| (c.tid, c.addr));
     // What malloc_trim(0) would give back.
@@ -2009,8 +2072,10 @@ fn walk_arenas(
         match trim.ranges(arena.main, parts, &free, &mut || w.budget.late()) {
             Some(ranges) => arena.trim = ranges,
             None => {
-                out.skipped
-                    .push("the walk's budget ran out before what malloc_trim would give back was worked out".into());
+                out.skipped.push(format!(
+                    "{} ran out before what malloc_trim would give back was worked out",
+                    w.budget.time()
+                ));
                 break;
             }
         }
@@ -2749,7 +2814,8 @@ mod tests {
     }
 
     /// Once the walk's budget has run out, a walk ends where it is and says so,
-    /// and every walk after it ends at once.
+    /// and every walk after it ends at once. Its time running out, the part
+    /// does not fit in it; its steps running out means damage or a long search.
     #[test]
     fn a_spent_budget_ends_the_walk_and_says_where() {
         let mem = Fake::default();
@@ -2762,13 +2828,17 @@ mod tests {
         // Ten steps: the walk ends at the tenth chunk.
         let mut w = Window::new(&mem, Budget::new(far(), 10));
         let e = walk_chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("damaged at 0x1120, or too large to walk"), "{e}");
+        assert!(e.contains("damaged at 0x1120, or searched too long"), "{e}");
         let e = walk_chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("ran out before, at 0x1120"), "{e}");
+        assert!(e.contains("not walked: the walk's steps had run out, at 0x1120"), "{e}");
         // Past its deadline: the clock is read at the first step.
-        let mut w = Window::new(&mem, Budget::new(Instant::now(), u64::MAX));
+        let budget = Budget { limit: Some(Duration::from_millis(100)), ..Budget::new(Instant::now(), u64::MAX) };
+        let mut w = Window::new(&mem, budget);
         let e = walk_chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-        assert!(e.contains("damaged at 0x1000"), "{e}");
+        let time = "not walked: it does not fit in the 100 ms the walk may stop the program for";
+        assert_eq!(e, format!("{time}: the time ran out at 0x1000"));
+        let e = walk_chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
+        assert_eq!(e, format!("{time}: the time had run out, at 0x1000"));
     }
 
     /// The heaps of a thread arena that link back to one walked already were
@@ -3132,7 +3202,8 @@ mod tests {
             assert!(mapped.iter().all(|c| cut.regions.iter().any(|&(s, e)| (s..e).contains(&c.addr))));
             let heaps: usize = whole.arenas.iter().map(|a| a.heaps.len()).sum();
             assert!(heaps >= 2 && cut.arenas.iter().all(|a| a.heaps.is_empty()));
-            let named = "not walked: the walk's budget ran out before its chunks were classified";
+            let named = "not walked: it does not fit in the time the walk may stop the program for: the time ran out \
+                         before its chunks were classified";
             assert_eq!(cut.skipped.iter().filter(|m| m.ends_with(named)).count(), heaps, "{:?}", cut.skipped);
             assert!(cut.arenas.iter().all(|a| a.bins.is_empty() && a.fast.is_empty()) && cut.caches.is_empty());
             assert!(cut.skipped.iter().any(|m| m.contains("bins and caches were all counted")), "{:?}", cut.skipped);
