@@ -1144,10 +1144,14 @@ impl Server {
             // Its scan thread ends once the scan it makes, if any, is done.
             drop(lock(&viewer.scans).take());
             lock(&server.viewers).retain(|v| !Arc::ptr_eq(v, &viewer));
+            // Out of every stream at once, with its connection: a stream takes
+            // a viewer that went out of its list only as it next sends to it,
+            // and a quiet target's kept every viewer that came and went.
             // Children only this viewer showed and that ended can go.
-            let ended: Vec<u32> = lock(&server.processes).iter().map(|p| p.pid).collect();
-            for pid in ended {
-                server.unfollow(&viewer, pid);
+            let processes = lock(&server.processes).clone();
+            for p in processes {
+                lock(&p.stream).viewers.retain(|v| !Arc::ptr_eq(v, &viewer));
+                server.unfollow(&viewer, p.pid);
             }
         });
         if let Err(e) = started {
@@ -2731,6 +2735,45 @@ mod tests {
             assert!(cut.len() <= MARK_LABEL_MAX && label.starts_with(cut), "{} bytes", cut.len());
             assert!(cut.len() > MARK_LABEL_MAX - 4, "{} bytes", cut.len());
         }
+    }
+
+    /// A viewer that went leaves no connection behind (found by a review):
+    /// serve's end of it stayed in the target's list of viewers until a
+    /// frame was next sent to them, which a quiet target may never do, so
+    /// that viewers that came and went kept a descriptor each. Serve's
+    /// ends of its connections are the sockets with its path in
+    /// /proc/net/unix, but the one it listens on.
+    #[test]
+    fn a_viewer_that_went_leaves_no_connection_behind() {
+        let quiet = Program::sleep();
+        let pid = quiet.pid();
+        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-churn.sock", std::process::id()));
+        let pid_arg = pid.to_string();
+        let path_arg = socket.to_str().unwrap();
+        let args = ["mviewer", "serve", &pid_arg, "--socket", path_arg, "--via", "poll", "--no-smaps", "--no-pages"];
+        let (_, path, poll, _, _, stay) = serve_args(&args);
+        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+        let ends = || {
+            let unix = std::fs::read_to_string("/proc/self/net/unix").unwrap();
+            unix.lines().filter(|l| l.ends_with(&format!(" {path_arg}"))).count().saturating_sub(1)
+        };
+        let mut stays = connect(&socket);
+        greeting(&mut stays);
+        // Once the first look at the target has been sent, nothing more
+        // is: it sleeps.
+        std::thread::sleep(Duration::from_secs(1));
+        for _ in 0..5 {
+            let mut goes = connect(&socket);
+            greeting(&mut goes);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ends() > 1 {
+            assert!(Instant::now() < deadline, "serve keeps {} connections for the one viewer left", ends());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(stays);
+        server.join().unwrap().unwrap();
     }
 
     /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
