@@ -143,7 +143,12 @@ fn terminals_a_row_or_two_tall_do_not_panic() {
 /// Terminals from 0×0 to 4×4 cells draw every tab, in every color mode, live,
 /// paused and replaying, with each of the views that take the place of the map
 /// or of the screen (the full-screen timeline, the hex view, a prompt, a
-/// biography, a selection, a difference), without a panic.
+/// biography, a selection, a difference), without a panic. The views open after
+/// a first draw, which puts the map's cursor where they start from: the live
+/// sessions read memory, and the replay has a capture, for the hex view. A
+/// biography is read from the recording, which only the replay has here (a
+/// review found the keys pressed before any draw, when the hex view, a
+/// selection and a biography cannot open).
 #[test]
 fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
     use mv_tui::palette::ColorMode;
@@ -156,6 +161,12 @@ fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
         ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000] }),
         ebpf(Body::Alloc { addr: heap + 0x10, size: 4000, stack: 1 }),
         ebpf(Body::Alloc { addr: heap + 0x2000, size: 100, stack: 1 }),
+    ]);
+    let mut capture = mv_core::contents::Capture::new(heap, heap + 0x1000, "mark 1".into());
+    capture.push_copied(heap, &[0x5a; 0x1000]);
+    events.extend([
+        Event::new(3, Source::Launcher, Body::Mark { label: "mark 1".into() }),
+        Event::new(3, Source::Launcher, Body::Contents(Arc::new(capture))),
     ]);
     let path = std::env::temp_dir().join(format!("mviewer-tui-test-{}-tiny.mvr", std::process::id()));
     let header = mv_format::Header { version: mv_format::file::VERSION, target_pid: 4242, ..Default::default() };
@@ -187,19 +198,28 @@ fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
                         "replaying" => {
                             sample_app().replaying(mv_format::Player::new(mv_format::Reader::open(&path).unwrap()))
                         }
-                        _ => sample_app(),
+                        _ => sample_app().with_memory(Box::new(Counting)),
                     };
                     if state != "replaying" {
                         app.ingest(Message::Events(events[sample_events().len()..].to_vec()));
                     }
+                    app.tab = Tab::Map;
+                    quiet_render(&mut app, 80, 24);
                     if state == "paused" {
                         app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
                     }
-                    app.tab = tab;
                     app.color_mode = mode;
                     for &k in keys {
                         app.handle_key(KeyEvent::from(KeyCode::Char(k)));
                     }
+                    let opened = match keys {
+                        ['x'] => app.hex.is_some(),
+                        ['v', 'l'] => app.selection.is_some(),
+                        ['B'] => app.biography.is_some() == (state == "replaying"),
+                        _ => true,
+                    };
+                    assert!(opened, "{state}, keys {keys:?}: {:?}", app.status());
+                    app.tab = tab;
                     for w in 0..=4 {
                         for h in 0..=4 {
                             let screen =
