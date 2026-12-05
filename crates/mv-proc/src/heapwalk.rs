@@ -2583,8 +2583,9 @@ fn walk_arenas(
             && !(struct_sized(r.size(), &l) && owner.contains_key(&(r.addr + CHUNK_HDR)))
     };
     let mut unknown = ChunkSet::new(raws.len());
-    // How many of the heaps classified hold.
-    let mut unknown_kept = 0;
+    // How many of the heaps classified hold, for a cache not read, and for
+    // a word that could not be read again.
+    let (mut unknown_kept, mut unread_kept) = (0, 0);
     // Heap by heap, in the order read, so that the heaps classified in time
     // are the first chunks read, kept, and the others left out.
     let mut keyed = ChunkSet::new(raws.len());
@@ -2595,7 +2596,7 @@ fn walk_arenas(
     let mut near = 0u64;
     if !w.budget.late {
         'segs: for s in &segs {
-            let mut here = 0;
+            let (mut here, mut unread_here) = (0, 0);
             for i in s.chunks.clone() {
                 if w.budget.late() {
                     break 'segs;
@@ -2605,22 +2606,31 @@ fn walk_arenas(
                     continue;
                 }
                 let print = r.fingerprint();
-                let word = if prints[(print / 64) as usize] >> (print % 64) & 1 == 0 {
-                    None
-                } else {
+                // `None` where the fingerprint is no key's; `Some(None)`
+                // where the word could not be read again.
+                let word = (prints[(print / 64) as usize] >> (print % 64) & 1 != 0).then(|| {
                     let at = r.addr + CHUNK_HDR + 8;
                     let close = at.wrapping_sub(near) < WINDOW;
                     near = at;
                     if close { w.u64(at) } else { w.word(at) }
-                };
-                if word.is_some_and(is_key) {
-                    keyed.insert(i);
-                } else if unsure && could_be_cached(i, r) {
-                    unknown.insert(i);
-                    here += 1;
+                });
+                match word {
+                    Some(Some(k)) if is_key(k) => {
+                        keyed.insert(i);
+                    }
+                    Some(None) if could_be_cached(i, r) => {
+                        unknown.insert(i);
+                        unread_here += 1;
+                    }
+                    _ if unsure && could_be_cached(i, r) => {
+                        unknown.insert(i);
+                        here += 1;
+                    }
+                    _ => {}
                 }
             }
             unknown_kept += here;
+            unread_kept += unread_here;
             classified += 1;
         }
     }
@@ -2637,6 +2647,15 @@ fn walk_arenas(
                  but not whose they are"
             ),
         });
+    }
+    match unread_kept {
+        0 => {}
+        1 => out
+            .skipped
+            .push("a chunk is left unknown: the word that says whether it is cached could not be read again".into()),
+        n => out.skipped.push(format!(
+            "{n} chunks are left unknown: the word that says whether each is cached could not be read again"
+        )),
     }
     for s in &segs[classified..] {
         out.regions.retain(|&r| r != s.region);
@@ -4113,6 +4132,54 @@ mod tests {
         );
         assert!(walk.caches.is_empty(), "{:?}", walk.caches);
         assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+    }
+
+    /// Memory that fails every read of the word at `at` once a read of
+    /// the thread-local storage of the thread whose thread pointer is `tp`
+    /// has come: the walk along the headers, before it, reads the word;
+    /// classifying the chunks, after it, reads it again.
+    struct Failing {
+        mem: Fake,
+        at: u64,
+        tp: u64,
+        armed: std::cell::Cell<bool>,
+    }
+
+    impl MemoryReader for Failing {
+        fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+            let span = addr..addr.saturating_add(buf.len() as u64);
+            if span.start < self.tp + TLS_WINDOW && self.tp - TLS_WINDOW < span.end {
+                self.armed.set(true);
+            }
+            if self.armed.get() && span.contains(&self.at) {
+                return Err("gone".into());
+            }
+            self.mem.read(addr, buf)
+        }
+    }
+
+    /// A cached chunk whose second word, which says it is cached, cannot be
+    /// read again is left unknown, its memory with it, which the walk says.
+    /// Before, it was taken for a block in use.
+    #[test]
+    fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
+        let img = heap_image(&L, 2, false);
+        let (b, e) = img.parts[0];
+        let cached = img
+            .chunks
+            .iter()
+            .find(|c| (b..e).contains(&c.0) && matches!(c.1, ChunkState::Tcache { .. }))
+            .expect("a cached chunk in the main arena")
+            .0;
+        let tp = img.threads[0].tp;
+        let mem = Failing { mem: img.mem, at: cached + CHUNK_HDR + 8, tp, armed: std::cell::Cell::new(false) };
+        let glibc = Glibc::with_layout("libc.so.6", L);
+        let walk = walk(&mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        assert!(walk.chunks.iter().all(|c| c.addr != cached), "{cached:#x} kept");
+        assert!(!walk.regions.iter().any(|&(s, e)| (s..e).contains(&cached)), "its memory taken as known");
+        assert!(walk.chunks.iter().any(|c| matches!(c.state, ChunkState::Tcache { .. })), "no chunk cached");
+        let said = "a chunk is left unknown: the word that says whether it is cached could not be read again";
+        assert!(walk.skipped.iter().any(|m| m == said), "{:?}", walk.skipped);
     }
 
     /// A list of free chunks that loops is counted once through, and the walk
