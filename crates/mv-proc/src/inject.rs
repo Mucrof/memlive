@@ -86,6 +86,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::mapped;
 use crate::stop::wait_lock;
 
 /// An argument of a remote call: a number, or bytes copied below the
@@ -333,7 +334,8 @@ impl Thread {
 
     /// Whether the thread's stack has [`STACK_ROOM`] mapped below its stack
     /// pointer, past the signal frame's room, so the injected calls have
-    /// room to run. A thread without it is passed over for another.
+    /// room to run. A thread without it is passed over for another. The maps
+    /// are read as bytes: a path in them need not be UTF-8.
     pub fn has_stack_room(&self) -> bool {
         let sp = regs::sp(&self.saved);
         self.stack().is_some_and(|(lo, _)| sp - lo >= STACK_ROOM + FRAME_ROOM)
@@ -342,12 +344,8 @@ impl Thread {
     /// The mapping that holds the thread's stack pointer: (start, end).
     fn stack(&self) -> Option<(u64, u64)> {
         let sp = regs::sp(&self.saved);
-        let maps = std::fs::read_to_string(format!("/proc/{}/task/{}/maps", self.pid, self.tid)).ok()?;
-        maps.lines().find_map(|line| {
-            let (lo, hi) = line.split_once(' ')?.0.split_once('-')?;
-            let (lo, hi) = (u64::from_str_radix(lo, 16).ok()?, u64::from_str_radix(hi, 16).ok()?);
-            (lo..hi).contains(&sp).then_some((lo, hi))
-        })
+        let maps = std::fs::read(format!("/proc/{}/task/{}/maps", self.pid, self.tid)).ok()?;
+        mapped::parse(&maps).iter().find(|m| (m.start..m.end).contains(&sp)).map(|m| (m.start, m.end))
     }
 
     /// Makes the parking stub (see the module documentation), ready for
@@ -469,25 +467,12 @@ impl Thread {
 
     /// The start addresses of the program's readable, writable and
     /// executable anonymous mappings: the parking page is one, told from
-    /// those there before it by the difference.
+    /// those there before it by the difference. The maps are read as bytes,
+    /// as in [`Thread::has_stack_room`].
     fn rwx_pages(&self) -> BTreeSet<u64> {
-        let mut set = BTreeSet::new();
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else {
-            return set;
-        };
-        for line in maps.lines() {
-            let mut f = line.split_whitespace();
-            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-            // Anonymous: no pathname in the sixth field.
-            if perms == "rwxp"
-                && f.nth(3).is_none()
-                && let Some(lo) = range.split('-').next()
-                && let Ok(lo) = u64::from_str_radix(lo, 16)
-            {
-                set.insert(lo);
-            }
-        }
-        set
+        let maps = mapped::read(self.pid).unwrap_or_default();
+        // Anonymous: no pathname after the inode.
+        maps.iter().filter(|m| &m.perms == b"rwxp" && m.path.is_empty()).map(|m| m.start).collect()
     }
 
     /// Waits for one new readable, writable and executable page to appear
@@ -1522,20 +1507,17 @@ const SIGNAL_RETURN: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
 
 /// Where process `pid` has the code of `rt_sigreturn` ([`SIGNAL_RETURN`]),
 /// found by its bytes in the vDSO's code, then the C library's (some
-/// megabytes read, before any thread is stopped).
+/// megabytes read, before any thread is stopped). The maps are read as
+/// bytes, as in [`Thread::has_stack_room`].
 pub fn signal_return(pid: u32) -> Option<u64> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    for want in ["[vdso]", "libc.so"] {
-        for line in maps.lines() {
-            let mut f = line.split_whitespace();
-            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-            let name = f.nth(3).unwrap_or("");
-            let file = name.rsplit('/').next().unwrap_or("");
-            if !perms.contains('x') || !(name == want || file.starts_with(want)) {
+    let maps = mapped::read(pid).ok()?;
+    for want in [&b"[vdso]"[..], b"libc.so"] {
+        for m in &maps {
+            let file = m.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+            if !m.perms.contains(&b'x') || !(m.path == want || file.starts_with(want)) {
                 continue;
             }
-            let Some((lo, hi)) = range.split_once('-') else { continue };
-            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
+            let (lo, hi) = (m.start, m.end);
             let mut code = vec![0u8; (hi - lo).min(16 << 20) as usize];
             let local = libc::iovec { iov_base: code.as_mut_ptr().cast(), iov_len: code.len() };
             let remote = libc::iovec { iov_base: lo as *mut libc::c_void, iov_len: code.len() };

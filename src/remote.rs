@@ -432,7 +432,7 @@ struct Stream {
 struct Handles {
     focus: Arc<Focus>,
     marks: mpsc::SyncSender<Message>,
-    walker: Option<mpsc::SyncSender<()>>,
+    walker: Option<mpsc::SyncSender<mv_core::walk::WalkBound>>,
     capturer: Option<mpsc::SyncSender<CaptureRequest>>,
     pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
 }
@@ -625,11 +625,13 @@ impl Process {
             }
             Request::Sharing(on) => h.focus.set_sharing(on),
             // The walk, or why it failed, comes in the stream; one asked for
-            // while another waits to start is made by that one.
+            // while another waits to start is made by that one. A viewer
+            // asks for walks within the budget of W only: the wire has no
+            // other kind.
             Request::Walk => {
-                let why = match h.walker.as_ref().map(|w| w.try_send(())) {
-                    Some(Ok(()) | Err(mpsc::TrySendError::Full(()))) => None,
-                    Some(Err(mpsc::TrySendError::Disconnected(()))) => Some("the heap walker has stopped"),
+                let why = match h.walker.as_ref().map(|w| w.try_send(mv_core::walk::WalkBound::Budget)) {
+                    Some(Ok(()) | Err(mpsc::TrySendError::Full(_))) => None,
+                    Some(Err(mpsc::TrySendError::Disconnected(_))) => Some("the heap walker has stopped"),
                     None => Some("this collector cannot stop the program"),
                 };
                 if let Some(why) = why {
@@ -1888,14 +1890,16 @@ impl ViewContext {
         }
         self.recordings.push((pid, recorder, record));
         if p.walker {
-            let (walk_tx, walk_rx) = mpsc::sync_channel::<()>(1);
+            // W only: serve walks within its budget, and the wire has no
+            // way to ask for a walk of the whole heap.
+            let (walk_tx, walk_rx) = mpsc::sync_channel::<mv_core::walk::WalkBound>(1);
             let client = self.client.clone();
             std::thread::spawn(move || {
-                for () in walk_rx {
+                for _ in walk_rx {
                     client.ask(pid, Request::Walk);
                 }
             });
-            app = app.with_heap_walker(walk_tx);
+            app = app.with_heap_walker(walk_tx, false);
         }
         if p.pointers {
             app = app.with_pointer_scanner(Arc::new(RemotePointers(self.client.clone(), pid)));

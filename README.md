@@ -33,7 +33,10 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
   glibc's heap (glibc 2.30 to 2.43, linked dynamically or statically, a
-  program in a container included). Sites, threads and arenas get tabs and
+  program in a container included). Attaching, the walk stops the program
+  for 100 ms at most: a heap too large to walk in that time is left out,
+  and the status says which; `A` then walks the whole heap, the program
+  stopped for as long as that takes. Sites, threads and arenas get tabs and
   statistics (bloat, fragmentation, and how much of the bloat
   `malloc_trim(0)` would give back), and diffs between two moments. The
   Malloc tab shows what glibc's own records said at the latest walk (`W`):
@@ -107,7 +110,7 @@ what it does with each:
 
 | Input | What mviewer does with it |
 |---|---|
-| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has one second from the moment it stops the program's threads: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. |
+| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has 100 ms when attaching and one second when asked for with `W`, from the moment it starts to stop the program's threads to the moment it has let the last go, every try included: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. `A` walks the whole heap however long that takes; a damaged heap still ends it at the first record that cannot be. |
 | Text from the program and its `/proc` files: its name, command line and threads' names, the paths it maps, its functions, its marks | Printed with what a terminal would act on (escape sequences, bidirectional-text controls) escaped, and taken out of every frame of the interface; a CSV field that would start a formula is written as text. |
 | The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo. Each is opened as the very file mapped, through `/proc/PID/map_files` as root or inside the program's root otherwise, and read only if it is a regular file of at most 1 GiB with the mapping's inode: a file replaced since it was mapped, or a link put at its path (to a device, a FIFO or another file), is never read in its place. |
 | The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root, as the program's data: every size comes from mviewer's own settings, a record that does not add up is counted lost, the memory files are sealed against resizing, the descriptors copied on attach are checked, and a process the records name as the program's child is followed only once the kernel confirms it is. |

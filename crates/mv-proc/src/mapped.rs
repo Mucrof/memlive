@@ -9,10 +9,11 @@
 //! through `/proc/PID/map_files` when it may (root), which is the mapped
 //! file itself; otherwise by path inside the program's root, links
 //! resolved there too (`openat2` with `RESOLVE_IN_ROOT`); and, for a
-//! program that has ended, by path in mviewer's own namespace. Only a
-//! regular file of a bounded size whose device and inode are the
-//! mapping's is taken, and it is read through the descriptor opened here,
-//! never through its path again.
+//! program in mviewer's mount namespace (a chrooted one, whose maps give
+//! paths from mviewer's root) or one that has ended, by path in mviewer's
+//! own namespace. Only a regular file of a bounded size whose device and
+//! inode are the mapping's is taken, and it is read through the descriptor
+//! opened here, never through its path again.
 //!
 //! The maps are read as bytes: a path need not be UTF-8, and is kept as
 //! bytes to open, with a lossy text for names.
@@ -307,8 +308,11 @@ fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64
 /// Opens the file mapping `m` of process `pid` maps, as the very file
 /// mapped, if it is a regular file of at most `max_bytes`: through
 /// `/proc/PID/map_files` (root), then by its path inside the program's
-/// root, then (a program that has ended) by its path here; each of the
-/// last two only if the file there has the mapping's device and inode.
+/// root, then by its path here, for a program in mviewer's mount namespace
+/// (a chrooted one, whose maps give paths from mviewer's root) or one that
+/// has ended, never for one in another mount namespace (see
+/// [`shares_mounts`]); each of the last two only if the file there has the
+/// mapping's device and inode.
 pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     if !m.is_file() {
         return Err(refused("not a file"));
@@ -352,13 +356,33 @@ pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     if let Some(f) = attempt(found, dev, inode) {
         return Ok(f);
     }
-    // The program's root is gone with it (an exiting process loses its
-    // mappings before its root): the path here, which outside a container
-    // is the same file.
-    if let Some(f) = attempt(open_path(None, &m.path, 0), dev, inode) {
+    // The path here: the kernel writes the paths of a program's maps from
+    // the root of the process reading them, so a chrooted program's are
+    // from mviewer's root; and a program that has ended has no root left
+    // to look in.
+    if shares_mounts(pid)
+        && let Some(f) = attempt(open_path(None, &m.path, 0), dev, inode)
+    {
         return Ok(f);
     }
     Err(refusal.or(failure).unwrap_or_else(|| refused("not found")))
+}
+
+/// Whether a path in process `pid`'s maps names a file of mviewer's own
+/// namespace: its mount namespace is mviewer's, or it has ended (a process that
+/// has exited has no namespace left, and one reaped no entry in /proc). In
+/// another mount namespace, a container's, the path here can name another file
+/// than the program's, which on btrfs and overlayfs only the inode would tell
+/// apart, as they give a file another device than its mount's. A namespace that
+/// cannot be read for another reason is taken for another.
+fn shares_mounts(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ns = |path: &str| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    match (ns(&format!("/proc/{pid}/ns/mnt")), ns("/proc/self/ns/mnt")) {
+        (Ok(theirs), Ok(ours)) => theirs == ours,
+        (Err(e), Ok(_)) => e.kind() == io::ErrorKind::NotFound,
+        (_, Err(_)) => false,
+    }
 }
 
 /// As [`open`], for a process that has ended, whose pid may name another
@@ -443,6 +467,59 @@ mod tests {
             assert!(!is_libc(name.as_bytes()), "{name}");
         }
         assert!(is_musl(b"ld-musl-x86_64.so.1") && !is_musl(b"libc.so.6"));
+    }
+
+    /// The path here is not taken for a program in another mount namespace,
+    /// where it can name another file than the program's (found by a review):
+    /// as root, a process in a namespace of its own, where an empty file
+    /// system covers a directory of ours, has a file of that directory
+    /// refused, though the file here has the mapping's device and inode,
+    /// while a process in ours has it opened, and so does one that has ended.
+    /// The mapping is one map_files does not list, so that only the paths
+    /// open it.
+    #[test]
+    fn the_path_here_is_not_taken_in_another_mount_namespace() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::fs::MetadataExt;
+        use std::process::{Command, Stdio};
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root for a mount namespace");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("mv-mapped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.so");
+        std::fs::write(&file, b"not a library").unwrap();
+        let st = std::fs::metadata(&file).unwrap();
+        let m = Mapping {
+            start: 0x1000,
+            end: 0x2000,
+            perms: *b"r--p",
+            offset: 0,
+            dev: (libc::major(st.dev()), libc::minor(st.dev())),
+            inode: st.ino(),
+            path: file.as_os_str().as_bytes().to_vec(),
+            deleted: false,
+        };
+        let mut apart = Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "sh", "-c"])
+            .arg(format!("mount -t tmpfs none '{}' && echo ready && exec sleep 30", dir.display()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting unshare");
+        let mut line = String::new();
+        BufReader::new(apart.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        let refused = open(apart.id(), &m, 1 << 20).err();
+        let mut here = Command::new("sleep").arg("30").spawn().expect("starting sleep");
+        let opened = open(here.id(), &m, 1 << 20).map(|f| f.inode);
+        let _ = (apart.kill(), here.kill(), apart.wait(), here.wait());
+        let ended = open(here.id(), &m, 1 << 20).map(|f| f.inode);
+        let _ = (std::fs::remove_file(&file), std::fs::remove_dir(&dir));
+        assert!(refused.is_some(), "a file opened by its path here for a program in another mount namespace");
+        assert_eq!(opened.ok(), Some(st.ino()), "a program in mviewer's mount namespace");
+        assert_eq!(ended.ok(), Some(st.ino()), "a program that has ended");
     }
 
     /// This process's own C library opens as the file it maps; its path

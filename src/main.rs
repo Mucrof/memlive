@@ -561,10 +561,14 @@ struct PollArgs {
     #[arg(long, short = 'f')]
     follow_forks: bool,
     /// Do not walk the heap when attaching. A walk reads glibc's records of
-    /// the heap while the program's threads are stopped for a few
-    /// milliseconds, and finds the blocks allocated before tracing started,
-    /// which are unknown otherwise until they are freed. W walks the heap
-    /// on request in any case.
+    /// the heap while the program's threads are stopped, and finds the
+    /// blocks allocated before tracing started, which are unknown otherwise
+    /// until they are freed. The walk when attaching stops the program for
+    /// 100 ms at most, stopping it included: a heap too large to walk in
+    /// that time (half a million chunks, about) is left out, which the
+    /// interface says. W walks the heap on request in any case, within
+    /// 1 s, and A walks it whole, the program stopped as long as that
+    /// takes.
     #[arg(long)]
     no_heap_walk: bool,
     /// Append each message of the session to this file as it comes, with
@@ -1914,8 +1918,8 @@ impl Collectors {
         // ptrace, which needs root or a program mviewer started (or one of
         // its descendants). When attaching while allocations are traced,
         // the walker walks once right away, so that the blocks from before
-        // tracing are known.
-        // SAFETY: geteuid has no preconditions.
+        // tracing are known: what fits in 100 ms. SAFETY: geteuid has no
+        // preconditions.
         let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant;
         let walker = can_stop.then(|| {
             let traced =
@@ -2020,7 +2024,7 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     let (rx, recorder, limit) =
         start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {
-        app = app.with_heap_walker(w.requester());
+        app = app.with_heap_walker(w.requester(), true);
     }
     if let Some(k) = &c.capturer {
         app = app.with_capturer(k.requester());
@@ -2242,7 +2246,7 @@ impl Follower {
             self.buffers.push((limit, r.stats()));
         }
         if let Some(w) = &c.walker {
-            app = app.with_heap_walker(w.requester());
+            app = app.with_heap_walker(w.requester(), true);
         }
         if let Some(k) = &c.capturer {
             app = app.with_capturer(k.requester());

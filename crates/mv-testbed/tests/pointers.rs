@@ -45,7 +45,9 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
     let (head, global) = (hex(&lines[2][1]), hex(&lines[2][3]));
 
     // The live blocks, from a walk of the heap.
-    let (_, walk) = mv_proc::heapwalk::walk_process(pid, 50, mv_proc::clock::monotonic_ns).expect("walking the heap");
+    let (_, walk) =
+        mv_proc::heapwalk::walk_process(pid, mv_core::walk::WalkBound::Budget, mv_proc::clock::monotonic_ns)
+            .expect("walking the heap");
     let blocks: Vec<(u64, u64)> = walk
         .chunks
         .iter()

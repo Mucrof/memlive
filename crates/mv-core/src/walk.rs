@@ -10,7 +10,56 @@
 //! are cut). The walker lives in `mv-proc`; the model applies its result
 //! (`Heap::apply_walk`).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+/// How long a walk of the heap may keep the program's threads stopped, the time
+/// it takes to stop them included. A heap that does not fit is left out and
+/// named in the walk's `skipped`, its message holding [`DOES_NOT_FIT`]; its
+/// blocks from before tracing stay unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkBound {
+    /// The walk when attaching: [`ATTACH_BUDGET`].
+    Attach,
+    /// A walk asked for with `W`: [`WALK_BUDGET`].
+    Budget,
+    /// A walk asked for with `A`: every heap whole, the program stopped for
+    /// as long as that takes.
+    Whole,
+}
+
+impl WalkBound {
+    /// How long the walk may keep the program stopped; `None` for as long
+    /// as it takes.
+    pub fn budget(self) -> Option<Duration> {
+        match self {
+            WalkBound::Attach => Some(ATTACH_BUDGET),
+            WalkBound::Budget => Some(WALK_BUDGET),
+            WalkBound::Whole => None,
+        }
+    }
+}
+
+/// How long the walk when attaching may keep the program stopped
+/// (chosen by the user): a service stopped longer may fail its health checks.
+/// It walks heaps of about half a million chunks in all: the steps along chunks
+/// end at half of it, and the heaps they finished are classified in the rest.
+pub const ATTACH_BUDGET: Duration = Duration::from_millis(100);
+
+/// How long a walk asked for with `W` may keep the program stopped: past it,
+/// every part not walked yet is left out and named, and the threads go on. A
+/// heap whose records are damaged ends a walk much sooner, at the first record
+/// that cannot be (each walk along chunks is bounded), so this bounds the walk
+/// of a very large heap, or a search through memory that looks like chunks.
+/// Walks were 8 ms long for 8 850 chunks, and 0.58 s for 4 million.
+pub const WALK_BUDGET: Duration = Duration::from_secs(1);
+
+/// What the message of a part left out because the walk's time ran out
+/// says, after the part's name: "main arena: not walked: it does not fit
+/// in the 100 ms the walk may stop the program for: …". The interface
+/// then offers a walk of the whole heap.
+pub const DOES_NOT_FIT: &str = "not walked: it does not fit in";
 
 /// Size of a chunk's header: the previous chunk's size (used only while
 /// that chunk is free) and this chunk's size with three flag bits. The
@@ -384,6 +433,11 @@ pub struct WalkSummary {
     pub stopped_ns: u64,
     pub retries: u32,
     pub skipped: u32,
+    /// Blocks the walk found in use, in memory tracing did not know whole,
+    /// that it could not check against the frees newer than it applied
+    /// before it: the heap no longer remembered them all. They are not added,
+    /// and their memory is left unknown.
+    pub unguarded: u64,
 }
 
 #[cfg(test)]
