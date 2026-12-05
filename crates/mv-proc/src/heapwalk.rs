@@ -40,6 +40,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -425,6 +426,9 @@ fn measure_trim(pid: u32, walk: &mut HeapWalk, deadline: Instant) {
 /// were stopped; a failure, with its reason, as a warning.
 pub struct HeapWalker {
     requests: Option<SyncSender<WalkBound>>,
+    /// Set when the walker is dropped: a walk still asked for then is not
+    /// made.
+    quitting: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -439,6 +443,8 @@ impl HeapWalker {
         if at_start {
             let _ = tx.try_send(WalkBound::Attach);
         }
+        let quitting = Arc::new(AtomicBool::new(false));
+        let quit = quitting.clone();
         let thread = std::thread::Builder::new()
             .name("mv-heapwalk".into())
             .spawn(move || {
@@ -446,6 +452,12 @@ impl HeapWalker {
                 // heap is still traced, so no layer stops.
                 mv_core::fault::guard_sending(mv_core::Collector::Walker, mv_core::Layers::NONE, clock, &out, || {
                     while let Ok(bound) = rx.recv() {
+                        // Asked for before the session ended: no one is
+                        // left to see it, and the session would wait for it
+                        // (a walk of the whole heap takes seconds).
+                        if quit.load(Ordering::Acquire) {
+                            return;
+                        }
                         let message = match walk_process(pid, bound, clock) {
                             Ok((ts, walk)) => {
                                 Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
@@ -463,7 +475,7 @@ impl HeapWalker {
                 });
             })
             .expect("spawning the heap walker thread");
-        HeapWalker { requests: Some(tx), thread: Some(thread) }
+        HeapWalker { requests: Some(tx), quitting, thread: Some(thread) }
     }
 
     /// Sending a bound on this asks for a walk within it.
@@ -473,9 +485,10 @@ impl HeapWalker {
 }
 
 impl Drop for HeapWalker {
-    /// Waits for a walk under way; the thread ends once every requester is
-    /// gone.
+    /// Waits for a walk under way; a walk still asked for is dropped, and
+    /// the thread ends once every requester is gone.
     fn drop(&mut self) {
+        self.quitting.store(true, Ordering::Release);
         self.requests.take();
         if let Some(t) = self.thread.take() {
             mv_core::fault::join(t);
@@ -3072,6 +3085,35 @@ mod tests {
     use super::*;
 
     const L: Layout = GLIBC_2_43;
+
+    /// A walk asked for while the session ends is dropped, not made: the
+    /// session waits for a walk under way only, not for one of the whole
+    /// heap asked for just before, which takes seconds. Here the walks fail
+    /// at once (no such process), and the walker waits to hand each result
+    /// over: one under way when the walker is dropped, one more asked for.
+    #[test]
+    fn a_walk_still_asked_for_when_the_walker_is_dropped_is_not_made() {
+        let (out, results) = sync_channel(0);
+        let walker = HeapWalker::spawn(u32::MAX, true, out, || 0);
+        results.recv().expect("the walk at the start");
+        let requests = walker.requester();
+        requests.send(WalkBound::Budget).expect("asking for a walk");
+        // Waits until the walker has taken the first: one request waits at
+        // most.
+        requests.send(WalkBound::Whole).expect("asking for another");
+        drop(requests);
+        let quitting = walker.quitting.clone();
+        let dropping = std::thread::spawn(move || drop(walker));
+        while !quitting.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        results.recv().expect("the walk under way");
+        assert!(
+            results.recv_timeout(Duration::from_secs(10)).is_err(),
+            "the walk asked for before the walker was dropped was made"
+        );
+        dropping.join().expect("dropping the walker");
+    }
     use std::cell::RefCell;
 
     use crate::stop::REGISTER_NAMES;
