@@ -1703,7 +1703,10 @@ impl Collectors {
         // The program is pinned before anything collects from it: should it
         // end, another process may get its pid, which nothing is then to
         // take for it. The poller has a launched program's exit status instead.
-        let pin = mv_proc::target::Pin::new(pid).ok().map(Arc::new);
+        let (pin, unpinned) = match mv_proc::target::Pin::new(pid) {
+            Ok(pin) => (Some(Arc::new(pin)), None),
+            Err(e) => (None, Some(e)),
+        };
         if launch.is_none() {
             cfg.pin = pin.clone();
         }
@@ -1727,6 +1730,15 @@ impl Collectors {
                 (tx, collected, sequencer)
             }
         };
+        // Without a pidfd (Linux before 5.3), nothing knows the program from
+        // a process given its pid once it has ended.
+        if let Some(e) = unpinned {
+            let text = format!(
+                "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
+                 until collection stops"
+            );
+            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+        }
         // eBPF first, so that nothing the target does from the first /proc
         // snapshot on is missed. A child followed from its fork is traced
         // by its parent's tracer and agent already.
