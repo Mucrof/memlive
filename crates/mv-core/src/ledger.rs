@@ -672,6 +672,35 @@ impl Ledger {
         self.layers().filter(|(_, st)| st.is_marked())
     }
 
+    /// What `layer` lost since it was degraded, in the units of the kinds
+    /// of loss that degraded it: "1204 records", or "7 records and 3
+    /// blocks", which are not added up. Only the units ("records and blocks")
+    /// when a kind of several lost some before the layer last healed, since the
+    /// ledger counts each kind from its first.
+    pub fn lost_since(&self, layer: Layer) -> String {
+        let Some(st) = self.layer(layer) else { return String::new() };
+        let since = st.degraded_since.unwrap_or(0);
+        let kinds: Vec<&(Loss, Tally)> =
+            self.losses.iter().filter(|(loss, t)| loss.layer() == Some(layer) && t.last_ns >= since).collect();
+        let mut units: Vec<(&str, u64)> = Vec::new();
+        for (loss, t) in &kinds {
+            match units.iter_mut().find(|(unit, _)| *unit == loss.unit()) {
+                Some((_, n)) => *n = n.saturating_add(t.count),
+                None => units.push((loss.unit(), t.count)),
+            }
+        }
+        let parts: Vec<String> = match &units[..] {
+            [] => return st.lost.to_string(),
+            [(unit, _)] => return format!("{} {unit}", st.lost),
+            _ if kinds.iter().all(|(_, t)| t.first_ns >= since) => {
+                units.iter().map(|(unit, n)| format!("{n} {unit}")).collect()
+            }
+            _ => units.iter().map(|(unit, _)| unit.to_string()).collect(),
+        };
+        let (last, rest) = parts.split_last().expect("two units or more");
+        format!("{} and {last}", rest.join(", "))
+    }
+
     /// Distinct messages, oldest first.
     pub fn notes(&self) -> &[Note] {
         &self.notes
@@ -786,6 +815,28 @@ mod tests {
         l.synced(250, 101);
         assert!(l.layer(Layer::Threads).unwrap().is_marked());
         assert!(!l.layer(Layer::Mappings).unwrap().is_marked());
+    }
+
+    /// What a layer lost is said in the units of the kinds that degraded it,
+    /// never added up across units.
+    #[test]
+    fn what_a_layer_lost_is_said_in_each_unit() {
+        let mut l = Ledger::default();
+        l.lost(10, Loss::AgentRing, 7);
+        l.lost(20, Loss::AgentDamaged, 2);
+        assert_eq!(l.lost_since(Layer::Heap), "9 records");
+        l.lost(30, Loss::EbpfLive, 3);
+        l.lost(31, Loss::AgentSealed, 1);
+        assert_eq!(l.lost_since(Layer::Heap), "9 records, 3 blocks and 1 slots");
+        // Healed, then degraded again by one kind: its count since.
+        l.walked(40);
+        l.lost(50, Loss::AgentRing, 4);
+        assert_eq!(l.lost_since(Layer::Heap), "4 records");
+        // And by a second unit: what each kind lost before it healed is in
+        // its count, so only the units are said.
+        l.lost(60, Loss::EbpfLive, 5);
+        assert_eq!(l.lost_since(Layer::Heap), "records and blocks");
+        assert_eq!(l.lost_since(Layer::Threads), "");
     }
 
     #[test]

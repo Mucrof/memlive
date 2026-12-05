@@ -88,7 +88,7 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
         for (layer, st) in l.marked() {
             let state = match st.stopped {
                 Some((_, by)) => format!("stopped: {} failed", by.describe()),
-                None => format!("degraded, {} lost since {}", st.lost, at(st.degraded_since.unwrap_or(0))),
+                None => format!("degraded, {} lost since {}", l.lost_since(layer), at(st.degraded_since.unwrap_or(0))),
             };
             out.push_str(&format!("  at the end, {}: {state}\n", layer.name()));
         }
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(lines[2], "  +0.5s setting up: the agent reports every call: --min-alloc \\u{1b}[31m");
         assert!(lines[3].starts_with("  +3.0s the agent: allocator calls dropped by the agent"), "{report}");
         assert!(lines[4].starts_with("  lost: 15 records: allocator calls dropped by the agent"), "{report}");
-        assert_eq!(lines[5], "  at the end, heap: degraded, 15 lost since +3.0s");
+        assert_eq!(lines[5], "  at the end, heap: degraded, 15 records lost since +3.0s");
         assert_eq!(lines.len(), 6, "{report}");
         assert!(exit_report(&ends[1..]).is_empty());
     }

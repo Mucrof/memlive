@@ -546,6 +546,27 @@ fn a_failed_collector_is_named_in_the_header() {
     assert!(screen.contains("the page scanner stopped: panicked at crates/x.rs:1:1: MVIEWER_PANIC=pages"), "{screen}");
 }
 
+/// A layer that losses counted in different units degraded says what it
+/// lost in each, in the header, Help and Stats: records and blocks are not
+/// added up (a review found "heap: 10 lost").
+#[test]
+fn a_degraded_layer_says_what_it_lost_in_each_unit() {
+    use mv_core::Loss;
+    let mut app = sample_app();
+    app.ingest(Message::Events(vec![
+        Event::new(2_000_000_000, Source::Agent, Body::Lost { loss: Loss::AgentRing, count: 7 }),
+        Event::new(2_000_000_000, Source::Ebpf, Body::Lost { loss: Loss::EbpfLive, count: 3 }),
+    ]));
+    let screen = render(&mut app, 200, 40);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" DEGRADED heap: 7 records and 3 blocks lost "), "{header}");
+    for tab in [Tab::Help, Tab::Stats] {
+        app.tab = tab;
+        let screen = render(&mut app, 200, 40);
+        assert!(screen.contains(", 7 records and 3 blocks lost"), "{screen}");
+    }
+}
+
 /// What a heap walk left out, which the model draws from the walk rather
 /// than from a warning that comes as an event, is logged as it comes, as
 /// the warnings are (`--log` missed it).
