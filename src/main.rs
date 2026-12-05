@@ -33,6 +33,17 @@ mod remote;
 #[cfg(feature = "collect")]
 mod signals;
 
+/// Prints a line on standard error, as `eprintln!` does, but a write that
+/// fails is no panic. `record` prints to a terminal that can hang up
+/// without a word to it, when the shell that leads its session ignores
+/// SIGHUP, and it goes on recording then; `main` prints its error.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[derive(Parser)]
 #[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
 struct Cli {
@@ -774,7 +785,7 @@ fn record(
     match &flight {
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
-            eprintln!(
+            say!(
                 "flight recorder: pid {pid} ({what}), keeping the last {:.0?}; saving it to {} (then -2, -3...) on: {}; \
                  events: {}",
                 f.keep,
@@ -783,17 +794,17 @@ fn record(
                 target.events
             );
             if f.triggers.contains(&mv_format::flight::Trigger::Signal) {
-                eprintln!("  save now with: kill -USR1 {}", std::process::id());
+                say!("  save now with: kill -USR1 {}", std::process::id());
             }
         }
-        None => eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
+        None => say!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
     }
     let level = match (snapshots, &header.filter) {
         (Some(every), _) => format!(", a snapshot every {every:.0?}"),
         (None, Some(kept)) => format!(", keeping heap {kept}"),
         (None, None) => String::new(),
     };
-    eprintln!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
+    say!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
     let started = std::time::Instant::now();
     let mut last_report = started;
     let mut exit = None;
@@ -809,7 +820,7 @@ fn record(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         for note in stats.take_notes() {
-            eprintln!("{}", mv_core::text::printable_lines(&note));
+            say!("{}", mv_core::text::printable_lines(&note));
         }
         if exit.is_some()
             || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
@@ -819,7 +830,7 @@ fn record(
         }
         if last_report.elapsed() >= Duration::from_secs(10) {
             last_report = std::time::Instant::now();
-            eprintln!(
+            say!(
                 "  {:.0} s: {} events, {}",
                 started.elapsed().as_secs_f64(),
                 load(&stats.events),
@@ -832,7 +843,7 @@ fn record(
         // Printed and logged here: the ledger holds it before it comes back
         // from the recorder below.
         said.warning(monotonic_ns(), mv_core::Collector::Interface, why.into());
-        eprintln!("{why}");
+        say!("{why}");
     }
     // What collection says as it stops is printed and logged too: the
     // readers of the agent's rings and of eBPF count what they lost in
@@ -851,7 +862,7 @@ fn record(
             for msg in &rx {
                 record_message(&mut said, msg, log.as_ref(), pid, &target.name);
                 for note in stats.take_notes() {
-                    eprintln!("{}", mv_core::text::printable_lines(&note));
+                    say!("{}", mv_core::text::printable_lines(&note));
                 }
             }
         }
@@ -869,50 +880,53 @@ fn record(
             let finished = recorder.finish();
             let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
-                eprintln!("{}", mv_core::text::printable_lines(&note));
+                say!("{}", mv_core::text::printable_lines(&note));
             }
             if let Err(e) = finished {
-                eprintln!("the flight recorder stopped: {e:#}");
+                say!("the flight recorder stopped: {e:#}");
             }
             None
         }
         None => finish_recording(Some(recorder), Some((path.to_path_buf(), true))),
     };
     if !said.losses().is_empty() {
-        eprintln!("lost: {}", said.summary());
+        say!("lost: {}", said.summary());
     }
     match exit {
-        Some(info) => eprintln!("the program {}", describe_exit(info)),
-        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
-        None => eprintln!("recorded for {:.0?}", started.elapsed()),
+        Some(info) => say!("the program {}", describe_exit(info)),
+        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => say!("stopped"),
+        None => say!("recorded for {:.0?}", started.elapsed()),
     }
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
-        (Some(k), Some(every)) if k.complete => eprintln!(
+        (Some(k), Some(every)) if k.complete => say!(
             "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: mviewer replay {}",
             load(&stats.events),
             mv_core::units::format_size(load(&stats.bytes)),
             k.path.display(),
             k.path.display()
         ),
-        (Some(k), _) => eprintln!("{}", k.report),
+        (Some(k), _) => say!("{}", k.report),
         (None, _) => {}
     }
     if let Some(f) = filtering.and_then(|t| t.join().ok()) {
         let d = f.dropped;
-        eprintln!(
+        say!(
             "filtered: kept {} allocations; left out {} allocations, {} frees of blocks not kept or allocated before \
              recording, and {} heap walks",
-            f.kept_allocs, d.allocs, d.frees, d.walks
+            f.kept_allocs,
+            d.allocs,
+            d.frees,
+            d.walks
         );
         if f.unannounced > 0 {
-            eprintln!(
+            say!(
                 "warning: {} allocations were left out because their call stack was not announced within a second",
                 f.unannounced
             );
         }
         if f.unmapped > 0 {
-            eprintln!(
+            say!(
                 "warning: {} allocations were judged before /proc showed the program's mappings, which took more \
                  than a second: those through functions not known by then were left out",
                 f.unmapped
@@ -920,7 +934,7 @@ fn record(
         }
         let missing = f.sites_not_found();
         if !missing.is_empty() {
-            eprintln!(
+            say!(
                 "warning: no function named {} was found in the files the program mapped: nothing was kept through it",
                 missing.join(" or ")
             );
@@ -1209,7 +1223,7 @@ fn record_message(
         Message::Events(events) => {
             for e in &events {
                 for text in record_says(said, e) {
-                    eprintln!("{}", mv_core::text::printable_lines(&text));
+                    say!("{}", mv_core::text::printable_lines(&text));
                     if let Some(log) = log {
                         log.write(e, pid, name, &text);
                     }
@@ -1221,7 +1235,7 @@ fn record_message(
             })
         }
         Message::Warning(w) => {
-            eprintln!("warning: {}", mv_core::text::printable_lines(&w));
+            say!("warning: {}", mv_core::text::printable_lines(&w));
             None
         }
         // Only a recorder without a model asks it, which this one has.
@@ -2559,12 +2573,12 @@ fn main() -> std::process::ExitCode {
     mv_core::fault::install_hook();
     let result = run_command();
     for kept in mv_core::fault::kept() {
-        eprintln!("mviewer: {}", mv_core::text::printable_lines(&kept));
+        say!("mviewer: {}", mv_core::text::printable_lines(&kept));
     }
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
+            say!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
             std::process::ExitCode::FAILURE
         }
     }

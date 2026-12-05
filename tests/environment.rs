@@ -234,6 +234,40 @@ impl Drop for Session {
     }
 }
 
+/// A new terminal of 100 by 30: the end the test reads and writes, which
+/// does not block, and the end a program gets. Neither is inherited across
+/// exec: a copy of the test's end in mviewer would keep the terminal from
+/// hanging up.
+fn terminal() -> (File, OwnedFd) {
+    let (mut master, mut slave) = (0, 0);
+    let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: valid out-pointers; the descriptors are owned below.
+    unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
+        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
+        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
+        (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    }
+}
+
+/// Runs `cmd` on `terminal` as the leader of a session of its own, whose
+/// controlling terminal it is.
+fn on_terminal(cmd: &mut Command, terminal: OwnedFd) {
+    cmd.stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::from(terminal));
+    // SAFETY: only system calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Whether `seen` holds `what`.
 fn contains(seen: &[u8], what: &[u8]) -> bool {
     seen.windows(what.len()).any(|w| w == what)
@@ -255,33 +289,10 @@ impl Session {
     /// questions about images are not asked: nothing answers them here, and
     /// they would wait two seconds for an answer.
     fn start<S: AsRef<OsStr>>(args: &[S], up: fn(&[u8]) -> bool) -> Session {
-        let (mut master, mut slave) = (0, 0);
-        let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
-        // SAFETY: valid out-pointers; the descriptors are owned below.
-        let (master, slave) = unsafe {
-            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
-            libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
-            // Close-on-exec, so that mviewer holds no copy of the master,
-            // which would keep the terminal from hanging up.
-            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-            (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
-        };
+        let (master, slave) = terminal();
         let mut cmd = Command::new(MVIEWER);
-        cmd.args(args)
-            .env("MVIEWER_GRAPHICS", "off")
-            .stdin(Stdio::from(slave.try_clone().unwrap()))
-            .stdout(Stdio::from(slave.try_clone().unwrap()))
-            .stderr(Stdio::from(slave));
-        // SAFETY: only system calls between fork and exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        cmd.args(args).env("MVIEWER_GRAPHICS", "off");
+        on_terminal(&mut cmd, slave);
         let mviewer = cmd.spawn().expect("starting mviewer");
         let mut session = Session { mviewer, program: 0, terminal: Some(master), seen: Vec::new() };
         let pid = session.mviewer.id();
@@ -397,6 +408,44 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
         logged(&log, &format!("warning: the interface: {WHY}"));
     }
+}
+
+/// A terminal that hangs up without a word to mviewer: the shell that leads
+/// its session ignores SIGHUP (`trap "" HUP`), so the kernel's SIGHUP, which
+/// goes to the leader, never reaches `record`. It goes on recording while
+/// what it prints goes to a dead terminal, finishes its recording as its
+/// program ends, and exits with success: a write that fails is no panic (a
+/// review found it ending with one at its next line).
+#[test]
+fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
+    let dir = Dir::new("hangup-unsaid");
+    let (path, status) = (dir.join("r.mvr"), dir.join("status"));
+    let (mut terminal, slave) = terminal();
+    let script = r#"trap "" HUP; "$0" record -o "$1" -- sleep 3; echo $? > "$2""#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script]).arg(MVIEWER).arg(&path).arg(&status);
+    on_terminal(&mut cmd, slave);
+    let mut shell = cmd.spawn().expect("starting sh");
+    let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !contains(&seen, b"Ctrl-C stops") {
+        assert!(Instant::now() < deadline, "record did not start: {}", String::from_utf8_lossy(&seen));
+        match terminal.read(&mut buf) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    drop(terminal);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while shell.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "record still runs 30 s after its terminal hung up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let code = std::fs::read_to_string(&status).unwrap_or_default();
+    assert_eq!(code.trim(), "0", "record's exit status");
+    // It went on until its program ended by itself: no SIGHUP stopped it.
+    let model = replayed(&path);
+    assert_eq!(model.exited().and_then(|e| e.code), Some(0), "the program's end is recorded");
 }
 
 /// What a heap walk left out is printed by `record` and logged as it
