@@ -26,7 +26,86 @@ fn compiler(cxx: bool) -> Command {
     cmd
 }
 
+/// Removes what cargo set for this build script from a nested cargo
+/// command: those settings name this build's compiler flags and target
+/// directory (as mv-trace's build script does).
+fn clean_env(cmd: &mut Command) {
+    for (key, _) in env::vars_os() {
+        let k = key.to_string_lossy();
+        let inherited = (k.starts_with("CARGO_") && k != "CARGO_HOME")
+            || matches!(
+                &*k,
+                "CARGO"
+                    | "RUSTC"
+                    | "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "RUSTDOC"
+                    | "RUSTFLAGS"
+                    | "RUSTUP_TOOLCHAIN"
+            );
+        if inherited {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Rust programs whose global allocator is an allocator crate's, from `rust/`,
+/// a workspace of their own with its own lock file, built by a nested cargo
+/// into this build's output directory. The crates (mimalloc, tikv-jemallocator)
+/// come from crates.io at the first build: later builds run offline from
+/// cargo's cache. Without them, or for another machine, the tests of these
+/// programs are skipped.
+fn build_rust_programs() {
+    println!("cargo::rerun-if-changed=rust");
+    let programs =
+        [("on-mimalloc", "rust_on_mimalloc", "MV_ON_MIMALLOC"), ("on-jemalloc", "rust_on_jemalloc", "MV_ON_JEMALLOC")];
+    for (_, cfg, _) in programs {
+        println!("cargo::rustc-check-cfg=cfg({cfg})");
+    }
+    let skip = |why: &str| {
+        println!(
+            "cargo::warning=the Rust programs on allocator crates are not built ({why}): their tests will be skipped"
+        )
+    };
+    if env::var("HOST").ok() != env::var("TARGET").ok() {
+        return skip("built for another machine");
+    }
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo")).join("rust/Cargo.toml");
+    let target_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("rust-target");
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = |offline: bool| {
+        let mut cmd = Command::new(&cargo);
+        cmd.args(["build", "--release", "--locked", "-j2", "--manifest-path"]).arg(&manifest);
+        if offline {
+            cmd.arg("--offline");
+        }
+        clean_env(&mut cmd);
+        cmd.env("CARGO_TARGET_DIR", &target_dir);
+        cmd.output()
+    };
+    let output = match build(true) {
+        Ok(o) if o.status.success() => o,
+        // The crates are not in cargo's cache yet.
+        _ => match build(false) {
+            Ok(o) => o,
+            Err(e) => return skip(&format!("could not run cargo: {e}")),
+        },
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            println!("cargo::warning=  {line}");
+        }
+        return skip("their build failed");
+    }
+    for (bin, cfg, var) in programs {
+        println!("cargo::rustc-env={var}={}", target_dir.join("release").join(bin).display());
+        println!("cargo::rustc-cfg={cfg}");
+    }
+}
+
 fn main() {
+    build_rust_programs();
     println!("cargo::rerun-if-changed=cpp");
     println!("cargo::rerun-if-env-changed=MV_TESTBED_SYSROOT");
     println!("cargo::rustc-check-cfg=cfg(heap_workers)");

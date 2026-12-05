@@ -76,6 +76,15 @@ pub mod kind {
     /// returned: the block's address, but for posix_memalign, which returns 0
     /// or an error number.
     pub const ALLOC_LOST: u32 = 27;
+    /// A thread of the target ends (a kprobe on `do_exit`): args are the tid
+    /// and the status it exits with, as `wait` reports it; the last thread's is
+    /// the process's.
+    pub const EXIT_CODE: u32 = 30;
+    /// The out-of-memory killer marked the target as its victim
+    /// (`oom:mark_victim`): it killed it with SIGKILL, or found it ending
+    /// already. Arg is its pid. Written by the task that ran out of memory,
+    /// with the victim's pid as its tid and tgid.
+    pub const OOM_VICTIM: u32 = 31;
 }
 
 /// Allocation functions, in [`AllocRecord::func`].
@@ -380,6 +389,9 @@ pub struct Config {
     /// 1: watch the target's child processes from their fork, each as a
     /// [`role::FORKED`] process.
     pub follow_forks: u32,
+    /// Offset of the victim's pid in `oom:mark_victim`.
+    pub oom_victim_pid: u32,
+    pub _pad: u32,
 }
 
 impl Default for Config {
@@ -401,6 +413,8 @@ impl Default for Config {
             min_alloc: 0,
             alloc_state_mode: 0,
             follow_forks: 0,
+            oom_victim_pid: u32::MAX,
+            _pad: 0,
         }
     }
 }

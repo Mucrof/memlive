@@ -80,15 +80,106 @@ pub struct VmaUsage {
     pub shared: u64,
 }
 
-/// How the target ended. Both fields are `None` when mviewer attached to a
-/// process that is not its child, because only the parent can collect the
-/// exit status.
+/// How the target ended. A parent learns it from `wait`; of a process
+/// mviewer attached to, mviewer reads it while the process is a zombie, or
+/// through a pidfd once its parent has reaped it, and as root from eBPF
+/// (`mv_proc::exit`). Both `code` and `signal` are `None` when the status could
+/// not be known.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
     /// Exit code passed to `exit()`, if the process exited normally.
     pub code: Option<i32>,
     /// Number of the signal that killed the process, if it was killed.
     pub signal: Option<i32>,
+    /// The signal made it write a core dump.
+    pub core_dumped: bool,
+    /// The kernel's out-of-memory killer chose it, so that its SIGKILL came
+    /// from there (as root, from the `oom:mark_victim` tracepoint): a status
+    /// alone does not tell such a kill from `kill -9`.
+    pub oom_killed: bool,
+}
+
+impl ExitInfo {
+    /// From a status as `wait` reports it, which is how the kernel keeps it:
+    /// the exit code in bits 8 to 15, or the signal in bits 0 to 6 and a
+    /// core dump in bit 7.
+    pub fn from_wait_status(status: i32) -> ExitInfo {
+        let signal = status & 0x7f;
+        match signal {
+            0 => ExitInfo { code: Some((status >> 8) & 0xff), ..ExitInfo::default() },
+            // 0x7f: stopped, not ended; anything else is a signal.
+            0x7f => ExitInfo::default(),
+            _ => ExitInfo { signal: Some(signal), core_dumped: status & 0x80 != 0, ..ExitInfo::default() },
+        }
+    }
+
+    /// Whether the status is known.
+    pub fn known(&self) -> bool {
+        self.code.is_some() || self.signal.is_some()
+    }
+
+    /// How the process ended, as a header says it: "exited with code 3",
+    /// "killed by SIGSEGV (11), core dumped", "killed by the out-of-memory
+    /// killer (SIGKILL)", "ended (how is unknown)".
+    pub fn describe(&self) -> String {
+        let core = if self.core_dumped { ", core dumped" } else { "" };
+        match (self.code, self.signal) {
+            (Some(code), _) => format!("exited with code {code}"),
+            (None, Some(9)) if self.oom_killed => "killed by the out-of-memory killer (SIGKILL)".to_string(),
+            (None, Some(sig)) if self.oom_killed => {
+                format!("killed by {} ({sig}){core}, chosen by the out-of-memory killer", signal_name(sig))
+            }
+            (None, Some(sig)) => format!("killed by {} ({sig}){core}", signal_name(sig)),
+            (None, None) if self.oom_killed => "chosen by the out-of-memory killer (status unknown)".to_string(),
+            (None, None) => "ended (how is unknown)".to_string(),
+        }
+    }
+
+    /// The same, as words that follow "the program": "exited with code 3",
+    /// "was killed by SIGSEGV (11)", "ended (how is unknown)".
+    pub fn sentence(&self) -> String {
+        let words = self.describe();
+        if words.starts_with("killed") || words.starts_with("chosen") { format!("was {words}") } else { words }
+    }
+}
+
+/// The name of a signal by its number, as Linux numbers them on x86-64 and
+/// aarch64 (its generic numbering), or "signal".
+pub fn signal_name(sig: i32) -> &'static str {
+    const NAMES: [&str; 31] = [
+        "SIGHUP",
+        "SIGINT",
+        "SIGQUIT",
+        "SIGILL",
+        "SIGTRAP",
+        "SIGABRT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGKILL",
+        "SIGUSR1",
+        "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGSTKFLT",
+        "SIGCHLD",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "SIGTTIN",
+        "SIGTTOU",
+        "SIGURG",
+        "SIGXCPU",
+        "SIGXFSZ",
+        "SIGVTALRM",
+        "SIGPROF",
+        "SIGWINCH",
+        "SIGIO",
+        "SIGPWR",
+        "SIGSYS",
+    ];
+    usize::try_from(sig).ok().and_then(|s| s.checked_sub(1)).and_then(|i| NAMES.get(i)).copied().unwrap_or("signal")
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -516,5 +607,30 @@ impl Message {
     /// A collector's message at `ts_ns`, as an event (see [`Body::Warning`]).
     pub fn warning(ts_ns: u64, from: Collector, text: impl Into<Arc<str>>) -> Message {
         Message::Events(vec![Event::warning(ts_ns, from, text)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Statuses as `wait` and the kernel give them, and their words.
+    #[test]
+    fn exit_statuses_are_read_and_told() {
+        let exited = ExitInfo::from_wait_status(3 << 8);
+        assert_eq!((exited.code, exited.signal, exited.core_dumped), (Some(3), None, false));
+        assert_eq!((exited.describe(), exited.sentence()), ("exited with code 3".into(), "exited with code 3".into()));
+        let segv = ExitInfo::from_wait_status(11 | 0x80);
+        assert_eq!((segv.code, segv.signal, segv.core_dumped), (None, Some(11), true));
+        assert_eq!(segv.describe(), "killed by SIGSEGV (11), core dumped");
+        assert_eq!(segv.sentence(), "was killed by SIGSEGV (11), core dumped");
+        let oom = ExitInfo { oom_killed: true, ..ExitInfo::from_wait_status(9) };
+        assert_eq!(oom.describe(), "killed by the out-of-memory killer (SIGKILL)");
+        assert!(!ExitInfo::from_wait_status(0x137f).known(), "stopped by SIGSTOP: not an end");
+        assert_eq!(ExitInfo::default().sentence(), "ended (how is unknown)");
+        assert_eq!(
+            (signal_name(1), signal_name(31), signal_name(0), signal_name(64)),
+            ("SIGHUP", "SIGSYS", "signal", "signal")
+        );
     }
 }

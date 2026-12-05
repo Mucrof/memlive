@@ -1431,7 +1431,7 @@ mod tests {
         assert_eq!(&*m.threads()[&5].name, "b");
         m.apply(ev(Body::ThreadExit { tid: 5 }));
         assert!(m.threads().is_empty());
-        m.apply(ev(Body::Exit(ExitInfo { code: Some(3), signal: None })));
+        m.apply(ev(Body::Exit(ExitInfo::from_wait_status(3 << 8))));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
     }

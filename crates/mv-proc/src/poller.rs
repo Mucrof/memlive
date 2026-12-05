@@ -22,6 +22,7 @@ use mv_core::reconcile::diff_threads;
 use mv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
+use crate::exit::ExitWatch;
 use crate::launch::terminate;
 use crate::residency::SharedMaps;
 use crate::target::{self, MapsRead, Pin};
@@ -52,6 +53,9 @@ pub struct PollConfig {
     pub always_sync: bool,
     /// What to do when the collector that traces the address space fails.
     pub fallback: Option<Fallback>,
+    /// How the process ends: its status, and what eBPF adds to it, read once it
+    /// has ended, which the pin tells.
+    pub exit: Option<Arc<ExitWatch>>,
     /// The process, pinned by whoever starts collecting from it, when
     /// mviewer did not start it (see [`Pin`]); the poller pins it as it
     /// starts otherwise. Unused for a program mviewer launched, whose pid
@@ -79,6 +83,7 @@ impl Default for PollConfig {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            exit: None,
             pin: None,
         }
     }
@@ -166,9 +171,39 @@ impl Image {
     }
 }
 
-fn exit_info(status: std::process::ExitStatus) -> ExitInfo {
+/// How a launched program ended, from `wait`, with what eBPF adds (the
+/// out-of-memory killer).
+fn exit_info(status: std::process::ExitStatus, exit: Option<&ExitWatch>) -> ExitInfo {
     use std::os::unix::process::ExitStatusExt;
-    ExitInfo { code: status.code(), signal: status.signal() }
+    match exit {
+        Some(w) => w.info(Some(status.into_raw())).0,
+        None => ExitInfo::from_wait_status(status.into_raw()),
+    }
+}
+
+/// How a process mviewer attached to ended, and a warning that says why it is
+/// unknown if it is.
+fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>) {
+    let (info, why) = match exit {
+        Some(w) => w.info(None),
+        None => (ExitInfo::default(), None),
+    };
+    (info, why.map(|why| format!("pid {pid} ended, and how is unknown: {why}")))
+}
+
+/// The end of a process mviewer attached to, as a tick.
+fn attached_exit(pid: u32, ts: u64, cfg: &PollConfig) -> Tick {
+    let (info, warning) = attached_end(pid, cfg.exit.as_deref());
+    Tick::Exited(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
+}
+
+/// The events that tell the end: the warning that says why how it ended is
+/// unknown, kept as the poller's, then the end itself.
+fn end_events(exit: Event, warning: Option<String>) -> Vec<Event> {
+    let mut events: Vec<Event> =
+        warning.map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).into_iter().collect();
+    events.push(exit);
+    events
 }
 
 fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
@@ -189,6 +224,8 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     };
     let pin = cfg.pin.clone();
     let pin = pin.as_deref();
+    let exit = cfg.exit.clone();
+    let exit = exit.as_deref();
     let finished = mv_core::fault::guard(Collector::Poller, Layers::NONE, monotonic_ns, report, || {
         poll(pid, cfg, &mut child, &tx, stop)
     });
@@ -196,13 +233,13 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     // failed), the program's end is still watched for, so that a session
     // that ends with the program does; a launched program goes on until
     // then, or until the session ends, as it would have with the poller.
-    let finished = finished == Some(true) || watch_for_end(pid, pin, &mut child, &tx, stop);
+    let finished = finished == Some(true) || watch_for_end(pid, pin, exit, &mut child, &tx, stop);
     // A program that ended after the last tick, as the session stopped
     // (ticks are a second apart when eBPF traces the program), still has
     // its end told, and recorded.
     let finished = finished
-        || ended(pid, pin, &mut child).is_some_and(|exit| {
-            let _ = tx.send(Message::Events(vec![exit]));
+        || ended(pid, pin, exit, &mut child).is_some_and(|end| {
+            let _ = tx.send(Message::Events(end));
             true
         });
     if !finished && let Some(c) = child.as_mut() {
@@ -215,13 +252,14 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
 fn watch_for_end(
     pid: u32,
     pin: Option<&Pin>,
+    exit: Option<&ExitWatch>,
     child: &mut Option<Child>,
     tx: &SyncSender<Message>,
     stop: &AtomicBool,
 ) -> bool {
     while !stop.load(Ordering::Relaxed) {
-        if let Some(exit) = ended(pid, pin, child) {
-            let _ = tx.send(Message::Events(vec![exit]));
+        if let Some(end) = ended(pid, pin, exit, child) {
+            let _ = tx.send(Message::Events(end));
             return true;
         }
         sleep_unless_stopped(Duration::from_millis(100), stop, pin);
@@ -229,18 +267,24 @@ fn watch_for_end(
     false
 }
 
-/// The program's end, if it has come: the exit status of a program mviewer
-/// launched, collected here, or the end of one it attached to.
-fn ended(pid: u32, pin: Option<&Pin>, child: &mut Option<Child>) -> Option<Event> {
+/// The program's end, if it has come, as the events that tell it (see
+/// [`end_events`]): the exit status of a program mviewer launched,
+/// collected here, or the end of one it attached to.
+fn ended(pid: u32, pin: Option<&Pin>, exit: Option<&ExitWatch>, child: &mut Option<Child>) -> Option<Vec<Event>> {
     let ts = monotonic_ns();
     match child.as_mut() {
         Some(c) => {
-            // Not while the heap walker holds its threads stopped (`stop`).
-            let _lock = crate::stop::wait_lock();
-            let status = c.try_wait().ok().flatten()?;
-            Some(Event::new(ts, Source::Launcher, Body::Exit(exit_info(status))))
+            let status = {
+                // Not while the heap walker holds its threads stopped (`stop`).
+                let _lock = crate::stop::wait_lock();
+                c.try_wait().ok().flatten()?
+            };
+            Some(vec![Event::new(ts, Source::Launcher, Body::Exit(exit_info(status, exit)))])
         }
-        None => gone(pid, pin).then(|| Event::new(ts, Source::ProcPoll, Body::Exit(ExitInfo::default()))),
+        None => gone(pid, pin).then(|| {
+            let (info, warning) = attached_end(pid, exit);
+            end_events(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
+        }),
     }
 }
 
@@ -295,8 +339,8 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
                     break false;
                 }
             }
-            Tick::Exited(event) => {
-                let _ = tx.send(Message::Events(vec![event]));
+            Tick::Exited(event, warning) => {
+                let _ = tx.send(Message::Events(end_events(event, warning)));
                 break true;
             }
         }
@@ -353,7 +397,8 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool, pin: Option<&Pin>) {
 
 enum Tick {
     Continue(Vec<Event>, Option<String>),
-    Exited(Event),
+    /// The process ended: its exit, and a warning to give first.
+    Exited(Event, Option<String>),
 }
 
 fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -> Tick {
@@ -368,13 +413,16 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             c.try_wait()
         }
     {
-        return Tick::Exited(Event::new(ts, Source::Launcher, Body::Exit(exit_info(status))));
+        return Tick::Exited(
+            Event::new(ts, Source::Launcher, Body::Exit(exit_info(status, cfg.exit.as_deref()))),
+            None,
+        );
     }
     // A process mviewer did not start that has ended: its pid may name
     // another process already, whose /proc files are not to be read as its.
     let pin = cfg.pin.as_deref().filter(|_| child.is_none());
     if pin.is_some_and(Pin::ended) {
-        return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+        return attached_exit(pid, ts, cfg);
     }
 
     let mut events = Vec::new();
@@ -419,7 +467,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 return Tick::Continue(events, None);
             }
             if gone(pid, pin) {
-                return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+                return attached_exit(pid, ts, cfg);
             }
         }
         Err(e) => {
@@ -429,7 +477,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 st.warned = true;
             }
             if child.is_none() && gone(pid, pin) {
-                return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+                return attached_exit(pid, ts, cfg);
             }
         }
     }
@@ -468,7 +516,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     // Nothing of it goes out otherwise, the mappings published to the
     // residency watchers included.
     if pin.is_some_and(Pin::ended) {
-        return Tick::Exited(ev(Body::Exit(ExitInfo::default())));
+        return attached_exit(pid, ts, cfg);
     }
     if synced && let Some(shared) = &cfg.publish_maps {
         shared.publish(&st.vmas);

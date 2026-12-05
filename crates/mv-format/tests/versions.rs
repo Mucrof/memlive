@@ -202,7 +202,7 @@ fn the_golden_recording_of_this_version_replays_what_the_program_did() {
     assert_eq!((seen, player.total_events()), (counted, counted));
     player.seek_index(player.total_events()).unwrap();
     let m = player.model();
-    assert_eq!(m.exited(), Some(ExitInfo { code: Some(1), signal: None }));
+    assert_eq!(m.exited(), Some(ExitInfo::from_wait_status(1 << 8)));
     let bump = m.heap().pools().get("bump").expect("the pool");
     assert_eq!((bump.allocs, bump.frees, bump.live_count, bump.live_bytes), (3, 1, 2, 400));
     let (arena, _) = m.heap().allocations().find(|(_, a)| a.size == 1 << 16).expect("the block of the pool");

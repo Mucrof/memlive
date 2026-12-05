@@ -1162,11 +1162,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                 let p = p.clone();
                 std::thread::spawn(move || p.release());
             } else if PROGRAM_RUNS.swap(false, Ordering::Relaxed) {
-                let how = match (info.code, info.signal) {
-                    (Some(code), _) => format!("exited with status {code}"),
-                    (_, Some(signal)) => format!("was killed by signal {signal}"),
-                    _ => "ended".to_string(),
-                };
+                let how = info.sentence();
                 let until = if server.stay { "Ctrl-C here" } else { "the last viewer quits (or Ctrl-C here)" };
                 eprintln!("{} {how}; mviewer serve goes on until {until}", mv_core::text::printable(&p.target.name));
             }

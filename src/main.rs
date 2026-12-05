@@ -602,6 +602,7 @@ impl PollArgs {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            exit: None,
             pin: None,
         })
     }
@@ -899,7 +900,7 @@ fn record(
         say!("lost: {}", said.summary());
     }
     match exit {
-        Some(info) => say!("the program {}", describe_exit(info)),
+        Some(info) => say!("the program {}", info.sentence()),
         None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => say!("stopped"),
         None => say!("recorded for {:.0?}", started.elapsed()),
     }
@@ -958,14 +959,6 @@ fn record(
     Ok(())
 }
 
-fn describe_exit(info: mv_core::ExitInfo) -> String {
-    match (info.code, info.signal) {
-        (Some(code), _) => format!("exited with code {code}"),
-        (None, Some(sig)) => format!("was killed by signal {sig}"),
-        (None, None) => "exited".to_string(),
-    }
-}
-
 #[cfg(feature = "collect")]
 fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
     TargetSummary {
@@ -1004,17 +997,25 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// take it now. Not loaded either when allocations are not traced, or the
 /// program cannot take it: a statically linked one, or one whose executable
 /// defines malloc, stays with uprobes. Asked for and not loaded, says why, and
-/// what traces the allocations.
+/// what traces the allocations; and, whichever traces them, what neither would
+/// see.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
-    if poll.alloc_via != AllocVia::Agent || poll.alloc == Alloc::Off {
-        return None;
-    }
     let warn = |text: String| {
         let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
     };
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
+    let root = unsafe { libc::geteuid() } == 0;
+    // What neither the agent nor uprobes would see, whichever traces the
+    // program.
+    let linked = (root && poll.alloc != Alloc::Off).then(|| mv_trace::linked_allocators(&format!("/proc/{pid}/exe")));
+    for text in linked.iter().flat_map(linked_unseen) {
+        warn(text);
+    }
+    if poll.alloc_via != AllocVia::Agent || poll.alloc == Alloc::Off {
+        return None;
+    }
+    if !root {
         // Nor can eBPF trace them without root.
         warn(
             "the agent is loaded into a running program only as root (run mviewer with sudo): allocations are not \
@@ -1037,6 +1038,15 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     if let Some(why) = injection_blocker(pid) {
         not_loaded(why);
         return None;
+    }
+    // An allocator linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent sees none of its calls, which
+    // uprobes on its functions would see. Asked for by name, the agent is
+    // loaded all the same, and mviewer says what it misses.
+    if let Some(linked) = &linked
+        && !linked.probed.is_empty()
+    {
+        warn(linked_untraced(&linked.probed));
     }
     // Stacks are walked with the call frame information.
     let cfg = mv_trace::agent::AgentConfig::default();
@@ -1084,6 +1094,43 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
     }
 }
 
+/// What neither the agent nor uprobes traces of a program: an allocator linked
+/// into it whose functions no symbol names, or any, when its file could not be
+/// searched for one.
+#[cfg(feature = "collect")]
+fn linked_unseen(linked: &mv_trace::Linked) -> Vec<String> {
+    let mut texts = Vec::new();
+    if !linked.unnamed.is_empty() {
+        let (it, its) = if linked.unnamed.len() == 1 { ("it", "its") } else { ("them", "their") };
+        texts.push(format!(
+            "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not \
+             traced: the program calls {it} directly, never through malloc, which is all the agent sees, and its \
+             file has no symbol table (it was stripped), so uprobes cannot find {its} functions either",
+            linked.unnamed.join(" and ")
+        ));
+    }
+    if let Some(why) = &linked.unread {
+        texts.push(format!(
+            "mviewer could not look for an allocator linked into the program ({why}): one that the program calls \
+             directly, never through malloc (a Rust allocator crate's), would not be traced"
+        ));
+    }
+    texts
+}
+
+/// What the agent does not trace of a program that has allocators linked
+/// into it.
+#[cfg(feature = "collect")]
+fn linked_untraced(linked: &[&str]) -> String {
+    let (it, its) = if linked.len() == 1 { ("it", "its") } else { ("them", "their") };
+    format!(
+        "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not traced: \
+         the program calls {it} directly, never through malloc, which is all the agent sees; as root, uprobes on \
+         {its} functions trace them",
+        linked.join(" and ")
+    )
+}
+
 /// Said when attaching as root without `--alloc-via` leaves the
 /// allocations untraced, where the agent could have traced them.
 #[cfg(feature = "collect")]
@@ -1097,6 +1144,7 @@ const AGENT_HINT: &str = "--alloc-via agent would trace them through the preload
 /// used, and the allocator of a static executable is probed in the file.
 /// As root, says when nothing traces the allocations.
 #[cfg(feature = "collect")]
+#[allow(clippy::too_many_arguments, reason = "what the tracer of one program starts from, passed once")]
 fn start_tracer(
     pid: u32,
     poll: &PollArgs,
@@ -1104,6 +1152,7 @@ fn start_tracer(
     injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
+    exit: &Arc<mv_proc::exit::ExitWatch>,
     pin: Option<&Arc<mv_proc::target::Pin>>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
@@ -1153,6 +1202,7 @@ fn start_tracer(
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
+        exit: Some(exit.clone()),
         pin: pin.cloned(),
         ..Default::default()
     };
@@ -1562,6 +1612,14 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         ),
         Some(_) => None,
     };
+    // Allocators linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent sees none of their calls, so as root
+    // uprobes trace the program instead, and without root mviewer says what is
+    // not traced. A script's are its interpreter's.
+    let linked = match &file {
+        Some(f) if !f.privileged && !f.script => mv_trace::linked_allocators(&path.to_string_lossy()),
+        _ => mv_trace::Linked::default(),
+    };
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
@@ -1570,9 +1628,15 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             },
             AllocVia::Uprobes => false,
             // State mode exists only in eBPF.
-            AllocVia::Auto => agent_blocker.is_none() && !(poll.alloc == Alloc::State && root),
+            AllocVia::Auto => {
+                agent_blocker.is_none() && !(poll.alloc == Alloc::State && root) && !(root && !linked.probed.is_empty())
+            }
         };
     if use_agent {
+        if !linked.probed.is_empty() {
+            notes.push(linked_untraced(&linked.probed));
+        }
+        notes.extend(linked_unseen(&linked));
         if poll.alloc == Alloc::State {
             notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
         }
@@ -1598,6 +1662,8 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     } else if poll.alloc != Alloc::Off && !root {
         let why = agent_blocker.as_deref().unwrap_or("--alloc-via uprobes was asked for");
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
+    } else if poll.alloc != Alloc::Off {
+        notes.extend(linked_unseen(&linked));
     }
     let agent = if use_agent {
         let cfg = mv_trace::agent::AgentConfig {
@@ -1716,6 +1782,17 @@ impl Collectors {
         if launch.is_none() {
             cfg.pin = pin.clone();
         }
+        // How the program ends: of one mviewer did not start, its pin, made
+        // while it runs, has the kernel keep the status for mviewer.
+        let exit = Arc::new(match (&launch, &pin, &unpinned) {
+            (Some(_), _, _) => mv_proc::exit::ExitWatch::launched(pid),
+            (None, Some(pin), _) => mv_proc::exit::ExitWatch::attached(pin.clone()),
+            (None, None, why) => mv_proc::exit::ExitWatch::unpinned(
+                pid,
+                why.as_ref().unwrap_or(&std::io::Error::from_raw_os_error(libc::ESRCH)),
+            ),
+        });
+        cfg.exit = Some(exit.clone());
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
@@ -1774,7 +1851,7 @@ impl Collectors {
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, pin.as_ref())?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, &exit, pin.as_ref())?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks

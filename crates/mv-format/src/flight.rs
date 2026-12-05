@@ -27,7 +27,7 @@ pub enum Trigger {
     Mark(Option<String>),
     /// mviewer receives SIGUSR1.
     Signal,
-    /// The program ends by a signal.
+    /// The program ends by a signal, or in a way that could not be known.
     Crash,
     /// The program ends, in any way.
     Exit,
@@ -191,14 +191,11 @@ impl Flight {
                     (Trigger::Mark(Some(want)), Body::Mark { label }) if **label == **want => {
                         Some(format!("mark \"{label}\""))
                     }
-                    (Trigger::Crash, Body::Exit(info)) if info.signal.is_some() => {
-                        Some(format!("the program ended by signal {}", info.signal.unwrap_or(0)))
+                    // A process whose status is unknown may have crashed.
+                    (Trigger::Crash, Body::Exit(info)) if info.signal.is_some() || !info.known() => {
+                        Some(format!("the program {}", info.sentence()))
                     }
-                    (Trigger::Exit, Body::Exit(info)) => Some(match (info.code, info.signal) {
-                        (_, Some(sig)) => format!("the program ended by signal {sig}"),
-                        (Some(code), None) => format!("the program exited with code {code}"),
-                        (None, None) => "the program ended".to_string(),
-                    }),
+                    (Trigger::Exit, Body::Exit(info)) => Some(format!("the program {}", info.sentence())),
                     _ => None,
                 };
                 if let Some(hit) = hit {
@@ -358,6 +355,26 @@ mod tests {
         assert_eq!(save_path(Path::new("/x/leak.mvr"), 1), PathBuf::from("/x/leak.mvr"));
         assert_eq!(save_path(Path::new("/x/leak.mvr"), 3), PathBuf::from("/x/leak-3.mvr"));
         assert_eq!(save_path(Path::new("leak"), 2), PathBuf::from("leak-2"));
+    }
+
+    /// The program's crash: a signal, the out-of-memory killer's named, or
+    /// an end whose status could not be known; an exit with a code is none.
+    #[test]
+    fn a_crash_is_a_signal_or_an_end_not_known() {
+        let cfg = FlightConfig {
+            keep: Duration::from_secs(5),
+            after: Duration::ZERO,
+            triggers: vec![Trigger::Crash],
+            output: PathBuf::from("/x/c.mvr"),
+            signal: Box::leak(Box::new(AtomicBool::new(false))),
+        };
+        let exit = |info| Event::new(1, mv_core::Source::ProcPoll, Body::Exit(info));
+        let oom = mv_core::ExitInfo { oom_killed: true, ..mv_core::ExitInfo::from_wait_status(9) };
+        let fired = Flight::new(cfg.clone()).scan(&[exit(oom)]);
+        assert_eq!(fired, vec!["the program was killed by the out-of-memory killer (SIGKILL) at +0.0s".to_string()]);
+        let fired = Flight::new(cfg.clone()).scan(&[exit(mv_core::ExitInfo::default())]);
+        assert_eq!(fired, vec!["the program ended (how is unknown) at +0.0s".to_string()]);
+        assert!(Flight::new(cfg).scan(&[exit(mv_core::ExitInfo::from_wait_status(0))]).is_empty());
     }
 
     fn counters(ts: u64, rss: u64) -> Event {

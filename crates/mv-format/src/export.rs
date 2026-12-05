@@ -691,7 +691,7 @@ mod tests {
             Body::Realloc { old: 0x10, new: 0x20, size: 60, begin_ns: 4, stack: 1 },
             Body::ThreadStart { tid: 77, name: "worker \"one\"".into() },
             Body::ThreadExit { tid: 77 },
-            Body::Exit(mv_core::ExitInfo { code: Some(3), signal: None }),
+            Body::Exit(mv_core::ExitInfo::from_wait_status(3 << 8)),
             Body::Mark { label: "a\",\"tid\":5,\"x\":{\"y\":[1,{\"z\":\"\\\"}]}\u{1b}]0;t\u{7}".into() },
             Body::HeapTraced { from_start: true },
             Body::Stack { id: 3, frames: vec![0x10, 0x20] },
