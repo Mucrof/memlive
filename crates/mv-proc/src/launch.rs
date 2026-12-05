@@ -212,15 +212,15 @@ pub fn resolve(program: &OsString) -> Option<PathBuf> {
 }
 
 /// The C library the dynamic loader will map for `program`, asked of the
-/// loader itself: with `LD_TRACE_LOADED_OBJECTS` set, ld.so lists the
-/// libraries it would load and exits before the program runs, which is
+/// loader itself: with `LD_TRACE_LOADED_OBJECTS` set, glibc's ld.so lists
+/// the libraries it would load and exits before the program runs, which is
 /// what `ldd` does. The loader finds them by the program's own search path
 /// and the environment mviewer passes on, which may lead to another C
-/// library than mviewer's own. The program is run anyway right after, so
-/// asking its loader runs nothing the launch would not; not so for a setuid
-/// or setgid program, whose loader ignores the variable and would run it:
-/// those are not asked. A loader that has not answered within two seconds
-/// is stopped.
+/// library than mviewer's own. Only glibc's loader is asked, and not for a
+/// setuid or setgid program: another loader (musl's reads no such
+/// variable), or glibc's for such a program, would run the program itself,
+/// an extra time before the launch. A loader that has not answered within
+/// two seconds is stopped.
 pub fn c_library(program: &Path) -> Option<PathBuf> {
     loaded_objects(program).into_iter().find(|(name, _)| name.starts_with("libc.so")).map(|(_, path)| path)
 }
@@ -230,8 +230,14 @@ pub fn c_library(program: &Path) -> Option<PathBuf> {
 /// (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does): its needed libraries,
 /// theirs, and what LD_PRELOAD in this environment adds. Empty for a
 /// static program, or one that does not answer within two seconds. As
-/// for [`c_library`], never for a setuid or setgid program.
+/// for [`c_library`], never for a setuid or setgid program, nor for one
+/// whose dynamic loader is not glibc's (see [`is_glibc_loader`]): asking
+/// would run it.
 pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
+    match inspect_program(program) {
+        Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
+        _ => return Vec::new(),
+    }
     let Ok(mut child) = Command::new(program)
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .stdin(Stdio::null())
@@ -282,27 +288,89 @@ pub struct ProgramFile {
     pub privileged: bool,
     /// A script (`#!`): the interpreter is what runs.
     pub script: bool,
+    /// The dynamic loader the kernel starts for it: the program interpreter
+    /// its `PT_INTERP` header names, or for a script, that of the program
+    /// its `#!` line names (followed through scripts, as the kernel does).
+    /// None for a statically linked program, a script whose interpreter is
+    /// one, or one that could not be read.
+    pub loader: Option<PathBuf>,
+}
+
+impl ProgramFile {
+    /// Whether its dynamic loader is glibc's (see [`is_glibc_loader`]).
+    pub fn glibc_loader(&self) -> bool {
+        self.loader.as_deref().is_some_and(is_glibc_loader)
+    }
+}
+
+/// Whether `loader`, a program interpreter, is glibc's dynamic loader, by
+/// the name glibc gives it, which every distribution keeps, whatever the
+/// directory: `ld-linux-x86-64.so.2` on x86-64 (in /lib64, as the ABI has
+/// it: a real file on Fedora, a link into /lib/x86_64-linux-gnu on Debian
+/// and Ubuntu, a file in the store on NixOS or Guix), `ld-linux-aarch64.so.1`
+/// on 64-bit ARM (in /lib), `ld-linux*.so.N` on the others; up to glibc
+/// 2.33 those names were links to `ld-2.NN.so`. Both the name the program
+/// gives and the file it leads to through links must be glibc's, so that a
+/// link under glibc's name to another loader (a compatibility layer could
+/// make one) is not taken for it. Others, such as musl's
+/// `ld-musl-x86_64.so.1`, run the program whatever
+/// `LD_TRACE_LOADED_OBJECTS` says, and do not take the agent, built for
+/// glibc. A loader that is not there is no one's.
+pub fn is_glibc_loader(loader: &Path) -> bool {
+    let named = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(glibc_loader_name);
+    named(loader) && std::fs::canonicalize(loader).is_ok_and(|file| named(&file))
+}
+
+/// Whether `name` is one glibc gives its dynamic loader: `ld-linux` then a
+/// version after `.so.` (`ld-linux-x86-64.so.2`, `ld-linux-aarch64.so.1`,
+/// `ld-linux.so.2`), or `ld-2.NN.so`.
+fn glibc_loader_name(name: &str) -> bool {
+    let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("ld-linux") {
+        return rest.rsplit_once(".so.").is_some_and(|(_, version)| number(version));
+    }
+    name.strip_prefix("ld-2.").and_then(|v| v.strip_suffix(".so")).is_some_and(number)
 }
 
 /// Reads the ELF program headers of `path` to tell whether it is
-/// dynamically linked (a `PT_INTERP` header). 64-bit little-endian only,
-/// like the rest of mviewer.
+/// dynamically linked (a `PT_INTERP` header), and which loader it names.
+/// 64-bit little-endian only, like the rest of mviewer.
 pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
+    inspect_at(path, 0)
+}
+
+/// How many scripts the kernel follows to the program that runs them
+/// (`#!` lines naming scripts, `binfmt_script`).
+const MAX_SCRIPTS: u32 = 4;
+
+/// [`inspect_program`], `depth` scripts deep.
+fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path)?;
     let privileged = meta.permissions().mode() & 0o6000 != 0;
     let mut f = std::fs::File::open(path)?;
-    let mut ehdr = [0u8; 64];
-    let n = f.read(&mut ehdr)?;
-    if n >= 2 && &ehdr[..2] == b"#!" {
-        return Ok(ProgramFile { dynamic: true, privileged, script: true });
+    // As much as the kernel reads of a `#!` line (`BINPRM_BUF_SIZE`).
+    let mut head = [0u8; 256];
+    let n = f.read(&mut head)?;
+    if n >= 2 && &head[..2] == b"#!" {
+        // The interpreter: the line's first word. The loader is that of
+        // the program it is, through MAX_SCRIPTS scripts at most.
+        let line = head[2..n].split(|&b| b == b'\n').next().unwrap_or_default();
+        let word = line.split(|&b| b == b' ' || b == b'\t' || b == 0).find(|w| !w.is_empty());
+        use std::os::unix::ffi::OsStrExt;
+        let loader = word
+            .filter(|_| depth < MAX_SCRIPTS)
+            .and_then(|w| inspect_at(Path::new(std::ffi::OsStr::from_bytes(w)), depth + 1).ok())
+            .and_then(|interpreter| interpreter.loader);
+        return Ok(ProgramFile { dynamic: true, privileged, script: true, loader });
     }
+    let ehdr = &head[..n.min(64)];
     if n < 64 || &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
         return Err(io::Error::other("not a 64-bit little-endian ELF file"));
     }
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
     let phoff = u64::from_le_bytes(ehdr[32..40].try_into().expect("8 bytes"));
-    let (phentsize, phnum) = (u16_at(&ehdr, 54), u16_at(&ehdr, 56));
+    let (phentsize, phnum) = (u16_at(ehdr, 54), u16_at(ehdr, 56));
     // The table is read whole: only one of ELF's own entries, inside the
     // file, is, not what any header claims.
     const PHDR_SIZE: usize = 56;
@@ -318,9 +386,27 @@ pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
     f.seek(SeekFrom::Start(phoff))?;
     f.read_exact(&mut phdrs)?;
     const PT_INTERP: u32 = 3;
-    let dynamic =
-        phdrs.as_chunks::<PHDR_SIZE>().0.iter().any(|ph| u32::from_le_bytes([ph[0], ph[1], ph[2], ph[3]]) == PT_INTERP);
-    Ok(ProgramFile { dynamic, privileged, script: false })
+    let interp = phdrs
+        .as_chunks::<PHDR_SIZE>()
+        .0
+        .iter()
+        .find(|ph| u32::from_le_bytes([ph[0], ph[1], ph[2], ph[3]]) == PT_INTERP);
+    // The loader's path, NUL-terminated in the file: read only if it lies
+    // inside it, and no longer than a path can be.
+    let loader = interp.and_then(|ph| {
+        let at = |i: usize| u64::from_le_bytes(ph[i..i + 8].try_into().expect("8 bytes"));
+        let (offset, size) = (at(8), at(32));
+        if size == 0 || size > libc::PATH_MAX as u64 || offset.checked_add(size).is_none_or(|end| end > meta.len()) {
+            return None;
+        }
+        let mut name = vec![0u8; size as usize];
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        f.read_exact(&mut name).ok()?;
+        let name = name.split(|&b| b == 0).next().filter(|n| !n.is_empty())?;
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+    });
+    Ok(ProgramFile { dynamic: interp.is_some(), privileged, script: false, loader })
 }
 
 #[cfg(test)]
@@ -378,7 +464,61 @@ mod tests {
         let sh = resolve(&"sh".into()).unwrap();
         let p = inspect_program(&std::fs::canonicalize(sh).unwrap()).unwrap();
         assert!(p.dynamic && !p.privileged && !p.script, "{p:?}");
+        assert!(p.glibc_loader(), "{p:?}");
         let exe = std::env::current_exe().unwrap();
         assert!(inspect_program(&exe).unwrap().dynamic);
+    }
+
+    /// The names glibc gives its dynamic loader, and others'.
+    #[test]
+    fn glibc_loaders_are_told_by_name() {
+        for name in
+            ["ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1", "ld-linux.so.2", "ld-linux-armhf.so.3", "ld-2.31.so"]
+        {
+            assert!(glibc_loader_name(name), "{name}");
+        }
+        for name in
+            ["ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1", "ld-uClibc.so.0", "linker64", "libc.so.6", "ld-2.so"]
+        {
+            assert!(!glibc_loader_name(name), "{name}");
+        }
+        assert!(!glibc_loader_name("ld-linux-x86-64.so."));
+    }
+
+    /// A program's loader is read from its file; a script's is its
+    /// interpreter's, followed through scripts. A link under glibc's name
+    /// to another file is not glibc's loader.
+    #[test]
+    fn loaders_are_read_and_followed_through_scripts() {
+        let sh = std::fs::canonicalize(resolve(&"sh".into()).unwrap()).unwrap();
+        let loader = inspect_program(&sh).unwrap().loader.expect("sh names its loader");
+        assert!(is_glibc_loader(&loader), "{loader:?}");
+        let dir = std::env::temp_dir().join(format!("mv-loader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let script = |name: &str, line: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("{line}\necho\n")).unwrap();
+            path
+        };
+        let one = script("one", format!("#! {} -e", sh.display()));
+        let two = script("two", format!("#!{}", one.display()));
+        let gone = script("gone", "#!/nonexistent/interpreter".into());
+        for (path, expected) in [(&one, Some(&loader)), (&two, Some(&loader)), (&gone, None)] {
+            let p = inspect_program(path).unwrap();
+            assert!(p.script && p.dynamic, "{p:?}");
+            assert_eq!(p.loader.as_ref(), expected, "{path:?}");
+        }
+        // Named as glibc's, leading to another file; and leading to glibc's.
+        let other = dir.join("ld-musl-x86_64.so.1");
+        std::fs::write(&other, "").unwrap();
+        let disguised = dir.join(loader.file_name().unwrap());
+        std::os::unix::fs::symlink(&other, &disguised).unwrap();
+        assert!(!is_glibc_loader(&disguised));
+        std::fs::remove_file(&disguised).unwrap();
+        std::os::unix::fs::symlink(&loader, &disguised).unwrap();
+        assert!(is_glibc_loader(&disguised));
+        assert!(!is_glibc_loader(Path::new("/nonexistent/ld-linux-x86-64.so.2")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

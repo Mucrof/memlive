@@ -1419,11 +1419,25 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     let file = launch::inspect_program(&path).ok();
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
-    // The libraries its loader will map (not asked of a setuid program,
-    // whose loader would run it).
+    // The libraries its loader will map: asked only of glibc's loader, and
+    // not for a setuid program, since any other would run the program.
     let objects = match &file {
-        Some(f) if f.dynamic && !f.privileged => launch::loaded_objects(&path),
+        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_objects(&path),
         _ => Vec::new(),
+    };
+    // A dynamic loader other than glibc's (musl's, say) takes no agent,
+    // built for glibc: preloaded, it would keep the program from starting.
+    let loader_blocker: Option<String> = match &file {
+        Some(f) if f.dynamic && !f.privileged && !f.glibc_loader() => Some(match (&f.loader, f.script) {
+            (Some(loader), _) => {
+                format!("it is built for glibc, and the program's dynamic loader, {}, is not glibc's", loader.display())
+            }
+            (None, true) => {
+                "the interpreter the script's #! line names is statically linked, or could not be read".into()
+            }
+            (None, false) => "the program's dynamic loader could not be read".into(),
+        }),
+        _ => None,
     };
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
@@ -1432,6 +1446,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
         Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
+        Some(_) if loader_blocker.is_some() => loader_blocker.clone(),
         // A malloc library the agent follows; a malloc the program defines
         // itself is bound before any preloaded library.
         Some(_) if mv_trace::defines_malloc(&path.to_string_lossy()) => Some(
@@ -1461,6 +1476,18 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
                  filtered` keeps"
                     .into(),
             );
+        }
+    } else if let Some(why) = loader_blocker.as_deref().filter(|_| poll.alloc_via == AllocVia::Auto) {
+        // Said whatever traces the allocations instead.
+        match (root, poll.alloc) {
+            (_, Alloc::Off) => {}
+            (true, Alloc::Events) => {
+                notes.push(format!("the preload agent is not used: {why}; its allocations are traced with uprobes"))
+            }
+            (true, _) => {}
+            (false, _) => notes.push(format!(
+                "the preload agent is not used: {why}; allocations are not traced, since uprobes need root"
+            )),
         }
     } else if poll.alloc != Alloc::Off && !root {
         let why = agent_blocker.as_deref().unwrap_or("--alloc-via uprobes was asked for");
