@@ -41,16 +41,18 @@ int main(int argc, char **argv) {
 
 /// Damages its heap where the heap walker finds it, the size of a block's
 /// chunk leading past the end of the heap, says "ready", and sleeps; it
-/// allocates nothing after, so it runs on.
+/// allocates nothing after, so it runs on. The pointers are volatile: the
+/// compiler drops allocations nothing reads, and a write before a block.
 const DAMAGED_HEAP: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+void *volatile kept[100];
 int main(void) {
-    void *p[100];
-    for (int i = 0; i < 100; i++) p[i] = malloc(32);
+    for (int i = 0; i < 100; i++) kept[i] = malloc(32);
     printf("damaging\n"); /* stdout's buffer is allocated here */
-    ((size_t *)p[50])[-1] = ((size_t)1 << 40) | 1;
+    size_t *volatile size = (size_t *)kept[50] - 1;
+    *size = ((size_t)1 << 40) | 1;
     printf("ready\n");
     fflush(stdout);
     for (;;) pause();
