@@ -71,6 +71,12 @@
 //! returns; mviewer says the program may be wedged. A call that faults
 //! cannot go on: the thread gets its own registers back, and mviewer says
 //! the same.
+//!
+//! A thread that dies under the trace (the program killed during the
+//! calls, say) cannot be detached, and is collected instead: the kernel
+//! keeps a traced thread that ends a zombie for its tracer, and until a
+//! review found it, the program's parent could not reap the program
+//! before mviewer ended.
 
 use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -204,7 +210,7 @@ pub struct Thread {
     /// Test-only (set by [`pause_after_first_call`]): the first call made
     /// through [`Thread::call`], once it has parked, hangs with the
     /// thread's registers still hijacked, so that a test can kill mviewer at
-    /// that moment.
+    /// that moment, or the program, which ends the hang.
     pause_test: bool,
     /// Calls made through [`Thread::call`] so far.
     calls: u32,
@@ -222,12 +228,13 @@ pub struct Thread {
 static PAUSE_AFTER_FIRST_CALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For tests only: from now on, the first call made through a thread
-/// stopped later hangs for ever once parked in the stub, its registers
-/// still hijacked, so that a test can kill mviewer at that moment and see
-/// the program get its thread back. Never set by mviewer itself: until a
-/// review found it, the environment variable `MV_INJECT_PAUSE` set it, in
-/// every build, so that it hung every injection of an mviewer started with
-/// it.
+/// stopped later hangs once parked in the stub, its registers still
+/// hijacked, until the thread ends: so that a test can kill mviewer at
+/// that moment and see the program get its thread back, or kill the
+/// program and see its parent reap it while mviewer goes on. Never set by
+/// mviewer itself: until a review found it, the environment variable
+/// `MV_INJECT_PAUSE` set it, in every build, so that it hung every
+/// injection of an mviewer started with it.
 #[doc(hidden)]
 pub fn pause_after_first_call() {
     PAUSE_AFTER_FIRST_CALL.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -260,7 +267,7 @@ impl Thread {
             }
             if libc::ptrace(libc::PTRACE_INTERRUPT, t, 0, 0) != 0 {
                 let e = std::io::Error::last_os_error();
-                libc::ptrace(libc::PTRACE_DETACH, t, 0, 0);
+                let_go(pid, tid);
                 bail!("cannot stop thread {tid}: {e}");
             }
         }
@@ -706,11 +713,13 @@ impl Thread {
         self.calls += 1;
         // Test-only: hang with the thread parked in the stub, its registers
         // hijacked, so that a test can kill mviewer at that moment and see
-        // that the program gets its thread back.
+        // that the program gets its thread back; or kill the program, which
+        // ends the hang, and see that its parent can reap it while mviewer
+        // goes on.
         if self.pause_test && self.calls == 1 {
-            eprintln!("mv-inject: a call is parked in the stub at {:#x}", park.page);
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
+            eprintln!("mv-inject: a call is parked in the stub at {:#x} in thread {}", park.page, self.tid);
+            while !ended(self.pid, self.tid) {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
         Ok(result)
@@ -1326,13 +1335,12 @@ impl Drop for Thread {
     /// once mviewer's end of the pipe is closed; otherwise (a fault, a way
     /// out that did not bring it back, or a stop before the stub was made)
     /// its registers and mask are put back through ptrace, and the page, if
-    /// any, is left in place.
+    /// any, is left in place. A thread that died meanwhile is collected
+    /// rather than detached (see `let_go`).
     fn drop(&mut self) {
-        let tid = self.tid as libc::pid_t;
         if self.stranded {
             self.hangup = None;
-            // SAFETY: detaching a thread stopped under our ptrace.
-            unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+            let_go(self.pid, self.tid);
             return;
         }
         // Its registers may be set only while it is stopped.
@@ -1345,8 +1353,7 @@ impl Drop for Thread {
         {
             self.hangup = None;
             self.settle();
-            // SAFETY: detaching a thread stopped under our ptrace.
-            unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+            let_go(self.pid, self.tid);
             return;
         }
         self.hangup = None;
@@ -1355,9 +1362,75 @@ impl Drop for Thread {
         if self.masked {
             set_sigmask(self.tid, self.mask);
         }
-        // SAFETY: detaching a thread stopped under our ptrace.
-        unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, 0) };
+        let_go(self.pid, self.tid);
     }
+}
+
+/// Lets thread `tid` of process `pid`, traced by this thread, go: a
+/// stopped thread is detached (`PTRACE_DETACH`). One that died under the
+/// trace (the program killed during an injection, say) cannot be, and is
+/// collected instead (`waitid` for its exit). The kernel does not release
+/// a traced thread when it ends, as it does an untraced one: it keeps it a
+/// zombie that only its tracer sees, until the tracer waits for it or
+/// ends. Meanwhile the program's parent cannot reap the program: its main
+/// thread, if it is that thread, is a zombie only the tracer sees, and is
+/// otherwise reaped only once the program's other threads are gone. found
+/// by a review: a shell or a supervisor waited for a program killed during
+/// an injection until mviewer ended.
+///
+/// Collected, a thread other than the main one is released, and the
+/// program's parent is told of the main thread if it was the last; the
+/// main thread goes back to its parent, which reaps it with its own exit
+/// status, as if it had never been traced. A dying thread takes a moment
+/// to end, and the main thread can be collected only once the program's
+/// other threads are gone, which takes them a moment after a kill: the
+/// thread is looked for every millisecond, for at most two seconds, past
+/// which one that has not died (one that could not be stopped), or a main
+/// thread whose other threads live on, stays traced until this thread
+/// ends. The main thread of a child of mviewer's is left alone: mviewer's
+/// own wait for its child reaps it through the trace, with its exit
+/// status, which collecting it here would take from that wait.
+fn let_go(pid: u32, tid: u32) {
+    // SAFETY: a plain ptrace request on a thread id.
+    if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, 0) } == 0 {
+        return;
+    }
+    if tid == pid && parent_of(pid) == Some(std::process::id()) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: plain data, filled by waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out-parameter; the exit of this one thread.
+        let r = unsafe {
+            libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::__WALL)
+        };
+        // Collected; or none to collect (ECHILD): not traced, or gone.
+        // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
+        if r != 0 || unsafe { info.si_pid() } != 0 || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The process id of the parent of process `pid`, from its status file.
+fn parent_of(pid: u32) -> Option<u32> {
+    let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+    let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"PPid:"))?;
+    std::str::from_utf8(field).ok()?.trim().parse().ok()
+}
+
+/// Whether thread `tid` of process `pid` has ended: gone, or a zombie.
+fn ended(pid: u32, tid: u32) -> bool {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return true;
+    };
+    // The state follows the name, which is in parentheses and may hold any
+    // byte, a parenthesis too.
+    let state = stat.iter().rposition(|&b| b == b')').and_then(|i| stat[i + 1..].trim_ascii_start().first().copied());
+    matches!(state, Some(b'Z' | b'X') | None)
 }
 
 /// The parking stub's code ([`regs::stub`]) and the offsets in it of its
@@ -1713,6 +1786,38 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert!(status.success(), "the call made with MV_INJECT_PAUSE set failed: {status}");
+    }
+
+    /// A child of the test killed while its main thread is stopped keeps
+    /// its exit status for its parent. A thread that dies under the trace is
+    /// now collected when it is let go, but not the main thread of a child
+    /// of the tracer's own: the parent's wait reaps it through the trace,
+    /// and collecting it would take its status from that wait, which would
+    /// then find no child.
+    #[test]
+    fn a_child_killed_while_stopped_keeps_its_exit_status_for_its_parent() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
+        let pid = child.0.id();
+        let t = match Thread::stop(pid, pid) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        // SAFETY: a plain system call, to a child of the test.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        drop(t);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match child.0.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                other => panic!("the parent could not reap its child: {other:?}"),
+            }
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "the parent saw {status}");
     }
 
     /// The parking stub, run in this process: entered as a call returning

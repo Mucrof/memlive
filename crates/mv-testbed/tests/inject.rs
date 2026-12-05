@@ -496,7 +496,9 @@ const STAND_IN: &str = "MV_INJECT_STAND_IN";
 /// then it reads the rings, the events going nowhere. With "+detach" after
 /// the mode, it detaches after a second, as mviewer does when it quits. It
 /// says "ready PID" once it reads, and "detached" after detaching, then
-/// waits to be killed. Does nothing otherwise.
+/// waits to be killed. With "+stay" after "inject", a load that fails is
+/// said ("failed ERROR"), and the stand-in then waits to be killed, as
+/// mviewer goes on after a load that failed. Does nothing otherwise.
 #[test]
 fn stand_in_for_mviewer() {
     let Ok(what) = std::env::var(STAND_IN) else { return };
@@ -505,16 +507,27 @@ fn stand_in_for_mviewer() {
         Some(mode) => (mode, true),
         None => (mode, false),
     };
+    let (mode, stay) = match mode.strip_suffix("+stay") {
+        Some(mode) => (mode, true),
+        None => (mode, false),
+    };
     let (tx, rx) = mv_core::pipeline();
     let clock = mv_proc::clock::monotonic_ns;
     let (reader, pid) = if mode == "inject" {
         let pid = arg.parse().expect("a pid");
         // A test asks for the first call to hang once parked, to kill this
-        // stand-in at that moment.
+        // stand-in, or the program, at that moment.
         if std::env::var_os("MV_INJECT_PAUSE").is_some() {
             mv_proc::inject::pause_after_first_call();
         }
-        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+        let loaded = Agent::inject(pid, &AgentConfig::default());
+        if stay && let Err(e) = &loaded {
+            println!("failed {e:#}");
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        let agent = loaded.expect("loading the agent");
         (agent.start(pid, tx, clock, None).expect("starting the agent reader"), pid)
     } else {
         let agent = Agent::create(&AgentConfig::default()).expect("making the agent");
@@ -1041,6 +1054,96 @@ fn mviewer_killed_mid_injection_leaves_the_program() {
     assert!(pair_ns(&lines, 2) > 0.0, "the program stopped allocating");
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
     assert!(!maps.lines().any(|l| l.contains(" rwxp ")), "the stub's page is left in the program:\n{maps}");
+}
+
+/// Its main thread computes for ever and never makes a system call, so
+/// that the injector passes it over; a second thread waits in `pause`, and
+/// the calls are made by it. Says "ready" from the second thread.
+const BUSY_MAIN: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+static void *waiter(void *arg) {
+    (void)arg;
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, waiter, 0);
+    for (volatile unsigned long n = 0;; n++) {
+    }
+}
+"#;
+
+/// A program killed (`kill -9`) while an injected call is parked in one of
+/// its threads is reaped by its parent at once, while mviewer goes on, and
+/// the parent sees it killed by SIGKILL, as without mviewer (found by a
+/// review): the thread, dead under the trace, stayed a zombie that only mviewer
+/// saw, and the parent's wait went on until mviewer ended. A stand-in injects
+/// with `MV_INJECT_PAUSE` set, so that the first call parks, and stays after
+/// its load fails, as mviewer does. The calls are made by the main thread of
+/// `CHURN`, which can be collected only once the program's other threads are
+/// gone, and by the second thread of `BUSY_MAIN`, which holds back the main
+/// thread until it is collected.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_program_killed_mid_injection_is_reaped_by_its_parent() {
+    use std::os::unix::process::ExitStatusExt;
+    if !able() {
+        return;
+    }
+    let (Some(churn), Some(busy)) = (build("churn", CHURN), build_with("busy_main", BUSY_MAIN, &["-pthread"])) else {
+        eprintln!("skipped: gcc could not build the programs");
+        return;
+    };
+    let mut not_reaped = Vec::new();
+    for (exe, by_main) in [(churn, true), (busy, false)] {
+        let by = if by_main { "its main thread" } else { "another of its threads" };
+        let (mut child, _stdin, lines) = spawn(Command::new(&exe));
+        let pid = child.0.id();
+        // Up before the injection.
+        wait_for(&lines, if by_main { "ns" } else { "ready" });
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"])
+            .env(STAND_IN, format!("inject+stay {pid}"))
+            .env("MV_INJECT_PAUSE", "1");
+        let (mut helper, _helper_stdin, said) = spawn(cmd);
+        // The injector names the thread the call is parked in.
+        let parked = loop {
+            let line = next_line(&said);
+            assert!(!line.split_whitespace().any(|w| w == "failed"), "the load failed before its first call: {line}");
+            if line.contains("parked") {
+                break line;
+            }
+        };
+        let tid = after::<u32>(&parked, "thread").expect("the thread the call is parked in");
+        assert_eq!(tid == pid, by_main, "the call is parked in thread {tid} of process {pid}");
+        // SAFETY: a plain system call.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        let killed = Instant::now();
+        let reaped = loop {
+            if let Some(status) = child.0.try_wait().expect("waiting for the program") {
+                break Some((status, killed.elapsed()));
+            }
+            if killed.elapsed() >= Duration::from_secs(5) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The stand-in lives on: its end would let the program go.
+        assert!(helper.0.try_wait().unwrap().is_none(), "the stand-in for mviewer ended");
+        match reaped {
+            Some((status, took)) => {
+                eprintln!("the call parked in {by}: the program was reaped {took:?} after the kill");
+                assert_eq!(status.signal(), Some(libc::SIGKILL), "the call parked in {by}: the parent saw {status}");
+            }
+            None => not_reaped.push(format!("the call parked in {by}: the program was not reaped within 5 s")),
+        }
+    }
+    assert!(not_reaped.is_empty(), "killed, the program was not reaped by its parent: {}", not_reaped.join("; "));
 }
 
 /// A library that brings its own allocator: a malloc and a free of its own
