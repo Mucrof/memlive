@@ -1169,6 +1169,13 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     let terminal = started.then(saved_terminal).flatten();
     // With -f, the tracer and the agent follow children from their fork.
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
+    // Ended while serve waited for its first viewer, the process may have
+    // given its pid to another, root's maybe, which collecting by the pid
+    // would stop for a heap walk, and load the agent into with --alloc-via
+    // agent (found by a review): nothing starts.
+    if pin.ended() {
+        bail!("process {pid} ended before collection started");
+    }
     let c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     if !pin.holds() {
         c.stop();

@@ -97,3 +97,134 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
     drop(viewer);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The arguments of clone3, up to `set_tid_size` (Linux 5.5 on).
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+}
+
+/// A process of the test's own under pid `pid` (clone3's `set_tid`, which
+/// needs root), as a process started later may be given the pid of one
+/// that ended: root's, here. It waits for signals; killed and reaped when
+/// dropped, and killed when the thread that made it ends.
+struct Successor(u32);
+
+impl Successor {
+    fn start(pid: u32) -> Successor {
+        let tid = [pid as libc::pid_t];
+        let args = CloneArgs {
+            exit_signal: libc::SIGCHLD as u64,
+            set_tid: tid.as_ptr() as u64,
+            set_tid_size: 1,
+            ..CloneArgs::default()
+        };
+        // SAFETY: clone3 without CLONE_VM, so the child runs on a copy of
+        // this process's memory; it makes nothing but system calls.
+        let ret = unsafe { libc::syscall(libc::SYS_clone3, &args as *const CloneArgs, size_of::<CloneArgs>()) };
+        if ret == 0 {
+            // SAFETY: plain system calls, in the child alone.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(ret > 0, "clone3: {}", std::io::Error::last_os_error());
+        assert_eq!(ret as u32, pid);
+        Successor(pid)
+    }
+}
+
+impl Drop for Successor {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls on the test's own child.
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// `sudo mviewer serve PID` holds the process from its start, and waits for a
+/// first viewer before it collects anything. Should the process end meanwhile,
+/// and its pid go to another process, root's here, serve starts nothing for
+/// that one when the viewer connects: before, it stopped it to walk its heap,
+/// and with `--alloc-via agent` loaded the agent into it. As root only.
+#[test]
+fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
+    if !is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("mviewer-serve-first-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (run, args) in [&[][..], &["--alloc-via", "agent"][..]].into_iter().enumerate() {
+        // A socket of its own: one that ends early leaves its socket.
+        let socket = dir.join(format!("serve-{run}.sock"));
+        let mut target = Command::new("sleep").arg("600").spawn().expect("starting sleep");
+        let pid = target.id();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mviewer"));
+        cmd.args(["serve", &pid.to_string(), "--socket"])
+            .arg(&socket)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        // Root's own socket, in a directory root made.
+        for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
+            cmd.env_remove(var);
+        }
+        let mut s = Serve { serve: cmd.spawn().expect("starting mviewer serve"), program: Vec::new() };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "serve never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The program ends, its parent reaps it, and the pid goes to root's
+        // process before anyone views.
+        target.kill().unwrap();
+        target.wait().unwrap();
+        let successor = Successor::start(pid);
+        let viewer = UnixStream::connect(&socket).expect("connecting to serve");
+        // Whatever serve stops shows a tracer in its status, and the agent
+        // shows in its mappings.
+        let watched = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < watched {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            let tracer = status.lines().find_map(|l| l.strip_prefix("TracerPid:")).map(str::trim);
+            assert_eq!(tracer, Some("0"), "serve {args:?} traced the process given the pid");
+            let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+            let agent = maps.contains("libmv_agent") || maps.contains("mviewer-agent");
+            assert!(!agent, "serve {args:?} loaded the agent into the process given the pid:\n{maps}");
+        }
+        let status = loop {
+            if let Some(status) = s.serve.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "serve {args:?} went on");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut said = String::new();
+        s.serve.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+        assert!(!status.success() && said.contains("ended before collection started"), "{args:?} {status}: {said}");
+        drop((viewer, successor));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
