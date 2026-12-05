@@ -3,7 +3,13 @@
 //!
 //! Every program first checks that the current task belongs to the target:
 //! its thread group id must be in `TARGETS`. That check is a single hash
-//! lookup, so the programs cost other processes almost nothing.
+//! lookup, so the programs cost other processes almost nothing, except
+//! `sched_process_exit`, which first removes the exiting thread's entries
+//! from five hash maps, for every thread that exits on the machine. They
+//! cannot wait for the check: a process sharing the target's memory leaves
+//! `TARGETS` at its first thread's exit, or as it executes a program when
+//! children are not followed, while threads of its own that hold entries
+//! may still run.
 //!
 //! System calls are traced in two halves. At entry the arguments and the
 //! time are stashed in `STASH`, keyed by thread id. At exit, if the call
