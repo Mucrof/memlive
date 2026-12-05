@@ -69,7 +69,7 @@ fn captures_a_child_s_memory_while_its_threads_are_stopped() {
     let end = mine.iter().map(|v| v.end).max().unwrap();
     let req = CaptureRequest { start: file.start, end, label: "mark 1".into() };
     let before = mv_proc::clock::monotonic_ns();
-    let (ts, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    let (ts, c) = capture(pid, None, &req, mv_proc::clock::monotonic_ns).unwrap();
     assert!(ts >= before && c.stopped_ns > 0, "stamped when the threads stopped, for {} ns", c.stopped_ns);
     assert_eq!(&*c.label, "mark 1");
     // Its code, which nothing writes (unlike the relocated data the
@@ -91,7 +91,7 @@ fn captures_a_child_s_memory_while_its_threads_are_stopped() {
     // The stack: its top is in RAM, most of the rest was never touched.
     let stack = vmas.iter().find(|v| v.name.as_deref() == Some("[stack]")).unwrap();
     let req = CaptureRequest { start: stack.start, end: stack.end, label: "mark 2".into() };
-    let (_, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    let (_, c) = capture(pid, None, &req, mv_proc::clock::monotonic_ns).unwrap();
     let (by, unmapped) = c.bytes_by_state();
     assert!(by[PageCopy::Copied as usize] > 0 && by[PageCopy::NotInRam as usize] > 0, "{by:?}");
     assert_eq!((by.iter().sum::<u64>(), unmapped), (stack.end - stack.start, 0));

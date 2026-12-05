@@ -1865,7 +1865,14 @@ impl Collectors {
             target.residency = "off (--no-pages)".into();
             None
         } else {
-            match ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps.clone(), focus.clone(), tx.clone()) {
+            match ResidencyWatcher::spawn(
+                pid,
+                pin.clone(),
+                ResidencyConfig::default(),
+                maps.clone(),
+                focus.clone(),
+                tx.clone(),
+            ) {
                 Ok(w) => {
                     target.residency = w.method().label().into();
                     cfg.publish_maps = Some(maps.clone());
@@ -1881,9 +1888,10 @@ impl Collectors {
         // view, so they need them too.
         let access = residency
             .is_some()
-            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, maps.clone(), focus.clone(), tx.clone()));
-        let sharing =
-            residency.is_some().then(|| mv_proc::sharing::SharingWatcher::spawn(pid, maps, focus.clone(), tx.clone()));
+            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, pin.clone(), maps.clone(), focus.clone(), tx.clone()));
+        let sharing = residency
+            .is_some()
+            .then(|| mv_proc::sharing::SharingWatcher::spawn(pid, pin.clone(), maps, focus.clone(), tx.clone()));
         // The heap walker and pointer scans stop the program's threads with
         // ptrace, which needs root or a program mviewer started (or one of
         // its descendants). When attaching while allocations are traced,
@@ -1897,9 +1905,9 @@ impl Collectors {
             let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
             mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
         });
-        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
         // Copies of memory contents stop the threads too.
-        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, tx.clone(), monotonic_ns));
+        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
         // The poller owns a launched child: it collects the exit status and
         // terminates the program when dropped.
         let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());

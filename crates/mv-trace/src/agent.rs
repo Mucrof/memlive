@@ -446,7 +446,9 @@ impl Agent {
         let detach = self.shared.clone();
         let fault_tx = tx.clone();
         let fault_streams = streams.clone();
-        let target = Proc::new(tx, translator, None, None);
+        // The target's start time, to tell it from a process given its pid
+        // after its end.
+        let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t));
         let reader = Reader {
             shared: self.shared,
             stop: stop.clone(),
@@ -467,6 +469,7 @@ impl Agent {
             first_ring: 0,
             round: 0,
             unknown: 0,
+            pin: self.pin.clone(),
         };
         let thread = thread::Builder::new()
             .name("mv-agent".into())
@@ -1056,6 +1059,8 @@ struct Reader {
     round: usize,
     /// Records of a process the reader did not know, which went nowhere.
     unknown: u64,
+    /// The program, pinned when collection started (see [`Agent::with_pin`]).
+    pin: Option<Arc<mv_proc::target::Pin>>,
 }
 
 /// How long the reader waits for room in a full pipeline once asked to
@@ -1725,18 +1730,26 @@ impl Reader {
     /// exec wrappers, which preload it, but not through the `execl` forms,
     /// with an environment that drops it, or when it is setuid. Then the
     /// rings are no longer mapped there, which the reader says once.
+    /// Nothing is read once the program has ended: its pid may name another
+    /// process by then, which its pin tells, or else its start time; and what
+    /// was read is the program's only if it had not ended when reading was
+    /// over.
     fn check_exec(&mut self) {
-        if !self.injected || self.warned_exec || !process_state(self.pid).is_some_and(|(_, alive)| alive) {
+        let ended = |r: &Reader| r.pin.as_deref().is_some_and(mv_proc::target::Pin::ended) || !r.alive(r.pid);
+        if !self.injected || self.warned_exec || ended(&*self) {
             return;
         }
         let Ok(maps) = crate::read_text(format!("/proc/{}/maps", self.pid)) else { return };
         if maps.contains("mviewer-agent-rings") {
             return;
         }
-        self.warned_exec = true;
         let program = std::fs::read_link(format!("/proc/{}/exe", self.pid))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "another program".into());
+        if ended(&*self) {
+            return;
+        }
+        self.warned_exec = true;
         if let Some(p) = self.procs.get(&self.pid) {
             let text = format!(
                 "the program executed {program} without the agent loaded into it: its allocations are no longer traced"
