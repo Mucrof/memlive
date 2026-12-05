@@ -2057,13 +2057,18 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     }
     let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or_default();
     drop(stopping);
-    eprint!("{}", mv_tui::messages::exit_report(&ends));
+    // The terminal may hang up after it was looked at, as the collectors
+    // stop: a write that fails is no panic.
+    {
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{}", mv_tui::messages::exit_report(&ends));
+    }
     for k in &kept {
-        eprintln!("{}", k.report);
+        say!("{}", k.report);
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        eprintln!("replay them together with: mviewer replay {}", files.join(" "));
+        say!("replay them together with: mviewer replay {}", files.join(" "));
     }
     result
 }
