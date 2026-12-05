@@ -68,9 +68,11 @@
 //! frames may hold a lock (the loader's, an arena's) that every other
 //! thread would then wait for, for ever. The thread is let go inside the
 //! call, its signals still blocked, and parks in the stub when the call
-//! returns; mviewer says the program may be wedged. A call that faults
-//! cannot go on: the thread gets its own registers back, and mviewer says
-//! the same.
+//! returns; mviewer says the program may be wedged. No other call is made
+//! through it, which would take it out of the call (the agent's load,
+//! closing its files after its `dlopen` had not returned in time, did so
+//! until a review found it). A call that faults cannot go on: the thread
+//! gets its own registers back, and mviewer says the same.
 //!
 //! A thread that dies under the trace (the program killed during the
 //! calls, say) cannot be detached, and is collected instead: the kernel
@@ -238,6 +240,20 @@ static PAUSE_AFTER_FIRST_CALL: std::sync::atomic::AtomicBool = std::sync::atomic
 #[doc(hidden)]
 pub fn pause_after_first_call() {
     PAUSE_AFTER_FIRST_CALL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long an injected call may run before it is left to finish by itself
+/// (see the module documentation), in milliseconds: ten seconds, or what a
+/// test set with [`call_deadline`].
+static CALL_DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+
+/// For tests only: from now on, an injected call that has not returned
+/// within `limit`, rather than ten seconds, is left to finish by itself,
+/// so that a test can have one do so without waiting ten seconds. Never
+/// set by mviewer itself.
+#[doc(hidden)]
+pub fn call_deadline(limit: Duration) {
+    CALL_DEADLINE_MS.store(limit.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Bytes of the thread's stack left alone below its stack pointer: the red
@@ -751,7 +767,26 @@ impl Thread {
 
     /// Sets the thread's registers for a call of `func` with `args` and the
     /// return address `ret`, and lets it run. Does not wait.
+    ///
+    /// Refused once a call has not returned in time: the thread is inside
+    /// it, which it must be left to finish (see the module documentation),
+    /// and a new call would take it out of it, its frames abandoned with
+    /// what they hold. Until a review found it, the agent's load, once its
+    /// `dlopen` had not returned in time, closed its memory files through
+    /// the same thread, which left the dynamic loader's lock held for ever,
+    /// and every later `dlopen` of the program's waiting for it. Refused
+    /// too after a call that did not return as it should (a fault), the
+    /// thread's state being in doubt.
     fn launch(&mut self, func: u64, args: &[Arg], ret: u64) -> Result<()> {
+        if self.stranded {
+            bail!(
+                "thread {} is still inside a call that did not return in time: no other call is made through it",
+                self.tid
+            );
+        }
+        if !self.healthy {
+            bail!("a call through thread {} did not return as it should: no other call is made through it", self.tid);
+        }
         if args.len() > 6 {
             bail!("at most six arguments");
         }
@@ -787,11 +822,13 @@ impl Thread {
 
     /// Runs the thread until it returns into the parking stub (a program
     /// counter in its wait, `loop_start..loop_end`), reading the result
-    /// from `slot`; or at most ten seconds. On a timeout the thread is left
-    /// stopped inside the call, for `Drop` to let go there.
+    /// from `slot`; or at most ten seconds ([`CALL_DEADLINE_MS`]). On a
+    /// timeout the thread is left stopped inside the call, for `Drop` to let
+    /// go there.
     fn run_until_parked(&mut self, park: &Park) -> Result<u64> {
         let tid = self.tid as libc::pid_t;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let limit = Duration::from_millis(CALL_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed));
+        let deadline = Instant::now() + limit;
         loop {
             // A little time to make progress, then a look.
             std::thread::sleep(Duration::from_micros(200));
@@ -806,8 +843,9 @@ impl Thread {
             if Instant::now() >= deadline {
                 self.stranded = true;
                 bail!(
-                    "the call into the program did not return in 10 s; thread {} is left to finish it and park, and \
+                    "the call into the program did not return in {} s; thread {} is left to finish it and park, and \
                      the program may be wedged meanwhile",
+                    limit.as_secs_f64(),
                     self.tid
                 );
             }

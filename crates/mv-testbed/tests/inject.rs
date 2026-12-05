@@ -498,7 +498,9 @@ const STAND_IN: &str = "MV_INJECT_STAND_IN";
 /// says "ready PID" once it reads, and "detached" after detaching, then
 /// waits to be killed. With "+stay" after "inject", a load that fails is
 /// said ("failed ERROR"), and the stand-in then waits to be killed, as
-/// mviewer goes on after a load that failed. Does nothing otherwise.
+/// mviewer goes on after a load that failed. `MV_INJECT_DEADLINE_MS` sets
+/// how long an injected call may run before it is left to finish by itself
+/// (ten seconds otherwise). Does nothing otherwise.
 #[test]
 fn stand_in_for_mviewer() {
     let Ok(what) = std::env::var(STAND_IN) else { return };
@@ -519,6 +521,11 @@ fn stand_in_for_mviewer() {
         // stand-in, or the program, at that moment.
         if std::env::var_os("MV_INJECT_PAUSE").is_some() {
             mv_proc::inject::pause_after_first_call();
+        }
+        // A test has a call left to finish by itself sooner than after ten
+        // seconds.
+        if let Some(ms) = std::env::var("MV_INJECT_DEADLINE_MS").ok().and_then(|v| v.parse().ok()) {
+            mv_proc::inject::call_deadline(Duration::from_millis(ms));
         }
         let loaded = Agent::inject(pid, &AgentConfig::default());
         if stay && let Err(e) = &loaded {
@@ -2430,4 +2437,141 @@ fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
     }
     eprintln!("{loaded} loads of 10 went through");
     assert!(loaded > 0, "no load went through");
+}
+
+/// Holds the dynamic loader's lock of its list of objects for a while, from
+/// a thread inside a `dl_iterate_phdr` callback, so that a `dlopen` made
+/// meanwhile, which takes the loader's lock of loading first, waits for it.
+/// Lines on its input: "hold N" starts that thread, which says "holding"
+/// once inside, holds the lock for N seconds, then says "released"; "open"
+/// has a new thread `dlopen` the math library while the main thread waits
+/// up to five seconds for it, then says "opened", or "HANG" if it has not
+/// returned ("failed" if it failed); any other line, "ok". The main thread
+/// waits in `read` meanwhile: the thread an injection chooses.
+const LOADER_HOLDER: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+static int hold_secs;
+static int inside(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)info; (void)size; (void)data;
+    printf("holding\n");
+    fflush(stdout);
+    sleep(hold_secs);
+    return 1;
+}
+static void *holder(void *arg) {
+    dl_iterate_phdr(inside, 0);
+    printf("released\n");
+    fflush(stdout);
+    return arg;
+}
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+static int opened;
+static void *opener(void *arg) {
+    void *h = dlopen("libm.so.6", RTLD_NOW);
+    pthread_mutex_lock(&mu);
+    opened = h ? 1 : -1;
+    pthread_cond_signal(&cv);
+    pthread_mutex_unlock(&mu);
+    return arg;
+}
+int main(void) {
+    printf("ready\n");
+    fflush(stdout);
+    char line[64];
+    while (fgets(line, sizeof line, stdin)) {
+        if (strncmp(line, "hold ", 5) == 0) {
+            hold_secs = atoi(line + 5);
+            pthread_t t;
+            pthread_create(&t, 0, holder, 0);
+            pthread_detach(t);
+            continue;
+        }
+        if (strncmp(line, "open", 4) == 0) {
+            opened = 0;
+            pthread_t t;
+            pthread_create(&t, 0, opener, 0);
+            pthread_detach(t);
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_sec += 5;
+            pthread_mutex_lock(&mu);
+            while (!opened && pthread_cond_timedwait(&cv, &mu, &until) == 0) {}
+            int r = opened;
+            pthread_mutex_unlock(&mu);
+            printf(r == 1 ? "opened\n" : r == 0 ? "HANG\n" : "failed\n");
+        } else {
+            printf("ok\n");
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// The first of `words` that the program says, passing over its other
+/// lines.
+fn first_of<'a>(lines: &Receiver<String>, words: &[&'a str]) -> &'a str {
+    loop {
+        let line = next_line(lines);
+        if let Some(w) = words.iter().find(|w| line.split_whitespace().any(|l| l == **w)) {
+            return w;
+        }
+    }
+}
+
+/// A load whose `dlopen` does not return in time leaves the program its
+/// dynamic loader: the thread that made the call is left inside it to
+/// finish, and no other call is made through it. Until a review found it,
+/// the load's cleanup closed the agent's memory files through that thread,
+/// which took it out of `dlopen` with the loader's lock held, and every
+/// later `dlopen` of the program's, from any other thread, waited for ever.
+/// Here a thread of the program holds the loader's other lock for four
+/// seconds, which the injected `dlopen` waits for, and calls are left to
+/// finish after one second rather than ten.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_load_that_did_not_return_in_time_leaves_the_program_its_loader() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("loader_holder", LOADER_HOLDER, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    writeln!(stdin, "hold 4").unwrap();
+    wait_for(&lines, "holding");
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "stand_in_for_mviewer", "--nocapture", "--test-threads=1"])
+        .env(STAND_IN, format!("inject+stay {pid}"))
+        .env("MV_INJECT_DEADLINE_MS", "1000");
+    let (_helper, _helper_stdin, said) = spawn(cmd);
+    let failed = loop {
+        let line = next_line(&said);
+        assert!(!line.split_whitespace().any(|w| w == "ready"), "the agent loaded while the loader's lock was held");
+        if line.split_whitespace().any(|w| w == "failed") {
+            break line;
+        }
+    };
+    assert!(failed.contains("did not return"), "the load failed otherwise: {failed}");
+    wait_for(&lines, "released");
+    // The thread left inside `dlopen` finishes it now, parks, and leaves
+    // the stub with its own state: the program reads its input again.
+    writeln!(stdin, "ping").unwrap();
+    wait_for(&lines, "ok");
+    writeln!(stdin, "open").unwrap();
+    let opened = first_of(&lines, &["opened", "HANG", "failed"]);
+    assert_eq!(opened, "opened", "a dlopen of another thread after the load was left to finish");
+    assert!(runs(pid), "the program died");
 }
