@@ -83,8 +83,12 @@ fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
 /// the walk.
 fn walk_case(program: &str, args: &[&str]) -> HeapWalk {
     let running = launch(program, args);
-    let (_, walk) = mv_proc::heapwalk::walk_process(running.child.id(), 50, mv_proc::clock::monotonic_ns)
-        .expect("walking the heap");
+    let (_, walk) = mv_proc::heapwalk::walk_process(
+        running.child.id(),
+        mv_core::walk::WalkBound::Budget,
+        mv_proc::clock::monotonic_ns,
+    )
+    .expect("walking the heap");
     check(&walk, &running.blocks);
     assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
     walk
@@ -123,8 +127,12 @@ fn a_static_program_whose_main_arena_is_not_contiguous_is_walked() {
 /// freed a run of its blocks, and the tops.
 fn trim_case(program: &str) {
     let mut running = launch(program, &["threads"]);
-    let (_, walk) = mv_proc::heapwalk::walk_process(running.child.id(), 50, mv_proc::clock::monotonic_ns)
-        .expect("walking the heap");
+    let (_, walk) = mv_proc::heapwalk::walk_process(
+        running.child.id(),
+        mv_core::walk::WalkBound::Budget,
+        mv_proc::clock::monotonic_ns,
+    )
+    .expect("walking the heap");
     check(&walk, &running.blocks);
     assert!(walk.arenas.iter().all(|a| a.trim_known), "residency of the ranges not read");
     let estimate: u64 = walk.arenas.iter().map(|a| a.trim_resident()).sum();

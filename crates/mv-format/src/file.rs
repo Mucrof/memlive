@@ -70,11 +70,14 @@ const FOOTER_MAGIC: &[u8; 8] = b"MVRINDEX";
 /// file (the tool, its commit), the machine's architecture and page size, and
 /// how changes were collected; version 24, losses by kind, collectors' warnings
 /// and failures and the collection method as events, and the ledger they make
-/// in the model, which keyframes carry. Older files cannot be read: neither
-/// their keyframes nor their events decode with the newer model. From version
-/// 23 on, a build that cannot read a file still reads its prefix, and its
-/// refusal names the build that wrote the file.
-pub const VERSION: u32 = 24;
+/// in the model, which keyframes carry; version 25, in the model's account of
+/// the latest heap walk, the blocks it found that it could not check against
+/// frees newer than it; version 26, how the program ended beyond its status:
+/// whether it dumped core, and whether the out-of-memory killer killed it.
+/// Older files cannot be read: neither their keyframes nor their events decode
+/// with the newer model. From version 23 on, a build that cannot read a file
+/// still reads its prefix, and its refusal names the build that wrote the file.
+pub const VERSION: u32 = 26;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

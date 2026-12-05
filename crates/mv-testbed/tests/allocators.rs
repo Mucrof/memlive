@@ -7,12 +7,19 @@
 //! looks for; without them the case is skipped. The uprobe tests need
 //! root: run the test binary with sudo (`cargo test -p mv-testbed
 //! --no-run` prints it).
+//!
+//! Rust programs whose global allocator is an allocator crate's (`rust/`, built
+//! by the build script from crates.io) are traced as mviewer itself chooses,
+//! launched and attached: these tests run this build's `mviewer record`, which
+//! must have been built (`cargo build --release`).
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -271,5 +278,227 @@ fn uprobes_trace_programs_on_other_allocators_from_the_start() {
         phases(name, &mut t, &rx, false, true);
         drop(t);
         drop(tracer);
+    }
+}
+
+/// Rust programs whose global allocator is an allocator crate's
+/// (`rust/allocs.rs`), by the allocator each links in.
+#[allow(clippy::vec_init_then_push, reason = "each is there or not by its cfg")]
+fn rust_programs() -> Vec<(&'static str, &'static str)> {
+    let mut all = Vec::new();
+    #[cfg(rust_on_mimalloc)]
+    all.push(("mimalloc", env!("MV_ON_MIMALLOC")));
+    #[cfg(rust_on_jemalloc)]
+    all.push(("jemalloc", env!("MV_ON_JEMALLOC")));
+    if all.is_empty() {
+        eprintln!("skipped: the Rust programs on allocator crates were not built (the build script said why)");
+    }
+    all
+}
+
+/// What each site holds (bytes, blocks), by site.
+type Sites = BTreeMap<&'static str, Live>;
+
+const RUST_SITES: [&str; 5] = ["make_node", "make_buffer", "make_zeroed", "make_aligned", "grow_block"];
+
+/// The `mviewer` binary of this build, in the target directory this test
+/// runs from, so that the tests below take the path mviewer itself
+/// chooses. One older than the sources would test other code: building
+/// it is the caller's part (`cargo build --release`).
+fn mviewer() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let found = exe
+        .ancestors()
+        .map(|d| d.join("mviewer"))
+        .find(|p| p.is_file())
+        .expect("no mviewer binary in this build's target directory: build it first (cargo build --release)");
+    let built = found.metadata().unwrap().modified().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The sources the binary is built from: all but this crate's.
+    let mut dirs = vec![root.join("src")];
+    let crates = std::fs::read_dir(root.join("crates")).unwrap().flatten().map(|e| e.path());
+    dirs.extend(crates.filter(|c| !c.ends_with("mv-testbed")).map(|c| c.join("src")));
+    let mut newest = None;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let t = entry.metadata().unwrap().modified().unwrap();
+                if newest.as_ref().is_none_or(|(n, _)| t > *n) {
+                    newest = Some((t, path));
+                }
+            }
+        }
+    }
+    if let Some((t, path)) = newest {
+        assert!(
+            built >= t,
+            "{} is older than {}: build it first (cargo build --release)",
+            found.display(),
+            path.display()
+        );
+    }
+    found
+}
+
+/// A file of the test's in /tmp, where mviewer under sudo, which writes
+/// with the user's identity, may write too; removed when dropped.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(what: &str) -> Temp {
+        // The tests run side by side in one process: each file gets a
+        // number of its own.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("mviewer-r94-{}-{n}-{what}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Temp(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The site among [`RUST_SITES`] that a stack names: the function's last
+/// path segment (`on_mimalloc::allocs::make_node`).
+fn rust_site(model: &Model, stack: u32) -> Option<&'static str> {
+    let site = model.heap().stack(stack)?.site()?;
+    let function = site.split(['(', '[', ' ']).next()?;
+    let last = function.rsplit("::").next()?;
+    RUST_SITES.iter().copied().find(|s| *s == last)
+}
+
+/// The program's own account of what each site holds.
+fn reported(path: &Path) -> BTreeMap<&'static str, Live> {
+    let text = std::fs::read_to_string(path).expect("the program's report");
+    text.lines()
+        .map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let site = RUST_SITES.iter().copied().find(|s| *s == f[1]).unwrap();
+            (site, (f[2].parse().unwrap(), f[3].parse().unwrap()))
+        })
+        .collect()
+}
+
+/// What each site holds at the end of the recording at `path`, and the
+/// events lost.
+fn recorded(path: &Path) -> (BTreeMap<&'static str, Live>, u64) {
+    let mut player = mv_format::Player::new(mv_format::Reader::open(path).expect("the recording"));
+    player.seek_index(player.total_events()).unwrap();
+    let model = player.model();
+    let mut sites = BTreeMap::new();
+    for (_, al) in model.heap().allocations() {
+        let Some(site) = rust_site(model, al.stack) else { continue };
+        let s = sites.entry(site).or_insert((0, 0));
+        (s.0, s.1) = (s.0 + al.size as i64, s.1 + 1);
+    }
+    (sites, model.lost_events())
+}
+
+/// `mviewer record` of a Rust program on an allocator crate, launched
+/// (`record -- PROGRAM`) or attached to (`record -p PID`), as mviewer
+/// chooses to trace it: what `record` printed, the program's own account
+/// of what each site holds when it exits, and the recording's.
+fn record_rust(program: &str, attach: bool) -> (String, Sites, (Sites, u64)) {
+    let (report, recording) = (Temp::new("report"), Temp::new("recording.mvr"));
+    let mut record = Command::new(mviewer());
+    record.arg("record").arg("-o").arg(&recording.0).stdin(Stdio::null()).stderr(Stdio::piped());
+    let printed = if attach {
+        let mut t = Testbed::new(command(program).arg(&report.0).spawn().expect("starting the program"));
+        assert_eq!(t.line(), "ready");
+        let mut mv = record.arg("-p").arg(t.child.id().to_string()).spawn().expect("starting mviewer record");
+        // Its first line says what it records with, once it does.
+        let mut stderr = BufReader::new(mv.stderr.take().unwrap());
+        let mut printed = String::new();
+        while !printed.contains("events:") {
+            assert!(stderr.read_line(&mut printed).unwrap() > 0, "mviewer record ended: {printed}");
+        }
+        writeln!(t.stdin, "go").unwrap();
+        std::io::Read::read_to_string(&mut stderr, &mut printed).unwrap();
+        assert!(mv.wait().unwrap().success(), "{printed}");
+        printed
+    } else {
+        let out = record.arg("--").arg(program).arg(&report.0).output().expect("running mviewer record");
+        let printed = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{printed}");
+        printed
+    };
+    let truth = reported(&report.0);
+    (printed, truth, recorded(&recording.0))
+}
+
+/// As root, through mviewer's own choice of path: a Rust program whose
+/// allocator crate links mimalloc or jemalloc into it is traced with
+/// uprobes on that allocator's functions, launched and attached, not with
+/// the agent, which would see none of its calls; what each site holds at
+/// the end matches the program's own account.
+#[test]
+fn rust_programs_on_allocator_crates_are_traced_as_mviewer_chooses() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    for (name, program) in rust_programs() {
+        for attach in [false, true] {
+            let how = if attach { "attached" } else { "launched" };
+            let (printed, truth, (sites, lost)) = record_rust(program, attach);
+            eprintln!("{name}, {how}: {}", printed.lines().next().unwrap_or(""));
+            // eBPF, not the agent, which would see none of the crate's calls.
+            assert!(printed.contains("events: eBPF") && !printed.contains("agent"), "{name}, {how}: {printed}");
+            assert_eq!(lost, 0, "{name}, {how}: events were lost: {printed}");
+            assert_eq!(sites, truth, "{name}, {how}: per-site live heap (bytes, blocks)");
+        }
+    }
+}
+
+/// Without root, the same programs: launched, the agent traces what passes
+/// through malloc, and mviewer says that the allocator linked into the
+/// program is not traced; attached, nothing is traced, for want of root.
+#[test]
+fn rust_programs_on_allocator_crates_say_what_is_not_traced_without_root() {
+    if common::is_root() {
+        eprintln!("skipped: runs without root");
+        return;
+    }
+    for (name, program) in rust_programs() {
+        let (printed, _, _) = record_rust(program, false);
+        assert!(
+            printed.contains(&format!("the allocations of {name}, linked into the program")),
+            "{name}, launched: {printed}"
+        );
+        let (printed, _, _) = record_rust(program, true);
+        assert!(printed.contains("eBPF needs root"), "{name}, attached: {printed}");
+    }
+}
+
+/// The same programs stripped of their symbol tables, as packaged programs
+/// often are: no symbol names the crate's functions, so neither uprobes nor
+/// the agent see its calls. mviewer finds the allocator by its messages,
+/// launched as the user or as root, and attached as root, and says that its
+/// allocations are not traced, and why.
+#[test]
+fn stripped_rust_programs_say_what_is_not_traced() {
+    for (name, program) in rust_programs() {
+        let stripped = Temp::new(&format!("{name}-stripped"));
+        // strip comes with the linker Rust builds with (binutils).
+        let out = Command::new("strip").arg("-o").arg(&stripped.0).arg(program).output().expect("running strip");
+        assert!(out.status.success(), "strip: {}", String::from_utf8_lossy(&out.stderr));
+        let said = format!("the allocations of {name}, linked into the program");
+        // Attached, only root traces allocations, with the agent here.
+        let ways: &[bool] = if common::is_root() { &[false, true] } else { &[false] };
+        for &attach in ways {
+            let (printed, _, _) = record_rust(stripped.0.to_str().unwrap(), attach);
+            let how = if attach { "attached" } else { "launched" };
+            assert!(
+                printed.contains(&said) && printed.contains("no symbol table"),
+                "{name}, stripped, {how}: {printed}"
+            );
+        }
     }
 }

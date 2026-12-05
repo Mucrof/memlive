@@ -24,6 +24,7 @@ use mv_core::{Body, Event, Message, Source};
 
 use crate::clock::monotonic_ns;
 use crate::residency::SharedMaps;
+use crate::target::Pin;
 
 // Bits of a pagemap entry (Documentation/admin-guide/mm/pagemap.rst).
 const PM_PRESENT: u64 = 1 << 63;
@@ -168,7 +169,16 @@ pub struct SharingWatcher {
 }
 
 impl SharingWatcher {
-    pub fn spawn(pid: u32, maps: Arc<SharedMaps>, focus: Arc<Focus>, tx: SyncSender<Message>) -> SharingWatcher {
+    /// Starts the thread, which opens the program's page map only once the
+    /// view is shown. With `pin`, the thread stops as the program ends: its
+    /// pid may name another process by then.
+    pub fn spawn(
+        pid: u32,
+        pin: Option<Arc<Pin>>,
+        maps: Arc<SharedMaps>,
+        focus: Arc<Focus>,
+        tx: SyncSender<Message>,
+    ) -> SharingWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -177,7 +187,7 @@ impl SharingWatcher {
                 // Its fault stops the sharing view.
                 let stops = mv_core::Layers::of(&[mv_core::Layer::Sharing]);
                 mv_core::fault::guard_sending(mv_core::Collector::Sharing, stops, monotonic_ns, &tx, || {
-                    watch_sharing(pid, &maps, &focus, &tx, &flag)
+                    watch_sharing(pid, pin.as_deref(), &maps, &focus, &tx, &flag)
                 });
             })
             .expect("spawning the sharing thread");
@@ -194,7 +204,14 @@ impl Drop for SharingWatcher {
     }
 }
 
-fn watch_sharing(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Message>, stop: &AtomicBool) {
+fn watch_sharing(
+    pid: u32,
+    pin: Option<&Pin>,
+    maps: &SharedMaps,
+    focus: &Focus,
+    tx: &SyncSender<Message>,
+    stop: &AtomicBool,
+) {
     let mut scanner: Option<SharingScanner> = None;
     let mut failed = false;
     let mut last: Option<Instant> = None;
@@ -203,7 +220,13 @@ fn watch_sharing(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Mes
     // What was sent last, to send nothing when nothing changed.
     let mut sent: Option<((u64, u64), Runs)> = None;
     let warn = |text: String| tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Sharing, text)).is_ok();
+    let ended = || pin.is_some_and(Pin::ended);
     while !stop.load(Ordering::Relaxed) {
+        // Once the program has ended, its pid may name another process: the
+        // watcher stops.
+        if ended() {
+            return;
+        }
         if !focus.sharing() {
             (last, said, sent) = (None, false, None);
             thread::sleep(Duration::from_millis(50));
@@ -215,6 +238,9 @@ fn watch_sharing(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Mes
         }
         if scanner.is_none() {
             match SharingScanner::open(pid) {
+                // Its page map is the program's if it had not ended once
+                // opened: no other process could have its pid until then.
+                Ok(_) if ended() => return,
                 Ok(s) => scanner = Some(s),
                 Err(e) => {
                     failed = true;
@@ -240,6 +266,8 @@ fn watch_sharing(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Mes
         let scanned = sc.scan(&ranges, MAX_PAGES);
         wait = PERIOD.max(started.elapsed() * 5);
         match scanned {
+            // The page map reads as empty after the program's end.
+            Ok(_) if ended() => return,
             Ok((runs, capped)) => {
                 if !said {
                     said = true;

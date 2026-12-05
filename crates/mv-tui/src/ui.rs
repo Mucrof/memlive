@@ -166,35 +166,8 @@ fn inspector_width(app: &App, body_width: u16) -> u16 {
 
 // ----- header ------------------------------------------------------------
 
-fn signal_name(sig: i32) -> &'static str {
-    match sig {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        4 => "SIGILL",
-        5 => "SIGTRAP",
-        6 => "SIGABRT",
-        7 => "SIGBUS",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        10 => "SIGUSR1",
-        11 => "SIGSEGV",
-        12 => "SIGUSR2",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        _ => "signal",
-    }
-}
-
 fn exit_text(app: &App) -> Option<String> {
-    let info = app.view().exited()?;
-    Some(match (info.code, info.signal) {
-        (Some(code), _) => format!("exited with code {code}"),
-        (None, Some(sig)) => format!("killed by {} ({sig})", signal_name(sig)),
-        // Only a parent can collect a process's exit status.
-        (None, None) => "exited (status unknown: not our child)".to_string(),
-    })
+    Some(app.view().exited()?.describe())
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
@@ -353,7 +326,9 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     for (layer, st) in ledger.layers() {
         states.push(match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
-            (None, Some(since), _) => format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), st.lost),
+            (None, Some(since), _) => {
+                format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), ledger.lost_since(layer))
+            }
             (None, None, Some((at, _))) => format!("{}: healed at {}", layer.name(), rel(at)),
             (None, None, None) => format!("{}: whole", layer.name()),
         });
@@ -363,7 +338,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         lines.push(field("losses", "none".to_string()));
     }
     for (i, (loss, t)) in ledger.losses().iter().enumerate() {
-        let what = format!("{} {}: {}", t.count, loss.unit(), loss.describe());
+        let what = format!("{}: {}", loss.count_of(t.count), loss.describe());
         lines.push(field(if i == 0 { "losses" } else { "" }, what));
     }
     if ledger.notes().is_empty() {
@@ -383,9 +358,10 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 /// The header's badges for the layers of the model shown that a loss made
-/// possibly wrong ("DEGRADED heap: 1204 lost · W heals"), and for those a
-/// collector's failure stopped, or the collector when it stopped none
-/// ("FAILED heap (the agent) · the heap walker"). Empty when all is whole.
+/// possibly wrong ("DEGRADED heap: 1204 records lost · W heals"), and for
+/// those a collector's failure stopped, or the collector when it stopped
+/// none ("FAILED heap (the agent) · the heap walker"). Empty when all is
+/// whole.
 fn marked_layers(app: &App) -> Vec<Span<'static>> {
     let ledger = app.view().ledger();
     let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
@@ -399,7 +375,7 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
                 mv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W heals",
                 _ => "",
             };
-            degraded.push(format!("{}: {} lost{heals}", layer.name(), st.lost));
+            degraded.push(format!("{}: {} lost{heals}", layer.name(), ledger.lost_since(layer)));
         }
     }
     // A collector that failed with no layer of its own to stop (the heap
@@ -975,13 +951,12 @@ fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             }
         }
     }
-    buf.set_stringn(
-        inner.x,
-        inner.bottom().saturating_sub(1),
-        footer,
-        inner.width as usize,
-        Style::new().fg(Color::Yellow),
-    );
+    // On the last row inside the border. A view too low to have a row
+    // inside shows none: that row would lie outside it, and outside the
+    // screen when the terminal has no row (3 cells by 0 found it).
+    if inner.height > 0 {
+        buf.set_stringn(inner.x, inner.bottom() - 1, footer, inner.width as usize, Style::new().fg(Color::Yellow));
+    }
     seen
 }
 
@@ -2241,7 +2216,7 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let walk = match heap.last_walk {
         Some(w) => format!(
             " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
-             threads stopped {:.1} ms{}{} (W walks again)",
+             threads stopped {:.1} ms{}{}{} (W walks again; A walks the whole heap)",
             app.timeline.rel(w.ts_ns),
             w.chunks,
             blocks(w.found),
@@ -2249,6 +2224,11 @@ fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
             w.stopped_ns as f64 / 1e6,
             if w.retries > 0 { format!(", {} retries", w.retries) } else { String::new() },
             if w.skipped > 0 { format!(", {} parts not walked", w.skipped) } else { String::new() },
+            if w.unguarded > 0 {
+                format!(", {} left unknown: the walk came after more frees than are remembered", blocks(w.unguarded))
+            } else {
+                String::new()
+            },
         ),
         None if heap.all_known() => {
             " no heap walk: everything was traced from the start (W walks the heap anyway)".into()
@@ -2285,7 +2265,7 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
         };
         let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} {} ", t.count, loss.unit()), style.bold()),
+            Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
             Span::raw(loss.describe()),
             Span::styled(format!("  ({when})"), dim()),
         ]));
@@ -2293,7 +2273,7 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
     for (layer, st) in ledger.layers() {
         let state = match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("stopped at {}: {} failed", rel(at), by.describe()),
-            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), st.lost),
+            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), ledger.lost_since(layer)),
             (None, None, Some((at, how))) => format!(
                 "healed at {} by {}",
                 rel(at),
@@ -2346,8 +2326,9 @@ fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         let why = if app.replay {
             "No heap walk before this moment of the recording."
         } else {
-            "No heap walk yet. W walks the heap: mviewer stops the program's threads for a few milliseconds and \
-             reads glibc's own records of its memory (it needs root, or a program started with `mviewer run`)."
+            "No heap walk yet. W walks the heap: mviewer stops the program's threads while it reads glibc's own \
+             records of its memory, 1 s at most (A: for as long as the whole heap takes). It needs root, or a \
+             program started with `mviewer run`."
         };
         let text = vec![
             Line::raw(""),
@@ -3043,8 +3024,11 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
         key(
             "W",
-            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept",
+            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept.",
         ),
+        key("", "The program's threads stand still while it walks: 1 s at most (100 ms for the walk when attaching);"),
+        key("", "a heap too large to walk in that time is left out, named, its blocks from before tracing unknown"),
+        key("A", "walk the whole heap, however long the program then stands still: the status says how long"),
         key(
             "B",
             "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",

@@ -309,7 +309,7 @@ fn session_time_keeps_running_while_no_events_arrive() {
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("LIVE +7.5s") && panel.contains("session 7.5s"), "{panel}");
     // Once the target has exited, the session ends with its last event.
-    let exit = mv_core::ExitInfo { code: Some(0), signal: None };
+    let exit = mv_core::ExitInfo::from_wait_status(0);
     app.ingest(Message::Events(vec![Event::new(9 * SEC, Source::ProcPoll, Body::Exit(exit))]));
     now.set(30 * SEC);
     let (panel, _) = split_screen(&screen(&mut app));

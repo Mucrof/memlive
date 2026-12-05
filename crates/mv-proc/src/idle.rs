@@ -56,6 +56,7 @@ use mv_core::{Body, Event, Message, Source};
 
 use crate::clock::monotonic_ns;
 use crate::residency::SharedMaps;
+use crate::target::Pin;
 
 const BITMAP: &str = "/sys/kernel/mm/page_idle/bitmap";
 const KPAGEFLAGS: &str = "/proc/kpageflags";
@@ -495,8 +496,16 @@ pub struct AccessWatcher {
 
 impl AccessWatcher {
     /// Starts the thread, which opens what it needs only once access heat
-    /// is shown, and says once if that fails.
-    pub fn spawn(pid: u32, maps: Arc<SharedMaps>, focus: Arc<Focus>, tx: SyncSender<Message>) -> AccessWatcher {
+    /// is shown, and says once if that fails. With `pin`, the thread stops
+    /// as the program ends: its pid may name another process by then, whose
+    /// pages are not to be marked idle.
+    pub fn spawn(
+        pid: u32,
+        pin: Option<Arc<Pin>>,
+        maps: Arc<SharedMaps>,
+        focus: Arc<Focus>,
+        tx: SyncSender<Message>,
+    ) -> AccessWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::Builder::new()
@@ -505,7 +514,7 @@ impl AccessWatcher {
                 // Its fault stops access heat.
                 let stops = mv_core::Layers::of(&[mv_core::Layer::Access]);
                 mv_core::fault::guard_sending(mv_core::Collector::Access, stops, monotonic_ns, &tx, || {
-                    watch_accesses(pid, &maps, &focus, &tx, &flag)
+                    watch_accesses(pid, pin.as_deref(), &maps, &focus, &tx, &flag)
                 });
             })
             .expect("spawning the access heat thread");
@@ -522,13 +531,26 @@ impl Drop for AccessWatcher {
     }
 }
 
-fn watch_accesses(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Message>, stop: &AtomicBool) {
+fn watch_accesses(
+    pid: u32,
+    pin: Option<&Pin>,
+    maps: &SharedMaps,
+    focus: &Focus,
+    tx: &SyncSender<Message>,
+    stop: &AtomicBool,
+) {
     let mut idle: Option<IdlePages> = None;
     let mut failed = false;
     let mut last: Option<Instant> = None;
     let mut said_capped = false;
     let warn = |text: String| tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Access, text)).is_ok();
+    let ended = || pin.is_some_and(Pin::ended);
     while !stop.load(Ordering::Relaxed) {
+        // Once the program has ended, its pid may name another process: the
+        // watcher stops.
+        if ended() {
+            return;
+        }
         if !focus.access_heat() {
             if let Some(i) = idle.as_mut() {
                 i.reset();
@@ -543,6 +565,9 @@ fn watch_accesses(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Me
         }
         if idle.is_none() {
             match IdlePages::open(pid) {
+                // Its page map is the program's if it had not ended once
+                // opened: no other process could have its pid until then.
+                Ok(_) if ended() => return,
                 Ok(i) => idle = Some(i),
                 Err(e) => {
                     failed = true;
@@ -565,6 +590,8 @@ fn watch_accesses(pid: u32, maps: &SharedMaps, focus: &Focus, tx: &SyncSender<Me
         last = Some(Instant::now());
         let ts = monotonic_ns();
         match i.round(&ranges, MAX_PAGES) {
+            // The page map reads as empty after the program's end.
+            Ok(_) if ended() => return,
             Ok(r) => {
                 if r.capped && !said_capped {
                     said_capped = true;

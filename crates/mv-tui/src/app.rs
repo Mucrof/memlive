@@ -12,6 +12,7 @@ use mv_core::pages::{PAGE_SIZE, PageFlags};
 use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
 use mv_core::symbols::{MappedFile, SymbolFinder};
 use mv_core::units::{format_size, parse_addr, parse_size};
+use mv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mv_core::{Body, Event, Message, Model, Vma};
 use mv_format::Player;
 use mv_format::biography::{self, Biography};
@@ -384,7 +385,11 @@ pub struct App {
     /// waits for room there (see [`App::report`]).
     outbox: Vec<Event>,
     /// Asks the heap walker for a walk, when this session has one.
-    pub walker: Option<SyncSender<()>>,
+    pub walker: Option<SyncSender<WalkBound>>,
+    /// Whether the walker can walk the whole heap however long it takes
+    /// (`A`): not through serve, whose viewers ask for walks within its budget
+    /// only.
+    walk_whole: bool,
     /// Asks the collectors to keep the contents of a range at a mark
     /// (`X`), when this session may stop and read the program.
     pub capturer: Option<SyncSender<CaptureRequest>>,
@@ -615,6 +620,7 @@ impl App {
             marks_tx: None,
             outbox: Vec::new(),
             walker: None,
+            walk_whole: false,
             capturer: None,
             marks_pending: 0,
             biography: None,
@@ -863,9 +869,11 @@ impl App {
         self
     }
 
-    /// `W` asks `walker` for a walk of the heap.
-    pub fn with_heap_walker(mut self, walker: SyncSender<()>) -> App {
+    /// `W` asks `walker` for a walk of the heap within 1 s, and, with
+    /// `whole`, `A` for a walk of the whole heap however long it takes.
+    pub fn with_heap_walker(mut self, walker: SyncSender<WalkBound>, whole: bool) -> App {
         self.walker = Some(walker);
+        self.walk_whole = whole;
         self
     }
 
@@ -1138,7 +1146,17 @@ impl App {
                     }
                     let said = self.message_of(&e);
                     self.live.apply_ref(&e);
-                    if let Some(text) = said {
+                    // What the model draws from a heap walk, the parts it
+                    // left out, is said as the warnings that come as
+                    // events are.
+                    let drawn = match &e.body {
+                        Body::HeapWalk(walk) => walk
+                            .left_out()
+                            .map(|t| format!("warning: {}: {t}", mv_core::Collector::Walker.describe()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for text in said.into_iter().chain(drawn) {
                         if let Some(log) = &self.log {
                             log.write(&e, self.target.pid, &self.target.name, &text);
                         }
@@ -1151,8 +1169,12 @@ impl App {
                         Body::Mark { .. } if e.src == mv_core::Source::Launcher => {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
-                        // A mark serve could not set, kept as a warning.
-                        Body::Warning { text, .. } if text.starts_with(mv_core::MARK_NOT_SET) => {
+                        // A mark serve could not set, or whose contents
+                        // were not kept, kept as a warning.
+                        Body::Warning { text, .. }
+                            if text.starts_with(mv_core::MARK_NOT_SET)
+                                || text.starts_with(mv_core::contents::NOT_KEPT) =>
+                        {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
                         Body::Contents(c) => self.announce_capture(c),
@@ -1224,6 +1246,9 @@ impl App {
             self.set_status("contents are kept from the present only: $ returns to live");
             return;
         }
+        if self.refused_at_end("there are no contents to keep any more") {
+            return;
+        }
         if self.capturer.is_none() {
             self.set_status(
                 "this session cannot keep memory contents: it needs root, or a program started with `mviewer run`",
@@ -1289,24 +1314,64 @@ impl App {
         if w.stale > 0 {
             text.push_str(&format!("; {} that tracing thought live were free", blocks(w.stale)));
         }
-        if w.skipped > 0 {
-            text.push_str(&format!("; {} parts not walked (see the Stats tab)", w.skipped));
+        if w.unguarded > 0 {
+            text.push_str(&format!(
+                "; {} it found left unknown: it came after more frees than are remembered",
+                blocks(w.unguarded)
+            ));
+        }
+        // Which part it left out, and why: the first named, and how many more
+        // Help's messages list.
+        let skipped = self.live.heap().malloc.as_ref().map_or(&[][..], |r| &r.skipped[..]);
+        if let Some(first) = skipped.first() {
+            text.push_str(&format!("; {first}"));
+            if skipped.len() > 1 {
+                text.push_str(&format!(" (and {} more parts: see Help)", skipped.len() - 1));
+            }
+            if self.walk_whole && skipped.iter().any(|s| s.contains(DOES_NOT_FIT)) {
+                text.push_str(" · A walks the whole heap, the program stopped for as long as that takes");
+            }
         }
         self.set_status(text);
     }
 
-    /// `W`: walks the heap now.
-    fn request_walk(&mut self) {
+    /// Once the program has ended, its pid may name another process, which the
+    /// collectors that stop and read the program by its pid would stop and read
+    /// in its place: what asks them is refused, saying `why`. True if it was.
+    fn refused_at_end(&mut self, why: &str) -> bool {
+        if self.live.exited().is_none() {
+            return false;
+        }
+        self.set_status(format!("the program has ended: {why}"));
+        true
+    }
+
+    /// `W`: walks the heap now, within 1 s; `A`: walks it whole, however long
+    /// the program then stands still.
+    fn request_walk(&mut self, bound: WalkBound) {
         if self.replay {
             self.set_status("a heap walk reads the running program: not possible in a replay");
+            return;
+        }
+        if self.refused_at_end("there is no heap to walk any more") {
+            return;
+        }
+        if bound == WalkBound::Whole && self.walker.is_some() && !self.walk_whole {
+            self.set_status(
+                "a walk of the whole heap is not possible through serve, which walks within 1 s for its viewers (W)",
+            );
             return;
         }
         match &self.walker {
             None => self.set_status(
                 "no heap walker in this session: it needs root, or a program started with `mviewer run`, and glibc",
             ),
-            Some(tx) => match tx.try_send(()) {
-                Ok(()) => self.set_status("walking the heap (the program's threads stop for a moment)…"),
+            Some(tx) => match tx.try_send(bound) {
+                Ok(()) if bound == WalkBound::Whole => self.set_status(
+                    "walking the whole heap: the program's threads stand still until it is done, however long that \
+                     takes…",
+                ),
+                Ok(()) => self.set_status("walking the heap (the program's threads stop for 1 s at most)…"),
                 Err(_) => self.set_status("a heap walk is already under way"),
             },
         }
@@ -1709,6 +1774,9 @@ impl App {
     fn scan_pointers(&mut self, what: FindingsKind) {
         if self.replay || !self.following() {
             self.set_status("pointer scans read the running program: go back to live ($) first");
+            return;
+        }
+        if self.refused_at_end("its memory can no longer be scanned for pointers") {
             return;
         }
         let Some(scanner) = self.pointers.clone() else {
@@ -2469,6 +2537,9 @@ impl App {
             self.set_status("this session has no access to memory contents");
             return;
         }
+        if !past && self.refused_at_end("its memory can no longer be read; contents kept at marks show in the past") {
+            return;
+        }
         // Where `g` went, in this cell; or the cell's first mapped byte: a
         // cell can start before its mapping.
         let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
@@ -2560,10 +2631,14 @@ impl App {
     /// `len` bytes at `addr`, within one page, for the hex view. In the
     /// present, read from the program, and only where its page is in RAM:
     /// reading any other page would bring it in, changing the very thing
-    /// observed. In the past, from the capture [`App::hex_source`] picks,
-    /// whose bytes the player reads from the recording.
+    /// observed; not at all once it has ended, when its pid may name
+    /// another process. In the past, from the capture [`App::hex_source`]
+    /// picks, whose bytes the player reads from the recording.
     pub fn hex_read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
         let (ts, capture) = match self.hex_source() {
+            HexSource::Present if self.live.exited().is_some() => {
+                return Err("the program has ended: its memory is no longer read".into());
+            }
             HexSource::Present => return read_resident(self.view(), self.memory.as_deref(), addr, len),
             HexSource::NotCaptured => return Err("not kept: no contents were kept here up to this moment".into()),
             HexSource::Captured { ts, capture } => (ts, capture),
@@ -2801,7 +2876,8 @@ impl App {
                 self.set_status("the timeline, full screen: h l move its cursor, + - zoom, Enter shows that moment");
             }
             KeyCode::Char('w') => self.toggle_watch(),
-            KeyCode::Char('W') => self.request_walk(),
+            KeyCode::Char('W') => self.request_walk(WalkBound::Budget),
+            KeyCode::Char('A') => self.request_walk(WalkBound::Whole),
             KeyCode::Char('X') => self.capture_contents(),
             KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
             KeyCode::Char('p') => self.who_points_here(),
@@ -3361,6 +3437,58 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    /// Once the program has ended, its pid may name another process: a walk
+    /// (`W`, or `A` for the whole heap), a copy of contents, a pointer scan or
+    /// a read of its memory is refused with a message, rather than asked of the
+    /// collectors that stop and read the program by its pid. They were asked,
+    /// and a walk asked for 2 s after the end stopped the threads of the
+    /// process given the pid.
+    #[test]
+    fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Scans(Arc<AtomicUsize>);
+        impl PointerScanner for Scans {
+            fn who_points(&self, _: u64, _: u64, _: usize) -> Result<Vec<PointerHit>, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+            fn reachability(&self, _: &[(u64, u64)]) -> Result<Reachability, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Reachability::default())
+            }
+        }
+        struct Reads(Arc<AtomicUsize>);
+        impl MemoryReader for Reads {
+            fn read(&self, _: u64, buf: &mut [u8]) -> Result<usize, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(buf.len())
+            }
+        }
+        let (scans, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (walk_tx, walks) = std::sync::mpsc::sync_channel(1);
+        let (copy_tx, copies) = std::sync::mpsc::sync_channel(4);
+        let mut app = app_with(&[(0x10000, 0x30000, "")])
+            .with_heap_walker(walk_tx, true)
+            .with_capturer(copy_tx)
+            .with_pointer_scanner(Arc::new(Scans(scans.clone())))
+            .with_memory(Box::new(Reads(reads.clone())));
+        fixed_grid(&mut app);
+        app.apply_live(Event::new(5, Source::ProcPoll, Body::Exit(mv_core::ExitInfo::default())));
+        for k in ['W', 'A', 'X', 'p', 'R', 'x'] {
+            app.status = None;
+            app.handle_key(key(KeyCode::Char(k)));
+            let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(status.starts_with("the program has ended: "), "{k}: {status}");
+        }
+        assert!(walks.try_recv().is_err(), "a walk was asked for");
+        assert!(copies.try_recv().is_err(), "a copy was asked for");
+        assert!(app.findings.is_none(), "a pointer scan was started");
+        assert!(app.hex.is_none(), "the hex view opened on the program's memory");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(scans.load(Ordering::Relaxed), 0, "the program was scanned for pointers");
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "the program's memory was read");
+    }
+
     fn app_with(ranges: &[(u64, u64, &str)]) -> App {
         let mut app = App::new(TargetSummary::default());
         for &(start, end, name) in ranges {
@@ -3665,5 +3793,35 @@ mod tests {
         assert_eq!(app.live().vma_count(), 1, "but the live model does");
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(app.view().vma_count(), 1);
+    }
+
+    /// `A` asks the walker for a walk of the whole heap and `W` for one within
+    /// its budget, and a walk that left a part out because it did not fit says
+    /// which part and why, and that `A` walks it. Through serve, whose viewers
+    /// can ask only for walks within its budget, `A` says so and asks for
+    /// nothing.
+    #[test]
+    fn a_walks_the_whole_heap_and_a_walk_that_did_not_fit_says_so() {
+        use mv_core::walk::HeapWalk;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut app = app_with(&[(0x10000, 0x30000, "")]).with_heap_walker(tx, true);
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(rx.try_recv(), Ok(WalkBound::Whole));
+        app.handle_key(key(KeyCode::Char('W')));
+        assert_eq!(rx.try_recv(), Ok(WalkBound::Budget));
+        let part = format!(
+            "main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for: the time ran out at 0x10000"
+        );
+        let walk = HeapWalk { skipped: vec![part.clone()], stopped_ns: 52_000_000, ..HeapWalk::default() };
+        app.ingest(Message::Events(vec![Event::new(1, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+        let status = &app.status.as_ref().expect("the walk is announced").0;
+        assert!(status.contains("threads stopped 52.0 ms"), "{status}");
+        assert!(status.contains(&part) && status.contains("A walks the whole heap"), "{status}");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut viewer = app_with(&[(0x10000, 0x30000, "")]).with_heap_walker(tx, false);
+        viewer.handle_key(key(KeyCode::Char('A')));
+        assert!(rx.try_recv().is_err(), "a viewer asked serve for a walk of the whole heap");
+        let status = &viewer.status.as_ref().expect("A is answered").0;
+        assert!(status.contains("not possible through serve"), "{status}");
     }
 }

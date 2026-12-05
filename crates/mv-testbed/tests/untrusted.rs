@@ -9,7 +9,11 @@
 //! agent, and counts what it could not read as lost. `untrusted forge` writes
 //! records that name processes as its children which are not, or not as the
 //! records say: mviewer follows only the children the kernel confirms, and
-//! counts the records of the others as lost.
+//! counts the records of the others as lost, also when a later process has the
+//! pid of the program, or a child is setuid. `untrusted images` and `forks`
+//! write records that would have the reader read one ring inside another
+//! without end, and a new child in every record: mviewer reads on, and its
+//! memory stays small.
 //!
 //! The files the program maps are the program's to replace: a C library
 //! replaced on disk, or replaced by links to `/dev/zero`, to a FIFO and to a
@@ -165,6 +169,75 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     check(&seen, child, stdin, reader);
 }
 
+/// `untrusted stop`: the program says in the agent's header that its agent
+/// stopped by itself, sealed slots and losses no agent reaches with it.
+/// The reader reports the sealed slots, which the report of each second
+/// had pending, and the losses as large as they are (found by a review:
+/// what that report had pending was dropped, and the count of losses
+/// wrapped).
+#[cfg(untrusted_program)]
+#[test]
+fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_UNTRUSTED"));
+    cmd.arg("stop").stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting the program"));
+    let stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    // The reader's last word on the stop is its warning that the agent
+    // stopped.
+    let stopped = |w: &String| w.starts_with("the agent stopped recording by itself");
+    let (mut losses, mut warnings) = (Vec::new(), Vec::<String>::new());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !warnings.iter().any(stopped) {
+        assert!(Instant::now() < deadline, "the reader did not report the stop: {losses:?} {warnings:#?}");
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Message::Events(events)) => {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::Lost { loss, count } => losses.push((loss, count)),
+                        Body::Warning { text, .. } => warnings.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the reader stopped: {losses:?} {warnings:#?}"),
+        }
+    }
+    let mut said: Vec<String> = Vec::new();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !said.iter().any(|l| l == "done") && Instant::now() < until {
+        if let Ok(line) = lines.recv_timeout(Duration::from_millis(50)) {
+            said.push(line);
+        }
+    }
+    eprintln!("{said:?} {losses:?} {warnings:#?}");
+    assert!(said.iter().any(|l| l == "done"), "the program did not write the header: {said:?}");
+    assert!(losses.contains(&(Loss::AgentSealed, 7)), "the sealed slots: {losses:?}");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("7 of the program's")),
+        "no warning of the sealed slots: {warnings:#?}"
+    );
+    assert!(losses.contains(&(Loss::AgentStopped, u64::MAX)), "the losses the header gives: {losses:?}");
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
 /// `attach`: the agent loaded into the program as it runs, as root.
 #[cfg(untrusted_program)]
 #[test]
@@ -189,7 +262,7 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let seen = watch(&lines, &rx);
@@ -200,6 +273,164 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
 #[test]
 fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     eprintln!("skipped: gcc was not available to build the program");
+}
+
+/// `untrusted` with `args`, launched with the agent preloaded (`run`), once
+/// it said "waiting": the program, its input, its lines, the reader, and
+/// what the reader sends. With `children`, its children are followed.
+#[cfg(untrusted_program)]
+fn launched(
+    args: &[&str],
+    children: Option<&Arc<Children>>,
+) -> (Reap, ChildStdin, Receiver<String>, AgentReader, Receiver<Message>) {
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(env!("MV_UNTRUSTED"));
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    if children.is_some() {
+        agent.follow_forks();
+    }
+    let streams = children.map(|c| c.clone() as Arc<dyn mv_trace::Streams>);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, streams).expect("starting the agent reader");
+    let mut child = Reap(held.release().expect("starting the program"));
+    let stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    (child, stdin, lines, reader, rx)
+}
+
+/// What the agent's reader sent: the program's blocks of the marker's
+/// size, the programs it said were started anew, the records lost, by
+/// kind, and the warnings.
+#[derive(Debug, Default)]
+struct Tally {
+    markers: u64,
+    traced: u64,
+    lost: HashMap<Loss, u64>,
+    warnings: Vec<String>,
+}
+
+impl Tally {
+    /// Takes in what the reader sent within 20 ms; false once it stopped.
+    #[cfg(untrusted_program)]
+    fn take(&mut self, rx: &Receiver<Message>) -> bool {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Message::Events(events)) => {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::Alloc { size: MARKER, .. } => self.markers += 1,
+                        Body::HeapTraced { .. } => self.traced += 1,
+                        Body::Lost { loss, count } => *self.lost.entry(loss).or_default() += count,
+                        Body::Warning { text, .. } => self.warnings.push(text.to_string()),
+                        _ => {}
+                    }
+                }
+                true
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    fn lost(&self, loss: Loss) -> u64 {
+        self.lost.get(&loss).copied().unwrap_or(0)
+    }
+}
+
+/// `untrusted images`: 64 records that say the program started a program
+/// in each of the rings it can take (all but its thread's own) and in the
+/// fallback ring. Reading such a record reads the process's other rings
+/// first, for what the program before wrote; holding such records too,
+/// each ring read led into the next, one inside another for every record,
+/// until mviewer's stack overflowed and it aborted. Now no ring is read inside
+/// its own reading: every record is read, each a program started anew, and the
+/// program's blocks after them.
+#[cfg(untrusted_program)]
+#[test]
+fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let (mut child, stdin, lines, reader, rx) = launched(&["images", "64"], None);
+    let (mut rings, mut done, mut seen) = (0u64, false, Tally::default());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(done && seen.markers >= 10 && seen.traced >= rings * 64) {
+        assert!(Instant::now() < deadline, "the program or the reader stopped short: {rings} rings, {seen:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+            if let Some(n) = line.strip_prefix("images ").and_then(|r| r.split(' ').next()) {
+                rings = n.parse().expect("a number of rings");
+            }
+        }
+        assert!(seen.take(&rx), "the reader stopped: {seen:?}");
+    }
+    eprintln!("{rings} rings of 64 records each: {seen:?}");
+    assert!(rings > 2, "the program took no ring");
+    assert_eq!((seen.markers, seen.lost(Loss::AgentDamaged)), (10, 0), "{seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
+/// `untrusted forks`: a million records that each name a new pid as the
+/// program's child. Each is refused, no process having that pid, and
+/// counted; the reader kept every pid it refused, or set apart as a child
+/// not followed, for ever, with why it refused it, and grew by 81 MiB for
+/// these, and more for every record after, as long as the program went on. Now
+/// it forgets those that are gone: over the second half of the records, once
+/// the first half is refused, it does not grow.
+#[cfg(untrusted_program)]
+#[test]
+fn records_that_each_name_a_new_child_leave_the_reader_small() {
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let count = 1_000_000;
+    let (mut child, mut stdin, lines, reader, rx) = launched(&["forks", &count.to_string()], None);
+    let (mut half, mut done, mut seen) = (None, false, Tally::default());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !(done && seen.markers >= 10 && seen.lost(Loss::AgentRefused) >= count) {
+        assert!(Instant::now() < deadline, "the program or the reader stopped short: {seen:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+            if line == "half" {
+                half = Some(None);
+            }
+        }
+        assert!(seen.take(&rx), "the reader stopped: {seen:?}");
+        // The first half refused: what the reader holds once it has read
+        // that many, its buffers and the rings' pages among it.
+        if half == Some(None) && seen.lost(Loss::AgentRefused) >= count / 2 {
+            half = Some(Some(memory().0));
+            writeln!(stdin, "go on").expect("writing to the program");
+        }
+    }
+    let Some(Some(at_half)) = half else { panic!("the program never said it wrote half: {seen:?}") };
+    let grown = memory().0.saturating_sub(at_half);
+    eprintln!(
+        "{count} children named, {} records refused; the test grew by {} kB over the second half",
+        seen.lost(Loss::AgentRefused),
+        grown >> 10
+    );
+    assert_eq!(seen.lost(Loss::AgentRefused), count, "{seen:?}");
+    assert!(grown < 4 << 20, "the test grew by {} kB over the second half", grown >> 10);
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
 }
 
 /// The children the agent's reader follows, as it opens their streams: the
@@ -264,7 +495,7 @@ fn forged_children(load: Load) {
             let mut child = Reap(cmd.spawn().expect("starting the program"));
             let lines = lines_of(&mut child.0);
             assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
-            let agent = Agent::inject(child.0.id(), &AgentConfig::default(), false).expect("loading the agent");
+            let agent = Agent::inject(child.0.id(), &AgentConfig::default()).expect("loading the agent");
             agent.follow_forks();
             let reader = agent
                 .start(child.0.id(), tx, mv_proc::clock::monotonic_ns, streams)
@@ -375,6 +606,182 @@ fn processes_named_as_children_are_followed_once_the_kernel_confirms_them_under_
         return;
     }
     forged_children(Load::Attach);
+}
+
+/// Starts `cmd` as process `pid`, which no process has, by setting the pid
+/// the kernel gave last (as root); `None` when others keep taking it first.
+#[cfg(untrusted_program)]
+fn spawn_with_pid(pid: u32, cmd: &mut Command) -> Option<Child> {
+    for _ in 0..1000 {
+        std::fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).ok()?;
+        let mut child = cmd.spawn().ok()?;
+        if child.id() == pid {
+            return Some(child);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            return None;
+        }
+    }
+    None
+}
+
+/// When process `pid` started, in clock ticks since boot (field 22 of its
+/// stat file).
+#[cfg(untrusted_program)]
+fn start_tick(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(22 - 3)?.parse().ok()
+}
+
+/// Reads what the reader sends and the program's lines until the program
+/// said "done", a warning holds `why` and a refused record was counted, or
+/// `child` is followed: whether it was, and what was sent. Gives up after
+/// 30 s.
+#[cfg(untrusted_program)]
+fn refused_or_followed(
+    why: &str,
+    child: u32,
+    children: &Children,
+    lines: &Receiver<String>,
+    rx: &Receiver<Message>,
+) -> (bool, Tally) {
+    let (mut seen, mut done) = (Tally::default(), false);
+    let followed = || children.opened.lock().unwrap().iter().any(|(_, c, _)| *c == child);
+    let said = |seen: &Tally| seen.warnings.iter().any(|w| w.contains(why)) && seen.lost(Loss::AgentRefused) > 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(done && said(&seen)) && !followed() && Instant::now() < deadline {
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+        }
+        assert!(seen.take(rx), "the reader stopped: {seen:?}");
+    }
+    (followed(), seen)
+}
+
+/// `untrusted orphan`, as root: the program forks a child and ends, and a
+/// process started next under the program's pid starts one of its own,
+/// which the program's child then names, in a record written as that
+/// process's, as a child of the program's pid. The kernel confirms it as a
+/// child of that pid, but not of the process followed under it, which ended: it
+/// is refused. Before, the program's start was not recorded, and any process
+/// running under its pid passed for it.
+#[cfg(untrusted_program)]
+#[test]
+fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root to start a process under a given pid (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    let children = Arc::new(Children::default());
+    let (mut child, mut stdin, lines, reader, rx) = launched(&["orphan"], Some(&children));
+    let pid = child.0.id();
+    let line = lines.recv_timeout(Duration::from_secs(30)).expect("the program's child");
+    assert!(line.starts_with("child "), "the program said {line}");
+    // Its start, while it is a zombie, not reaped yet.
+    let started = start_tick(pid).expect("the program's start");
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+    // The kernel gives a process's start to the clock tick (10 ms), by
+    // which the reader tells processes with one pid apart: a process
+    // started under the program's pid within the tick the program started
+    // in would pass for it, which a program cannot bring about without the
+    // privilege to choose pids, nor the pid come back to it that soon.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 600 & echo $!; wait"]).stdout(Stdio::piped());
+    let Some(later) = spawn_with_pid(pid, &mut cmd) else {
+        eprintln!("skipped: other processes took pid {pid} first");
+        return;
+    };
+    let mut later = Reap(later);
+    assert_ne!(start_tick(pid), Some(started), "the later process started in the program's tick");
+    let line = lines_of(&mut later.0).recv_timeout(Duration::from_secs(30)).expect("the pid of sleep");
+    let grandchild: u32 = line.parse().expect("a pid");
+    writeln!(stdin, "forge {grandchild} {pid}").expect("writing to the program's child");
+    let why = format!("{grandchild} (its parent, process {pid}, is not the process followed)");
+    let (followed, seen) = refused_or_followed(&why, grandchild, &children, &lines, &rx);
+    // SAFETY: a plain system call.
+    unsafe { libc::kill(grandchild as i32, libc::SIGKILL) };
+    eprintln!("{seen:?}");
+    assert!(!followed, "process {grandchild}, a child of the later process {pid}, was followed");
+    assert!(seen.warnings.iter().any(|w| w.contains(&why)), "no warning says {why}: {seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+}
+
+/// `untrusted setuid`, as user nobody, with the agent loaded into it as
+/// root: the program starts a copy of sleep that is setuid root, which it
+/// may no longer read, and names it as its child in a record written as
+/// the child's own. The kernel confirms it as the program's child, started
+/// after the agent, but its files in /proc are root's: it is refused, and
+/// mviewer, root here, does not follow it.
+#[cfg(untrusted_program)]
+#[test]
+fn a_setuid_child_of_the_program_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    if !common::is_root() {
+        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    // Where user nobody can run the programs, and a setuid one works.
+    let dir = PathBuf::from(format!("/var/tmp/mv-untrusted-{}-setuid", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("making a directory");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("opening it to all");
+    let (program, sleep) = (dir.join("untrusted"), dir.join("sleep"));
+    std::fs::copy(env!("MV_UNTRUSTED"), &program).expect("copying the program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("making it runnable");
+    let found = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
+    std::fs::copy(found, &sleep).expect("copying sleep");
+    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o4755)).expect("making sleep setuid");
+    let mut child = Reap(
+        Command::new(&program)
+            .arg("setuid")
+            .arg(&sleep)
+            .uid(65534)
+            .gid(65534)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting the program"),
+    );
+    let lines = lines_of(&mut child.0);
+    assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    let pid = child.0.id();
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    agent.follow_forks();
+    let children = Arc::new(Children::default());
+    let streams = Some(children.clone() as Arc<dyn mv_trace::Streams>);
+    let (tx, rx) = mv_core::pipeline();
+    let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, streams).expect("starting the agent reader");
+    let stdin = child.0.stdin.take().expect("piped");
+    let line = lines.recv_timeout(Duration::from_secs(30)).expect("the program's child");
+    let setuid: u32 = line.strip_prefix("child ").and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+    let why = format!("{setuid} (it is user 0's, the program user 65534's)");
+    let (followed, seen) = refused_or_followed(&why, setuid, &children, &lines, &rx);
+    eprintln!("{seen:?}");
+    assert!(!followed, "the setuid child {setuid} was followed");
+    assert!(seen.warnings.iter().any(|w| w.contains(&why)), "no warning says {why}: {seen:?}");
+    assert_eq!(seen.lost(Loss::AgentRefused), 1, "{seen:?}");
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory of its own for a test, emptied first.
@@ -582,7 +989,7 @@ fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_w
     assert!(m.path().starts_with(&dir), "the program maps {}, not the copy", m.name());
     std::fs::rename(&other, &library).expect("replacing the C library");
     let map_files = std::fs::metadata(format!("/proc/{pid}/map_files/{:x}-{:x}", m.start, m.end)).is_ok();
-    match Agent::inject(pid, &AgentConfig::default(), false) {
+    match Agent::inject(pid, &AgentConfig::default()) {
         Ok(agent) => {
             let (tx, rx) = mv_core::pipeline();
             let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
@@ -631,7 +1038,7 @@ fn the_agent_is_loaded_through_the_c_library_of_the_programs_own_namespace() {
         .filter(|m| m.is_file() && m.offset == 0 && mapped::is_libc(m.file_name()))
         .count();
     assert_eq!(loads, 2, "two C libraries mapped");
-    let agent = Agent::inject(pid, &AgentConfig::default(), false).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     let (tx, rx) = mv_core::pipeline();
     let reader = agent.start(pid, tx, mv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     assert_eq!(markers_seen(&mut stdin, &lines, Some(&rx)), 10, "the program's blocks through the agent");
@@ -665,6 +1072,14 @@ int main(void) {
 }
 "#;
 
+/// How the program's allocations are traced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Ebpf,
+    Run,
+    Attach,
+}
+
 /// A program run from a directory whose name is not UTF-8, so that its
 /// path in its maps is not either: its allocations have whole stacks, and
 /// their frames are named (their sites). As root, through eBPF, whose
@@ -677,7 +1092,28 @@ fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
         eprintln!("skipped: needs root for eBPF, or an mviewer built with the preload agent");
         return;
     }
-    let dir = scratch("utf8");
+    not_utf8(if root { Via::Ebpf } else { Via::Run });
+}
+
+/// The same with the agent loaded into the running program, as root:
+/// attach refused it, having read the maps as text to find a thread with
+/// stack to spare, which failed on the path.
+#[test]
+fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites_under_attach() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+        return;
+    }
+    if !mv_trace::agent::built_in() {
+        eprintln!("skipped: mviewer was built without the preload agent");
+        return;
+    }
+    not_utf8(Via::Attach);
+}
+
+/// See [`a_program_whose_path_is_not_utf8_has_its_stacks_and_sites`].
+fn not_utf8(via: Via) {
+    let dir = scratch(&format!("utf8-{via:?}"));
     let bin = dir.join(OsStr::from_bytes(b"\xff\xfe-not-utf8"));
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("chain");
@@ -687,27 +1123,43 @@ fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
     }
     std::fs::rename(dir.join("chain"), &exe).unwrap();
     let (tx, rx) = mv_core::pipeline();
+    let mut tx = Some(tx);
     let mut cmd = Command::new(&exe);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    // Either collector, and the program, live until the end of the test.
-    let (child, collector): (Child, Box<dyn std::any::Any>) = if root {
-        let child = cmd.spawn().expect("starting the program");
-        let tracer = mv_trace::Tracer::start(child.id(), mv_trace::TraceConfig::default(), tx, None).expect("eBPF");
-        (child, Box::new(tracer))
-    } else {
-        let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-        for (k, v) in agent.env() {
-            cmd.env(k, v);
+    // The collector, and the program, live until the end of the test.
+    let (child, mut collector): (Child, Box<dyn std::any::Any>) = match via {
+        Via::Ebpf => {
+            let child = cmd.spawn().expect("starting the program");
+            let tracer =
+                mv_trace::Tracer::start(child.id(), mv_trace::TraceConfig::default(), tx.take().unwrap(), None)
+                    .expect("eBPF");
+            (child, Box::new(tracer))
         }
-        let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
-        agent.set_target(held.pid());
-        let reader = agent.start(held.pid(), tx, mv_proc::clock::monotonic_ns, None).expect("starting the reader");
-        (held.release().expect("starting the program"), Box::new(reader))
+        Via::Run => {
+            let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+            for (k, v) in agent.env() {
+                cmd.env(k, v);
+            }
+            let held = mv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+            agent.set_target(held.pid());
+            let reader = agent
+                .start(held.pid(), tx.take().unwrap(), mv_proc::clock::monotonic_ns, None)
+                .expect("starting the reader");
+            (held.release().expect("starting the program"), Box::new(reader))
+        }
+        Via::Attach => (cmd.spawn().expect("starting the program"), Box::new(())),
     };
     let mut child = Reap(child);
     let mut stdin = child.0.stdin.take().expect("piped");
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
+    if via == Via::Attach {
+        let pid = child.0.id();
+        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+        let reader =
+            agent.start(pid, tx.take().unwrap(), mv_proc::clock::monotonic_ns, None).expect("starting the reader");
+        collector = Box::new(reader);
+    }
     stdin.write_all(b"g").unwrap();
     let mut frames: HashMap<_, Vec<u64>> = HashMap::new();
     let mut names: HashMap<_, Vec<Arc<str>>> = HashMap::new();

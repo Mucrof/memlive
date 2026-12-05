@@ -33,7 +33,10 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
   glibc's heap (glibc 2.30 to 2.43, linked dynamically or statically, a
-  program in a container included). Sites, threads and arenas get tabs and
+  program in a container included). Attaching, the walk stops the program
+  for 100 ms at most: a heap too large to walk in that time is left out,
+  and the status says which; `A` then walks the whole heap, the program
+  stopped for as long as that takes. Sites, threads and arenas get tabs and
   statistics (bloat, fragmentation, and how much of the bloat
   `malloc_trim(0)` would give back), and diffs between two moments. The
   Malloc tab shows what glibc's own records said at the latest walk (`W`):
@@ -67,7 +70,7 @@ click moves the cursor, a drag selects, the wheel zooms
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
-| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: loading it can crash a program built without position-independent code (python3) or hang one that loads libraries, until fixes to its loading are merged. The cost is shown live |
+| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until mviewer ends), until the last fixes to its loading are made. The cost is shown live |
 | Heap walk, pointer scans | programs mviewer started | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
@@ -97,7 +100,9 @@ without root the preload agent calls their allocator after recording each
 call. As root, uprobes also follow an allocator linked into the program
 (tcmalloc built in, or the C functions Rust's allocator crates call) and
 static programs, which the agent cannot come before; without root mviewer
-says that their allocations are not traced.
+says that their allocations are not traced. A program stripped of its
+symbol table hides the functions of Rust's allocator crates from both:
+mviewer then says that their allocations are not traced, as root too.
 
 ## Trust model
 
@@ -107,7 +112,7 @@ what it does with each:
 
 | Input | What mviewer does with it |
 |---|---|
-| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has one second from the moment it stops the program's threads: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. |
+| The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has 100 ms when attaching and one second when asked for with `W`, from the moment it starts to stop the program's threads to the moment it has let the last go, every try included: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. `A` walks the whole heap however long that takes; a damaged heap still ends it at the first record that cannot be. |
 | Text from the program and its `/proc` files: its name, command line and threads' names, the paths it maps, its functions, its marks | Printed with what a terminal would act on (escape sequences, bidirectional-text controls) escaped, and taken out of every frame of the interface; a CSV field that would start a formula is written as text. |
 | The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo. Each is opened as the very file mapped, through `/proc/PID/map_files` as root or inside the program's root otherwise, and read only if it is a regular file of at most 1 GiB with the mapping's inode: a file replaced since it was mapped, or a link put at its path (to a device, a FIFO or another file), is never read in its place. |
 | The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root, as the program's data: every size comes from mviewer's own settings, a record that does not add up is counted lost, the memory files are sealed against resizing, the descriptors copied on attach are checked, and a process the records name as the program's child is followed only once the kernel confirms it is. |
@@ -120,22 +125,69 @@ name, and an existing file of root's, or one with a second name (a hard
 link), is refused; a program's output may also go to a terminal,
 `/dev/null` or a named pipe the user may write, which is written as it
 is. The socket of `serve` is that user's
-alone, mode 0600: only that user and root are served, a viewer can put
-only marks into the stream, and its pointer scans run one at a time.
-But every process of that user is served, not only `mviewer view`: any
-program they run can connect, read the watched program's memory and walk
-its heap through serve, even where Yama's `ptrace_scope` would keep it
-from tracing the program itself. Serve ends with its last viewer unless
-`--stay` keeps it.
+alone, mode 0600: only that user and root are served. But every process
+of that user is served, not only `mviewer view`: any program they run
+can connect and do what a viewer does, even where Yama's `ptrace_scope`
+would keep it from tracing the program itself.
 
-Until mviewer gives up root where it does not need it, never `sudo mviewer run`
-a program you do not trust: it runs as root. Under `sudo mviewer attach` the
-interface and the parsers of the program's files run as root too; `sudo mviewer
-serve PID` with `mviewer view SOCKET` as yourself keeps the interface out of
-root, while the collector still parses the program's files as root. Two more
-items keep mviewer's own end from harming the program: an agent left behind when
-mviewer dies, which stops itself once mviewer's heartbeat has stood still for
-five seconds, and an injection interrupted by its death.
+What a viewer can do through serve: read the memory of the processes
+served, anywhere, up to 1 MiB a request; copy it at a mark, walk their
+heaps and scan them for pointers, which stop their threads for a moment
+each time; set marks; with `-f`, have serve follow a child of a process
+served; and slow the program and the other viewers down, since the
+stream waits for room with a viewer that reads slowly, and the program
+with it, as with a full ring: one that has read nothing for 30 seconds
+is let go, so that viewers that stop reading hold the stream for 30
+seconds however many they are, but each may connect again. The processes
+served are the program and those children only: serve starts to follow a
+process only if the kernel names a process served as its parent when a
+viewer asks, so a child whose parent has ended is not followed, nor one
+of another user than the program's (unless the program is root's), and
+it loads no agent into a child it did not follow from its fork. Once a
+process served has ended, nothing read, copied or walked by its pid,
+which the kernel later gives to another process, root's maybe, reaches a
+viewer, nor anything collected after its end but the names of call
+stacks seen before it, which come from the program's own files (serve
+says how many events it left out), and every request about it is
+answered that the program has ended. Nor is anything of a process sent
+from the moment it runs as another user, one its own may not read, as
+after it executed a set-user-ID program. Two gaps remain until the
+collectors hold a process by more than its pid. A pointer scan, a heap
+walk or a copy of memory stops the program's threads by its pid, and
+looks at the pin just before and once it holds them: a process given the
+pid in the instant between the program's end and the stop would be
+stopped, and let go once serve sees the end, at most the stop's 2
+seconds later and mostly within a millisecond; the kernel gives an ended
+program's pid to another process that soon only once the pids have come
+round, or to a process root starts with that pid. And of a process serve
+did not start, the end is seen only at the next look at /proc, a tenth
+of a second later, or a second beside eBPF, so that a process given the
+pid within that time would be collected in its place.
+
+What a viewer cannot do: put anything into the stream but marks and
+copies of memory at marks, with labels of at most 256 bytes; send a
+request of more than 64 KiB, but for a leak scan of at most 2 097 152
+blocks, which takes up to 40 MiB; have more than one scan made at a time
+for it, with 4 more waiting (and serve stops the program for one scan at
+a time, whatever the number of viewers); have serve follow more than 16
+processes, the program with them, as many as the interface shows; be one
+of more than 8 viewers at once; or keep serve from ending when told to
+by SIGTERM, a hangup or Ctrl-C. Eight viewers hold every place for as
+long as they stay connected, whether they read or not, and no other
+viewer is greeted meanwhile: serve lets one that reads nothing go only
+once the stream has waited 30 seconds for it, which it never does while
+the program is too quiet to fill the 8 MiB waiting for that viewer.
+Serve ends with its last viewer unless `--stay` keeps it.
+
+Until mviewer gives up root where it does not need it, never start a program you
+do not trust with `sudo mviewer run`, or with `record` or `serve` and the
+program after `--`: it runs as root. Under `sudo mviewer attach` the interface
+and the parsers of the program's files run as root too; `sudo mviewer serve PID`
+with `mviewer view SOCKET` as yourself keeps the interface out of root, while
+the collector still parses the program's files as root. Two more items keep
+mviewer's own end from harming the program: an agent left behind when mviewer
+dies, which stops itself once mviewer's heartbeat has stood still for five
+seconds, and an injection interrupted by its death.
 
 ## Recording
 

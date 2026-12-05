@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use mv_core::{Message, Source};
 
@@ -75,6 +75,9 @@ pub struct Family {
     /// A reader follows children from their fork: a child without a
     /// stream is then not followed at all (see [`Family::followable`]).
     streaming: AtomicBool,
+    /// Set when the eBPF reader that follows them fails: polling then
+    /// takes over what it traced in each child it fed.
+    ebpf_failed: std::sync::OnceLock<Arc<AtomicBool>>,
 }
 
 impl Family {
@@ -123,6 +126,17 @@ impl Family {
         self.streaming.store(true, Ordering::Release);
     }
 
+    /// The eBPF reader that follows children from their fork says it
+    /// failed by setting `failed` (see `mv_trace::Tracer::failed`).
+    pub fn set_ebpf_failed(&self, failed: Arc<AtomicBool>) {
+        let _ = self.ebpf_failed.set(failed);
+    }
+
+    /// Set when the eBPF reader that follows children fails, if one does.
+    pub fn ebpf_failed(&self) -> Option<Arc<AtomicBool>> {
+        self.ebpf_failed.get().cloned()
+    }
+
     /// Whether the interface may follow `child`: while a reader follows
     /// children from their fork, only one with a stream. One without was
     /// refused for lack of room, and starting a tracer of its own instead
@@ -154,5 +168,10 @@ impl Family {
 impl mv_trace::Streams for Family {
     fn open(&self, _parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
         self.open_for(child, copy, source)
+    }
+
+    fn opened(&self, source: Source) -> Vec<SyncSender<Message>> {
+        let reports = |s: &&Stream| if source == Source::Agent { s.agent } else { s.ebpf };
+        self.streams().values().filter(reports).map(|s| s.tx.clone()).collect()
     }
 }

@@ -9,6 +9,7 @@
 pub mod capture;
 pub mod clock;
 pub mod doctor;
+pub mod exit;
 pub mod heapwalk;
 pub mod idle;
 /// Calls made by a thread of a running program.

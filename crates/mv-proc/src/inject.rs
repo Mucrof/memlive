@@ -4,43 +4,89 @@
 //! One thread is stopped with ptrace (`PTRACE_SEIZE`, then
 //! `PTRACE_INTERRUPT`); the others go on, so that locks they hold are
 //! released as they run. Its registers are saved, then set for a call of a
-//! function whose return address is a parking trampoline (pushed on
-//! x86-64, in the link register x30 on aarch64): a page mviewer has the
-//! program map and writes a small stub into, which saves the call's result
-//! and then blocks the thread for ever in a `ppoll` of no descriptors (no
-//! processor spent). When the function returns, the thread runs into the
-//! stub; mviewer sees it there, reads the result from the stub's slot, and
-//! puts the thread's own registers back. A thread stopped inside a system
-//! call has, on x86-64, `orig_rax` set to -1 for the call, so that the
-//! kernel restarts nothing in it; on aarch64 the kernel has already rewound
-//! it to the system call's instruction, with its first argument back in x0,
-//! before the stop. With its own registers back, its system call restarts
-//! as it would have.
+//! function whose return address is a parking stub (pushed on x86-64, in
+//! the link register x30 on aarch64): a page mviewer has the program map
+//! and writes a small stub into, which saves the call's result and then
+//! blocks the thread in a `ppoll` (no processor spent) on the read end of a
+//! pipe whose only write end mviewer holds. When the function returns, the
+//! thread runs into the stub; mviewer sees it there and reads the result
+//! from the stub's slot. A thread stopped inside a system call has, on
+//! x86-64, `orig_rax` set to -1 for the call, so that the kernel restarts
+//! nothing in it; on aarch64 the kernel has already rewound it to the
+//! system call's instruction, with its first argument back in x0, before
+//! the stop.
 //!
-//! The trampoline is why an injection leaves the program alive even if
-//! mviewer dies while a thread's registers are hijacked: the thread, resumed by
-//! the kernel when its tracer is gone, runs into the stub (or stays in it) and
-//! blocks for ever, rather than fault at address 0 and take the SIGSEGV's
-//! default action, death. Signals are blocked on the thread for the whole
-//! hijack, every catchable one but those a fault raises (which the kernel would
-//! unblock itself, resetting the program's handler), so no handler runs on its
-//! borrowed registers; the bootstrap `mmap` of the page returns to libc's
-//! `pause` (the one call whose result is read from the maps, not a register),
-//! so even it survives a death.
+//! The thread gets its own state back from the stub itself. Past its wait,
+//! the stub closes its end of the pipe and unmaps its page with libc's
+//! `munmap`, which returns into the
+//! code of `rt_sigreturn` (the C library's on x86-64, the vDSO's on
+//! aarch64) with the stack pointer at a signal frame that mviewer wrote
+//! below the thread's stack pointer when it stopped: the frame a signal
+//! handler returns through, holding the thread's registers, its
+//! floating-point and vector registers and its signal mask, which
+//! `rt_sigreturn` puts back together. The system call it was stopped in is
+//! made again (on x86-64 the frame holds it rewound to the system call's
+//! instruction, as the kernel rewinds a call it restarts). mviewer sends
+//! the thread that way when it is done, and then lets it go with its exact
+//! state; the stub takes it by itself when the pipe hangs up, which is
+//! when mviewer's end is closed: by mviewer, after a call that did not
+//! return in time, or by the kernel, when mviewer dies.
+//!
+//! So an injection leaves the program as it was even if mviewer dies while
+//! a thread's registers are hijacked: the thread, resumed by the kernel when
+//! its tracer is gone, runs into the stub (or stays in it), finds the pipe hung
+//! up and puts its own state back, rather than fault at address 0 and take the
+//! SIGSEGV's default action, death, or stay parked for ever, its signals
+//! blocked (as it did until a review found it). Signals are blocked on the
+//! thread while its registers are hijacked, every catchable one but those a
+//! fault raises (which the kernel would unblock itself, resetting the program's
+//! handler) and, once the pipe is in place, the C library's SIGSETXID, with
+//! which `setuid` has every thread change its credentials and waits for each
+//! (its handler only makes that system call), so no other handler of the
+//! program's runs on borrowed registers. The bootstrap `mmap` of the page
+//! returns to libc's `pause` (the one call whose result is read from the maps,
+//! not a register), and the pipe is made by the next two calls: mviewer dying
+//! within that millisecond leaves the thread parked for ever, its signals
+//! blocked.
 //!
 //! The thread must be at a safe point. `dlopen` allocates and takes the
 //! dynamic loader's lock: a thread stopped inside malloc, or holding that
-//! lock, would wait for itself for ever. [`Thread::at_safe_point`] walks the
-//! thread's stack by frame pointers from its registers and refuses one with
-//! a return address in code it is given to avoid, or whose chain it cannot
-//! follow. Its stack must also have [`STACK_ROOM`] free below the stack
-//! pointer, for the loader's own frames.
+//! lock, would wait for itself for ever. [`Thread::at_safe_point`] takes
+//! only a thread blocked in a system call that waits ([`WAITS`]: reads,
+//! polls, sleeps, lock waits), which malloc's internal functions make only
+//! to wait for an arena's lock, in a function given to avoid; and it walks
+//! the thread's stack frame by frame, as the call frame information of the
+//! code says ([`FrameRule`], which the caller reads from the program's
+//! files), up to the outermost frame, refusing a thread with a return
+//! address into code it is given to avoid, or into a signal handler's
+//! return (past which the code the handler interrupted lies), or whose
+//! stack it cannot walk to its end. Its stack must also have
+//! [`STACK_ROOM`] free below the stack pointer, for the loader's own
+//! frames.
+//!
+//! A call that does not return within ten seconds is not given up: its
+//! frames may hold a lock (the loader's, an arena's) that every other
+//! thread would then wait for, for ever. The thread is let go inside the
+//! call, its signals still blocked, and parks in the stub when the call
+//! returns; mviewer says the program may be wedged. No other call is made
+//! through it, which would take it out of the call (the agent's load,
+//! closing its files after its `dlopen` had not returned in time, did so
+//! until a review found it). A call that faults cannot go on: the thread
+//! gets its own registers back, and mviewer says the same.
+//!
+//! A thread that dies under the trace (the program killed during the
+//! calls, say) cannot be detached, and is collected instead: the kernel
+//! keeps a traced thread that ends a zombie for its tracer, and until a
+//! review found it, the program's parent could not reap the program
+//! before mviewer ended.
 
 use std::collections::BTreeSet;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::mapped;
 use crate::stop::wait_lock;
 
 /// An argument of a remote call: a number, or bytes copied below the
@@ -50,7 +96,7 @@ pub enum Arg<'a> {
     Bytes(&'a [u8]),
 }
 
-/// The parking trampoline (see the module documentation): a page in the
+/// The parking stub (see the module documentation): a page in the
 /// program, mapped and written while the first call is made, that every
 /// injected call returns into.
 #[derive(Clone, Copy)]
@@ -61,45 +107,126 @@ struct Park {
     len: u64,
     /// Where the stub saves a call's result; read after the call parks.
     slot: u64,
-    /// The stub's blocking loop, past the instruction that saves the
-    /// result: a program counter in `loop_start..code_end` is in the loop,
-    /// so the call has returned and the slot already holds the result (a
-    /// counter still at the save instruction does not, so it is not
-    /// counted as parked).
+    /// The stub's wait, past the instruction that saves the result: a
+    /// program counter in `loop_start..loop_end` is in it, so the call has
+    /// returned and the slot already holds the result (a counter still at
+    /// the save instruction does not, so it is not counted as parked).
     loop_start: u64,
-    code_end: u64,
-    /// libc's `pause`, the return address of the bootstrap `mmap` and of
-    /// the `munmap` that takes the page away at the end.
-    pause: u64,
-    /// libc's `munmap`, to take the page away on a clean detach.
+    loop_end: u64,
+    /// The stub's way out: it unmaps the page and puts the thread's state
+    /// back from the signal frame.
+    exit: u64,
+    /// The stub's system call, its number and up to five arguments in the
+    /// registers of a call's: for the calls that must not go through the C
+    /// library's functions, some of which act on a pending cancellation of
+    /// the thread.
+    syscall: u64,
+    /// libc's `munmap`, and the code of `rt_sigreturn` it returns into on
+    /// the way out: the stub's page is gone by then.
     munmap: u64,
+    sigreturn: u64,
 }
+
+/// The parking page: the stub's code ([`regs::stub`]) up to [`SLOT`](page::SLOT),
+/// then its data at these offsets.
+mod page {
+    /// Where the stub saves a call's result.
+    pub const SLOT: usize = 192;
+    /// The stub's `struct pollfd`: the pipe's read end (-1 before the pipe
+    /// is made, which waits for ever), no event asked for, and those the
+    /// kernel returns (a hang-up, or a descriptor closed).
+    pub const PFD: usize = 200;
+    /// Where `pipe2` puts the pipe's two descriptors.
+    pub const FDS: usize = 208;
+    /// `munmap`'s arguments on the way out: the page's address and length.
+    pub const PAGE: usize = 216;
+    pub const LEN: usize = 224;
+    /// The signal frame's address, below the thread's stack pointer.
+    pub const FRAME: usize = 232;
+    /// libc's `munmap`.
+    pub const MUNMAP: usize = 240;
+    /// The code of `rt_sigreturn`, where `munmap` returns to (on aarch64,
+    /// through the link register; on x86-64 the frame's first word holds
+    /// it).
+    pub const SIGRETURN: usize = 248;
+    /// The end of the data.
+    pub const END: usize = 256;
+}
+
+/// How the function at an address keeps its frame, as its call frame
+/// information (`.eh_frame`) says: what [`Thread::at_safe_point`] walks a
+/// stack by. The canonical frame address is the stack pointer before the
+/// call into the function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRule {
+    /// No frame pointer: the canonical frame address is the stack pointer
+    /// plus `cfa`; the return address is at the canonical frame address
+    /// plus `ra`, and the caller's frame pointer, if the function saved
+    /// it, at the canonical frame address plus `fp`.
+    Frameless { cfa: i64, ra: i64, fp: Option<i64> },
+    /// As `Frameless`, the return address still in the link register
+    /// (aarch64).
+    LinkRegister { cfa: i64, fp: Option<i64> },
+    /// The function keeps a frame pointer, which points at the frame record
+    /// it saved (its caller's frame pointer, then its return address); the
+    /// canonical frame address is the frame pointer plus `cfa`.
+    Framed { cfa: i64 },
+    /// The outermost frame: a program's start, or a thread's.
+    Outermost,
+    /// No call frame information for the address.
+    Unknown,
+}
+
+/// The most frames [`Thread::at_safe_point`] walks.
+const MAX_FRAMES: usize = 512;
 
 /// A thread of another process, stopped under ptrace for calls.
 pub struct Thread {
     pid: u32,
     tid: u32,
     saved: regs::Regs,
-    /// A signal that came for the thread while it was stopped or calling,
-    /// delivered when it is let go.
-    signal: i32,
     /// The thread's blocked-signal mask before [`Thread::prepare`] blocked
     /// signals ([`BLOCKED`]) for the hijack, put back when it is let go;
     /// `masked` says whether it was changed.
     mask: u64,
     masked: bool,
-    /// The trampoline, once [`Thread::prepare`] has made it.
+    /// The stub, once [`Thread::prepare`] has made it.
     park: Option<Park>,
+    /// The signal frame below the thread's stack pointer (see the module
+    /// documentation), written by [`Thread::prepare`], and the registers it
+    /// puts back.
+    frame: Option<(u64, regs::Regs)>,
+    /// The thread's floating-point and vector registers as it stopped, read
+    /// by [`Thread::prepare`]: put back through ptrace with its general
+    /// registers where the frame does not put them back (a fault).
+    vectors: Option<Vectors>,
+    /// mviewer's end of the pipe the stub waits on: closing it sends a
+    /// parked thread out of the stub.
+    hangup: Option<OwnedFd>,
     /// False once a call did not return as expected (a fault, or a
     /// timeout): the page is then left in place rather than unmapped
     /// through a thread whose state is in doubt.
     healthy: bool,
-    /// Test-only (set by the `MV_INJECT_PAUSE` environment variable): the
-    /// first call, once it has parked, hangs with the thread's registers
-    /// still hijacked, so that a test can kill mviewer at that moment.
+    /// Set once a call has not returned in time: the thread is left inside
+    /// it, not given its own registers back (see the module documentation).
+    stranded: bool,
+    /// Set as mviewer first sets the thread's registers, for a call: only
+    /// from then on are they put back through ptrace if need be, `saved`
+    /// holding them since the stop. Until a review found it, a stop that
+    /// failed before the registers were read put back the zeros `saved`
+    /// held then, should the thread have stopped meanwhile: on x86-64 the
+    /// kernel writes the instruction pointer, 0, before it refuses the
+    /// zero segment registers, and the thread, let go, dies of SIGSEGV
+    /// (seen by writing zeros into a stopped thread; the race itself,
+    /// under a millisecond wide, was not met).
+    borrowed: bool,
+    /// Test-only (set by [`pause_after_first_call`]): the first call made
+    /// through [`Thread::call`], once it has parked, hangs with the
+    /// thread's registers still hijacked, so that a test can kill mviewer at
+    /// that moment, or the program, which ends the hang.
     pause_test: bool,
-    /// Calls that have parked so far.
-    parked: u32,
+    /// Calls made through [`Thread::call`] so far.
+    calls: u32,
     /// Whether the thread is running (let go with `PTRACE_CONT`) rather
     /// than stopped: its registers may be set only while it is stopped, so
     /// a method that lets it run stops it again before it returns, and
@@ -110,9 +237,45 @@ pub struct Thread {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
+/// See [`pause_after_first_call`].
+static PAUSE_AFTER_FIRST_CALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For tests only: from now on, the first call made through a thread
+/// stopped later hangs once parked in the stub, its registers still
+/// hijacked, until the thread ends: so that a test can kill mviewer at
+/// that moment and see the program get its thread back, or kill the
+/// program and see its parent reap it while mviewer goes on. Never set by
+/// mviewer itself: until a review found it, the environment variable
+/// `MV_INJECT_PAUSE` set it, in every build, so that it hung every
+/// injection of an mviewer started with it.
+#[doc(hidden)]
+pub fn pause_after_first_call() {
+    PAUSE_AFTER_FIRST_CALL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long an injected call may run before it is left to finish by itself
+/// (see the module documentation), in milliseconds: ten seconds, or what a
+/// test set with [`call_deadline`].
+static CALL_DEADLINE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10_000);
+
+/// For tests only: from now on, an injected call that has not returned
+/// within `limit`, rather than ten seconds, is left to finish by itself,
+/// so that a test can have one do so without waiting ten seconds. Never
+/// set by mviewer itself.
+#[doc(hidden)]
+pub fn call_deadline(limit: Duration) {
+    CALL_DEADLINE_MS.store(limit.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Bytes of the thread's stack left alone below its stack pointer: the red
 /// zone (128 bytes) and room to spare.
 const BELOW_STACK: u64 = 4096;
+
+/// Bytes below the thread's stack pointer kept for the signal frame, with
+/// [`BELOW_STACK`] above it: the general registers, and the floating-point
+/// and vector ones (on x86-64 up to AMX's 11 KiB). The calls' stack starts
+/// below.
+const FRAME_ROOM: u64 = 16 * 1024;
 
 /// Stack that must be mapped below the stack pointer of the thread chosen
 /// for calls: `dlopen` and the agent's entry point run on it, and `dlopen`
@@ -122,6 +285,11 @@ pub const STACK_ROOM: u64 = 64 * 1024;
 impl Thread {
     /// Stops thread `tid` of process `pid` (root, or mviewer its ancestor).
     pub fn stop(pid: u32, tid: u32) -> Result<Thread> {
+        // Not a process given the pid of one that ended (see
+        // `target::Pin::guard`).
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
+        }
         let lock = wait_lock();
         let t = tid as libc::pid_t;
         // SAFETY: plain ptrace requests on a thread id; results checked.
@@ -131,7 +299,7 @@ impl Thread {
             }
             if libc::ptrace(libc::PTRACE_INTERRUPT, t, 0, 0) != 0 {
                 let e = std::io::Error::last_os_error();
-                libc::ptrace(libc::PTRACE_DETACH, t, 0, 0);
+                let_go(pid, tid);
                 bail!("cannot stop thread {tid}: {e}");
             }
         }
@@ -139,61 +307,86 @@ impl Thread {
             pid,
             tid,
             saved: regs::zero(),
-            signal: 0,
             mask: 0,
             masked: false,
             park: None,
+            frame: None,
+            vectors: None,
+            hangup: None,
             healthy: true,
-            pause_test: std::env::var_os("MV_INJECT_PAUSE").is_some(),
-            parked: 0,
+            stranded: false,
+            borrowed: false,
+            pause_test: PAUSE_AFTER_FIRST_CALL.load(std::sync::atomic::Ordering::Relaxed),
+            calls: 0,
             running: false,
             _lock: lock,
         };
         thread.wait_stop(Duration::from_secs(2))?;
         thread.saved = regs::get(tid).with_context(|| format!("reading the registers of thread {tid}"))?;
+        // Asked again with the thread held: had the process ended before it
+        // was stopped, it may be another process's, let go at once as
+        // `thread` is dropped.
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
+        }
         Ok(thread)
     }
 
     /// Whether the thread's stack has [`STACK_ROOM`] mapped below its stack
-    /// pointer, so the injected calls have room to run. A thread without it is
-    /// passed over for another.
+    /// pointer, past the signal frame's room, so the injected calls have
+    /// room to run. A thread without it is passed over for another. The maps
+    /// are read as bytes: a path in them need not be UTF-8.
     pub fn has_stack_room(&self) -> bool {
         let sp = regs::sp(&self.saved);
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/task/{}/maps", self.pid, self.tid)) else {
-            return false;
-        };
-        for line in maps.lines() {
-            let Some((range, _)) = line.split_once(' ') else { continue };
-            let Some((lo, hi)) = range.split_once('-') else { continue };
-            let (Ok(lo), Ok(hi)) = (u64::from_str_radix(lo, 16), u64::from_str_radix(hi, 16)) else { continue };
-            if (lo..hi).contains(&sp) {
-                return sp - lo >= STACK_ROOM;
-            }
-        }
-        false
+        self.stack().is_some_and(|(lo, _)| sp - lo >= STACK_ROOM + FRAME_ROOM)
     }
 
-    /// Makes the parking trampoline (see the module documentation), ready
-    /// for [`Thread::call`], and blocks signals ([`BLOCKED`]) on the thread
-    /// for the whole hijack. `mmap`, `pause` and `munmap` are the program's
-    /// libc functions. Called once, after the thread is stopped.
-    pub fn prepare(&mut self, mmap: u64, pause: u64, munmap: u64) -> Result<()> {
+    /// The mapping that holds the thread's stack pointer: (start, end).
+    fn stack(&self) -> Option<(u64, u64)> {
+        let sp = regs::sp(&self.saved);
+        let maps = std::fs::read(format!("/proc/{}/task/{}/maps", self.pid, self.tid)).ok()?;
+        mapped::parse(&maps).iter().find(|m| (m.start..m.end).contains(&sp)).map(|m| (m.start, m.end))
+    }
+
+    /// Makes the parking stub (see the module documentation), ready for
+    /// [`Thread::call`], with the signal frame the thread's state comes
+    /// back from and the pipe whose hang-up sends it there, and blocks
+    /// signals ([`BLOCKED`]) on the thread while its registers are
+    /// hijacked. `mmap`, `pause` and `munmap` are the program's libc
+    /// functions, `sigreturn` its code of `rt_sigreturn` ([`signal_return`]).
+    /// Called once, after the thread is stopped.
+    pub fn prepare(&mut self, mmap: u64, pause: u64, munmap: u64, sigreturn: u64) -> Result<()> {
         if !self.has_stack_room() {
-            bail!("the thread's stack has less than {STACK_ROOM} bytes free");
+            bail!("the thread's stack has less than {} bytes free", STACK_ROOM + FRAME_ROOM);
         }
+        // The frame, below the red zone, the calls' stack below it: the
+        // thread's registers set to make its system call again, its
+        // floating-point and vector registers, and its signal mask.
+        let mask = get_sigmask(self.tid).context("reading the thread's signal mask")?;
+        let vectors = vectors::get(self.tid).context("reading the thread's floating-point registers")?;
+        let sp = regs::sp(&self.saved);
+        let resume = regs::resume(&self.saved);
+        let frame = (sp - BELOW_STACK - regs::frame_len(&vectors) as u64) & !63;
+        if frame < sp - FRAME_ROOM {
+            bail!("the thread's floating-point registers take more than the {FRAME_ROOM} bytes kept for them");
+        }
+        let bytes = regs::frame(&resume, mask, &vectors, frame, sigreturn);
+        self.write(frame, &bytes).context("writing the signal frame")?;
+        self.frame = Some((frame, resume));
+        self.vectors = Some(vectors);
         // One readable, writable and executable page, its return the libc
-        // `pause` so the bootstrap too survives mviewer's death; its
-        // address is read from the maps, not a register (`pause` would
-        // clobber it).
+        // `pause`; its address is read from the maps, not a register
+        // (`pause` would clobber it).
         let len = 4096u64;
         let prot = (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) as u64;
         let flags = (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64;
         let before = self.rwx_pages();
-        // No signal handler runs on the borrowed registers. Blocked just
-        // before they are borrowed: mviewer dying in between would leave
-        // the thread running its own code with its signals blocked.
-        let mask = get_sigmask(self.tid).context("reading the thread's signal mask")?;
-        if !set_sigmask(self.tid, mask | BLOCKED) {
+        // No signal handler of the program's runs on the borrowed
+        // registers. Blocked just before they are borrowed: mviewer dying
+        // in between would leave the thread running its own code with its
+        // signals blocked. SIGSETXID too until the pipe is in place: its
+        // handler returning into `pause` would return from it to nowhere.
+        if !set_sigmask(self.tid, mask | BLOCKED | sig_bit(SIGSETXID)) {
             bail!("cannot block the thread's signals: {}", std::io::Error::last_os_error());
         }
         (self.mask, self.masked) = (mask, true);
@@ -204,41 +397,82 @@ impl Thread {
         )?;
         let page = self.await_new_page(&before, Duration::from_secs(2))?;
         self.interrupt()?;
-        let (bytes, slot_off, loop_start, code_len) = regs::trampoline();
-        self.write_code(page, &bytes).context("writing the parking trampoline")?;
+        let stub = regs::stub();
+        let mut image = stub.code;
+        image.resize(page::END, 0);
+        let mut put = |at: usize, v: u64| image[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        // fd -1, events 0, revents 0.
+        put(page::PFD, u32::MAX as u64);
+        put(page::PAGE, page);
+        put(page::LEN, len);
+        put(page::FRAME, frame);
+        put(page::MUNMAP, munmap);
+        put(page::SIGRETURN, sigreturn);
+        self.write_code(page, &image).context("writing the parking stub")?;
+        let at = |off: usize| page + off as u64;
         self.park = Some(Park {
             page,
             len,
-            slot: page + slot_off as u64,
-            loop_start: page + loop_start as u64,
-            code_end: page + code_len as u64,
-            pause,
+            slot: at(page::SLOT),
+            loop_start: at(stub.loop_start),
+            loop_end: at(stub.loop_end),
+            exit: at(stub.exit),
+            syscall: at(stub.syscall),
             munmap,
+            sigreturn,
         });
+        self.make_pipe().context("making the pipe the parked thread waits on")?;
+        // A child the program forks gets no copy of the page.
+        self.system_call(libc::SYS_madvise, &[page, len, libc::MADV_DONTFORK as u64]).context("madvise")?;
+        // The stub takes the thread back by itself from here: SIGSETXID is
+        // let in.
+        if !set_sigmask(self.tid, mask | BLOCKED) {
+            bail!("cannot let SIGSETXID in: {}", std::io::Error::last_os_error());
+        }
         Ok(())
+    }
+
+    /// Makes the pipe the stub waits on: `pipe2` in the program, its read
+    /// end given to the stub, its write end taken into mviewer
+    /// (`pidfd_getfd`) and closed in the program. Close-on-exec, so that a
+    /// program the target executes does not inherit it.
+    fn make_pipe(&mut self) -> Result<()> {
+        let park = self.park.ok_or_else(|| anyhow!("the thread was not prepared for calls"))?;
+        let fds = park.page + page::FDS as u64;
+        self.system_call(libc::SYS_pipe2, &[fds, libc::O_CLOEXEC as u64]).context("pipe2")?;
+        let [both, _] = self.read_words(fds).ok_or_else(|| anyhow!("could not read the pipe's descriptors"))?;
+        let (read_end, write_end) = (both as u32 as i32, (both >> 32) as u32 as i32);
+        // The stub's descriptor first: it closes it on its way out, made
+        // or not.
+        self.write(park.page + page::PFD as u64, &(read_end as u32 as u64).to_ne_bytes())?;
+        let copy = copy_fd(self.pid, write_end);
+        self.system_call(libc::SYS_close, &[write_end as u64]).context("closing the pipe's write end")?;
+        self.hangup = Some(copy?);
+        Ok(())
+    }
+
+    /// Makes system call `nr` with `args` in the thread, through the stub's
+    /// own instruction (see [`Park::syscall`]): what it returned, or the
+    /// error the kernel gave.
+    fn system_call(&mut self, nr: i64, args: &[u64]) -> Result<u64> {
+        let park = self.park.ok_or_else(|| anyhow!("the thread was not prepared for calls"))?;
+        let mut all = vec![Arg::Int(nr as u64)];
+        all.extend(args.iter().map(|&a| Arg::Int(a)));
+        let r = self.run_call(park.syscall, &all)? as i64;
+        if (-4095..0).contains(&r) {
+            bail!("{}", std::io::Error::from_raw_os_error(-r as i32));
+        }
+        Ok(r as u64)
     }
 
     /// The start addresses of the program's readable, writable and
     /// executable anonymous mappings: the parking page is one, told from
-    /// those there before it by the difference.
+    /// those there before it by the difference. The maps are read as bytes,
+    /// as in [`Thread::has_stack_room`].
     fn rwx_pages(&self) -> BTreeSet<u64> {
-        let mut set = BTreeSet::new();
-        let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.pid)) else {
-            return set;
-        };
-        for line in maps.lines() {
-            let mut f = line.split_whitespace();
-            let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
-            // Anonymous: no pathname in the sixth field.
-            if perms == "rwxp"
-                && f.nth(3).is_none()
-                && let Some(lo) = range.split('-').next()
-                && let Ok(lo) = u64::from_str_radix(lo, 16)
-            {
-                set.insert(lo);
-            }
-        }
-        set
+        let maps = mapped::read(self.pid).unwrap_or_default();
+        // Anonymous: no pathname after the inode.
+        maps.iter().filter(|m| &m.perms == b"rwxp" && m.path.is_empty()).map(|m| m.start).collect()
     }
 
     /// Waits for one new readable, writable and executable page to appear
@@ -270,13 +504,10 @@ impl Thread {
             if interrupt {
                 return Ok(());
             }
-            // A signal on its way to the thread: kept, the thread goes on
-            // to the stop.
-            if signal != 0 {
-                self.signal = signal;
-            }
+            // A signal on its way to the thread: delivered, as it would
+            // have been without mviewer; the thread goes on to the stop.
             // SAFETY: the thread is in a ptrace stop.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
+            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, signal as libc::c_long) };
         }
     }
 
@@ -320,42 +551,118 @@ impl Thread {
         }
     }
 
-    /// Whether the thread's stack holds no return address, nor its
-    /// instruction pointer an address, in any of the code ranges `avoid`
-    /// (start, end), its frame-pointer chain followed to its end within the
-    /// stack. False when the chain cannot be followed.
-    pub fn at_safe_point(&self, avoid: &[(u64, u64)]) -> bool {
-        let inside = |a: u64| avoid.iter().any(|&(s, e)| (s..e).contains(&a));
-        let r = &self.saved;
-        // On aarch64 a function that has not saved its link register yet
-        // returns to the address it holds.
-        if inside(regs::pc(r)) || regs::lr(r).is_some_and(|a| inside(regs::strip(a))) {
+    /// Whether the thread is blocked in a system call of [`WAITS`], and none of
+    /// its frames is in the code ranges `avoid` (start, end) nor returns into a
+    /// signal handler's return (`rt_sigreturn`). A thread in malloc's internal
+    /// functions, which malloc and free reach by a jump that leaves no return
+    /// address into them, holds an arena's lock that `dlopen` would wait for;
+    /// they make no system call of [`WAITS`] but the wait for such a lock,
+    /// inside `__lll_lock_wait_private`, which the caller avoids. A signal
+    /// handler's frame hides the code it interrupted, malloc's included.
+    ///
+    /// The frames are walked by the call frame information that `rule`
+    /// gives for each address (the instruction pointer's, then the call
+    /// before each return address), so code built without frame pointers
+    /// is walked as well, up to the outermost frame; a thread whose stack
+    /// cannot be walked there (code without call frame information, a frame
+    /// outside the stack) is refused, which costs a thread, never a hang.
+    pub fn at_safe_point(&self, avoid: &[(u64, u64)], mut rule: impl FnMut(u64) -> FrameRule) -> bool {
+        if !self.syscall().is_some_and(|nr| WAITS.contains(&nr)) {
             return false;
         }
-        let sp = regs::sp(r);
-        let mut fp = regs::fp(r);
-        for _ in 0..256 {
-            // The chain ends at a zero frame pointer (the program's start,
-            // or a thread's), as the C library sets it up.
-            if fp == 0 {
+        let inside = |a: u64| avoid.iter().any(|&(s, e)| (s..e).contains(&a));
+        let r = &self.saved;
+        let Some((_, end)) = self.stack() else { return false };
+        let (mut sp, mut fp) = (regs::sp(r), regs::fp(r));
+        // The address a frame is at: the instruction pointer for the first,
+        // then the call before each return address.
+        let mut at = regs::pc(r);
+        for depth in 0..MAX_FRAMES {
+            if inside(at) {
+                return false;
+            }
+            let read = |a: Option<u64>| a.and_then(|a| self.read_words(a)).map(|[w, _]| w);
+            let (ret, cfa) = match rule(at) {
+                FrameRule::Outermost => return true,
+                FrameRule::Unknown => return false,
+                FrameRule::Frameless { cfa, ra, fp: saved } => {
+                    let Some(cfa) = sp.checked_add_signed(cfa) else { return false };
+                    if let Some(o) = saved {
+                        let Some(v) = read(cfa.checked_add_signed(o)) else { return false };
+                        fp = v;
+                    }
+                    let Some(ret) = read(cfa.checked_add_signed(ra)) else { return false };
+                    (ret, cfa)
+                }
+                // Only the first frame's link register is known.
+                FrameRule::LinkRegister { cfa, fp: saved } => {
+                    let (Some(lr), Some(cfa), 0) = (regs::lr(r), sp.checked_add_signed(cfa), depth) else {
+                        return false;
+                    };
+                    if let Some(o) = saved {
+                        let Some(v) = read(cfa.checked_add_signed(o)) else { return false };
+                        fp = v;
+                    }
+                    (lr, cfa)
+                }
+                FrameRule::Framed { cfa } => {
+                    if fp < sp || fp & 7 != 0 {
+                        return false;
+                    }
+                    let (Some([next, ret]), Some(cfa)) = (self.read_words(fp), fp.checked_add_signed(cfa)) else {
+                        return false;
+                    };
+                    fp = next;
+                    (ret, cfa)
+                }
+            };
+            // Each frame lies above the one it called, within the stack.
+            if cfa <= sp || cfa > end {
+                return false;
+            }
+            let ret = regs::strip(ret);
+            // A zero return address ends the stack, as a thread's start
+            // leaves it.
+            if ret == 0 {
                 return true;
             }
-            // Frames lie above the stack pointer, each above the one it
-            // calls, within the 8 MiB a stack normally has at most.
-            if fp < sp || fp & 7 != 0 || fp - sp > 64 << 20 {
+            if self.is_signal_return(ret) {
                 return false;
             }
-            let Some([next, ret]) = self.read_words(fp) else { return false };
-            let ret = regs::strip(ret);
-            if ret != 0 && inside(ret) {
-                return false;
-            }
-            if next != 0 && next <= fp {
-                return false;
-            }
-            fp = next;
+            (sp, at) = (cfa, ret - 1);
         }
         false
+    }
+
+    /// Whether the code at `ret` is a signal handler's return: the
+    /// `rt_sigreturn` trampoline the handler was called to return into, the
+    /// C library's on x86-64 (`__restore_rt`), the vDSO's on aarch64.
+    fn is_signal_return(&self, ret: u64) -> bool {
+        self.read_words(ret).is_some_and(|w| {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            bytes.starts_with(SIGNAL_RETURN)
+        })
+    }
+
+    /// The system call the thread was stopped in or had just made, if any.
+    /// On x86-64 `orig_rax`, which the kernel keeps from a system call's
+    /// entry to its return and sets to -1 for a stop from user code. On
+    /// aarch64 the number is in x8, the instruction at the program counter
+    /// the `svc` (rewound to it to restart the call) or the one before it.
+    fn syscall(&self) -> Option<i64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let nr = self.saved.orig_rax as i64;
+            (nr >= 0).then_some(nr)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            const SVC: u32 = 0xd400_0001;
+            let pc = regs::pc(&self.saved);
+            let [word, _] = self.read_words(pc.checked_sub(4)?)?;
+            let (before, at) = (word as u32, (word >> 32) as u32);
+            (before == SVC || at == SVC).then_some(self.saved.x[8] as i64)
+        }
     }
 
     fn read_words(&self, at: u64) -> Option<[u64; 2]> {
@@ -420,45 +727,70 @@ impl Thread {
 
     /// Calls the function at `func` with up to six arguments in the
     /// thread, and returns what it returned. The call returns into the
-    /// parking trampoline (see the module documentation), where mviewer
-    /// reads the result; the thread's own registers are put back after.
-    /// [`Thread::prepare`] must have run.
+    /// parking stub (see the module documentation), where mviewer reads the
+    /// result; the thread stays parked there until the next call, or until
+    /// it is let go. [`Thread::prepare`] must have run.
     pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<u64> {
         let park = self.park.ok_or_else(|| anyhow!("the thread was not prepared for calls"))?;
-        self.launch(func, args, park.page)?;
-        let result = match self.run_until_parked(&park) {
-            Ok(result) => result,
-            Err(e) => {
-                // The thread is left stopped but hijacked; `Drop` restores
-                // it, and leaves the page in place (its state is in doubt).
-                self.healthy = false;
-                return Err(e);
-            }
-        };
-        // Test-only: hang with the thread still parked in the stub and its
-        // registers still hijacked (not yet restored), so that a test can
-        // kill mviewer at the one moment an injected call is in flight and
-        // see that the program lives on.
-        if self.pause_test && self.parked == 1 {
-            eprintln!("mv-inject: a call is parked");
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
+        let result = self.run_call(func, args)?;
+        self.calls += 1;
+        // Test-only: hang with the thread parked in the stub, its registers
+        // hijacked, so that a test can kill mviewer at that moment and see
+        // that the program gets its thread back; or kill the program, which
+        // ends the hang, and see that its parent can reap it while mviewer
+        // goes on.
+        if self.pause_test && self.calls == 1 {
+            eprintln!("mv-inject: a call is parked in the stub at {:#x} in thread {}", park.page, self.tid);
+            while !ended(self.pid, self.tid) {
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-        self.restore();
         Ok(result)
+    }
+
+    /// Runs one call into the stub (see [`Thread::call`]).
+    fn run_call(&mut self, func: u64, args: &[Arg]) -> Result<u64> {
+        let park = self.park.ok_or_else(|| anyhow!("the thread was not prepared for calls"))?;
+        self.launch(func, args, park.page)?;
+        self.run_until_parked(&park).inspect_err(|_| {
+            // The thread is left stopped but hijacked (its state is in
+            // doubt). After a fault `Drop` gives it its own registers back;
+            // after a timeout it lets it go inside the call (see the module
+            // documentation).
+            self.healthy = false;
+        })
     }
 
     /// Sets the thread's registers for a call of `func` with `args` and the
     /// return address `ret`, and lets it run. Does not wait.
+    ///
+    /// Refused once a call has not returned in time: the thread is inside
+    /// it, which it must be left to finish (see the module documentation),
+    /// and a new call would take it out of it, its frames abandoned with
+    /// what they hold. Until a review found it, the agent's load, once its
+    /// `dlopen` had not returned in time, closed its memory files through
+    /// the same thread, which left the dynamic loader's lock held for ever,
+    /// and every later `dlopen` of the program's waiting for it. Refused
+    /// too after a call that did not return as it should (a fault), the
+    /// thread's state being in doubt.
     fn launch(&mut self, func: u64, args: &[Arg], ret: u64) -> Result<()> {
+        if self.stranded {
+            bail!(
+                "thread {} is still inside a call that did not return in time: no other call is made through it",
+                self.tid
+            );
+        }
+        if !self.healthy {
+            bail!("a call through thread {} did not return as it should: no other call is made through it", self.tid);
+        }
         if args.len() > 6 {
             bail!("at most six arguments");
         }
         let mut r = self.saved;
-        // Bytes go below the red zone, the call's stack below them, aligned
-        // to 16 bytes at the call, with `ret` as the return address.
-        let mut sp = (regs::sp(&self.saved) - BELOW_STACK) & !15;
+        // Bytes go below the room kept for the signal frame, the call's
+        // stack below them, aligned to 16 bytes at the call, with `ret` as
+        // the return address.
+        let mut sp = (regs::sp(&self.saved) - FRAME_ROOM) & !15;
         let mut values = [0u64; 6];
         for (v, a) in values.iter_mut().zip(args) {
             *v = match a {
@@ -475,6 +807,9 @@ impl Thread {
             self.write(sp, &ret.to_ne_bytes())?;
         }
         regs::set_call(&mut r, func, values, sp, ret);
+        // Before the request: one the kernel refuses may have set some of
+        // the registers already.
+        self.borrowed = true;
         if !regs::set(self.tid, &r) {
             bail!("cannot set the registers of thread {}", self.tid);
         }
@@ -485,26 +820,33 @@ impl Thread {
     }
 
     /// Runs the thread until it returns into the parking stub (a program
-    /// counter in its loop, `loop_start..code_end`), reading the result from
-    /// `slot`; or at most ten seconds. On a timeout the thread is left
-    /// stopped, its registers hijacked, for the caller to restore.
+    /// counter in its wait, `loop_start..loop_end`), reading the result
+    /// from `slot`; or at most ten seconds ([`CALL_DEADLINE_MS`]). On a
+    /// timeout the thread is left stopped inside the call, for `Drop` to let
+    /// go there.
     fn run_until_parked(&mut self, park: &Park) -> Result<u64> {
         let tid = self.tid as libc::pid_t;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let limit = Duration::from_millis(CALL_DEADLINE_MS.load(std::sync::atomic::Ordering::Relaxed));
+        let deadline = Instant::now() + limit;
         loop {
             // A little time to make progress, then a look.
             std::thread::sleep(Duration::from_micros(200));
             self.interrupt()?;
             let now = regs::get(self.tid).context("reading the registers during the call")?;
             let pc = regs::pc(&now);
-            if (park.loop_start..park.code_end).contains(&pc) {
-                self.parked += 1;
+            if (park.loop_start..park.loop_end).contains(&pc) {
                 let [result, _] =
                     self.read_words(park.slot).ok_or_else(|| anyhow!("could not read the call's result"))?;
                 return Ok(result);
             }
             if Instant::now() >= deadline {
-                bail!("the call into the program did not return");
+                self.stranded = true;
+                bail!(
+                    "the call into the program did not return in {} s; thread {} is left to finish it and park, and \
+                     the program may be wedged meanwhile",
+                    limit.as_secs_f64(),
+                    self.tid
+                );
             }
             // SAFETY: the thread is stopped under our ptrace.
             unsafe { libc::ptrace(libc::PTRACE_CONT, tid, 0, 0) };
@@ -513,10 +855,14 @@ impl Thread {
     }
 
     /// Stops the running thread (`PTRACE_INTERRUPT`) and waits for the
-    /// group-stop it asks for, keeping any signal sent to it meanwhile for
-    /// when it is let go. A fault in the hijacked thread, never expected,
-    /// ends it with an error, its signal dropped: it is the call's, not the
-    /// program's.
+    /// group-stop it asks for. A fault in the hijacked thread, never
+    /// expected, ends it with an error, its signal dropped: it is the
+    /// call's, not the program's. Another signal the thread takes on the
+    /// way is delivered at once, as it would have been without mviewer
+    /// (see [`Thread::settle`]): while its registers are hijacked, the C
+    /// library's SIGSETXID, or a fault's signal sent by another process
+    /// (whose handler then runs on the hijacked registers, and returns to
+    /// them); any once its own mask is back.
     fn interrupt(&mut self) -> Result<()> {
         // SAFETY: the thread is under our ptrace.
         unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, self.tid as libc::pid_t, 0, 0) };
@@ -529,36 +875,78 @@ impl Thread {
             if sig != 0 && is_fault(self.tid, sig) {
                 self.running = false;
                 let pc = regs::get(self.tid).map(|r| regs::pc(&r)).unwrap_or(0);
-                bail!("the call into the program faulted (signal {sig}) at {pc:#x}");
+                bail!(
+                    "the call into the program faulted (signal {sig}) at {pc:#x}; the program may be wedged if it \
+                     held a lock there"
+                );
             }
             if sig != 0 {
-                self.signal = sig;
+                self.settle();
             }
             // SAFETY: the thread is in a ptrace stop.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
+            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, sig as libc::c_long) };
         }
     }
 
-    /// Puts the thread's own registers back.
+    /// Gives the thread, stopped right where the frame put its state back
+    /// ([`regs::returned`]), its registers as it stopped, the kernel's
+    /// state of the system call it was in with them, before a signal is
+    /// delivered or the thread is let go: the kernel then makes the call
+    /// again, or ends it with `EINTR` for a handler that does not restart
+    /// calls, as it would have without mviewer, where the frame alone would
+    /// make it again whatever the handler. Not for a call the kernel goes
+    /// on with through `restart_syscall` (`ERESTART_RESTARTBLOCK`), whose
+    /// state `rt_sigreturn` drops: the frame makes it again from its start.
+    fn settle(&self) {
+        if let Some((_, resume)) = self.frame
+            && regs::restartable(&self.saved)
+            && regs::get(self.tid).is_some_and(|now| regs::returned(&now, &resume))
+        {
+            regs::set(self.tid, &self.saved);
+        }
+    }
+
+    /// Puts the thread's own registers back through ptrace: the general
+    /// ones, and the floating-point and vector ones once read (found by a
+    /// review: after a fault, the injected calls' values were left in
+    /// them).
     fn restore(&self) {
         regs::set(self.tid, &self.saved);
+        if let Some(v) = &self.vectors {
+            vectors::set(self.tid, v);
+        }
     }
 
-    /// Takes the parking page away on a clean detach, so no executable page
-    /// is left in the program: the thread's own registers go back first (it
-    /// is no longer in the page), then a `munmap` call returning to libc's
-    /// `pause` (not the stub, which the page holds) frees it.
-    fn unmap_parking(&mut self, park: &Park) {
-        self.restore();
-        if self.launch(park.munmap, &[Arg::Int(park.page), Arg::Int(park.len)], park.pause).is_err() {
-            return;
+    /// Lets the thread leave the stub with its own state, on a clean
+    /// detach: sent into the stub's way out, it closes the pipe's read end,
+    /// unmaps the page and puts its registers, floating-point registers and
+    /// mask back from the frame. Watched until the thread is back in its
+    /// own code, stopped there; false if it is not within two seconds, or
+    /// faults.
+    fn leave_by_stub(&mut self, park: &Park) -> bool {
+        if self.launch(park.exit, &[], park.exit).is_err() {
+            return false;
         }
-        // The page gone from the maps means munmap returned.
-        let start = Instant::now();
-        while self.rwx_pages().contains(&park.page) && start.elapsed() < Duration::from_secs(1) {
-            std::thread::sleep(Duration::from_millis(1));
+        let on_way = |pc: u64| {
+            (park.page..park.page + park.len).contains(&pc)
+                || (park.munmap..park.munmap + 64).contains(&pc)
+                || (park.sigreturn..park.sigreturn + 16).contains(&pc)
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            std::thread::sleep(Duration::from_micros(200));
+            if self.interrupt().is_err() {
+                return false;
+            }
+            match regs::get(self.tid) {
+                Some(now) if !on_way(regs::pc(&now)) => return true,
+                Some(_) if Instant::now() < deadline => {}
+                _ => return false,
+            }
+            // SAFETY: the thread is stopped under our ptrace.
+            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
+            self.running = true;
         }
-        let _ = self.interrupt();
     }
 }
 
@@ -611,40 +999,198 @@ mod regs {
 
     /// `r` set for a call of `func` with `args`, the stack at `sp`, which
     /// holds the return address (`_ret`, pushed by the caller); not in a
-    /// system call any more.
+    /// system call any more, and with the direction flag clear, as the
+    /// calling convention has a function entered (found by a review: a
+    /// thread stopped in a system call its own code made between `std`
+    /// and `cld` had the calls' string instructions run backwards). The
+    /// frame puts the thread's own flag back.
     pub fn set_call(r: &mut Regs, func: u64, args: [u64; 6], sp: u64, _ret: u64) {
         (r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9) = (args[0], args[1], args[2], args[3], args[4], args[5]);
         (r.rsp, r.rip, r.rax, r.orig_rax) = (sp, func, 0, u64::MAX);
+        r.eflags &= !DIRECTION_FLAG;
     }
 
-    /// The parking stub (see the module documentation): it saves the call's
-    /// result (in `rax`) to a slot, then blocks for ever in a `ppoll` of no
-    /// descriptors. Returns the page's bytes (code then an eight-byte slot),
-    /// the slot's offset, the offset of the blocking loop (past the result
-    /// save), and the length of the code. Position-independent.
-    pub fn trampoline() -> (Vec<u8>, usize, usize, usize) {
+    /// The direction flag's bit in `eflags`.
+    pub const DIRECTION_FLAG: u64 = 1 << 10;
+
+    /// The parking stub (see the module documentation), position
+    /// independent, its data at the offsets of [`super::page`]: it saves the
+    /// call's result (in `rax`) to the slot, then waits in `ppoll` on its
+    /// descriptor until the kernel returns an event (a hang-up, or the
+    /// descriptor closed); then, on its way out, closes the descriptor and
+    /// unmaps its page with libc's `munmap`, the stack pointer at the
+    /// signal frame, whose first word `munmap` returns into: the code of
+    /// `rt_sigreturn`. Then its own
+    /// system call: the number in `rdi`, the arguments in the next five
+    /// registers of a call, returning as a call does.
+    pub fn stub() -> super::Stub {
+        use super::page::*;
         let mut c: Vec<u8> = Vec::new();
-        // mov [rip + disp32], rax  (disp filled once the slot's place is known)
-        c.extend_from_slice(&[0x48, 0x89, 0x05, 0, 0, 0, 0]);
-        let after_mov = c.len();
+        // An instruction addressing `target` relative to the next one:
+        // `head`, a 32-bit displacement, then `tail`.
+        let rip = |c: &mut Vec<u8>, head: &[u8], target: usize, tail: &[u8]| {
+            c.extend_from_slice(head);
+            let at = c.len();
+            c.extend_from_slice(&[0; 4]);
+            c.extend_from_slice(tail);
+            let disp = target as i64 - c.len() as i64;
+            c[at..at + 4].copy_from_slice(&(disp as i32).to_le_bytes());
+        };
+        rip(&mut c, &[0x48, 0x89, 0x05], SLOT, &[]); // mov [rip + SLOT], rax
         let loop_start = c.len();
-        c.extend_from_slice(&[0x48, 0x31, 0xff]); // xor rdi, rdi   (fds = NULL)
-        c.extend_from_slice(&[0x48, 0x31, 0xf6]); // xor rsi, rsi   (nfds = 0)
-        c.extend_from_slice(&[0x48, 0x31, 0xd2]); // xor rdx, rdx   (timeout = NULL)
-        c.extend_from_slice(&[0x4d, 0x31, 0xd2]); // xor r10, r10   (sigmask = NULL)
-        c.extend_from_slice(&[0xb8, 0x0f, 0x01, 0x00, 0x00]); // mov eax, 271 (SYS_ppoll)
+        rip(&mut c, &[0x48, 0x8d, 0x3d], PFD, &[]); // lea rdi, [rip + PFD]
+        c.extend_from_slice(&[0xbe, 1, 0, 0, 0]); // mov esi, 1          (one descriptor)
+        c.extend_from_slice(&[0x31, 0xd2]); // xor edx, edx                (no timeout)
+        c.extend_from_slice(&[0x45, 0x31, 0xd2]); // xor r10d, r10d        (no mask)
+        c.extend_from_slice(&[0x41, 0xb8, 8, 0, 0, 0]); // mov r8d, 8      (the mask's size)
+        c.extend_from_slice(&[0xb8, 0x0f, 0x01, 0, 0]); // mov eax, 271    (SYS_ppoll)
         c.extend_from_slice(&[0x0f, 0x05]); // syscall
-        let jmp_at = c.len();
-        let rel = loop_start as i64 - (jmp_at as i64 + 2);
-        c.push(0xeb);
-        c.push(rel as i8 as u8); // jmp loop_start
-        let code_len = c.len();
-        let slot_off = code_len.next_multiple_of(8);
-        c.resize(slot_off, 0x90); // pad with nop to the slot
-        let disp = slot_off as i64 - after_mov as i64;
-        c[3..7].copy_from_slice(&(disp as i32).to_le_bytes());
-        c.extend_from_slice(&0u64.to_ne_bytes()); // the slot
-        (c, slot_off, loop_start, code_len)
+        rip(&mut c, &[0x66, 0x83, 0x3d], PFD + 6, &[0]); // cmp word [rip + PFD + 6], 0 (revents)
+        let back = loop_start as i64 - (c.len() as i64 + 2);
+        c.extend_from_slice(&[0x74, back as i8 as u8]); // je loop
+        let loop_end = c.len();
+        let exit = c.len();
+        rip(&mut c, &[0x8b, 0x3d], PFD, &[]); // mov edi, [rip + PFD]     (the descriptor)
+        c.extend_from_slice(&[0xb8, 3, 0, 0, 0]); // mov eax, 3           (SYS_close)
+        c.extend_from_slice(&[0x0f, 0x05]); // syscall
+        rip(&mut c, &[0x48, 0x8b, 0x3d], PAGE, &[]); // mov rdi, [rip + PAGE]
+        rip(&mut c, &[0x48, 0x8b, 0x35], LEN, &[]); // mov rsi, [rip + LEN]
+        rip(&mut c, &[0x48, 0x8b, 0x25], FRAME, &[]); // mov rsp, [rip + FRAME]
+        rip(&mut c, &[0xff, 0x25], MUNMAP, &[]); // jmp [rip + MUNMAP]
+        let syscall = c.len();
+        c.extend_from_slice(&[
+            0x48, 0x89, 0xf8, // mov rax, rdi
+            0x48, 0x89, 0xf7, // mov rdi, rsi
+            0x48, 0x89, 0xd6, // mov rsi, rdx
+            0x48, 0x89, 0xca, // mov rdx, rcx
+            0x4d, 0x89, 0xc2, // mov r10, r8
+            0x4d, 0x89, 0xc8, // mov r8, r9
+            0x0f, 0x05, // syscall
+            0xc3, // ret
+        ]);
+        assert!(c.len() <= SLOT);
+        c.resize(SLOT, 0xcc);
+        super::Stub { code: c, loop_start, loop_end, exit, syscall }
+    }
+
+    /// The registers the thread resumes with from the frame: its own, but
+    /// a system call that the stop interrupted, and that the kernel would
+    /// make again, rewound to its instruction with its number back in
+    /// `rax`, as the kernel does it (`rt_sigreturn` makes nothing again).
+    /// One the kernel would go on with through `restart_syscall` is made
+    /// again from its start.
+    pub fn resume(saved: &Regs) -> Regs {
+        // ERESTARTSYS, ERESTARTNOINTR, ERESTARTNOHAND, ERESTART_RESTARTBLOCK.
+        const RESTARTS: [i64; 4] = [-512, -513, -514, -516];
+        let mut r = *saved;
+        if (r.orig_rax as i64) >= 0 && RESTARTS.contains(&(r.rax as i64)) {
+            (r.rax, r.rip) = (r.orig_rax, r.rip - 2);
+        }
+        r
+    }
+
+    /// Whether `now`, the registers of a stopped thread, are those the
+    /// frame put back (`resume`), the thread not having run on: as
+    /// `rt_sigreturn` leaves them, not in a system call (`orig_rax` -1).
+    pub fn returned(now: &Regs, resume: &Regs) -> bool {
+        let all = |r: &Regs| {
+            [
+                r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx, r.rsi, r.rdi,
+                r.rip, r.rsp,
+            ]
+        };
+        now.orig_rax == u64::MAX && all(now) == all(resume)
+    }
+
+    /// Whether the kernel's state of the system call a thread stopped in
+    /// (`saved`) can be given back to it in place of the frame's registers
+    /// (see `Thread::settle`): not for `ERESTART_RESTARTBLOCK`.
+    pub fn restartable(saved: &Regs) -> bool {
+        saved.rax as i64 != -516
+    }
+
+    /// The signal frame's bytes before its floating-point state: the
+    /// kernel's `struct rt_sigframe` (the return address, the `ucontext`,
+    /// the `siginfo`), 440 bytes, the state 64-byte aligned after it.
+    const HEAD: usize = 448;
+
+    /// The length of the frame for vector state `v`.
+    pub fn frame_len(v: &super::Vectors) -> usize {
+        HEAD + v.bytes.len() + 4
+    }
+
+    /// The signal frame at `at` (64-byte aligned) from which `rt_sigreturn`
+    /// puts back registers `r`, signal mask `mask` and floating-point state
+    /// `v`: the kernel's `struct rt_sigframe`, its first word the return
+    /// address `sigreturn`. Its alternate signal stack is left zero, which
+    /// the kernel refuses (the size is too small), so the thread's own is
+    /// kept.
+    pub fn frame(r: &Regs, mask: u64, v: &super::Vectors, at: u64, sigreturn: u64) -> Vec<u8> {
+        let mut f = vec![0u8; HEAD];
+        let mut put = |off: usize, value: u64| f[off..off + 8].copy_from_slice(&value.to_ne_bytes());
+        put(0, sigreturn);
+        // uc_flags: the segment register ss is in the frame and put back as
+        // it is (UC_SIGCONTEXT_SS, UC_STRICT_RESTORE_SS).
+        put(8, 0x2 | 0x4);
+        // The `sigcontext` after uc_link and uc_stack.
+        let sc = 48;
+        let general = [
+            r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, r.rax, r.rcx,
+            r.rsp, r.rip, r.eflags,
+        ];
+        for (i, value) in general.into_iter().enumerate() {
+            put(sc + 8 * i, value);
+        }
+        put(sc + 144, (r.cs & 0xffff) | (r.gs & 0xffff) << 16 | (r.fs & 0xffff) << 32 | (r.ss & 0xffff) << 48);
+        put(sc + 184, at + HEAD as u64);
+        // uc_sigmask, after the sigcontext's 256 bytes.
+        put(sc + 256, mask);
+        f.extend_from_slice(&state(v));
+        f
+    }
+
+    /// The floating-point state as a signal frame holds it. The whole
+    /// extended state (`NT_X86_XSTATE`, laid out as the processor's XSAVE
+    /// writes it) is cut after the last component in use (those the XSAVE
+    /// header's first word names, placed as CPUID leaf 13 says), so that
+    /// its size is within the thread's; the bytes the kernel reads it by
+    /// are written (`struct _fpx_sw_bytes` at 464: a magic number, the size
+    /// with the closing magic number, the features to put back, all the
+    /// processor has enabled (XCR0), and the size), and the closing magic
+    /// number after it. A legacy image (x87 and SSE alone, on a processor
+    /// without XSAVE) goes as it is.
+    fn state(v: &super::Vectors) -> Vec<u8> {
+        let mut s = v.bytes.clone();
+        if v.note != super::vectors::NT_X86_XSTATE || s.len() < 576 {
+            return s;
+        }
+        let word = |s: &[u8], at: usize| u64::from_ne_bytes(s[at..at + 8].try_into().unwrap());
+        let used = word(&s, 512);
+        let mut size = 576;
+        for i in 2..63 {
+            if used & 1 << i != 0 {
+                let c = core::arch::x86_64::__cpuid_count(0xd, i);
+                size = size.max((c.ebx + c.eax) as usize);
+            }
+        }
+        s.truncate(size.min(s.len()));
+        let size = s.len() as u32;
+        let xcr0 = {
+            let (lo, hi): (u32, u32);
+            // SAFETY: reads XCR0, which the kernel enables wherever it hands
+            // out the extended state.
+            unsafe {
+                core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags))
+            };
+            (hi as u64) << 32 | lo as u64
+        };
+        s[464..512].fill(0);
+        s[464..468].copy_from_slice(&0x4650_5853u32.to_ne_bytes());
+        s[468..472].copy_from_slice(&(size + 4).to_ne_bytes());
+        s[472..480].copy_from_slice(&xcr0.to_ne_bytes());
+        s[480..484].copy_from_slice(&size.to_ne_bytes());
+        s.extend_from_slice(&0x4650_5845u32.to_ne_bytes());
+        s
     }
 }
 
@@ -723,62 +1269,345 @@ mod regs {
         (r.x[30], r.sp, r.pc) = (ret, sp, func);
     }
 
-    /// The parking stub (see the module documentation): it saves the call's
-    /// result (in `x0`) to a slot, then blocks for ever in a `ppoll` of no
-    /// descriptors. Returns the page's bytes (code then an eight-byte slot),
-    /// the slot's offset, and the length of the code (a program counter
-    /// below it is in the loop). Position-independent.
-    pub fn trampoline() -> (Vec<u8>, usize, usize, usize) {
-        // adr x16, slot; str x0,[x16]; loop: movz x0..x3,#0; movz x8,#73;
-        // svc #0; b loop. Nine instructions, then the slot; the loop (past
-        // the two that save the result) starts at the third.
-        let loop_start: usize = 2 * 4;
-        let code_len: usize = 9 * 4;
-        let slot_off = code_len.next_multiple_of(8);
-        let off = slot_off as u32; // slot's offset from the `adr` (at offset 0)
-        let (immlo, immhi) = (off & 3, (off >> 2) & 0x7ffff);
-        let words: [u32; 9] = [
-            0x1000_0000 | (immlo << 29) | (immhi << 5) | 16,   // adr x16, slot
-            0xf900_0000 | (16 << 5),                           // str x0, [x16]
-            0xd280_0000,                                       // movz x0, #0
-            0xd280_0001,                                       // movz x1, #0
-            0xd280_0002,                                       // movz x2, #0
-            0xd280_0003,                                       // movz x3, #0
-            0xd280_0000 | (73 << 5) | 8,                       // movz x8, #73 (SYS_ppoll)
-            0xd400_0001,                                       // svc #0
-            0x1400_0000 | (((2i64 - 8) as u32) & 0x03ff_ffff), // b loop
-        ];
-        let mut c: Vec<u8> = Vec::new();
-        for w in words {
-            c.extend_from_slice(&w.to_le_bytes());
+    /// The parking stub (see the module documentation), position
+    /// independent, its data at the offsets of [`super::page`]: as on
+    /// x86-64, the result is in `x0`, `munmap` returns through the link
+    /// register into the code of `rt_sigreturn`, and the stub's own system
+    /// call takes the number in `x0` and the arguments in the next five.
+    pub fn stub() -> super::Stub {
+        use super::page::*;
+        let mut w: Vec<u32> = Vec::new();
+        let here = |w: &Vec<u32>| (w.len() * 4) as i64;
+        // adr Xd, target; ldr Xt, target (a literal, 64 bits).
+        let adr = |at: i64, target: usize, rd: u32| {
+            let off = (target as i64 - at) as u32;
+            0x1000_0000 | (off & 3) << 29 | ((off >> 2) & 0x7ffff) << 5 | rd
+        };
+        let ldr =
+            |at: i64, target: usize, rt: u32| 0x5800_0000 | (((target as i64 - at) / 4) as u32 & 0x7ffff) << 5 | rt;
+        let movz = |rd: u32, imm: u32| 0xd280_0000 | imm << 5 | rd;
+        let mov = |rd: u32, rm: u32| 0xaa00_03e0 | rm << 16 | rd;
+        w.push(adr(here(&w), SLOT, 16)); // adr x16, slot
+        w.push(0xf900_0000 | 16 << 5); // str x0, [x16]
+        let loop_start = w.len() * 4;
+        w.push(adr(here(&w), PFD, 0)); // adr x0, pfd
+        w.push(movz(1, 1)); // one descriptor
+        w.push(movz(2, 0)); // no timeout
+        w.push(movz(3, 0)); // no mask
+        w.push(movz(4, 8)); // the mask's size
+        w.push(movz(8, 73)); // SYS_ppoll
+        w.push(0xd400_0001); // svc #0
+        w.push(adr(here(&w), PFD, 16)); // adr x16, pfd
+        w.push(0x7940_0000 | 3 << 10 | 16 << 5 | 17); // ldrh w17, [x16, #6] (revents)
+        let back = ((loop_start as i64 - here(&w)) / 4) as u32 & 0x7ffff;
+        w.push(0x3400_0000 | back << 5 | 17); // cbz w17, loop
+        let loop_end = w.len() * 4;
+        let exit = loop_end;
+        w.push(adr(here(&w), PFD, 16)); // adr x16, pfd
+        w.push(0xb940_0000 | 16 << 5); // ldr w0, [x16] (the descriptor)
+        w.push(movz(8, 57)); // SYS_close
+        w.push(0xd400_0001); // svc #0
+        w.push(ldr(here(&w), PAGE, 0)); // ldr x0, page
+        w.push(ldr(here(&w), LEN, 1)); // ldr x1, len
+        w.push(ldr(here(&w), FRAME, 16)); // ldr x16, frame
+        w.push(0x9100_021f); // mov sp, x16
+        w.push(ldr(here(&w), SIGRETURN, 30)); // ldr x30, sigreturn
+        w.push(ldr(here(&w), MUNMAP, 16)); // ldr x16, munmap
+        w.push(0xd61f_0200); // br x16
+        let syscall = w.len() * 4;
+        for (rd, rm) in [(8, 0), (0, 1), (1, 2), (2, 3), (3, 4), (4, 5)] {
+            w.push(mov(rd, rm));
         }
-        c.resize(slot_off, 0);
-        c.extend_from_slice(&0u64.to_ne_bytes()); // the slot
-        (c, slot_off, loop_start, code_len)
+        w.push(0xd400_0001); // svc #0
+        w.push(0xd65f_03c0); // ret
+        let mut c: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert!(c.len() <= SLOT);
+        c.resize(SLOT, 0);
+        super::Stub { code: c, loop_start, loop_end, exit, syscall }
+    }
+
+    /// The registers the thread resumes with from the frame: its own, as
+    /// it stopped (the kernel had already rewound a system call it makes
+    /// again to its instruction, its first argument back in `x0`).
+    pub fn resume(saved: &Regs) -> Regs {
+        *saved
+    }
+
+    /// Never: the kernel rewound the system call before the stop, its
+    /// result (which says whether a handler restarts it) lost, so there is
+    /// no state to give back in place of the frame's registers, which make
+    /// the call again whatever the handler.
+    pub fn returned(_: &Regs, _: &Regs) -> bool {
+        false
+    }
+
+    pub fn restartable(_: &Regs) -> bool {
+        true
+    }
+
+    /// The signal frame's length: the kernel's `struct rt_sigframe`
+    /// (`siginfo`, then the `ucontext`, its `sigcontext` ending in 4096
+    /// bytes of records).
+    pub fn frame_len(_: &super::Vectors) -> usize {
+        4688
+    }
+
+    /// The signal frame at `at` (16-byte aligned) from which `rt_sigreturn`
+    /// puts back registers `r`, signal mask `mask` and the FP/SIMD
+    /// registers `v` (`NT_PRFPREG`: the 32 vector registers, then FPSR and
+    /// FPCR), as one record, closed by an empty one. The alternate signal
+    /// stack is left zero, as on x86-64.
+    pub fn frame(r: &Regs, mask: u64, v: &super::Vectors, _at: u64, _sigreturn: u64) -> Vec<u8> {
+        let mut f = vec![0u8; 4688];
+        let uc = 128;
+        f[uc + 40..uc + 48].copy_from_slice(&mask.to_ne_bytes());
+        let sc = uc + 176;
+        for (i, value) in r.x.iter().chain([r.sp, r.pc, r.pstate].iter()).enumerate() {
+            f[sc + 8 + 8 * i..sc + 16 + 8 * i].copy_from_slice(&value.to_ne_bytes());
+        }
+        let rec = sc + 288;
+        f[rec..rec + 4].copy_from_slice(&0x4650_8001u32.to_ne_bytes());
+        f[rec + 4..rec + 8].copy_from_slice(&528u32.to_ne_bytes());
+        if v.note == libc::NT_PRFPREG as usize && v.bytes.len() >= 520 {
+            f[rec + 8..rec + 16].copy_from_slice(&v.bytes[512..520]);
+            f[rec + 16..rec + 528].copy_from_slice(&v.bytes[..512]);
+        }
+        f
     }
 }
 
 impl Drop for Thread {
-    /// Lets the thread go on, with its own registers and signal mask back,
-    /// and a signal that came meanwhile. The parking page is taken away
-    /// first, unless a call left the thread's state in doubt.
+    /// Lets the thread go on with its own state. Prepared, it leaves the
+    /// stub by its way out (see the module documentation); a call that did
+    /// not return in time is let go inside, to park and leave by itself
+    /// once mviewer's end of the pipe is closed; otherwise (a fault, a way
+    /// out that did not bring it back, or a stop before the stub was made)
+    /// its registers, if a call has set them, and its mask are put back
+    /// through ptrace, and the page, if any, is left in place. A thread
+    /// that died meanwhile is collected rather than detached (see
+    /// `let_go`).
     fn drop(&mut self) {
+        if self.stranded {
+            self.hangup = None;
+            let_go(self.pid, self.tid);
+            return;
+        }
         // Its registers may be set only while it is stopped.
         if self.running {
             let _ = self.interrupt();
         }
         if self.healthy
             && let Some(park) = self.park
+            && self.leave_by_stub(&park)
         {
-            self.unmap_parking(&park);
+            self.hangup = None;
+            self.settle();
+            let_go(self.pid, self.tid);
+            return;
         }
-        // The mask right after the registers, for the same reason.
-        self.restore();
+        self.hangup = None;
+        // The mask right after the registers, for the same reason. The
+        // registers only once a call has set them: until then they are the
+        // thread's own, and `saved` may not hold them yet.
+        if self.borrowed {
+            self.restore();
+        }
         if self.masked {
             set_sigmask(self.tid, self.mask);
         }
-        // SAFETY: detaching a thread stopped under our ptrace.
-        unsafe { libc::ptrace(libc::PTRACE_DETACH, self.tid as libc::pid_t, 0, self.signal as libc::c_long) };
+        let_go(self.pid, self.tid);
+    }
+}
+
+/// Lets thread `tid` of process `pid`, traced by this thread, go: a
+/// stopped thread is detached (`PTRACE_DETACH`). One that died under the
+/// trace (the program killed during an injection, say) cannot be, and is
+/// collected instead (`waitid` for its exit). The kernel does not release
+/// a traced thread when it ends, as it does an untraced one: it keeps it a
+/// zombie that only its tracer sees, until the tracer waits for it or
+/// ends. Meanwhile the program's parent cannot reap the program: its main
+/// thread, if it is that thread, is a zombie only the tracer sees, and is
+/// otherwise reaped only once the program's other threads are gone. found
+/// by a review: a shell or a supervisor waited for a program killed during
+/// an injection until mviewer ended.
+///
+/// Collected, a thread other than the main one is released, and the
+/// program's parent is told of the main thread if it was the last; the
+/// main thread goes back to its parent, which reaps it with its own exit
+/// status, as if it had never been traced. A dying thread takes a moment
+/// to end, and the main thread can be collected only once the program's
+/// other threads are gone, which takes them a moment after a kill: the
+/// thread is looked for every millisecond, for at most two seconds, past
+/// which one that has not died (one that could not be stopped), or a main
+/// thread whose other threads live on, stays traced until this thread
+/// ends. The main thread of a child of mviewer's is left alone: mviewer's
+/// own wait for its child reaps it through the trace, with its exit
+/// status, which collecting it here would take from that wait.
+fn let_go(pid: u32, tid: u32) {
+    // SAFETY: a plain ptrace request on a thread id.
+    if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, 0) } == 0 {
+        return;
+    }
+    if tid == pid && parent_of(pid) == Some(std::process::id()) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: plain data, filled by waitid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out-parameter; the exit of this one thread.
+        let r = unsafe {
+            libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::__WALL)
+        };
+        // Collected; or none to collect (ECHILD): not traced, or gone.
+        // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
+        if r != 0 || unsafe { info.si_pid() } != 0 || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The process id of the parent of process `pid`, from its status file.
+fn parent_of(pid: u32) -> Option<u32> {
+    let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+    let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"PPid:"))?;
+    std::str::from_utf8(field).ok()?.trim().parse().ok()
+}
+
+/// Whether thread `tid` of process `pid` has ended: gone, or a zombie.
+fn ended(pid: u32, tid: u32) -> bool {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/task/{tid}/stat")) else {
+        return true;
+    };
+    // The state follows the name, which is in parentheses and may hold any
+    // byte, a parenthesis too.
+    let state = stat.iter().rposition(|&b| b == b')').and_then(|i| stat[i + 1..].trim_ascii_start().first().copied());
+    matches!(state, Some(b'Z' | b'X') | None)
+}
+
+/// The parking stub's code ([`regs::stub`]) and the offsets in it of its
+/// wait (`loop_start..loop_end`), its way out and its system call.
+struct Stub {
+    code: Vec<u8>,
+    loop_start: usize,
+    loop_end: usize,
+    exit: usize,
+    syscall: usize,
+}
+
+/// The code of `rt_sigreturn`, the system call a signal handler returns
+/// through: the C library's `__restore_rt` on x86-64 (`mov rax, 15;
+/// syscall`), the vDSO's `__kernel_rt_sigreturn` on aarch64 (`mov x8,
+/// #139; svc #0`).
+#[cfg(target_arch = "x86_64")]
+const SIGNAL_RETURN: &[u8] = &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
+#[cfg(target_arch = "aarch64")]
+const SIGNAL_RETURN: &[u8] = &[0x68, 0x11, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4];
+
+/// Where process `pid` has the code of `rt_sigreturn` ([`SIGNAL_RETURN`]),
+/// found by its bytes in the vDSO's code, then the C library's (some
+/// megabytes read, before any thread is stopped). The maps are read as
+/// bytes, as in [`Thread::has_stack_room`].
+pub fn signal_return(pid: u32) -> Option<u64> {
+    let maps = mapped::read(pid).ok()?;
+    for want in [&b"[vdso]"[..], b"libc.so"] {
+        for m in &maps {
+            let file = m.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+            if !m.perms.contains(&b'x') || !(m.path == want || file.starts_with(want)) {
+                continue;
+            }
+            let (lo, hi) = (m.start, m.end);
+            let mut code = vec![0u8; (hi - lo).min(16 << 20) as usize];
+            let local = libc::iovec { iov_base: code.as_mut_ptr().cast(), iov_len: code.len() };
+            let remote = libc::iovec { iov_base: lo as *mut libc::c_void, iov_len: code.len() };
+            // SAFETY: reads the other process's code into `code`.
+            let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+            code.truncate(n.max(0) as usize);
+            if let Some(i) = code.windows(SIGNAL_RETURN.len()).position(|w| w == SIGNAL_RETURN) {
+                return Some(lo + i as u64);
+            }
+        }
+    }
+    None
+}
+
+/// A copy in this process of descriptor `fd` of process `pid`
+/// (`pidfd_getfd`, which takes the right to trace it), close-on-exec.
+pub fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
+    // SAFETY: plain system calls; results checked, descriptors owned.
+    unsafe {
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0) as i32;
+        if pidfd < 0 {
+            return Err(std::io::Error::last_os_error()).context("pidfd_open");
+        }
+        let pidfd = OwnedFd::from_raw_fd(pidfd);
+        let copy =
+            libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd() as libc::c_long, fd as libc::c_long, 0) as i32;
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error()).context("pidfd_getfd");
+        }
+        Ok(OwnedFd::from_raw_fd(copy))
+    }
+}
+
+/// A thread's floating-point and vector registers, as the kernel hands
+/// them out through `PTRACE_GETREGSET` (see [`vectors::get`]): the type of
+/// the register set (an ELF note type) and its bytes.
+struct Vectors {
+    note: usize,
+    bytes: Vec<u8>,
+}
+
+/// Reading a thread's [`Vectors`], and putting them back.
+mod vectors {
+    use super::Vectors;
+
+    /// The extended state's register set on x86-64.
+    #[cfg(target_arch = "x86_64")]
+    pub const NT_X86_XSTATE: usize = 0x202;
+
+    /// Register set `note` of thread `tid`, read into a buffer of `len`
+    /// bytes, which the kernel shortens to what it wrote.
+    fn read(tid: u32, note: usize, len: usize) -> Option<Vectors> {
+        let mut bytes = vec![0u8; len];
+        let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: len };
+        // SAFETY: the thread is stopped under our ptrace; the vector names
+        // a buffer of its length.
+        let r = unsafe { libc::ptrace(libc::PTRACE_GETREGSET, tid as libc::pid_t, note, &mut iov as *mut libc::iovec) };
+        if r != 0 {
+            return None;
+        }
+        bytes.truncate(iov.iov_len);
+        Some(Vectors { note, bytes })
+    }
+
+    /// Puts `v` back into thread `tid` as it was read (the kernel takes the
+    /// extended state back only whole); whether the kernel took it.
+    pub fn set(tid: u32, v: &Vectors) -> bool {
+        let mut bytes = v.bytes.clone();
+        let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+        // SAFETY: the thread is stopped under our ptrace; the vector names
+        // a buffer of its length.
+        unsafe { libc::ptrace(libc::PTRACE_SETREGSET, tid as libc::pid_t, v.note, &mut iov as *mut libc::iovec) == 0 }
+    }
+
+    /// The registers of thread `tid`: the whole extended state, laid out as
+    /// the processor's XSAVE writes it (`NT_X86_XSTATE`: x87, SSE, AVX and
+    /// every later extension the processor and the kernel enable), or where
+    /// the processor has no XSAVE the x87 and SSE ones (`NT_PRFPREG`, 512
+    /// bytes).
+    #[cfg(target_arch = "x86_64")]
+    pub fn get(tid: u32) -> Option<Vectors> {
+        read(tid, NT_X86_XSTATE, 64 << 10).or_else(|| read(tid, libc::NT_PRFPREG as usize, 512))
+    }
+
+    /// The FP/SIMD registers of thread `tid` (`NT_PRFPREG`: the 32 vector
+    /// registers, FPSR and FPCR). A thread stopped in a system call has no
+    /// SVE state beyond them: the kernel drops it at the call.
+    #[cfg(target_arch = "aarch64")]
+    pub fn get(tid: u32) -> Option<Vectors> {
+        read(tid, libc::NT_PRFPREG as usize, 528).filter(|v| v.bytes.len() >= 520)
     }
 }
 
@@ -791,13 +1620,83 @@ const FAULTS: u64 = sig_bit(libc::SIGILL)
     | sig_bit(libc::SIGSEGV)
     | sig_bit(libc::SIGSYS);
 
+/// The C library's signal with which `setuid` and its kin have every
+/// thread of the process change its credentials, waiting until each has
+/// (`SIGSETXID`, the second real-time signal): its handler only makes that
+/// system call.
+const SIGSETXID: i32 = 33;
+
 /// The signals blocked on the thread while its registers are hijacked: every
-/// catchable one but those of [`FAULTS`]. Blocking those would not hold them
-/// back, since the kernel unblocks a fault's signal to deliver it, but in doing
-/// so it resets the program's handler for it to the default; left unblocked, a
-/// fault in a call stops the thread for mviewer, the program's handler
-/// untouched.
-const BLOCKED: u64 = !FAULTS;
+/// catchable one but those of [`FAULTS`] and [`SIGSETXID`]. Blocking a fault's
+/// would not hold it back, since the kernel unblocks a fault's signal to
+/// deliver it, but in doing so it resets the program's handler for it to the
+/// default; left unblocked, a fault in a call stops the thread for mviewer, the
+/// program's handler untouched. SIGSETXID blocked, a `setuid` in another thread
+/// waited for the hijacked thread; it is blocked until the stub's pipe is in
+/// place (see [`Thread::prepare`]).
+const BLOCKED: u64 = !(FAULTS | sig_bit(SIGSETXID));
+
+/// The system calls a thread may be blocked in to be chosen for the calls
+/// (see [`Thread::at_safe_point`]): those that wait, for input, for time,
+/// for a child or for a lock of the program's (`futex`).
+#[cfg(target_arch = "x86_64")]
+pub const WAITS: [i64; 28] = [
+    libc::SYS_read,
+    libc::SYS_readv,
+    libc::SYS_pread64,
+    libc::SYS_preadv,
+    libc::SYS_recvfrom,
+    libc::SYS_recvmsg,
+    libc::SYS_recvmmsg,
+    libc::SYS_poll,
+    libc::SYS_ppoll,
+    libc::SYS_select,
+    libc::SYS_pselect6,
+    libc::SYS_epoll_wait,
+    libc::SYS_epoll_pwait,
+    libc::SYS_nanosleep,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_restart_syscall,
+    libc::SYS_pause,
+    libc::SYS_rt_sigsuspend,
+    libc::SYS_rt_sigtimedwait,
+    libc::SYS_wait4,
+    libc::SYS_waitid,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+    libc::SYS_futex,
+    libc::SYS_msgrcv,
+    libc::SYS_semtimedop,
+    libc::SYS_mq_timedreceive,
+    libc::SYS_io_getevents,
+];
+#[cfg(target_arch = "aarch64")]
+pub const WAITS: [i64; 24] = [
+    libc::SYS_read,
+    libc::SYS_readv,
+    libc::SYS_pread64,
+    libc::SYS_preadv,
+    libc::SYS_recvfrom,
+    libc::SYS_recvmsg,
+    libc::SYS_recvmmsg,
+    libc::SYS_ppoll,
+    libc::SYS_pselect6,
+    libc::SYS_epoll_pwait,
+    libc::SYS_nanosleep,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_restart_syscall,
+    libc::SYS_rt_sigsuspend,
+    libc::SYS_rt_sigtimedwait,
+    libc::SYS_wait4,
+    libc::SYS_waitid,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+    libc::SYS_futex,
+    libc::SYS_msgrcv,
+    libc::SYS_semtimedop,
+    libc::SYS_mq_timedreceive,
+    libc::SYS_io_getevents,
+];
 
 /// Signal `sig`'s bit in the kernel's set (`sig` from 1 to 64).
 const fn sig_bit(sig: i32) -> u64 {
@@ -878,6 +1777,7 @@ mod tests {
             eprintln!("skipped: no C library found in the maps");
             return;
         };
+        let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
         let mut t = match Thread::stop(pid, pid) {
             Ok(t) => t,
             Err(e) => {
@@ -891,37 +1791,187 @@ mod tests {
         let mmap = remote(libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64);
         let pause = remote(libc::pause as unsafe extern "C" fn() -> _ as usize as u64);
         let munmap = remote(libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64);
-        t.prepare(mmap, pause, munmap).expect("preparing the thread for calls");
+        t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
         let got = t.call(getpid - ours + theirs, &[]).expect("calling getpid");
         assert_eq!(got, pid as u64);
         let libc_text = text_of(pid, "libc.so").expect("the C library's code");
-        assert!(!t.at_safe_point(&[libc_text]), "sleeping inside the C library, yet safe");
+        assert!(!t.at_safe_point(&[libc_text], |_| FrameRule::Outermost), "sleeping inside the C library, yet safe");
+        let page = t.park.expect("the stub").page;
         drop(t);
-        std::thread::sleep(Duration::from_millis(50));
+        // Back in its sleep, the stub's page gone.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !asleep() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(child.0.try_wait().unwrap().is_none(), "the child did not go on");
+        assert!(asleep(), "the child is not back in its sleep");
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
+    }
+
+    /// The environment does not hang an injection: this test program, run
+    /// again with `MV_INJECT_PAUSE` set, makes its call in another process
+    /// and ends (found by a review: the variable hung every injection at
+    /// its first call, in release builds too; tests set the pause with
+    /// [`pause_after_first_call`] now).
+    #[test]
+    fn the_environment_does_not_pause_an_injection() {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test program"))
+            .args(["--exact", "inject::tests::a_call_in_another_process_returns_its_result", "--test-threads=1"])
+            .env("MV_INJECT_PAUSE", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("running this test program again");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = run.try_wait().expect("waiting for the test program") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = run.kill();
+                let _ = run.wait();
+                panic!("with MV_INJECT_PAUSE set, the call did not return within 30 s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.success(), "the call made with MV_INJECT_PAUSE set failed: {status}");
+    }
+
+    /// A child of the test killed while its main thread is stopped keeps
+    /// its exit status for its parent. A thread that dies under the trace is
+    /// now collected when it is let go, but not the main thread of a child
+    /// of the tracer's own: the parent's wait reaps it through the trace,
+    /// and collecting it would take its status from that wait, which would
+    /// then find no child.
+    #[test]
+    fn a_child_killed_while_stopped_keeps_its_exit_status_for_its_parent() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
+        let pid = child.0.id();
+        let t = match Thread::stop(pid, pid) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        // SAFETY: a plain system call, to a child of the test.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        drop(t);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match child.0.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                other => panic!("the parent could not reap its child: {other:?}"),
+            }
+        };
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "the parent saw {status}");
     }
 
     /// The parking stub, run in this process: entered as a call returning
     /// into it enters it, the result in the register calls return it in,
-    /// it keeps the result in its slot and then blocks, spending no
-    /// processor time. It runs this machine's own bytes and traces
-    /// nothing, so the 64-bit ARM stub is checked too under a user-mode
-    /// emulator (`qemu-aarch64`), which cannot trace.
+    /// it keeps the result in its slot and then blocks on its pipe,
+    /// spending no processor time; once the pipe's write end is closed, it
+    /// unmaps its page and puts back the state a signal frame holds: here
+    /// that of a landing function of the test's, with an argument, a vector
+    /// register and a signal mask. It runs this machine's own bytes and
+    /// traces nothing, so the 64-bit ARM stub and frame are checked too
+    /// under a user-mode emulator (`qemu-aarch64`), which cannot trace.
     #[test]
-    fn the_parking_stub_keeps_the_result_and_blocks() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicI32, Ordering};
-        let (code, slot_off, loop_start, code_len) = regs::trampoline();
-        assert!(loop_start < code_len && code_len <= slot_off && slot_off % 8 == 0);
-        assert_eq!(code.len(), slot_off + 8);
-        let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-        // SAFETY: a new private mapping of our own.
-        let page =
-            unsafe { libc::mmap(std::ptr::null_mut(), 4096, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        assert_ne!(page, libc::MAP_FAILED);
-        let page = page as usize;
-        // SAFETY: the page is ours and longer than the code.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+    fn the_parking_stub_keeps_the_result_blocks_and_puts_the_state_back() {
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+        static TID: AtomicI32 = AtomicI32::new(0);
+        // What the landing function found.
+        static LANDED: AtomicBool = AtomicBool::new(false);
+        static ARG: AtomicU64 = AtomicU64::new(0);
+        static LOW: AtomicU64 = AtomicU64::new(0);
+        static HIGH: AtomicU64 = AtomicU64::new(0);
+        static MASK: AtomicU64 = AtomicU64::new(0);
+
+        /// Where the frame lands: the argument register, vector register 1
+        /// in two halves, handed to `landed`.
+        #[cfg(target_arch = "x86_64")]
+        #[unsafe(naked)]
+        extern "C" fn landing() -> ! {
+            core::arch::naked_asm!(
+                "movq rsi, xmm1",
+                "pshufd xmm1, xmm1, 0xee",
+                "movq rdx, xmm1",
+                "and rsp, -16",
+                "call {landed}",
+                "ud2",
+                landed = sym landed,
+            )
+        }
+        #[cfg(target_arch = "aarch64")]
+        #[unsafe(naked)]
+        extern "C" fn landing() -> ! {
+            core::arch::naked_asm!("fmov x1, d1", "mov x2, v1.d[1]", "bl {landed}", "brk #0", landed = sym landed)
+        }
+
+        /// Keeps what the frame put back, then waits for ever: there is no
+        /// caller to return to.
+        extern "C" fn landed(arg: u64, low: u64, high: u64) -> ! {
+            // SAFETY: plain data, filled by the call below.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: reads this thread's signal mask into `set`.
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set) };
+            // SAFETY: signals 1 to 64 are the first word of the set.
+            MASK.store(unsafe { *(&set as *const libc::sigset_t as *const u64) }, Ordering::Relaxed);
+            ARG.store(arg, Ordering::Relaxed);
+            LOW.store(low, Ordering::Relaxed);
+            HIGH.store(high, Ordering::Relaxed);
+            LANDED.store(true, Ordering::Release);
+            loop {
+                // SAFETY: plain system call.
+                unsafe { libc::pause() };
+            }
+        }
+
+        let map = |len: usize, prot: i32| -> usize {
+            // SAFETY: a new private mapping of our own.
+            let p =
+                unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+            assert_ne!(p, libc::MAP_FAILED);
+            p as usize
+        };
+        let rwx = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        let (page, trampoline) = (map(4096, rwx), map(4096, rwx));
+        // The landing's stack, then the frame.
+        let area = map(64 << 10, libc::PROT_READ | libc::PROT_WRITE);
+        let (stack, frame) = ((area + (16 << 10)) as u64, (area + (24 << 10)) as u64);
+        let mut fds = [0i32; 2];
+        // SAFETY: a valid array of two descriptors.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let pattern = [0x0123_4567_89ab_cdef_u64, 0xfedc_ba98_7654_3210];
+        let mask = sig_bit(libc::SIGUSR2) | sig_bit(libc::SIGWINCH);
+        let bytes = regs::frame(
+            &landing_regs(landing as extern "C" fn() -> ! as usize as u64, stack, 7),
+            mask,
+            &vectors_with(pattern),
+            frame,
+            trampoline as u64,
+        );
+        let stub = regs::stub();
+        assert!(stub.loop_start < stub.loop_end && stub.loop_end <= stub.exit && stub.syscall < page::SLOT);
+        let mut image = stub.code;
+        assert_eq!(image.len(), page::SLOT);
+        image.resize(page::END, 0);
+        let mut put = |at: usize, v: u64| image[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        put(page::PFD, fds[0] as u32 as u64);
+        put(page::PAGE, page as u64);
+        put(page::LEN, 4096);
+        put(page::FRAME, frame);
+        put(page::MUNMAP, libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64);
+        put(page::SIGRETURN, trampoline as u64);
+        // SAFETY: the three mappings are ours, and long enough.
+        unsafe {
+            std::ptr::copy_nonoverlapping(image.as_ptr(), page as *mut u8, image.len());
+            std::ptr::copy_nonoverlapping(SIGNAL_RETURN.as_ptr(), trampoline as *mut u8, SIGNAL_RETURN.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), frame as *mut u8, bytes.len());
+        }
         #[cfg(target_arch = "aarch64")]
         {
             unsafe extern "C" {
@@ -929,26 +1979,30 @@ mod tests {
             }
             // SAFETY: the instruction cache brought in step with the code
             // just written (libgcc's).
-            unsafe { __clear_cache(page as *mut libc::c_char, (page + code.len()) as *mut libc::c_char) };
+            unsafe {
+                __clear_cache(page as *mut libc::c_char, (page + image.len()) as *mut libc::c_char);
+                __clear_cache(trampoline as *mut libc::c_char, (trampoline + 16) as *mut libc::c_char);
+            }
         }
-        let tid = Arc::new(AtomicI32::new(0));
-        let shared = tid.clone();
-        // Never returns: the thread stays parked until the tests end.
+        // Never returns: the thread lands in `landed`, and stays there
+        // until the tests end.
         std::thread::spawn(move || {
             // SAFETY: plain system call.
-            shared.store(unsafe { libc::gettid() }, Ordering::Release);
-            // SAFETY: the stub only writes its slot, then blocks.
+            TID.store(unsafe { libc::gettid() }, Ordering::Release);
+            // SAFETY: the stub writes its slot, waits, then unmaps its page
+            // and puts back the frame's state, which lands in `landing`.
             unsafe { enter(page as u64, 42) }
         });
-        let slot = (page + slot_off) as *const u64;
+        let slot = (page + page::SLOT) as *const u64;
         let deadline = Instant::now() + Duration::from_secs(10);
-        // SAFETY: the slot is in our page; the stub writes it once.
+        // SAFETY: the slot is in our page, mapped until the pipe hangs up;
+        // the stub writes it once.
         while unsafe { std::ptr::read_volatile(slot) } != 42 {
             assert!(Instant::now() < deadline, "the stub did not keep the result");
             std::thread::sleep(Duration::from_millis(1));
         }
         // Blocked, not spinning: its user and system time in clock ticks.
-        let tid = tid.load(Ordering::Acquire);
+        let tid = TID.load(Ordering::Acquire);
         let ticks = || -> u64 {
             let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).expect("the thread's stat");
             let fields: Vec<&str> = stat.rsplit_once(") ").expect("stat").1.split_whitespace().collect();
@@ -958,6 +2012,69 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let spent = ticks() - before;
         assert!(spent <= 5, "the parked thread spent {spent} clock ticks in 300 ms");
+        assert!(!LANDED.load(Ordering::Acquire), "the stub left before its pipe hung up");
+        // The pipe hangs up: the way out.
+        // SAFETY: closes our own descriptor.
+        unsafe { libc::close(fds[1]) };
+        while !LANDED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline + Duration::from_secs(10), "the stub did not put the frame's state back");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ARG.load(Ordering::Relaxed), 7, "the argument register");
+        assert_eq!([LOW.load(Ordering::Relaxed), HIGH.load(Ordering::Relaxed)], pattern, "vector register 1");
+        assert_eq!(MASK.load(Ordering::Relaxed), mask, "the signal mask");
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("our maps");
+        assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
+    }
+
+    /// Registers that start `landing` with `arg`, the stack at `sp`.
+    #[cfg(target_arch = "x86_64")]
+    fn landing_regs(landing: u64, sp: u64, arg: u64) -> regs::Regs {
+        let (cs, ss): (u16, u16);
+        // SAFETY: reads this thread's code and stack segment selectors.
+        unsafe {
+            core::arch::asm!("mov {0:x}, cs", "mov {1:x}, ss", out(reg) cs, out(reg) ss, options(nomem, nostack, preserves_flags))
+        };
+        let mut r = regs::zero();
+        (r.rip, r.rsp, r.rdi, r.cs, r.ss, r.eflags) = (landing, sp, arg, cs as u64, ss as u64, 0x202);
+        r
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn landing_regs(landing: u64, sp: u64, arg: u64) -> regs::Regs {
+        let mut r = regs::zero();
+        (r.pc, r.sp, r.x[0]) = (landing, sp, arg);
+        r
+    }
+
+    /// This thread's floating-point state as the kernel hands it out (on
+    /// x86-64 the processor's XSAVE image, its SSE state marked in use),
+    /// vector register 1 set to `pattern`.
+    #[cfg(target_arch = "x86_64")]
+    fn vectors_with(pattern: [u64; 2]) -> Vectors {
+        let size = core::arch::x86_64::__cpuid_count(0xd, 0).ebx as usize;
+        let layout = std::alloc::Layout::from_size_align(size, 64).unwrap();
+        // SAFETY: a zeroed buffer of the size XSAVE writes for every
+        // feature enabled, 64-byte aligned as it requires; freed below.
+        let bytes = unsafe {
+            let buf = std::alloc::alloc_zeroed(layout);
+            assert!(!buf.is_null());
+            core::arch::asm!("xsave64 [{b}]", b = in(reg) buf, in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+            let bytes = std::slice::from_raw_parts(buf, size).to_vec();
+            std::alloc::dealloc(buf, layout);
+            bytes
+        };
+        let mut v = Vectors { note: vectors::NT_X86_XSTATE, bytes };
+        v.bytes[176..184].copy_from_slice(&pattern[0].to_ne_bytes());
+        v.bytes[184..192].copy_from_slice(&pattern[1].to_ne_bytes());
+        v.bytes[512] |= 2;
+        v
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn vectors_with(pattern: [u64; 2]) -> Vectors {
+        let mut bytes = vec![0u8; 528];
+        bytes[16..24].copy_from_slice(&pattern[0].to_ne_bytes());
+        bytes[24..32].copy_from_slice(&pattern[1].to_ne_bytes());
+        Vectors { note: libc::NT_PRFPREG as usize, bytes }
     }
 
     /// Jumps to `stub` with `result` in the register calls return their
@@ -972,6 +2089,153 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         unsafe {
             core::arch::asm!("br {s}", s = in(reg) stub, in("x0") result, options(noreturn))
+        }
+    }
+
+    /// A child of the test, a fork of it that runs [`hold`]: killed when
+    /// dropped.
+    #[cfg(target_arch = "x86_64")]
+    struct Holder(libc::pid_t);
+
+    #[cfg(target_arch = "x86_64")]
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            // SAFETY: plain system calls on the test's own child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// What [`hold`] keeps in the low half of each SSE register.
+    #[cfg(target_arch = "x86_64")]
+    const PATTERN: u64 = 0x5a5a_1234_9876_a5a5;
+
+    /// Puts [`PATTERN`] into `xmm0` to `xmm15`, sets the direction flag and
+    /// waits in `pause` for ever, in code of its own: a thread stopped in a
+    /// system call with values in its vector registers and the flag set.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn hold() -> ! {
+        core::arch::naked_asm!(
+            "mov rax, 0x5a5a12349876a5a5",
+            "movq xmm0, rax",
+            "movq xmm1, rax",
+            "movq xmm2, rax",
+            "movq xmm3, rax",
+            "movq xmm4, rax",
+            "movq xmm5, rax",
+            "movq xmm6, rax",
+            "movq xmm7, rax",
+            "movq xmm8, rax",
+            "movq xmm9, rax",
+            "movq xmm10, rax",
+            "movq xmm11, rax",
+            "movq xmm12, rax",
+            "movq xmm13, rax",
+            "movq xmm14, rax",
+            "movq xmm15, rax",
+            "std",
+            "2:",
+            "mov eax, 34",
+            "syscall",
+            "jmp 2b",
+        )
+    }
+
+    /// Returns the flags register it is called with.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn flags() -> u64 {
+        core::arch::naked_asm!("pushfq", "pop rax", "ret")
+    }
+
+    /// Zeroes `xmm0` to `xmm15`, then faults (an undefined instruction).
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn clobber_and_fault() -> ! {
+        core::arch::naked_asm!(
+            "pxor xmm0, xmm0",
+            "pxor xmm1, xmm1",
+            "pxor xmm2, xmm2",
+            "pxor xmm3, xmm3",
+            "pxor xmm4, xmm4",
+            "pxor xmm5, xmm5",
+            "pxor xmm6, xmm6",
+            "pxor xmm7, xmm7",
+            "pxor xmm8, xmm8",
+            "pxor xmm9, xmm9",
+            "pxor xmm10, xmm10",
+            "pxor xmm11, xmm11",
+            "pxor xmm12, xmm12",
+            "pxor xmm13, xmm13",
+            "pxor xmm14, xmm14",
+            "pxor xmm15, xmm15",
+            "ud2",
+        )
+    }
+
+    /// The calls run with the direction flag clear, as the calling
+    /// convention has a function entered, whatever the thread's; and a call
+    /// that faults, after it changed the vector registers, leaves the thread
+    /// its own back, the flag and the vector registers with the general
+    /// ones (found by a review: the calls ran with the flag as found, and a
+    /// fault put back the general registers alone). The thread, a child of the
+    /// test's, waits in `pause` in code of its own with the flag set and a
+    /// pattern in its SSE registers ([`hold`]).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn calls_run_with_the_direction_flag_clear_and_a_fault_puts_the_vectors_back() {
+        use regs::DIRECTION_FLAG;
+        // SAFETY: the child runs `hold` alone, which makes system calls and
+        // touches nothing of the state the test's other threads left.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            hold();
+        }
+        assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
+        let _holder = Holder(child);
+        let pid = child as u32;
+        let asleep = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('S'))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !asleep() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
+        let mut t = match Thread::stop(pid, pid) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
+        // A fork: the C library is where it is in this process.
+        let mmap = libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64;
+        let pause = libc::pause as unsafe extern "C" fn() -> _ as usize as u64;
+        let munmap = libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64;
+        t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+        let probe = flags as extern "C" fn() -> u64 as usize as u64;
+        let seen = t.call(probe, &[]).expect("calling the probe");
+        assert_eq!(seen & DIRECTION_FLAG, 0, "the call ran with the direction flag set");
+        let fault = clobber_and_fault as extern "C" fn() -> ! as usize as u64;
+        assert!(t.call(fault, &[]).is_err(), "the faulting call returned");
+        drop(t);
+        // Back in its `pause`, with its own registers.
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Thread::stop(pid, pid).expect("stopping the child again");
+        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the direction flag was not put back");
+        let v = vectors::get(pid).expect("reading the child's vector registers");
+        // The SSE registers, sixteen bytes each from byte 160 of the
+        // layout of FXSAVE, which XSAVE's starts with.
+        for i in 0..16 {
+            let at = 160 + 16 * i;
+            let low = u64::from_ne_bytes(v.bytes[at..at + 8].try_into().unwrap());
+            assert_eq!(low, PATTERN, "xmm{i} was not put back");
         }
     }
 
