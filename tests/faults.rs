@@ -5,6 +5,7 @@
 //! recording it stopped cannot keep, `record` prints and logs.
 #![cfg(feature = "collect")]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,7 +14,8 @@ use mv_core::{Collector, Layer, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
 
-/// A directory of the test's own, removed when dropped.
+/// A directory of the test's own, removed when dropped. Anyone may write
+/// in it: as root, mviewer writes its files as the user who ran sudo.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -21,6 +23,7 @@ impl Dir {
         let dir = std::env::temp_dir().join(format!("mviewer-r91-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
         Dir(dir)
     }
 }
