@@ -270,6 +270,40 @@ impl Pin {
     }
 }
 
+/// The pins that guard their pid (see [`Pin::guard`]).
+static GUARDS: std::sync::Mutex<Vec<std::sync::Weak<Pin>>> = std::sync::Mutex::new(Vec::new());
+
+impl Pin {
+    /// From now on, and while this pin lives, mviewer stops no thread by
+    /// the pin's pid once the pinned process has ended: the stop of every
+    /// thread for a heap walk, a pointer scan or a copy of memory, and the
+    /// injection's stop of one, ask [`unstoppable`] right before they
+    /// attach, and again once they hold the threads, which they let go at
+    /// once if the process ended in between. Until it has ended, no other
+    /// process can have its pid; and while a thread of it is held, the
+    /// kernel cannot release it, so that what is then done by the pid is
+    /// done to it. A review found serve, which may be root, stopping a
+    /// process given the pid of one that had ended, and loading the agent
+    /// into it.
+    pub fn guard(self: &Arc<Pin>) {
+        let mut guards = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        guards.retain(|g| g.strong_count() > 0);
+        guards.push(Arc::downgrade(self));
+    }
+}
+
+/// Why the threads of process `pid` must not be stopped, if they must not:
+/// a pin guards the pid (see [`Pin::guard`]), and the process it pins has
+/// ended.
+pub fn unstoppable(pid: u32) -> Option<String> {
+    let guards = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    guards
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .any(|p| p.pid == pid && p.ended())
+        .then(|| format!("process {pid} has ended, and its pid may name another process"))
+}
+
 /// When process `pid` started, in clock ticks since boot (field 22 of its
 /// stat file), and whether it still runs (it is neither a zombie nor dead).
 fn started(pid: u32) -> Option<(u64, bool)> {

@@ -394,7 +394,7 @@ impl Process {
         server: &Arc<Server>,
         mut c: Collectors,
         target: TargetSummary,
-        pin: target::Pin,
+        pin: Arc<target::Pin>,
         model: Model,
         from_fork: bool,
     ) -> Result<Arc<Process>> {
@@ -410,7 +410,7 @@ impl Process {
         let can = (c.walker.is_some(), c.pointers.is_some(), c.capturer.is_some());
         let p = Arc::new(Process {
             pid,
-            pin: Arc::new(pin),
+            pin,
             target,
             from_fork,
             can,
@@ -964,7 +964,8 @@ impl Server {
         let server = self.clone();
         let spawned = std::thread::Builder::new().name("mv-serve-follow".into()).spawn(move || {
             let started = (|| {
-                let pin = server.confirm(child, parent).map_err(anyhow::Error::msg)?;
+                let pin = Arc::new(server.confirm(child, parent).map_err(anyhow::Error::msg)?);
+                pin.guard();
                 let info = target::inspect(child)?;
                 let mut target = summary(&info, false);
                 target.parent = Some(parent);
@@ -1126,8 +1127,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
         }
     };
     // Pinned from now on: the pid names another process once this one has
-    // ended and been reaped, and the first viewer may take a while.
-    let pin = target::Pin::new(pid).with_context(|| format!("holding process {pid}"))?;
+    // ended and been reaped, and the first viewer may take a while. Nothing
+    // stops a thread by the pid once it has ended (see `Pin::guard`).
+    let pin = Arc::new(target::Pin::new(pid).with_context(|| format!("holding process {pid}"))?);
+    pin.guard();
     let started = launch.is_some();
     let path = socket.unwrap_or_else(|| default_socket(pid));
     let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
