@@ -287,10 +287,10 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
 /// included (an index of every chunk by address, the lists of glibc's bins and
 /// caches). A program holding a million blocks in three arenas is walked whole
 /// within the default budget, then within budgets far shorter than such a walk
-/// takes: each keeps the threads stopped no longer than its budget and a
-/// margin, names every heap it left out, and finds every block of the heaps it
-/// walked. It runs with the other tests here, as root, but needs none: the
-/// program is its child.
+/// takes: each keeps the threads stopped no longer than its budget, letting
+/// them go included, names every heap it left out, and finds every block of the
+/// heaps it walked. It runs with the other tests here, as root, but needs none:
+/// the program is its child.
 #[cfg(heap_cases)]
 #[test]
 fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
@@ -368,12 +368,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
             all.len(),
             walk.skipped
         );
-        let margin = Duration::from_millis(20) + budget / 5;
-        assert!(
-            walk.stopped_ns <= (budget + margin).as_nanos() as u64,
-            "budget {ms} ms: threads stopped {} ns",
-            walk.stopped_ns
-        );
+        assert!(walk.stopped_ns <= budget.as_nanos() as u64, "budget {ms} ms: threads stopped {} ns", walk.stopped_ns);
         let walked = heaps(&walk);
         for &(main, (start, _)) in all.iter().filter(|h| !walked.contains(h)) {
             let name = if main { "main arena".to_string() } else { format!("heap at {start:#x}") };
