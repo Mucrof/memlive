@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mv_core::Vma;
@@ -364,6 +365,80 @@ fn started(pid: u32) -> Option<(u64, bool)> {
     // spaces: the state is field 3.
     let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     Some((f.get(22 - 3)?.parse().ok()?, !matches!(*f.first()?, "Z" | "X")))
+}
+
+impl Pin {
+    /// Waits up to `timeout` for the process to end, and says whether it
+    /// has: the kernel makes a pidfd readable then. A pin by start time
+    /// looks every 10 ms.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        match &self.by {
+            Held::Descriptor(fd) => {
+                let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+                // SAFETY: one pollfd, which outlives the call.
+                unsafe { libc::poll(&mut p, 1, ms) > 0 }
+            }
+            Held::Start(_) => {
+                let until = std::time::Instant::now() + timeout;
+                loop {
+                    if self.ended() {
+                        return true;
+                    }
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return false;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+            }
+        }
+    }
+
+    /// The pidfd, which becomes readable when the process ends, to wait on
+    /// with other descriptors; `None` for a pin by start time (a kernel
+    /// before 5.3).
+    pub fn fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        match &self.by {
+            Held::Descriptor(fd) => Some(fd.as_fd()),
+            Held::Start(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let by = match &self.by {
+            Held::Descriptor(_) => "pidfd",
+            Held::Start(_) => "start time",
+        };
+        f.debug_struct("Pin").field("pid", &self.pid).field("by", &by).field("owner", &self.owner).finish()
+    }
+}
+
+/// Whether process `pid` has ended or is ending: gone, a zombie, killed
+/// (SIGKILL pending), or with its exit begun. A program killed while mviewer
+/// had its threads stopped is still tearing its memory down for a while after
+/// they resume, and reads of its memory fail meanwhile, which says nothing of
+/// the memory.
+pub fn is_ending(pid: u32) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    let killed = |status: &str| {
+        status
+            .lines()
+            .filter_map(|l| l.strip_prefix("SigPnd:").or_else(|| l.strip_prefix("ShdPnd:")))
+            .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (libc::SIGKILL - 1)) != 0))
+    };
+    let exiting = |stat: &str| {
+        stat.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
+            .is_some_and(|flags| flags & PF_EXITING != 0)
+    };
+    !is_alive(pid)
+        || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s))
+        || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| exiting(&s))
 }
 
 /// Reads the first byte of the first readable mapping with

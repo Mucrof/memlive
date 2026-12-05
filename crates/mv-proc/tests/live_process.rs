@@ -69,7 +69,7 @@ fn captures_a_child_s_memory_while_its_threads_are_stopped() {
     let end = mine.iter().map(|v| v.end).max().unwrap();
     let req = CaptureRequest { start: file.start, end, label: "mark 1".into() };
     let before = mv_proc::clock::monotonic_ns();
-    let (ts, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    let (ts, c) = capture(pid, None, &req, mv_proc::clock::monotonic_ns).unwrap();
     assert!(ts >= before && c.stopped_ns > 0, "stamped when the threads stopped, for {} ns", c.stopped_ns);
     assert_eq!(&*c.label, "mark 1");
     // Its code, which nothing writes (unlike the relocated data the
@@ -91,7 +91,7 @@ fn captures_a_child_s_memory_while_its_threads_are_stopped() {
     // The stack: its top is in RAM, most of the rest was never touched.
     let stack = vmas.iter().find(|v| v.name.as_deref() == Some("[stack]")).unwrap();
     let req = CaptureRequest { start: stack.start, end: stack.end, label: "mark 2".into() };
-    let (_, c) = capture(pid, &req, mv_proc::clock::monotonic_ns).unwrap();
+    let (_, c) = capture(pid, None, &req, mv_proc::clock::monotonic_ns).unwrap();
     let (by, unmapped) = c.bytes_by_state();
     assert!(by[PageCopy::Copied as usize] > 0 && by[PageCopy::NotInRam as usize] > 0, "{by:?}");
     assert_eq!((by.iter().sum::<u64>(), unmapped), (stack.end - stack.start, 0));
@@ -154,6 +154,55 @@ fn poller_builds_the_model_and_reports_exit() {
     }
     assert_eq!(exit.and_then(|e| e.signal), Some(libc::SIGKILL));
     drop(poller);
+}
+
+/// With nobody to tell any more (the sequencer failed, dropping what it
+/// read from), the poller watches for the program's end as after a fault of
+/// its own: a launched program goes on until the session ends. A review
+/// found it ended at once.
+#[test]
+fn a_launched_program_outlives_a_stream_that_is_gone() {
+    let child = sleeper();
+    let pid = child.id();
+    let (tx, rx) = mpsc::sync_channel(1);
+    drop(rx);
+    let cfg = PollConfig { interval: Duration::from_millis(20), ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, Some(child), tx);
+    // Its state in /proc: None once it has ended and been waited for.
+    let state = || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next())
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(state().is_some_and(|s| s != 'Z'), "the program was ended: {:?}", state());
+    drop(poller);
+    assert_eq!(state(), None, "the session's end ends it");
+}
+
+/// A program mviewer did not start is pinned (a pidfd): its end wakes the
+/// poller between ticks, rather than at its next look at /proc, a second
+/// away beside eBPF, by when another process may have its pid.
+#[test]
+fn an_attached_program_s_end_is_told_between_ticks() {
+    let mut child = sleeper();
+    let pid = child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_secs(5), ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    // The first tick, then the end.
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Message::Events(_))), "a first tick");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let told = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Message::Events(evs)) if evs.iter().any(|e| matches!(e.body, Body::Exit(_))) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    drop(poller);
+    assert!(told, "the end was not told within a second of it");
 }
 
 /// A shell that executes another program: the poller reports the exec
