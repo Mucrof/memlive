@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use mv_core::Vma;
@@ -163,6 +165,44 @@ pub fn is_alive(pid: u32) -> bool {
     match read_status(pid) {
         Ok(st) => !matches!(st.state, 'Z' | 'X'),
         Err(_) => false,
+    }
+}
+
+/// A process mviewer did not start, held by a pidfd (Linux 5.3 on): a file
+/// descriptor that names the process itself, not its pid. Once the process
+/// has ended and its parent has reaped it, another process may get the
+/// pid, and reading `/proc/PID` then reads that one; the pidfd still names
+/// the process that ended, and says it has.
+#[derive(Debug)]
+pub struct Pin(OwnedFd);
+
+impl Pin {
+    /// Pins the process that has `pid` now.
+    pub fn new(pid: u32) -> io::Result<Pin> {
+        // SAFETY: pidfd_open takes a pid and flags, and returns a new
+        // descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0 as libc::c_long) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor just opened, which nothing else owns.
+        Ok(Pin(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+    }
+
+    /// Whether the process has ended: every thread of it has exited. Until
+    /// then no other process can have its pid, so that what was read of
+    /// `/proc/PID` before this says false was the pinned process's.
+    pub fn ended(&self) -> bool {
+        self.wait(Duration::ZERO)
+    }
+
+    /// Waits up to `timeout` for the process to end, and says whether it
+    /// has: the kernel makes the pidfd readable then.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let mut fd = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+        // SAFETY: one pollfd, which outlives the call.
+        unsafe { libc::poll(&mut fd, 1, ms) > 0 && fd.revents & libc::POLLIN != 0 }
     }
 }
 

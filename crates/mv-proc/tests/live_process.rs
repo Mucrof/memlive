@@ -179,6 +179,32 @@ fn a_launched_program_outlives_a_stream_that_is_gone() {
     assert_eq!(state(), None, "the session's end ends it");
 }
 
+/// A program mviewer did not start is pinned (a pidfd): its end wakes the
+/// poller between ticks, rather than at its next look at /proc, a second
+/// away beside eBPF, by when another process may have its pid.
+#[test]
+fn an_attached_program_s_end_is_told_between_ticks() {
+    let mut child = sleeper();
+    let pid = child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_secs(5), ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    // The first tick, then the end.
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Message::Events(_))), "a first tick");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let told = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Message::Events(evs)) if evs.iter().any(|e| matches!(e.body, Body::Exit(_))) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    drop(poller);
+    assert!(told, "the end was not told within a second of it");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

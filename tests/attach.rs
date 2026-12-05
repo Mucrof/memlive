@@ -1,17 +1,19 @@
 //! How attaching traces allocations: as root, with eBPF uprobes by default, the
 //! preload agent loaded into the running program only with `--alloc-via agent`;
-//! and what mviewer says when nothing traces them. Each test records a small C
-//! program, built here with gcc, with `mviewer record -p` for a few seconds.
-//! All but the last need root (run the test binary with sudo); the last runs
-//! without it.
+//! and what mviewer says when nothing traces them. Each of those tests records
+//! a small C program, built here with gcc, with `mviewer record -p` for a few
+//! seconds. The tests of a pid given away record `sleep`, and give its pid to
+//! another process once it has ended. All but the last need root (run the test
+//! binary with sudo); the last runs without it.
 #![cfg(feature = "collect")]
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mv_core::Model;
+use mv_core::{Body, Model};
 
 const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
 
@@ -84,10 +86,10 @@ fn allocating(dir: &Dir) -> Option<Reap> {
     Some(program)
 }
 
-/// `mviewer record -p PID` into `out` with `args`, for `seconds`: whether
-/// it succeeded, and what it printed. Without sudo's variables, so that the
-/// recording is root's, in a directory root made.
-fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
+/// `mviewer record -p PID` into `out` with `args`, for `seconds` at most.
+/// Without sudo's variables, so that the recording is root's, in a
+/// directory root made.
+fn record_command(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> Command {
     let mut cmd = Command::new(MVIEWER);
     cmd.args(["record", "-p", &pid.to_string(), "-o"])
         .arg(out)
@@ -99,7 +101,13 @@ fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
     for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
         cmd.env_remove(var);
     }
-    let mut mviewer = Reap(cmd.spawn().expect("starting mviewer"));
+    cmd
+}
+
+/// `mviewer record -p PID` into `out` with `args`, for `seconds`: whether
+/// it succeeded, and what it printed.
+fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
+    let mut mviewer = Reap(record_command(pid, out, seconds, args).spawn().expect("starting mviewer"));
     let readers: Vec<_> = [
         Box::new(mviewer.0.stdout.take().unwrap()) as Box<dyn Read + Send>,
         Box::new(mviewer.0.stderr.take().unwrap()),
@@ -157,6 +165,160 @@ fn able_as_root() -> bool {
         return false;
     }
     true
+}
+
+/// The length of the mappings of the process that gets the program's pid
+/// in [`the_pid_given_away`]: a mark that nothing else maps.
+const MARK: u64 = 0x5a5a000;
+
+/// The arguments of clone3, up to `cgroup` (Linux 5.7 on).
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+/// A process of the test's own given pid `pid`, which must be free
+/// (clone3's `set_tid`, which needs root), as a process started after the
+/// program ended may get it: it keeps a mapping of [`MARK`] bytes, and maps
+/// and unmaps as many every 20 ms, for 20 s at most. Killed and reaped
+/// when dropped.
+struct Taker(libc::pid_t);
+
+impl Taker {
+    fn take(pid: u32) -> std::io::Result<Taker> {
+        let tid = [pid as libc::pid_t];
+        let args = CloneArgs {
+            exit_signal: libc::SIGCHLD as u64,
+            set_tid: tid.as_ptr() as u64,
+            set_tid_size: 1,
+            ..CloneArgs::default()
+        };
+        // SAFETY: a fork with the pid chosen. The child makes system calls
+        // only, as after any fork of a program with threads, and exits.
+        let ret = unsafe { libc::syscall(libc::SYS_clone3, &args as *const CloneArgs, size_of::<CloneArgs>()) };
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if ret == 0 {
+            // SAFETY: system calls on the child's own memory.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                let (len, anon) = (MARK as usize, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+                libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, anon, -1, 0);
+                let pause = libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 };
+                for _ in 0..1000 {
+                    let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_NONE, anon, -1, 0);
+                    if p != libc::MAP_FAILED {
+                        libc::munmap(p, len);
+                    }
+                    libc::nanosleep(&pause, std::ptr::null_mut());
+                }
+                libc::_exit(0);
+            }
+        }
+        Ok(Taker(ret as libc::pid_t))
+    }
+}
+
+impl Drop for Taker {
+    fn drop(&mut self) {
+        // SAFETY: a child of the test's own, killed and reaped.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// The lines `child` prints, on either stream, as they come.
+fn lines_of(child: &mut Child) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let streams: [Box<dyn Read + Send>; 2] =
+        [Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
+    for stream in streams {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+    }
+    rx
+}
+
+/// `record -p` with `args`, once the program has ended and another process
+/// has its pid (as root): the recording ends with the program, and holds
+/// nothing of the other process: no exec, and no map or unmap of its mark,
+/// whether eBPF traced it or the poller found it (a recording keeps the
+/// reconciler's corrections in place of the poller's snapshots).
+fn the_pid_given_away(what: &str, args: &[&str]) {
+    let dir = Dir::new(what);
+    let mut program = Reap(Command::new("sleep").arg("1000").spawn().expect("starting sleep"));
+    let pid = program.0.id();
+    let out = dir.0.join("r.mvr");
+    let mut mviewer = Reap(record_command(pid, &out, 10, args).spawn().expect("starting mviewer"));
+    let lines = lines_of(&mut mviewer.0);
+    let mut printed = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !printed.contains("recording pid") {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => printed += &(line + "\n"),
+            Err(_) => panic!("mviewer did not start recording:\n{printed}"),
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    // The program ends, its parent (the test) reaps it, and another process
+    // gets its pid at once.
+    program.0.kill().unwrap();
+    program.0.wait().unwrap();
+    let taker = Taker::take(pid).expect("giving the pid away");
+    assert_eq!(taker.0 as u32, pid);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = mviewer.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "mviewer record did not end:\n{printed}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    drop(taker);
+    printed.extend(lines.iter().map(|l| l + "\n"));
+    assert!(status.success(), "{printed}");
+    let mut player = mv_format::Player::new(mv_format::Reader::open(&out).expect("opening the recording"));
+    let mut taken = Vec::new();
+    player
+        .for_each_event(|e| match &e.body {
+            Body::Map { vma, .. } if vma.end - vma.start == MARK => taken.push(format!("{e:?}")),
+            Body::Unmap { len, .. } if *len == MARK => taken.push(format!("{e:?}")),
+            Body::Exec { .. } => taken.push(format!("{e:?}")),
+            _ => {}
+        })
+        .expect("reading the recording");
+    assert!(taken.is_empty(), "the other process was taken for the program: {taken:#?}\n{printed}");
+    assert!(printed.contains("the program exited"), "the recording did not end with the program:\n{printed}");
+}
+
+/// Polling alone, mviewer pins the program (a pidfd) and reads /proc of
+/// its pid no more once the program has ended. It read on, and took the
+/// process that got the pid for the program, as long as that one ran.
+#[test]
+fn another_process_given_the_pid_is_not_taken_for_the_program_when_polling() {
+    if !is_root() {
+        eprintln!("skipped: needs root to give a pid away (run the test binary with sudo)");
+        return;
+    }
+    the_pid_given_away("pid-poll", &["--via", "poll"]);
 }
 
 /// Attached as root with no `--alloc-via`, mviewer traces the program's

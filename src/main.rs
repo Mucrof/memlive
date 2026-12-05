@@ -597,6 +597,7 @@ impl PollArgs {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            pin: None,
         })
     }
 }
@@ -1670,6 +1671,12 @@ impl Collectors {
         // Pages of 4 KiB, which mviewer counts in.
         mv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
+        // A process mviewer did not start is pinned before anything collects
+        // from it: should it end, another process may get its pid, which the
+        // poller then does not take for it.
+        if launch.is_none() {
+            cfg.pin = mv_proc::target::Pin::new(pid).ok().map(Arc::new);
+        }
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
