@@ -278,6 +278,11 @@ pub fn walk_process_with(pid: u32, glibc: &Glibc, retries: u32, clock: fn() -> u
         let stopped_ns = stopped.elapsed().as_nanos() as u64;
         drop(stopped);
         match result {
+            // What could not be read of a program that was killed meanwhile
+            // is no part of its heap left out: the walk failed.
+            Ok(Ok(walk)) if !walk.complete() && crate::target::is_ending(pid) => {
+                bail!("the program ended during the walk")
+            }
             Ok(Ok(mut walk)) => {
                 walk.stopped_ns = stopped_ns;
                 walk.retries = tried;

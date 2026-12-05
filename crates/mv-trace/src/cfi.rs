@@ -255,11 +255,21 @@ pub struct Unwinder {
     files: HashMap<FileKey, Option<Arc<FileCfi>>>,
     rules: HashMap<u64, Rule>,
     refreshed: Option<Instant>,
+    /// The process has ended: its mappings are not read again.
+    frozen: bool,
 }
 
 impl Unwinder {
     pub fn new(pid: u32) -> Unwinder {
-        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new(), refreshed: None }
+        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new(), refreshed: None, frozen: false }
+    }
+
+    /// The process has ended, and its pid may name another process by now: its
+    /// stacks are unwound with the mappings last read, and the files they name,
+    /// opened by their paths as the very files mapped (see
+    /// `mapped::open_here`).
+    pub fn freeze(&mut self) {
+        self.frozen = true;
     }
 
     /// As [`Unwinder::new`], with the process's mappings read now, while it
@@ -299,7 +309,13 @@ impl Unwinder {
         };
         let key = (m.dev, m.inode);
         if !self.files.contains_key(&key) {
-            let data = mapped::open(self.pid, &m, mapped::MAX_FILE_BYTES).and_then(|f| f.read()).ok();
+            // Once the process has ended, by the file's path alone: its pid
+            // may name another process.
+            let file = match self.frozen {
+                false => mapped::open(self.pid, &m, mapped::MAX_FILE_BYTES),
+                true => mapped::open_here(&m, mapped::MAX_FILE_BYTES),
+            };
+            let data = file.and_then(|f| f.read()).ok();
             let cfi = data.and_then(FileCfi::parse).map(Arc::new);
             self.files.insert(key, cfi);
         }
@@ -317,6 +333,9 @@ impl Unwinder {
     /// keeps the mappings last read.
     fn refresh(&mut self) {
         self.refreshed = Some(Instant::now());
+        if self.frozen {
+            return;
+        }
         let Ok(maps) = mapped::read(self.pid) else { return };
         let maps: Vec<Mapping> = maps.into_iter().filter(Mapping::is_file).collect();
         if maps != self.maps {

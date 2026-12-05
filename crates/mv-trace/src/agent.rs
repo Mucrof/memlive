@@ -213,6 +213,8 @@ pub struct Agent {
     library: OwnedFd,
     shared: Arc<Shared>,
     injected: Option<Injected>,
+    /// The program, pinned when collection started (see [`Agent::with_pin`]).
+    pin: Option<Arc<mv_proc::target::Pin>>,
 }
 
 /// An agent loaded into a running program: what detaching it calls there
@@ -295,7 +297,7 @@ impl Agent {
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
-        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None })
+        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None, pin: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -418,6 +420,14 @@ impl Agent {
         unsafe { (*(self.shared.ptr as *mut Header)).target_pid = pid };
     }
 
+    /// The program is pinned by `pin`: once it has ended, the symbolizer of
+    /// its stacks reads nothing more by its pid, which may name another
+    /// process by then.
+    pub fn with_pin(mut self, pin: Option<Arc<mv_proc::target::Pin>>) -> Agent {
+        self.pin = pin;
+        self
+    }
+
     /// Has the agent go on recording in the program's children, which
     /// `streams` then follows from their fork. Must be called before the
     /// program is released.
@@ -436,7 +446,7 @@ impl Agent {
         clock: fn() -> u64,
         streams: Option<Arc<dyn crate::Streams>>,
     ) -> Result<AgentReader> {
-        let symbols = Symbols::spawn(pid, tx.clone(), clock, Source::Agent);
+        let symbols = Symbols::spawn(pid, self.pin.clone(), tx.clone(), clock, Source::Agent);
         let translator =
             Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
         // From here on every allocation is seen: from the start when the
@@ -449,7 +459,10 @@ impl Agent {
         let shared = self.shared.clone();
         let detach = self.shared.clone();
         let fault_tx = tx.clone();
-        let target = Proc::new(tx, translator, None, None);
+        let fault_streams = streams.clone();
+        // The target's start time, to tell it from a process given its pid
+        // after its end.
+        let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t));
         let reader = Reader {
             shared: self.shared,
             stop: stop.clone(),
@@ -471,6 +484,7 @@ impl Agent {
             first_ring: 0,
             round: 0,
             unknown: 0,
+            pin: self.pin.clone(),
         };
         let thread = thread::Builder::new()
             .name("mv-agent".into())
@@ -480,9 +494,11 @@ impl Agent {
                 // for room in them would wait for ever. Unless the agent
                 // stopped by itself first, which says so in the same word.
                 let stops = Layers::of(&[Layer::Heap]);
-                if mv_core::fault::guard_sending(Collector::Agent, stops, clock, &fault_tx, || reader.run()).is_none() {
+                let children = fault_streams.as_deref();
+                let failed = || {
                     let _ = detach.header().detached.compare_exchange(0, DETACHED, Ordering::AcqRel, Ordering::Acquire);
-                }
+                };
+                crate::guard_reader(Collector::Agent, stops, clock, &fault_tx, children, failed, || reader.run());
             })
             .context("spawning the agent reader thread")?;
         Ok(AgentReader {
@@ -1093,6 +1109,8 @@ struct Reader {
     round: usize,
     /// Records of a process the reader did not know, which went nowhere.
     unknown: u64,
+    /// The program, pinned when collection started (see [`Agent::with_pin`]).
+    pin: Option<Arc<mv_proc::target::Pin>>,
 }
 
 /// How long the reader waits for room in a full pipeline once asked to
@@ -1605,7 +1623,7 @@ impl Reader {
             self.ignore(child);
             return;
         };
-        let symbols = Symbols::spawn(child, tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(child, None, tx.clone(), self.clock, Source::Agent);
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()));
         let started = process_state(child).map(|(t, _)| t);
         self.procs.insert(child, Proc::new(tx, translator, Some(symbols), started));
@@ -1650,7 +1668,7 @@ impl Reader {
             self.ignore(pid);
             return;
         };
-        let symbols = Symbols::spawn(pid, tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(pid, None, tx.clone(), self.clock, Source::Agent);
         let translator =
             Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
         let started = process_state(pid).map(|(t, _)| t);
@@ -1770,18 +1788,26 @@ impl Reader {
     /// exec wrappers, which preload it, but not through the `execl` forms,
     /// with an environment that drops it, or when it is setuid. Then the
     /// rings are no longer mapped there, which the reader says once.
+    /// Nothing is read once the program has ended: its pid may name another
+    /// process by then, which its pin tells, or else its start time; and what
+    /// was read is the program's only if it had not ended when reading was
+    /// over.
     fn check_exec(&mut self) {
-        if !self.injected || self.warned_exec || !process_state(self.pid).is_some_and(|(_, alive)| alive) {
+        let ended = |r: &Reader| r.pin.as_deref().is_some_and(mv_proc::target::Pin::ended) || !r.alive(r.pid);
+        if !self.injected || self.warned_exec || ended(&*self) {
             return;
         }
         let Ok(maps) = crate::read_text(format!("/proc/{}/maps", self.pid)) else { return };
         if maps.contains("mviewer-agent-rings") {
             return;
         }
-        self.warned_exec = true;
         let program = std::fs::read_link(format!("/proc/{}/exe", self.pid))
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "another program".into());
+        if ended(&*self) {
+            return;
+        }
+        self.warned_exec = true;
         if let Some(p) = self.procs.get(&self.pid) {
             let text = format!(
                 "the program executed {program} without the agent loaded into it: its allocations are no longer traced"

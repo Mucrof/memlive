@@ -22,7 +22,7 @@ pub mod tracefs;
 pub mod translate;
 pub mod usdt;
 
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -44,6 +44,7 @@ use mv_ebpf_common::{
 };
 
 use mv_proc::mapped;
+use mv_proc::target::Pin;
 
 use crate::inherit::InheritedProbes;
 use crate::symbols::Symbols;
@@ -63,6 +64,47 @@ pub trait Streams: Send + Sync {
     /// not followed. Called before any event of the child is read: the
     /// stream must exist by then, even if nothing reads it yet.
     fn open(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>>;
+
+    /// The streams open now of the children `source` reports: where that
+    /// reader's failure is told too.
+    fn opened(&self, _source: Source) -> Vec<SyncSender<Message>> {
+        Vec::new()
+    }
+}
+
+/// Runs `body`, the loop of the reader `from` (eBPF's or the agent's), as
+/// [`mv_core::fault::guard_sending`] does, its fault going to the target's
+/// stream `tx`. Should it fail, `failed` then does what the failure calls
+/// for at once, and the fault goes to the stream of every child the reader
+/// reports through `streams` as well, since those lose what it collected
+/// for them too. The children come last: a child's stream that no session reads
+/// yet can keep the reader waiting for room until the interface follows the
+/// child or lets it go.
+pub(crate) fn guard_reader<T>(
+    from: Collector,
+    stops: Layers,
+    clock: fn() -> u64,
+    tx: &SyncSender<Message>,
+    streams: Option<&dyn Streams>,
+    failed: impl FnOnce(),
+    body: impl FnOnce() -> T,
+) -> Option<T> {
+    let mut fault = None;
+    let report = |f: Event| {
+        let told = tx.send(Message::Events(vec![f.clone()])).is_ok();
+        fault = Some(f);
+        told
+    };
+    let ran = mv_core::fault::guard(from, stops, clock, report, body);
+    if ran.is_none() {
+        failed();
+    }
+    if let Some(fault) = fault {
+        for child in streams.map(|s| s.opened(from.source())).unwrap_or_default() {
+            let _ = child.send(Message::Events(vec![fault.clone()]));
+        }
+    }
+    ran
 }
 
 /// The compiled programs (empty when built without eBPF support).
@@ -198,6 +240,12 @@ pub struct TraceConfig {
     /// (`ALLOC_STATE`, 16384 by default): set smaller only to test that the
     /// calls it loses are counted.
     pub alloc_state_entries: Option<u32>,
+    /// The program, pinned when collection started (see [`Pin`]): once it
+    /// has ended, its pid leaves the kernel side's targets at once, and
+    /// nothing more is read by its pid. Without it, the target leaves them with
+    /// its last thread, where the kernel says which thread is a process's last,
+    /// unless that thread had exited before tracing started.
+    pub pin: Option<Arc<Pin>>,
 }
 
 impl Default for TraceConfig {
@@ -214,6 +262,7 @@ impl Default for TraceConfig {
             from_start: false,
             agent_allocs: false,
             alloc_state_entries: None,
+            pin: None,
         }
     }
 }
@@ -223,6 +272,9 @@ impl Default for TraceConfig {
 pub struct TraceStats {
     pub records: AtomicU64,
     pub lost: AtomicU64,
+    /// Records under the program's pid stamped after its end, dropped: by
+    /// then another process may have its pid (see `EndWatch`).
+    pub after_end: AtomicU64,
 }
 
 /// Running eBPF programs. Dropping it detaches them.
@@ -246,8 +298,120 @@ pub struct Tracer {
     pub follows_forks: bool,
     /// Set when the reader failed: polling then takes over the address space.
     failed: Arc<AtomicBool>,
+    /// Takes the program out of the kernel side's targets as it ends.
+    _end_watch: Option<EndWatch>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
+}
+
+/// Watches for the program's end through its pin, in a thread blocked on
+/// the pidfd, which the kernel makes readable as the program's last thread
+/// exits: the watch then notes the time and takes the program's pid out of
+/// the kernel side's targets at once. The kernel side takes the target out
+/// itself as its last thread exits, but not a program whose last thread had
+/// exited before tracing started (a zombie when mviewer attached, or one that
+/// ended while the tracer was being set up): that exit came before the target
+/// was in the map. Its pid stayed a target until the tracer stopped, and once
+/// the program's parent had reaped it, eBPF traced the process given its pid in
+/// the program's place. Records under the pid stamped after the time noted are
+/// dropped by the reader.
+struct EndWatch {
+    /// An eventfd, written to stop the thread.
+    stop: OwnedFd,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl EndWatch {
+    /// Watches `pin`, the program `pid`, whose entry in the kernel side's
+    /// targets `targets` holds; stores the time of its end in `end`.
+    fn spawn(
+        pin: Arc<Pin>,
+        pid: u32,
+        mut targets: HashMap<MapData, u32, u32>,
+        end: Arc<AtomicU64>,
+    ) -> Result<EndWatch> {
+        // SAFETY: eventfd takes a count and flags, and returns a new
+        // descriptor or -1.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("making the eventfd that stops the watch of the end");
+        }
+        // SAFETY: a descriptor just made, which nothing else owns.
+        let stop = unsafe { OwnedFd::from_raw_fd(fd) };
+        let stop_fd = stop.as_raw_fd();
+        let thread = thread::Builder::new()
+            .name("mv-ebpf-end".into())
+            .spawn(move || {
+                let pidfd = pin.fd().map(|fd| fd.as_raw_fd());
+                let mut fds = [
+                    libc::pollfd { fd: pidfd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: stop_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                // A pin by start time, on a kernel before 5.3, has no
+                // descriptor to wait on: it is asked every 100 ms instead.
+                let wait = if pidfd.is_some() { -1 } else { 100 };
+                let ended = loop {
+                    // SAFETY: two pollfds, which outlive the call; the
+                    // stop's descriptor stays open until this thread is
+                    // joined. A negative descriptor is left out.
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) } < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break false;
+                    }
+                    if fds[0].revents & libc::POLLIN != 0 {
+                        break true;
+                    }
+                    if fds[1].revents & libc::POLLIN != 0 {
+                        break false;
+                    }
+                    if pidfd.is_none() && pin.ended() {
+                        break true;
+                    }
+                };
+                if ended {
+                    // The time first: records stamped after it are dropped,
+                    // those the kernel side writes until the removal too.
+                    // The reader may have seen the end first (see
+                    // `Reader::run`): the time it noted stays.
+                    let _ = end.compare_exchange(0, mv_core_clock(), Ordering::AcqRel, Ordering::Acquire);
+                    let _ = targets.remove(&pid);
+                }
+            })
+            .context("spawning the thread that watches for the program's end")?;
+        Ok(EndWatch { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for EndWatch {
+    fn drop(&mut self) {
+        let one = 1u64;
+        // SAFETY: writes the eight bytes of `one` to the eventfd.
+        unsafe { libc::write(self.stop.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// A handle of its own on the hash map `name` of `ebpf`, for another
+/// thread: the kernel's map, through a second descriptor.
+fn map_handle(ebpf: &Ebpf, name: &str) -> Result<HashMap<MapData, u32, u32>> {
+    let Some(aya::maps::Map::HashMap(data)) = ebpf.map(name) else { bail!("{name}: no such hash map") };
+    let fd = data.fd().as_fd().try_clone_to_owned().with_context(|| format!("duplicating the {name} map"))?;
+    Ok(HashMap::try_from(aya::maps::Map::HashMap(MapData::from_fd(fd)?))?)
+}
+
+/// When the kernel side wrote record `item` of `kind`: its `ts_ns`, which
+/// is where every record has it but an annotation's. 0 if it is too short.
+fn stamped(kind: u32, item: &[u8]) -> u64 {
+    let at = match kind {
+        kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK => std::mem::offset_of!(NoteRecord, ts_ns),
+        kind::ALLOC => std::mem::offset_of!(AllocRecord, ts_ns),
+        _ => std::mem::offset_of!(Record, ts_ns),
+    };
+    item.get(at..at + 8).map_or(0, |b| u64::from_ne_bytes(b.try_into().expect("8 bytes")))
 }
 
 /// Reads a file of `/proc` as text, as `mv_proc::target::read_text` does:
@@ -1074,12 +1238,18 @@ impl Tracer {
             &role::TARGET,
             0,
         )?;
+        // And from now on, watch for its end, which may have come already.
+        let end = Arc::new(AtomicU64::new(0));
+        let end_watch = match &cfg.pin {
+            Some(pin) => Some(EndWatch::spawn(pin.clone(), pid, map_handle(&ebpf, "TARGETS")?, end.clone())?),
+            None => None,
+        };
         let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map")?)?;
         let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
         let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
-        let symbols = Symbols::spawn(pid, tx.clone(), mv_core_clock, Source::Ebpf);
+        let symbols = Symbols::spawn(pid, cfg.pin.clone(), tx.clone(), mv_core_clock, Source::Ebpf);
         let mut translator = Translator::new(current_brk(pid), resolve_fd).with_symbolizer(symbols.sender());
         // Sizes of blocks freed come from glibc's chunk headers, which
         // another allocator does not keep: a malloc library, or a malloc
@@ -1100,6 +1270,7 @@ impl Tracer {
         let stops =
             if allocator.is_ok() && cfg.alloc != AllocMode::Off { Layers::of(&[Layer::Heap]) } else { Layers::NONE };
         let fault_tx = tx.clone();
+        let fault_streams = streams.clone();
         let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
         let target =
@@ -1135,6 +1306,9 @@ impl Tracer {
             program_probed: true,
             verify_until,
             launch_exec,
+            end,
+            ended: false,
+            after_end: 0,
         };
         let flag = stop.clone();
         let failed = Arc::new(AtomicBool::new(false));
@@ -1142,12 +1316,9 @@ impl Tracer {
         let thread = thread::Builder::new()
             .name("mv-ebpf".into())
             .spawn(move || {
-                let ran = mv_core::fault::guard_sending(Collector::Ebpf, stops, mv_core_clock, &fault_tx, || {
-                    reader.run(&flag)
-                });
-                if ran.is_none() {
-                    failed_flag.store(true, Ordering::Release);
-                }
+                let children = fault_streams.as_deref();
+                let failed = || failed_flag.store(true, Ordering::Release);
+                guard_reader(Collector::Ebpf, stops, mv_core_clock, &fault_tx, children, failed, || reader.run(&flag));
             })
             .context("spawning the eBPF reader thread")?;
         Ok(Tracer {
@@ -1160,6 +1331,7 @@ impl Tracer {
             annotations,
             uprobe_cost,
             follows_forks,
+            _end_watch: end_watch,
             _symbols: symbols,
         })
     }
@@ -1306,7 +1478,7 @@ impl Followed {
             self.unwatch(child);
             return;
         };
-        let symbols = Symbols::spawn(child, tx.clone(), mv_core_clock, Source::Ebpf);
+        let symbols = Symbols::spawn(child, None, tx.clone(), mv_core_clock, Source::Ebpf);
         let translator = match self.procs.get(&parent) {
             Some(p) if copy => p.translator.fork(ts, Some(symbols.sender())),
             _ => Translator::new(None, resolve_fd).with_symbolizer(symbols.sender()),
@@ -1393,6 +1565,14 @@ struct Reader {
     /// A launched program is traced from before its exec, which is its
     /// start rather than a new program: that first exec is no epoch.
     launch_exec: bool,
+    /// When the program ended, as its pin told (see [`EndWatch`]); 0
+    /// until then.
+    end: Arc<AtomicU64>,
+    /// Whether the reader has seen the end: from then on it reads nothing
+    /// by the program's pid.
+    ended: bool,
+    /// Records dropped as stamped after the end, not reported yet.
+    after_end: u64,
 }
 
 /// Traced allocator calls so far, for what they cost the program.
@@ -1428,6 +1608,15 @@ impl Reader {
             let mut pfd = libc::pollfd { fd: self.ring.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
+            // The pin itself too, should the watch of the end not have run
+            // yet: whichever notes the end first gives its time.
+            if !self.ended && self.end.load(Ordering::Acquire) == 0 && self.cfg.pin.as_deref().is_some_and(Pin::ended) {
+                let _ = self.end.compare_exchange(0, mv_core_clock(), Ordering::AcqRel, Ordering::Acquire);
+            }
+            if !self.ended && self.end.load(Ordering::Acquire) != 0 {
+                self.ended = true;
+                stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
+            }
             // An exec of the target among the records, handled once they
             // are read (the ring is borrowed meanwhile); its events carry
             // the exec's time, which orders them.
@@ -1450,6 +1639,20 @@ impl Reader {
                 if tgid == self.own_pid {
                     continue;
                 }
+                // Once the program has ended, its pid may name another
+                // process (see `EndWatch`): what comes stamped after the end
+                // under its pid is not the program's.
+                if tgid == self.pid {
+                    let end = self.end.load(Ordering::Acquire);
+                    if end != 0 && !self.ended {
+                        self.ended = true;
+                        stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
+                    }
+                    if end != 0 && stamped(kind, &item) > end {
+                        self.after_end += 1;
+                        continue;
+                    }
+                }
                 // The followed process whose address space it is.
                 let f = &mut self.followed;
                 let owner = if tgid == f.pid { tgid } else { f.owners.get(&tgid).copied().unwrap_or(tgid) };
@@ -1463,7 +1666,14 @@ impl Reader {
                     p.calls.allocs += 1;
                     let r = &w.a;
                     let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
-                    let unwinder = self.unwinders.entry(r.tgid).or_insert_with(|| cfi::Unwinder::new(r.tgid));
+                    let frozen = self.ended && r.tgid == self.pid;
+                    let unwinder = self.unwinders.entry(r.tgid).or_insert_with(|| {
+                        let mut u = cfi::Unwinder::new(r.tgid);
+                        if frozen {
+                            u.freeze();
+                        }
+                        u
+                    });
                     match unwinder.walk(frames, &w.window, w.bp) {
                         Some(f) => p.translator.translate_alloc_parts(
                             r.func,
@@ -1592,7 +1802,11 @@ impl Reader {
         if !self.ebpf.program("exception_raised").is_some_and(|p| p.fd().is_ok()) {
             return;
         }
-        let pids: Vec<u32> = std::iter::once(self.pid).chain(self.followed.procs.keys().copied()).collect();
+        let ended = self.ended.then_some(self.pid);
+        let pids: Vec<u32> = std::iter::once(self.pid)
+            .chain(self.followed.procs.keys().copied())
+            .filter(|&p| Some(p) != ended)
+            .collect();
         let Some(Ok(mut xol)) = self.ebpf.map_mut("XOL").map(HashMap::<_, u32, [u64; 2]>::try_from) else { return };
         for pid in pids {
             if !self.trampolines.contains(&pid)
@@ -1614,7 +1828,8 @@ impl Reader {
             return;
         }
         self.target().batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
-        self.verify_until = Some(Instant::now() + VERIFY_FOR);
+        // Not once the program has ended: what it maps is read by its pid.
+        self.verify_until = (!self.ended).then(|| Instant::now() + VERIFY_FOR);
         self.program_probed = false;
         // State mode: the old program's blocks are gone with its memory.
         if let Some(live) = &mut self.live {
@@ -1638,6 +1853,12 @@ impl Reader {
             self.verify_until = None;
             return;
         };
+        // Nothing is read or probed by the program's pid once it has ended,
+        // which its pin tells before the reader may.
+        if self.ended || self.cfg.pin.as_deref().is_some_and(Pin::ended) {
+            self.verify_until = None;
+            return;
+        }
         self.probe_new_malloc_libraries();
         fill_frameless(&mut self.ebpf, self.pid, &mut self.frameless_files);
         if let Some(w) = probe_exceptions(&mut self.ebpf, self.pid, &mut self.unwinder_files, self.inherited.as_mut()) {
@@ -1792,7 +2013,8 @@ impl Reader {
         let now = mv_core_clock();
         let get = |i| self.rss.get(&i, 0).unwrap_or(0);
         let updates = get(rss::UPDATES);
-        if updates != *rss_updates {
+        // After the program's end they may be another process's.
+        if updates != *rss_updates && !self.ended {
             *rss_updates = updates;
             let body =
                 Body::Rss { file: get(rss::FILE), anon: get(rss::ANON), swap: get(rss::SWAP), shmem: get(rss::SHMEM) };
@@ -1814,7 +2036,36 @@ impl Reader {
                 p.batch.push(Event::new(ts, Source::Ebpf, Body::Lost { loss, count }));
             }
         }
+        if self.after_end > 0 {
+            let n = std::mem::take(&mut self.after_end);
+            self.stats.after_end.fetch_add(n, Ordering::Relaxed);
+            let text = format!(
+                "{n} records under the program's pid came stamped after its end and were dropped: another process \
+                 may have been given the pid"
+            );
+            let _ = self.tx.send(Message::warning(now, Collector::Ebpf, text));
+        }
     }
+}
+
+/// The program's end is known (see [`EndWatch`]): nothing more is read by
+/// its pid `pid`, which may name another process by now. Its translator
+/// looks no descriptor up, its unwinder reads no mappings, and the C
+/// library it maps is no longer compared with the one probed. The
+/// symbolizer, which has the pin, stops reading by itself.
+fn stop_reading_by_pid(
+    pid: u32,
+    followed: &mut Followed,
+    unwinders: &mut StdHashMap<u32, cfi::Unwinder>,
+    verify_until: &mut Option<Instant>,
+) {
+    if let Some(p) = followed.procs.get_mut(&pid) {
+        p.translator.forget_descriptors();
+    }
+    if let Some(u) = unwinders.get_mut(&pid) {
+        u.freeze();
+    }
+    *verify_until = None;
 }
 
 /// The kind of loss the eBPF programs count in `slot`.
@@ -1822,6 +2073,7 @@ fn ebpf_loss(slot: u32) -> Loss {
     match slot {
         lost::RING_MAPS => Loss::EbpfRing(Layer::Mappings),
         lost::RING_THREADS => Loss::EbpfRing(Layer::Threads),
+        lost::RING_THREAD_DETAILS => Loss::EbpfThreadDetails,
         lost::RING_HEAP => Loss::EbpfRing(Layer::Heap),
         lost::STATE_MAPS => Loss::EbpfState(Layer::Mappings),
         lost::STATE_THREADS => Loss::EbpfState(Layer::Threads),
@@ -1845,6 +2097,72 @@ fn mv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record of threads that did not fit in the eBPF ring keeps the
+    /// threads degraded past a comparison with /proc only if no comparison
+    /// can find what it lost: a thread's start or end, an exec. A name, a
+    /// stack pointer or the stack a clone gave a thread, the next
+    /// comparison or record corrects (a review found that the loss of any
+    /// kept them degraded for the rest of the session).
+    #[test]
+    fn only_a_lost_start_end_or_exec_keeps_the_threads_degraded_past_a_sync() {
+        let heals = [
+            (kind::TASK_NEW, false),
+            (kind::TASK_EXIT, false),
+            (kind::EXEC, false),
+            (kind::TASK_RENAME, true),
+            (kind::STACK_POINTER, true),
+            (kind::CLONE, true),
+            (kind::CLONE3, true),
+        ];
+        for (k, heals) in heals {
+            let mut ledger = mv_core::Ledger::default();
+            ledger.lost(100, ebpf_loss(lost::thread_ring(k)), 1);
+            ledger.synced(250, 101);
+            assert_eq!(!ledger.layer(Layer::Threads).unwrap().is_marked(), heals, "a record of kind {k}");
+        }
+    }
+
+    /// A reader that fails tells the target and every child it reports,
+    /// which lose what it collected for them too (a review found the
+    /// children told nothing: their heap went stale unmarked).
+    #[test]
+    fn a_readers_fault_reaches_every_child_it_reports() {
+        struct Children(Vec<SyncSender<Message>>);
+        impl Streams for Children {
+            fn open(&self, _: u32, _: u32, _: bool, _: Source) -> Option<SyncSender<Message>> {
+                None
+            }
+            fn opened(&self, source: Source) -> Vec<SyncSender<Message>> {
+                assert_eq!(source, Source::Agent);
+                self.0.clone()
+            }
+        }
+        let (tx, target) = std::sync::mpsc::sync_channel(4);
+        let (a, child_a) = std::sync::mpsc::sync_channel(4);
+        let (b, child_b) = std::sync::mpsc::sync_channel(4);
+        let children = Children(vec![a, b]);
+        let heap = Layers::of(&[Layer::Heap]);
+        let failed = std::cell::Cell::new(false);
+        let ran = guard_reader(
+            Collector::Agent,
+            heap,
+            || 7,
+            &tx,
+            Some(&children),
+            || failed.set(true),
+            || panic!("a ring went wrong"),
+        );
+        assert_eq!(ran, None::<()>);
+        assert!(failed.get(), "what the failure calls for is done");
+        for (who, rx) in [("the target", &target), ("child a", &child_a), ("child b", &child_b)] {
+            let Ok(Message::Events(events)) = rx.try_recv() else { panic!("{who} was not told") };
+            let [Event { ts_ns: 7, body: Body::Fault { from: Collector::Agent, stops, .. }, .. }] = &events[..] else {
+                panic!("{who}: {events:?}")
+            };
+            assert_eq!(*stops, heap, "{who}");
+        }
+    }
 
     #[test]
     fn malloc_libraries_are_told_apart_from_others() {

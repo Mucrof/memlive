@@ -37,6 +37,14 @@ pub struct CaptureRequest {
     pub label: Arc<str>,
 }
 
+impl CaptureRequest {
+    /// The warning that this copy failed, `why`: what the copier says, and
+    /// what serve knows it by, to tell the viewer that asked for it alone.
+    pub fn not_kept(&self, why: impl std::fmt::Display) -> String {
+        format!("{NOT_KEPT} at {} ({:#x}-{:#x}): {why}", self.label, self.start, self.end)
+    }
+}
+
 /// What a capture found at a page of its range that was mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PageCopy {

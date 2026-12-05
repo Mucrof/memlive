@@ -83,12 +83,12 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
             out.push_str(&format!("  and {more} more messages, not kept\n"));
         }
         for (loss, t) in l.losses() {
-            out.push_str(&format!("  lost: {} {}: {}\n", t.count, loss.unit(), loss.describe()));
+            out.push_str(&format!("  lost: {}: {}\n", loss.count_of(t.count), loss.describe()));
         }
         for (layer, st) in l.marked() {
             let state = match st.stopped {
                 Some((_, by)) => format!("stopped: {} failed", by.describe()),
-                None => format!("degraded, {} lost since {}", st.lost, at(st.degraded_since.unwrap_or(0))),
+                None => format!("degraded, {} lost since {}", l.lost_since(layer), at(st.degraded_since.unwrap_or(0))),
             };
             out.push_str(&format!("  at the end, {}: {state}\n", layer.name()));
         }
@@ -128,8 +128,22 @@ mod tests {
         assert_eq!(lines[2], "  +0.5s setting up: the agent reports every call: --min-alloc \\u{1b}[31m");
         assert!(lines[3].starts_with("  +3.0s the agent: allocator calls dropped by the agent"), "{report}");
         assert!(lines[4].starts_with("  lost: 15 records: allocator calls dropped by the agent"), "{report}");
-        assert_eq!(lines[5], "  at the end, heap: degraded, 15 lost since +3.0s");
+        assert_eq!(lines[5], "  at the end, heap: degraded, 15 records lost since +3.0s");
         assert_eq!(lines.len(), 6, "{report}");
         assert!(exit_report(&ends[1..]).is_empty());
+    }
+
+    /// A count of one is said in the singular (a review found "1
+    /// records" and "1 children").
+    #[test]
+    fn a_count_of_one_is_said_in_the_singular() {
+        let mut ledger = Ledger::default();
+        ledger.lost(1_000_000_000, Loss::AgentRing, 1);
+        ledger.lost(2_000_000_000, Loss::ChildNotFollowed, 1);
+        let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0 }];
+        let report = exit_report(&ends);
+        assert!(report.contains("\n  lost: 1 record: "), "{report}");
+        assert!(report.contains("\n  lost: 1 child: "), "{report}");
+        assert!(report.contains("\n  at the end, heap: degraded, 1 record lost since +1.0s\n"), "{report}");
     }
 }

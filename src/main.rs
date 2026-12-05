@@ -33,6 +33,17 @@ mod remote;
 #[cfg(feature = "collect")]
 mod signals;
 
+/// Prints a line on standard error, as `eprintln!` does, but a write that
+/// fails is no panic. `record` prints to a terminal that can hang up
+/// without a word to it, when the shell that leads its session ignores
+/// SIGHUP, and it goes on recording then; `main` prints its error.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 #[derive(Parser)]
 #[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
 struct Cli {
@@ -586,6 +597,7 @@ impl PollArgs {
             publish_maps: None,
             always_sync: false,
             fallback: None,
+            pin: None,
         })
     }
 }
@@ -774,7 +786,7 @@ fn record(
     match &flight {
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
-            eprintln!(
+            say!(
                 "flight recorder: pid {pid} ({what}), keeping the last {:.0?}; saving it to {} (then -2, -3...) on: {}; \
                  events: {}",
                 f.keep,
@@ -783,17 +795,17 @@ fn record(
                 target.events
             );
             if f.triggers.contains(&mv_format::flight::Trigger::Signal) {
-                eprintln!("  save now with: kill -USR1 {}", std::process::id());
+                say!("  save now with: kill -USR1 {}", std::process::id());
             }
         }
-        None => eprintln!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
+        None => say!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
     }
     let level = match (snapshots, &header.filter) {
         (Some(every), _) => format!(", a snapshot every {every:.0?}"),
         (None, Some(kept)) => format!(", keeping heap {kept}"),
         (None, None) => String::new(),
     };
-    eprintln!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
+    say!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
     let started = std::time::Instant::now();
     let mut last_report = started;
     let mut exit = None;
@@ -804,28 +816,12 @@ fn record(
     let log = poll.message_log()?;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Message::Events(events)) => {
-                exit = exit.or(events.iter().find_map(|e| match e.body {
-                    mv_core::Body::Exit(info) => Some(info),
-                    _ => None,
-                }));
-                for e in &events {
-                    if let Some(text) = record_says(&mut said, e) {
-                        eprintln!("{}", mv_core::text::printable_lines(&text));
-                        if let Some(log) = &log {
-                            log.write(e, pid, &target.name, &text);
-                        }
-                    }
-                }
-            }
-            Ok(Message::Warning(w)) => eprintln!("warning: {}", mv_core::text::printable_lines(&w)),
-            // Only a recorder without a model asks it, which this one has.
-            Ok(Message::KeyframeWanted(_)) => {}
+            Ok(msg) => exit = exit.or(record_message(&mut said, msg, log.as_ref(), pid, &target.name)),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         for note in stats.take_notes() {
-            eprintln!("{}", mv_core::text::printable_lines(&note));
+            say!("{}", mv_core::text::printable_lines(&note));
         }
         if exit.is_some()
             || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
@@ -835,7 +831,7 @@ fn record(
         }
         if last_report.elapsed() >= Duration::from_secs(10) {
             last_report = std::time::Instant::now();
-            eprintln!(
+            say!(
                 "  {:.0} s: {} events, {}",
                 started.elapsed().as_secs_f64(),
                 load(&stats.events),
@@ -843,61 +839,95 @@ fn record(
             );
         }
     }
-    // Nobody reads what the recorder forwards any more: it records on
-    // without forwarding, instead of waiting for room while the collectors
-    // stop.
-    drop(rx);
-    c.stop();
+    if let Some(why) = signals::stopped_by(false) {
+        stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+        // Printed and logged here: the ledger holds it before it comes back
+        // from the recorder below.
+        said.warning(monotonic_ns(), mv_core::Collector::Interface, why.into());
+        say!("{why}");
+    }
+    // What collection says as it stops is printed and logged too: the
+    // readers of the agent's rings and of eBPF count what they lost in
+    // their last round then, after the program's end. The collectors stop
+    // in a thread of their own while this one reads what the recorder
+    // passes on, until the recorder ends, so that the recorder never waits
+    // for room.
+    let mut c = Some(c);
+    std::thread::scope(|s| {
+        let stop = || {
+            if let Some(c) = c.take() {
+                c.stop();
+            }
+        };
+        if std::thread::Builder::new().name("mv-stop".into()).spawn_scoped(s, stop).is_ok() {
+            for msg in &rx {
+                record_message(&mut said, msg, log.as_ref(), pid, &target.name);
+                for note in stats.take_notes() {
+                    say!("{}", mv_core::text::printable_lines(&note));
+                }
+            }
+        }
+    });
+    if let Some(c) = c {
+        // No thread could stop them: nobody reads what the recorder passes
+        // on, which it then records without passing on, instead of waiting
+        // for room while the collectors stop.
+        drop(rx);
+        c.stop();
+    }
     let kept = match &rolling {
         // The flight recorder's saves are made; its rolling file goes.
         Some(rolling) => {
             let finished = recorder.finish();
             let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
-                eprintln!("{}", mv_core::text::printable_lines(&note));
+                say!("{}", mv_core::text::printable_lines(&note));
             }
             if let Err(e) = finished {
-                eprintln!("the flight recorder stopped: {e:#}");
+                say!("the flight recorder stopped: {e:#}");
             }
             None
         }
         None => finish_recording(Some(recorder), Some((path.to_path_buf(), true))),
     };
     if !said.losses().is_empty() {
-        eprintln!("lost: {}", said.summary());
+        say!("lost: {}", said.summary());
     }
     match exit {
-        Some(info) => eprintln!("the program {}", describe_exit(info)),
-        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => eprintln!("stopped"),
-        None => eprintln!("recorded for {:.0?}", started.elapsed()),
+        Some(info) => say!("the program {}", describe_exit(info)),
+        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => say!("stopped"),
+        None => say!("recorded for {:.0?}", started.elapsed()),
     }
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
-        (Some(k), Some(every)) if k.complete => eprintln!(
+        (Some(k), Some(every)) if k.complete => say!(
             "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: mviewer replay {}",
             load(&stats.events),
             mv_core::units::format_size(load(&stats.bytes)),
             k.path.display(),
             k.path.display()
         ),
-        (Some(k), _) => eprintln!("{}", k.report),
+        (Some(k), _) => say!("{}", k.report),
         (None, _) => {}
     }
     if let Some(f) = filtering.and_then(|t| t.join().ok()) {
         let d = f.dropped;
-        eprintln!(
+        say!(
             "filtered: kept {} allocations; left out {} allocations, {} frees of blocks not kept or allocated before \
              recording, and {} heap walks",
-            f.kept_allocs, d.allocs, d.frees, d.walks
+            f.kept_allocs,
+            d.allocs,
+            d.frees,
+            d.walks
         );
         if f.unannounced > 0 {
-            eprintln!(
+            say!(
                 "warning: {} allocations were left out because their call stack was not announced within a second",
                 f.unannounced
             );
         }
         if f.unmapped > 0 {
-            eprintln!(
+            say!(
                 "warning: {} allocations were judged before /proc showed the program's mappings, which took more \
                  than a second: those through functions not known by then were left out",
                 f.unmapped
@@ -905,15 +935,20 @@ fn record(
         }
         let missing = f.sites_not_found();
         if !missing.is_empty() {
-            eprintln!(
+            say!(
                 "warning: no function named {} was found in the files the program mapped: nothing was kept through it",
                 missing.join(" or ")
             );
         }
     }
-    // Scripts and CI jobs see a recording that could not be finished.
+    // Scripts and CI jobs see a recording that could not be finished, and
+    // one that a fault stopped whole, as the sequencer's does: every layer
+    // stopped, nothing after it was recorded.
     if !complete {
         bail!("the recording is incomplete");
+    }
+    if mv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
+        bail!("collection failed: a fault stopped every layer");
     }
     Ok(())
 }
@@ -1005,6 +1040,11 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => return Some(agent),
+        // Killed meanwhile, as its threads stood stopped: why the loading
+        // failed then says nothing of the program.
+        Err(_) if mv_proc::target::is_ending(pid) => {
+            warn("the program ended while the agent was being loaded into it".into())
+        }
         Err(e) => not_loaded(&format!("{e:#}")),
     }
     let _ = cfg;
@@ -1057,6 +1097,7 @@ fn start_tracer(
     injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
+    pin: Option<&Arc<mv_proc::target::Pin>>,
 ) -> Result<(Option<mv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
@@ -1105,6 +1146,7 @@ fn start_tracer(
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
+        pin: pin.cloned(),
         ..Default::default()
     };
     // Children are followed from their fork: by the tracer, and for a
@@ -1139,11 +1181,11 @@ fn start_tracer(
     }
 }
 
-/// What `record` prints of `e` as it comes: a message the ledger `said` did not
-/// hold yet, which it now holds. A kind of loss is said once, as it starts;
-/// `record` prints the totals at the end.
+/// What `record` prints of `e` as it comes: the messages the ledger `said` did
+/// not hold yet, which it now holds, with what a heap walk left out. A kind of
+/// loss is said once, as it starts; `record` prints the totals at the end.
 #[cfg(feature = "collect")]
-fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String> {
+fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
     use mv_core::Body;
     use mv_core::ledger::NoteKind;
     let before = said.notes().len();
@@ -1152,15 +1194,73 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Option<String>
         Body::Warning { from, text } => said.warning(e.ts_ns, *from, text.clone()),
         Body::Fault { from, stops, text } => said.fault(e.ts_ns, *from, *stops, text.clone()),
         Body::Collection { method } => said.collection(e.ts_ns, method.clone()),
-        _ => return None,
+        Body::HeapWalk(walk) => {
+            walk.left_out().for_each(|t| said.warning(e.ts_ns, mv_core::Collector::Walker, t.into()));
+        }
+        _ => return Vec::new(),
     }
-    let n = said.notes().get(before)?;
-    Some(match n.kind {
-        NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
-        NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
-        NoteKind::Loss(_) => format!("lost: {}", n.text),
-        NoteKind::Collection => n.text.to_string(),
-    })
+    let said = said.notes().get(before..).unwrap_or_default();
+    said.iter()
+        .map(|n| match n.kind {
+            NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
+            NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
+            NoteKind::Loss(_) => format!("lost: {}", n.text),
+            NoteKind::Collection => n.text.to_string(),
+        })
+        .collect()
+}
+
+/// Prints, and logs, what collection says in `msg` that the ledger `said`
+/// did not hold yet (see [`record_says`]); returns the program's end, if
+/// `msg` holds it.
+#[cfg(feature = "collect")]
+fn record_message(
+    said: &mut mv_core::Ledger,
+    msg: Message,
+    log: Option<&mv_tui::messages::MessageLog>,
+    pid: u32,
+    name: &str,
+) -> Option<mv_core::ExitInfo> {
+    match msg {
+        Message::Events(events) => {
+            for e in &events {
+                for text in record_says(said, e) {
+                    say!("{}", mv_core::text::printable_lines(&text));
+                    if let Some(log) = log {
+                        log.write(e, pid, name, &text);
+                    }
+                }
+            }
+            events.iter().find_map(|e| match e.body {
+                mv_core::Body::Exit(info) => Some(info),
+                _ => None,
+            })
+        }
+        Message::Warning(w) => {
+            say!("warning: {}", mv_core::text::printable_lines(&w));
+            None
+        }
+        // Only a recorder without a model asks it, which this one has.
+        Message::KeyframeWanted(_) => None,
+    }
+}
+
+/// Keeps `why` mviewer stopped (see [`signals::stopped_by`]) as a warning
+/// of the interface: in the session's stream, which the recording keeps,
+/// and in the log of `--log`.
+#[cfg(feature = "collect")]
+fn stopped_by(
+    why: &str,
+    stream: &mpsc::SyncSender<Message>,
+    log: Option<&mv_tui::messages::MessageLog>,
+    pid: u32,
+    name: &str,
+) {
+    let note = mv_core::Event::warning(monotonic_ns(), mv_core::Collector::Interface, why);
+    if let Some(log) = log {
+        log.write(&note, pid, name, &format!("warning: {}: {why}", mv_core::Collector::Interface.describe()));
+    }
+    let _ = stream.send(Message::Events(vec![note]));
 }
 
 /// CLOCK_MONOTONIC, the clock of every event (mv-proc's, without needing
@@ -1599,6 +1699,16 @@ impl Collectors {
         // Pages of 4 KiB, which mviewer counts in.
         mv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
+        // The program is pinned before anything collects from it: should it
+        // end, another process may get its pid, which nothing is then to
+        // take for it. The poller has a launched program's exit status instead.
+        let (pin, unpinned) = match mv_proc::target::Pin::new(pid) {
+            Ok(pin) => (Some(Arc::new(pin)), None),
+            Err(e) => (None, Some(e)),
+        };
+        if launch.is_none() {
+            cfg.pin = pin.clone();
+        }
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
@@ -1619,13 +1729,26 @@ impl Collectors {
                 (tx, collected, sequencer)
             }
         };
+        // Without a pidfd (Linux before 5.3), nothing knows the program from
+        // a process given its pid once it has ended.
+        if let Some(e) = unpinned {
+            let text = format!(
+                "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
+                 until collection stops"
+            );
+            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+        }
         // eBPF first, so that nothing the target does from the first /proc
-        // snapshot on is missed. A child followed from its fork is traced
-        // by its parent's tracer and agent already.
-        // Attached as root, the agent loaded into the running program takes
-        // the allocations, eBPF the rest.
-        let injected = match (&launch, fed) {
-            (None, None) => inject_agent(pid, poll, &tx),
+        // snapshot on is missed. A child followed from its fork is traced by
+        // its parent's tracer and agent already. Attached as root, the agent
+        // loaded into the running program takes the allocations, eBPF the rest.
+        // Not into a child followed without a stream from its fork: it is named
+        // by a pid, which names another process once the child has ended and
+        // been reaped, and loading the agent changes the process it reaches (it
+        // stops it with ptrace and maps a library into it), where tracing and
+        // polling only read.
+        let injected = match (&launch, fed, target.parent) {
+            (None, None, None) => inject_agent(pid, poll, &tx),
             _ => None,
         };
         let agent_injected = injected.is_some();
@@ -1640,16 +1763,17 @@ impl Collectors {
                 f.set_streaming();
             }
             let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-            agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+            agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family)?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, pin.as_ref())?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks
         {
             f.set_streaming();
+            f.set_ebpf_failed(t.failed());
         }
         let mut sources: Vec<String> = Vec::new();
         // The rate polling takes over at, should the eBPF reader fail.
@@ -1690,7 +1814,7 @@ impl Collectors {
                         f.set_streaming();
                     }
                     let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-                    agent_reader = Some(agent.start(pid, tx.clone(), monotonic_ns, streams)?);
+                    agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
@@ -1714,12 +1838,21 @@ impl Collectors {
         }
         let hz = 1000 / cfg.interval.as_millis().max(1);
         // When the eBPF reader fails, polling takes over what it traced,
-        // and the agent goes on.
-        cfg.fallback = tracer.as_ref().map(|t| {
-            let agent: String = sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect();
+        // and the agent goes on: in the target, and in each child it fed from
+        // the fork.
+        let ebpf_failed = match fed {
+            Some((ebpf, _)) => family.filter(|_| ebpf).and_then(|f| f.ebpf_failed()),
+            None => tracer.as_ref().map(|t| t.failed()),
+        };
+        cfg.fallback = ebpf_failed.map(|failed| {
+            let agent: String = match fed {
+                Some((_, true)) => "agent from the fork + ".into(),
+                Some(_) => String::new(),
+                None => sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect(),
+            };
             let hz = 1000 / polling.as_millis().max(1);
             mv_proc::poller::Fallback {
-                failed: t.failed(),
+                failed,
                 interval: polling,
                 method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
             }
@@ -1747,7 +1880,14 @@ impl Collectors {
             target.residency = "off (--no-pages)".into();
             None
         } else {
-            match ResidencyWatcher::spawn(pid, ResidencyConfig::default(), maps.clone(), focus.clone(), tx.clone()) {
+            match ResidencyWatcher::spawn(
+                pid,
+                pin.clone(),
+                ResidencyConfig::default(),
+                maps.clone(),
+                focus.clone(),
+                tx.clone(),
+            ) {
                 Ok(w) => {
                     target.residency = w.method().label().into();
                     cfg.publish_maps = Some(maps.clone());
@@ -1763,9 +1903,10 @@ impl Collectors {
         // view, so they need them too.
         let access = residency
             .is_some()
-            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, maps.clone(), focus.clone(), tx.clone()));
-        let sharing =
-            residency.is_some().then(|| mv_proc::sharing::SharingWatcher::spawn(pid, maps, focus.clone(), tx.clone()));
+            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, pin.clone(), maps.clone(), focus.clone(), tx.clone()));
+        let sharing = residency
+            .is_some()
+            .then(|| mv_proc::sharing::SharingWatcher::spawn(pid, pin.clone(), maps, focus.clone(), tx.clone()));
         // The heap walker and pointer scans stop the program's threads with
         // ptrace, which needs root or a program mviewer started (or one of
         // its descendants). When attaching while allocations are traced,
@@ -1779,9 +1920,9 @@ impl Collectors {
             let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
             mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
         });
-        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid)));
+        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
         // Copies of memory contents stop the threads too.
-        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, tx.clone(), monotonic_ns));
+        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
         // The poller owns a launched child: it collects the exit status and
         // terminates the program when dropped.
         let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());
@@ -1897,6 +2038,13 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
             Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
             Err(e) => (Err(e), None),
         };
+    // Why the session ended, when it was not its user's choice, goes where
+    // it can still be read: the recording and the log.
+    let hung_up = mv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(why) = signals::stopped_by(hung_up) {
+        stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+    }
+    signals::quiet_if_hung_up();
     // No new child from here on, and no reader waits for one nobody reads.
     if let Some(f) = &family {
         f.close_all();
@@ -1912,13 +2060,18 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     }
     let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or_default();
     drop(stopping);
-    eprint!("{}", mv_tui::messages::exit_report(&ends));
+    // The terminal may hang up after it was looked at, as the collectors
+    // stop: a write that fails is no panic.
+    {
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{}", mv_tui::messages::exit_report(&ends));
+    }
     for k in &kept {
-        eprintln!("{}", k.report);
+        say!("{}", k.report);
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        eprintln!("replay them together with: mviewer replay {}", files.join(" "));
+        say!("replay them together with: mviewer replay {}", files.join(" "));
     }
     result
 }
@@ -2485,12 +2638,12 @@ fn main() -> std::process::ExitCode {
     mv_core::fault::install_hook();
     let result = run_command();
     for kept in mv_core::fault::kept() {
-        eprintln!("mviewer: {}", mv_core::text::printable_lines(&kept));
+        say!("mviewer: {}", mv_core::text::printable_lines(&kept));
     }
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
+            say!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
             std::process::ExitCode::FAILURE
         }
     }

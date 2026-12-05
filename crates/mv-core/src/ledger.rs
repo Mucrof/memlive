@@ -239,9 +239,11 @@ pub enum Loss {
     /// Records of a process the agent's reader did not know.
     AgentUnknown,
     /// Frees dropped because they repeat the same thread's previous free,
-    /// with no allocation of that thread between: a double free in a row,
-    /// which allocators stop the program for, looks so, and so does the
-    /// free of a block whose allocation the agent dropped.
+    /// with no allocation between, of that thread or of any thread that was
+    /// given the block (eBPF only: the agent reports each call once): a
+    /// double free in a row, which allocators stop the program for, looks
+    /// so, and so does the free of a block whose allocation did not fit in
+    /// the eBPF ring.
     RepeatedFree,
     /// Frees dropped as the kernel's second report of a thread's first
     /// free, which it gives under uprobes when return probes are in use.
@@ -264,6 +266,14 @@ pub enum Loss {
     /// with `mseal`, which the agent loaded into it could not take: calls
     /// through them are not traced. Counted as they appear.
     AgentSealed,
+    /// Records of threads' details did not fit in the eBPF ring buffer: a
+    /// new name, a stack pointer, the stack a clone gave a thread. The
+    /// next comparison with /proc or the next record corrects them, and
+    /// the threads heal at a comparison (see [`Ledger::synced`]), which
+    /// they do not after a thread's start, end or exec lost
+    /// (`EbpfRing(Layer::Threads)`). Appended, so that the kinds before
+    /// it keep their numbers in recordings of format 24.
+    EbpfThreadDetails,
 }
 
 impl Loss {
@@ -271,6 +281,7 @@ impl Loss {
     pub fn layer(self) -> Option<Layer> {
         match self {
             Loss::EbpfRing(l) | Loss::EbpfState(l) | Loss::EbpfInFlight(l) => Some(l),
+            Loss::EbpfThreadDetails => Some(Layer::Threads),
             Loss::EbpfLive
             | Loss::AgentRing
             | Loss::AgentDamaged
@@ -286,10 +297,16 @@ impl Loss {
         }
     }
 
-    /// What its count counts.
+    /// `n` of what its count counts: "1 record", "3 records".
+    pub fn count_of(self, n: u64) -> String {
+        counted(n, self.unit())
+    }
+
+    /// What its count counts, in the plural.
     pub fn unit(self) -> &'static str {
         match self {
             Loss::EbpfRing(_)
+            | Loss::EbpfThreadDetails
             | Loss::AgentRing
             | Loss::AgentDamaged
             | Loss::AgentBroken
@@ -313,7 +330,15 @@ impl Loss {
             other => other.name(),
         };
         match self {
+            Loss::EbpfRing(Layer::Threads) => {
+                "records of threads' starts, ends or execs did not fit in the eBPF ring buffer".into()
+            }
             Loss::EbpfRing(l) => format!("records of {} did not fit in the eBPF ring buffer", of(l)),
+            Loss::EbpfThreadDetails => {
+                "records of threads' names, stacks or stack pointers did not fit in the eBPF ring buffer: the next \
+                 comparison with /proc corrects them"
+                    .into()
+            }
             Loss::EbpfState(l) => {
                 format!("calls of {} lost between entry and return: the eBPF programs' state map was full", of(l))
             }
@@ -349,7 +374,7 @@ impl Loss {
             }
             Loss::RepeatedFree => {
                 "frees dropped because they repeat the thread's previous free (a double free in a row looks so, and \
-                 so does the free of a block whose allocation the agent dropped)"
+                 so does the free of a block whose allocation did not fit in the eBPF ring)"
                     .into()
             }
             Loss::FirstFreeTwice => {
@@ -378,6 +403,15 @@ impl Loss {
     /// that says more.
     pub fn noted(self) -> bool {
         !matches!(self, Loss::FirstFreeTwice | Loss::AgentStopped | Loss::AgentSealed)
+    }
+}
+
+/// `n` of `unit`, a unit of [`Loss::unit`]: in the singular for one.
+fn counted(n: u64, unit: &str) -> String {
+    match (n, unit) {
+        (1, "children") => "1 child".into(),
+        (1, unit) => format!("1 {}", unit.strip_suffix('s').unwrap_or(unit)),
+        (n, unit) => format!("{n} {unit}"),
     }
 }
 
@@ -494,9 +528,11 @@ impl Ledger {
             return;
         }
         match self.losses.iter_mut().find(|(l, _)| *l == loss) {
+            // Saturating: the agent's counts come from memory the program
+            // can write over, and must not wrap.
             Some((_, t)) => {
-                t.count += count;
-                t.reports += 1;
+                t.count = t.count.saturating_add(count);
+                t.reports = t.reports.saturating_add(1);
                 t.first_ns = t.first_ns.min(ts_ns);
                 t.last_ns = t.last_ns.max(ts_ns);
             }
@@ -513,7 +549,7 @@ impl Ledger {
                 st.degraded_since = Some(ts_ns);
                 st.lost = 0;
             }
-            st.lost += count;
+            st.lost = st.lost.saturating_add(count);
             st.last_loss_ns = st.last_loss_ns.max(ts_ns);
         }
     }
@@ -534,6 +570,40 @@ impl Ledger {
         }
     }
 
+    /// The ledger of a child followed from its fork, which starts from a
+    /// copy of its parent's model. The layers that copy holds, the mappings and
+    /// the heap, stay as wrong as they were, with the kinds of loss that made
+    /// them so. Of the parent's collectors, only the eBPF and agent readers are
+    /// the child's too: their failures stay, with the layers they stopped.
+    /// Nothing else of the parent's collectors does: no other message or
+    /// failure, and no collection method, so that the child's first one is no
+    /// change.
+    pub fn inherit(&self) -> Ledger {
+        let shared = |c: Collector| matches!(c, Collector::Ebpf | Collector::Agent);
+        let copied = |layer: Layer| matches!(layer, Layer::Mappings | Layer::Heap);
+        let wrong = |layer: Layer| self.layer(layer).is_some_and(|st| st.degraded_since.is_some());
+        let layers = self.layers.iter().filter_map(|&(layer, st)| {
+            let stopped = st.stopped.filter(|&(_, by)| shared(by));
+            let st = if copied(layer) && wrong(layer) {
+                LayerState { stopped, healed: None, ..st }
+            } else {
+                LayerState { stopped, ..LayerState::default() }
+            };
+            st.is_marked().then_some((layer, st))
+        });
+        Ledger {
+            losses: self
+                .losses
+                .iter()
+                .filter(|(loss, _)| loss.layer().is_some_and(|l| copied(l) && wrong(l)))
+                .copied()
+                .collect(),
+            layers: layers.collect(),
+            notes: self.notes.iter().filter(|n| matches!(n.kind, NoteKind::Fault(c) if shared(c))).cloned().collect(),
+            ..Ledger::default()
+        }
+    }
+
     /// Changes are collected by `method` from `ts_ns` on. Only a change is
     /// a message: the first method is the session's.
     pub fn collection(&mut self, ts_ns: u64, method: Arc<str>) {
@@ -546,13 +616,25 @@ impl Ledger {
         self.method = Some((ts_ns, method));
     }
 
-    /// A comparison with /proc begun at `started_ns` made the model agree
-    /// with it, at `ts_ns`: the mappings and the threads heal if their last
-    /// loss came before the comparison began. The poller lists threads in
-    /// the same pass as the mappings.
+    /// A comparison with /proc begun at `started_ns` made the model agree with
+    /// it, at `ts_ns`: the mappings heal if their last loss came before the
+    /// comparison began, and so do the threads, unless a record of a thread's
+    /// start or end, or of an exec, did not fit the eBPF ring since they
+    /// degraded. The poller lists threads in the same pass as the mappings, but
+    /// tells only what changed since its own last list: a thread that started
+    /// and ended between two, whose end was such a record, stays in the model,
+    /// and no comparison finds it. A record of a thread's details lost
+    /// ([`Loss::EbpfThreadDetails`]) does not keep them degraded: the
+    /// comparison corrects a name, and the next record a stack pointer.
     pub fn synced(&mut self, ts_ns: u64, started_ns: u64) {
         self.heal(Layer::Mappings, started_ns, ts_ns, Heal::Synced);
-        self.heal(Layer::Threads, started_ns, ts_ns, Heal::Synced);
+        let since = self.layer(Layer::Threads).and_then(|st| st.degraded_since);
+        let unseen_end = since.is_some_and(|since| {
+            self.losses.iter().any(|(loss, t)| *loss == Loss::EbpfRing(Layer::Threads) && t.last_ns >= since)
+        });
+        if !unseen_end {
+            self.heal(Layer::Threads, started_ns, ts_ns, Heal::Synced);
+        }
     }
 
     /// A complete heap walk of the moment `ts_ns` corrected every block: the
@@ -610,7 +692,7 @@ impl Ledger {
 
     /// Losses that made a layer of the model wrong, in their units.
     pub fn layer_losses(&self) -> u64 {
-        self.losses.iter().filter(|(l, _)| l.layer().is_some()).map(|(_, t)| t.count).sum()
+        self.losses.iter().filter(|(l, _)| l.layer().is_some()).fold(0, |n, (_, t)| n.saturating_add(t.count))
     }
 
     /// Each layer that lost something or was stopped.
@@ -625,6 +707,35 @@ impl Ledger {
     /// The layers that may be wrong now: degraded, or stopped.
     pub fn marked(&self) -> impl Iterator<Item = (Layer, &LayerState)> {
         self.layers().filter(|(_, st)| st.is_marked())
+    }
+
+    /// What `layer` lost since it was degraded, in the units of the kinds
+    /// of loss that degraded it: "1204 records", or "7 records and 3
+    /// blocks", which are not added up. Only the units ("records and blocks")
+    /// when a kind of several lost some before the layer last healed, since the
+    /// ledger counts each kind from its first.
+    pub fn lost_since(&self, layer: Layer) -> String {
+        let Some(st) = self.layer(layer) else { return String::new() };
+        let since = st.degraded_since.unwrap_or(0);
+        let kinds: Vec<&(Loss, Tally)> =
+            self.losses.iter().filter(|(loss, t)| loss.layer() == Some(layer) && t.last_ns >= since).collect();
+        let mut units: Vec<(&str, u64)> = Vec::new();
+        for (loss, t) in &kinds {
+            match units.iter_mut().find(|(unit, _)| *unit == loss.unit()) {
+                Some((_, n)) => *n = n.saturating_add(t.count),
+                None => units.push((loss.unit(), t.count)),
+            }
+        }
+        let parts: Vec<String> = match &units[..] {
+            [] => return st.lost.to_string(),
+            [(unit, _)] => return counted(st.lost, unit),
+            _ if kinds.iter().all(|(_, t)| t.first_ns >= since) => {
+                units.iter().map(|(unit, n)| counted(*n, unit)).collect()
+            }
+            _ => units.iter().map(|(unit, _)| unit.to_string()).collect(),
+        };
+        let (last, rest) = parts.split_last().expect("two units or more");
+        format!("{} and {last}", rest.join(", "))
     }
 
     /// Distinct messages, oldest first.
@@ -670,7 +781,7 @@ impl Ledger {
     pub fn summary(&self) -> String {
         self.losses
             .iter()
-            .map(|(l, t)| format!("{} {}: {}", t.count, l.unit(), l.describe()))
+            .map(|(l, t)| format!("{}: {}", l.count_of(t.count), l.describe()))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -726,6 +837,65 @@ mod tests {
         let st = *l.layer(Layer::Heap).unwrap();
         assert_eq!((st.degraded_since, st.lost), (Some(300), 2));
         assert_eq!(l.count(Loss::AgentRing), 9);
+    }
+
+    /// A thread's end lost in the eBPF ring is not found by a comparison
+    /// with /proc: the poller tells only what changed since its own last
+    /// list, and a thread that came and went between two stays in the
+    /// model. The threads stay degraded; the mappings heal (a review
+    /// found the threads healed).
+    #[test]
+    fn threads_whose_records_did_not_fit_do_not_heal_at_a_sync() {
+        let mut l = Ledger::default();
+        l.lost(100, Loss::EbpfRing(Layer::Threads), 1);
+        l.lost(100, Loss::EbpfRing(Layer::Mappings), 1);
+        l.synced(250, 101);
+        assert!(l.layer(Layer::Threads).unwrap().is_marked());
+        assert!(!l.layer(Layer::Mappings).unwrap().is_marked());
+        // Their details lost as well, or alone, change nothing to that.
+        l.lost(260, Loss::EbpfThreadDetails, 1);
+        l.synced(300, 270);
+        assert!(l.layer(Layer::Threads).unwrap().is_marked());
+        let mut l = Ledger::default();
+        l.lost(100, Loss::EbpfThreadDetails, 4);
+        l.synced(250, 101);
+        assert!(!l.layer(Layer::Threads).unwrap().is_marked());
+    }
+
+    /// What a layer lost is said in the units of the kinds that degraded it,
+    /// never added up across units.
+    #[test]
+    fn what_a_layer_lost_is_said_in_each_unit() {
+        let mut l = Ledger::default();
+        l.lost(10, Loss::AgentRing, 7);
+        l.lost(20, Loss::AgentDamaged, 2);
+        assert_eq!(l.lost_since(Layer::Heap), "9 records");
+        l.lost(30, Loss::EbpfLive, 3);
+        l.lost(31, Loss::AgentSealed, 1);
+        assert_eq!(l.lost_since(Layer::Heap), "9 records, 3 blocks and 1 slot");
+        // Healed, then degraded again by one kind: its count since.
+        l.walked(40);
+        l.lost(50, Loss::AgentRing, 4);
+        assert_eq!(l.lost_since(Layer::Heap), "4 records");
+        // And by a second unit: what each kind lost before it healed is in
+        // its count, so only the units are said.
+        l.lost(60, Loss::EbpfLive, 5);
+        assert_eq!(l.lost_since(Layer::Heap), "records and blocks");
+        assert_eq!(l.lost_since(Layer::Threads), "");
+    }
+
+    /// The agent's counts come from memory the program can write over: what it
+    /// reports stops at the largest count rather than wrapping round to a small
+    /// one.
+    #[test]
+    fn counts_saturate() {
+        let mut l = Ledger::default();
+        l.lost(1, Loss::AgentRing, u64::MAX);
+        l.lost(2, Loss::AgentRing, 5);
+        assert_eq!(l.count(Loss::AgentRing), u64::MAX);
+        assert_eq!(l.layer(Layer::Heap).map(|st| st.lost), Some(u64::MAX));
+        l.lost(3, Loss::EbpfLive, 5);
+        assert_eq!(l.layer_losses(), u64::MAX);
     }
 
     #[test]
