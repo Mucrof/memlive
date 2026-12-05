@@ -279,3 +279,105 @@ time.sleep(30)
     assert!(vmas.iter().any(|v| v.name.as_deref().is_some_and(|n| n.ends_with("/caf\u{fffd}"))));
     assert_eq!(&*threads.unwrap()[&pid], "n\u{fffd}");
 }
+
+/// The arguments of clone3, up to `set_tid_size` (Linux 5.5 on).
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+}
+
+/// A process of the test's own under pid `pid` (clone3's `set_tid`, which
+/// needs root), as a process started later may be given the pid of one
+/// that ended. It waits for signals; killed and reaped when dropped, and
+/// killed when the thread that made it ends.
+struct Successor(u32);
+
+impl Successor {
+    fn start(pid: u32) -> Successor {
+        let tid = [pid as libc::pid_t];
+        let args = CloneArgs {
+            exit_signal: libc::SIGCHLD as u64,
+            set_tid: tid.as_ptr() as u64,
+            set_tid_size: 1,
+            ..CloneArgs::default()
+        };
+        // SAFETY: clone3 without CLONE_VM, so the child runs on a copy of
+        // this process's memory; it makes nothing but system calls.
+        let ret = unsafe { libc::syscall(libc::SYS_clone3, &args as *const CloneArgs, size_of::<CloneArgs>()) };
+        if ret == 0 {
+            // SAFETY: plain system calls, in the child alone.
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(ret > 0, "clone3: {}", std::io::Error::last_os_error());
+        assert_eq!(ret as u32, pid);
+        Successor(pid)
+    }
+
+    /// Who traces it: 0 for nobody.
+    fn tracer(&self) -> String {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", self.0)).unwrap();
+        status.lines().find_map(|l| l.strip_prefix("TracerPid:")).unwrap().trim().to_string()
+    }
+}
+
+impl Drop for Successor {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls on the test's own child.
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            libc::waitpid(self.0 as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// A pin that guards its pid (`Pin::guard`) keeps mviewer from stopping
+/// the process given the pid once the pinned one has ended: the stop of
+/// every thread, as heap walks, pointer scans and copies of memory make
+/// it, and the injection's stop of one fail, and leave it untraced. As
+/// root only, which may give a process the pid it chooses.
+#[test]
+fn nothing_stops_the_process_given_a_guarded_pid() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let mut first = std::process::Command::new("sleep").arg("600").spawn().expect("starting sleep");
+    let pid = first.id();
+    let pin = std::sync::Arc::new(target::Pin::new(pid).unwrap());
+    pin.guard();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let next = Successor::start(pid);
+    let ended = |e: &anyhow::Error| e.to_string().contains("has ended");
+    let all = mv_proc::stop::Stopped::all(pid, Duration::from_secs(2));
+    assert!(all.as_ref().err().is_some_and(ended), "every thread: {:?}", all.map(|s| s.threads().len()));
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let one = mv_proc::inject::Thread::stop(pid, pid);
+        assert!(one.as_ref().err().is_some_and(ended), "one thread: {:?}", one.map(|t| t.tid()));
+    }
+    assert_eq!(next.tracer(), "0");
+    // The pin refused, not the process: once the pin is gone, the stop is
+    // made.
+    drop(pin);
+    let all = mv_proc::stop::Stopped::all(pid, Duration::from_secs(2));
+    assert!(all.is_ok(), "{:?}", all.err());
+    assert_ne!(next.tracer(), "0");
+    drop(all);
+}

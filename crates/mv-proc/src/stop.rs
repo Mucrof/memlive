@@ -70,6 +70,11 @@ impl Stopped {
     /// so. Fails if the process cannot be traced; a thread that exits in
     /// the meantime is left out.
     pub fn all(pid: u32, timeout: Duration) -> Result<Stopped> {
+        // Not a process given the pid of one that ended (see
+        // `target::Pin::guard`).
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
+        }
         let guard = wait_lock();
         let mut stopped = Stopped { threads: Vec::new(), attached: Vec::new(), since: Instant::now(), _guard: guard };
         let deadline = Instant::now() + timeout;
@@ -110,6 +115,12 @@ impl Stopped {
                     stopped.threads.push(t);
                 }
             }
+        }
+        // Asked again with the threads held: had the process ended before
+        // they were stopped, they may be another process's, let go at once
+        // as `stopped` is dropped.
+        if let Some(why) = crate::target::unstoppable(pid) {
+            bail!("{why}");
         }
         stopped.since = Instant::now();
         Ok(stopped)

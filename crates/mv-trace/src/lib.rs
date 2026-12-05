@@ -342,16 +342,35 @@ impl EndWatch {
         let thread = thread::Builder::new()
             .name("mv-ebpf-end".into())
             .spawn(move || {
+                let pidfd = pin.fd().map(|fd| fd.as_raw_fd());
                 let mut fds = [
-                    libc::pollfd { fd: pin.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: pidfd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: stop_fd, events: libc::POLLIN, revents: 0 },
                 ];
-                // SAFETY: two pollfds, which outlive the call; the stop's
-                // descriptor stays open until this thread is joined.
-                while unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {}
-                if fds[0].revents & libc::POLLIN != 0 {
+                // A pin by start time, on a kernel before 5.3, has no
+                // descriptor to wait on: it is asked every 100 ms instead.
+                let wait = if pidfd.is_some() { -1 } else { 100 };
+                let ended = loop {
+                    // SAFETY: two pollfds, which outlive the call; the
+                    // stop's descriptor stays open until this thread is
+                    // joined. A negative descriptor is left out.
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 2, wait) } < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break false;
+                    }
+                    if fds[0].revents & libc::POLLIN != 0 {
+                        break true;
+                    }
+                    if fds[1].revents & libc::POLLIN != 0 {
+                        break false;
+                    }
+                    if pidfd.is_none() && pin.ended() {
+                        break true;
+                    }
+                };
+                if ended {
                     // The time first: records stamped after it are dropped,
                     // those the kernel side writes until the removal too.
                     // The reader may have seen the end first (see

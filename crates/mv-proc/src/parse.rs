@@ -110,6 +110,9 @@ pub struct Status {
     /// One-letter state: `R`, `S`, `D`, `T`, `Z` (zombie), `X` (dead), ...
     pub state: char,
     pub tgid: u32,
+    /// Its parent's pid: 0 for the first process, and for one whose parent
+    /// lies outside the pid namespace /proc belongs to.
+    pub ppid: u32,
     pub counters: Counters,
 }
 
@@ -123,6 +126,7 @@ pub fn parse_status(text: &str) -> Status {
             "Name" => st.name = value.to_string(),
             "State" => st.state = value.chars().next().unwrap_or('?'),
             "Tgid" => st.tgid = value.parse().unwrap_or(0),
+            "PPid" => st.ppid = value.parse().unwrap_or(0),
             "VmRSS" => st.counters.rss = kb(),
             "VmHWM" => st.counters.rss_peak = kb(),
             "RssAnon" => st.counters.rss_anon = kb(),
@@ -204,12 +208,14 @@ Swap:                  8 kB
 
     #[test]
     fn parses_status() {
-        let text = "Name:\tsed\nState:\tR (running)\nTgid:\t23929\nVmHWM:\t    2484 kB\nVmRSS:\t    2400 kB\n\
-                    RssAnon:\t     148 kB\nRssFile:\t    2336 kB\nRssShmem:\t       0 kB\nVmSwap:\t       4 kB\nThreads:\t3\n";
+        let text = "Name:\tsed\nState:\tR (running)\nTgid:\t23929\nPPid:\t23900\nVmHWM:\t    2484 kB\n\
+                    VmRSS:\t    2400 kB\nRssAnon:\t     148 kB\nRssFile:\t    2336 kB\n\
+                    RssShmem:\t       0 kB\nVmSwap:\t       4 kB\nThreads:\t3\n";
         let s = parse_status(text);
         assert_eq!(s.name, "sed");
         assert_eq!(s.state, 'R');
         assert_eq!(s.tgid, 23929);
+        assert_eq!(s.ppid, 23900);
         assert_eq!(s.counters.rss, 2400 * 1024);
         assert_eq!(s.counters.rss_peak, 2484 * 1024);
         assert_eq!(s.counters.swap, 4096);

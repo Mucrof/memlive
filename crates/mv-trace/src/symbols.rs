@@ -45,6 +45,10 @@ impl Symbols {
         source: EventSource,
     ) -> Symbols {
         let (tx, rx) = mpsc::channel();
+        // A process the caller did not pin (a child) is pinned here.
+        // Without a pin, the process was gone already: nothing is read by
+        // its pid.
+        let pin = pin.or_else(|| Pin::new(pid).ok().map(Arc::new));
         let thread = thread::Builder::new()
             .name("mv-symbols".into())
             .spawn(move || {
@@ -213,35 +217,20 @@ fn run(
     // pinned process's only if it had not ended when reading was over:
     // until then no other process can have its pid. Once it has (`over`),
     // nothing is read by the pid any more.
-    let ended = || pin.is_some_and(Pin::ended);
+    let ended = || pin.is_none_or(Pin::ended);
     let mut over = false;
     let mut maps: Vec<Mapping> = Vec::new();
     let mut files = Files::default();
-    let refresh = |maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool| {
-        *over = *over || ended();
-        if *over {
-            return;
-        }
-        if let Ok(fresh) = file_mappings(pid)
-            && !fresh.is_empty()
-        {
-            *over = ended();
-            if !*over {
-                *maps = fresh;
-                files.keep(maps);
-            }
-        }
-    };
     loop {
         let first = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                refresh(&mut maps, &mut files, &mut over);
+                refresh(pid, pin, &mut maps, &mut files, &mut over);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        refresh(&mut maps, &mut files, &mut over);
+        refresh(pid, pin, &mut maps, &mut files, &mut over);
         // Resolve everything that is waiting in one go: from the files the
         // process maps, each opened as the very file mapped, and through
         // blazesym's reading of the process by its pid, while it runs.
@@ -268,6 +257,28 @@ fn run(
             .collect();
         if out.send(Message::Events(events)).is_err() {
             return;
+        }
+    }
+}
+
+/// Reads the mappings of `pid` again into `maps`, keeping the files they
+/// name, while the pinned process runs: what is read by the pid is its own
+/// only if it had not ended once the reading was over, since until then no
+/// other process can have its pid. Once it has (`over`), or with no pin
+/// (it was gone already), nothing more is read by the pid.
+fn refresh(pid: u32, pin: Option<&Pin>, maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool) {
+    let ended = || pin.is_none_or(Pin::ended);
+    *over = *over || ended();
+    if *over {
+        return;
+    }
+    if let Ok(fresh) = file_mappings(pid)
+        && !fresh.is_empty()
+    {
+        *over = ended();
+        if !*over {
+            *maps = fresh;
+            files.keep(maps);
         }
     }
 }
@@ -302,6 +313,24 @@ mod tests {
             names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
             assert!(n[0].contains("named_from_the_paths_of_its_files"), "{pid:?}: {}", n[0]);
         }
+    }
+
+    /// Once the process has ended, its mappings are not read again by its
+    /// pid, which may name another process by then: here the pid is this
+    /// test's own, which runs, and the pin is of a process that ended.
+    #[test]
+    fn the_mappings_of_a_process_that_ended_are_not_read_again() {
+        let mut ended = std::process::Command::new("true").spawn().expect("starting true");
+        let pin = Pin::new(ended.id()).unwrap();
+        ended.wait().unwrap();
+        let alive = Pin::new(std::process::id()).unwrap();
+        let (mut maps, mut files) = (Vec::new(), Files::default());
+        refresh(std::process::id(), Some(&pin), &mut maps, &mut files, &mut false);
+        assert!(maps.is_empty(), "read by the pid of a process that ended");
+        refresh(std::process::id(), None, &mut maps, &mut files, &mut false);
+        assert!(maps.is_empty(), "read by the pid of a process gone at the start");
+        refresh(std::process::id(), Some(&alive), &mut maps, &mut files, &mut false);
+        assert!(!maps.is_empty(), "the mappings of a process that runs");
     }
 
     #[test]
