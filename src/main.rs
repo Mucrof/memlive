@@ -61,8 +61,8 @@ enum Command {
     /// Allocations are traced only as root, with eBPF uprobes (a few
     /// microseconds per call). `--alloc-via agent` loads the preload agent
     /// into the program instead (well under a microsecond per call); it is
-    /// not the default for now, since loading it can crash or hang some
-    /// programs (python3 among them).
+    /// not the default for now, since in rare cases loading it can still
+    /// disturb the program (one stopped with SIGSTOP is set running).
     Attach {
         /// Process id to watch; without one, pick it from a list, as `top`.
         pid: Option<u32>,
@@ -281,14 +281,15 @@ enum AllocVia {
     /// A program mviewer starts: the preload agent when the program is
     /// dynamically linked, else uprobes when running as root. A running
     /// program attached as root: uprobes, since loading the agent into it
-    /// can for now crash or hang some programs.
+    /// can for now still disturb some programs in rare cases.
     Auto,
     /// The preload agent: put into a program mviewer starts (LD_PRELOAD,
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
-    /// Loading it into a running program can for now crash one built
-    /// without position-independent code (python3) or hang one that loads
-    /// libraries.
+    /// Loading it into a running program can for now still disturb it in
+    /// rare cases: a program stopped with SIGSTOP is set running, and a
+    /// thread that cannot be stopped within two seconds stays traced until
+    /// mviewer ends.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
@@ -510,8 +511,8 @@ struct PollArgs {
     /// put into a program mviewer starts, or with eBPF uprobes. Attaching
     /// as root uses uprobes, and loads the agent into the running program
     /// only with `--alloc-via agent`: it costs the program less per call,
-    /// but loading it can for now crash or hang some programs (python3
-    /// among them).
+    /// but in rare cases loading it can for now still disturb the program
+    /// (one stopped with SIGSTOP is set running).
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     alloc_via: AllocVia,
     /// How to trace allocations (malloc and free).
@@ -992,13 +993,14 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Loads the preload agent into running process `pid` when attaching as
 /// root with `--alloc-via agent`. By default, attaching leaves the agent out
-/// and traces allocations with eBPF uprobes: until the fixes to the injection
-/// are merged, loading it can still crash a program built without
-/// position-independent code (python3), or hang one that loads libraries. Not
-/// loaded either when allocations are not traced, or the program cannot take
-/// it: a statically linked one, or one whose executable defines malloc, stays
-/// with uprobes. Asked for and not loaded, says why, and what traces the
-/// allocations.
+/// and traces allocations with eBPF uprobes: loading it can still, in rare
+/// cases, harm the program (a program stopped with SIGSTOP is set running, a
+/// thread that could not be stopped stays traced for the session). Python3 and
+/// programs built without position-independent code, which it crashed before,
+/// take it now. Not loaded either when allocations are not traced, or the
+/// program cannot take it: a statically linked one, or one whose executable
+/// defines malloc, stays with uprobes. Asked for and not loaded, says why, and
+/// what traces the allocations.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
     if poll.alloc_via != AllocVia::Agent || poll.alloc == Alloc::Off {
@@ -1082,7 +1084,8 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
 /// allocations untraced, where the agent could have traced them.
 #[cfg(feature = "collect")]
 const AGENT_HINT: &str = "--alloc-via agent would trace them through the preload agent loaded into the program, which \
-                          attaching does only when asked, since loading it can for now crash or hang some programs";
+                          attaching does only when asked, since in rare cases loading it can for now still disturb \
+                          the program";
 
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
 /// tracer, or why it is not used (for the header). For a launched program,
