@@ -18,7 +18,10 @@
  * They are declared as weak references: without memlive, the dynamic
  * loader leaves them null, and each macro costs a test of a null pointer.
  * Nothing needs to be linked. (Statically linked programs never see the
- * agent, and attaching to a program does not load it either.)
+ * agent. Attaching with --alloc-via agent loads it into a running program,
+ * but too late for these macros: the dynamic loader resolved the addresses
+ * they test, as null, when the program started. The probes below serve
+ * then.)
  *
  * For `sudo memlive attach`, each macro is also a USDT probe (in
  * SystemTap's format, provider "memlive"): a `nop` instruction, with a note

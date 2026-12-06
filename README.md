@@ -441,6 +441,16 @@ up to their last complete chunk. A recording opens only in a memlive that
 reads its format version, which changes when the format does: another one
 refuses it, and names the version and commit of memlive that wrote it.
 
+A recording holds what memlive saw: when and where it was made (the kernel,
+the architecture and page size, and the memlive that recorded it), the
+program's pid, name and full command line, the paths of its mappings (which
+can name your home directory), the names of its threads, of its children and
+of the programs it executes, its marks' labels and its pools' names, the
+names of the functions in its call stacks, and the text of memlive's
+warnings. It holds memory contents only where `X` kept them, and never the
+program's environment. A command line can carry a password or a token: look
+before you share a recording.
+
 `memlive export` writes for other tools. `pprof` exports the live heap per
 call stack, and with `--range` what was allocated in the window and what of
 it is still live at its end; `chrome` the counters, threads and marks over
