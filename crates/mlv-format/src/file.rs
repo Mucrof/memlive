@@ -79,8 +79,8 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 /// versions began with "MV", for mviewer, as the program was called then, and
 /// this build does not recognize their files at all. Older files cannot be
 /// read: neither their keyframes nor their events decode with the newer model.
-/// From version 23 on, a build that cannot read a file still reads its prefix,
-/// and its refusal names the build that wrote the file.
+/// A build that cannot read a file still reads its prefix, and its refusal
+/// names the build that wrote the file.
 pub const VERSION: u32 = 27;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
@@ -1106,10 +1106,7 @@ fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
 fn read_header(file: &mut File) -> Result<(Header, u64)> {
     // What every build reads, whatever the version: a version this build
     // does not read is refused, naming the build that wrote the file.
-    let (version, prefix) = origin::read_start(file)?;
-    let Some((origin, prefix)) = prefix else {
-        bail!(origin::refusal_before_prefix(version, file));
-    };
+    let (version, origin, prefix) = origin::read_start(file)?;
     if version != VERSION {
         bail!(origin::refusal(version, &origin));
     }

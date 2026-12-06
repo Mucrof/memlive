@@ -48,7 +48,7 @@ fn a_recording_says_who_wrote_it() {
     let reader = Reader::open(&path).unwrap();
     assert!(!reader.was_recovered());
     assert_eq!((&reader.header().origin, reader.header().target_pid), (&author(), 42));
-    assert_eq!(origin::of_recording(&path).unwrap(), (VERSION, Some(author())));
+    assert_eq!(origin::of_recording(&path).unwrap(), (VERSION, author()));
     // Right after the magic number and the version, in text anyone reads.
     let bytes = std::fs::read(&path).unwrap();
     let text = String::from_utf8_lossy(&bytes[16..]);
@@ -56,14 +56,14 @@ fn a_recording_says_who_wrote_it() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// A recording of a later version, or of an earlier one from 23 on: this
-/// build still reads who wrote it, and says so when it refuses it.
+/// A recording of another version: this build still reads who wrote it,
+/// and says so when it refuses it.
 #[test]
 fn another_version_is_refused_naming_the_build_that_wrote_it() {
     let path = written("other", author());
     for version in [VERSION + 1, u32::MAX] {
         claim(&path, version);
-        assert_eq!(origin::of_recording(&path).unwrap(), (version, Some(author())));
+        assert_eq!(origin::of_recording(&path).unwrap(), (version, author()));
         let refused = format!("{:#}", Reader::open(&path).err().expect("another version"));
         assert_eq!(
             refused,
@@ -82,42 +82,6 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
     std::fs::remove_file(&unknown).unwrap();
 }
 
-/// Before version 23 a recording had no prefix, but its header, postcard
-/// like the rest, began with the same fields in every version: the
-/// version, the tool, the wall-clock and monotonic times of creation, and
-/// the host. A refusal names what they say.
-#[test]
-fn a_recording_from_before_the_prefix_is_refused_with_what_its_header_says() {
-    let path = temp_path("v22");
-    // 2026-12-02 14:03:00 UTC.
-    let created_ms = 1_796_220_180_000u64;
-    let host = "Linux 7.0.0-44-generic x86_64";
-    let header =
-        postcard::to_stdvec(&(22u32, "memlive 0.1.0", created_ms, 5_000_000_000u64, host, 42u32, "pools")).unwrap();
-    let mut bytes = b"MLVREC\0\0".to_vec();
-    bytes.extend(22u32.to_le_bytes());
-    bytes.extend((header.len() as u32).to_le_bytes());
-    bytes.extend(&header);
-    std::fs::write(&path, &bytes).unwrap();
-    assert_eq!(origin::of_recording(&path).unwrap(), (22, None));
-    let refused = format!("{:#}", Reader::open(&path).err().expect("an older version"));
-    assert_eq!(
-        refused,
-        format!(
-            "written by memlive 0.1.0 on {host} at 2026-12-02 14:03 UTC, format 22, which does not name the commit of \
-             its build; this build reads format {VERSION}"
-        )
-    );
-    // A header cut short still gives the versions.
-    std::fs::write(&path, &bytes[..19]).unwrap();
-    let refused = format!("{:#}", Reader::open(&path).err().expect("an older version"));
-    assert_eq!(
-        refused,
-        format!("format 22, which does not name the commit of its build; this build reads format {VERSION}")
-    );
-    std::fs::remove_file(&path).unwrap();
-}
-
 /// A prefix claiming more than a recording holds is damage, not something
 /// to allocate.
 #[test]
@@ -133,7 +97,7 @@ fn a_prefix_too_long_is_damage() {
 
 /// The golden recordings of `tests/fixtures`, with their version and who
 /// wrote them, as every build reads them, oldest first.
-fn golden() -> Vec<(PathBuf, u32, Option<Origin>)> {
+fn golden() -> Vec<(PathBuf, u32, Origin)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut all: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -221,7 +185,6 @@ fn every_golden_recording_names_its_writer_and_other_versions_are_refused() {
     let golden = golden();
     assert!(golden.iter().any(|(_, v, _)| *v == VERSION), "{golden:?}");
     for (path, version, origin) in &golden {
-        let origin = origin.as_ref().expect("golden recordings start at version 23");
         assert!(origin.tool.starts_with("memlive ") && is_commit(&origin.commit), "{path:?}: {origin:?}");
         assert!(!origin.arch.is_empty() && origin.page_size > 0 && !origin.collection.is_empty(), "{origin:?}");
         if *version != VERSION {
