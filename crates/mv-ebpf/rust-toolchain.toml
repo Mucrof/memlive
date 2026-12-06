@@ -1,7 +1,0 @@
-# BPF programs need the core library rebuilt for the BPF target
-# (`-Z build-std=core`), which only a nightly toolchain allows. Only this
-# crate uses nightly; mviewer itself builds with stable Rust.
-[toolchain]
-channel = "nightly"
-components = ["rust-src"]
-profile = "minimal"

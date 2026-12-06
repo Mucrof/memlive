@@ -1,0 +1,26 @@
+[package]
+name = "mlv-ebpf"
+description = "memlive's eBPF programs (run in the kernel)"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# Built for the BPF target with a nightly toolchain, by the build script of
+# mlv-trace; see README there. It is its own workspace, so that building the
+# main workspace never tries to compile it for the host.
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.3"
+mlv-ebpf-common = { path = "../mlv-ebpf-common" }
+
+[[bin]]
+name = "mlv-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+
+[profile.release]
+panic = "abort"

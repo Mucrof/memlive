@@ -1,0 +1,188 @@
+//! Encoding events and keyframes into chunk payloads.
+//!
+//! Events are written with postcard, a compact serde format in which every
+//! integer is a variable-length number: small values take one byte. Two
+//! transformations make the numbers small before that:
+//!
+//! - timestamps are stored as the difference to the previous event of the
+//!   chunk, usually a few microseconds. The difference is signed: events
+//!   are in timestamp order except for the rare one that arrived too late
+//!   to be sorted in (see `mlv_core::sequencer`), and that one must keep its
+//!   true time, because the model uses it to decide what it may change;
+//! - residency scans are stored as gaps and lengths in pages instead of
+//!   absolute addresses. A scan of a large process can hold a hundred
+//!   thousand runs, and an absolute 47-bit address costs seven bytes, while
+//!   "skip one page, then one page" costs two.
+//!
+//! The payload is then compressed with zstd, which removes most of what
+//! remains, because consecutive scans and polls are very similar.
+
+use anyhow::{Context, Result};
+use mlv_core::contents::Capture;
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
+use mlv_core::{Body, Event, Model, Source};
+use serde::{Deserialize, Serialize};
+
+/// zstd level 2: on a keyframe of a million heap blocks, as small as level
+/// 3 in half the time (67 against 123 ms for 14.4 MiB); on events, 3.7%
+/// larger in three quarters of the time (82 against 111 ns per event).
+const ZSTD_LEVEL: i32 = 2;
+
+#[derive(Serialize, Deserialize)]
+enum StoredBody {
+    Plain(Body),
+    /// A residency scan of `[start, end)`. Each run is `(gap, length,
+    /// flags)`: the number of pages between the end of the previous run (or
+    /// `start`) and this run, and the run's length in pages.
+    Runs {
+        start: u64,
+        end: u64,
+        runs: Vec<(u64, u64, u8)>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredEvent {
+    /// Nanoseconds since the previous event (negative for a late event).
+    /// postcard stores signed numbers in zigzag form, so small negative
+    /// steps stay as small as positive ones.
+    dt: i64,
+    tid: u32,
+    src: Source,
+    body: StoredBody,
+}
+
+fn pack_runs(start: u64, runs: &[PageRun]) -> Vec<(u64, u64, u8)> {
+    let mut prev = start;
+    runs.iter()
+        .map(|r| {
+            let gap = r.start.saturating_sub(prev) / PAGE_SIZE;
+            prev = r.end;
+            (gap, (r.end - r.start) / PAGE_SIZE, r.flags.0)
+        })
+        .collect()
+}
+
+fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Vec<PageRun> {
+    let mut pos = start;
+    packed
+        .iter()
+        .map(|&(gap, len, flags)| {
+            let s = pos + gap * PAGE_SIZE;
+            pos = s + len * PAGE_SIZE;
+            PageRun { start: s, end: pos, flags: PageFlags(flags) }
+        })
+        .collect()
+}
+
+/// Encodes events (in order) relative to `t_first`, the timestamp of the
+/// first one, and returns the uncompressed payload.
+pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
+    let mut prev = t_first;
+    let stored: Vec<StoredEvent> = events
+        .iter()
+        .map(|e| {
+            let dt = e.ts_ns.wrapping_sub(prev) as i64;
+            prev = e.ts_ns;
+            let body = match &e.body {
+                Body::PageRuns { start, end, runs } => {
+                    StoredBody::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
+                }
+                other => StoredBody::Plain(other.clone()),
+            };
+            StoredEvent { dt, tid: e.tid, src: e.src, body }
+        })
+        .collect();
+    postcard::to_stdvec(&stored).context("encoding events")
+}
+
+pub fn decode_events(raw: &[u8], t_first: u64) -> Result<Vec<Event>> {
+    let stored: Vec<StoredEvent> = postcard::from_bytes(raw).context("decoding events")?;
+    let mut ts = t_first;
+    Ok(stored
+        .into_iter()
+        .map(|s| {
+            ts = ts.wrapping_add_signed(s.dt);
+            let body = match s.body {
+                StoredBody::Plain(b) => b,
+                StoredBody::Runs { start, end, runs } => Body::PageRuns { start, end, runs: unpack_runs(start, &runs) },
+            };
+            Event { ts_ns: ts, tid: s.tid, src: s.src, body }
+        })
+        .collect())
+}
+
+pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
+    postcard::to_stdvec(model).context("encoding a keyframe")
+}
+
+pub fn decode_model(raw: &[u8]) -> Result<Model> {
+    postcard::from_bytes(raw).context("decoding a keyframe")
+}
+
+/// A capture of memory contents, with its bytes, for a chunk of its own.
+pub fn encode_capture(capture: &Capture) -> Result<Vec<u8>> {
+    postcard::to_stdvec(capture).context("encoding a capture of memory contents")
+}
+
+pub fn decode_capture(raw: &[u8]) -> Result<Capture> {
+    postcard::from_bytes(raw).context("decoding a capture of memory contents")
+}
+
+pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
+    zstd::bulk::compress(raw, ZSTD_LEVEL).context("compressing a chunk")
+}
+
+pub fn decompress(compressed: &[u8], raw_len: usize) -> Result<Vec<u8>> {
+    zstd::bulk::decompress(compressed, raw_len).context("decompressing a chunk")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn label(s: &str) -> Arc<str> {
+        Arc::from(s)
+    }
+
+    #[test]
+    fn runs_round_trip_through_gaps_and_lengths() {
+        let p = PageFlags(PageFlags::PRESENT);
+        let runs = vec![
+            PageRun { start: 0x10000, end: 0x12000, flags: p },
+            PageRun { start: 0x20000, end: 0x21000, flags: PageFlags(PageFlags::SWAPPED) },
+        ];
+        let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
+        let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
+        assert_eq!(decode_events(&raw, 5).unwrap(), vec![ev]);
+    }
+
+    #[test]
+    fn timestamps_are_restored_from_deltas() {
+        // 120 arrived late and is stored behind 150, with its own time.
+        let evs: Vec<Event> = [100, 150, 150, 120, 400]
+            .iter()
+            .map(|&t| Event::new(t, Source::ProcPoll, Body::Mark { label: label("x") }))
+            .collect();
+        let raw = encode_events(&evs, 100).unwrap();
+        assert_eq!(decode_events(&raw, 100).unwrap(), evs);
+    }
+
+    #[test]
+    fn dense_scans_encode_compactly() {
+        // Every other page of 1 GiB: 131 072 runs.
+        let p = PageFlags(PageFlags::PRESENT);
+        let runs: Vec<PageRun> = (0..131_072u64)
+            .map(|i| 0x7f00_0000_0000 + 2 * i * PAGE_SIZE)
+            .map(|s| PageRun { start: s, end: s + PAGE_SIZE, flags: p })
+            .collect();
+        let ev =
+            Event::new(1, Source::PageScan, Body::PageRuns { start: 0x7f00_0000_0000, end: 0x7f00_4000_0000, runs });
+        let raw = encode_events(&[ev], 1).unwrap();
+        let packed = compress(&raw).unwrap();
+        assert!(raw.len() < 131_072 * 4, "about three bytes per run before compression: {}", raw.len());
+        assert!(packed.len() < 4096, "a regular pattern compresses to almost nothing: {}", packed.len());
+    }
+}

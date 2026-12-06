@@ -1,0 +1,401 @@
+//! Attached to a running multi-threaded C++ program, the per-site and
+//! per-thread live heap memlive builds from eBPF uprobes matches the program's
+//! own ground truth at quiet points.
+//!
+//! Needs root (eBPF) and g++ (the program is built by this crate's build
+//! script). Without them the test says so and passes; run it with
+//! `cargo test -p mlv-testbed --no-run` and the printed binary under sudo.
+//!
+//! With `MLV_HEAP_CONTAINER=IMAGE`, the program runs in a container of IMAGE
+//! instead, started by rootless podman as the user who ran sudo, and the test
+//! attaches to it by its pid on this machine, from outside the container.
+//! `container-check.sh` builds such images.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use common::{Pipeline, snapshot};
+use mlv_core::Model;
+use mlv_trace::{TraceConfig, Tracer};
+
+const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
+
+/// Which of the testbed's sites a stack belongs to: the function named by
+/// the model's allocation site for that stack.
+fn site_of(model: &Model, stack: u32) -> Option<&'static str> {
+    let site = model.heap().stack(stack)?.site()?;
+    // C++ may tag a name with its ABI: `make_string[abi:cxx11](unsigned long)`.
+    SITES.iter().copied().find(|s| site.strip_prefix(s).is_some_and(|rest| rest.starts_with(['(', '['])))
+}
+
+/// Live (bytes, blocks).
+type Live = (i64, i64);
+
+/// Live bytes and blocks per site, and per thread over the five sites, from
+/// the model.
+fn measured(model: &Model) -> (BTreeMap<&'static str, Live>, BTreeMap<u32, Live>) {
+    let mut sites = BTreeMap::new();
+    let mut threads = BTreeMap::new();
+    for (_, al) in model.heap().allocations() {
+        let Some(site) = site_of(model, al.stack) else { continue };
+        let s = sites.entry(site).or_insert((0, 0));
+        s.0 += al.size as i64;
+        s.1 += 1;
+        let t = threads.entry(al.tid).or_insert((0, 0));
+        t.0 += al.size as i64;
+        t.1 += 1;
+    }
+    (sites, threads)
+}
+
+/// Ends the testbed however the test ends, also when an assertion fails.
+struct Reap(std::process::Child, Option<Container>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        // Killing the podman client leaves its container running.
+        if let Some(c) = &self.1 {
+            let _ =
+                c.podman().args(["rm", "-f", "-t", "0", &c.name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+    }
+}
+
+/// A rootless podman container, run as the user who ran sudo.
+#[derive(Clone)]
+struct Container {
+    name: String,
+    user: String,
+    uid: String,
+}
+
+impl Container {
+    fn from_sudo() -> Container {
+        let var = |v: &str| std::env::var(v).unwrap_or_else(|_| panic!("MLV_HEAP_CONTAINER needs sudo's {v}"));
+        Container { name: format!("mlv-heap-{}", std::process::id()), user: var("SUDO_USER"), uid: var("SUDO_UID") }
+    }
+
+    fn podman(&self) -> Command {
+        let mut c = Command::new("runuser");
+        c.args(["-u", &self.user, "--", "env", &format!("XDG_RUNTIME_DIR=/run/user/{}", self.uid), "podman"]);
+        c
+    }
+
+    /// The pid, on this machine, of the container's first process.
+    fn host_pid(&self) -> u32 {
+        let out = self.podman().args(["inspect", "--format", "{{.State.Pid}}", &self.name]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().expect("the container's pid")
+    }
+}
+
+/// The id on this machine of the thread of `pid` that its own pid
+/// namespace calls `ns_tid`: the first and last ids of its NSpid line.
+fn host_tid(pid: u32, ns_tid: u32) -> u32 {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+        let status = std::fs::read_to_string(task.path().join("status")).unwrap_or_default();
+        let Some(line) = status.lines().find_map(|l| l.strip_prefix("NSpid:")) else { continue };
+        let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        if ids.last() == Some(&ns_tid) {
+            return ids[0];
+        }
+    }
+    panic!("no thread of {pid} is {ns_tid} in its pid namespace");
+}
+
+#[cfg(heap_workers)]
+#[test]
+fn live_heap_matches_the_programs_own_accounting() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let container = std::env::var("MLV_HEAP_CONTAINER").ok().map(|image| (image, Container::from_sudo()));
+    let mut command = match &container {
+        None => Command::new(env!("MLV_HEAP_WORKERS")),
+        Some((image, c)) => {
+            let mut podman = c.podman();
+            podman.args(["run", "-i", "--rm", "--name", &c.name, image, "heap-workers"]);
+            podman
+        }
+    };
+    let mut child = Reap(
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting heap-workers"),
+        container.as_ref().map(|(_, c)| c.clone()),
+    );
+    let mut stdin = child.0.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = child.0.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let next_line = || lines.recv_timeout(Duration::from_secs(60)).expect("heap-workers stopped talking");
+    let early: usize = next_line().strip_prefix("early ").expect("early line").parse().unwrap();
+    let pid = match &container {
+        None => child.0.id(),
+        Some((image, c)) => {
+            let pid = c.host_pid();
+            eprintln!("heap-workers runs in a container of {image}, pid {pid} here");
+            pid
+        }
+    };
+
+    // Attach after the early blocks were allocated: they are the blind spot.
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    // MLV_HEAP_ALLOC=state checks state mode instead: only the set of live
+    // blocks, read once per second, which must also be exact when quiet.
+    let state = std::env::var("MLV_HEAP_ALLOC").is_ok_and(|v| v == "state");
+    let alloc = if state { mlv_trace::AllocMode::State } else { mlv_trace::AllocMode::Events };
+    let tracer =
+        Tracer::start(pid, TraceConfig { alloc, ..TraceConfig::default() }, tx, None).expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    let mut p = Pipeline::new();
+    p.feed(vec![snapshot(pid)], false);
+    writeln!(stdin, "go").unwrap();
+
+    for phase in 1..=3 {
+        // The program's accounting, until its quiet line.
+        let mut truth_sites = BTreeMap::new();
+        let mut truth_threads = BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "phase {phase} never went quiet");
+            p.settle(&rx, Duration::from_millis(5));
+            let Ok(line) = lines.try_recv() else { continue };
+            let f: Vec<&str> = line.split_whitespace().collect();
+            match f.as_slice() {
+                ["site", name, bytes, count] => {
+                    let name = SITES.iter().copied().find(|s| s == name).unwrap();
+                    truth_sites.insert(name, (bytes.parse::<i64>().unwrap(), count.parse::<i64>().unwrap()));
+                }
+                ["thread", tid, bytes, count] => {
+                    // In a container the program knows its threads by the
+                    // ids of its own pid namespace; memlive by this machine's.
+                    let mut tid = tid.parse::<u32>().unwrap();
+                    if container.is_some() {
+                        tid = host_tid(pid, tid);
+                    }
+                    truth_threads.insert(tid, (bytes.parse().unwrap(), count.parse().unwrap()));
+                }
+                ["quiet", n] => {
+                    assert_eq!(n.parse::<i32>().unwrap(), phase);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        // Quiet: let every record and every stack's names arrive.
+        p.settle(&rx, Duration::from_millis(if state { 2500 } else { 1000 }));
+        let (sites, threads) = measured(&p.model);
+        let lost = tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "phase {phase}: {} live blocks traced, {} events, {lost} lost, {} inferred frees",
+            p.model.heap().len(),
+            p.events,
+            p.model.heap().inferred_frees
+        );
+        assert_eq!(lost, 0, "events were lost");
+        if sites != truth_sites {
+            // What the other live blocks were attributed to, for diagnosis.
+            let mut other: BTreeMap<String, i64> = BTreeMap::new();
+            for (_, al) in p.model.heap().allocations() {
+                if site_of(&p.model, al.stack).is_none() {
+                    let st = p.model.heap().stack(al.stack);
+                    let names = st.map(|s| s.names.join(" <- ")).unwrap_or_else(|| "(no stack)".into());
+                    *other.entry(names).or_default() += al.size as i64;
+                }
+            }
+            for (names, bytes) in other.iter().take(12) {
+                eprintln!("  {bytes:>8}  {}", names.chars().take(300).collect::<String>());
+            }
+        }
+        assert_eq!(sites, truth_sites, "per-site live heap (bytes, blocks), phase {phase}");
+        assert_eq!(threads, truth_threads, "per-thread live heap of the five sites, phase {phase}");
+        writeln!(stdin).unwrap();
+    }
+    // The early blocks were freed after attaching: the free probe read their
+    // sizes from glibc's chunk headers. (State mode has no free events.)
+    if state {
+        return;
+    }
+    let heap = p.model.heap();
+    assert!(heap.frees_of_unknown >= early as u64, "{} frees of unknown blocks", heap.frees_of_unknown);
+    let early_bytes: u64 = (0..early as u64).map(|i| 500 + i).sum();
+    let known_free: u64 = heap.known_free_in(0, u64::MAX);
+    assert!(known_free >= early_bytes, "{known_free} bytes known free, the early blocks alone were {early_bytes}");
+    drop(stdin);
+    let _ = child.0.wait();
+}
+
+#[cfg(not(heap_workers))]
+#[test]
+fn live_heap_matches_the_programs_own_accounting() {
+    eprintln!("skipped: g++ was not available to build heap-workers");
+}
+
+/// Starts `program` with `args` held before it runs, traced by eBPF from
+/// its first instruction with uprobes on its C library, and with the
+/// tracer's configuration changed by `cfg`.
+fn launch_traced(
+    program: &str,
+    args: &[&str],
+    cfg: impl FnOnce(TraceConfig) -> TraceConfig,
+) -> (std::process::Child, Tracer, mpsc::Receiver<mlv_core::Message>) {
+    let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
+    let libc = objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let held = mlv_proc::launch::spawn_held(cmd, Vec::new()).expect("forking the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let base = TraceConfig {
+        allocator_objects: libc.into_iter().collect(),
+        program: Some(program.to_string()),
+        from_start: true,
+        ..TraceConfig::default()
+    };
+    let tracer = Tracer::start(held.pid(), cfg(base), tx, None).expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    (held.release().expect("starting the program"), tracer, rx)
+}
+
+/// With the eBPF programs' table of allocation calls in progress
+/// (`ALLOC_STATE`) shrunk to 4 entries, 16 threads allocating at once find no
+/// room for some of their calls, and each call without a state is counted lost
+/// at its return. The program is traced from its start and frees every block it
+/// allocates, so each allocation lost shows as a free of a block never seen:
+/// the two counts are equal, live and in a replay of the session's recording.
+/// No free is missed and no allocation hidden, so no block is left for a later
+/// allocation at its address to evict, and the only frees dropped are the
+/// kernel's second reports of the 17 threads' first frees. What the program
+/// never frees, which starting each thread allocates, is allocated before the
+/// threads allocate at once (a block never freed whose allocation was lost
+/// would show as no free at all).
+#[test]
+fn allocation_calls_that_lost_their_state_are_counted() {
+    use mlv_core::{Layer, Loss};
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let (mut child, tracer, rx) =
+        launch_traced(env!("CARGO_BIN_EXE_mlv-testbed"), &["alloc-threads", "16", "20000"], |cfg| TraceConfig {
+            alloc_state_entries: Some(4),
+            ring_bytes: 64 << 20,
+            ..cfg
+        });
+    let mut stdin = child.stdin.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let mut p = Pipeline::new();
+    p.record("lost-states");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut allocs = 0u64;
+    loop {
+        assert!(Instant::now() < deadline, "alloc-threads never finished");
+        p.pump(&rx, Duration::from_millis(5));
+        match lines.try_recv().as_deref().map(str::split_whitespace).map(Iterator::collect::<Vec<_>>).as_deref() {
+            Ok(["allocs", n]) => allocs = n.parse().unwrap(),
+            Ok(["done"]) => break,
+            _ => {}
+        }
+    }
+    // The reader reads the loss counters every 50 ms.
+    p.settle(&rx, Duration::from_millis(1000));
+    let ledger = p.model.ledger().clone();
+    let lost = ledger.count(Loss::EbpfState(Layer::Heap));
+    let heap = p.model.heap();
+    eprintln!(
+        "{allocs} calls, {} allocations seen, {lost} lost with their state, {} frees of blocks never seen, {} \
+         inferred frees; ledger: {}",
+        heap.total().allocs,
+        heap.frees_of_unknown,
+        heap.inferred_frees,
+        ledger.summary()
+    );
+    assert_eq!(ledger.count(Loss::EbpfRing(Layer::Heap)), 0, "the ring lost records: nothing to compare then");
+    assert_eq!(ledger.count(Loss::EbpfInFlight(Layer::Heap)), 0, "a launched program has nothing in flight");
+    assert_eq!(ledger.count(Loss::EbpfUnmarked), 0);
+    // The free of a block whose allocation was lost comes after another
+    // free of the same address, by the same thread: told apart from a
+    // repeated free (`kind::ALLOC_LOST`).
+    assert_eq!(ledger.count(Loss::RepeatedFree), 0, "frees of lost allocations taken for repeats");
+    // Each thread's state is its own. One that another thread's insert took
+    // over made frees look inside the allocator, skipped uncounted, and
+    // allocations look nested, hidden uncounted: the blocks they left were
+    // evicted by later allocations at their addresses, as inferred frees.
+    assert_eq!(heap.inferred_frees, 0, "frees missed or allocations hidden, uncounted");
+    // The kernel's second report of each thread's first free: the 16 threads'
+    // and the main thread's.
+    assert_eq!(ledger.count(Loss::FirstFreeTwice), 16 + 1);
+    assert!(lost > 0, "4 entries for 16 threads lost no state");
+    assert_eq!(lost, heap.frees_of_unknown, "each allocation lost shows as a free of a block never seen");
+    assert!(ledger.layer(Layer::Heap).is_some_and(|st| st.degraded_since.is_some()), "the heap is degraded");
+    assert_eq!(tracer.stats().lost.load(std::sync::atomic::Ordering::Relaxed), lost);
+    writeln!(stdin).unwrap();
+    let _ = child.wait();
+    drop(tracer);
+    p.settle(&rx, Duration::from_millis(100));
+    let (replayed, keyframes) = p.replayed();
+    assert!(keyframes > 0, "the replay starts from a keyframe");
+    assert_eq!(replayed.ledger(), p.model.ledger(), "the replay shows the same losses");
+    assert_eq!(replayed.heap().frees_of_unknown, p.model.heap().frees_of_unknown);
+}
+
+/// A block freed twice in a row by the same thread, which glibc stops the
+/// program for, looks like the probe's own repeated report of one free, which
+/// the translator drops: the dropped free is counted, live and in a replay of
+/// the session's recording. The kernel's second report of a thread's first free
+/// is counted apart, and comes in a right program as well.
+#[cfg(heap_errors_program)]
+#[test]
+fn a_free_repeated_at_once_is_counted() {
+    use mlv_core::{Loss, Model};
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let run = |mode: &str| -> (Model, Model) {
+        let (mut child, tracer, rx) = launch_traced(env!("MLV_HEAP_ERRORS"), &[mode], |cfg| cfg);
+        let mut p = Pipeline::new();
+        p.record(&format!("free-{mode}"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().expect("waiting for heap_errors").is_none() {
+            assert!(Instant::now() < deadline, "heap_errors did not end");
+            p.pump(&rx, Duration::from_millis(20));
+        }
+        p.settle(&rx, Duration::from_millis(500));
+        drop(tracer);
+        p.settle(&rx, Duration::from_millis(100));
+        let (replayed, _) = p.replayed();
+        (p.model, replayed)
+    };
+    let (right, right_replayed) = run("ok");
+    let (wrong, wrong_replayed) = run("again");
+    let counts = |m: &Model| (m.ledger().count(Loss::RepeatedFree), m.ledger().count(Loss::FirstFreeTwice));
+    eprintln!(
+        "(repeated frees, first frees reported twice): right program {:?}, freeing twice in a row {:?}",
+        counts(&right),
+        counts(&wrong)
+    );
+    assert_eq!(counts(&right).0, 0, "a right program repeats no free");
+    assert_eq!(counts(&wrong).0, 1, "the second free in a row was dropped without a count");
+    assert_eq!(counts(&wrong).1, counts(&right).1, "the kernel's second reports of first frees");
+    assert!(wrong.ledger().marked().next().is_none(), "a repeat makes no layer wrong");
+    // Only the repeated free is a message: the kernel's report is expected.
+    assert_eq!(wrong.ledger().notes().len(), 1, "{:?}", wrong.ledger().notes());
+    assert_eq!(right_replayed.ledger(), right.ledger(), "the replay shows the same counts");
+    assert_eq!(wrong_replayed.ledger(), wrong.ledger(), "the replay shows the same counts");
+}

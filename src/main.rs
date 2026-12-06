@@ -1,8 +1,8 @@
-//! mviewer: a live, zoomable memory-layout viewer for Linux processes.
+//! memlive: a live, zoomable memory-layout viewer for Linux processes.
 //!
 //! This binary only parses the command line and connects the pieces: a
-//! collector from `mv-proc` feeds events through a channel into the
-//! interface from `mv-tui`.
+//! collector from `mlv-proc` feeds events through a channel into the
+//! interface from `mlv-tui`.
 
 // Without the collectors, what only they use is left unused.
 #![cfg_attr(not(feature = "collect"), allow(dead_code, unused_imports))]
@@ -14,15 +14,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mv_core::Message;
-use mv_core::focus::Focus;
-use mv_format::{Header, Player, Reader, Recorder, WriterConfig};
+use mlv_core::Message;
+use mlv_core::focus::Focus;
+use mlv_format::{Header, Player, Reader, Recorder, WriterConfig};
 #[cfg(feature = "collect")]
-use mv_proc::{
+use mlv_proc::{
     PollConfig, Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, doctor, launch, target,
 };
-use mv_tui::history::RecordingInfo;
-use mv_tui::{App, TargetSummary};
+use mlv_tui::history::RecordingInfo;
+use mlv_tui::{App, TargetSummary};
 
 #[cfg(feature = "collect")]
 use crate::family::{Family, Feed};
@@ -45,7 +45,7 @@ macro_rules! say {
 }
 
 #[derive(Parser)]
-#[command(name = "mviewer", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
+#[command(name = "memlive", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -84,7 +84,7 @@ enum Command {
     ///
     /// The program's stdin is /dev/null and its output is discarded unless
     /// --output is given, because the interface owns the terminal. Quitting
-    /// mviewer terminates the program.
+    /// memlive terminates the program.
     Run {
         /// Append the program's stdout and stderr to this file, or write
         /// them to this terminal, /dev/null or named pipe.
@@ -104,7 +104,7 @@ enum Command {
     /// Records as long as the process runs, for --duration, or until
     /// Ctrl-C. Give a process with -p, or a program to start after `--`, as
     /// `run` does (it is terminated when recording stops). Replay the file
-    /// with `mviewer replay`.
+    /// with `memlive replay`.
     Record {
         /// Process id to record, instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
@@ -141,14 +141,14 @@ enum Command {
         /// The flight recorder: keep only the latest DURATION (e.g. 10m), and
         /// write a recording only when a trigger given with --save-on fires:
         /// the DURATION before it and --after after it, to the file given
-        /// with -o (then NAME-2.mvr and so on, one per trigger).
+        /// with -o (then NAME-2.mlvr and so on, one per trigger).
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         keep_last: Option<Duration>,
         /// With --keep-last, what saves the recording (repeat for several):
         /// rss>SIZE (the program's resident memory), heap>SIZE (its live heap),
         /// site:NAME>SIZE (one site's live bytes, NAME as --site takes it),
         /// mark or mark:LABEL (a mark the program sets), signal (SIGUSR1 to
-        /// mviewer), crash (the program ends by a signal), exit (it ends).
+        /// memlive), crash (the program ends by a signal), exit (it ends).
         /// Without it: crash and signal. A limit fires when crossed upwards.
         #[arg(long = "save-on", value_name = "TRIGGER", requires = "keep_last")]
         save_on: Vec<String>,
@@ -165,10 +165,10 @@ enum Command {
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
-    /// Collect for a viewer in another terminal (`mviewer view`).
+    /// Collect for a viewer in another terminal (`memlive view`).
     ///
     /// To watch a running process as root, run this with sudo (eBPF and
-    /// stopping threads need root), then `mviewer view SOCKET` as yourself:
+    /// stopping threads need root), then `memlive view SOCKET` as yourself:
     /// the interface then has your terminal and environment, and keeps its
     /// files as you. Or start a program after `--`, without root as with
     /// `run`: it keeps this terminal, which suits interactive programs (a
@@ -198,11 +198,11 @@ enum Command {
         #[arg(last = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
-    /// Show what `mviewer serve` collects.
+    /// Show what `memlive serve` collects.
     View {
-        /// The socket `mviewer serve` printed.
+        /// The socket `memlive serve` printed.
         socket: PathBuf,
-        /// Record what is shown to this file (replay it with `mviewer
+        /// Record what is shown to this file (replay it with `memlive
         /// replay`). With `serve -f`, a child's recording is named after
         /// it, with the child's pid.
         #[arg(long, value_name = "FILE", conflicts_with = "no_dvr")]
@@ -215,13 +215,13 @@ enum Command {
         #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with = "no_dvr")]
         rewind_limit: Option<u64>,
     },
-    /// Replay recordings made with --record or `mviewer record`.
+    /// Replay recordings made with --record or `memlive record`.
     ///
     /// A recording cut short by a crash is recovered up to its last
     /// complete chunk. Several recordings are shown as processes side by
     /// side (P switches), as when their children were followed with -f.
     Replay {
-        /// The .mvr files.
+        /// The .mlvr files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
@@ -231,7 +231,7 @@ enum Command {
     /// time allocated; the whole session as a Chrome trace (Perfetto); the
     /// mappings and live blocks as CSV; or the events as JSON lines.
     Export {
-        /// The .mvr file.
+        /// The .mlvr file.
         file: PathBuf,
         #[arg(long, value_enum)]
         format: ExportFormat,
@@ -251,7 +251,7 @@ enum Command {
         output: Option<PathBuf>,
     },
     #[cfg(feature = "collect")]
-    /// Report what mviewer can observe on this machine.
+    /// Report what memlive can observe on this machine.
     ///
     /// Which kernel features and privileges are available, what tracing an
     /// allocation costs (as root), and optionally whether a given process
@@ -278,29 +278,29 @@ enum Via {
 /// Where the program's allocations come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum AllocVia {
-    /// A program mviewer starts: the preload agent when the program is
+    /// A program memlive starts: the preload agent when the program is
     /// dynamically linked, else uprobes when running as root. A running
     /// program attached as root: uprobes, since loading the agent into it
     /// can for now still disturb some programs in rare cases.
     Auto,
-    /// The preload agent: put into a program mviewer starts (LD_PRELOAD,
+    /// The preload agent: put into a program memlive starts (LD_PRELOAD,
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
     /// Loading it into a running program can for now still disturb it in
     /// rare cases: a program stopped with SIGSTOP is set running, and a
     /// thread that cannot be stopped within two seconds stays traced until
-    /// mviewer ends.
+    /// memlive ends.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
     Uprobes,
 }
 
-/// What a thread of the program does when its ring to mviewer is full.
+/// What a thread of the program does when its ring to memlive is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum OnFull {
-    /// Wait until mviewer has read it: nothing is lost, but a program that
-    /// allocates faster than mviewer reads is slowed down to that pace.
+    /// Wait until memlive has read it: nothing is lost, but a program that
+    /// allocates faster than memlive reads is slowed down to that pace.
     Block,
     /// Drop the call (counted and shown): the program runs freely, the heap
     /// view may be wrong.
@@ -341,7 +341,7 @@ enum Unwind {
     Fp,
 }
 
-/// What `mviewer record` keeps.
+/// What `memlive record` keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Level {
     /// Every event.
@@ -414,7 +414,7 @@ fn export(
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());
     let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
-    let no_heap = "this recording has no allocations (traced with eBPF as root, or by `mviewer run`)";
+    let no_heap = "this recording has no allocations (traced with eBPF as root, or by `memlive run`)";
     // A profile is small and made first; the other formats grow with the
     // recording or the heap, and are written as they are made, once nothing can
     // refuse them any more.
@@ -424,14 +424,14 @@ fn export(
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            Some(mv_format::export::pprof(player.model(), unix_ns(t))?)
+            Some(mlv_format::export::pprof(player.model(), unix_ns(t))?)
         }
         (ExportFormat::Pprof, Some((from, to))) => {
-            let w = mv_format::export::window(&mut player, from, to)?;
+            let w = mlv_format::export::window(&mut player, from, to)?;
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            Some(mv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?)
+            Some(mlv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?)
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
@@ -441,17 +441,17 @@ fn export(
     };
     // Replaced if it is a file of the user's; under sudo, written as them.
     let owner = invoking_user();
-    let opened = mv_format::output::open(&out, mv_format::output::Existing::Replace, owner)?;
+    let opened = mlv_format::output::open(&out, mlv_format::output::Existing::Replace, owner)?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, opened);
     let mut events = None;
     let written = (|| -> Result<()> {
         match (format, window) {
             (ExportFormat::Pprof, _) => writer.write_all(profile.as_deref().unwrap_or_default())?,
-            (ExportFormat::Csv, _) => mv_format::export::csv(player.model(), &mut writer)?,
-            (ExportFormat::Chrome, _) => mv_format::export::chrome_trace(&mut player, 100_000_000, &mut writer)?,
+            (ExportFormat::Csv, _) => mlv_format::export::csv(player.model(), &mut writer)?,
+            (ExportFormat::Chrome, _) => mlv_format::export::chrome_trace(&mut player, 100_000_000, &mut writer)?,
             (ExportFormat::Jsonl, w) => {
                 let (from, to) = w.unwrap_or((first.saturating_sub(1), last));
-                events = Some(mv_format::export::jsonl(&mut player, from, to, &mut writer)?);
+                events = Some(mlv_format::export::jsonl(&mut player, from, to, &mut writer)?);
             }
         }
         writer.flush()?;
@@ -459,7 +459,7 @@ fn export(
     })();
     if let Err(e) = written {
         // Part of an export would pass for all of it.
-        let _ = mv_format::output::as_owner(owner, || std::fs::remove_file(&out));
+        let _ = mlv_format::output::as_owner(owner, || std::fs::remove_file(&out));
         return Err(e).with_context(|| format!("writing {} (removed)", out.display()));
     }
     let bytes = writer.get_ref().metadata().map_or(0, |m| m.len());
@@ -470,7 +470,7 @@ fn export(
         (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
         _ => format!(" at +{:.1}s", rel(t)),
     };
-    let size = mv_core::units::format_size(bytes);
+    let size = mlv_core::units::format_size(bytes);
     match events {
         Some(n) => eprintln!("wrote {} ({size}, {n} events){when}", out.display()),
         None => eprintln!("wrote {} ({size}){when}", out.display()),
@@ -508,7 +508,7 @@ struct PollArgs {
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
     /// How to trace the program's allocations: through the preload agent,
-    /// put into a program mviewer starts, or with eBPF uprobes. Attaching
+    /// put into a program memlive starts, or with eBPF uprobes. Attaching
     /// as root uses uprobes, and loads the agent into the running program
     /// only with `--alloc-via agent`: it costs the program less per call,
     /// but in rare cases loading it can for now still disturb the program
@@ -520,7 +520,7 @@ struct PollArgs {
     alloc: Alloc,
     /// Do not trace allocations smaller than this (for example 4K), which
     /// lowers the cost for programs that make many small ones (eBPF only;
-    /// `mviewer record --level filtered` also leaves them out of what the
+    /// `memlive record --level filtered` also leaves them out of what the
     /// preload agent reports).
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     min_alloc: Option<u64>,
@@ -538,7 +538,7 @@ struct PollArgs {
     /// Do not scan page tables (no residency shading or page states).
     #[arg(long)]
     no_pages: bool,
-    /// Record the session to this file (replay it with `mviewer replay`).
+    /// Record the session to this file (replay it with `memlive replay`).
     #[arg(long, value_name = "FILE")]
     record: Option<PathBuf>,
     /// Do not keep the temporary recording that lets you pause and rewind
@@ -552,7 +552,7 @@ struct PollArgs {
     rewind_limit: Option<u64>,
     /// Follow child processes: each process the program forks or spawns gets a
     /// session of its own, collected like the program's. A child of a program
-    /// started with `mviewer run`, or of one attached as root, is traced from
+    /// started with `memlive run`, or of one attached as root, is traced from
     /// its fork, and its session starts with its parent's memory, heap blocks
     /// included; otherwise it is followed from when it is first seen. P
     /// switches between them. At most 16 are shown; the oldest that have ended
@@ -581,12 +581,12 @@ struct PollArgs {
 
 #[cfg(feature = "collect")]
 impl PollArgs {
-    /// The file of `--log`, opened to append, for the user mviewer works for.
-    fn message_log(&self) -> Result<Option<mv_tui::messages::MessageLog>> {
+    /// The file of `--log`, opened to append, for the user memlive works for.
+    fn message_log(&self) -> Result<Option<mlv_tui::messages::MessageLog>> {
         let Some(path) = &self.log else { return Ok(None) };
-        let file = mv_format::output::open(path, mv_format::output::Existing::Append, invoking_user())
+        let file = mlv_format::output::open(path, mlv_format::output::Existing::Append, invoking_user())
             .with_context(|| format!("opening the log {}", path.display()))?;
-        Ok(Some(mv_tui::messages::MessageLog::new(file, monotonic_ns)))
+        Ok(Some(mlv_tui::messages::MessageLog::new(file, monotonic_ns)))
     }
 
     fn config(&self) -> Result<PollConfig> {
@@ -609,7 +609,7 @@ impl PollArgs {
 }
 
 fn parse_size_arg(s: &str) -> Result<u64, String> {
-    mv_core::units::parse_size(s).ok_or_else(|| format!("not a size: {s} (examples: 64, 4K, 2M)"))
+    mlv_core::units::parse_size(s).ok_or_else(|| format!("not a size: {s} (examples: 64, 4K, 2M)"))
 }
 
 /// A duration: a number of seconds, or a number with ms, s, m or h.
@@ -640,14 +640,14 @@ extern "C" fn stop_recording(_: libc::c_int) {
     STOP_RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// What `mviewer record` was asked for.
+/// What `memlive record` was asked for.
 struct RecordArgs<'a> {
     path: &'a Path,
     duration: Option<Duration>,
     /// At the snapshots level, how often.
     snapshots: Option<Duration>,
     /// At the filtered level, which blocks to keep.
-    filter: Option<mv_core::filter::Filter>,
+    filter: Option<mlv_core::filter::Filter>,
     /// The flight recorder.
     flight: Option<FlightArgs>,
 }
@@ -656,7 +656,7 @@ struct RecordArgs<'a> {
 struct FlightArgs {
     keep: Duration,
     after: Duration,
-    triggers: Vec<mv_format::flight::Trigger>,
+    triggers: Vec<mlv_format::flight::Trigger>,
 }
 
 /// Set by SIGUSR1, which saves the flight recorder's window.
@@ -674,7 +674,7 @@ fn rolling_path(output: &Path) -> PathBuf {
 }
 
 /// Deletes the rolling files that flight recorders killed before they could
-/// clean up left next to `output`: those whose mviewer is gone.
+/// clean up left next to `output`: those whose memlive is gone.
 fn remove_stale_rolling_files(output: &Path) {
     let name = output.file_name().map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
     let prefix = format!(".{name}.rolling-");
@@ -684,13 +684,13 @@ fn remove_stale_rolling_files(output: &Path) {
         let file = entry.file_name().to_string_lossy().into_owned();
         let Some(Ok(owner)) = file.strip_prefix(&prefix).map(str::parse::<u32>) else { continue };
         let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
-        if owner != std::process::id() && comm.unwrap_or_default().trim() != "mviewer" {
+        if owner != std::process::id() && comm.unwrap_or_default().trim() != "memlive" {
             let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// Records `pid` into `path` without the interface (`mviewer record`), until
+/// Records `pid` into `path` without the interface (`memlive record`), until
 /// the program exits, `duration` is over, or the user interrupts; with
 /// `--keep-last`, as a flight recorder.
 #[cfg(feature = "collect")]
@@ -703,10 +703,10 @@ fn record(
 ) -> Result<()> {
     let RecordArgs { path, duration, snapshots, filter, flight } = args;
     if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
-        bail!("`mviewer record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
+        bail!("`memlive record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
     }
     if poll.follow_forks {
-        bail!("`mviewer record` records one process: follow children with `mviewer attach -f --record FILE`");
+        bail!("`memlive record` records one process: follow children with `memlive attach -f --record FILE`");
     }
     // The flight recorder rolls in a file next to where it saves, which
     // must be able to give back its oldest part.
@@ -714,7 +714,7 @@ fn record(
     if let Some(rolling) = &rolling {
         remove_stale_rolling_files(path);
         let dir = rolling.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        mv_format::file::can_punch_holes(dir).context(
+        mlv_format::file::can_punch_holes(dir).context(
             "--keep-last rolls in a file whose oldest part is given back to the file system, which this one cannot \
              do (ext4, XFS, Btrfs and tmpfs can)",
         )?;
@@ -737,10 +737,10 @@ fn record(
     let (collected, filtering) = match filter {
         Some(filter) => {
             header.filter = Some(filter.describe());
-            let finder = Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid));
-            let mut filtering = mv_core::filter::Filtering::new(filter, Some(finder));
-            let (tx, rx) = mv_core::pipeline();
-            let thread = std::thread::Builder::new().name("mv-filter".into()).spawn(move || {
+            let finder = Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid));
+            let mut filtering = mlv_core::filter::Filtering::new(filter, Some(finder));
+            let (tx, rx) = mlv_core::pipeline();
+            let thread = std::thread::Builder::new().name("mlv-filter".into()).spawn(move || {
                 for msg in collected {
                     let msg = match msg {
                         Message::Events(events) => Message::Events(filtering.apply(events)),
@@ -759,9 +759,9 @@ fn record(
     };
     // What the recorder forwards, which the interface would show: read
     // here only to see the program exit.
-    let (forward, rx) = mv_core::pipeline();
+    let (forward, rx) = mlv_core::pipeline();
     let cfg = WriterConfig {
-        // The flight recorder's rolling file has a name mviewer made up:
+        // The flight recorder's rolling file has a name memlive made up:
         // nothing that exists there is opened.
         exclusive: rolling.is_some(),
         owner: invoking_user(),
@@ -769,12 +769,12 @@ fn record(
         forward_exit_only: true,
         // A flight recorder's saves hold a window: a summary of the whole
         // session would begin before it, and a replay makes its own.
-        summarizer: flight.is_none().then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory),
+        summarizer: flight.is_none().then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory),
         ..WriterConfig::default()
     };
     let recorder = match (&flight, &rolling) {
         (Some(f), Some(rolling)) => {
-            let config = mv_format::flight::FlightConfig {
+            let config = mlv_format::flight::FlightConfig {
                 keep: f.keep,
                 after: f.after,
                 triggers: f.triggers.clone(),
@@ -788,7 +788,7 @@ fn record(
     .with_context(|| format!("starting the recording at {}", path.display()))?;
     let stats = recorder.stats();
     // The program's own text, which may hold escape sequences.
-    let what = mv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
+    let what = mlv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
     match &flight {
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
@@ -800,7 +800,7 @@ fn record(
                 triggers.join(", "),
                 target.events
             );
-            if f.triggers.contains(&mv_format::flight::Trigger::Signal) {
+            if f.triggers.contains(&mlv_format::flight::Trigger::Signal) {
                 say!("  save now with: kill -USR1 {}", std::process::id());
             }
         }
@@ -818,7 +818,7 @@ fn record(
     let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
     // What collection says, printed as it comes: each message once, the
     // losses at the end.
-    let mut said = mv_core::Ledger::default();
+    let mut said = mlv_core::Ledger::default();
     let log = poll.message_log()?;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -827,7 +827,7 @@ fn record(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         for note in stats.take_notes() {
-            say!("{}", mv_core::text::printable_lines(&note));
+            say!("{}", mlv_core::text::printable_lines(&note));
         }
         if exit.is_some()
             || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
@@ -841,7 +841,7 @@ fn record(
                 "  {:.0} s: {} events, {}",
                 started.elapsed().as_secs_f64(),
                 load(&stats.events),
-                mv_core::units::format_size(load(&stats.bytes))
+                mlv_core::units::format_size(load(&stats.bytes))
             );
         }
     }
@@ -849,7 +849,7 @@ fn record(
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
         // Printed and logged here: the ledger holds it before it comes back
         // from the recorder below.
-        said.warning(monotonic_ns(), mv_core::Collector::Interface, why.into());
+        said.warning(monotonic_ns(), mlv_core::Collector::Interface, why.into());
         say!("{why}");
     }
     // What collection says as it stops is printed and logged too: the
@@ -865,11 +865,11 @@ fn record(
                 c.stop();
             }
         };
-        if std::thread::Builder::new().name("mv-stop".into()).spawn_scoped(s, stop).is_ok() {
+        if std::thread::Builder::new().name("mlv-stop".into()).spawn_scoped(s, stop).is_ok() {
             for msg in &rx {
                 record_message(&mut said, msg, log.as_ref(), pid, &target.name);
                 for note in stats.take_notes() {
-                    say!("{}", mv_core::text::printable_lines(&note));
+                    say!("{}", mlv_core::text::printable_lines(&note));
                 }
             }
         }
@@ -887,7 +887,7 @@ fn record(
             let finished = recorder.finish();
             let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
-                say!("{}", mv_core::text::printable_lines(&note));
+                say!("{}", mlv_core::text::printable_lines(&note));
             }
             if let Err(e) = finished {
                 say!("the flight recorder stopped: {e:#}");
@@ -907,9 +907,9 @@ fn record(
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
         (Some(k), Some(every)) if k.complete => say!(
-            "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: mviewer replay {}",
+            "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: memlive replay {}",
             load(&stats.events),
-            mv_core::units::format_size(load(&stats.bytes)),
+            mlv_core::units::format_size(load(&stats.bytes)),
             k.path.display(),
             k.path.display()
         ),
@@ -953,7 +953,7 @@ fn record(
     if !complete {
         bail!("the recording is incomplete");
     }
-    if mv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
+    if mlv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
         bail!("collection failed: a fault stopped every layer");
     }
     Ok(())
@@ -1000,15 +1000,15 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// what traces the allocations; and, whichever traces them, what neither would
 /// see.
 #[cfg(feature = "collect")]
-fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mv_trace::agent::Agent> {
+fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mlv_trace::agent::Agent> {
     let warn = |text: String| {
-        let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     };
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
     // What neither the agent nor uprobes would see, whichever traces the
     // program.
-    let linked = (root && poll.alloc != Alloc::Off).then(|| mv_trace::linked_allocators(&format!("/proc/{pid}/exe")));
+    let linked = (root && poll.alloc != Alloc::Off).then(|| mlv_trace::linked_allocators(&format!("/proc/{pid}/exe")));
     for text in linked.iter().flat_map(linked_unseen) {
         warn(text);
     }
@@ -1018,7 +1018,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     if !root {
         // Nor can eBPF trace them without root.
         warn(
-            "the agent is loaded into a running program only as root (run mviewer with sudo): allocations are not \
+            "the agent is loaded into a running program only as root (run memlive with sudo): allocations are not \
              traced"
                 .into(),
         );
@@ -1029,7 +1029,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         return None;
     }
     // What then traces the allocations: uprobes, where eBPF may run.
-    let instead = if poll.via == Via::Poll || !mv_trace::built_in() {
+    let instead = if poll.via == Via::Poll || !mlv_trace::built_in() {
         "allocations are not traced"
     } else {
         "its allocations are traced with uprobes"
@@ -1042,23 +1042,23 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     // An allocator linked into the program, which its code calls directly
     // (Rust's allocator crates): the agent sees none of its calls, which
     // uprobes on its functions would see. Asked for by name, the agent is
-    // loaded all the same, and mviewer says what it misses.
+    // loaded all the same, and memlive says what it misses.
     if let Some(linked) = &linked
         && !linked.probed.is_empty()
     {
         warn(linked_untraced(&linked.probed));
     }
     // Stacks are walked with the call frame information.
-    let cfg = mv_trace::agent::AgentConfig::default();
+    let cfg = mlv_trace::agent::AgentConfig::default();
     // A program under a seccomp filter is refused although the agent was asked
     // for by name, the only way it is loaded into a running program: the filter
     // could kill the program.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    match mv_trace::agent::Agent::inject(pid, &cfg) {
+    match mlv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => return Some(agent),
         // Killed meanwhile, as its threads stood stopped: why the loading
         // failed then says nothing of the program.
-        Err(_) if mv_proc::target::is_ending(pid) => {
+        Err(_) if mlv_proc::target::is_ending(pid) => {
             warn("the program ended while the agent was being loaded into it".into())
         }
         Err(e) => not_loaded(&format!("{e:#}")),
@@ -1071,24 +1071,24 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
 /// it cannot.
 #[cfg(feature = "collect")]
 fn injection_blocker(pid: u32) -> Option<&'static str> {
-    if !mv_trace::agent::built_in() {
-        return Some("this mviewer was built without the preload agent");
+    if !mlv_trace::agent::built_in() {
+        return Some("this memlive was built without the preload agent");
     }
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return Some("only on x86-64 and aarch64");
     }
     // Read as bytes: a path that is not UTF-8 is no reason to call the
     // program static.
-    let maps = mv_proc::mapped::read(pid).unwrap_or_default();
-    let libc = maps.iter().find(|m| m.is_file() && mv_proc::mapped::is_libc(m.file_name()));
+    let maps = mlv_proc::mapped::read(pid).unwrap_or_default();
+    let libc = maps.iter().find(|m| m.is_file() && mlv_proc::mapped::is_libc(m.file_name()));
     // Without a dynamic loader nothing can be opened in it; with a malloc
     // of its own, its own calls pass through no slot the agent could take.
     if libc.is_none() {
         Some("it is statically linked")
-    } else if libc.is_some_and(|m| mv_proc::mapped::is_musl(m.file_name())) {
+    } else if libc.is_some_and(|m| mlv_proc::mapped::is_musl(m.file_name())) {
         Some("its C library is musl, and the agent is built for glibc's")
-    } else if mv_trace::agent::defines_malloc(pid) {
-        Some(mv_trace::agent::OWN_MALLOC)
+    } else if mlv_trace::agent::defines_malloc(pid) {
+        Some(mlv_trace::agent::OWN_MALLOC)
     } else {
         None
     }
@@ -1098,7 +1098,7 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
 /// into it whose functions no symbol names, or any, when its file could not be
 /// searched for one.
 #[cfg(feature = "collect")]
-fn linked_unseen(linked: &mv_trace::Linked) -> Vec<String> {
+fn linked_unseen(linked: &mlv_trace::Linked) -> Vec<String> {
     let mut texts = Vec::new();
     if !linked.unnamed.is_empty() {
         let (it, its) = if linked.unnamed.len() == 1 { ("it", "its") } else { ("them", "their") };
@@ -1111,7 +1111,7 @@ fn linked_unseen(linked: &mv_trace::Linked) -> Vec<String> {
     }
     if let Some(why) = &linked.unread {
         texts.push(format!(
-            "mviewer could not look for an allocator linked into the program ({why}): one that the program calls \
+            "memlive could not look for an allocator linked into the program ({why}): one that the program calls \
              directly, never through malloc (a Rust allocator crate's), would not be traced"
         ));
     }
@@ -1152,14 +1152,14 @@ fn start_tracer(
     injected: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
-    exit: &Arc<mv_proc::exit::ExitWatch>,
-    pin: Option<&Arc<mv_proc::target::Pin>>,
-) -> Result<(Option<mv_trace::Tracer>, String)> {
+    exit: &Arc<mlv_proc::exit::ExitWatch>,
+    pin: Option<&Arc<mlv_proc::target::Pin>>,
+) -> Result<(Option<mlv_trace::Tracer>, String)> {
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
     let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
     let warn = |text: String| {
-        let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     };
     // Attached (no launch) without `--alloc-via`, the agent was left out: where
     // it could have traced what nothing else does, say so.
@@ -1184,18 +1184,18 @@ fn start_tracer(
             return Ok((None, String::new()));
         }
         Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
-        Via::Auto if !mv_trace::built_in() => {
-            untraced("this mviewer was built without eBPF, whose uprobes trace them");
+        Via::Auto if !mlv_trace::built_in() => {
+            untraced("this memlive was built without eBPF, whose uprobes trace them");
             return Ok((None, "built without eBPF".into()));
         }
         _ => {}
     }
-    let cfg = mv_trace::TraceConfig {
+    let cfg = mlv_trace::TraceConfig {
         alloc: match poll.alloc {
-            _ if agent => mv_trace::AllocMode::Off,
-            Alloc::Events => mv_trace::AllocMode::Events,
-            Alloc::State => mv_trace::AllocMode::State,
-            Alloc::Off => mv_trace::AllocMode::Off,
+            _ if agent => mlv_trace::AllocMode::Off,
+            Alloc::Events => mlv_trace::AllocMode::Events,
+            Alloc::State => mlv_trace::AllocMode::State,
+            Alloc::Off => mlv_trace::AllocMode::Off,
         },
         min_alloc: poll.min_alloc.unwrap_or(0),
         allocator_objects: launch.map(|l| l.allocator_objects.clone()).unwrap_or_default(),
@@ -1209,8 +1209,8 @@ fn start_tracer(
     // Children are followed from their fork: by the tracer, and for a
     // launched program, whose allocations the agent traces, by the agent
     // too, into the same stream.
-    let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
-    match mv_trace::Tracer::start(pid, cfg, tx.clone(), streams) {
+    let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
+    match mlv_trace::Tracer::start(pid, cfg, tx.clone(), streams) {
         Ok(t) => {
             if let Err(why) = &t.allocator
                 && poll.alloc != Alloc::Off
@@ -1242,9 +1242,9 @@ fn start_tracer(
 /// not hold yet, which it now holds, with what a heap walk left out. A kind of
 /// loss is said once, as it starts; `record` prints the totals at the end.
 #[cfg(feature = "collect")]
-fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
-    use mv_core::Body;
-    use mv_core::ledger::NoteKind;
+fn record_says(said: &mut mlv_core::Ledger, e: &mlv_core::Event) -> Vec<String> {
+    use mlv_core::Body;
+    use mlv_core::ledger::NoteKind;
     let before = said.notes().len();
     match &e.body {
         Body::Lost { loss, count } => said.lost(e.ts_ns, *loss, *count),
@@ -1252,7 +1252,7 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
         Body::Fault { from, stops, text } => said.fault(e.ts_ns, *from, *stops, text.clone()),
         Body::Collection { method } => said.collection(e.ts_ns, method.clone()),
         Body::HeapWalk(walk) => {
-            walk.left_out().for_each(|t| said.warning(e.ts_ns, mv_core::Collector::Walker, t.into()));
+            walk.left_out().for_each(|t| said.warning(e.ts_ns, mlv_core::Collector::Walker, t.into()));
         }
         _ => return Vec::new(),
     }
@@ -1272,29 +1272,29 @@ fn record_says(said: &mut mv_core::Ledger, e: &mv_core::Event) -> Vec<String> {
 /// `msg` holds it.
 #[cfg(feature = "collect")]
 fn record_message(
-    said: &mut mv_core::Ledger,
+    said: &mut mlv_core::Ledger,
     msg: Message,
-    log: Option<&mv_tui::messages::MessageLog>,
+    log: Option<&mlv_tui::messages::MessageLog>,
     pid: u32,
     name: &str,
-) -> Option<mv_core::ExitInfo> {
+) -> Option<mlv_core::ExitInfo> {
     match msg {
         Message::Events(events) => {
             for e in &events {
                 for text in record_says(said, e) {
-                    say!("{}", mv_core::text::printable_lines(&text));
+                    say!("{}", mlv_core::text::printable_lines(&text));
                     if let Some(log) = log {
                         log.write(e, pid, name, &text);
                     }
                 }
             }
             events.iter().find_map(|e| match e.body {
-                mv_core::Body::Exit(info) => Some(info),
+                mlv_core::Body::Exit(info) => Some(info),
                 _ => None,
             })
         }
         Message::Warning(w) => {
-            say!("warning: {}", mv_core::text::printable_lines(&w));
+            say!("warning: {}", mlv_core::text::printable_lines(&w));
             None
         }
         // Only a recorder without a model asks it, which this one has.
@@ -1302,26 +1302,26 @@ fn record_message(
     }
 }
 
-/// Keeps `why` mviewer stopped (see [`signals::stopped_by`]) as a warning
+/// Keeps `why` memlive stopped (see [`signals::stopped_by`]) as a warning
 /// of the interface: in the session's stream, which the recording keeps,
 /// and in the log of `--log`.
 #[cfg(feature = "collect")]
 fn stopped_by(
     why: &str,
     stream: &mpsc::SyncSender<Message>,
-    log: Option<&mv_tui::messages::MessageLog>,
+    log: Option<&mlv_tui::messages::MessageLog>,
     pid: u32,
     name: &str,
 ) {
-    let note = mv_core::Event::warning(monotonic_ns(), mv_core::Collector::Interface, why);
+    let note = mlv_core::Event::warning(monotonic_ns(), mlv_core::Collector::Interface, why);
     if let Some(log) = log {
-        log.write(&note, pid, name, &format!("warning: {}: {why}", mv_core::Collector::Interface.describe()));
+        log.write(&note, pid, name, &format!("warning: {}: {why}", mlv_core::Collector::Interface.describe()));
     }
     let _ = stream.send(Message::Events(vec![note]));
 }
 
-/// CLOCK_MONOTONIC, the clock of every event (mv-proc's, without needing
-/// mv-proc).
+/// CLOCK_MONOTONIC, the clock of every event (mlv-proc's, without needing
+/// mlv-proc).
 fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid, writable timespec.
@@ -1333,13 +1333,13 @@ fn recording_header(target: &TargetSummary) -> Header {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     Header {
-        version: mv_format::file::VERSION,
+        version: mlv_format::file::VERSION,
         // Who wrote it, which every build reads: this build, with the commit
         // build.rs found, the machine of the target, and how its changes were
         // collected.
-        origin: mv_format::Origin {
-            tool: format!("mviewer {}", env!("CARGO_PKG_VERSION")),
-            commit: env!("MVIEWER_COMMIT").into(),
+        origin: mlv_format::Origin {
+            tool: format!("memlive {}", env!("CARGO_PKG_VERSION")),
+            commit: env!("MEMLIVE_COMMIT").into(),
             arch: target.arch.clone(),
             page_size: target.page_size,
             collection: target.events.clone(),
@@ -1357,8 +1357,8 @@ fn recording_header(target: &TargetSummary) -> Header {
     }
 }
 
-/// The user mviewer works for when it runs as root through sudo, doas or
-/// pkexec: their user and group IDs. The files mviewer writes are handed
+/// The user memlive works for when it runs as root through sudo, doas or
+/// pkexec: their user and group IDs. The files memlive writes are handed
 /// to them, and the rewind buffer is kept in their runtime directory.
 fn invoking_user() -> Option<(u32, u32)> {
     // SAFETY: geteuid has no preconditions.
@@ -1397,7 +1397,7 @@ fn user_ids(user: User) -> Option<(u32, u32)> {
 }
 
 /// Where the temporary rewind recordings go: the runtime directory of the
-/// user mviewer works for, a RAM-backed tmpfs of their own on most systems,
+/// user memlive works for, a RAM-backed tmpfs of their own on most systems,
 /// else the temp directory. sudo, doas and pkexec remove `XDG_RUNTIME_DIR`
 /// from the environment, but the directory is still at /run/user/UID; the
 /// temp directory instead is shared by all users, often with a quota per
@@ -1414,25 +1414,25 @@ fn rewind_dir() -> PathBuf {
 }
 
 fn rewind_path(pid: u32) -> PathBuf {
-    rewind_dir().join(format!("mviewer-rewind-{pid}-{}.mvr", std::process::id()))
+    rewind_dir().join(format!("memlive-rewind-{pid}-{}.mlvr", std::process::id()))
 }
 
-/// Deletes rewind recordings left behind by mviewer processes that no
+/// Deletes rewind recordings left behind by memlive processes that no
 /// longer run (killed by a signal or for lack of memory, they could not
-/// clean up). Their names end in the pid of the mviewer that wrote them; a
+/// clean up). Their names end in the pid of the memlive that wrote them; a
 /// file that names this process is left from an earlier one with the same
 /// pid, since this one has not written it yet.
 fn remove_stale_rewind_files() {
     let Ok(entries) = std::fs::read_dir(rewind_dir()) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("mviewer-rewind-").and_then(|r| r.strip_suffix(".mvr")) else { continue };
+        let Some(rest) = name.strip_prefix("memlive-rewind-").and_then(|r| r.strip_suffix(".mlvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
-        // A buffer whose mviewer is gone: its pid is free, or another
+        // A buffer whose memlive is gone: its pid is free, or another
         // program's now. Where there is no /proc, none is known to live.
         let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
         let comm = comm.unwrap_or_default();
-        if owner == std::process::id() || comm.trim() != "mviewer" {
+        if owner == std::process::id() || comm.trim() != "memlive" {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1505,7 +1505,7 @@ fn quota_left(_dir: &Path, _uid: u32) -> Option<u64> {
     None
 }
 
-/// A launched program, terminated if mviewer fails before the poller (which
+/// A launched program, terminated if memlive fails before the poller (which
 /// then owns it) starts.
 #[cfg(feature = "collect")]
 struct ChildGuard(Option<std::process::Child>);
@@ -1519,13 +1519,13 @@ impl Drop for ChildGuard {
     }
 }
 
-/// A program started by `mviewer run`, held before it executes, with what
+/// A program started by `memlive run`, held before it executes, with what
 /// will trace it.
 #[cfg(feature = "collect")]
 struct Launch {
     held: launch::Held,
     /// The preload agent, when it traces the allocations.
-    agent: Option<mv_trace::agent::Agent>,
+    agent: Option<mlv_trace::agent::Agent>,
     /// For uprobes: the files whose allocator is probed before the program
     /// runs (its C library and malloc libraries, or a static executable).
     allocator_objects: Vec<String>,
@@ -1535,8 +1535,8 @@ struct Launch {
     notes: Vec<String>,
 }
 
-/// The header's description of a program mviewer started, `pid`. It has
-/// not executed yet, so /proc still shows a copy of mviewer: it is
+/// The header's description of a program memlive started, `pid`. It has
+/// not executed yet, so /proc still shows a copy of memlive: it is
 /// described from its command line.
 #[cfg(feature = "collect")]
 fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
@@ -1561,12 +1561,12 @@ enum ProgramIo<'a> {
     /// Away from the terminal, which the interface owns: input from
     /// /dev/null, output appended to the file or discarded.
     Away(Option<&'a Path>),
-    /// The terminal mviewer was started from, which the program keeps:
-    /// `mviewer serve`, whose interface runs elsewhere.
+    /// The terminal memlive was started from, which the program keeps:
+    /// `memlive serve`, whose interface runs elsewhere.
     Terminal,
 }
 
-/// Prepares `mviewer run`: decides how the allocations will be traced,
+/// Prepares `memlive run`: decides how the allocations will be traced,
 /// then forks the program and holds it before it executes.
 #[cfg(feature = "collect")]
 fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &LaunchArgs) -> Result<Launch> {
@@ -1599,7 +1599,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
     let agent_blocker: Option<String> = match &file {
-        _ if !mv_trace::agent::built_in() => Some("this mviewer was built without the preload agent".into()),
+        _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the preload agent".into()),
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
         // Measured with glibc 2.43: a user without the program's file
@@ -1614,7 +1614,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         Some(_) if loader_blocker.is_some() => loader_blocker.clone(),
         // A malloc library the agent follows; a malloc the program defines
         // itself is bound before any preloaded library.
-        Some(_) if mv_trace::defines_malloc(&path.to_string_lossy()) => Some(
+        Some(_) if mlv_trace::defines_malloc(&path.to_string_lossy()) => Some(
             "the program defines malloc itself (an allocator linked into it), which the loader binds before any \
              preloaded library"
                 .into(),
@@ -1623,11 +1623,11 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
     };
     // Allocators linked into the program, which its code calls directly
     // (Rust's allocator crates): the agent sees none of their calls, so as root
-    // uprobes trace the program instead, and without root mviewer says what is
+    // uprobes trace the program instead, and without root memlive says what is
     // not traced. A script's are its interpreter's.
     let linked = match &file {
-        Some(f) if !f.privileged && !f.script => mv_trace::linked_allocators(&path.to_string_lossy()),
-        _ => mv_trace::Linked::default(),
+        Some(f) if !f.privileged && !f.script => mlv_trace::linked_allocators(&path.to_string_lossy()),
+        _ => mlv_trace::Linked::default(),
     };
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
@@ -1651,7 +1651,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         }
         if poll.min_alloc.is_some() {
             notes.push(
-                "the agent reports every call: --min-alloc applies to eBPF, and to what `mviewer record --level \
+                "the agent reports every call: --min-alloc applies to eBPF, and to what `memlive record --level \
                  filtered` keeps"
                     .into(),
             );
@@ -1675,28 +1675,28 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
         notes.extend(linked_unseen(&linked));
     }
     let agent = if use_agent {
-        let cfg = mv_trace::agent::AgentConfig {
+        let cfg = mlv_trace::agent::AgentConfig {
             drop_when_full: args.on_full == OnFull::Drop,
             unwind: args.unwind == Unwind::Auto,
             free_stacks: !args.no_free_stacks,
             ..Default::default()
         };
-        Some(mv_trace::agent::Agent::create(&cfg)?)
+        Some(mlv_trace::agent::Agent::create(&cfg)?)
     } else {
         None
     };
     // The files whose allocator uprobes probe, placed before the program
     // runs: a statically linked program's own executable, or the C library
-    // a dynamically linked one will map, which need not be mviewer's, after the
-    // malloc libraries it will map (jemalloc, tcmalloc, mimalloc), which take
-    // malloc over from it. Without an answer, the probes go on mviewer's C
-    // library, and the tracer moves them once it sees what is mapped.
+    // a dynamically linked one will map, which need not be memlive's, after
+    // the malloc libraries it will map (jemalloc, tcmalloc, mimalloc), which
+    // take malloc over from it. Without an answer, the probes go on memlive's
+    // C library, and the tracer moves them once it sees what is mapped.
     let allocator_objects: Vec<String> = match &file {
         Some(f) if !use_agent && !f.dynamic => vec![path.to_string_lossy().into_owned()],
         Some(f) if !use_agent && root && poll.alloc != Alloc::Off && !f.privileged => {
             let name = |p: &Path| p.to_string_lossy().into_owned();
             let mut files: Vec<String> =
-                objects.iter().map(|(_, p)| name(p)).filter(|p| mv_trace::is_malloc_library(p)).collect();
+                objects.iter().map(|(_, p)| name(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
             files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| name(p)));
             files
         }
@@ -1711,7 +1711,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             // if it is a terminal, /dev/null or a named pipe the user may
             // write.
             let file = output
-                .map(|path| mv_format::output::open_program_output(path, invoking_user()))
+                .map(|path| mlv_format::output::open_program_output(path, invoking_user()))
                 .transpose()
                 .context("opening the file for the program's output")?;
             launch::command(program, rest, file)?
@@ -1733,7 +1733,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
 }
 
 /// The collectors of a session, from the program to the sequencer, and
-/// what an interface, in this process or another (`mviewer serve`), may ask
+/// what an interface, in this process or another (`memlive serve`), may ask
 /// of them.
 #[cfg(feature = "collect")]
 struct Collectors {
@@ -1744,29 +1744,29 @@ struct Collectors {
     sequencer: std::thread::JoinHandle<()>,
     /// What the interface shows, for the residency scanner.
     focus: Arc<Focus>,
-    walker: Option<mv_proc::heapwalk::HeapWalker>,
+    walker: Option<mlv_proc::heapwalk::HeapWalker>,
     /// Copies ranges of memory at marks (`X`).
-    capturer: Option<mv_proc::capture::Capturer>,
-    pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
+    capturer: Option<mlv_proc::capture::Capturer>,
+    pointers: Option<Arc<mlv_proc::pointers::ProcessPointers>>,
     residency: Option<ResidencyWatcher>,
-    access: Option<mv_proc::idle::AccessWatcher>,
-    sharing: Option<mv_proc::sharing::SharingWatcher>,
+    access: Option<mlv_proc::idle::AccessWatcher>,
+    sharing: Option<mlv_proc::sharing::SharingWatcher>,
     poller: Option<Poller>,
-    agent_reader: Option<mv_trace::agent::AgentReader>,
-    tracer: Option<mv_trace::Tracer>,
+    agent_reader: Option<mlv_trace::agent::AgentReader>,
+    tracer: Option<mlv_trace::Tracer>,
     /// A child followed from its fork: its stream belongs to the family,
     /// which forgets it when the collectors stop.
     family: Option<(Arc<Family>, u32)>,
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
-    _pin: Option<Arc<mv_proc::target::Pin>>,
+    _pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
 #[cfg(feature = "collect")]
 impl Collectors {
     /// Starts the collectors for `pid`. With `launch`, the program is held
     /// before it executes: tracing is set up first, then it is released.
-    /// `descendant` says that mviewer may stop and read the process without
+    /// `descendant` says that memlive may stop and read the process without
     /// root, being its ancestor: a child of a launched program. With
     /// `family`, the tracer and the agent follow the target's children
     /// from their fork. A child followed so comes with its `feed`: its events,
@@ -1781,13 +1781,13 @@ impl Collectors {
         family: Option<&Arc<Family>>,
         feed: Option<Feed>,
     ) -> Result<Collectors> {
-        // Pages of 4 KiB, which mviewer counts in.
-        mv_proc::target::check_page_size()?;
+        // Pages of 4 KiB, which memlive counts in.
+        mlv_proc::target::check_page_size()?;
         let mut cfg = poll.config()?;
         // The program is pinned before anything collects from it: should it
         // end, another process may get its pid, which nothing is then to
         // take for it. The poller has a launched program's exit status instead.
-        let (pin, unpinned) = match mv_proc::target::Pin::new(pid) {
+        let (pin, unpinned) = match mlv_proc::target::Pin::new(pid) {
             Ok(pin) => (Some(Arc::new(pin)), None),
             Err(e) => (None, Some(e)),
         };
@@ -1803,12 +1803,12 @@ impl Collectors {
         if launch.is_none() {
             cfg.pin = pin.clone();
         }
-        // How the program ends: of one mviewer did not start, its pin, made
-        // while it runs, has the kernel keep the status for mviewer.
+        // How the program ends: of one memlive did not start, its pin, made
+        // while it runs, has the kernel keep the status for memlive.
         let exit = Arc::new(match (&launch, &pin, &unpinned) {
-            (Some(_), _, _) => mv_proc::exit::ExitWatch::launched(pid),
-            (None, Some(pin), _) => mv_proc::exit::ExitWatch::attached(pin.clone()),
-            (None, None, why) => mv_proc::exit::ExitWatch::unpinned(
+            (Some(_), _, _) => mlv_proc::exit::ExitWatch::launched(pid),
+            (None, Some(pin), _) => mlv_proc::exit::ExitWatch::attached(pin.clone()),
+            (None, None, why) => mlv_proc::exit::ExitWatch::unpinned(
                 pid,
                 why.as_ref().unwrap_or(&std::io::Error::from_raw_os_error(libc::ESRCH)),
             ),
@@ -1820,17 +1820,17 @@ impl Collectors {
         let (tx, collected, sequencer) = match feed {
             Some(f) => {
                 // The child's reconciler starts from what it inherited.
-                let (sorted_tx, collected) = mv_core::pipeline();
-                let reconciler = f.seed.map(mv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
-                let window = mv_core::sequencer::window_ns();
-                let (sequencer, _) = mv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
+                let (sorted_tx, collected) = mlv_core::pipeline();
+                let reconciler = f.seed.map(mlv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
+                let window = mlv_core::sequencer::window_ns();
+                let (sequencer, _) = mlv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
                 (f.tx, collected, sequencer)
             }
             None => {
-                let (tx, unsorted) = mv_core::pipeline();
-                let (sorted_tx, collected) = mv_core::pipeline();
+                let (tx, unsorted) = mlv_core::pipeline();
+                let (sorted_tx, collected) = mlv_core::pipeline();
                 let (sequencer, _seq_stats) =
-                    mv_proc::sequencer::spawn(unsorted, sorted_tx, mv_core::sequencer::window_ns());
+                    mlv_proc::sequencer::spawn(unsorted, sorted_tx, mlv_core::sequencer::window_ns());
                 (tx, collected, sequencer)
             }
         };
@@ -1841,7 +1841,7 @@ impl Collectors {
                 "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
                  until collection stops"
             );
-            let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, text));
+            let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
         }
         // eBPF first, so that nothing the target does from the first /proc
         // snapshot on is missed. A child followed from its fork is traced by
@@ -1858,7 +1858,7 @@ impl Collectors {
         };
         let agent_injected = injected.is_some();
         // Its rings are read from now on, before eBPF starts: the agent
-        // records from its loading, and stops by itself if mviewer's
+        // records from its loading, and stops by itself if memlive's
         // heartbeat stands still for a few seconds. Should starting the rest
         // fail, dropping the reader detaches it.
         let mut agent_reader = None;
@@ -1867,7 +1867,7 @@ impl Collectors {
                 agent.follow_forks();
                 f.set_streaming();
             }
-            let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+            let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
             agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
         }
         let (tracer, why_not) = match fed {
@@ -1918,12 +1918,12 @@ impl Collectors {
                         agent.follow_forks();
                         f.set_streaming();
                     }
-                    let streams = family.map(|f| f.clone() as Arc<dyn mv_trace::Streams>);
+                    let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
                     agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
-                    let _ = tx.send(Message::warning(monotonic_ns(), mv_core::Collector::Setup, note));
+                    let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
                 }
                 Some(l.held.release()?)
             }
@@ -1956,7 +1956,7 @@ impl Collectors {
                 None => sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect(),
             };
             let hz = 1000 / polling.as_millis().max(1);
-            mv_proc::poller::Fallback {
+            mlv_proc::poller::Fallback {
                 failed,
                 interval: polling,
                 method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
@@ -1975,8 +1975,9 @@ impl Collectors {
         };
         // How changes are collected, from the start: the ledger keeps it,
         // and a change later.
-        let method = mv_core::Body::Collection { method: target.events.as_str().into() };
-        let _ = tx.send(Message::Events(vec![mv_core::Event::new(monotonic_ns(), mv_core::Source::Launcher, method)]));
+        let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
+        let _ =
+            tx.send(Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]));
         let focus = Arc::new(Focus::default());
         let maps = Arc::new(SharedMaps::default());
         // Residency first: it opens pagemap now, so a permission problem is
@@ -2008,12 +2009,12 @@ impl Collectors {
         // view, so they need them too.
         let access = residency
             .is_some()
-            .then(|| mv_proc::idle::AccessWatcher::spawn(pid, pin.clone(), maps.clone(), focus.clone(), tx.clone()));
+            .then(|| mlv_proc::idle::AccessWatcher::spawn(pid, pin.clone(), maps.clone(), focus.clone(), tx.clone()));
         let sharing = residency
             .is_some()
-            .then(|| mv_proc::sharing::SharingWatcher::spawn(pid, pin.clone(), maps, focus.clone(), tx.clone()));
+            .then(|| mlv_proc::sharing::SharingWatcher::spawn(pid, pin.clone(), maps, focus.clone(), tx.clone()));
         // The heap walker and pointer scans stop the program's threads with
-        // ptrace, which needs root or a program mviewer started (or one of
+        // ptrace, which needs root or a program memlive started (or one of
         // its descendants). When attaching while allocations are traced,
         // the walker walks once right away, so that the blocks from before
         // tracing are known: what fits in 100 ms. SAFETY: geteuid has no
@@ -2023,11 +2024,11 @@ impl Collectors {
             let traced =
                 (agent_injected || tracer.as_ref().is_some_and(|t| t.allocator.is_ok())) && poll.alloc != Alloc::Off;
             let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
-            mv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
+            mlv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
         });
-        let pointers = can_stop.then(|| Arc::new(mv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
+        let pointers = can_stop.then(|| Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
         // Copies of memory contents stop the threads too.
-        let capturer = can_stop.then(|| mv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
+        let capturer = can_stop.then(|| mlv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
         // The poller owns a launched child: it collects the exit status and
         // terminates the program when dropped.
         let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());
@@ -2085,7 +2086,7 @@ impl Collectors {
         drop(self.walker.take());
         drop(self.capturer.take());
         self.release_target();
-        mv_core::fault::join(self.sequencer);
+        mlv_core::fault::join(self.sequencer);
     }
 }
 
@@ -2095,10 +2096,10 @@ impl Collectors {
 #[cfg(feature = "collect")]
 fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
     let launched = launch.is_some();
-    // Told to stop, or its terminal closed, mviewer leaves as when the user
+    // Told to stop, or its terminal closed, memlive leaves as when the user
     // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
     // comes from elsewhere, or during the start.
-    signals::leave_on(&mv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
+    signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     // With -f, the tracer and the agent follow children from their fork.
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
@@ -2109,11 +2110,11 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
-        .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+        .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
     if let Some(log) = &log {
         app = app.with_log(log.clone());
     }
-    if !mv_proc::pagemap::soft_dirty_supported() {
+    if !mlv_proc::pagemap::soft_dirty_supported() {
         app = app.without_write_heat();
     }
     if let Some(f) = family.clone() {
@@ -2138,15 +2139,15 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     // The interface keeps the terminal, saying "stopping…", until the
     // collectors have stopped and the recordings are closed; what
     // collection said is printed after.
-    let procs = mv_tui::Processes::new(vec![(app, rx)]);
+    let procs = mlv_tui::Processes::new(vec![(app, rx)]);
     let (result, mut stopping) =
-        match mv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mv_tui::Follow)) {
+        match mlv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mlv_tui::Follow)) {
             Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
             Err(e) => (Err(e), None),
         };
     // Why the session ended, when it was not its user's choice, goes where
     // it can still be read: the recording and the log.
-    let hung_up = mv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
+    let hung_up = mlv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(why) = signals::stopped_by(hung_up) {
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
     }
@@ -2170,14 +2171,14 @@ fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<La
     // stop: a write that fails is no panic.
     {
         use std::io::Write as _;
-        let _ = write!(std::io::stderr(), "{}", mv_tui::messages::exit_report(&ends));
+        let _ = write!(std::io::stderr(), "{}", mlv_tui::messages::exit_report(&ends));
     }
     for k in &kept {
         say!("{}", k.report);
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        say!("replay them together with: mviewer replay {}", files.join(" "));
+        say!("replay them together with: memlive replay {}", files.join(" "));
     }
     result
 }
@@ -2189,7 +2190,7 @@ fn record_path(poll: &PollArgs, pid: u32, parent: Option<u32>) -> Option<(PathBu
     record_path_for(poll.record.as_ref(), poll.no_dvr, pid, parent)
 }
 
-/// [`record_path`] for `record` and `no_dvr` given apart (`mviewer view`).
+/// [`record_path`] for `record` and `no_dvr` given apart (`memlive view`).
 fn record_path_for(record: Option<&PathBuf>, no_dvr: bool, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
     match (record, no_dvr) {
         (Some(path), _) if parent.is_none() => Some((path.clone(), true)),
@@ -2208,19 +2209,19 @@ fn record_path_for(record: Option<&PathBuf>, no_dvr: bool, pid: u32, parent: Opt
 
 /// Starts sessions for the target's child processes when following them
 /// (`-f`), and stops them once the interface is done. Each child is collected
-/// as `mviewer attach` would collect it, with the same options, as soon as it
+/// as `memlive attach` would collect it, with the same options, as soon as it
 /// is reported.
 #[cfg(feature = "collect")]
 struct Follower {
     poll: PollArgs,
-    /// The children are mviewer's descendants (those of a launched
+    /// The children are memlive's descendants (those of a launched
     /// program), which it may stop and read without root.
     descendants: bool,
     /// The streams of children followed from their fork.
     family: Arc<Family>,
     /// The limits of the session's rewind buffers and how much each holds:
     /// a new buffer leaves room for what the others may still grow by.
-    buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
+    buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
     /// Collectors started in threads of their own come back here.
     started_tx: mpsc::Sender<Started>,
     started_rx: mpsc::Receiver<Started>,
@@ -2229,13 +2230,13 @@ struct Follower {
     /// recording it kept.
     finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
     /// `--log`, which the children's sessions write too.
-    log: Option<mv_tui::messages::MessageLog>,
+    log: Option<mlv_tui::messages::MessageLog>,
 }
 
 /// A child's collectors, started for the child, with its target summary
 /// and, for a child followed from its fork, its parent's model then.
 #[cfg(feature = "collect")]
-type Started = (u32, Result<(Collectors, TargetSummary, Option<mv_core::Model>), String>);
+type Started = (u32, Result<(Collectors, TargetSummary, Option<mlv_core::Model>), String>);
 
 #[cfg(feature = "collect")]
 struct FollowedChild {
@@ -2282,9 +2283,9 @@ impl Follower {
     fn new(
         poll: &PollArgs,
         descendants: bool,
-        buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
+        buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
         family: Arc<Family>,
-        log: Option<mv_tui::messages::MessageLog>,
+        log: Option<mlv_tui::messages::MessageLog>,
     ) -> Self {
         let (started_tx, started_rx) = mpsc::channel();
         Follower {
@@ -2301,7 +2302,7 @@ impl Follower {
     }
 
     fn reserved(&self) -> u64 {
-        let held = |s: &mv_format::recorder::RecordingStats| s.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let held = |s: &mlv_format::recorder::RecordingStats| s.bytes.load(std::sync::atomic::Ordering::Relaxed);
         self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
     }
 
@@ -2312,7 +2313,7 @@ impl Follower {
         child: u32,
         mut c: Collectors,
         target: TargetSummary,
-        inherited: Option<mv_core::Model>,
+        inherited: Option<mlv_core::Model>,
     ) -> Result<(App, mpsc::Receiver<Message>)> {
         let collected = c.collected.take().expect("not taken yet");
         let record = record_path(&self.poll, child, target.parent);
@@ -2321,12 +2322,12 @@ impl Follower {
             .with_clock(monotonic_ns)
             .with_focus(c.focus.clone())
             .with_memory(Box::new(ProcessMemory::new(child)))
-            .with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(child)))
+            .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(child)))
             .with_fork_snapshots(move |grandchild| family.copies(grandchild));
         if let Some(log) = &self.log {
             app = app.with_log(log.clone());
         }
-        if !mv_proc::pagemap::soft_dirty_supported() {
+        if !mlv_proc::pagemap::soft_dirty_supported() {
             app = app.without_write_heat();
         }
         if let Some(model) = &inherited {
@@ -2375,8 +2376,8 @@ impl Follower {
 }
 
 #[cfg(feature = "collect")]
-impl mv_tui::Follow for Follower {
-    fn follow(&mut self, child: u32, parent: u32, inherited: Option<mv_core::Model>) {
+impl mlv_tui::Follow for Follower {
+    fn follow(&mut self, child: u32, parent: u32, inherited: Option<mlv_core::Model>) {
         let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
         let family = self.family.clone();
         // A child followed from its fork has its events collected already,
@@ -2401,7 +2402,7 @@ impl mv_tui::Follow for Follower {
         };
         // Whatever happens, one answer comes back for the child (or its
         // thread goes away, see `finish`).
-        let spawned = std::thread::Builder::new().name("mv-follow".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("mlv-follow".into()).spawn(move || {
             let _ = tx.send((child, start().map_err(|e| format!("{e:#}"))));
         });
         if let Err(e) = spawned {
@@ -2409,7 +2410,7 @@ impl mv_tui::Follow for Follower {
         }
     }
 
-    fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {
+    fn started(&mut self) -> Vec<(u32, Result<mlv_tui::sessions::Session, String>)> {
         let mut out = Vec::new();
         while let Ok((child, result)) = self.started_rx.try_recv() {
             let session = result.and_then(|(c, target, inherited)| {
@@ -2456,16 +2457,16 @@ fn start_recording(
     collected: mpsc::Receiver<Message>,
     app: &mut App,
     marks: mpsc::SyncSender<Message>,
-    initial: Option<mv_core::Model>,
+    initial: Option<mlv_core::Model>,
 ) -> Result<Recording> {
     let Some((path, kept)) = record else {
         *app = std::mem::replace(app, App::new(target.clone())).with_marks(marks);
         return Ok((collected, None, None));
     };
-    let (to_ui, rx) = mv_core::pipeline();
-    // The recording belongs to the user mviewer works for. The temporary
-    // rewind buffer, whose name mviewer chose, may be in a directory that
-    // user can write while mviewer runs as root: nothing that already
+    let (to_ui, rx) = mlv_core::pipeline();
+    // The recording belongs to the user memlive works for. The temporary
+    // rewind buffer, whose name memlive chose, may be in a directory that
+    // user can write while memlive runs as root: nothing that already
     // exists there is opened. It is capped; a recording asked for with
     // --record is not.
     let owner = invoking_user();
@@ -2479,7 +2480,7 @@ fn start_recording(
     // A recording that is kept ends with the summary of its timeline, so
     // that replaying it later need not read all of it: the interface's
     // timeline, handed over with its model, or the writer's.
-    let summarizer = (*kept && !outside).then_some(mv_tui::history::summarizer as mv_format::SummarizerFactory);
+    let summarizer = (*kept && !outside).then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
     let cfg = WriterConfig { exclusive: !*kept, owner, summarizer, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
@@ -2531,13 +2532,13 @@ fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>)
         n => format!(
             ", with the memory contents kept at {n} mark{} ({}): it holds whatever that memory held",
             if n == 1 { "" } else { "s" },
-            mv_core::units::format_size(stats.captured_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            mlv_core::units::format_size(stats.captured_bytes.load(std::sync::atomic::Ordering::Relaxed))
         ),
     };
     let mut report = match &finished {
         Ok(()) => format!(
-            "recorded {events} events ({}) to {}{contents}; replay with: mviewer replay {}",
-            mv_core::units::format_size(bytes),
+            "recorded {events} events ({}) to {}{contents}; replay with: memlive replay {}",
+            mlv_core::units::format_size(bytes),
             path.display(),
             path.display()
         ),
@@ -2585,7 +2586,7 @@ fn replay(files: &[PathBuf]) -> Result<()> {
         // `g` finds functions by name in the program's files, read where
         // the recording says they were: only where they were recorded.
         #[cfg(feature = "collect")]
-        let app = app.with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::new(None)));
+        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::new(None)));
         let mut app = app.replaying(Player::new(reader));
         if recovered {
             let status = match unread {
@@ -2594,7 +2595,7 @@ fn replay(files: &[PathBuf]) -> Result<()> {
                     "{} was not closed properly; recovered up to its last {} (a chunk cut short or damaged, and \
                      what follows it), which could not be read",
                     file.display(),
-                    mv_core::units::format_size(n)
+                    mlv_core::units::format_size(n)
                 ),
             };
             app.set_status(status);
@@ -2604,7 +2605,7 @@ fn replay(files: &[PathBuf]) -> Result<()> {
         sessions.push((app, rx));
     }
     let n = sessions.len();
-    let mut procs = mv_tui::Processes::new(sessions);
+    let mut procs = mlv_tui::Processes::new(sessions);
     procs.shared_clock = same_boot(&boots);
     if n > 1 {
         let text = if procs.shared_clock {
@@ -2617,7 +2618,7 @@ fn replay(files: &[PathBuf]) -> Result<()> {
         };
         procs.shown().set_status(text);
     }
-    mv_tui::run_with(procs, None)
+    mlv_tui::run_with(procs, None)
 }
 
 /// When the machine that made a recording booted, in nanoseconds since
@@ -2637,38 +2638,38 @@ fn same_boot(boots: &[i128]) -> bool {
     boots.iter().all(|b| (b - boots[0]).abs() <= SLACK_NS)
 }
 
-/// The preload agent's part of `mviewer doctor`: whether it is built in, and
+/// The preload agent's part of `memlive doctor`: whether it is built in, and
 /// whether it starts inside a program.
 #[cfg(feature = "collect")]
 fn agent_checks() -> (String, Vec<doctor::Check>) {
     use doctor::{Check, Status};
-    let title = "Preload agent for `mviewer run`".to_string();
-    if !mv_trace::agent::built_in() {
+    let title = "Preload agent for `memlive run`".to_string();
+    if !mlv_trace::agent::built_in() {
         let detail = "built without it (its build failed; see the build warnings)".into();
         return (title, vec![Check { label: "agent built in".into(), status: Status::No, detail }]);
     }
-    let check = match mv_trace::agent::self_test() {
+    let check = match mlv_trace::agent::self_test() {
         Ok(detail) => Check { label: "agent starts".into(), status: Status::Yes, detail },
         Err(e) => Check { label: "agent starts".into(), status: Status::No, detail: format!("{e:#}") },
     };
     (title, vec![check])
 }
 
-/// The eBPF part of `mviewer doctor`: as root, it loads every program, so that
+/// The eBPF part of `memlive doctor`: as root, it loads every program, so that
 /// the kernel's verifier has its say.
 #[cfg(feature = "collect")]
 fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     use doctor::{Check, Status};
     let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
     let mut checks = Vec::new();
-    let built = mv_trace::built_in();
+    let built = mlv_trace::built_in();
     checks.push(check(
         "programs built in",
         if built { Status::Yes } else { Status::No },
         if built {
-            "this mviewer contains its eBPF programs".into()
+            "this memlive contains its eBPF programs".into()
         } else {
-            "built without nightly Rust or bpf-linker (see crates/mv-ebpf/README.md)".into()
+            "built without nightly Rust or bpf-linker (see crates/mlv-ebpf/README.md)".into()
         },
     ));
     let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
@@ -2685,14 +2686,14 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         checks.push(check(
             "programs load",
             Status::Unknown,
-            "run `sudo mviewer doctor` to try loading them (tracefs and BPF need root)".into(),
+            "run `sudo memlive doctor` to try loading them (tracefs and BPF need root)".into(),
         ));
         return ("eBPF tracing".into(), checks);
     }
     if !built {
         return ("eBPF tracing".into(), checks);
     }
-    match mv_trace::probe() {
+    match mlv_trace::probe() {
         Ok(results) => {
             let ok = results.iter().filter(|(_, r)| r.is_ok()).count();
             checks.push(check(
@@ -2709,12 +2710,12 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         Err(e) => checks.push(check("programs load", Status::No, format!("{e:#}"))),
     }
     // What tracing allocations will cost a program here, per call.
-    match mv_trace::uprobe_cost() {
+    match mlv_trace::uprobe_cost() {
         Ok(c) => checks.push(check(
             "uprobe cost",
             Status::Yes,
             format!(
-                "{:.1} µs per malloc (entry and return probes), {:.1} µs per free, measured on mviewer itself",
+                "{:.1} µs per malloc (entry and return probes), {:.1} µs per free, measured on memlive itself",
                 c.entry_and_return_ns / 1e3,
                 c.entry_ns / 1e3
             ),
@@ -2724,32 +2725,32 @@ fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     ("eBPF tracing".into(), checks)
 }
 
-/// The process the user picks from a list of those mviewer may watch (all
+/// The process the user picks from a list of those memlive may watch (all
 /// of them as root), or None if they leave.
 #[cfg(feature = "collect")]
 fn pick_process() -> Result<Option<u32>> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    mv_tui::picker::pick(uid)
+    mlv_tui::picker::pick(uid)
 }
 
 /// Runs the command, and prints its error as Rust prints one returned by
-/// `main`, through [`mv_core::text::printable_lines`]: an error's context
+/// `main`, through [`mlv_core::text::printable_lines`]: an error's context
 /// may hold the program's text, such as its name or a file it maps, whose
 /// escape sequences the terminal would act on.
 fn main() -> std::process::ExitCode {
     // A collector's panic is its guard's to report, as a fault of the
     // session; others are told as Rust tells them, or, while the interface owns
     // the terminal, kept for after it.
-    mv_core::fault::install_hook();
+    mlv_core::fault::install_hook();
     let result = run_command();
-    for kept in mv_core::fault::kept() {
-        say!("mviewer: {}", mv_core::text::printable_lines(&kept));
+    for kept in mlv_core::fault::kept() {
+        say!("memlive: {}", mlv_core::text::printable_lines(&kept));
     }
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            say!("Error: {}", mv_core::text::printable_lines(&format!("{e:?}")));
+            say!("Error: {}", mlv_core::text::printable_lines(&format!("{e:?}")));
             std::process::ExitCode::FAILURE
         }
     }
@@ -2803,16 +2804,16 @@ fn run_command() -> Result<()> {
             let flight = match keep_last {
                 Some(keep) => {
                     let mut triggers =
-                        save_on.iter().map(|s| mv_format::flight::Trigger::parse(s)).collect::<Result<Vec<_>>>()?;
+                        save_on.iter().map(|s| mlv_format::flight::Trigger::parse(s)).collect::<Result<Vec<_>>>()?;
                     if triggers.is_empty() {
-                        triggers = vec![mv_format::flight::Trigger::Crash, mv_format::flight::Trigger::Signal];
+                        triggers = vec![mlv_format::flight::Trigger::Crash, mlv_format::flight::Trigger::Signal];
                     }
                     Some(FlightArgs { keep, after: after.unwrap_or(Duration::from_secs(5)), triggers })
                 }
                 None => None,
             };
             let snapshots = (level == Level::Snapshots).then_some(every);
-            let filter = mv_core::filter::Filter { threads, sites, min_size: poll.min_alloc.unwrap_or(0) };
+            let filter = mlv_core::filter::Filter { threads, sites, min_size: poll.min_alloc.unwrap_or(0) };
             let filter = match level {
                 Level::Filtered if filter.keeps_all() => {
                     bail!("--level filtered keeps the blocks that --thread, --site or --min-alloc select: give one")
@@ -2840,7 +2841,7 @@ fn run_command() -> Result<()> {
         Command::Serve { pid, socket, stay, poll, launch, command } => {
             poll.config()?;
             if poll.record.is_some() {
-                bail!("--record belongs to `mviewer view`, which records what it shows");
+                bail!("--record belongs to `memlive view`, which records what it shows");
             }
             if poll.log.is_some() {
                 bail!("--log belongs to `attach`, `run`, `top` and `record`: serve shows nothing, its viewers do");

@@ -2,9 +2,9 @@
 //! them, runs in glibc's secure mode (`AT_SECURE`): measured with glibc
 //! 2.43, its loader then runs the program under `LD_TRACE_LOADED_OBJECTS`
 //! rather than list its libraries, and ignores LD_PRELOAD without a word.
-//! So `mviewer run` and `record --` neither ask its loader, which would
+//! So `memlive run` and `record --` neither ask its loader, which would
 //! execute it an extra time, nor preload the agent, and say why, as for a
-//! setuid program. Root gives the program its capability; mviewer then runs
+//! setuid program. Root gives the program its capability; memlive then runs
 //! as the user who ran sudo.
 #![cfg(feature = "collect")]
 
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// Appends a line to `LOG` each time its main runs.
 const PROGRAM: &str = r#"
@@ -34,7 +34,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str, owner: (u32, u32)) -> Dir {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mviewer-caps-{what}-{}", std::process::id()));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("memlive-caps-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::chown(&dir, Some(owner.0), Some(owner.1)).unwrap();
@@ -48,7 +48,7 @@ impl Drop for Dir {
     }
 }
 
-/// The user who ran sudo, for mviewer to run as; None if not under sudo
+/// The user who ran sudo, for memlive to run as; None if not under sudo
 /// as root.
 fn invoking_user() -> Option<(u32, u32)> {
     // SAFETY: geteuid has no preconditions.
@@ -73,13 +73,13 @@ fn give_capability(path: &Path) {
     assert_eq!(set, 0, "setting the capability: {}", std::io::Error::last_os_error());
 }
 
-/// `mviewer record -- PROGRAM`, run as the user who ran sudo, on a program
-/// with a file capability: the program runs once, and mviewer says why the
+/// `memlive record -- PROGRAM`, run as the user who ran sudo, on a program
+/// with a file capability: the program runs once, and memlive says why the
 /// agent is not used.
 #[test]
 fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     let Some(user) = invoking_user() else {
-        eprintln!("skipped: needs root under sudo, to give a file capabilities and run mviewer as the user");
+        eprintln!("skipped: needs root under sudo, to give a file capabilities and run memlive as the user");
         return;
     };
     let dir = Dir::new("record", user);
@@ -92,10 +92,10 @@ fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
         return;
     }
     give_capability(&program);
-    let mut cmd = Command::new(MVIEWER);
+    let mut cmd = Command::new(MEMLIVE);
     cmd.arg("record")
         .arg("-o")
-        .arg(dir.0.join("r.mvr"))
+        .arg(dir.0.join("r.mlvr"))
         .arg("--")
         .arg(&program)
         .uid(user.0)
@@ -108,19 +108,19 @@ fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     for var in ["SUDO_UID", "SUDO_GID", "SUDO_USER", "PKEXEC_UID", "DOAS_USER"] {
         cmd.env_remove(var);
     }
-    let mut mviewer = cmd.spawn().expect("starting mviewer");
-    let mut stderr = mviewer.stderr.take().unwrap();
+    let mut memlive = cmd.spawn().expect("starting memlive");
+    let mut stderr = memlive.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
     });
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mviewer.try_wait().unwrap().is_none() {
+    while memlive.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
-            let _ = mviewer.kill();
-            let _ = mviewer.wait();
-            panic!("mviewer record did not end with its program");
+            let _ = memlive.kill();
+            let _ = memlive.wait();
+            panic!("memlive record did not end with its program");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -129,5 +129,5 @@ fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     assert_eq!(executions, 1, "the program was executed {executions} times:\n{printed}");
     let said = "warning: setting up: allocations are not traced: the program has file capabilities (setcap), so for a \
                 user without them the loader runs it in secure mode, which ignores LD_PRELOAD, and uprobes need root";
-    assert!(printed.contains(said), "mviewer did not say {said:?}:\n{printed}");
+    assert!(printed.contains(said), "memlive did not say {said:?}:\n{printed}");
 }

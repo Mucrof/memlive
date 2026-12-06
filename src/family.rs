@@ -17,7 +17,7 @@
 //! At most [`MAX_STREAMS`] streams are open at once, from the fork until the
 //! child's session stops or the interface declines the child: the interface
 //! shows at most that many children next to the target, and a program that
-//! forks thousands of times a second would otherwise make mviewer open a
+//! forks thousands of times a second would otherwise make memlive open a
 //! stream, start a sequencer and copy the parent's model for each child. The
 //! others are reported in their parent's events only, as the interface does
 //! when it has no room.
@@ -27,16 +27,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use mv_core::{Message, Source};
+use mlv_core::{Message, Source};
 
 /// Most streams open at once: as many children as the interface shows
 /// besides the target.
-pub const MAX_STREAMS: usize = mv_tui::sessions::MAX_PROCESSES - 1;
+pub const MAX_STREAMS: usize = mlv_tui::sessions::MAX_PROCESSES - 1;
 
 /// Messages a child's stream holds before its readers wait: more than a
 /// pipeline stage, since nothing reads it until the interface has followed
 /// the child, a tenth of a second or more after the fork.
-const STREAM_DEPTH: usize = 4 * mv_core::PIPELINE_DEPTH;
+const STREAM_DEPTH: usize = 4 * mlv_core::PIPELINE_DEPTH;
 
 /// A child's stream.
 struct Stream {
@@ -59,7 +59,7 @@ pub struct Feed {
     pub events: Receiver<Message>,
     /// The address space the child starts with (see
     /// `Model::address_space`), for its reconciler; set by the follower.
-    pub seed: Option<mv_core::Model>,
+    pub seed: Option<mlv_core::Model>,
     /// The child started as a copy of its parent (a fork).
     pub copy: bool,
     /// eBPF traces the child's address space (and the agent, its heap).
@@ -70,7 +70,7 @@ pub struct Feed {
 #[derive(Default)]
 pub struct Family {
     streams: Mutex<HashMap<u32, Stream>>,
-    /// Set once mviewer quits: no new child is followed.
+    /// Set once memlive quits: no new child is followed.
     closed: AtomicBool,
     /// A reader follows children from their fork: a child without a
     /// stream is then not followed at all (see [`Family::followable`]).
@@ -127,7 +127,7 @@ impl Family {
     }
 
     /// The eBPF reader that follows children from their fork says it
-    /// failed by setting `failed` (see `mv_trace::Tracer::failed`).
+    /// failed by setting `failed` (see `mlv_trace::Tracer::failed`).
     pub fn set_ebpf_failed(&self, failed: Arc<AtomicBool>) {
         let _ = self.ebpf_failed.set(failed);
     }
@@ -157,7 +157,7 @@ impl Family {
         self.streams().iter().filter(|(_, s)| s.events.is_some()).map(|(&c, _)| c).collect()
     }
 
-    /// Mviewer quits: no new child is followed, and the streams no session
+    /// Memlive quits: no new child is followed, and the streams no session
     /// took are closed, so that no reader waits for room in one.
     pub fn close_all(&self) {
         self.closed.store(true, Ordering::Release);
@@ -165,7 +165,7 @@ impl Family {
     }
 }
 
-impl mv_trace::Streams for Family {
+impl mlv_trace::Streams for Family {
     fn open(&self, _parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
         self.open_for(child, copy, source)
     }

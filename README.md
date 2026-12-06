@@ -1,4 +1,4 @@
-# mviewer
+# memlive
 
 A live, zoomable view of a Linux process's memory, in the terminal. It shows
 the whole address space as a grid of colored cells aligned to addresses,
@@ -7,9 +7,9 @@ thread and allocation as they change. Sessions can be recorded, rewound
 while they run, and replayed later.
 
 ```
-mviewer attach PID          # watch a running process
-mviewer top                 # pick one from a list, by memory or by growth
-mviewer run -- cmd args     # start a program and watch it from its first instruction
+memlive attach PID           # watch a running process
+memlive top                  # pick one from a list, by memory or by growth
+memlive run -- cmd args      # start a program and watch it from its first instruction
 ```
 
 ## What it shows
@@ -28,8 +28,8 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   color, `o`), and how much of it is mapped or, in heaps, held by live
   blocks (bar height, `f`). A minimap of the whole address space (`M`) is
   an image where the terminal shows images (kitty's protocol or sixel,
-  asked of the terminal when mviewer starts, tmux's own sixel included)
-  and braille everywhere else; `MVIEWER_GRAPHICS=off` keeps braille.
+  asked of the terminal when memlive starts, tmux's own sixel included)
+  and braille everywhere else; `MEMLIVE_GRAPHICS=off` keeps braille.
 - **Allocations**: every malloc, free and realloc with its call stack and
   thread, and the blocks from before tracing started, found by walking
   glibc's heap (glibc 2.30 to 2.43, linked dynamically or statically, a
@@ -44,7 +44,7 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   cache. Per site: how long its
   blocks live, how many are temporary, and its live bytes over time, with
   the sites that only grow (the usual sign of a leak) ranked first.
-- **Wrong frees**: a program started by mviewer has every free checked: a
+- **Wrong frees**: a program started by memlive has every free checked: a
   double free, or a free of the inside of a block or of no block at all,
   is reported even when glibc then ends the program, and `E` shows the
   latest with the call stacks of the frees.
@@ -55,14 +55,14 @@ mviewer run -- cmd args     # start a program and watch it from its first instru
   view shows them when the session is paused or replayed.
 - **Child processes** (`-f`): each child the program forks or spawns gets a
   session of its own; `P` switches between them. A child of a program
-  started with `mviewer run`, or of one attached as root, is traced from
+  started with `memlive run`, or of one attached as root, is traced from
   its fork, and starts with its parent's memory and heap blocks. All the
   processes share one clock: pausing, moving in time or playing moves every
   one of them, and `P` shows the next at the same moment.
 
 The Help tab (`?`) explains every color and key. The mouse works too: a
 click moves the cursor, a drag selects, the wheel zooms
-(`MVIEWER_NO_MOUSE=1` leaves the mouse to the terminal).
+(`MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal).
 
 ## Privileges
 
@@ -70,55 +70,55 @@ click moves the cursor, a drag selects, the wheel zooms
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
-| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until mviewer ends), until the last fixes to its loading are made. The cost is shown live |
-| Heap walk, pointer scans | programs mviewer started | any process |
+| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until memlive ends), until the last fixes to its loading are made. The cost is shown live |
+| Heap walk, pointer scans | programs memlive started | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
-`sudo mviewer serve PID` collects as root and `mviewer view SOCKET` shows it
-as yourself, with your terminal and files. `mviewer serve -- cmd args`
+`sudo memlive serve PID` collects as root and `memlive view SOCKET` shows it
+as yourself, with your terminal and files. `memlive serve -- cmd args`
 starts a program without root that keeps this terminal, for interactive
-programs (a shell, Python's prompt), watched with `mviewer view` from
+programs (a shell, Python's prompt), watched with `memlive view` from
 another. Serve takes `-f` too, and any number of viewers, one after the
 other or at once: a viewer that connects later starts from the state the
 program is in. Serve ends with its last viewer, unless `--stay` keeps it
-collecting for a viewer to come back; `mviewer view --record FILE` records
-what it shows. `mviewer doctor [PID]` reports what this machine allows and
+collecting for a viewer to come back; `memlive view --record FILE` records
+what it shows. `memlive doctor [PID]` reports what this machine allows and
 what tracing costs on it.
 
-Call stacks of a program mviewer starts, or attaches to through the
+Call stacks of a program memlive starts, or attaches to through the
 agent, are walked with the call frame information that compilers emit
 for every function, so they are whole whether or not the program keeps
 frame pointers (plain `gcc -O2` and Rust's release builds do not): about
 0.1 to 0.25 µs a call, its rules found once per return address and kept.
 `--unwind fp` walks frame pointers alone, a little cheaper, and exact
 only where every function on the stack keeps one. Attached as root
-through uprobes, stacks follow frame pointers, and mviewer unwinds the
+through uprobes, stacks follow frame pointers, and memlive unwinds the
 frames of code without them from a copy of the stack above each call, as
 far as it reaches. Programs on a malloc library such as jemalloc
 or mimalloc are traced too, their C++ operators new and delete included:
 without root the preload agent calls their allocator after recording each
 call. As root, uprobes also follow an allocator linked into the program
 (tcmalloc built in, or the C functions Rust's allocator crates call) and
-static programs, which the agent cannot come before; without root mviewer
+static programs, which the agent cannot come before; without root memlive
 says that their allocations are not traced. A program stripped of its
 symbol table hides the functions of Rust's allocator crates from both:
-mviewer then says that their allocations are not traced, as root too.
+memlive then says that their allocations are not traced, as root too.
 
 ## Trust model
 
-mviewer treats the program it watches as hostile, and recordings made by
+memlive treats the program it watches as hostile, and recordings made by
 others too: under sudo it reads what they hold as root. What it reads, and
 what it does with each:
 
-| Input | What mviewer does with it |
+| Input | What memlive does with it |
 |---|---|
 | The program's memory | Read as data (heap walks, pointer scans, the hex view), never run. A heap walk checks every size and address it reads, and has 100 ms when attaching and one second when asked for with `W`, from the moment it starts to stop the program's threads to the moment it has let the last go, every try included: a damaged or crafted heap, or one too large, ends it early, saying where, and the threads go on. `A` walks the whole heap however long that takes; a damaged heap still ends it at the first record that cannot be. |
 | Text from the program and its `/proc` files: its name, command line and threads' names, the paths it maps, its functions, its marks | Printed with what a terminal would act on (escape sequences, bidirectional-text controls) escaped, and taken out of every frame of the interface; a CSV field that would start a formula is written as text. |
 | The program's files: the executable and the libraries it maps | Parsed for symbols, call frame information and probes, as root under sudo. Each is opened as the very file mapped, through `/proc/PID/map_files` as root or inside the program's root otherwise, and read only if it is a regular file of at most 1 GiB with the mapping's inode: a file replaced since it was mapped, or a link put at its path (to a device, a FIFO or another file), is never read in its place. |
-| The rings shared with the preload agent, which the program can write | Read by mviewer, which may run as root, as the program's data: every size comes from mviewer's own settings, a record that does not add up is counted lost, the memory files are sealed against resizing, the descriptors copied on attach are checked, and a process the records name as the program's child is followed only once the kernel confirms it is. |
+| The rings shared with the preload agent, which the program can write | Read by memlive, which may run as root, as the program's data: every size comes from memlive's own settings, a record that does not add up is counted lost, the memory files are sealed against resizing, the descriptors copied on attach are checked, and a process the records name as the program's child is followed only once the kernel confirms it is. |
 | Recordings made by others | Each chunk's sizes are bounded (1 GiB) and its CRC-32 checked before it is decompressed: a damaged chunk is refused, and in a recording recovered without its index, what follows the first damaged chunk is counted as unread. Their text is shown as a program's is. Otherwise a crafted file is read as a genuine one. |
 
-What mviewer writes as root belongs to the user who ran sudo: a
+What memlive writes as root belongs to the user who ran sudo: a
 recording, an export or a program's output is made with that user's
 identity, so only where they may write, without following a link at its
 name, and an existing file of root's, or one with a second name (a hard
@@ -126,7 +126,7 @@ link), is refused; a program's output may also go to a terminal,
 `/dev/null` or a named pipe the user may write, which is written as it
 is. The socket of `serve` is that user's
 alone, mode 0600: only that user and root are served. But every process
-of that user is served, not only `mviewer view`: any program they run
+of that user is served, not only `memlive view`: any program they run
 can connect and do what a viewer does, even where Yama's `ptrace_scope`
 would keep it from tracing the program itself.
 
@@ -179,15 +179,15 @@ once the stream has waited 30 seconds for it, which it never does while
 the program is too quiet to fill the 8 MiB waiting for that viewer.
 Serve ends with its last viewer unless `--stay` keeps it.
 
-Until mviewer gives up root where it does not need it, never start a program you
-do not trust with `sudo mviewer run`, or with `record` or `serve` and the
-program after `--`: it runs as root. Under `sudo mviewer attach` the interface
-and the parsers of the program's files run as root too; `sudo mviewer serve PID`
-with `mviewer view SOCKET` as yourself keeps the interface out of root, while
-the collector still parses the program's files as root. Two more items keep
-mviewer's own end from harming the program: an agent left behind when mviewer
-dies, which stops itself once mviewer's heartbeat has stood still for five
-seconds, and an injection interrupted by its death.
+Until memlive gives up root where it does not need it, never start a program
+you do not trust with `sudo memlive run`, or with `record` or `serve` and the
+program after `--`: it runs as root. Under `sudo memlive attach` the interface
+and the parsers of the program's files run as root too;
+`sudo memlive serve PID` with `memlive view SOCKET` as yourself keeps the
+interface out of root, while the collector still parses the program's files as
+root. Two more items keep memlive's own end from harming the program: an agent
+left behind when memlive dies, which stops itself once memlive's heartbeat has
+stood still for five seconds, and an injection interrupted by its death.
 
 ## Recording
 
@@ -199,12 +199,12 @@ cursor's moment. To keep a session, add `--record FILE` to `attach` or `run`, or
 record without the interface:
 
 ```
-mviewer record -o out.mvr --duration 10m -- cmd args
-mviewer record -p PID -o out.mvr --level snapshots --every 30s
-mviewer record -o out.mvr --level filtered --site make_buffer --thread TID --min-alloc 4K -- cmd
-mviewer record -o leak.mvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
-mviewer replay out.mvr [child.mvr ...]
-mviewer export out.mvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
+memlive record -o out.mlvr --duration 10m -- cmd args
+memlive record -p PID -o out.mlvr --level snapshots --every 30s
+memlive record -o out.mlvr --level filtered --site make_buffer --thread TID --min-alloc 4K -- cmd
+memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
+memlive replay out.mlvr [child.mlvr ...]
+memlive export out.mlvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
 The recordings of a program and its children (`-f`) replay together on one
@@ -216,7 +216,7 @@ their frees and everything else the program did. The flight recorder
 (`--keep-last`) keeps only the latest minutes and writes a recording only
 when something worth keeping happens (`--save-on`): the resident memory,
 the heap or a site above a limit, a mark the program sets, `kill -USR1` to
-mviewer, the program's crash or end. It saves the minutes before and a few
+memlive, the program's crash or end. It saves the minutes before and a few
 seconds after (`--after`), and goes on for the next time. A recording ends with a
 summary of its timeline and of what each part touched, so that a replay
 opens at once and the history of an address (`B`) reads only the parts
@@ -227,9 +227,9 @@ end; `jsonl` writes the events, one JSON object per line, for scripts.
 
 ## Programs can describe themselves
 
-`include/mviewer.h` lets a C or C++ program name its own pools and mark
-moments. It costs nothing when mviewer is not there, works through the
-preload agent under `mviewer run`, and through USDT probes when attaching
+`include/memlive.h` lets a C or C++ program name its own pools and mark
+moments. It costs nothing when memlive is not there, works through the
+preload agent under `memlive run`, and through USDT probes when attaching
 as root.
 
 ## Building
@@ -238,11 +238,11 @@ as root.
 cargo build --release
 ```
 
-builds `target/release/mviewer` with stable Rust (1.88 or later: edition
+builds `target/release/memlive` with stable Rust (1.88 or later: edition
 2024 with let chains), including the preload agent. The eBPF programs need a nightly
-toolchain with `rust-src` and `bpf-linker` (see `crates/mv-ebpf/README.md`);
-without them the build warns and mviewer polls /proc instead.
-`MVIEWER_NO_EBPF=1` skips them on purpose. Linux on x86-64 or 64-bit ARM
+toolchain with `rust-src` and `bpf-linker` (see `crates/mlv-ebpf/README.md`);
+without them the build warns and memlive polls /proc instead.
+`MEMLIVE_NO_EBPF=1` skips them on purpose. Linux on x86-64 or 64-bit ARM
 (aarch64), glibc for the allocator layer.
 
 On an ARM machine the same command builds for it. From an x86-64 machine,
@@ -253,10 +253,10 @@ with Debian's or Ubuntu's `gcc-aarch64-linux-gnu` installed (and
 cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-builds `target/aarch64-unknown-linux-gnu/release/mviewer`, with its agent and
+builds `target/aarch64-unknown-linux-gnu/release/memlive`, with its agent and
 eBPF programs. Two things differ on ARM: write heat needs the kernel's
 soft-dirty bits, which arm64 kernels do not keep so far, so `c` skips it
-there (`mviewer doctor` says whether a kernel keeps them); and mviewer
+there (`memlive doctor` says whether a kernel keeps them); and memlive
 counts memory in pages of 4 KiB, so it does not watch programs on kernels
 built with pages of 16 or 64 KiB (it says so; replaying works anywhere).
 
@@ -265,7 +265,7 @@ cargo build --release --no-default-features
 ```
 
 builds a viewer without the collectors, which only replays recordings,
-shows what `mviewer serve` sends (over a forwarded socket, say) and
+shows what `memlive serve` sends (over a forwarded socket, say) and
 exports: for looking at a recording on another system. It is checked to
 compile for macOS; finding functions by name (`g`) is left out there,
 since the traced program's files are on the machine that traced it.
@@ -278,12 +278,12 @@ cargo test --workspace --release
 
 runs everything that needs no root, the launch test of the preload agent
 included. The tests that trace with eBPF, stop threads or use idle page
-tracking need root; build them, then run each from `crates/mv-testbed`:
+tracking need root; build them, then run each from `crates/mlv-testbed`:
 
 ```
-cargo test -p mv-testbed --release --no-run
-cd crates/mv-testbed
-sudo ../../target/release/build/mv-testbed/*/out/heap-[0-9a-f]* --test-threads=1   # and drift, walk, access, ...
+cargo test -p mlv-testbed --release --no-run
+cd crates/mlv-testbed
+sudo ../../target/release/build/mlv-testbed/*/out/heap-[0-9a-f]* --test-threads=1  # and drift, walk, access, ...
 ```
 
 Three scripts there run what a single machine cannot: `glibc-matrix.sh`
@@ -294,5 +294,5 @@ test, root tests included, in an emulated 64-bit ARM machine (QEMU) booting
 Ubuntu's arm64 kernel, for an x86-64 machine (see the script for how it is
 set up and what the tests are built with).
 
-`cargo run --release -p mv-core --example apply_bench` and `sequence_bench`
+`cargo run --release -p mlv-core --example apply_bench` and `sequence_bench`
 measure the model and the sequencer.

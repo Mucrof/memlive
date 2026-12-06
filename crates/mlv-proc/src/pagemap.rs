@@ -1,0 +1,334 @@
+//! Reading page residency through `/proc/<pid>/pagemap`.
+//!
+//! Two methods exist. Since Linux 6.7 the `PAGEMAP_SCAN` ioctl walks the
+//! target's page tables and returns *runs* of consecutive pages that share
+//! the same state, which is exactly what the model stores and costs almost
+//! nothing for untouched memory. Older kernels only offer reading the file
+//! itself: eight bytes per page, whatever its state, so scanning a 1 GiB
+//! mapping means reading 2 MiB. The scanner uses the ioctl when the kernel
+//! supports it and falls back to reading otherwise.
+//!
+//! Opening pagemap needs only ptrace *read* access, so this works without
+//! root for processes of the same user. Without CAP_SYS_ADMIN the kernel hides
+//! physical frame numbers, which memlive does not need.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+
+use anyhow::{Context, Result};
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
+
+/// Whether the kernel keeps soft-dirty bits, which write heat needs: x86-64
+/// kernels may, arm64 ones do not so far. Asked once, of memlive's own memory:
+/// a page just mapped and written reads soft-dirty in pagemap where the kernel
+/// keeps the bits, and never where it does not.
+pub fn soft_dirty_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let size = PAGE_SIZE as usize;
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: a private anonymous page of memlive's own, unmapped below.
+        let page =
+            unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        if page == libc::MAP_FAILED {
+            return false;
+        }
+        // SAFETY: the page is mapped, writable and ours.
+        unsafe { std::ptr::write_volatile(page.cast::<u8>(), 1) };
+        let mut entry = [0u8; 8];
+        let read =
+            File::open("/proc/self/pagemap").and_then(|f| f.read_exact_at(&mut entry, page as u64 / PAGE_SIZE * 8));
+        // SAFETY: the page mapped above, which nothing else uses.
+        unsafe { libc::munmap(page, size) };
+        read.is_ok() && u64::from_le_bytes(entry) & (1 << 55) != 0
+    })
+}
+
+// Values from include/uapi/linux/fs.h.
+const PAGE_IS_FILE: u64 = 1 << 2;
+const PAGE_IS_PRESENT: u64 = 1 << 3;
+const PAGE_IS_SWAPPED: u64 = 1 << 4;
+const PAGE_IS_PFNZERO: u64 = 1 << 5;
+const PAGE_IS_HUGE: u64 = 1 << 6;
+const PAGE_IS_SOFT_DIRTY: u64 = 1 << 7;
+const PAGE_IS_GUARD: u64 = 1 << 8;
+
+/// `_IOWR('f', 16, struct pm_scan_arg)`: direction bits 3 (read and write),
+/// a 96-byte argument, type 'f', number 16.
+const PAGEMAP_SCAN: libc::c_ulong = (3 << 30) | (96 << 16) | ((b'f' as libc::c_ulong) << 8) | 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PageRegion {
+    start: u64,
+    end: u64,
+    categories: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PmScanArg {
+    size: u64,
+    flags: u64,
+    start: u64,
+    end: u64,
+    walk_end: u64,
+    vec: u64,
+    vec_len: u64,
+    max_pages: u64,
+    category_inverted: u64,
+    category_mask: u64,
+    category_anyof_mask: u64,
+    return_mask: u64,
+}
+
+/// Pages that matter: anything present, swapped out or guarded. Pages in
+/// none of these states were never touched, and are left out of the result
+/// so that untouched memory costs nothing to report.
+const ANY_OF: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_GUARD;
+/// Categories reported back. Soft-dirty only while write heat is collected
+/// (see [`PageScanner::set_soft_dirty`]): until memlive clears the bits,
+/// every page the program ever wrote is soft-dirty, and reporting that would
+/// only split otherwise identical runs.
+const RETURNED: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_FILE | PAGE_IS_PFNZERO | PAGE_IS_HUGE | PAGE_IS_GUARD;
+
+/// Runs are collected this many at a time per ioctl call.
+const REGIONS_PER_CALL: usize = 4096;
+/// Raw pagemap entries are read this many at a time (512 KiB of entries).
+const RAW_ENTRIES_PER_READ: usize = 65536;
+
+fn flags_from_categories(c: u64) -> PageFlags {
+    let mut f = 0;
+    let mut set = |cat: u64, bit: u8| {
+        if c & cat != 0 {
+            f |= bit;
+        }
+    };
+    set(PAGE_IS_PRESENT, PageFlags::PRESENT);
+    set(PAGE_IS_SWAPPED, PageFlags::SWAPPED);
+    set(PAGE_IS_FILE, PageFlags::FILE);
+    set(PAGE_IS_PFNZERO, PageFlags::ZERO);
+    set(PAGE_IS_HUGE, PageFlags::HUGE);
+    set(PAGE_IS_SOFT_DIRTY, PageFlags::SOFT_DIRTY);
+    set(PAGE_IS_GUARD, PageFlags::GUARD);
+    PageFlags(f)
+}
+
+/// Decodes one raw pagemap entry (Documentation/admin-guide/mm/pagemap.rst):
+/// bit 63 present, 62 swapped, 61 file-page or shared-anonymous, 58 guard
+/// region, 55 soft-dirty (kept only if `soft_dirty`). The zero page and huge
+/// pages cannot be recognised this way without root, so the fallback never
+/// reports them.
+fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
+    let mut f = 0;
+    if soft_dirty && e & (1 << 55) != 0 && e & (3 << 62) != 0 {
+        f |= PageFlags::SOFT_DIRTY;
+    }
+    if e & (1 << 63) != 0 {
+        f |= PageFlags::PRESENT;
+    }
+    if e & (1 << 62) != 0 {
+        f |= PageFlags::SWAPPED;
+    }
+    if e & (1 << 61) != 0 && f != 0 {
+        f |= PageFlags::FILE;
+    }
+    if e & (1 << 58) != 0 {
+        f |= PageFlags::GUARD;
+    }
+    PageFlags(f)
+}
+
+/// Appends a run, merging it with the previous one when they touch and
+/// share the same flags.
+fn push_run(out: &mut Vec<PageRun>, run: PageRun) {
+    if let Some(last) = out.last_mut()
+        && last.end == run.start
+        && last.flags == run.flags
+    {
+        last.end = run.end;
+        return;
+    }
+    out.push(run);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// The PAGEMAP_SCAN ioctl (Linux 6.7 and later).
+    Scan,
+    /// Reading eight bytes per page from the pagemap file.
+    Read,
+}
+
+impl Method {
+    pub fn label(self) -> &'static str {
+        match self {
+            Method::Scan => "PAGEMAP_SCAN",
+            Method::Read => "pagemap read (slow fallback)",
+        }
+    }
+}
+
+pub struct PageScanner {
+    file: File,
+    method: Method,
+    regions: Vec<PageRegion>,
+    entries: Vec<u8>,
+    soft_dirty: bool,
+}
+
+impl PageScanner {
+    /// Opens the target's pagemap and finds out which method works.
+    pub fn open(pid: u32) -> Result<PageScanner> {
+        let file =
+            File::open(format!("/proc/{pid}/pagemap")).with_context(|| format!("opening /proc/{pid}/pagemap"))?;
+        let mut scanner = PageScanner {
+            file,
+            method: Method::Scan,
+            regions: vec![PageRegion::default(); REGIONS_PER_CALL],
+            entries: Vec::new(),
+            soft_dirty: false,
+        };
+        // Probe with the first page of the address space, which is never
+        // mapped: the ioctl succeeds with no runs if the kernel has it.
+        let mut probe = Vec::new();
+        if let Err(e) = scanner.scan_ioctl(0, PAGE_SIZE, 0, &mut probe) {
+            match e.raw_os_error() {
+                Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => scanner.method = Method::Read,
+                _ => return Err(anyhow::Error::from(e).context("probing PAGEMAP_SCAN")),
+            }
+        }
+        Ok(scanner)
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// Uses a specific method, for tests and benchmarks of the fallback.
+    pub fn set_method(&mut self, method: Method) {
+        self.method = method;
+    }
+
+    /// Whether scans report which pages are soft-dirty: written since the
+    /// target's soft-dirty bits were last cleared (write heat).
+    pub fn set_soft_dirty(&mut self, on: bool) {
+        self.soft_dirty = on;
+    }
+
+    /// Scans `[start, end)` (page-aligned, inside one mapping, below the top
+    /// of user space), appending runs to `out`. Stops early once
+    /// `max_pages` pages with some state have been reported (0 means no
+    /// limit) and returns the address where the scan stopped, which is `end`
+    /// when the whole range was covered. Bounding the work this way bounds
+    /// how long the target's memory-map lock is held by one call.
+    pub fn scan(&mut self, start: u64, end: u64, max_pages: u64, out: &mut Vec<PageRun>) -> io::Result<u64> {
+        match self.method {
+            Method::Scan => self.scan_ioctl(start, end, max_pages, out),
+            Method::Read => self.scan_read(start, end, max_pages, out),
+        }
+    }
+
+    fn scan_ioctl(&mut self, start: u64, end: u64, max_pages: u64, out: &mut Vec<PageRun>) -> io::Result<u64> {
+        let mut pos = start;
+        let mut reported = 0u64;
+        while pos < end {
+            let mut arg = PmScanArg {
+                size: std::mem::size_of::<PmScanArg>() as u64,
+                start: pos,
+                end,
+                vec: self.regions.as_mut_ptr() as u64,
+                vec_len: self.regions.len() as u64,
+                max_pages: if max_pages == 0 { 0 } else { max_pages.saturating_sub(reported).max(1) },
+                category_anyof_mask: ANY_OF,
+                return_mask: RETURNED | if self.soft_dirty { PAGE_IS_SOFT_DIRTY } else { 0 },
+                ..Default::default()
+            };
+            // SAFETY: `arg` is a valid pm_scan_arg whose `vec` points to
+            // `vec_len` writable page_region structs owned by `self`.
+            let n = unsafe { libc::ioctl(self.file.as_raw_fd(), PAGEMAP_SCAN, &mut arg as *mut PmScanArg) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for r in &self.regions[..n as usize] {
+                reported += (r.end - r.start) / PAGE_SIZE;
+                push_run(out, PageRun { start: r.start, end: r.end, flags: flags_from_categories(r.categories) });
+            }
+            let walk_end = arg.walk_end.min(end);
+            if walk_end <= pos {
+                return Ok(pos);
+            }
+            pos = walk_end;
+            // The kernel stops either because the output array is full (go
+            // on) or because max_pages was reached (stop here).
+            if max_pages != 0 && reported >= max_pages {
+                break;
+            }
+        }
+        Ok(pos)
+    }
+
+    fn scan_read(&mut self, start: u64, end: u64, max_pages: u64, out: &mut Vec<PageRun>) -> io::Result<u64> {
+        let mut pos = start;
+        let mut reported = 0u64;
+        while pos < end {
+            let pages = ((end - pos) / PAGE_SIZE).min(RAW_ENTRIES_PER_READ as u64) as usize;
+            self.entries.resize(pages * 8, 0);
+            let n = self.file.read_at(&mut self.entries, (pos / PAGE_SIZE) * 8)?;
+            let got = n / 8;
+            if got == 0 {
+                return Ok(pos);
+            }
+            for (i, raw) in self.entries[..got * 8].as_chunks::<8>().0.iter().enumerate() {
+                let flags = flags_from_entry(u64::from_le_bytes(*raw), self.soft_dirty);
+                if !flags.is_empty() {
+                    let page = pos + i as u64 * PAGE_SIZE;
+                    push_run(out, PageRun { start: page, end: page + PAGE_SIZE, flags });
+                    reported += 1;
+                }
+            }
+            pos += got as u64 * PAGE_SIZE;
+            if max_pages != 0 && reported >= max_pages {
+                break;
+            }
+        }
+        Ok(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_number_matches_the_kernel_header() {
+        // _IOWR('f', 16, struct pm_scan_arg) as computed by the C macros.
+        assert_eq!(PAGEMAP_SCAN, 0xc060_6610);
+        assert_eq!(std::mem::size_of::<PmScanArg>(), 96);
+        assert_eq!(std::mem::size_of::<PageRegion>(), 24);
+    }
+
+    #[test]
+    fn decodes_raw_entries() {
+        assert_eq!(flags_from_entry(1 << 63, false), PageFlags(PageFlags::PRESENT));
+        assert_eq!(flags_from_entry((1 << 63) | (1 << 61), false), PageFlags(PageFlags::PRESENT | PageFlags::FILE));
+        assert_eq!(flags_from_entry(1 << 61, false), PageFlags(0), "file bit alone means nothing");
+        assert_eq!(flags_from_entry(1 << 62, false), PageFlags(PageFlags::SWAPPED));
+        let dirty = (1 << 63) | (1 << 55);
+        assert_eq!(flags_from_entry(dirty, false), PageFlags(PageFlags::PRESENT), "only while heat is collected");
+        assert_eq!(flags_from_entry(dirty, true), PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY));
+    }
+
+    #[test]
+    fn merges_adjacent_identical_runs() {
+        let p = PageFlags(PageFlags::PRESENT);
+        let mut v = Vec::new();
+        push_run(&mut v, PageRun { start: 0, end: 4096, flags: p });
+        push_run(&mut v, PageRun { start: 4096, end: 8192, flags: p });
+        push_run(&mut v, PageRun { start: 8192, end: 12288, flags: PageFlags(PageFlags::SWAPPED) });
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].end, 8192);
+    }
+}

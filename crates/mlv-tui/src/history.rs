@@ -1,0 +1,869 @@
+//! Time: the timeline, looking at the past, and watching a cell.
+//!
+//! A live session normally shows the model as it is now. With a recording
+//! running (by default a temporary one, "live DVR"), the user can stop
+//! following the present and look at any earlier moment, while collection and
+//! recording continue underneath. A replayed recording is the same thing
+//! without a present to return to.
+
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use mlv_core::{Body, Event, Model, Source};
+use mlv_format::{Player, RecordingStats};
+
+/// What the interface shows.
+#[derive(Debug)]
+pub enum Mode {
+    /// The present, updated as events arrive.
+    Live,
+    /// A copy of the present taken when the user paused, in sessions without
+    /// a recording (there is no past to move through).
+    Frozen(Box<Model>),
+    /// A moment of the recording, reconstructed by the player.
+    History { playing: bool, speed: f64 },
+}
+
+/// What a process shows, for those sharing its clock to show the same: the
+/// process shown sets it, the others follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// The present.
+    Live,
+    /// The present when the user paused, in sessions without a recording.
+    Paused,
+    /// A moment of the recordings.
+    At(u64),
+}
+
+/// The recording being written, for the timeline title.
+#[derive(Clone, Debug)]
+pub struct RecordingInfo {
+    pub path: PathBuf,
+    pub stats: Arc<RecordingStats>,
+    /// False for the temporary recording behind live rewind, which is
+    /// deleted when memlive exits.
+    pub kept: bool,
+}
+
+/// What the timeline draws: RSS, the live heap and the rate of events
+/// over time, the marks, and the programs the target executed; and, for
+/// the Threads tab, how many allocations and frees each thread made.
+///
+/// Time is cut into buckets of [`Timeline::bucket_ns`] from `start`: per
+/// bucket, the number of events and the lowest, highest and latest RSS and
+/// live heap. When [`MAX_BUCKETS`] of them no longer span the session they
+/// double in length, merged two by two, so that however long the session,
+/// no peak is lost: only when it happened gets coarser.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Timeline {
+    /// Events in each bucket.
+    pub events: Vec<u32>,
+    /// RSS in each bucket, from the counters events.
+    pub rss: Vec<Extremes>,
+    /// Live bytes of the traced heap in each bucket, after each event.
+    pub heap: Vec<Extremes>,
+    pub bucket_ns: u64,
+    /// The bucket the latest event went to, `[start, end)` and its index,
+    /// so that the next one in it costs a comparison rather than a
+    /// division.
+    bucket: (u64, u64, usize),
+    /// Per thread, its allocations and frees over time.
+    pub threads: HashMap<u32, ThreadSeries>,
+    /// Per site, by name, its live bytes over time.
+    pub sites: HashMap<String, SiteSeries>,
+    /// Recorded time of the next sample of the model.
+    pub next_sample_ns: u64,
+    pub marks: Vec<Mark>,
+    /// Each exec of a new program: an epoch, with the program's name.
+    pub execs: Vec<(u64, Arc<str>)>,
+    /// The first event, or the moment a forked child's session started
+    /// from its parent's model.
+    pub start: Option<u64>,
+    pub end: u64,
+    /// Where time is counted from when several processes share one clock: the
+    /// start of the first of them. A child that started later then draws its
+    /// timeline over the same span, and "+12.5s" is the same moment in every
+    /// process.
+    pub origin: Option<u64>,
+}
+
+impl Default for Timeline {
+    fn default() -> Timeline {
+        Timeline {
+            events: Vec::new(),
+            rss: Vec::new(),
+            heap: Vec::new(),
+            bucket_ns: FIRST_BUCKET_NS,
+            bucket: (0, 0, 0),
+            threads: HashMap::new(),
+            sites: HashMap::new(),
+            next_sample_ns: 0,
+            marks: Vec::new(),
+            execs: Vec::new(),
+            start: None,
+            end: 0,
+            origin: None,
+        }
+    }
+}
+
+/// A moment the user (`m`) or the program (`MLV_MARK`, include/memlive.h)
+/// named.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Mark {
+    pub t: u64,
+    pub label: Arc<str>,
+    /// Set by the user rather than by the program. A program can mark many
+    /// moments a second; the user's few marks are named first.
+    pub own: bool,
+    /// Set while looking at the past, and kept for this session only: no
+    /// event records it, so a recording's summary leaves it out.
+    #[serde(skip)]
+    pub session: bool,
+}
+
+/// The lowest, highest and latest value a quantity took in a bucket of
+/// time; an empty bucket has `min > max`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Extremes {
+    pub min: u64,
+    pub max: u64,
+    pub last: u64,
+}
+
+impl Extremes {
+    pub const EMPTY: Extremes = Extremes { min: u64::MAX, max: 0, last: 0 };
+
+    pub fn point(v: u64) -> Extremes {
+        Extremes { min: v, max: v, last: v }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.min > self.max
+    }
+
+    /// Takes in a later value.
+    #[inline]
+    pub fn add(&mut self, v: u64) {
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.last = v;
+    }
+
+    /// Takes in what a later bucket saw.
+    pub fn merge(&mut self, later: &Extremes) {
+        if !later.is_empty() {
+            self.min = self.min.min(later.min);
+            self.max = self.max.max(later.max);
+            self.last = later.last;
+        }
+    }
+}
+
+/// Keep the thread series bounded; halving them keeps their running totals.
+const MAX_SAMPLES: usize = 8192;
+
+/// Buckets of the timeline before they double: at the first length, 164
+/// seconds; an hour takes buckets of 320 ms. Each costs 52 bytes.
+pub const MAX_BUCKETS: usize = 16384;
+
+/// How often the model is sampled for the threads' rates, in recorded time.
+pub const SAMPLE_NS: u64 = 250_000_000;
+
+/// The length of the timeline's buckets at first: what the full-screen
+/// timeline can zoom in to.
+pub const FIRST_BUCKET_NS: u64 = 10_000_000;
+
+/// What the model said at a moment, for the threads' rates; and, from a
+/// replay, what the heap did since the previous sample (a live session
+/// takes the heap in at each event instead).
+#[derive(Clone, Debug, Default)]
+pub struct Sample {
+    pub ts_ns: u64,
+    /// The traced heap's live bytes, per [`FIRST_BUCKET_NS`] of time that
+    /// changed it, from its start.
+    pub heap: Vec<(u64, Extremes)>,
+    pub threads: Vec<ThreadSample>,
+    /// Live bytes per site, by the Sites tab's names. Stacks not named yet are
+    /// left out until they are.
+    pub sites: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadSample {
+    pub tid: u32,
+    /// Allocations it made and frees it did, since tracing started.
+    pub allocs: u64,
+    pub frees: u64,
+}
+
+impl Sample {
+    /// The threads of the model as it is at `ts_ns`.
+    pub fn of(model: &Model, ts_ns: u64) -> Sample {
+        let heap = model.heap();
+        if heap.since_ns.is_none() {
+            return Sample { ts_ns, ..Sample::default() };
+        }
+        let threads = heap
+            .threads()
+            .iter()
+            .map(|(&tid, t)| ThreadSample { tid, allocs: t.tally.allocs, frees: t.frees_done })
+            .collect();
+        let mut sites: HashMap<String, u64> = HashMap::new();
+        for (&stack, t) in heap.sites() {
+            // A placeholder name would leave a series of its own behind.
+            if heap.stack(stack).is_some_and(|st| !st.frames.is_empty() && st.names.is_empty()) {
+                continue;
+            }
+            *sites.entry(crate::heapview::site_name(heap, stack)).or_default() += t.live_bytes;
+        }
+        for (pool, t) in heap.pools() {
+            sites.insert(format!("pool: {pool}"), t.live_bytes);
+        }
+        Sample { ts_ns, heap: Vec::new(), threads, sites: sites.into_iter().collect() }
+    }
+}
+
+/// A site's live bytes over time, at the moments they changed.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct SiteSeries {
+    /// `(time, live bytes)`.
+    pub points: Vec<(u64, u64)>,
+}
+
+/// How a site's live bytes went over its history up to a moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trend {
+    /// No point lies below the highest before it by more than a 64th of
+    /// that, and the last is higher than the first: the sign of a leak.
+    pub only_grows: bool,
+    /// Bytes a second, from the first point to the last.
+    pub rate: f64,
+}
+
+/// The least history a trend is told from.
+pub const TREND_MIN_NS: u64 = 10_000_000_000;
+
+impl SiteSeries {
+    /// The live bytes at `t`: those of the latest point not after it.
+    pub fn at(&self, t: u64) -> Option<u64> {
+        let i = self.points.partition_point(|p| p.0 <= t);
+        i.checked_sub(1).map(|i| self.points[i].1)
+    }
+
+    /// Its trend over the points up to `t`, if they span at least
+    /// [`TREND_MIN_NS`].
+    pub fn trend(&self, t: u64) -> Option<Trend> {
+        let upto = &self.points[..self.points.partition_point(|p| p.0 <= t)];
+        let (&(t0, first), &(_, last)) = (upto.first()?, upto.last()?);
+        let span = t.saturating_sub(t0);
+        if span < TREND_MIN_NS {
+            return None;
+        }
+        let mut high = 0u64;
+        let mut dips = false;
+        for &(_, v) in upto {
+            dips |= v < high - high / 64;
+            high = high.max(v);
+        }
+        Some(Trend { only_grows: !dips && last > first, rate: (last as f64 - first as f64) / (span as f64 / 1e9) })
+    }
+}
+
+impl Timeline {
+    /// The trend of every site with enough history at `t`, by name.
+    pub fn site_trends(&self, t: u64) -> HashMap<String, Trend> {
+        self.sites.iter().filter_map(|(name, series)| Some((name.clone(), series.trend(t)?))).collect()
+    }
+}
+
+/// Points a site's series keeps before it keeps every other one.
+const MAX_SITE_SAMPLES: usize = 2048;
+
+/// A thread's allocations and frees over time, as running totals at the
+/// moments they changed.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ThreadSeries {
+    /// `(time, allocations, frees)`.
+    pub points: Vec<(u64, u64, u64)>,
+}
+
+impl ThreadSeries {
+    /// The running totals at `t`: those of the latest point not after it.
+    fn at(&self, t: u64) -> Option<(u64, u64, u64)> {
+        let i = self.points.partition_point(|p| p.0 <= t);
+        i.checked_sub(1).map(|i| self.points[i])
+    }
+
+    /// Allocations and frees a second over `(t - span, t]`, from the
+    /// points nearest each end.
+    pub fn rates(&self, t: u64, span: u64) -> (f64, f64) {
+        let (Some(now), before) = (self.at(t), self.at(t.saturating_sub(span))) else { return (0.0, 0.0) };
+        let before = before.unwrap_or((t.saturating_sub(span), 0, 0));
+        let secs = span as f64 / 1e9;
+        (now.1.saturating_sub(before.1) as f64 / secs, now.2.saturating_sub(before.2) as f64 / secs)
+    }
+}
+
+impl Timeline {
+    pub fn observe(&mut self, e: &Event) {
+        self.start.get_or_insert(e.ts_ns);
+        self.end = self.end.max(e.ts_ns);
+        let b = self.bucket_of(e.ts_ns);
+        self.events[b] = self.events[b].saturating_add(1);
+        match &e.body {
+            Body::Counters(c) => self.rss[b].add(c.rss),
+            Body::Mark { label } => self.marks.push(Mark {
+                t: e.ts_ns,
+                label: label.clone(),
+                own: e.src == Source::Launcher,
+                session: false,
+            }),
+            // Reported by eBPF and again by /proc (see `Model::execs`).
+            Body::Exec { name }
+                if !self.execs.last().is_some_and(|(t, n)| n == name && e.ts_ns.abs_diff(*t) < 2_000_000_000) =>
+            {
+                self.execs.push((e.ts_ns, name.clone()))
+            }
+            _ => {}
+        }
+    }
+
+    /// The bucket `ts` falls in, made to exist.
+    #[inline]
+    fn bucket_of(&mut self, ts: u64) -> usize {
+        let (from, to, index) = self.bucket;
+        if ts >= from && ts < to { index } else { self.find_bucket(ts) }
+    }
+
+    /// The bucket of `ts` outside the latest event's: the buckets double
+    /// until the session fits in [`MAX_BUCKETS`] of them.
+    #[cold]
+    fn find_bucket(&mut self, ts: u64) -> usize {
+        let start = *self.start.get_or_insert(ts);
+        let mut b = (ts.saturating_sub(start) / self.bucket_ns) as usize;
+        while b >= MAX_BUCKETS {
+            self.events = self.events.chunks(2).map(|c| c.iter().fold(0u32, |a, &n| a.saturating_add(n))).collect();
+            let halve = |v: &[Extremes]| -> Vec<Extremes> {
+                v.chunks(2)
+                    .map(|c| {
+                        let mut e = c[0];
+                        c[1..].iter().for_each(|l| e.merge(l));
+                        e
+                    })
+                    .collect()
+            };
+            (self.rss, self.heap) = (halve(&self.rss), halve(&self.heap));
+            self.bucket_ns *= 2;
+            b = (ts.saturating_sub(start) / self.bucket_ns) as usize;
+        }
+        if b >= self.events.len() {
+            self.events.resize(b + 1, 0);
+            self.rss.resize(b + 1, Extremes::EMPTY);
+            self.heap.resize(b + 1, Extremes::EMPTY);
+        }
+        let from = start + b as u64 * self.bucket_ns;
+        self.bucket = (from, from + self.bucket_ns, b);
+        b
+    }
+
+    /// Takes in the live bytes of the traced heap after an event at `ts`.
+    #[inline]
+    pub fn heap_at(&mut self, ts: u64, bytes: u64) {
+        let b = self.bucket_of(ts);
+        self.heap[b].add(bytes);
+    }
+
+    /// Takes in what the heap did during a span of time starting at `ts`,
+    /// no longer than the first buckets (a replay's sampler, which reads
+    /// the heap at each event in a thread of its own).
+    pub fn heap_span(&mut self, ts: u64, span: &Extremes) {
+        let b = self.bucket_of(ts);
+        self.heap[b].merge(span);
+    }
+
+    /// Takes in a RSS read at `ts` (a recording of snapshots has no
+    /// counters events).
+    pub fn rss_at(&mut self, ts: u64, rss: u64) {
+        let b = self.bucket_of(ts);
+        self.rss[b].add(rss);
+    }
+
+    /// Whether the heap was traced at some point: its curve is drawn.
+    pub fn heap_traced(&self) -> bool {
+        self.heap.iter().any(|e| !e.is_empty())
+    }
+
+    /// Takes in a sample of the model.
+    pub fn add(&mut self, sample: Sample) {
+        let ts = sample.ts_ns;
+        self.next_sample_ns = ts + SAMPLE_NS;
+        for (t, span) in &sample.heap {
+            self.heap_span(*t, span);
+        }
+        for t in sample.threads {
+            let series = self.threads.entry(t.tid).or_default();
+            if series.points.last().is_some_and(|p| (p.1, p.2) == (t.allocs, t.frees)) {
+                continue;
+            }
+            series.points.push((ts, t.allocs, t.frees));
+            if series.points.len() > MAX_SAMPLES {
+                // Running totals: dropping every other point only makes the
+                // rates coarser. The latest stays.
+                let last = *series.points.last().expect("not empty");
+                series.points = series.points.iter().step_by(2).copied().collect();
+                if series.points.last() != Some(&last) {
+                    series.points.push(last);
+                }
+            }
+        }
+        for (name, live) in sample.sites {
+            let series = self.sites.entry(name).or_default();
+            if series.points.last().is_some_and(|p| p.1 == live) {
+                continue;
+            }
+            series.points.push((ts, live));
+            if series.points.len() > MAX_SITE_SAMPLES {
+                let last = *series.points.last().expect("not empty");
+                series.points = series.points.iter().step_by(2).copied().collect();
+                if series.points.last() != Some(&last) {
+                    series.points.push(last);
+                }
+            }
+        }
+    }
+
+    /// For each of `n` equal parts of `[from, to)`, the lowest, highest and
+    /// latest value of `series` (the timeline's `rss` or `heap`) during it:
+    /// what the buckets it overlaps saw, and the value it began with,
+    /// carried on from the buckets before. None before anything is known.
+    pub fn extremes(&self, series: &[Extremes], from: u64, to: u64, n: usize) -> Vec<Option<Extremes>> {
+        let Some(start) = self.start else { return vec![None; n] };
+        let (span, bw, start) = (to.saturating_sub(from).max(1) as u128, self.bucket_ns as u128, start as u128);
+        let mut carried: Option<u64> = None;
+        // The first bucket not yet folded into `carried`.
+        let mut next = 0;
+        (0..n as u128)
+            .map(|c| {
+                let c0 = from as u128 + span * c / n as u128;
+                let c1 = (from as u128 + span * (c + 1) / n as u128).max(c0 + 1);
+                if c1 <= start {
+                    return None;
+                }
+                let first = ((c0.saturating_sub(start) / bw) as usize).min(series.len());
+                let last = (((c1 - start).div_ceil(bw)) as usize).min(series.len());
+                while next < first {
+                    if !series[next].is_empty() {
+                        carried = Some(series[next].last);
+                    }
+                    next += 1;
+                }
+                let mut e = carried.map_or(Extremes::EMPTY, Extremes::point);
+                series[first..last].iter().for_each(|b| e.merge(b));
+                (!e.is_empty()).then_some(e)
+            })
+            .collect()
+    }
+
+    /// Events a second in each of `n` equal parts of `[from, to)`, from the
+    /// counts per bucket; a bucket that spans several parts is shared among
+    /// them by how much of it each covers.
+    pub fn event_rates(&self, from: u64, to: u64, n: usize) -> Vec<f64> {
+        let Some(start) = self.start else { return vec![0.0; n] };
+        let (span, bw) = (to.saturating_sub(from).max(1) as u128, self.bucket_ns as u128);
+        (0..n as u128)
+            .map(|c| {
+                let c0 = (from as u128 + span * c / n as u128).max(start as u128);
+                let c1 = from as u128 + span * (c + 1) / n as u128;
+                if c1 <= c0 {
+                    return 0.0;
+                }
+                let first = (c0 - start as u128) / bw;
+                let last = ((c1 - start as u128).div_ceil(bw)).min(self.events.len() as u128);
+                let events: f64 = (first..last)
+                    .map(|b| {
+                        let (b0, b1) = (start as u128 + b * bw, start as u128 + (b + 1) * bw);
+                        let overlap = b1.min(c1).saturating_sub(b0.max(c0));
+                        self.events[b as usize] as f64 * overlap as f64 / bw as f64
+                    })
+                    .sum();
+                events / ((c1 - c0) as f64 / 1e9)
+            })
+            .collect()
+    }
+
+    /// Where the timeline begins: the start of the session, or the earlier
+    /// moment the processes sharing its clock count from.
+    pub fn first(&self) -> Option<u64> {
+        match (self.origin, self.start) {
+            (Some(o), Some(s)) => Some(o.min(s)),
+            (o, s) => o.or(s),
+        }
+    }
+
+    /// Seconds from where the timeline begins to `t`.
+    pub fn rel(&self, t: u64) -> f64 {
+        t.saturating_sub(self.first().unwrap_or(t)) as f64 / 1e9
+    }
+
+    /// Marks and execs in time order, with what each is ("mark 2", "exec
+    /// ls").
+    fn named_moments(&self) -> Vec<(u64, String)> {
+        let mut all: Vec<(u64, String)> = self.marks.iter().map(|m| (m.t, m.label.to_string())).collect();
+        all.extend(self.execs.iter().map(|(t, n)| (*t, format!("exec {n}"))));
+        all.sort();
+        all
+    }
+
+    /// First mark or exec after `t`, wrapping around to the first, with
+    /// what it is.
+    pub fn next_mark(&self, t: u64) -> Option<(u64, String)> {
+        let all = self.named_moments();
+        all.iter().find(|(m, _)| *m > t).or_else(|| all.first()).cloned()
+    }
+
+    /// Latest mark or exec before `t`, wrapping around to the last.
+    pub fn previous_mark(&self, t: u64) -> Option<(u64, String)> {
+        let all = self.named_moments();
+        all.iter().rev().find(|(m, _)| *m < t).or_else(|| all.last()).cloned()
+    }
+
+    /// The marks the user set, for numbering the next one.
+    pub fn own_marks(&self) -> usize {
+        self.marks.iter().filter(|m| m.own).count()
+    }
+}
+
+/// Replays a recording in a thread of its own and sends a [`Sample`] of
+/// its model every [`SAMPLE_NS`] of recorded time, for the curves of a
+/// replay, whose timeline is otherwise read without a model: with the
+/// heap's extremes per [`FIRST_BUCKET_NS`] from `start` (the timeline's),
+/// read after every event, so that the replay's heap curve is as exact as
+/// a live one. Stops when the receiver is gone.
+pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
+    let Some((first, last)) = player.time_range() else { return };
+    if player.seek_index(0).is_err() {
+        return;
+    }
+    let mut t = first;
+    let mut spans: Vec<(u64, Extremes)> = Vec::new();
+    loop {
+        let advanced = player.advance_to(t, |m, e| {
+            if m.heap().since_ns.is_some() {
+                let at = start + e.ts_ns.saturating_sub(start) / FIRST_BUCKET_NS * FIRST_BUCKET_NS;
+                let bytes = m.heap().total().live_bytes;
+                match spans.last_mut() {
+                    Some((s, span)) if *s == at => span.add(bytes),
+                    _ => spans.push((at, Extremes::point(bytes))),
+                }
+            }
+            false
+        });
+        if advanced.is_err() {
+            return;
+        }
+        let mut sample = Sample::of(player.model(), t);
+        sample.heap = std::mem::take(&mut spans);
+        if to.send(sample).is_err() || t >= last {
+            return;
+        }
+        t = (t + SAMPLE_NS).min(last);
+    }
+}
+
+/// The timeline of a recording, kept by the recorder while it records and
+/// stored at its end, so that a replay starts from it instead of decoding every
+/// event twice: once for the timeline, once more, applied to a model, for the
+/// heap curve and the threads' rates. It observes the events as the live
+/// interface does (see `App::ingest`), after the recorder applied each to its
+/// model.
+pub struct TimelineSummary {
+    timeline: Timeline,
+}
+
+/// The version of a stored summary: one of another version is not used
+/// (the replay then reads every event, as without one).
+/// Version 2: the site series.
+const SUMMARY_VERSION: u32 = 2;
+
+impl mlv_format::Summarizer for TimelineSummary {
+    fn observe(&mut self, model: &Model, e: &Event) {
+        self.timeline.observe(e);
+        let heap = model.heap();
+        if heap.since_ns.is_some() {
+            self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
+        }
+        if e.ts_ns >= self.timeline.next_sample_ns {
+            self.timeline.add(Sample::of(model, e.ts_ns));
+        }
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let mut out = SUMMARY_VERSION.to_le_bytes().to_vec();
+        match postcard::to_extend(&self.timeline, out) {
+            Ok(bytes) => {
+                out = bytes;
+                out
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// A summarizer of the timeline, for a recording that is kept.
+pub fn summarizer() -> Box<dyn mlv_format::Summarizer> {
+    Box::new(TimelineSummary { timeline: Timeline::default() })
+}
+
+/// A summarizer that goes on from `timeline`: an interface's, handed over
+/// with its model to the recorder when the session ends, after exactly the
+/// events recorded so far.
+pub fn summarizer_from(timeline: Timeline) -> Box<dyn mlv_format::Summarizer> {
+    Box::new(TimelineSummary { timeline })
+}
+
+/// The timeline a recording's summary holds, if it is of this version.
+pub fn timeline_from_summary(raw: &[u8]) -> Option<Timeline> {
+    let (version, rest) = raw.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*version) != SUMMARY_VERSION {
+        return None;
+    }
+    postcard::from_bytes(rest).ok()
+}
+
+/// A cell whose changes stop playback ("a data breakpoint in time") or are
+/// announced in live mode.
+#[derive(Clone, Debug)]
+pub struct Watch {
+    pub addr: u64,
+    pub len: u64,
+    pub signature: u64,
+    /// Times the cell changed while being watched.
+    pub hits: u32,
+    /// When it last changed: in live mode the map flashes it for a second.
+    pub changed_ns: Option<u64>,
+}
+
+impl Watch {
+    pub fn new(model: &Model, addr: u64, len: u64) -> Watch {
+        Watch { addr, len, signature: cell_signature(model, addr, len), hits: 0, changed_ns: None }
+    }
+
+    /// Whether `event` touches the watched range.
+    pub fn touches(&self, event: &Event) -> bool {
+        event.body.ranges().iter().any(|&(s, e)| s < self.addr + self.len && e > self.addr)
+    }
+
+    /// Re-reads the cell after `event`; returns true if it changed.
+    pub fn check(&mut self, model: &Model, event: &Event) -> bool {
+        if !self.touches(event) {
+            return false;
+        }
+        let sig = cell_signature(model, self.addr, self.len);
+        if sig == self.signature {
+            return false;
+        }
+        self.signature = sig;
+        self.hits += 1;
+        self.changed_ns = Some(event.ts_ns);
+        true
+    }
+}
+
+/// Everything visible about a cell, condensed into a number: which
+/// mappings cover it, with which permissions, the state of its pages, and
+/// while allocations are traced, its blocks. Every allocation or free in
+/// the cell changes the bytes it has allocated or known to be free.
+pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    // The last cell of the address space ends at 2^64: as far as an
+    // address goes, at u64::MAX.
+    let end = addr.saturating_add(len);
+    for v in model.overlapping(addr, end) {
+        (v.start, v.end, v.perms, v.name.as_deref()).hash(&mut h);
+    }
+    let c = model.residency().counts(addr, end);
+    (c.known, c.present, c.swapped, c.zero, c.huge, c.file).hash(&mut h);
+    if model.heap().since_ns.is_some() {
+        let s = model.heap().summary(addr, end);
+        (s.allocated, s.count, s.known_free).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// One-line description of an event, for status messages.
+pub fn describe(e: &Event) -> String {
+    match &e.body {
+        Body::Map { vma: v, .. } => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
+        Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start + len),
+        Body::PageRuns { .. } => "page residency changed".to_string(),
+        Body::Mark { label } => format!("mark {label}"),
+        Body::Fork { child, name } => format!("started child process {child} ({name})"),
+        Body::Exec { name } => format!("executed {name}"),
+        Body::Alloc { addr, size, .. } => format!("thread {} allocated {size} bytes at {addr:#x}", e.tid),
+        Body::Free { addr, .. } => format!("thread {} freed the block at {addr:#x}", e.tid),
+        Body::Realloc { old, new, size, .. } => {
+            format!("thread {} reallocated {old:#x} to {size} bytes at {new:#x}", e.tid)
+        }
+        other => format!("{other:?}").chars().take(60).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlv_core::vma::classify;
+    use mlv_core::{Perms, Source, Vma};
+
+    const MS: u64 = 1_000_000;
+
+    fn free(ts: u64) -> Event {
+        Event {
+            ts_ns: ts,
+            tid: 1,
+            src: Source::Agent,
+            body: Body::Free { addr: 0x10, size: None, stack: mlv_core::heap::NO_STACK },
+        }
+    }
+
+    #[test]
+    fn events_are_counted_per_bucket_and_spread_over_the_columns_drawn() {
+        let mut tl = Timeline::default();
+        let b = FIRST_BUCKET_NS;
+        // 10 events in the first bucket, 30 in the next.
+        (0..10).for_each(|i| tl.observe(&free(i * b / 10)));
+        (0..30).for_each(|i| tl.observe(&free(b + i * b / 30)));
+        assert_eq!(tl.events, [10, 30]);
+        let per_second = |n: f64| n * 1e9 / b as f64;
+        let rates = tl.event_rates(0, 2 * b, 4);
+        assert_eq!(rates, [10.0, 10.0, 30.0, 30.0].map(per_second), "per second, a bucket shared by two columns");
+        assert_eq!(tl.event_rates(0, 2 * b, 1), [per_second(20.0)]);
+        // A session longer than the buckets can count doubles them.
+        tl.observe(&free(FIRST_BUCKET_NS * MAX_BUCKETS as u64));
+        assert_eq!(tl.bucket_ns, 2 * FIRST_BUCKET_NS);
+        assert_eq!(tl.events[0], 40);
+    }
+
+    #[test]
+    fn the_extremes_of_each_column_survive_the_doubling_of_the_buckets() {
+        let mut tl = Timeline::default();
+        tl.observe(&free(0));
+        // The heap climbs to a spike of 900 for one millisecond in the
+        // third bucket, then settles at 100.
+        for (ts, bytes) in [(0, 10), (12 * MS, 50), (25 * MS, 900), (26 * MS, 100)] {
+            tl.heap_at(ts, bytes);
+        }
+        let cols = tl.extremes(&tl.heap, 0, 40 * MS, 4);
+        let max: Vec<u64> = cols.iter().map(|c| c.unwrap().max).collect();
+        assert_eq!(max, [10, 50, 900, 100], "the spike stays in its column");
+        assert_eq!(cols[3].unwrap(), Extremes::point(100), "carried on from the bucket before");
+        assert_eq!(cols[1].unwrap().min, 10, "a column begins with the value before it");
+        // Doubling the buckets merges them two by two: the spike remains.
+        tl.observe(&free(FIRST_BUCKET_NS * MAX_BUCKETS as u64));
+        let whole = tl.extremes(&tl.heap, 0, 40 * MS, 1)[0].unwrap();
+        assert_eq!((whole.min, whole.max, whole.last), (10, 900, 100));
+        assert_eq!(tl.extremes(&tl.heap, 0, 40 * MS, 2)[1].unwrap().max, 900);
+    }
+
+    #[test]
+    fn nothing_is_drawn_before_a_quantity_is_first_known() {
+        let mut tl = Timeline::default();
+        tl.observe(&free(0));
+        tl.heap_at(30 * MS, 7);
+        let cols = tl.extremes(&tl.heap, 0, 40 * MS, 4);
+        assert_eq!(cols.iter().map(|c| c.map(|e| e.max)).collect::<Vec<_>>(), [None, None, None, Some(7)]);
+        assert!(tl.heap_traced());
+        assert!(!Timeline::default().heap_traced());
+    }
+
+    #[test]
+    fn the_users_marks_are_told_apart_from_the_programs() {
+        let mut tl = Timeline::default();
+        let mark = |ts, src, label: &str| Event { ts_ns: ts, tid: 1, src, body: Body::Mark { label: label.into() } };
+        tl.observe(&mark(MS, Source::Agent, "frame 1"));
+        tl.observe(&mark(2 * MS, Source::Launcher, "mark 1"));
+        tl.observe(&mark(3 * MS, Source::Ebpf, "frame 2"));
+        assert_eq!(tl.marks.iter().map(|m| m.own).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!(tl.own_marks(), 1);
+        assert_eq!(tl.next_mark(2 * MS), Some((3 * MS, "frame 2".to_string())));
+        assert_eq!(tl.previous_mark(2 * MS), Some((MS, "frame 1".to_string())));
+        assert_eq!(tl.previous_mark(MS), Some((3 * MS, "frame 2".to_string())), "wraps around");
+    }
+
+    #[test]
+    fn a_site_that_only_grows_is_told_from_one_that_also_shrinks() {
+        let s = |points: &[(u64, u64)]| SiteSeries {
+            points: points.iter().map(|&(t, v)| (t * 1_000_000_000, v)).collect(),
+        };
+        let leak = s(&[(0, 100), (4, 200), (8, 300), (12, 400)]);
+        let t = leak.trend(12_000_000_000).unwrap();
+        assert!(t.only_grows);
+        assert_eq!(t.rate, 25.0, "300 bytes in 12 s");
+        assert_eq!(leak.trend(8_000_000_000), None, "8 s of history is too little");
+        assert_eq!(leak.at(5_000_000_000), Some(200));
+        // A small dip (a temporary block) does not hide the pattern.
+        let jitter = s(&[(0, 6400), (4, 6350), (8, 7000), (12, 8000)]);
+        assert!(jitter.trend(12_000_000_000).unwrap().only_grows);
+        // A real drop does.
+        let cache = s(&[(0, 100), (4, 400), (8, 200), (12, 500)]);
+        assert!(!cache.trend(12_000_000_000).unwrap().only_grows);
+    }
+
+    #[test]
+    fn a_threads_rates_come_from_its_running_totals() {
+        let mut tl = Timeline::default();
+        let s = |ts: u64, allocs, frees| Sample {
+            ts_ns: ts * 250_000_000,
+            heap: vec![(ts * 250_000_000, Extremes::point(ts))],
+            threads: vec![ThreadSample { tid: 3, allocs, frees }],
+            sites: Vec::new(),
+        };
+        for (ts, allocs, frees) in [(0, 0, 0), (1, 100, 10), (2, 200, 20), (3, 200, 20), (4, 400, 40), (5, 400, 40)] {
+            tl.add(s(ts, allocs, frees));
+        }
+        let series = &tl.threads[&3];
+        assert_eq!(series.points.len(), 4, "unchanged totals are not kept");
+        // From 250 ms to 1.25 s: 300 allocations, 30 frees.
+        assert_eq!(series.rates(1_250_000_000, 1_000_000_000), (300.0, 30.0));
+        assert_eq!(series.rates(5_000_000_000, 1_000_000_000), (0.0, 0.0), "idle since");
+        assert_eq!(tl.heap.iter().filter(|e| !e.is_empty()).count(), 6, "a replay's heap comes with its samples");
+    }
+
+    #[test]
+    fn a_watched_cell_changes_when_a_block_is_allocated_or_freed_in_it() {
+        let mut model = Model::default();
+        let perms = Perms::parse("rw-p").unwrap();
+        let vma = Vma {
+            start: 0x10000,
+            end: 0x20000,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: classify(perms, 0, None),
+        };
+        let ev = |ts, body| Event { ts_ns: ts, tid: 7, src: Source::Agent, body };
+        model.apply(ev(1, Body::map(vma)));
+        model.apply(ev(2, Body::HeapTraced { from_start: true }));
+        let mut watch = Watch::new(&model, 0x10000, 0x1000);
+        for (ts, body) in [
+            (3, Body::Alloc { addr: 0x10100, size: 64, stack: 0 }),
+            (4, Body::Free { addr: 0x10100, size: None, stack: mlv_core::heap::NO_STACK }),
+        ] {
+            let e = ev(ts, body);
+            model.apply(e.clone());
+            assert!(watch.check(&model, &e), "{} changes the cell", describe(&e));
+        }
+        assert_eq!(watch.hits, 2);
+        // A block elsewhere does not.
+        let e = ev(5, Body::Alloc { addr: 0x18000, size: 64, stack: 0 });
+        model.apply(e.clone());
+        assert!(!watch.check(&model, &e));
+    }
+}

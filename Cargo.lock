@@ -1125,6 +1125,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memlive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "mlv-core",
+ "mlv-format",
+ "mlv-proc",
+ "mlv-trace",
+ "mlv-tui",
+]
+
+[[package]]
 name = "memmap2"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1187,26 +1201,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "moxcms"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
-name = "mv-agent"
+name = "mlv-agent"
 version = "0.1.0"
 dependencies = [
  "gimli",
  "libc",
- "mv-ebpf-common",
+ "mlv-ebpf-common",
 ]
 
 [[package]]
-name = "mv-core"
+name = "mlv-core"
 version = "0.1.0"
 dependencies = [
  "foldhash",
@@ -1215,21 +1219,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "mv-ebpf-common"
+name = "mlv-ebpf-common"
 version = "0.1.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
-name = "mv-format"
+name = "mlv-format"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
  "libc",
- "mv-core",
+ "mlv-core",
  "postcard",
  "serde",
  "serde_json",
@@ -1237,28 +1241,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "mv-proc"
+name = "mlv-proc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
- "mv-core",
+ "mlv-core",
  "proptest",
 ]
 
 [[package]]
-name = "mv-testbed"
+name = "mlv-testbed"
 version = "0.1.0"
 dependencies = [
  "libc",
- "mv-core",
- "mv-format",
- "mv-proc",
- "mv-trace",
+ "mlv-core",
+ "mlv-format",
+ "mlv-proc",
+ "mlv-trace",
 ]
 
 [[package]]
-name = "mv-trace"
+name = "mlv-trace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1267,23 +1271,23 @@ dependencies = [
  "cpp_demangle",
  "gimli",
  "libc",
- "mv-core",
- "mv-ebpf-common",
- "mv-proc",
+ "mlv-core",
+ "mlv-ebpf-common",
+ "mlv-proc",
  "object 0.40.0",
  "rustc-demangle",
 ]
 
 [[package]]
-name = "mv-tui"
+name = "mlv-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "image",
  "insta",
  "libc",
- "mv-core",
- "mv-format",
+ "mlv-core",
+ "mlv-format",
  "postcard",
  "ratatui",
  "ratatui-image",
@@ -1291,17 +1295,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mviewer"
-version = "0.1.0"
+name = "moxcms"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
- "anyhow",
- "clap",
- "libc",
- "mv-core",
- "mv-format",
- "mv-proc",
- "mv-trace",
- "mv-tui",
+ "num-traits",
+ "pxfm",
 ]
 
 [[package]]

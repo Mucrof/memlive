@@ -1,4 +1,4 @@
-# Building mviewer for 64-bit ARM on another machine: `cargo build --release
+# Building memlive for 64-bit ARM on another machine: `cargo build --release
 # --target aarch64-unknown-linux-gnu`, with Debian's or Ubuntu's
 # gcc-aarch64-linux-gnu installed for linking.
 [target.aarch64-unknown-linux-gnu]

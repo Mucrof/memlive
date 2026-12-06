@@ -1,0 +1,88 @@
+//! Pointer navigation on a program whose pointers are known: the conservative
+//! leak scan finds exactly the blocks it leaked, a cycle included, and "who
+//! points here" finds the global that holds its list and the node that points
+//! at the next one.
+//!
+//! The program is a child of the test, which may stop and read it without
+//! root. Needs gcc; without it the test says so and passes.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use mlv_core::pointers::{Holder, PointerScanner};
+use mlv_core::walk::ChunkState;
+use mlv_proc::pointers::ProcessPointers;
+
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn hex(s: &str) -> u64 {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
+}
+
+#[cfg(pointers_program)]
+#[test]
+fn leaks_and_the_pointers_to_a_block_are_found() {
+    let mut child = Reap(
+        Command::new(env!("MLV_POINTERS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting it"),
+    );
+    let pid = child.0.id();
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    while lines.len() < 3 {
+        let mut l = String::new();
+        out.read_line(&mut l).unwrap();
+        lines.push(l.split_whitespace().map(String::from).collect::<Vec<_>>());
+    }
+    let leak = hex(&lines[0][1]);
+    let cycle = [hex(&lines[1][1]), hex(&lines[1][2])];
+    let (head, global) = (hex(&lines[2][1]), hex(&lines[2][3]));
+
+    // The live blocks, from a walk of the heap.
+    let (_, walk) =
+        mlv_proc::heapwalk::walk_process(pid, mlv_core::walk::WalkBound::Budget, mlv_proc::clock::monotonic_ns)
+            .expect("walking the heap");
+    let blocks: Vec<(u64, u64)> = walk
+        .chunks
+        .iter()
+        .filter(|c| !c.state.is_free() && c.state != ChunkState::Top)
+        .map(|c| (c.block(), c.block() + c.usable()))
+        .collect();
+    let scanner = ProcessPointers::new(pid);
+    let r = scanner.reachability(&blocks).expect("leak scan");
+    let unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
+    eprintln!(
+        "{} blocks, {} reachable; unreachable {unreachable:x?}; read {} bytes of roots, {} of blocks; stopped {:.2} ms",
+        r.blocks,
+        r.reachable,
+        r.root_bytes,
+        r.block_bytes,
+        r.stopped_ns as f64 / 1e6
+    );
+    let mut expected = vec![leak, cycle[0], cycle[1]];
+    expected.sort_unstable();
+    assert_eq!(unreachable, expected, "exactly the leaked block and the leaked cycle");
+
+    // The head of the list is held by the global, each node by the one
+    // before it, at its `next` field (its first word).
+    let hits = scanner.who_points(head, head + 32, 16).expect("who points");
+    assert!(hits.iter().any(|h| h.holder == Holder::Memory(global)), "{hits:x?}");
+    let second = blocks.iter().map(|b| b.0).find(|&b| {
+        let hits = scanner.who_points(b, b + 1, 4).unwrap();
+        hits.iter().any(|h| h.holder == Holder::Memory(head))
+    });
+    assert!(second.is_some(), "the head node points at the second one");
+    writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
+}
+
+#[cfg(not(pointers_program))]
+#[test]
+fn leaks_and_the_pointers_to_a_block_are_found() {
+    eprintln!("skipped: gcc was not available to build the pointers program");
+}

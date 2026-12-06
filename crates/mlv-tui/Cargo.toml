@@ -1,0 +1,21 @@
+[package]
+name = "mlv-tui"
+description = "ratatui front-end for memlive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlv-core.workspace = true
+mlv-format.workspace = true
+anyhow.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+# The pixel minimap, where the terminal says it can show images.
+ratatui-image = { version = "11.1", default-features = false, features = ["crossterm"] }
+libc.workspace = true
+image = { version = "0.25", default-features = false }
+
+[dev-dependencies]
+insta = "1"

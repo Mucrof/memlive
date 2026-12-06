@@ -1,0 +1,174 @@
+//! The sequencer thread: collectors send into it, it sends events on in
+//! timestamp order (see `mlv_core::sequencer` for how and why), with /proc
+//! snapshots replaced by the corrections they call for
+//! (`mlv_core::reconcile::Reconciler`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use mlv_core::reconcile::Reconciler;
+use mlv_core::sequencer::Sequencer;
+use mlv_core::{Collector, Layer, Layers, MAX_BATCH, Message};
+
+use crate::clock::monotonic_ns;
+
+/// How often held events are checked for release when nothing arrives.
+const TICK: Duration = Duration::from_millis(10);
+
+/// Most events the reorder window holds. Each waits its window (60 ms)
+/// after it arrives, so the window holds what arrives in that time: 300 000
+/// events at the 5 million a second aimed for, about 36 MiB. A collector that
+/// delivers faster in a burst (the preload agent's reader empties full rings at
+/// over 10 million a second) would fill it without bound; at this many the
+/// sequencer takes no more input until the oldest are due, and the collectors
+/// wait, as for a full channel (precision first).
+const MAX_HELD: usize = 1 << 19;
+
+/// Counters the interface and `doctor` can show.
+#[derive(Debug, Default)]
+pub struct SequencerStats {
+    pub stragglers: AtomicU64,
+}
+
+/// Runs until every sender of `input` is gone, then releases what it still
+/// holds and returns.
+pub fn spawn(
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    window_ns: u64,
+) -> (JoinHandle<()>, Arc<SequencerStats>) {
+    spawn_from(input, output, window_ns, Reconciler::default())
+}
+
+/// As [`spawn`], with `reconciler` (one that starts from a forked child's
+/// inherited address space, see `Reconciler::with_shadow`).
+pub fn spawn_from(
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    window_ns: u64,
+    reconciler: Reconciler,
+) -> (JoinHandle<()>, Arc<SequencerStats>) {
+    let stats = Arc::new(SequencerStats::default());
+    let shared = stats.clone();
+    let handle = thread::Builder::new()
+        .name("mlv-sequencer".into())
+        .spawn(move || {
+            // Every event goes through it: its fault stops every layer, and
+            // goes straight to its output.
+            let fault_out = output.clone();
+            mlv_core::fault::guard_sending(
+                Collector::Sequencer,
+                Layers::of(&Layer::ALL),
+                monotonic_ns,
+                &fault_out,
+                || run(input, output, window_ns, reconciler, &shared),
+            );
+        })
+        .expect("spawning the sequencer thread");
+    (handle, stats)
+}
+
+fn run(
+    input: Receiver<Message>,
+    output: SyncSender<Message>,
+    window_ns: u64,
+    mut reconciler: Reconciler,
+    stats: &SequencerStats,
+) {
+    let mut seq = Sequencer::new(window_ns);
+    let mut released = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        if seq.held() >= MAX_HELD {
+            // The window is full: wait for its first event to be due, and
+            // leave the input where it is.
+            let wait = seq.next_due().map_or(0, |due| due.saturating_sub(monotonic_ns()));
+            thread::sleep(Duration::from_nanos(wait).min(TICK));
+        }
+        let received = if seq.held() >= MAX_HELD { Err(RecvTimeoutError::Timeout) } else { input.recv_timeout(TICK) };
+        let done = match received {
+            Ok(Message::Events(events)) => {
+                // Stragglers go out right away, before anything held, in
+                // time order rather than the collector's.
+                seq.push_batch(events, monotonic_ns(), &mut released);
+                false
+            }
+            Ok(passed @ (Message::Warning(_) | Message::KeyframeWanted(_))) => {
+                if output.send(passed).is_err() {
+                    return;
+                }
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+        if done {
+            seq.flush(&mut released);
+        } else {
+            seq.release(monotonic_ns(), &mut released);
+        }
+        stats.stragglers.store(seq.stragglers(), Ordering::Relaxed);
+        // What a window releases at once can be hundreds of thousands of
+        // events; the stages after this one hold a few messages each, and
+        // count on messages of at most MAX_BATCH events to stay small.
+        for e in released.drain(..) {
+            reconciler.pass(e, &mut out);
+            if out.len() >= MAX_BATCH && output.send(Message::Events(std::mem::take(&mut out))).is_err() {
+                return;
+            }
+        }
+        if !out.is_empty() && output.send(Message::Events(std::mem::take(&mut out))).is_err() {
+            return;
+        }
+        if done {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlv_core::{Body, Event, Source};
+
+    /// Far more than a window's worth arriving at once leaves in order, in
+    /// messages no larger than the pipeline's batches: the stages after the
+    /// sequencer hold a few messages each and stay small only so.
+    #[test]
+    fn a_flood_leaves_in_order_and_in_bounded_batches() {
+        let (tx, rx) = mlv_core::pipeline();
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(1 << 20);
+        // A window long enough that the flood fills it: the sequencer then
+        // waits for its first events to be due before taking more.
+        let (handle, _) = spawn(rx, out_tx, 200_000_000);
+        let total = MAX_HELD + 3 * MAX_BATCH + 17;
+        let start = monotonic_ns();
+        let feeder = thread::spawn(move || {
+            let mut sent = 0;
+            while sent < total {
+                let n = MAX_BATCH.min(total - sent);
+                let batch = (sent..sent + n)
+                    .map(|i| Event::new(start + i as u64, Source::Agent, Body::Mark { label: "x".into() }))
+                    .collect();
+                tx.send(Message::Events(batch)).unwrap();
+                sent += n;
+            }
+        });
+        let (mut seen, mut last) = (0, 0);
+        for msg in out_rx {
+            let Message::Events(events) = msg else { continue };
+            assert!(events.len() <= MAX_BATCH, "a message of {} events", events.len());
+            for e in events {
+                assert!(e.ts_ns >= last, "out of order");
+                last = e.ts_ns;
+                seen += 1;
+            }
+        }
+        feeder.join().unwrap();
+        handle.join().unwrap();
+        assert_eq!(seen, total);
+    }
+}

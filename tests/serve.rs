@@ -1,4 +1,4 @@
-//! Told to stop by SIGTERM, `mviewer serve` stops, also while a viewer
+//! Told to stop by SIGTERM, `memlive serve` stops, also while a viewer
 //! reads nothing (found by a review): its stream waited for that viewer
 //! under a lock that ending serve took too, and serve went on for as long
 //! as the viewer stayed connected. Here serve starts a program that
@@ -43,14 +43,14 @@ fn children(pid: u32) -> Vec<u32> {
 #[test]
 fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("mviewer-serve-sigterm-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("memlive-serve-sigterm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Anyone may make a socket in it: as root, mviewer makes its socket as
+    // Anyone may make a socket in it: as root, memlive makes its socket as
     // the user who ran sudo.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
     let socket = dir.join("serve.sock");
     let busy = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
-    let serve = Command::new(env!("CARGO_BIN_EXE_mviewer"))
+    let serve = Command::new(env!("CARGO_BIN_EXE_memlive"))
         .arg("serve")
         .arg("--socket")
         .arg(&socket)
@@ -59,7 +59,7 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("starting mviewer serve");
+        .expect("starting memlive serve");
     let mut s = Serve { serve, program: Vec::new() };
     let deadline = Instant::now() + Duration::from_secs(60);
     // The viewer, which starts the program and reads nothing.
@@ -166,7 +166,7 @@ impl Drop for Successor {
     }
 }
 
-/// `sudo mviewer serve PID` holds the process from its start, and waits for a
+/// `sudo memlive serve PID` holds the process from its start, and waits for a
 /// first viewer before it collects anything. Should the process end meanwhile,
 /// and its pid go to another process, root's here, serve starts nothing for
 /// that one when the viewer connects: before, it stopped it to walk its heap,
@@ -177,14 +177,14 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
         eprintln!("skipped: needs root");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("mviewer-serve-first-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("memlive-serve-first-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (run, args) in [&[][..], &["--alloc-via", "agent"][..]].into_iter().enumerate() {
         // A socket of its own: one that ends early leaves its socket.
         let socket = dir.join(format!("serve-{run}.sock"));
         let mut target = Command::new("sleep").arg("600").spawn().expect("starting sleep");
         let pid = target.id();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mviewer"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
         cmd.args(["serve", &pid.to_string(), "--socket"])
             .arg(&socket)
             .args(args)
@@ -195,7 +195,7 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
         for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
             cmd.env_remove(var);
         }
-        let mut s = Serve { serve: cmd.spawn().expect("starting mviewer serve"), program: Vec::new() };
+        let mut s = Serve { serve: cmd.spawn().expect("starting memlive serve"), program: Vec::new() };
         let deadline = Instant::now() + Duration::from_secs(60);
         while !socket.exists() {
             assert!(Instant::now() < deadline, "serve never listened");
@@ -215,7 +215,7 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
             let tracer = status.lines().find_map(|l| l.strip_prefix("TracerPid:")).map(str::trim);
             assert_eq!(tracer, Some("0"), "serve {args:?} traced the process given the pid");
             let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-            let agent = maps.contains("libmv_agent") || maps.contains("mviewer-agent");
+            let agent = maps.contains("libmlv_agent") || maps.contains("memlive-agent");
             assert!(!agent, "serve {args:?} loaded the agent into the process given the pid:\n{maps}");
         }
         let status = loop {
@@ -242,14 +242,14 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
 /// before is refused after, saying why. As root only.
 #[test]
 fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
-    use mv_format::wire::{self, Reply, Request, ToServer, ToViewer};
+    use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::CommandExt;
     if !is_root() {
         eprintln!("skipped: needs root");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("mviewer-serve-owner-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("memlive-serve-owner-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let socket = dir.join("serve.sock");
     let script = "import ctypes, sys, time\nprint('ready', flush=True)\nsys.stdin.readline()\n\
@@ -264,12 +264,12 @@ fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
         .expect("starting python3 as nobody");
     let pid = program.id();
     let (mut tell, mut said) = (program.stdin.take().unwrap(), BufReader::new(program.stdout.take().unwrap()).lines());
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mviewer"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
     cmd.args(["serve", &pid.to_string(), "--socket"]).arg(&socket).stdin(Stdio::null()).stdout(Stdio::null());
     for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
         cmd.env_remove(var);
     }
-    let mut s = Serve { serve: cmd.spawn().expect("starting mviewer serve"), program: vec![pid] };
+    let mut s = Serve { serve: cmd.spawn().expect("starting memlive serve"), program: vec![pid] };
     assert_eq!(said.next().unwrap().unwrap(), "ready");
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut viewer = loop {

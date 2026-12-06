@@ -1,11 +1,11 @@
-//! Collecting and viewing in two processes: `sudo mviewer serve PID` runs the
+//! Collecting and viewing in two processes: `sudo memlive serve PID` runs the
 //! collectors, with the privileges eBPF and ptrace need, and serves their
-//! stream on a Unix socket that belongs to the user who ran sudo; `mviewer view
-//! SOCKET` runs the interface as that user. The interface then has the user's
-//! terminal settings and environment, and writes its rewind buffer as the user,
-//! in the user's runtime directory.
+//! stream on a Unix socket that belongs to the user who ran sudo; `memlive
+//! view SOCKET` runs the interface as that user. The interface then has the
+//! user's terminal settings and environment, and writes its rewind buffer as
+//! the user, in the user's runtime directory.
 //!
-//! `mviewer serve -- PROGRAM` starts a program instead, without root as
+//! `memlive serve -- PROGRAM` starts a program instead, without root as
 //! `run` does, and the program keeps serve's terminal: an interactive program,
 //! a shell or Python's prompt, is then used in one terminal and watched from
 //! another.
@@ -19,7 +19,7 @@
 //! followed from its fork its parent's memory at the fork, as the interface
 //! copies it without serve.
 //!
-//! The protocol is `mv_format::wire`. The viewer asks the collector for
+//! The protocol is `mlv_format::wire`. The viewer asks the collector for
 //! what only the collector can do: scan the range on screen most often,
 //! collect write heat, walk the heap, read memory for the hex view, scan
 //! for pointers, put the user's marks into the stream, and copy memory
@@ -35,16 +35,16 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use mv_core::contents::CaptureRequest;
-use mv_core::focus::Focus;
-use mv_core::memory::MemoryReader;
-use mv_core::pointers::{PointerHit, PointerScanner, Reachability};
-use mv_core::{Body, Message, Model};
-use mv_format::Recorder;
-use mv_format::wire::{self, Hello, Reply, Request, ToServer, ToViewer};
+use mlv_core::contents::CaptureRequest;
+use mlv_core::focus::Focus;
+use mlv_core::memory::MemoryReader;
+use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::{Body, Message, Model};
+use mlv_format::Recorder;
+use mlv_format::wire::{self, Hello, Reply, Request, ToServer, ToViewer};
 #[cfg(feature = "collect")]
-use mv_proc::target;
-use mv_tui::{App, TargetSummary};
+use mlv_proc::target;
+use mlv_tui::{App, TargetSummary};
 
 #[cfg(feature = "collect")]
 use super::{Collectors, LaunchArgs, PollArgs, ProcessMemory, ProgramIo, launched_summary, prepare_launch, summary};
@@ -55,9 +55,9 @@ use super::{
 use crate::family::Family;
 
 /// Where `serve` listens unless told otherwise: the runtime directory of
-/// the user mviewer works for, which only that user can enter.
+/// the user memlive works for, which only that user can enter.
 pub fn default_socket(pid: u32) -> PathBuf {
-    rewind_dir().join(format!("mviewer-{pid}.sock"))
+    rewind_dir().join(format!("memlive-{pid}.sock"))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,7 +186,7 @@ const STALL: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration
 /// The most processes serve collects from at once, the target with the
 /// children it follows: as many as the interface shows.
 #[cfg(feature = "collect")]
-const MAX_PROCESSES: usize = mv_tui::sessions::MAX_PROCESSES;
+const MAX_PROCESSES: usize = mlv_tui::sessions::MAX_PROCESSES;
 
 /// Why serve follows no more children (see [`MAX_PROCESSES`]).
 #[cfg(feature = "collect")]
@@ -224,7 +224,7 @@ impl Viewer {
             scans: Mutex::new(None),
         });
         let (writer, mut socket) = (viewer.clone(), stream.try_clone()?);
-        std::thread::Builder::new().name("mv-serve-write".into()).spawn(move || writer.write(&mut socket))?;
+        std::thread::Builder::new().name("mlv-serve-write".into()).spawn(move || writer.write(&mut socket))?;
         Ok(viewer)
     }
 
@@ -368,7 +368,7 @@ impl Viewer {
             let (tx, rx) = mpsc::sync_channel::<Scan>(SCANS_WAITING);
             let viewer = self.clone();
             // Ends when the viewer goes, which drops the sender.
-            let started = std::thread::Builder::new().name("mv-serve-scan".into()).spawn(move || {
+            let started = std::thread::Builder::new().name("mlv-serve-scan".into()).spawn(move || {
                 for Scan { make, not_made } in rx {
                     // Not for a viewer that went: a scan stops the program.
                     if viewer.gone.load(Ordering::Relaxed) {
@@ -432,9 +432,9 @@ struct Stream {
 struct Handles {
     focus: Arc<Focus>,
     marks: mpsc::SyncSender<Message>,
-    walker: Option<mpsc::SyncSender<mv_core::walk::WalkBound>>,
+    walker: Option<mpsc::SyncSender<mlv_core::walk::WalkBound>>,
     capturer: Option<mpsc::SyncSender<CaptureRequest>>,
-    pointers: Option<Arc<mv_proc::pointers::ProcessPointers>>,
+    pointers: Option<Arc<mlv_proc::pointers::ProcessPointers>>,
 }
 
 /// A process serve collects from: the target, or a child it follows.
@@ -530,7 +530,7 @@ impl Process {
         });
         let (server_, p_) = (server.clone(), p.clone());
         let forwarder = std::thread::Builder::new()
-            .name("mv-serve-stream".into())
+            .name("mlv-serve-stream".into())
             .spawn(move || forward(&server_, &p_, collected))
             .context("starting the thread that serves a stream")?;
         *lock(&p.forwarder) = Some(forwarder);
@@ -629,7 +629,7 @@ impl Process {
             // asks for walks within the budget of W only: the wire has no
             // other kind.
             Request::Walk => {
-                let why = match h.walker.as_ref().map(|w| w.try_send(mv_core::walk::WalkBound::Budget)) {
+                let why = match h.walker.as_ref().map(|w| w.try_send(mlv_core::walk::WalkBound::Budget)) {
                     Some(Ok(()) | Err(mpsc::TrySendError::Full(_))) => None,
                     Some(Err(mpsc::TrySendError::Disconnected(_))) => Some("the heap walker has stopped"),
                     None => Some("this collector cannot stop the program"),
@@ -661,7 +661,7 @@ impl Process {
                 if let Some(why) = why {
                     viewer.answer(&ToViewer::Warning {
                         pid: self.pid,
-                        text: format!("{}: {why}", mv_core::MARK_NOT_SET),
+                        text: format!("{}: {why}", mlv_core::MARK_NOT_SET),
                     });
                 }
             }
@@ -671,7 +671,7 @@ impl Process {
                 // refused is said to the viewer that asked alone, whose
                 // interface counts the marks it waits for, and records the
                 // warning if it records.
-                let kept = mv_core::contents::NOT_KEPT;
+                let kept = mlv_core::contents::NOT_KEPT;
                 let refused = match (capture_from_viewer(&req), &h.capturer) {
                     (Err(why), _) => Some(format!("{kept}: {why}")),
                     (Ok(()), Some(k)) => match k.try_send(req.clone()) {
@@ -764,7 +764,7 @@ impl Process {
     /// another user). Everything else taken out without a warning of
     /// its own is counted, for [`Unsent`] to say (a review found nearly
     /// every stack served without its names).
-    fn unless_ended(&self, events: &mut Vec<mv_core::Event>, model: &Model) -> TakenOut {
+    fn unless_ended(&self, events: &mut Vec<mlv_core::Event>, model: &Model) -> TakenOut {
         let lost = lost(&self.pin);
         let mut notes = Vec::new();
         // Who asked for each copy and viewer's mark of the batch, which is
@@ -778,7 +778,7 @@ impl Process {
                     Body::Contents(c) => self.asker(
                         |a| matches!(a, Asking::Copy(r) if r.label == c.label && c.start <= r.start && r.end <= c.end),
                     ),
-                    Body::Mark { label } if e.src == mv_core::Source::Launcher => {
+                    Body::Mark { label } if e.src == mlv_core::Source::Launcher => {
                         self.asker(|a| matches!(a, Asking::Mark(ts, l) if *ts == e.ts_ns && l == label))
                     }
                     _ => None,
@@ -797,14 +797,14 @@ impl Process {
         } else {
             (events.iter().position(|e| matches!(e.body, Body::Exit(_))).map_or(events.len(), |at| at + 1), ENDED)
         };
-        let made = |e: &mv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
+        let made = |e: &mlv_core::Event| matches!(e.body, Body::Contents(_) | Body::HeapWalk(_));
         let by_pid = events[..end].iter().any(made) && lost.is_some();
         let why_by_pid = lost.unwrap_or(ENDED);
         let mut out = TakenOut { notes: Vec::new(), answers: Vec::new(), unsent: 0, why: why_after };
         if end == events.len() && !by_pid && notes.is_empty() {
             return out;
         }
-        let seen: std::collections::HashSet<mv_core::heap::StackId> = events[..end]
+        let seen: std::collections::HashSet<mlv_core::heap::StackId> = events[..end]
             .iter()
             .filter_map(|e| match e.body {
                 Body::Stack { id, .. } => Some(id),
@@ -836,7 +836,7 @@ impl Process {
             let why = if after { why_after } else { why_by_pid };
             match &e.body {
                 Body::Contents(c) if after || by_pid => {
-                    tell(Some(at - 1), format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, c.label));
+                    tell(Some(at - 1), format!("{} at {}: {why}", mlv_core::contents::NOT_KEPT, c.label));
                     false
                 }
                 Body::HeapWalk(_) if after || by_pid => {
@@ -845,8 +845,8 @@ impl Process {
                 }
                 Body::Mark { label } if copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label) => false,
                 // A viewer's, which serve took as the process ended.
-                Body::Mark { .. } if after && e.src == mv_core::Source::Launcher => {
-                    tell(Some(at - 1), format!("{}: {why}", mv_core::MARK_NOT_SET));
+                Body::Mark { .. } if after && e.src == mlv_core::Source::Launcher => {
+                    tell(Some(at - 1), format!("{}: {why}", mlv_core::MARK_NOT_SET));
                     false
                 }
                 Body::StackNames { id, .. } if after && why_after == ENDED && named(*id) => true,
@@ -1004,12 +1004,12 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         Request::Read { id, .. } => ToViewer::Reply { id, reply: Reply::Memory(Err(why.into())) },
         Request::WhoPoints { id, .. } => ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) },
         Request::Reach { id, .. } => ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) },
-        Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mv_core::MARK_NOT_SET) },
+        Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mlv_core::MARK_NOT_SET) },
         // As the walker says when a walk fails.
         Request::Walk => ToViewer::Warning { pid, text: format!("the heap could not be walked: {why}") },
         Request::Capture(req) => ToViewer::Warning {
             pid,
-            text: format!("{} at {}: {why}", mv_core::contents::NOT_KEPT, said_back(&req.label)),
+            text: format!("{} at {}: {why}", mlv_core::contents::NOT_KEPT, said_back(&req.label)),
         },
         Request::Focus { .. } | Request::Heat { .. } | Request::Sharing(_) => return,
     };
@@ -1061,10 +1061,10 @@ fn capture_from_viewer(req: &CaptureRequest) -> Result<(), String> {
 /// clock when it arrives, from the interface (`Source::Launcher`), as the
 /// interface stamps its marks without serve.
 #[cfg(feature = "collect")]
-fn mark_from_viewer(e: mv_core::Event) -> Result<mv_core::Event, String> {
+fn mark_from_viewer(e: mlv_core::Event) -> Result<mlv_core::Event, String> {
     match e.body {
         Body::Mark { label } if label.len() <= MARK_LABEL_MAX => {
-            Ok(mv_core::Event::new(monotonic_ns(), mv_core::Source::Launcher, Body::Mark { label }))
+            Ok(mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, Body::Mark { label }))
         }
         Body::Mark { label } => Err(format!("serve refused a mark of {} bytes: at most {MARK_LABEL_MAX}", label.len())),
         _ => Err("serve refused an event sent as a mark that was not one".into()),
@@ -1164,7 +1164,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             } else if PROGRAM_RUNS.swap(false, Ordering::Relaxed) {
                 let how = info.sentence();
                 let until = if server.stay { "Ctrl-C here" } else { "the last viewer quits (or Ctrl-C here)" };
-                eprintln!("{} {how}; mviewer serve goes on until {until}", mv_core::text::printable(&p.target.name));
+                eprintln!("{} {how}; memlive serve goes on until {until}", mlv_core::text::printable(&p.target.name));
             }
         }
     }
@@ -1229,7 +1229,7 @@ impl Server {
         }
         lock(&self.viewers).push(viewer.clone());
         let (server, requester) = (self.clone(), viewer.clone());
-        let started = std::thread::Builder::new().name("mv-serve-requests".into()).spawn(move || {
+        let started = std::thread::Builder::new().name("mlv-serve-requests".into()).spawn(move || {
             let (viewer, mut reader) = (requester, stream);
             // A request larger than serve takes ends the connection, as
             // one it cannot decode does: the viewer's own are never larger.
@@ -1291,7 +1291,7 @@ impl Server {
         }
         let refuse = |why: &str| viewer.answer(&ToViewer::NotFollowed { pid: child, why: why.into() });
         let Some(family) = self.family.clone() else {
-            refuse("mviewer serve was started without -f");
+            refuse("memlive serve was started without -f");
             return;
         };
         {
@@ -1328,7 +1328,7 @@ impl Server {
             f.seed = Some(model.address_space());
         }
         let server = self.clone();
-        let spawned = std::thread::Builder::new().name("mv-serve-follow".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("mlv-serve-follow".into()).spawn(move || {
             let started = (|| {
                 let pin = Arc::new(server.confirm(child, parent).map_err(anyhow::Error::msg)?);
                 pin.guard();
@@ -1428,7 +1428,7 @@ impl Server {
     }
 }
 
-/// Listens at `path`, for the user mviewer works for: under sudo the socket
+/// Listens at `path`, for the user memlive works for: under sudo the socket
 /// is made with that user's file-system identity, so that it is theirs and
 /// made only where they may write, and with a umask that leaves it readable and
 /// writable by its owner alone from the start, with no `chmod` after `bind`,
@@ -1436,7 +1436,7 @@ impl Server {
 /// earlier `serve` is replaced; nothing else is.
 #[cfg(feature = "collect")]
 fn listen(path: &Path) -> std::io::Result<UnixListener> {
-    mv_format::output::as_owner(invoking_user(), || {
+    mlv_format::output::as_owner(invoking_user(), || {
         if let Ok(m) = std::fs::symlink_metadata(path) {
             if !m.file_type().is_socket() {
                 return Err(std::io::Error::other(format!("{} exists and is not a socket", path.display())));
@@ -1453,7 +1453,7 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
     })
 }
 
-/// Whether the peer of `stream` may view: the user mviewer works for (who
+/// Whether the peer of `stream` may view: the user memlive works for (who
 /// ran sudo, or who runs serve) and root, by the user ID the kernel gives
 /// for the process that connected (`SO_PEERCRED`). The socket is theirs
 /// alone already; this holds even if its mode were changed. Gives the pid
@@ -1486,7 +1486,7 @@ fn admitted(stream: &UnixStream) -> Result<u32, String> {
     }
 }
 
-/// `mviewer serve`: collects for the viewers that connect to `socket`, from
+/// `memlive serve`: collects for the viewers that connect to `socket`, from
 /// the first one until the last goes away (with `stay`, until Ctrl-C). A
 /// program to start is held before it executes until the first viewer
 /// connects, so that it is traced from its first instruction; its pid
@@ -1512,13 +1512,13 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
     if started {
         eprintln!(
-            "mviewer serves {}: it starts once a viewer connects, and keeps this terminal. From another one:\n  \
-             mviewer view {}",
-            mv_core::text::printable(&target.name),
+            "memlive serves {}: it starts once a viewer connects, and keeps this terminal. From another one:\n  \
+             memlive view {}",
+            mlv_core::text::printable(&target.name),
             path.display()
         );
     } else {
-        eprintln!("mviewer serves pid {pid}; view it as yourself with:\n  mviewer view {}", path.display());
+        eprintln!("memlive serves pid {pid}; view it as yourself with:\n  memlive view {}", path.display());
     }
     let (first, peer) = loop {
         let (stream, _) = listener.accept().context("waiting for a viewer")?;
@@ -1577,14 +1577,14 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     });
     let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false)?;
     if let Err(e) = server.welcome(first, peer) {
-        eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
+        eprintln!("{}", mlv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.
     listener.set_nonblocking(true)?;
     let accepting = Arc::new(AtomicBool::new(true));
     let acceptor = {
         let (server, accepting) = (server.clone(), accepting.clone());
-        std::thread::Builder::new().name("mv-serve-accept".into()).spawn(move || {
+        std::thread::Builder::new().name("mlv-serve-accept".into()).spawn(move || {
             while accepting.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -1593,7 +1593,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
                             Err(why) => eprintln!("{why}"),
                             Ok(peer) => {
                                 if let Err(e) = server.welcome(stream, peer) {
-                                    eprintln!("{}", mv_core::text::printable_lines(&format!("{e:#}")));
+                                    eprintln!("{}", mlv_core::text::printable_lines(&format!("{e:#}")));
                                 }
                             }
                         }
@@ -1623,7 +1623,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     }
     accepting.store(false, Ordering::Relaxed);
     let _ = acceptor.join();
-    let _ = mv_format::output::as_owner(invoking_user(), || std::fs::remove_file(&path));
+    let _ = mlv_format::output::as_owner(invoking_user(), || std::fs::remove_file(&path));
     // Without waiting for any viewer: one that reads nothing holds no lock
     // this takes (see `Viewer`).
     for v in lock(&server.viewers).drain(..) {
@@ -1653,7 +1653,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     match (INTERRUPTED.load(Ordering::Relaxed), running) {
         (true, _) => eprintln!("interrupted; collection stopped"),
         (false, true) => {
-            let name = mv_core::text::printable(&target.name);
+            let name = mlv_core::text::printable(&target.name);
             eprintln!("the last viewer went away; {name} was stopped, and collection with it")
         }
         (false, false) => eprintln!("the last viewer went away; collection stopped"),
@@ -1808,7 +1808,7 @@ struct ViewContext {
     rewind_limit: Option<u64>,
     /// The limits of the sessions' rewind buffers and how much each holds:
     /// a new buffer leaves room for what the others may still grow by.
-    buffers: Vec<(u64, Arc<mv_format::recorder::RecordingStats>)>,
+    buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
     /// Each session's recording, by pid, finished when the viewer quits or
     /// when the session is dropped.
     recordings: Vec<SessionRecording>,
@@ -1818,13 +1818,13 @@ struct ViewContext {
 
 impl ViewContext {
     fn reserved(&self) -> u64 {
-        let held = |s: &mv_format::recorder::RecordingStats| s.bytes.load(Ordering::Relaxed);
+        let held = |s: &mlv_format::recorder::RecordingStats| s.bytes.load(Ordering::Relaxed);
         self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
     }
 
     /// A session for a process the collector serves, from the model it
     /// sent, with the requests it can answer.
-    fn open(&mut self, p: wire::Process, collected: mpsc::Receiver<Message>) -> Result<mv_tui::sessions::Session> {
+    fn open(&mut self, p: wire::Process, collected: mpsc::Receiver<Message>) -> Result<mlv_tui::sessions::Session> {
         let pid = p.pid;
         let target = TargetSummary {
             pid,
@@ -1855,7 +1855,7 @@ impl ViewContext {
         // `g` finds functions by name in the program's files, which are
         // there only when serve runs on this machine.
         #[cfg(feature = "collect")]
-        let app = app.with_symbols(Arc::new(mv_trace::inspect::ElfSymbols::of_process(pid)));
+        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
         let mut app = app;
         // A viewer that connects after collection began, and a child
         // followed from its fork, start from the collector's model.
@@ -1866,7 +1866,7 @@ impl ViewContext {
             app = app.with_memory(Box::new(RemoteMemory(self.client.clone(), pid)));
         }
         // Marks go into the collector's stream, and come back in it.
-        let (marks_tx, marks_rx) = mv_core::pipeline();
+        let (marks_tx, marks_rx) = mlv_core::pipeline();
         let client = self.client.clone();
         std::thread::spawn(move || {
             for m in marks_rx {
@@ -1888,7 +1888,7 @@ impl ViewContext {
         if p.walker {
             // W only: serve walks within its budget, and the wire has no
             // way to ask for a walk of the whole heap.
-            let (walk_tx, walk_rx) = mpsc::sync_channel::<mv_core::walk::WalkBound>(1);
+            let (walk_tx, walk_rx) = mpsc::sync_channel::<mlv_core::walk::WalkBound>(1);
             let client = self.client.clone();
             std::thread::spawn(move || {
                 for _ in walk_rx {
@@ -1940,7 +1940,7 @@ struct RemoteFollow<'a> {
     arrived: mpsc::Receiver<Arrived>,
 }
 
-impl mv_tui::Follow for RemoteFollow<'_> {
+impl mlv_tui::Follow for RemoteFollow<'_> {
     fn follow(&mut self, child: u32, parent: u32, _inherited: Option<Model>) {
         // The collector keeps its own copy of the parent's model at the
         // fork, which the child's session starts from.
@@ -1951,7 +1951,7 @@ impl mv_tui::Follow for RemoteFollow<'_> {
         self.ctx.client.send(&ToServer::Decline(child));
     }
 
-    fn started(&mut self) -> Vec<(u32, Result<mv_tui::sessions::Session, String>)> {
+    fn started(&mut self) -> Vec<(u32, Result<mlv_tui::sessions::Session, String>)> {
         let mut out = Vec::new();
         while let Ok((pid, arrived)) = self.arrived.try_recv() {
             let session = arrived.and_then(|(p, rx)| self.ctx.open(p, rx).map_err(|e| format!("{e:#}")));
@@ -1977,14 +1977,14 @@ impl mv_tui::Follow for RemoteFollow<'_> {
 /// The rest, and a refused mark before any event, are shown as they come.
 fn from_serve(text: String, latest_ns: Option<u64>) -> Message {
     match latest_ns {
-        Some(ts) if text.starts_with(mv_core::MARK_NOT_SET) => {
-            Message::warning(ts, mv_core::Collector::Interface, text)
+        Some(ts) if text.starts_with(mlv_core::MARK_NOT_SET) => {
+            Message::warning(ts, mlv_core::Collector::Interface, text)
         }
         _ => Message::Warning(text),
     }
 }
 
-/// `mviewer view`: shows what a collector serves on `socket`, each process
+/// `memlive view`: shows what a collector serves on `socket`, each process
 /// in a session of its own (`P` switches), recorded as `run` records.
 pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
     let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
@@ -1994,7 +1994,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let hello = match greeting {
         ToViewer::Hello(h) => h,
         // Refused, with why: serve has as many viewers as it serves.
-        ToViewer::Warning { text, .. } => bail!("{}", mv_core::text::printable(&text)),
+        ToViewer::Warning { text, .. } => bail!("{}", mlv_core::text::printable(&text)),
         _ => bail!("the collector did not greet first"),
     };
     if hello.version != wire::VERSION {
@@ -2010,7 +2010,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     while initial.len() < hello.processes as usize {
         match wire::read_frame::<ToViewer>(&mut reader).context("reading what the collector serves")? {
             ToViewer::Process(p) => {
-                let (tx, rx) = mv_core::pipeline();
+                let (tx, rx) = mlv_core::pipeline();
                 lock(&routes).insert(p.pid, tx);
                 initial.push((p, rx));
             }
@@ -2028,7 +2028,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let (arrived_tx, arrived) = mpsc::channel::<Arrived>();
     {
         let (client, routes) = (client.clone(), routes.clone());
-        std::thread::Builder::new().name("mv-view-reader".into()).spawn(move || {
+        std::thread::Builder::new().name("mlv-view-reader".into()).spawn(move || {
             let route = |pid: u32, message: Message| {
                 let tx = lock(&routes).get(&pid).cloned();
                 // A session the interface dropped reads no more.
@@ -2054,7 +2054,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
                     ToViewer::Warning { pid, text } => route(pid, from_serve(text, latest.get(&pid).copied())),
                     ToViewer::Reply { id, reply } => client.deliver(id, reply),
                     ToViewer::Process(p) => {
-                        let (tx, rx) = mv_core::pipeline();
+                        let (tx, rx) = mlv_core::pipeline();
                         lock(&routes).insert(p.pid, tx);
                         let _ = arrived_tx.send((p.pid, Ok((p, rx))));
                     }
@@ -2070,7 +2070,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
             // and no reply will come.
             client.closed();
             for tx in lock(&routes).values() {
-                let _ = tx.try_send(Message::Warning("mviewer serve went away: nothing more will come".into()));
+                let _ = tx.try_send(Message::Warning("memlive serve went away: nothing more will come".into()));
             }
         })?;
     }
@@ -2093,7 +2093,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let done = Arc::new(AtomicBool::new(false));
     {
         let (focuses, client, done) = (ctx.focuses.clone(), client.clone(), done.clone());
-        std::thread::Builder::new().name("mv-view-focus".into()).spawn(move || {
+        std::thread::Builder::new().name("mlv-view-focus".into()).spawn(move || {
             let mut sent: HashMap<u32, Sent> = HashMap::new();
             while !done.load(Ordering::Relaxed) {
                 let now: Vec<(u32, Arc<Focus>)> = lock(&focuses).clone();
@@ -2132,9 +2132,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     }
     let result = if hello.follows {
         let mut follow = RemoteFollow { ctx: &mut ctx, arrived };
-        mv_tui::run_processes(sessions, Some(&mut follow))
+        mlv_tui::run_processes(sessions, Some(&mut follow))
     } else {
-        mv_tui::run_processes(sessions, None)
+        mlv_tui::run_processes(sessions, None)
     };
     done.store(true, Ordering::Relaxed);
     // Closing the connection ends the reader, and with the senders of the
@@ -2147,7 +2147,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        eprintln!("replay them together with: mviewer replay {}", files.join(" "));
+        eprintln!("replay them together with: memlive replay {}", files.join(" "));
     }
     result
 }
@@ -2289,11 +2289,11 @@ mod tests {
     fn viewers_are_served_the_stream_and_their_requests() {
         let program = Program::sleep();
         let pid = program.pid();
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}.sock", std::process::id()));
-        let args = ["mviewer", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}.sock", std::process::id()));
+        let args = ["memlive", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (pid, path, poll, _, _, stay) = serve_args(&args);
         let pid = pid.expect("a pid");
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
@@ -2319,7 +2319,7 @@ mod tests {
         let req = CaptureRequest { start: stack, end: stack + 4096, label: "mark 1".into() };
         assert!(ask(Request::Capture(req)));
         let refused = wait_for(&mut reader, |frame| match frame {
-            ToViewer::Warning { text, .. } if text.starts_with(mv_core::contents::NOT_KEPT) => Some(text),
+            ToViewer::Warning { text, .. } if text.starts_with(mlv_core::contents::NOT_KEPT) => Some(text),
             _ => None,
         });
         assert!(refused.contains("mark 1") && refused.contains("cannot stop"), "{refused}");
@@ -2348,8 +2348,8 @@ mod tests {
     /// memory contents when asked; and it is stopped when the viewer goes away.
     #[test]
     fn a_program_serve_starts_waits_for_the_viewer_and_ends_with_it() {
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-started.sock", std::process::id()));
-        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-started.sock", std::process::id()));
+        let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
         let (pid, path, poll, launch, command, stay) = serve_args(&args);
         assert!(pid.is_none());
         assert_eq!(command, ["sleep", "1000"]);
@@ -2400,8 +2400,8 @@ mod tests {
     /// copy asked for after it is made, and both viewers get it.
     #[test]
     fn a_viewers_copy_is_bounded_as_its_mark_and_refused_to_it_alone() {
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-copies.sock", std::process::id()));
-        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-copies.sock", std::process::id()));
+        let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
         let (_, path, poll, launch, command, stay) = serve_args(&args);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
         let first = connect(&socket);
@@ -2427,7 +2427,7 @@ mod tests {
             loop {
                 match frame(reader) {
                     ToViewer::Warning { pid: from, text }
-                        if from == pid && text.starts_with(mv_core::contents::NOT_KEPT) =>
+                        if from == pid && text.starts_with(mlv_core::contents::NOT_KEPT) =>
                     {
                         refused.push(text)
                     }
@@ -2451,8 +2451,8 @@ mod tests {
         let refused = refusals(&mut first_reader);
         assert_eq!(refused.len(), 2, "{refused:?}");
         let label = format!("serve refused a label of {} bytes: at most {MARK_LABEL_MAX}", MARK_LABEL_MAX + 1);
-        assert_eq!(refused[0], format!("{}: {label}", mv_core::contents::NOT_KEPT));
-        assert!(refused[1].starts_with(mv_core::contents::NOT_KEPT) && refused[1].contains("serve refused the range"));
+        assert_eq!(refused[0], format!("{}: {label}", mlv_core::contents::NOT_KEPT));
+        assert!(refused[1].starts_with(mlv_core::contents::NOT_KEPT) && refused[1].contains("serve refused the range"));
         assert_eq!(refusals(&mut second_reader), Vec::<String>::new(), "the other viewer was told of them");
         drop((first, first_reader, second, second_reader));
         server.join().unwrap().unwrap();
@@ -2500,7 +2500,7 @@ mod tests {
                 assert_eq!(from, pid);
                 assert_eq!(
                     text,
-                    format!("{} at busy: still copying the one asked for before", mv_core::contents::NOT_KEPT)
+                    format!("{} at busy: still copying the one asked for before", mlv_core::contents::NOT_KEPT)
                 );
             }
             other => panic!("the viewer that asked was not told: {other:?}"),
@@ -2514,7 +2514,7 @@ mod tests {
     /// root.
     #[test]
     fn serve_follows_a_forked_child_from_its_fork_for_the_viewer() {
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-forks.sock", std::process::id()));
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-forks.sock", std::process::id()));
         // Python forks a child, which allocates and sleeps, for longer
         // than the test takes: it ends with its parent, which serve stops
         // at the end. (A child that executes a program, as one a shell
@@ -2522,7 +2522,7 @@ mod tests {
         let script = "import ctypes, os, time\nlibc = ctypes.CDLL(None)\nx = bytearray(300000)\npid = os.fork()\nif \
                       pid == 0:\n    libc.prctl(1, 9)\n    y = [bytearray(5000) for _ in range(100)]\n    \
                       time.sleep(1000)\n    os._exit(0)\nos.waitpid(pid, 0)";
-        let args = ["mviewer", "serve", "-f", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", script];
+        let args = ["memlive", "serve", "-f", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", script];
         let (_, path, poll, launch, command, stay) = serve_args(&args);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
         let stream = connect(&socket);
@@ -2582,11 +2582,11 @@ mod tests {
         let pid = shell.pid();
         let child = shell.child();
         let other = Program::sleep();
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-confirms.sock", std::process::id()));
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-confirms.sock", std::process::id()));
         let pid_arg = pid.to_string();
-        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (_, path, poll, _, _, stay) = serve_args(&args);
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
@@ -2636,11 +2636,11 @@ mod tests {
             assert!(Instant::now() < deadline, "{pid} started {} children", children.len());
             std::thread::sleep(Duration::from_millis(10));
         };
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-follows.sock", std::process::id()));
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-follows.sock", std::process::id()));
         let pid_arg = pid.to_string();
-        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (_, path, poll, _, _, stay) = serve_args(&args);
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
@@ -2679,11 +2679,11 @@ mod tests {
             assert!(Instant::now() < deadline, "the child never made itself undumpable");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-owner.sock", std::process::id()));
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-owner.sock", std::process::id()));
         let pid_arg = pid.to_string();
-        let args = ["mviewer", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (_, path, poll, _, _, stay) = serve_args(&args);
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         let stream = connect(&socket);
         let mut reader = stream.try_clone().unwrap();
@@ -2716,8 +2716,8 @@ mod tests {
     /// stream's lock, and waited for ever.
     #[test]
     fn a_viewer_that_reads_nothing_holds_up_nobody() {
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-stall.sock", std::process::id()));
-        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", BUSY];
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-stall.sock", std::process::id()));
+        let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", BUSY];
         let (_, path, poll, launch, command, stay) = serve_args(&args);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
         // The viewer that reads, in a thread of its own: when each frame of
@@ -2826,12 +2826,12 @@ mod tests {
         let (viewer, mut theirs) = viewer_pair();
         // The second cut inside a character, which starts at an odd byte.
         for label in ["x".repeat(1 << 20), format!("x{}", "é".repeat(MARK_LABEL_MAX))] {
-            let req = mv_core::contents::CaptureRequest { start: 0x1000, end: 0x2000, label: label.as_str().into() };
+            let req = mlv_core::contents::CaptureRequest { start: 0x1000, end: 0x2000, label: label.as_str().into() };
             refuse(&viewer, 7, Request::Capture(req), "why");
             let ToViewer::Warning { pid: 7, text } = wire::read_frame::<ToViewer>(&mut theirs).unwrap() else {
                 panic!("not a warning about the process")
             };
-            let cut = text.strip_prefix(&format!("{} at ", mv_core::contents::NOT_KEPT)).unwrap();
+            let cut = text.strip_prefix(&format!("{} at ", mlv_core::contents::NOT_KEPT)).unwrap();
             let cut = cut.strip_suffix("…: why").expect("the label cut, and why");
             assert!(cut.len() <= MARK_LABEL_MAX && label.starts_with(cut), "{} bytes", cut.len());
             assert!(cut.len() > MARK_LABEL_MAX - 4, "{} bytes", cut.len());
@@ -2848,12 +2848,12 @@ mod tests {
     fn a_viewer_that_went_leaves_no_connection_behind() {
         let quiet = Program::sleep();
         let pid = quiet.pid();
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-churn.sock", std::process::id()));
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-churn.sock", std::process::id()));
         let pid_arg = pid.to_string();
         let path_arg = socket.to_str().unwrap();
-        let args = ["mviewer", "serve", &pid_arg, "--socket", path_arg, "--via", "poll", "--no-smaps", "--no-pages"];
+        let args = ["memlive", "serve", &pid_arg, "--socket", path_arg, "--via", "poll", "--no-smaps", "--no-pages"];
         let (_, path, poll, _, _, stay) = serve_args(&args);
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         let ends = || {
             let unix = std::fs::read_to_string("/proc/self/net/unix").unwrap();
@@ -2917,15 +2917,15 @@ mod tests {
     fn serve_sleep(what: &str) -> (Program, u32, PathBuf, std::thread::JoinHandle<Result<()>>) {
         use std::os::unix::fs::PermissionsExt;
         let child = Program::sleep();
-        let dir = std::env::temp_dir().join(format!("mviewer-test-{}-{what}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-test-{}-{what}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let socket = dir.join("serve.sock");
         let pid = child.pid().to_string();
-        let args = ["mviewer", "serve", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
+        let args = ["memlive", "serve", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
         let (pid, path, poll, _, _, stay) = serve_args(&args);
         let pid = pid.expect("a pid");
-        let target = super::super::summary(&mv_proc::target::inspect(pid).unwrap(), false);
+        let target = super::super::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
         let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
         (child, pid, socket, server)
     }
@@ -2990,16 +2990,16 @@ mod tests {
         greeting(&mut reader);
         let writer = Mutex::new(stream.try_clone().unwrap());
         let ask = |request| wire::write_frame(&mut *lock(&writer), &ToServer::For { pid, request }).is_ok();
-        let forged = mv_core::Event {
+        let forged = mlv_core::Event {
             ts_ns: 1,
             tid: 4242,
-            src: mv_core::Source::Agent,
+            src: mlv_core::Source::Agent,
             body: Body::Alloc { addr: 0xdead_0000, size: 77, stack: 0 },
         };
         assert!(ask(Request::Mark(forged)));
         let asked = monotonic_ns();
         let mark =
-            || Request::Mark(mv_core::Event::new(1, mv_core::Source::Agent, Body::Mark { label: "mark 1".into() }));
+            || Request::Mark(mlv_core::Event::new(1, mlv_core::Source::Agent, Body::Mark { label: "mark 1".into() }));
         assert!(ask(mark()));
         // Serve answers a mark it cannot take while the collectors catch up
         // (their channel is full): the test asks again, as the user would.
@@ -3007,10 +3007,10 @@ mod tests {
         while refused.is_none() || marked.is_none() {
             match frame(&mut reader) {
                 ToViewer::Warning { text, .. } if text.contains("not one") => {
-                    assert!(text.starts_with(mv_core::MARK_NOT_SET), "{text}");
+                    assert!(text.starts_with(mlv_core::MARK_NOT_SET), "{text}");
                     refused = Some(text);
                 }
-                ToViewer::Warning { text, .. } if text.starts_with(mv_core::MARK_NOT_SET) => {
+                ToViewer::Warning { text, .. } if text.starts_with(mlv_core::MARK_NOT_SET) => {
                     assert!(text.contains("busy"), "{text}");
                     busy += 1;
                     assert!(busy < 1000, "serve stays too busy for a mark");
@@ -3033,7 +3033,7 @@ mod tests {
             eprintln!("serve was busy: the mark was asked for {} times", busy + 1);
         }
         let marked = marked.unwrap();
-        assert!(marked.ts_ns >= asked && marked.src == mv_core::Source::Launcher, "stamped by serve: {marked:?}");
+        assert!(marked.ts_ns >= asked && marked.src == mlv_core::Source::Launcher, "stamped by serve: {marked:?}");
         // The threads named for scans, by thread ID.
         let scan_threads = || -> Vec<u32> {
             let tasks = std::fs::read_dir("/proc/self/task").unwrap();
@@ -3041,7 +3041,7 @@ mod tests {
                 .filter_map(|t| {
                     let t = t.ok()?;
                     let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
-                    if comm.trim() != "mv-serve-scan" {
+                    if comm.trim() != "mlv-serve-scan" {
                         return None;
                     }
                     t.file_name().to_str()?.parse().ok()
@@ -3076,8 +3076,8 @@ mod tests {
     #[test]
     fn requests_are_answered_when_the_program_ends() {
         let _alone = lock(&SCANS);
-        let socket = std::env::temp_dir().join(format!("mviewer-test-{}-ends.sock", std::process::id()));
-        let args = ["mviewer", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
+        let socket = std::env::temp_dir().join(format!("memlive-test-{}-ends.sock", std::process::id()));
+        let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
         let (_, path, poll, launch, command, stay) = serve_args(&args);
         let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
         let stream = connect(&socket);
@@ -3094,7 +3094,7 @@ mod tests {
         // and the rest are refused at once.
         let scans = SCANS_WAITING as u64 + 2;
         {
-            let _stopping = mv_proc::stop::wait_lock();
+            let _stopping = mlv_proc::stop::wait_lock();
             for id in 0..scans {
                 assert!(ask(pid, reach(id)));
             }
@@ -3128,7 +3128,7 @@ mod tests {
         assert!(ask(pid, reach(100)));
         assert!(ask(pid, Request::Read { id: 101, addr: 0x1000, len: 16 }));
         let mark = |label: &str| {
-            Request::Mark(mv_core::Event::new(0, mv_core::Source::Agent, Body::Mark { label: label.into() }))
+            Request::Mark(mlv_core::Event::new(0, mlv_core::Source::Agent, Body::Mark { label: label.into() }))
         };
         assert!(ask(pid, mark("after")));
         assert!(ask(pid, Request::Capture(CaptureRequest { start: 0x1000, end: 0x2000, label: "after".into() })));
@@ -3144,8 +3144,8 @@ mod tests {
                 ToViewer::Warning { pid: u32::MAX, text } => refused = Some(text),
                 ToViewer::Warning { pid: from, text }
                     if from == pid
-                        && (text.starts_with(mv_core::MARK_NOT_SET)
-                            || text.starts_with(mv_core::contents::NOT_KEPT)) =>
+                        && (text.starts_with(mlv_core::MARK_NOT_SET)
+                            || text.starts_with(mlv_core::contents::NOT_KEPT)) =>
                 {
                     ended.push(text)
                 }
@@ -3163,12 +3163,12 @@ mod tests {
         assert_eq!(
             ended,
             [
-                format!("{}: {ENDED}", mv_core::MARK_NOT_SET),
-                format!("{} at after: {ENDED}", mv_core::contents::NOT_KEPT)
+                format!("{}: {ENDED}", mlv_core::MARK_NOT_SET),
+                format!("{} at after: {ENDED}", mlv_core::contents::NOT_KEPT)
             ]
         );
         assert!(matches!(&replies[&102], Reply::Reach(Err(e)) if e.contains("does not serve")), "{:?}", replies[&102]);
-        assert!(refused.as_ref().is_some_and(|t| t.starts_with(mv_core::MARK_NOT_SET)), "{refused:?}");
+        assert!(refused.as_ref().is_some_and(|t| t.starts_with(mlv_core::MARK_NOT_SET)), "{refused:?}");
         drop((stream, reader, writer));
         server.join().unwrap().unwrap();
     }
@@ -3217,7 +3217,7 @@ mod tests {
                 marks,
                 walker: None,
                 capturer: None,
-                pointers: Some(Arc::new(mv_proc::pointers::ProcessPointers::new(pid))),
+                pointers: Some(Arc::new(mlv_proc::pointers::ProcessPointers::new(pid))),
             })),
             stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
             collectors: Mutex::new(None),
@@ -3240,8 +3240,8 @@ mod tests {
         assert_eq!(replies[&2], Reply::Reach(Err(ENDED.into())));
         // A copy, with its mark, and a walk, made by the pid; a mark of the
         // user's and an allocation stay.
-        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Launcher, body);
-        let copy = mv_core::contents::Capture::new(stack, stack + 4096, "mark 2".into());
+        let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Launcher, body);
+        let copy = mlv_core::contents::Capture::new(stack, stack + 4096, "mark 2".into());
         let mut events = vec![
             at(5, Body::Mark { label: "mark 1".into() }),
             at(6, Body::Mark { label: "mark 2".into() }),
@@ -3261,7 +3261,7 @@ mod tests {
         assert_eq!(
             texts,
             [
-                format!("{} at mark 2: {ENDED}", mv_core::contents::NOT_KEPT),
+                format!("{} at mark 2: {ENDED}", mlv_core::contents::NOT_KEPT),
                 format!("the heap could not be walked: {ENDED}")
             ]
         );
@@ -3303,9 +3303,9 @@ mod tests {
             asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         };
-        let at = mv_core::Event::new;
-        let (launcher, ebpf) = (mv_core::Source::Launcher, mv_core::Source::Ebpf);
-        let copy = mv_core::contents::Capture::new(0x1000, 0x2000, "copy".into());
+        let at = mlv_core::Event::new;
+        let (launcher, ebpf) = (mlv_core::Source::Launcher, mlv_core::Source::Ebpf);
+        let copy = mlv_core::contents::Capture::new(0x1000, 0x2000, "copy".into());
         let names = |id, name: &str| Body::StackNames { id, names: vec![name.into()] };
         // A stack an earlier batch brought.
         let mut model = Model::default();
@@ -3313,7 +3313,7 @@ mod tests {
         let mut events = vec![
             at(4, ebpf, Body::Stack { id: 1, frames: vec![0x40_1010] }),
             at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 1 }),
-            at(6, mv_core::Source::ProcPoll, Body::Exit(mv_core::ExitInfo::default())),
+            at(6, mlv_core::Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default())),
             // Of the process that got the pid next.
             at(7, ebpf, Body::Stack { id: 2, frames: vec![0x50_1000] }),
             at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 2 }),
@@ -3350,8 +3350,8 @@ mod tests {
         assert_eq!(
             texts(out.notes),
             [
-                format!("{}: {ENDED}", mv_core::MARK_NOT_SET),
-                format!("{} at copy: {ENDED}", mv_core::contents::NOT_KEPT),
+                format!("{}: {ENDED}", mlv_core::MARK_NOT_SET),
+                format!("{} at copy: {ENDED}", mlv_core::contents::NOT_KEPT),
                 format!("the heap could not be walked: {ENDED}")
             ]
         );
@@ -3359,7 +3359,7 @@ mod tests {
         p.exited();
         let mut later = vec![
             at(12, ebpf, Body::Alloc { addr: 0x3000, size: 64, stack: 0 }),
-            mv_core::Event::warning(13, mv_core::Collector::Ebpf, "about the process that got the pid"),
+            mlv_core::Event::warning(13, mlv_core::Collector::Ebpf, "about the process that got the pid"),
             at(14, ebpf, names(3, "work")),
         ];
         let out = p.unless_ended(&mut later, &model);
@@ -3405,13 +3405,13 @@ mod tests {
         let label: Arc<str> = "mark 1".into();
         let copy = CaptureRequest { start: 0x1010, end: 0x1800, label: label.clone() };
         p.handle(&copier, Request::Capture(copy.clone()));
-        let mark = mv_core::Event::new(0, mv_core::Source::Launcher, Body::Mark { label: label.clone() });
+        let mark = mlv_core::Event::new(0, mlv_core::Source::Launcher, Body::Mark { label: label.clone() });
         p.handle(&marker, Request::Mark(mark));
         let Ok(Message::Events(mut mark)) = marked.try_recv() else { panic!("the mark was not taken") };
-        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Launcher, body);
-        let made = mv_core::contents::Capture::new(0x1000, 0x2000, label.clone());
+        let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Launcher, body);
+        let made = mlv_core::contents::Capture::new(0x1000, 0x2000, label.clone());
         let mut events = vec![
-            at(5, Body::Exit(mv_core::ExitInfo::default())),
+            at(5, Body::Exit(mlv_core::ExitInfo::default())),
             at(6, Body::Mark { label: label.clone() }),
             at(6, Body::Contents(Arc::new(made))),
             mark.remove(0),
@@ -3430,8 +3430,8 @@ mod tests {
         assert_eq!(
             told,
             [
-                (true, format!("{} at mark 1: {ENDED}", mv_core::contents::NOT_KEPT)),
-                (false, format!("{}: {ENDED}", mv_core::MARK_NOT_SET)),
+                (true, format!("{} at mark 1: {ENDED}", mlv_core::contents::NOT_KEPT)),
+                (false, format!("{}: {ENDED}", mlv_core::MARK_NOT_SET)),
             ]
         );
         // A copy that failed, as the copier says it, is known by its asker.
@@ -3521,7 +3521,7 @@ mod tests {
         writeln!(tell.as_mut().unwrap(), "go").unwrap();
         assert_eq!(said.next().unwrap().unwrap(), "undumpable");
         assert_eq!(read(2), Reply::Memory(Err(ANOTHER_USER.into())));
-        let at = |ts, body| mv_core::Event::new(ts, mv_core::Source::Ebpf, body);
+        let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Ebpf, body);
         let alloc = |addr| Body::Alloc { addr, size: 16, stack: 0 };
         let mut events = vec![at(5, alloc(0x1000)), at(6, Body::Exec { name: "sudo".into() }), at(7, alloc(0x2000))];
         let out = p.unless_ended(&mut events, &Model::default());
@@ -3582,16 +3582,16 @@ mod tests {
     /// and a refused mark before any event, are shown and not kept.
     #[test]
     fn a_mark_serve_could_not_set_is_kept_as_the_interfaces_warning() {
-        let refused = format!("{}: serve is busy catching up with the program", mv_core::MARK_NOT_SET);
+        let refused = format!("{}: serve is busy catching up with the program", mlv_core::MARK_NOT_SET);
         let kept = from_serve(refused.clone(), Some(42));
-        assert_eq!(kept, Message::warning(42, mv_core::Collector::Interface, refused.clone()));
+        assert_eq!(kept, Message::warning(42, mlv_core::Collector::Interface, refused.clone()));
         let Message::Events(events) = kept else { unreachable!() };
         let mut model = Model::default();
         model.apply_ref(&events[0]);
         assert_eq!(model.ledger().message_count(), 1);
-        assert_eq!(model.ledger().notes()[0].kind, mv_core::ledger::NoteKind::Warning(mv_core::Collector::Interface));
+        assert_eq!(model.ledger().notes()[0].kind, mlv_core::ledger::NoteKind::Warning(mlv_core::Collector::Interface));
         assert_eq!(from_serve(refused.clone(), None), Message::Warning(refused));
-        let not_kept = format!("{} at mark 1: still copying the one asked for before", mv_core::contents::NOT_KEPT);
+        let not_kept = format!("{} at mark 1: still copying the one asked for before", mlv_core::contents::NOT_KEPT);
         assert_eq!(from_serve(not_kept.clone(), Some(42)), Message::Warning(not_kept));
     }
 }

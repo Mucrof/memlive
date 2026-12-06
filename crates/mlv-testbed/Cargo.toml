@@ -1,0 +1,15 @@
+[package]
+name = "mlv-testbed"
+description = "Target programs with known behaviour, for testing and benchmarking memlive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+mlv-core.workspace = true
+mlv-format.workspace = true
+mlv-proc.workspace = true
+mlv-trace.workspace = true

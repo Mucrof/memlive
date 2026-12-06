@@ -1,7 +1,7 @@
 //! How attaching traces allocations: as root, with eBPF uprobes by default, the
 //! preload agent loaded into the running program only with `--alloc-via agent`;
-//! and what mviewer says when nothing traces them. Each of those tests records
-//! a small C program, built here with gcc, with `mviewer record -p` for a few
+//! and what memlive says when nothing traces them. Each of those tests records
+//! a small C program, built here with gcc, with `memlive record -p` for a few
 //! seconds. The tests of a pid given away record `sleep`, and give its pid to
 //! another process once it has ended, or record a program that had ended before
 //! (a zombie) and give its pid away then. Most need root (run the test binary
@@ -15,9 +15,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use mv_core::{Body, Model};
+use mlv_core::{Body, Model};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// Allocates and frees a block of 4 KiB every 2 ms, for ever. Frame
 /// pointers kept, so that the agent finds a thread at a safe point to load
@@ -43,7 +43,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("mviewer-d13-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-d13-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
@@ -88,11 +88,11 @@ fn allocating(dir: &Dir) -> Option<Reap> {
     Some(program)
 }
 
-/// `mviewer record -p PID` into `out` with `args`, for `seconds` at most.
+/// `memlive record -p PID` into `out` with `args`, for `seconds` at most.
 /// Without sudo's variables, so that the recording is root's, in a
 /// directory root made.
 fn record_command(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> Command {
-    let mut cmd = Command::new(MVIEWER);
+    let mut cmd = Command::new(MEMLIVE);
     cmd.args(["record", "-p", &pid.to_string(), "-o"])
         .arg(out)
         .args(["--duration", &format!("{seconds}s")])
@@ -113,13 +113,13 @@ fn told_the_end(printed: &str) -> bool {
     printed.lines().any(|l| l.starts_with("the program "))
 }
 
-/// `mviewer record -p PID` into `out` with `args`, for `seconds`: whether
+/// `memlive record -p PID` into `out` with `args`, for `seconds`: whether
 /// it succeeded, and what it printed.
 fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
-    let mut mviewer = Reap(record_command(pid, out, seconds, args).spawn().expect("starting mviewer"));
+    let mut memlive = Reap(record_command(pid, out, seconds, args).spawn().expect("starting memlive"));
     let readers: Vec<_> = [
-        Box::new(mviewer.0.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        Box::new(mviewer.0.stderr.take().unwrap()),
+        Box::new(memlive.0.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(memlive.0.stderr.take().unwrap()),
     ]
     .into_iter()
     .map(|mut stream| {
@@ -133,10 +133,10 @@ fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
     // Never waits for ever: a minute beyond the duration at most.
     let deadline = Instant::now() + Duration::from_secs(u64::from(seconds) + 60);
     let status = loop {
-        if let Some(status) = mviewer.0.try_wait().unwrap() {
+        if let Some(status) = memlive.0.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "mviewer record did not end");
+        assert!(Instant::now() < deadline, "memlive record did not end");
         std::thread::sleep(Duration::from_millis(50));
     };
     let printed: String = readers.into_iter().map(|r| r.join().unwrap()).collect();
@@ -147,13 +147,13 @@ fn record(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> (bool, String) {
 /// rings stay mapped after it detaches.
 fn agent_mapped(pid: u32) -> bool {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
-    maps.lines().any(|l| l.contains("libmv_agent.so") || l.contains("mviewer-agent-rings"))
+    maps.lines().any(|l| l.contains("libmlv_agent.so") || l.contains("memlive-agent-rings"))
 }
 
 /// The model at the end of the recording at `path`.
 fn replayed(path: &Path) -> Model {
-    let reader = mv_format::Reader::open(path).expect("opening the recording");
-    let mut player = mv_format::Player::new(reader);
+    let reader = mlv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mlv_format::Player::new(reader);
     player.seek_index(player.total_events()).expect("replaying to the end");
     player.model().clone()
 }
@@ -169,8 +169,8 @@ fn able_as_root() -> bool {
         eprintln!("skipped: needs root (run the test binary with sudo)");
         return false;
     }
-    if !mv_trace::built_in() {
-        eprintln!("skipped: mviewer was built without eBPF");
+    if !mlv_trace::built_in() {
+        eprintln!("skipped: memlive was built without eBPF");
         return false;
     }
     true
@@ -271,8 +271,8 @@ fn lines_of(child: &mut Child) -> mpsc::Receiver<String> {
 /// nothing of the other process: no exec, and no map or unmap of its mark,
 /// whether eBPF traced it or the poller found it (a recording keeps the
 /// reconciler's corrections in place of the poller's snapshots). With
-/// `zombie`, the program has ended before mviewer starts, and its parent
-/// (the test) reaps it only once mviewer records.
+/// `zombie`, the program has ended before memlive starts, and its parent
+/// (the test) reaps it only once memlive records.
 fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     let dir = Dir::new(what);
     let mut program = Reap(match zombie {
@@ -285,15 +285,15 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
         assert!(Instant::now() < ends_by, "true did not end");
         std::thread::sleep(Duration::from_millis(1));
     }
-    let out = dir.0.join("r.mvr");
-    let mut mviewer = Reap(record_command(pid, &out, 10, args).spawn().expect("starting mviewer"));
-    let lines = lines_of(&mut mviewer.0);
+    let out = dir.0.join("r.mlvr");
+    let mut memlive = Reap(record_command(pid, &out, 10, args).spawn().expect("starting memlive"));
+    let lines = lines_of(&mut memlive.0);
     let mut printed = String::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     while !printed.contains("recording pid") {
         match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) => printed += &(line + "\n"),
-            Err(_) => panic!("mviewer did not start recording:\n{printed}"),
+            Err(_) => panic!("memlive did not start recording:\n{printed}"),
         }
     }
     // The program ends, if it has not, its parent (the test) reaps it, and
@@ -307,16 +307,16 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     assert_eq!(taker.0 as u32, pid);
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = mviewer.0.try_wait().unwrap() {
+        if let Some(status) = memlive.0.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "mviewer record did not end:\n{printed}");
+        assert!(Instant::now() < deadline, "memlive record did not end:\n{printed}");
         std::thread::sleep(Duration::from_millis(50));
     };
     drop(taker);
     printed.extend(lines.iter().map(|l| l + "\n"));
     assert!(status.success(), "{printed}");
-    let mut player = mv_format::Player::new(mv_format::Reader::open(&out).expect("opening the recording"));
+    let mut player = mlv_format::Player::new(mlv_format::Reader::open(&out).expect("opening the recording"));
     let mut taken = Vec::new();
     player
         .for_each_event(|e| match &e.body {
@@ -330,7 +330,7 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     assert!(told_the_end(&printed), "the recording did not end with the program:\n{printed}");
 }
 
-/// Polling alone, mviewer pins the program (a pidfd) and reads /proc of
+/// Polling alone, memlive pins the program (a pidfd) and reads /proc of
 /// its pid no more once the program has ended. It read on, and took the
 /// process that got the pid for the program, as long as that one ran.
 #[test]
@@ -360,8 +360,8 @@ fn another_process_given_the_pid_is_not_taken_for_the_program_by_ebpf() {
 }
 
 /// A program whose last thread had exited before eBPF traced it, a zombie when
-/// mviewer attached, leaves the kernel side's targets as its pin tells its end:
-/// the kernel side's exit handler ran before the program was a target. It
+/// memlive attached, leaves the kernel side's targets as its pin tells its
+/// end: the kernel side's exit handler ran before the program was a target. It
 /// stayed one until the tracer stopped, and eBPF traced the process that got
 /// its pid.
 #[test]
@@ -379,7 +379,7 @@ fn is_zombie(pid: u32) -> bool {
     stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
 }
 
-/// Attached as root with no `--alloc-via`, mviewer traces the program's
+/// Attached as root with no `--alloc-via`, memlive traces the program's
 /// allocations with eBPF uprobes and leaves the agent out of it.
 #[test]
 fn a_root_attach_traces_allocations_with_ebpf_by_default() {
@@ -389,7 +389,7 @@ fn a_root_attach_traces_allocations_with_ebpf_by_default() {
     let dir = Dir::new("default");
     let Some(program) = allocating(&dir) else { return };
     let pid = program.0.id();
-    let out = dir.0.join("r.mvr");
+    let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 3, &[]);
     assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
@@ -409,14 +409,14 @@ fn a_root_attach_loads_the_agent_when_asked() {
     if !able_as_root() {
         return;
     }
-    if !mv_trace::agent::built_in() {
-        eprintln!("skipped: mviewer was built without the preload agent");
+    if !mlv_trace::agent::built_in() {
+        eprintln!("skipped: memlive was built without the preload agent");
         return;
     }
     let dir = Dir::new("agent");
     let Some(program) = allocating(&dir) else { return };
     let pid = program.0.id();
-    let out = dir.0.join("r.mvr");
+    let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 3, &["--alloc-via", "agent"]);
     assert!(ok, "{printed}");
     assert!(agent_mapped(pid), "the agent was not loaded into the program:\n{printed}");
@@ -428,7 +428,7 @@ fn a_root_attach_loads_the_agent_when_asked() {
 }
 
 /// Attached as root without eBPF (`--via poll`) and with no `--alloc-via`,
-/// nothing traces the allocations: mviewer says so, and that `--alloc-via
+/// nothing traces the allocations: memlive says so, and that `--alloc-via
 /// agent` would, rather than load the agent.
 #[test]
 fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
@@ -439,7 +439,7 @@ fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
     let dir = Dir::new("poll");
     let Some(program) = allocating(&dir) else { return };
     let pid = program.0.id();
-    let out = dir.0.join("r.mvr");
+    let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 2, &["--via", "poll"]);
     assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
@@ -447,14 +447,14 @@ fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
         printed.contains("warning: setting up: allocations are not traced: --via poll leaves out eBPF"),
         "{printed}"
     );
-    if mv_trace::agent::built_in() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    if mlv_trace::agent::built_in() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         assert!(printed.contains("--alloc-via agent would trace them"), "{printed}");
     }
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
 }
 
 /// Without root, `--alloc-via agent` cannot load the agent into a running
-/// program: mviewer says so, and that allocations are not traced.
+/// program: memlive says so, and that allocations are not traced.
 #[test]
 fn an_attach_without_root_says_the_agent_needs_root() {
     if is_root() {
@@ -464,12 +464,12 @@ fn an_attach_without_root_says_the_agent_needs_root() {
     let dir = Dir::new("user");
     let Some(program) = allocating(&dir) else { return };
     let pid = program.0.id();
-    let out = dir.0.join("r.mvr");
+    let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 1, &["--alloc-via", "agent"]);
     assert!(ok, "{printed}");
     assert!(
         printed.contains(
-            "warning: setting up: the agent is loaded into a running program only as root (run mviewer with sudo): \
+            "warning: setting up: the agent is loaded into a running program only as root (run memlive with sudo): \
              allocations are not traced"
         ),
         "{printed}"
@@ -523,7 +523,7 @@ fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let started = Instant::now();
-    let (ok, printed) = record(pid, &dir.0.join("r.mvr"), 2, &["--via", "poll"]);
+    let (ok, printed) = record(pid, &dir.0.join("r.mlvr"), 2, &["--via", "poll"]);
     assert!(ok, "{printed}");
     assert!(!told_the_end(&printed), "taken for ended after {:?}:\n{printed}", started.elapsed());
     assert!(started.elapsed() >= Duration::from_secs(2), "recorded for {:?} only:\n{printed}", started.elapsed());

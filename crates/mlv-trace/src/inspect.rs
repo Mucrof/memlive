@@ -1,0 +1,245 @@
+//! Functions and variables by name, for `g`: the symbol tables of the ELF files
+//! a program maps, read with blazesym, the names demangled, and each address
+//! moved to where the program loaded its file.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+
+use blazesym::SymType;
+use blazesym::inspect::Inspector;
+use blazesym::inspect::source::{Elf, Source};
+use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
+
+/// At most this many matches are kept.
+const MAX_FOUND: usize = 200;
+
+/// Finds symbols in the files a program maps. blazesym's inspector is
+/// not shared between threads, so each search makes its own and parses
+/// the files again.
+pub struct ElfSymbols {
+    /// The program's view of the file system (`/proc/<pid>/root`), for a
+    /// live program; a replay reads the files by their paths.
+    root: Option<PathBuf>,
+}
+
+impl ElfSymbols {
+    pub fn new(root: Option<PathBuf>) -> ElfSymbols {
+        ElfSymbols { root }
+    }
+
+    /// For the live program `pid`, whose files may be in another mount
+    /// namespace (a container).
+    pub fn of_process(pid: u32) -> ElfSymbols {
+        ElfSymbols::new(Some(PathBuf::from(format!("/proc/{pid}/root"))))
+    }
+
+    /// The file at `path` with inode `inode` (unless 0), opened inside the
+    /// program's root (links resolved there too) while it runs, else here.
+    fn open(&self, path: &str, inode: u64) -> std::io::Result<mlv_proc::mapped::MappedFile> {
+        use mlv_proc::mapped::{MAX_FILE_BYTES, open_in};
+        let root = self.root.as_deref().filter(|r| r.exists());
+        open_in(root, Path::new(path), inode, MAX_FILE_BYTES)
+    }
+}
+
+impl SymbolFinder for ElfSymbols {
+    fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch {
+        let name = name.trim();
+        let mut search = SymbolSearch::default();
+        // The last part of the name is in the raw name of every symbol
+        // that can match, mangled or not: only those are demangled.
+        let bare = bare_name(name);
+        let key = bare.rsplit("::").next().unwrap_or(&bare).to_string();
+        if key.is_empty() {
+            return search;
+        }
+        let mut by_path: BTreeMap<&str, Vec<&MappedFile>> = BTreeMap::new();
+        for f in files {
+            by_path.entry(&f.path).or_default().push(f);
+        }
+        let (mut exact, mut partial) = (Vec::new(), Vec::new());
+        let inspector = Inspector::new();
+        for (path, maps) in by_path {
+            let opened = match self.open(path, maps[0].inode) {
+                Ok(f) => f,
+                // Devices and other special files the program maps are not
+                // opened: reading one can block or change it.
+                Err(e) if mlv_proc::mapped::not_regular(&e) => continue,
+                Err(e) => {
+                    search.skipped.push((path.to_string(), e.to_string()));
+                    continue;
+                }
+            };
+            let file = opened.path();
+            // Files that are not ELF (data the program maps) have no load
+            // segment: nothing to search.
+            let Some(bias) = load_bias(&file, &maps) else { continue };
+            let mut elf = Elf::new(&file);
+            elf.debug_syms = false;
+            let result = inspector.for_each(&Source::Elf(elf), |sym| {
+                if sym.addr == 0 || !sym.name.contains(key.as_str()) {
+                    return ControlFlow::Continue(());
+                }
+                let demangled = demangle(&sym.name);
+                let found = FoundSymbol {
+                    name: demangled,
+                    addr: bias.wrapping_add(sym.addr),
+                    size: sym.size.unwrap_or(0) as u64,
+                    kind: match sym.sym_type {
+                        SymType::Function => SymbolKind::Function,
+                        SymType::Variable => SymbolKind::Variable,
+                        _ => SymbolKind::Other,
+                    },
+                    path: path.to_string(),
+                };
+                if named(&found.name, name) {
+                    exact.push(found);
+                } else if found.name.contains(name) {
+                    partial.push(found);
+                }
+                ControlFlow::Continue(())
+            });
+            if let Err(e) = result {
+                search.skipped.push((path.to_string(), e.to_string()));
+            }
+        }
+        (search.found, search.exact) = if exact.is_empty() { (partial, false) } else { (exact, true) };
+        // A symbol can be in both the full and the dynamic symbol table.
+        search.found.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
+        search.found.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
+        search.more = search.found.len().saturating_sub(MAX_FOUND);
+        search.found.truncate(MAX_FOUND);
+        search
+    }
+}
+
+/// A raw symbol name demangled: Rust's (without the hash), then C++'s.
+pub fn demangle(raw: &str) -> String {
+    if let Ok(d) = rustc_demangle::try_demangle(raw) {
+        return format!("{d:#}");
+    }
+    if raw.starts_with("_Z")
+        && let Ok(symbol) = cpp_demangle::Symbol::new(raw)
+        && let Ok(d) = symbol.demangle()
+    {
+        return d;
+    }
+    raw.to_string()
+}
+
+/// What to add to an address of `file` to find it in the program: where
+/// the program mapped the file's first loaded segment, less where the file
+/// says that segment goes. Reads the ELF header and the program headers
+/// (64-bit, little-endian: x86-64).
+fn load_bias(file: &Path, maps: &[&MappedFile]) -> Option<u64> {
+    let mut f = File::open(file).ok()?;
+    let mut h = [0u8; 64];
+    f.read_exact(&mut h).ok()?;
+    if &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
+        return None;
+    }
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
+    let (phoff, size, count) = (u64_at(&h, 32), u16_at(&h, 54), u16_at(&h, 56));
+    if size < 56 || count == 0 || count > 4096 {
+        return None;
+    }
+    let mut ph = vec![0u8; size * count];
+    f.seek(SeekFrom::Start(phoff)).ok()?;
+    f.read_exact(&mut ph).ok()?;
+    const PT_LOAD: u32 = 1;
+    // The loaded segment with the lowest address: (offset, address).
+    let (offset, vaddr) = ph
+        .chunks_exact(size)
+        .filter(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) == PT_LOAD)
+        .map(|p| (u64_at(p, 8), u64_at(p, 16)))
+        .min_by_key(|&(_, vaddr)| vaddr)?;
+    let page = offset & !0xfff;
+    let map = maps.iter().find(|m| m.offset == page)?;
+    // The mapping starts at the page holding the segment's first byte.
+    Some(map.start.wrapping_sub(vaddr - (offset - page)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[unsafe(no_mangle)]
+    #[inline(never)]
+    pub extern "C" fn mlv_inspect_test_function(x: u64) -> u64 {
+        x.wrapping_mul(3)
+    }
+
+    #[unsafe(no_mangle)]
+    pub static MLV_INSPECT_TEST_DATA: [u64; 4] = [1, 2, 3, 4];
+
+    #[unsafe(no_mangle)]
+    pub static mut MLV_INSPECT_TEST_BSS: [u64; 64] = [0; 64];
+
+    /// The test program's own file mappings, as /proc says.
+    fn own_files() -> Vec<MappedFile> {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        maps.lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                let path = f.get(5)?;
+                if !path.starts_with('/') {
+                    return None;
+                }
+                let (s, e) = f[0].split_once('-')?;
+                Some(MappedFile {
+                    path: path.to_string(),
+                    start: u64::from_str_radix(s, 16).ok()?,
+                    end: u64::from_str_radix(e, 16).ok()?,
+                    offset: u64::from_str_radix(f[2], 16).ok()?,
+                    inode: f[4].parse().ok()?,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn functions_and_variables_are_found_where_the_program_has_them() {
+        let finder = ElfSymbols::new(None);
+        let files = own_files();
+        let f = finder.find("mlv_inspect_test_function", &files);
+        assert!(f.exact, "{f:?}");
+        assert_eq!(f.found.len(), 1, "{f:?}");
+        assert_eq!(f.found[0].addr, mlv_inspect_test_function as *const () as u64);
+        assert_eq!(f.found[0].kind, SymbolKind::Function);
+        assert_eq!(mlv_inspect_test_function(2), 6);
+        let data = finder.find("MLV_INSPECT_TEST_DATA", &files);
+        assert_eq!(data.found[0].addr, &raw const MLV_INSPECT_TEST_DATA as u64);
+        assert_eq!((data.found[0].kind, data.found[0].size), (SymbolKind::Variable, 32));
+        // In .bss, which the file holds no bytes of.
+        let bss = finder.find("MLV_INSPECT_TEST_BSS", &files);
+        assert_eq!(bss.found[0].addr, &raw const MLV_INSPECT_TEST_BSS as u64);
+        // A Rust function by its path, demangled.
+        let rust = finder.find("inspect::demangle", &files);
+        assert!(rust.exact, "{rust:?}");
+        assert_eq!(rust.found[0].addr, demangle as *const () as u64);
+        // Part of a name finds what contains it, when nothing is named so.
+        let part = finder.find("inspect_test_func", &files);
+        assert!(!part.exact);
+        assert_eq!(part.found.len(), 1);
+    }
+
+    #[test]
+    fn a_file_rebuilt_since_it_was_mapped_is_not_searched() {
+        let mut files = own_files();
+        files.iter_mut().for_each(|f| f.inode += 1);
+        let f = ElfSymbols::new(None).find("mlv_inspect_test_function", &files);
+        assert!(f.found.is_empty());
+        assert!(f.skipped.iter().any(|(_, why)| why.contains("not the file")), "{f:?}");
+    }
+
+    #[test]
+    fn names_are_demangled() {
+        assert_eq!(demangle("_Z9make_nodei"), "make_node(int)");
+        assert_eq!(demangle("_ZN5Cache4growEv"), "Cache::grow()");
+        assert_eq!(demangle("malloc"), "malloc");
+    }
+}

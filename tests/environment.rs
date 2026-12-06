@@ -1,7 +1,7 @@
 //! Failures in the environment: each ends in a message the user can read, a
 //! warning of the session's ledger kept in the log of `--log` and in the
 //! recording, rather than in a hang or a panic, and leaves a recording that
-//! opens. Terminals of a few cells are drawn in mv-tui
+//! opens. Terminals of a few cells are drawn in mlv-tui
 //! (`terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode`). The tests
 //! that need root, or gcc for their programs, are passed over without; run this
 //! test binary with sudo for those of root.
@@ -18,10 +18,10 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mv_core::ledger::NoteKind;
-use mv_core::{Collector, Model};
+use mlv_core::ledger::NoteKind;
+use mlv_core::{Collector, Model};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// Keeps N blocks of 32 bytes, says "ready", and sleeps: a heap whose walk
 /// takes long, and a heap to copy.
@@ -96,12 +96,12 @@ int main(void) {
 "#;
 
 /// A directory of the test's own, removed when dropped. Anyone may write
-/// in it: as root, mviewer writes its files as the user who ran sudo.
+/// in it: as root, memlive writes its files as the user who ran sudo.
 struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("mviewer-r97-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-r97-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
@@ -142,8 +142,8 @@ fn root() -> bool {
 
 /// The model at the end of the recording at `path`, which must open.
 fn replayed(path: &Path) -> Model {
-    let reader = mv_format::Reader::open(path).expect("opening the recording");
-    let mut player = mv_format::Player::new(reader);
+    let reader = mlv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mlv_format::Player::new(reader);
     player.seek_index(player.total_events()).expect("replaying to the end");
     player.model().clone()
 }
@@ -189,7 +189,7 @@ fn children(pid: u32) -> Vec<u32> {
 }
 
 /// Waits up to 30 s for process `pid` to have a thread stopped by a tracer
-/// (mviewer stops them to walk the heap, to copy memory and to load the
+/// (memlive stops them to walk the heap, to copy memory and to load the
 /// agent), then waits `delay` and kills it. Returns whether it did.
 fn kill_when_stopped(pid: u32, delay: Duration) -> JoinHandle<bool> {
     std::thread::spawn(move || {
@@ -211,23 +211,23 @@ fn kill_when_stopped(pid: u32, delay: Duration) -> JoinHandle<bool> {
     })
 }
 
-/// mviewer in a terminal of its own (a pseudo-terminal whose session it
+/// memlive in a terminal of its own (a pseudo-terminal whose session it
 /// leads, as a shell's job does), killed with its program when dropped
 /// (a test that failed).
 struct Session {
-    mviewer: Child,
-    /// The program mviewer started, once found (0 before, and once gone).
+    memlive: Child,
+    /// The program memlive started, once found (0 before, and once gone).
     program: u32,
     /// The terminal's other end.
     terminal: Option<File>,
-    /// What mviewer wrote to its terminal so far.
+    /// What memlive wrote to its terminal so far.
     seen: Vec<u8>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.mviewer.kill();
-        let _ = self.mviewer.wait();
+        let _ = self.memlive.kill();
+        let _ = self.memlive.wait();
         // Never 0: that would kill the test's own process group.
         if self.program != 0 {
             // SAFETY: a plain system call.
@@ -238,7 +238,7 @@ impl Drop for Session {
 
 /// A new terminal of 100 by 30: the end the test reads and writes, which
 /// does not block, and the end a program gets. Neither is inherited across
-/// exec: a copy of the test's end in mviewer would keep the terminal from
+/// exec: a copy of the test's end in memlive would keep the terminal from
 /// hanging up.
 fn terminal() -> (File, OwnedFd) {
     let (mut master, mut slave) = (0, 0);
@@ -286,18 +286,18 @@ fn started(_: &[u8]) -> bool {
 }
 
 impl Session {
-    /// `mviewer ARGS` in a terminal of 100 by 30, once the program it
-    /// starts runs and what mviewer wrote to the terminal is `up`. The
+    /// `memlive ARGS` in a terminal of 100 by 30, once the program it
+    /// starts runs and what memlive wrote to the terminal is `up`. The
     /// questions about images are not asked: nothing answers them here, and
     /// they would wait two seconds for an answer.
     fn start<S: AsRef<OsStr>>(args: &[S], up: fn(&[u8]) -> bool) -> Session {
         let (master, slave) = terminal();
-        let mut cmd = Command::new(MVIEWER);
-        cmd.args(args).env("MVIEWER_GRAPHICS", "off");
+        let mut cmd = Command::new(MEMLIVE);
+        cmd.args(args).env("MEMLIVE_GRAPHICS", "off");
         on_terminal(&mut cmd, slave);
-        let mviewer = cmd.spawn().expect("starting mviewer");
-        let mut session = Session { mviewer, program: 0, terminal: Some(master), seen: Vec::new() };
-        let pid = session.mviewer.id();
+        let memlive = cmd.spawn().expect("starting memlive");
+        let mut session = Session { memlive, program: 0, terminal: Some(master), seen: Vec::new() };
+        let pid = session.memlive.id();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             session.drain();
@@ -307,14 +307,14 @@ impl Session {
                 session.program = program;
                 break;
             }
-            assert!(Instant::now() < deadline, "mviewer did not start: {}", session.screen());
-            assert!(session.mviewer.try_wait().unwrap().is_none(), "mviewer ended: {}", session.screen());
+            assert!(Instant::now() < deadline, "memlive did not start: {}", session.screen());
+            assert!(session.memlive.try_wait().unwrap().is_none(), "memlive ended: {}", session.screen());
             std::thread::sleep(Duration::from_millis(50));
         }
         session
     }
 
-    /// Reads what mviewer wrote to its terminal so far, without waiting.
+    /// Reads what memlive wrote to its terminal so far, without waiting.
     fn drain(&mut self) {
         let Some(terminal) = self.terminal.as_mut() else { return };
         let mut buf = [0u8; 65536];
@@ -326,7 +326,7 @@ impl Session {
         }
     }
 
-    /// What mviewer wrote, as text, for a failure's message.
+    /// What memlive wrote, as text, for a failure's message.
     fn screen(&self) -> String {
         String::from_utf8_lossy(&self.seen).into_owned()
     }
@@ -338,16 +338,16 @@ impl Session {
         self.drain();
     }
 
-    /// Waits up to 30 s for mviewer to end, reading its terminal meanwhile
+    /// Waits up to 30 s for memlive to end, reading its terminal meanwhile
     /// if it is still there; panics if it does not.
     fn ended(&mut self, after: &str) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             self.drain();
-            if let Some(status) = self.mviewer.try_wait().unwrap() {
+            if let Some(status) = self.memlive.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "mviewer still runs 30 s after {after}: {}", self.screen());
+            assert!(Instant::now() < deadline, "memlive still runs 30 s after {after}: {}", self.screen());
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -379,7 +379,7 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
     contains(seen, b"\x1b[6n") || (interface_up(seen) && contains(seen, b"sleep"))
 }
 
-/// A terminal that hangs up ends `mviewer run --record` and `mviewer
+/// A terminal that hangs up ends `memlive run --record` and `memlive
 /// record` as quitting does, and the recording and the log say why the
 /// session ended. The interface's terminal hangs up as soon as it asks the
 /// terminal where its cursor is, if it does, which it once did as it
@@ -389,7 +389,7 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
 fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
     let dir = Dir::new("hangup");
     for (mode, up) in [("run", asking_or_drawn as fn(&[u8]) -> bool), ("record", started)] {
-        let (path, log) = (dir.join(&format!("{mode}.mvr")), dir.join(&format!("{mode}.log")));
+        let (path, log) = (dir.join(&format!("{mode}.mlvr")), dir.join(&format!("{mode}.log")));
         let output = if mode == "run" { "--record" } else { "-o" };
         let args = [OsStr::new(mode), OsStr::new(output), path.as_os_str(), OsStr::new("--log"), log.as_os_str()];
         let program = [OsStr::new("--"), OsStr::new("sleep"), OsStr::new("600")];
@@ -398,13 +398,13 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
             std::thread::sleep(Duration::from_millis(500));
         }
         // Closing the terminal's other end hangs it up: its descriptors go
-        // dead, and the kernel sends SIGHUP to mviewer, which leads its
+        // dead, and the kernel sends SIGHUP to memlive, which leads its
         // session.
         drop(session.terminal.take());
         let status = session.ended("the terminal hung up");
-        assert!(status.success(), "{mode}: mviewer ended with {status}");
-        session.program_gone("mviewer left");
-        const WHY: &str = "mviewer stopped: its terminal hung up";
+        assert!(status.success(), "{mode}: memlive ended with {status}");
+        session.program_gone("memlive left");
+        const WHY: &str = "memlive stopped: its terminal hung up";
         let model = replayed(&path);
         let notes = model.ledger().notes();
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
@@ -412,7 +412,7 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
     }
 }
 
-/// A terminal that hangs up without a word to mviewer: the shell that leads
+/// A terminal that hangs up without a word to memlive: the shell that leads
 /// its session ignores SIGHUP (`trap "" HUP`), so the kernel's SIGHUP, which
 /// goes to the leader, never reaches `record`. It goes on recording while
 /// what it prints goes to a dead terminal, finishes its recording as its
@@ -421,11 +421,11 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
 #[test]
 fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
     let dir = Dir::new("hangup-unsaid");
-    let (path, status) = (dir.join("r.mvr"), dir.join("status"));
+    let (path, status) = (dir.join("r.mlvr"), dir.join("status"));
     let (mut terminal, slave) = terminal();
     let script = r#"trap "" HUP; "$0" record -o "$1" -- sleep 3; echo $? > "$2""#;
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", script]).arg(MVIEWER).arg(&path).arg(&status);
+    cmd.args(["-c", script]).arg(MEMLIVE).arg(&path).arg(&status);
     on_terminal(&mut cmd, slave);
     let mut shell = cmd.spawn().expect("starting sh");
     let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
@@ -463,10 +463,10 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
     }
     let dir = Dir::new("left-out");
     let Some(program) = dir.program("damaged-heap", DAMAGED_HEAP) else { return };
-    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
     let mut target = Command::new(&program).stdout(File::create(&out).unwrap()).spawn().unwrap();
     ready(&out);
-    let run = Command::new(MVIEWER)
+    let run = Command::new(MEMLIVE)
         .arg("record")
         .arg("-p")
         .arg(target.id().to_string())
@@ -495,15 +495,15 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
 #[test]
 fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
     let dir = Dir::new("end");
-    let path = dir.join("r.mvr");
+    let path = dir.join("r.mlvr");
     let args = [OsStr::new("run"), OsStr::new("--record"), path.as_os_str(), OsStr::new("--")];
     let mut session = Session::start(&[&args[..], &[OsStr::new("sleep"), OsStr::new("600")]].concat(), interface_up);
     // SAFETY: a plain system call.
     unsafe { libc::kill(session.program as i32, libc::SIGKILL) };
     session.keys("q");
     let status = session.ended("q");
-    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
-    session.program_gone("mviewer left");
+    assert!(status.success(), "memlive ended with {status}: {}", session.screen());
+    session.program_gone("memlive left");
     let model = replayed(&path);
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
@@ -515,7 +515,7 @@ fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
 fn a_program_killed_during_a_heap_walk_is_said_so() {
     let dir = Dir::new("walk");
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
-    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
     let mut session = Session::start(
         &[
             OsStr::new("run"),
@@ -544,7 +544,7 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
     logged(&log, &format!("warning: the heap walker: {WHY}"));
     session.keys("q");
     let status = session.ended("q");
-    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    assert!(status.success(), "memlive ended with {status}: {}", session.screen());
     let model = replayed(&path);
     assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
     let walker = model.ledger().notes().iter().filter(|n| n.kind == NoteKind::Warning(Collector::Walker));
@@ -558,7 +558,7 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
 fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     let dir = Dir::new("capture");
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
-    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
     let mut session = Session::start(
         &[
             OsStr::new("run"),
@@ -597,7 +597,7 @@ fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     assert!(log_text.contains(cut) || log_text.contains("contents not kept at mark 1"), "{log_text}");
     session.keys("q");
     let status = session.ended("q");
-    assert!(status.success(), "mviewer ended with {status}: {}", session.screen());
+    assert!(status.success(), "memlive ended with {status}: {}", session.screen());
     let model = replayed(&path);
     let notes = model.ledger().notes();
     assert!(notes.iter().any(|n| n.kind == NoteKind::Warning(Collector::Capture)), "{notes:?}");
@@ -612,8 +612,8 @@ fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
 fn entries_of_proc_that_vanish_end_in_the_programs_end() {
     let dir = Dir::new("proc");
     let Some(program) = dir.program("threads", THREADS) else { return };
-    let path = dir.join("r.mvr");
-    let mut child = Command::new(MVIEWER)
+    let path = dir.join("r.mlvr");
+    let mut child = Command::new(MEMLIVE)
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -669,8 +669,8 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
         }
     }
     let _mounted = Mounted(disk.clone());
-    let (path, log) = (disk.join("r.mvr"), dir.join("messages.log"));
-    let out = Command::new(MVIEWER)
+    let (path, log) = (disk.join("r.mlvr"), dir.join("messages.log"));
+    let out = Command::new(MEMLIVE)
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -687,27 +687,27 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     assert!(text.contains("is incomplete"), "{text}");
     assert!(!out.status.success(), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
-    let reader = mv_format::Reader::open(&path).expect("the recording opens");
+    let reader = mlv_format::Reader::open(&path).expect("the recording opens");
     assert!(reader.was_recovered(), "without its index, read chunk by chunk");
     let model = replayed(&path);
     assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
 }
 
 /// The program killed while the agent is loaded into it (as root, with
-/// `record -p`): mviewer says the program ended, and its recording opens.
+/// `record -p`): memlive says the program ended, and its recording opens.
 #[test]
 fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
-    if !root() || !mv_trace::agent::built_in() {
+    if !root() || !mlv_trace::agent::built_in() {
         println!("skipped: loading the agent into a running program needs root, and the agent");
         return;
     }
     let dir = Dir::new("inject");
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
-    let (path, log, out) = (dir.join("r.mvr"), dir.join("messages.log"), dir.join("out"));
+    let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
     let mut target = Command::new(&program).arg("1000").stdout(File::create(&out).unwrap()).spawn().unwrap();
     ready(&out);
     let killer = kill_when_stopped(target.id(), Duration::ZERO);
-    let run = Command::new(MVIEWER)
+    let run = Command::new(MEMLIVE)
         .arg("record")
         .arg("-p")
         .arg(target.id().to_string())
@@ -743,8 +743,8 @@ fn ebpf_refused_is_said_and_polling_takes_over() {
     }
     let dir = Dir::new("ebpf");
     for via in ["auto", "ebpf"] {
-        let (path, log) = (dir.join(&format!("{via}.mvr")), dir.join(&format!("{via}.log")));
-        let mut cmd = Command::new(MVIEWER);
+        let (path, log) = (dir.join(&format!("{via}.mlvr")), dir.join(&format!("{via}.log")));
+        let mut cmd = Command::new(MEMLIVE);
         cmd.arg("record")
             .arg("-o")
             .arg(&path)

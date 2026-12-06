@@ -1,0 +1,241 @@
+//! Several processes in one interface: a child reported by the target gets a
+//! session of its own, the process bar lists both, and `P` switches between
+//! them.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, Instant};
+
+use mlv_core::vma::classify;
+use mlv_core::{Body, Event, Message, Perms, Source, Vma};
+use mlv_tui::app::Tab;
+use mlv_tui::{App, Follow, Processes, TargetSummary};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn target(pid: u32, name: &str, parent: Option<u32>) -> TargetSummary {
+    TargetSummary { pid, name: name.into(), parent, ..TargetSummary::default() }
+}
+
+fn heap(start: u64) -> Event {
+    let perms = Perms::parse("rw-p").unwrap();
+    let name: Option<Arc<str>> = Some("[heap]".into());
+    let kind = classify(perms, 0, name.as_deref());
+    Event::new(
+        1,
+        Source::ProcPoll,
+        Body::map(Vma { start, end: start + 0x21000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind }),
+    )
+}
+
+/// Follows a child by giving it an interface fed through a channel the test
+/// keeps; its sessions start when the test says so.
+#[derive(Default)]
+struct FakeFollow {
+    asked: Vec<(u32, u32)>,
+    ready: Vec<(u32, u32)>,
+    feeds: Vec<SyncSender<Message>>,
+    exited: Vec<u32>,
+    unfollowed: Vec<u32>,
+    declined: Vec<u32>,
+}
+
+impl FakeFollow {
+    fn start_all(&mut self) {
+        self.ready.extend(self.asked.iter().copied());
+    }
+}
+
+impl Follow for FakeFollow {
+    fn follow(&mut self, child: u32, parent: u32, _inherited: Option<mlv_core::Model>) {
+        self.asked.push((child, parent));
+    }
+
+    fn decline(&mut self, child: u32) {
+        self.declined.push(child);
+    }
+
+    fn started(&mut self) -> Vec<(u32, Result<mlv_tui::sessions::Session, String>)> {
+        let ready = std::mem::take(&mut self.ready);
+        ready
+            .into_iter()
+            .map(|(child, parent)| {
+                if child == 66 {
+                    return (child, Err("no process with pid 66".to_string()));
+                }
+                let (tx, rx) = mpsc::sync_channel(4);
+                tx.send(Message::Events(vec![heap(0x7000_0000)])).unwrap();
+                self.feeds.push(tx);
+                (child, Ok((App::new(target(child, "worker", Some(parent))), rx)))
+            })
+            .collect()
+    }
+
+    fn exited(&mut self, child: u32) {
+        self.exited.push(child);
+    }
+
+    fn unfollow(&mut self, child: u32) {
+        self.unfollowed.push(child);
+    }
+}
+
+fn screen(procs: &mut Processes, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| procs.draw(f)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    println!("{out}");
+    out
+}
+
+fn key(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+#[test]
+fn a_reported_child_gets_a_session_and_p_switches_to_it() {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let mut parent = App::new(target(42, "server", None));
+    parent.tab = Tab::Mappings;
+    let mut procs = Processes::new(vec![(parent, rx)]);
+    let mut follow = FakeFollow::default();
+    tx.send(Message::Events(vec![
+        heap(0x5555_0000_0000),
+        Event::new(2, Source::Ebpf, Body::Fork { child: 66, name: "gone".into() }),
+        Event::new(3, Source::Ebpf, Body::Fork { child: 77, name: "server".into() }),
+    ]))
+    .unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
+    assert_eq!(follow.asked, vec![(66, 42), (77, 42)], "each new child is asked for once");
+    assert_eq!(procs.list.len(), 1, "sessions arrive once their collectors started");
+    // Reported again (a /proc snapshot after eBPF) while starting: not
+    // followed twice.
+    tx.send(Message::Events(vec![Event::new(4, Source::ProcPoll, Body::Fork { child: 77, name: "server".into() })]))
+        .unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    follow.start_all();
+    procs.follow_children(Some(&mut follow));
+    assert_eq!(follow.asked.len(), 2);
+    assert_eq!(procs.list.len(), 2, "the child that is gone gets no session");
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+
+    let first = screen(&mut procs, 140, 30);
+    let bar = first.lines().next().unwrap();
+    assert!(bar.contains("42 server") && bar.contains("77 worker"), "{bar}");
+    assert!(first.contains("pid 42 · attach"), "the parent is shown");
+
+    procs.handle_key(key('P'));
+    assert_eq!(procs.active, 1);
+    let second = screen(&mut procs, 140, 30);
+    assert!(second.contains("pid 77 · child of 42"), "the child is shown");
+    assert!(second.contains("Mappings"));
+    assert_eq!(procs.shown().tab, Tab::Mappings, "the child's view starts as its parent's");
+    assert!(second.contains("[heap]"), "its own stream is applied");
+    // The look goes along when switching; where each looks does not.
+    procs.handle_key(key('1'));
+    procs.handle_key(key('c'));
+    let mode = procs.shown().color_mode;
+    procs.handle_key(key('-'));
+    let zoom = procs.shown().grid.bytes_per_cell;
+    procs.handle_key(key('P'));
+    assert_eq!(procs.active, 0, "P wraps around");
+    assert_eq!(procs.shown().color_mode, mode);
+    assert_ne!(procs.shown().grid.bytes_per_cell, zoom);
+}
+
+#[test]
+fn without_follow_a_child_is_only_announced() {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    tx.send(Message::Events(vec![Event::new(3, Source::Ebpf, Body::Fork { child: 77, name: "server".into() })]))
+        .unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(None);
+    assert_eq!(procs.list.len(), 1);
+    let s = screen(&mut procs, 140, 30);
+    assert!(s.contains("start memlive with -f to follow children"), "{s}");
+    assert!(!s.lines().next().unwrap().contains("processes"), "no process bar for one process");
+}
+
+/// A viewer of `memlive serve` whose collector went away: nothing more
+/// will come, and the header says so rather than LIVE.
+#[test]
+fn a_live_view_whose_stream_ended_says_so() {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    tx.send(Message::Events(vec![heap(0x5555_0000_0000)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    assert!(screen(&mut procs, 140, 30).lines().next().unwrap().contains("LIVE"));
+    drop(tx);
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    let header = screen(&mut procs, 140, 30).lines().next().unwrap().to_string();
+    assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
+}
+
+#[test]
+fn the_bar_keeps_the_shown_process_when_they_do_not_all_fit() {
+    let mut sessions = Vec::new();
+    let mut feeds = Vec::new();
+    for pid in 100..112 {
+        let (tx, rx) = mpsc::sync_channel(1);
+        feeds.push(tx);
+        sessions.push((App::new(target(pid, "a-rather-long-name", None)), rx));
+    }
+    let mut procs = Processes::new(sessions);
+    for _ in 0..9 {
+        procs.handle_key(key('P'));
+    }
+    let s = screen(&mut procs, 100, 20);
+    let bar = s.lines().next().unwrap();
+    assert!(bar.contains("109 a-rather-long-name"), "{bar}");
+    assert!(bar.contains('‹') && bar.contains('›'), "the others are counted: {bar}");
+}
+
+#[test]
+fn an_ended_child_makes_room_for_a_new_one() {
+    let (tx, rx) = mpsc::sync_channel(64);
+    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    let mut follow = FakeFollow::default();
+    let fork = |child: u32| Event::new(child as u64, Source::Ebpf, Body::Fork { child, name: "server".into() });
+    let max = mlv_tui::sessions::MAX_PROCESSES as u32;
+    tx.send(Message::Events((1..max).map(|c| fork(100 + c)).collect())).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
+    follow.start_all();
+    procs.follow_children(Some(&mut follow));
+    assert_eq!(procs.list.len(), max as usize, "full");
+    // One more while every child runs: not followed.
+    tx.send(Message::Events(vec![fork(200)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
+    assert!(!follow.asked.iter().any(|&(c, _)| c == 200));
+    // The second child exits: its session stays a while, then the next
+    // child takes its place.
+    follow.feeds[1]
+        .send(Message::Events(vec![Event::new(9, Source::ProcPoll, Body::Exit(Default::default()))]))
+        .unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    tx.send(Message::Events(vec![fork(201)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
+    assert_eq!(follow.exited, vec![102], "its collectors can stop");
+    assert!(follow.unfollowed.is_empty(), "an ended child's session is kept for a while");
+    assert!(!follow.asked.iter().any(|&(c, _)| c == 201));
+    assert!(follow.declined.contains(&201));
+    procs.keep_ended = Duration::ZERO;
+    tx.send(Message::Events(vec![fork(202)])).unwrap();
+    procs.ingest(Instant::now() + Duration::from_secs(1));
+    procs.follow_children(Some(&mut follow));
+    assert_eq!(follow.unfollowed, vec![102]);
+    assert!(follow.asked.iter().any(|&(c, _)| c == 202));
+    assert!(procs.list.iter().all(|p| p.app.target.pid != 102));
+}

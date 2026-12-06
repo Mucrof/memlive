@@ -1,5 +1,5 @@
 //! A program whose dynamic loader is not glibc's, such as musl's, is launched
-//! once: mviewer asks only glibc's loader for the libraries a program will map
+//! once: memlive asks only glibc's loader for the libraries a program will map
 //! (`LD_TRACE_LOADED_OBJECTS`), since any other would run the program itself,
 //! and does not preload the agent, built for glibc, into it; it says so. There
 //! is no musl here, so the program names a stand-in loader built here with gcc,
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// The stand-in loader: no C library, system calls made directly. `LOG`
 /// names the file it appends to.
@@ -53,7 +53,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("mviewer-r144-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-r144-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
@@ -113,7 +113,7 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// What mviewer says of the agent for a program on the stand-in loader.
+/// What memlive says of the agent for a program on the stand-in loader.
 fn not_used(built: &Built) -> String {
     let tail = if is_root() {
         "its allocations are traced with uprobes"
@@ -137,16 +137,16 @@ impl Drop for Reap {
     }
 }
 
-/// `mviewer record -- PROGRAM` executes the program once, and says that the
+/// `memlive record -- PROGRAM` executes the program once, and says that the
 /// agent is not used, and why.
 #[test]
 fn record_executes_a_program_on_another_loader_once() {
     let dir = Dir::new("record");
     let Some(built) = build(&dir) else { return };
-    let mut cmd = Command::new(MVIEWER);
+    let mut cmd = Command::new(MEMLIVE);
     cmd.arg("record")
         .arg("-o")
-        .arg(dir.0.join("r.mvr"))
+        .arg(dir.0.join("r.mlvr"))
         .arg("--")
         .arg(&built.program)
         .stdin(Stdio::null())
@@ -156,25 +156,25 @@ fn record_executes_a_program_on_another_loader_once() {
     for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
         cmd.env_remove(var);
     }
-    let mut mviewer = Reap(cmd.spawn().expect("starting mviewer"));
-    let mut stderr = mviewer.0.stderr.take().unwrap();
+    let mut memlive = Reap(cmd.spawn().expect("starting memlive"));
+    let mut stderr = memlive.0.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
         text
     });
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mviewer.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "mviewer record did not end with its program");
+    while memlive.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "memlive record did not end with its program");
         std::thread::sleep(Duration::from_millis(50));
     }
     let printed = reader.join().unwrap();
     assert_eq!(executions(&built), 1, "the program was executed more than once:\n{printed}");
     let said = format!("warning: setting up: {}", not_used(&built));
-    assert!(printed.contains(&said), "mviewer did not say {said:?}:\n{printed}");
+    assert!(printed.contains(&said), "memlive did not say {said:?}:\n{printed}");
 }
 
-/// `mviewer run -- PROGRAM`, in a terminal of its own, executes the program
+/// `memlive run -- PROGRAM`, in a terminal of its own, executes the program
 /// once.
 #[test]
 fn run_executes_a_program_on_another_loader_once() {
@@ -186,12 +186,12 @@ fn run_executes_a_program_on_another_loader_once() {
     let (mut terminal, slave) = unsafe {
         assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
         libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
-        // Close-on-exec, so that mviewer keeps no copy of the master end.
+        // Close-on-exec, so that memlive keeps no copy of the master end.
         libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
         (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     };
-    let mut cmd = Command::new(MVIEWER);
+    let mut cmd = Command::new(MEMLIVE);
     cmd.arg("run")
         .arg("--")
         .arg(&built.program)
@@ -209,7 +209,7 @@ fn run_executes_a_program_on_another_loader_once() {
             Ok(())
         });
     }
-    let mut mviewer = Reap(cmd.spawn().expect("starting mviewer"));
+    let mut memlive = Reap(cmd.spawn().expect("starting memlive"));
     let mut seen = Vec::new();
     let mut drain = |terminal: &mut File| {
         let mut buf = [0u8; 65536];
@@ -225,17 +225,17 @@ fn run_executes_a_program_on_another_loader_once() {
     // executed; then a second more, for anything that would follow.
     let deadline = Instant::now() + Duration::from_secs(30);
     while !(drain(&mut terminal) && executions(&built) > 0) {
-        assert!(Instant::now() < deadline, "mviewer run did not start the program and its interface");
-        assert!(mviewer.0.try_wait().unwrap().is_none(), "mviewer ended");
+        assert!(Instant::now() < deadline, "memlive run did not start the program and its interface");
+        assert!(memlive.0.try_wait().unwrap().is_none(), "memlive ended");
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_secs(1));
     // SAFETY: a plain system call.
-    unsafe { libc::kill(mviewer.0.id() as i32, libc::SIGTERM) };
+    unsafe { libc::kill(memlive.0.id() as i32, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(20);
-    while mviewer.0.try_wait().unwrap().is_none() {
+    while memlive.0.try_wait().unwrap().is_none() {
         drain(&mut terminal);
-        assert!(Instant::now() < deadline, "mviewer still runs 20 s after SIGTERM");
+        assert!(Instant::now() < deadline, "memlive still runs 20 s after SIGTERM");
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(executions(&built), 1, "the program was executed more than once");

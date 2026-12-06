@@ -1,4 +1,4 @@
 /target
 *.log
-crates/mv-ebpf/target
+crates/mlv-ebpf/target
 *.snap.new

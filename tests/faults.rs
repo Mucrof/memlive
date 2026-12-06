@@ -1,4 +1,4 @@
-//! A collector that fails says so: `MVIEWER_PANIC` makes a collector panic as
+//! A collector that fails says so: `MEMLIVE_PANIC` makes a collector panic as
 //! it starts. The recording of the session keeps the page scanner's failure,
 //! with the panic's message and place, and the layer it stopped; the
 //! sequencer's stops every layer, and `record` fails; the recorder's, which the
@@ -9,18 +9,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mv_core::ledger::NoteKind;
-use mv_core::{Collector, Layer, Model};
+use mlv_core::ledger::NoteKind;
+use mlv_core::{Collector, Layer, Model};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// A directory of the test's own, removed when dropped. Anyone may write
-/// in it: as root, mviewer writes its files as the user who ran sudo.
+/// in it: as root, memlive writes its files as the user who ran sudo.
 struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("mviewer-r91-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-r91-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
@@ -36,8 +36,8 @@ impl Drop for Dir {
 
 /// The model at the end of the recording at `path`.
 fn replayed(path: &Path) -> Model {
-    let reader = mv_format::Reader::open(path).expect("opening the recording");
-    let mut player = mv_format::Player::new(reader);
+    let reader = mlv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mlv_format::Player::new(reader);
     player.seek_index(player.total_events()).expect("replaying to the end");
     player.model().clone()
 }
@@ -48,9 +48,9 @@ fn replayed(path: &Path) -> Model {
 #[test]
 fn a_fault_that_stops_every_layer_fails_the_recording() {
     let dir = Dir::new("sequencer");
-    let path = dir.0.join("r.mvr");
-    let out = Command::new(MVIEWER)
-        .env("MVIEWER_PANIC", "sequencer")
+    let path = dir.0.join("r.mlvr");
+    let out = Command::new(MEMLIVE)
+        .env("MEMLIVE_PANIC", "sequencer")
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -75,9 +75,9 @@ fn a_fault_that_stops_every_layer_fails_the_recording() {
 #[test]
 fn the_recorders_fault_is_printed_and_logged() {
     let dir = Dir::new("recorder");
-    let (path, log) = (dir.0.join("r.mvr"), dir.0.join("messages.log"));
-    let out = Command::new(MVIEWER)
-        .env("MVIEWER_PANIC", "recorder")
+    let (path, log) = (dir.0.join("r.mlvr"), dir.0.join("messages.log"));
+    let out = Command::new(MEMLIVE)
+        .env("MEMLIVE_PANIC", "recorder")
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -89,7 +89,7 @@ fn the_recorders_fault_is_printed_and_logged() {
         .unwrap();
     let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(!out.status.success(), "the recording is incomplete:\n{printed}");
-    let said = "the recorder failed: panicked at crates/mv-core/src/fault.rs:";
+    let said = "the recorder failed: panicked at crates/mlv-core/src/fault.rs:";
     assert!(printed.lines().any(|l| l.starts_with(said)), "record prints the fault:\n{printed}");
     let logged = std::fs::read_to_string(&log).unwrap_or_default();
     assert!(logged.lines().any(|l| l.contains(&format!("): {said}"))), "the log has the fault:\n{logged}");
@@ -98,9 +98,9 @@ fn the_recorders_fault_is_printed_and_logged() {
 #[test]
 fn a_collector_that_panics_is_a_fault_of_the_recording() {
     let dir = Dir::new("pages");
-    let path = dir.0.join("r.mvr");
-    let out = Command::new(MVIEWER)
-        .env("MVIEWER_PANIC", "pages")
+    let path = dir.0.join("r.mlvr");
+    let out = Command::new(MEMLIVE)
+        .env("MEMLIVE_PANIC", "pages")
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -115,7 +115,7 @@ fn a_collector_that_panics_is_a_fault_of_the_recording() {
     let rust = printed.lines().any(|l| l.starts_with("thread '") && l.contains(" panicked at "));
     assert!(!rust, "a collector's panic is not printed as Rust prints it:\n{printed}");
     assert!(
-        printed.contains("the page scanner failed: panicked at crates/mv-core/src/fault.rs:"),
+        printed.contains("the page scanner failed: panicked at crates/mlv-core/src/fault.rs:"),
         "record prints the fault:\n{printed}"
     );
     let model = replayed(&path);
@@ -125,8 +125,8 @@ fn a_collector_that_panics_is_a_fault_of_the_recording() {
     assert_eq!(ledger.failed(), [Collector::Pages]);
     let fault =
         ledger.notes().iter().find(|n| n.kind == NoteKind::Fault(Collector::Pages)).expect("the fault's message");
-    assert!(fault.text.starts_with("panicked at crates/mv-core/src/fault.rs:"), "{}", fault.text);
-    assert!(fault.text.ends_with(": MVIEWER_PANIC=pages asked the page scanner to fail"), "{}", fault.text);
+    assert!(fault.text.starts_with("panicked at crates/mlv-core/src/fault.rs:"), "{}", fault.text);
+    assert!(fault.text.ends_with(": MEMLIVE_PANIC=pages asked the page scanner to fail"), "{}", fault.text);
     // The other collectors went on: the program's end was seen.
     assert!(model.exited().is_some(), "the program's end is in the recording");
 }

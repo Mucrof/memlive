@@ -1,0 +1,664 @@
+//! Views of the allocator layer: allocation sites, arenas with their
+//! fragmentation and bloat, and comparison with a baseline. Everything here is
+//! computed from the model on demand.
+
+use std::collections::HashMap;
+
+use mlv_core::Model;
+use mlv_core::arena::ArenaId;
+use mlv_core::heap::{Heap, HeapError, HeapErrorKind, Lifetimes, StackId};
+
+use crate::history::Trend;
+use mlv_core::pages::PAGE_SIZE;
+
+/// What solo mode keeps: everything else is dimmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Solo {
+    Site(String),
+    Thread(u32),
+}
+
+/// The name of the site of `stack`, or a placeholder while names are not
+/// known yet.
+pub fn site_name(heap: &Heap, stack: StackId) -> String {
+    match heap.stack(stack) {
+        None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
+        None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
+        Some(st) if st.site().is_some() => st.site().unwrap_or_default().to_string(),
+        Some(st) if !st.frames.is_empty() && st.names.is_empty() => format!("(stack #{stack}, naming…)"),
+        _ => format!("(stack #{stack})"),
+    }
+}
+
+/// Who made a change of the address space whose call stack is `stack`, in
+/// words: the function of its call site (see [`Model::call_site`]), or what
+/// else is known.
+pub fn call_site_name(model: &Model, stack: StackId) -> String {
+    match model.heap().stack(stack) {
+        None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None => format!("(stack #{stack})"),
+        Some(st) if st.names.is_empty() => format!("(stack #{stack}, naming…)"),
+        Some(_) => match call_site_key(model, stack) {
+            Some(name) => short_name(&name).to_string(),
+            None => "ld.so or libc".into(),
+        },
+    }
+}
+
+/// The function of the call site of `stack` (see [`Model::call_site`]),
+/// named as allocation sites are, so that code that both allocates and
+/// maps memory has one color in the site mode. A function of a stripped
+/// library has no name: its file says more than its address.
+pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
+    let st = model.heap().stack(stack)?;
+    let i = model.call_site(stack)?;
+    let name = &st.names[i];
+    if !name.starts_with("0x") {
+        return Some(name.to_string());
+    }
+    let file = model.vma_at(st.frames[i].saturating_sub(1)).and_then(|v| v.name.as_deref());
+    Some(match file {
+        Some(f) => format!("{} ({name})", f.rsplit('/').next().unwrap_or(f)),
+        None => name.to_string(),
+    })
+}
+
+/// A short form of a C++ or Rust function name for tables: no argument list.
+pub fn short_name(name: &str) -> &str {
+    match name.find('(') {
+        Some(i) if i > 0 => &name[..i],
+        _ => name,
+    }
+}
+
+/// One row of the Sites tab: every stack with the same site, together.
+#[derive(Clone, Debug, Default)]
+pub struct SiteRow {
+    pub name: String,
+    pub live_bytes: u64,
+    pub live_count: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub allocated_bytes: u64,
+    /// Live bytes now minus at the baseline, if there is one.
+    pub growth: Option<i64>,
+    /// Stacks of this site, for the inspector.
+    pub stacks: usize,
+    /// How long its freed blocks lived, and how many were temporary.
+    pub lifetimes: Lifetimes,
+    /// How its live bytes went up to the playhead, when known.
+    pub trend: Option<Trend>,
+}
+
+/// The trend of every site at a moment, by name.
+pub type Trends = HashMap<String, Trend>;
+
+/// How long a wrong free waits before it is shown: one that came before
+/// its block's allocation (another thread's ring read later) is taken back
+/// by the heap within that time.
+pub const ERROR_SETTLE_NS: u64 = 1_000_000_000;
+
+/// The wrong frees of `heap` at least [`ERROR_SETTLE_NS`] older than `now`,
+/// oldest first.
+pub fn settled_errors(heap: &Heap, now: u64) -> impl Iterator<Item = &HeapError> {
+    heap.errors().iter().filter(move |e| e.ts_ns.saturating_add(ERROR_SETTLE_NS) <= now)
+}
+
+/// How many wrong frees `heap` found that are settled at `now`.
+pub fn settled_error_count(heap: &Heap, now: u64) -> u64 {
+    let pending = heap.errors().iter().filter(|e| e.ts_ns.saturating_add(ERROR_SETTLE_NS) > now).count();
+    heap.error_count().saturating_sub(pending as u64)
+}
+
+/// A wrong free in words.
+pub fn error_summary(e: &HeapError) -> String {
+    let call = if e.realloc { "realloc" } else { "free" };
+    match &e.kind {
+        HeapErrorKind::DoubleFree { .. } => format!("double free: {call}({:#x}) of a block freed before", e.addr),
+        HeapErrorKind::Inside { block, .. } => {
+            format!("invalid free: {call}({:#x}), {} bytes inside the block at {block:#x}", e.addr, e.addr - block)
+        }
+        HeapErrorKind::NotABlock => format!("invalid free: {call}({:#x}) of an address that is no block", e.addr),
+    }
+}
+
+/// A call stack in one line, innermost first: at most `n` names.
+pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
+    match heap.stack(stack) {
+        None => "(stack not captured)".to_string(),
+        Some(st) if st.names.is_empty() => {
+            st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
+        }
+        Some(st) => st.names.iter().take(n).map(|s| short_name(s)).collect::<Vec<_>>().join(" ← "),
+    }
+}
+
+/// Temporary allocations in percent of `allocs`, if there were any.
+pub fn temporary_percent(lifetimes: &Lifetimes, allocs: u64) -> Option<u64> {
+    (allocs > 0).then(|| (lifetimes.temporary * 100).div_ceil(allocs).min(100))
+}
+
+/// A duration in nanoseconds, short: `850ns`, `1.0µs`, `524µs`, `8.4s`,
+/// `18min`.
+pub fn short_ns(ns: u64) -> String {
+    let f = ns as f64;
+    let (value, unit) = match ns {
+        0..1_000 => return format!("{ns}ns"),
+        1_000..1_000_000 => (f / 1e3, "µs"),
+        1_000_000..1_000_000_000 => (f / 1e6, "ms"),
+        1_000_000_000..60_000_000_000 => (f / 1e9, "s"),
+        _ => return format!("{:.0}min", f / 6e10),
+    };
+    if value < 10.0 { format!("{value:.1}{unit}") } else { format!("{value:.0}{unit}") }
+}
+
+/// The lifetimes a bucket of [`Lifetimes`] holds: `1.0µs–2.0µs`, `<1.0µs`
+/// or `≥18min`.
+pub fn lifetime_range(bucket: usize) -> String {
+    match Lifetimes::range(bucket) {
+        (0, Some(to)) => format!("<{}", short_ns(to)),
+        (from, None) => format!("≥{}", short_ns(from)),
+        (from, Some(to)) => format!("{}–{}", short_ns(from), short_ns(to)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteSort {
+    Live,
+    Count,
+    Churn,
+    Temporary,
+    Growth,
+    GrowthRate,
+}
+
+impl SiteSort {
+    pub fn next(self) -> SiteSort {
+        match self {
+            SiteSort::Live => SiteSort::Count,
+            SiteSort::Count => SiteSort::Churn,
+            SiteSort::Churn => SiteSort::Temporary,
+            SiteSort::Temporary => SiteSort::Growth,
+            SiteSort::Growth => SiteSort::GrowthRate,
+            SiteSort::GrowthRate => SiteSort::Live,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SiteSort::Live => "live bytes",
+            SiteSort::Count => "live blocks",
+            SiteSort::Churn => "allocations",
+            SiteSort::Temporary => "temporary allocations",
+            SiteSort::Growth => "growth since baseline",
+            SiteSort::GrowthRate => "growth rate, sites that only grow first",
+        }
+    }
+}
+
+pub fn site_rows(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort) -> Vec<SiteRow> {
+    site_rows_with(heap, baseline, sort, None)
+}
+
+/// As [`site_rows`], with each site's trend from `trends`.
+pub fn site_rows_with(
+    heap: &Heap,
+    baseline: Option<&Baseline>,
+    sort: SiteSort,
+    trends: Option<&Trends>,
+) -> Vec<SiteRow> {
+    let mut rows: HashMap<String, SiteRow> = HashMap::new();
+    for (&stack, t) in heap.sites() {
+        let name = site_name(heap, stack);
+        let row = rows.entry(name.clone()).or_insert_with(|| SiteRow { name, ..Default::default() });
+        row.live_bytes += t.live_bytes;
+        row.live_count += t.live_count;
+        row.allocs += t.allocs;
+        row.frees += t.frees;
+        row.allocated_bytes += t.allocated_bytes;
+        row.stacks += 1;
+        if let Some(l) = heap.lifetimes().get(&stack) {
+            row.lifetimes.merge(l);
+        }
+    }
+    if let Some(b) = baseline {
+        let mut before: HashMap<String, u64> = HashMap::new();
+        for (&stack, t) in b.heap.sites() {
+            // Names from the current heap: stacks named after the baseline.
+            *before.entry(site_name(heap, stack)).or_default() += t.live_bytes;
+        }
+        for (name, row) in rows.iter_mut() {
+            row.growth = Some(row.live_bytes as i64 - before.get(name).copied().unwrap_or(0) as i64);
+        }
+    }
+    // The program's own pools (annotation API), one row each.
+    for (pool, t) in heap.pools() {
+        let name = format!("pool: {pool}");
+        rows.insert(
+            name.clone(),
+            SiteRow {
+                name,
+                live_bytes: t.live_bytes,
+                live_count: t.live_count,
+                allocs: t.allocs,
+                frees: t.frees,
+                allocated_bytes: t.allocated_bytes,
+                growth: None,
+                stacks: 0,
+                lifetimes: Lifetimes::default(),
+                trend: None,
+            },
+        );
+    }
+    // Blocks found by a heap walk are live without an allocation seen.
+    let mut rows: Vec<SiteRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
+    if let Some(trends) = trends {
+        for r in rows.iter_mut() {
+            r.trend = trends.get(&r.name).copied();
+        }
+    }
+    rows.sort_by(|a, b| {
+        if sort == SiteSort::GrowthRate {
+            let key = |r: &SiteRow| r.trend.map_or((false, f64::MIN), |t| (t.only_grows, t.rate));
+            let (ka, kb) = (key(a), key(b));
+            return kb.0.cmp(&ka.0).then(kb.1.total_cmp(&ka.1)).then_with(|| a.name.cmp(&b.name));
+        }
+        let key = |r: &SiteRow| match sort {
+            SiteSort::Live | SiteSort::GrowthRate => r.live_bytes as i64,
+            SiteSort::Count => r.live_count as i64,
+            SiteSort::Churn => r.allocs as i64,
+            SiteSort::Temporary => r.lifetimes.temporary as i64,
+            SiteSort::Growth => r.growth.unwrap_or(0),
+        };
+        key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name))
+    });
+    rows
+}
+
+/// The state of the heap at a moment, to compare with.
+#[derive(Clone, Debug)]
+pub struct Baseline {
+    pub heap: Heap,
+    pub ts_ns: u64,
+}
+
+/// One allocator arena, for the Stats tab.
+#[derive(Clone, Debug)]
+pub struct ArenaRow {
+    pub id: ArenaId,
+    pub start: u64,
+    pub end: u64,
+    /// Bytes mapped with access (the reserved, inaccessible part of an arena
+    /// does not count).
+    pub usable: u64,
+    pub resident: u64,
+    pub live: u64,
+    pub blocks: u64,
+    /// The largest stretch without a live block.
+    pub largest_free: u64,
+    /// Whether the arena existed before tracing: its live figures miss the
+    /// blocks allocated before.
+    pub partly_unknown: bool,
+}
+
+impl ArenaRow {
+    fn new(id: ArenaId) -> ArenaRow {
+        ArenaRow {
+            id,
+            start: u64::MAX,
+            end: 0,
+            usable: 0,
+            resident: 0,
+            live: 0,
+            blocks: 0,
+            largest_free: 0,
+            partly_unknown: false,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.id.label()
+    }
+
+    /// The row of blocks mapped on their own: fragmentation does not apply.
+    pub fn standalone(&self) -> bool {
+        self.id == ArenaId::OnTheirOwn
+    }
+
+    pub fn free(&self) -> u64 {
+        self.usable.saturating_sub(self.live)
+    }
+
+    /// Free but still in RAM: resident pages beyond what live blocks need.
+    pub fn bloat(&self) -> u64 {
+        self.resident.saturating_sub(self.live)
+    }
+
+    /// External fragmentation: the share of free memory not in the largest
+    /// free extent (0% when all free memory is in one piece).
+    pub fn fragmentation(&self) -> f64 {
+        let free = self.free();
+        if free == 0 || self.standalone() { 0.0 } else { 1.0 - self.largest_free.min(free) as f64 / free as f64 }
+    }
+}
+
+/// Arenas of the allocator: the brk heap, each per-thread arena, and all
+/// blocks mapped on their own, together, as [`Model::arena_of`] tells them
+/// apart (the map's arena colors use the same).
+pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
+    let heap = model.heap();
+    let mut rows: Vec<ArenaRow> = Vec::new();
+    let mut large = ArenaRow::new(ArenaId::OnTheirOwn);
+    for v in model.vmas() {
+        let Some(id) = model.arena_of(v) else { continue };
+        let row = if id == ArenaId::OnTheirOwn {
+            &mut large
+        } else {
+            match rows.iter().position(|r| r.id == id) {
+                Some(i) => &mut rows[i],
+                None => {
+                    rows.push(ArenaRow::new(id));
+                    rows.last_mut().expect("just pushed")
+                }
+            }
+        };
+        row.start = row.start.min(v.start);
+        row.end = row.end.max(v.end);
+        row.usable += if v.perms.is_none() { 0 } else { v.len() };
+        row.resident += model.residency().counts(v.start, v.end).present * PAGE_SIZE;
+        row.live += heap.allocated_in(v.start, v.end);
+        row.blocks += heap.overlapping(v.start, v.end).count() as u64;
+        row.partly_unknown |= !heap.is_fresh(v.start, v.end);
+    }
+    // Largest free extent: the longest stretch of an arena's usable memory
+    // between live blocks.
+    for r in rows.iter_mut() {
+        let mut largest = 0u64;
+        for v in model.overlapping(r.start, r.end).filter(|v| !v.perms.is_none()) {
+            let mut pos = v.start;
+            for (a, al) in heap.overlapping(v.start, v.end) {
+                largest = largest.max(a.saturating_sub(pos));
+                pos = pos.max(a + al.size);
+            }
+            largest = largest.max(v.end.saturating_sub(pos));
+        }
+        r.largest_free = largest;
+    }
+    if large.blocks > 0 {
+        rows.push(large);
+    }
+    rows
+}
+
+/// Per call stack, the bytes and blocks of the blocks a leak scan found
+/// unreachable that are still live in `heap`: the same block, born at the
+/// same time, not one allocated at its address since.
+pub fn leaked_by_stack(heap: &Heap, blocks: &[(u64, u64)]) -> HashMap<StackId, (u64, u64)> {
+    let mut out: HashMap<StackId, (u64, u64)> = HashMap::new();
+    for &(addr, born) in blocks {
+        if let Some((at, al)) = heap.at(addr)
+            && at == addr
+            && al.born_ns == born
+        {
+            let t = out.entry(al.stack).or_default();
+            t.0 += al.size;
+            t.1 += 1;
+        }
+    }
+    out
+}
+
+/// Per thread, the arena holding most of its live bytes and that share.
+pub type ThreadArenas = HashMap<u32, (ArenaId, f64)>;
+
+/// Per thread, the arena holding most of its live bytes, and the share of
+/// them it holds. glibc gives each thread an arena, but a thread's cache
+/// (tcache) also hands it chunks that other threads freed, from their
+/// arenas: a thread that frees blocks of others allocates in their arenas
+/// too. Blocks mapped on their own count as a place of their own.
+pub fn thread_arenas(model: &Model) -> ThreadArenas {
+    let mut bytes: HashMap<u32, HashMap<ArenaId, u64>> = HashMap::new();
+    for v in model.vmas() {
+        let Some(id) = model.arena_of(v) else { continue };
+        for (_, al) in model.heap().overlapping(v.start, v.end) {
+            *bytes.entry(al.tid).or_default().entry(id).or_default() += al.size;
+        }
+    }
+    bytes
+        .into_iter()
+        .filter_map(|(tid, by_arena)| {
+            let total: u64 = by_arena.values().sum();
+            let (id, most) = by_arena.into_iter().max_by_key(|(id, b)| (*b, std::cmp::Reverse(*id)))?;
+            (total > 0).then(|| (tid, (id, most as f64 / total as f64)))
+        })
+        .collect()
+}
+
+/// The largest cell whose blocks the inspector lists one by one; for a
+/// larger cell it gives totals.
+pub const BLOCK_LIST_MAX_CELL: u64 = 64 * 1024;
+
+/// A block in a range of the map: a traced heap block, or a block of one
+/// of the program's own pools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellBlock {
+    pub addr: u64,
+    pub size: u64,
+    pub tid: u32,
+    pub born_ns: u64,
+    pub stack: StackId,
+    /// The pool, for a block of one of the program's pools.
+    pub pool: Option<std::sync::Arc<str>>,
+}
+
+/// The blocks in `[start, end)`: heap blocks, then pool blocks, each in
+/// address order. The inspector lists them and `i` steps through them.
+pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
+    let mut out: Vec<CellBlock> = heap
+        .overlapping(start, end)
+        .map(|(addr, al)| CellBlock {
+            addr,
+            size: al.size,
+            tid: al.tid,
+            born_ns: al.born_ns,
+            stack: al.stack,
+            pool: None,
+        })
+        .collect();
+    out.extend(heap.pool_blocks_in(start, end).map(|(addr, b)| CellBlock {
+        addr,
+        size: b.size,
+        tid: b.tid,
+        born_ns: b.born_ns,
+        stack: b.stack,
+        pool: Some(b.pool.clone()),
+    }));
+    out
+}
+
+/// The callers of the site in a call stack, innermost first: the frames
+/// after the site's own (a site's call paths). Frames not named yet stand as
+/// their addresses.
+pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
+    let Some(st) = heap.stack(stack) else { return Vec::new() };
+    let from = st.site_frame.map_or(st.frames.len(), |i| i + 1);
+    (from..st.frames.len())
+        .map(|i| st.names.get(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
+        .collect()
+}
+
+/// One call path of a site: the stacks whose site is the same and whose
+/// callers, from the site outward, are the same functions. Stacks that
+/// differ only inside the allocator, or in the line of a caller that
+/// called from two places, are one path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathRow {
+    /// The callers of the site, innermost first.
+    pub callers: Vec<String>,
+    pub live_bytes: u64,
+    pub live_count: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub allocated_bytes: u64,
+    /// Live bytes now minus at the baseline, if there is one.
+    pub growth: Option<i64>,
+    /// The call stacks of this path.
+    pub stacks: Vec<StackId>,
+    /// As [`SiteRow::lifetimes`].
+    pub lifetimes: Lifetimes,
+}
+
+/// The call paths that reach `site`, by the same order as the site rows.
+pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: SiteSort) -> Vec<PathRow> {
+    let mut rows: HashMap<Vec<String>, PathRow> = HashMap::new();
+    for (&stack, t) in heap.sites() {
+        if site_name(heap, stack) != site {
+            continue;
+        }
+        let callers = callers(heap, stack);
+        let row = rows.entry(callers.clone()).or_insert_with(|| PathRow { callers, ..Default::default() });
+        row.live_bytes += t.live_bytes;
+        row.live_count += t.live_count;
+        row.allocs += t.allocs;
+        row.frees += t.frees;
+        row.allocated_bytes += t.allocated_bytes;
+        row.stacks.push(stack);
+        if let Some(l) = heap.lifetimes().get(&stack) {
+            row.lifetimes.merge(l);
+        }
+    }
+    if let Some(b) = baseline {
+        for row in rows.values_mut() {
+            let before: u64 = row.stacks.iter().filter_map(|s| b.heap.sites().get(s)).map(|t| t.live_bytes).sum();
+            row.growth = Some(row.live_bytes as i64 - before as i64);
+        }
+    }
+    let mut rows: Vec<PathRow> = rows.into_values().filter(|r| r.allocs > 0 || r.live_count > 0).collect();
+    for r in rows.iter_mut() {
+        r.stacks.sort_unstable();
+    }
+    rows.sort_by(|a, b| {
+        // Call paths have no series of their own: by live bytes then.
+        let key = |r: &PathRow| match sort {
+            SiteSort::Live | SiteSort::GrowthRate => r.live_bytes as i64,
+            SiteSort::Count => r.live_count as i64,
+            SiteSort::Churn => r.allocs as i64,
+            SiteSort::Temporary => r.lifetimes.temporary as i64,
+            SiteSort::Growth => r.growth.unwrap_or(0),
+        };
+        key(b).cmp(&key(a)).then_with(|| a.callers.cmp(&b.callers))
+    });
+    rows
+}
+
+/// A line of the Sites tab: a site, or one of the call paths of the site
+/// that is open.
+#[derive(Clone, Debug)]
+pub enum SitesLine {
+    Site(SiteRow),
+    Path { site: String, path: PathRow, last: bool },
+}
+
+/// The lines of the Sites tab: every site, and under the open one, if it
+/// is still there, its call paths.
+pub fn sites_lines(heap: &Heap, baseline: Option<&Baseline>, sort: SiteSort, open: Option<&str>) -> Vec<SitesLine> {
+    sites_lines_with(heap, baseline, sort, open, None)
+}
+
+/// As [`sites_lines`], with each site's trend from `trends`.
+pub fn sites_lines_with(
+    heap: &Heap,
+    baseline: Option<&Baseline>,
+    sort: SiteSort,
+    open: Option<&str>,
+    trends: Option<&Trends>,
+) -> Vec<SitesLine> {
+    let mut out = Vec::new();
+    for row in site_rows_with(heap, baseline, sort, trends) {
+        let opened = open == Some(row.name.as_str()) && row.stacks > 0;
+        let name = row.name.clone();
+        out.push(SitesLine::Site(row));
+        if opened {
+            let paths = site_paths(heap, baseline, &name, sort);
+            let n = paths.len();
+            out.extend(paths.into_iter().enumerate().map(|(i, path)| SitesLine::Path {
+                site: name.clone(),
+                path,
+                last: i + 1 == n,
+            }));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlv_core::{Body, Event, Source};
+
+    fn traced(events: Vec<(u32, Body)>) -> Model {
+        let mut m = Model::default();
+        m.apply(Event { ts_ns: 1, tid: 1, src: Source::Agent, body: Body::HeapTraced { from_start: true } });
+        for (i, (tid, body)) in events.into_iter().enumerate() {
+            m.apply(Event { ts_ns: 2 + i as u64, tid, src: Source::Agent, body });
+        }
+        m
+    }
+
+    fn stack(id: StackId, names: &[&str]) -> [(u32, Body); 2] {
+        let frames = (0..names.len() as u64).map(|i| 0x1000 * u64::from(id) + i).collect();
+        [
+            (1, Body::Stack { id, frames }),
+            (1, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
+        ]
+    }
+
+    #[test]
+    fn a_site_opens_into_its_call_paths_with_their_bytes() {
+        let mut events = Vec::new();
+        // Two stacks through the same callers that differ inside the
+        // allocator are one path; a third reaches the site from elsewhere.
+        events.extend(stack(1, &["operator new(unsigned long)", "make_buffer(int)", "worker(int)", "main"]));
+        events.extend(stack(2, &["malloc", "make_buffer(int)", "worker(int)", "main"]));
+        events.extend(stack(3, &["make_buffer(int)", "init()", "main"]));
+        events.extend(stack(4, &["make_vector()", "main"]));
+        for (i, (stack, size)) in [(1, 100), (2, 50), (3, 1000), (3, 24), (4, 7)].into_iter().enumerate() {
+            events.push((1, Body::Alloc { addr: 0x10_000 + 0x1000 * i as u64, size, stack }));
+        }
+        events.push((1, Body::Free { addr: 0x11_000, size: None, stack: mlv_core::heap::NO_STACK }));
+        let m = traced(events);
+        let heap = m.heap();
+        let paths = site_paths(heap, None, "make_buffer(int)", SiteSort::Live);
+        let got: Vec<_> = paths.iter().map(|p| (p.callers.join(" < "), p.live_bytes, p.live_count, p.allocs)).collect();
+        assert_eq!(got, [("init < main".to_string(), 1024, 2, 2), ("worker < main".to_string(), 100, 1, 2)]);
+        assert_eq!(paths[1].stacks, [1, 2]);
+        // The paths add up to their site.
+        let site = site_rows(heap, None, SiteSort::Live).into_iter().find(|r| r.name == "make_buffer(int)").unwrap();
+        assert_eq!(paths.iter().map(|p| p.live_bytes).sum::<u64>(), site.live_bytes);
+        // Opened, the site is followed by its paths; the others stay closed.
+        let lines = sites_lines(heap, None, SiteSort::Live, Some("make_buffer(int)"));
+        let kinds: Vec<_> = lines
+            .iter()
+            .map(|l| match l {
+                SitesLine::Site(r) => r.name.clone(),
+                SitesLine::Path { path, last, .. } => format!("{} {last}", path.callers.join(" < ")),
+            })
+            .collect();
+        assert_eq!(kinds, ["make_buffer(int)", "init < main false", "worker < main true", "make_vector()"]);
+    }
+
+    #[test]
+    fn the_blocks_of_a_cell_are_listed_heap_first_then_pools() {
+        let mut events = vec![];
+        events.extend(stack(1, &["make_buffer(int)", "main"]));
+        events.push((3, Body::Alloc { addr: 0x2000, size: 64, stack: 1 }));
+        events.push((3, Body::Alloc { addr: 0x1000, size: 32, stack: 1 }));
+        events.push((4, Body::PoolAlloc { pool: "arena".into(), addr: 0x1800, size: 16, stack: 1 }));
+        let m = traced(events);
+        let got: Vec<_> =
+            cell_blocks(m.heap(), 0x1000, 0x3000).iter().map(|b| (b.addr, b.tid, b.pool.is_some())).collect();
+        assert_eq!(got, [(0x1000, 3, false), (0x2000, 3, false), (0x1800, 4, true)]);
+        assert_eq!(callers(m.heap(), 1), ["main"]);
+    }
+}

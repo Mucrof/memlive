@@ -1,0 +1,13 @@
+[package]
+name = "mlv-ebpf-common"
+description = "Records shared by memlive's eBPF programs and their loader"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+# The loader side: lets aya copy these types into and out of BPF maps.
+user = ["dep:aya"]
+
+[dependencies]
+aya = { version = "0.16", optional = true }

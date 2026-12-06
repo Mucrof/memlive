@@ -1,17 +1,17 @@
-//! How a program that mviewer did not start ended: the flight recorder of
-//! `mviewer record -p PID --keep-last 5s`, attached to a program that is then
+//! How a program that memlive did not start ended: the flight recorder of
+//! `memlive record -p PID --keep-last 5s`, attached to a program that is then
 //! killed by SIGSEGV, saves its last seconds, and the file says how the program
-//! ended, although its parent, not mviewer, reaped it. Before, the end carried
+//! ended, although its parent, not memlive, reaped it. Before, the end carried
 //! no status, and the default triggers never fired for an attached program.
 #![cfg(feature = "collect")]
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
-use mv_core::Body;
-use mv_format::{Player, Reader};
+use mlv_core::Body;
+use mlv_format::{Player, Reader};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// Linux keeps the status of a reaped process for the holders of a pidfd
 /// of it from 6.15 on: before, a parent that reaps at once leaves none.
@@ -24,10 +24,10 @@ fn kernel_keeps_status() -> bool {
 #[test]
 fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("mviewer-r93-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("memlive-r93-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
-    // Anyone may write in it: as root, mviewer writes its files as the user
+    // Anyone may write in it: as root, memlive writes its files as the user
     // who ran sudo.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
     // The test's own child, which kills itself with SIGSEGV after three
@@ -42,8 +42,8 @@ fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
         let mut victim = victim;
         victim.wait().unwrap()
     });
-    let saved = dir.join("crash.mvr");
-    let out = Command::new(MVIEWER)
+    let saved = dir.join("crash.mlvr");
+    let out = Command::new(MEMLIVE)
         .args(["record", "-p", &pid.to_string(), "--keep-last", "5s", "-o"])
         .arg(&saved)
         .stdin(Stdio::null())

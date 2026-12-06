@@ -1,10 +1,10 @@
 //! Names the commit this build comes from, for the header of recordings: a
 //! build that cannot read a recording names the build that wrote it, which can.
-//! `MVIEWER_COMMIT` is the hash of the commit checked out, followed by "-dirty"
-//! when tracked files differ from it (changed, staged or deleted), or "unknown"
-//! without git or outside mviewer's own repository (a source archive): such
-//! builds still compile, the replay-only one (`--no-default-features`)
-//! included.
+//! `MEMLIVE_COMMIT` is the hash of the commit checked out, followed by
+//! "-dirty" when tracked files differ from it (changed, staged or deleted), or
+//! "unknown" without git or outside memlive's own repository (a source
+//! archive): such builds still compile, the replay-only one
+//! (`--no-default-features`) included.
 
 use std::path::Path;
 use std::process::Command;
@@ -14,7 +14,7 @@ fn main() {
     if commit.is_none() {
         println!("cargo::rerun-if-changed=build.rs");
     }
-    println!("cargo::rustc-env=MVIEWER_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
+    println!("cargo::rustc-env=MEMLIVE_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
 }
 
 /// What `git ARGS` prints, run in this package's directory (cargo starts

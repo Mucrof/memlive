@@ -1,0 +1,593 @@
+//! Starting the target as our child (`memlive run -- cmd`).
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+/// The limit on open files memlive started with, when
+/// [`raise_open_files_limit`] raised it.
+static STARTING_NOFILE: OnceLock<libc::rlimit> = OnceLock::new();
+
+/// Raises memlive's soft limit on open files to the hard limit. Each eBPF
+/// tracer holds about a hundred descriptors (its programs, maps and
+/// attachments), and following child processes (`-f`) runs one per
+/// process: under sudo, whose soft limit is 1024, the tenth or so would
+/// fail. The programs memlive starts get the limit it started with back
+/// (see [`command`]), since some close every descriptor up to the limit
+/// or use `select`, which cannot go beyond 1024.
+pub fn raise_open_files_limit() {
+    // SAFETY: rlimit is plain data, which getrlimit fills.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out-parameter.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 || lim.rlim_cur >= lim.rlim_max {
+        return;
+    }
+    let raised = libc::rlimit { rlim_cur: lim.rlim_max, rlim_max: lim.rlim_max };
+    // SAFETY: a valid limit, no higher than the hard one.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+        let _ = STARTING_NOFILE.set(lim);
+    }
+}
+
+/// The command that starts `program` with `args`.
+///
+/// The terminal belongs to the viewer's interface, so the child cannot use
+/// it: stdin is connected to /dev/null, and stdout and stderr go to `output`
+/// (a file opened to append, as `mlv_format::output` opens it: safely under
+/// sudo) or are discarded when no file is given. Otherwise the child's
+/// output would be painted over the interface.
+pub fn command(program: &OsString, args: &[OsString], output: Option<File>) -> Result<Command> {
+    let mut cmd = command_on_terminal(program, args);
+    cmd.stdin(Stdio::null());
+    match output {
+        Some(file) => {
+            cmd.stdout(file.try_clone()?).stderr(file);
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    Ok(cmd)
+}
+
+/// The command that starts `program` with `args` on memlive's own
+/// terminal: the program reads and writes it as if the shell had started
+/// it. For `memlive serve`, whose interface runs in another terminal, so
+/// that an interactive program keeps the one it was started from.
+pub fn command_on_terminal(program: &OsString, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(&lim) = STARTING_NOFILE.get() {
+        // SAFETY: setrlimit is async-signal-safe, as code between fork and
+        // exec must be.
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
+/// Spawns `program` with `args` (see [`command`]).
+///
+/// `Command::spawn` returns only once `execve` has succeeded, so the first
+/// snapshot already shows the new program rather than a copy of memlive.
+pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Result<Child> {
+    let mut cmd = command(program, args, output)?;
+    cmd.spawn().with_context(|| format!("starting {}", program.to_string_lossy()))
+}
+
+/// A child that has been forked but not yet executed its program: its pid is
+/// known, so tracing can be set up for it, and it waits until [`Held::release`]
+/// lets it call `execve`. Dropping it without releasing makes the child exit
+/// instead.
+pub struct Held {
+    pid: u32,
+    /// Writing a byte releases the child; closing it unreleased stops it.
+    release: OwnedFd,
+    /// The thread inside `Command::spawn`, which returns once the child has
+    /// executed the program (or failed to).
+    spawner: JoinHandle<io::Result<Child>>,
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: valid array of two; the result is checked.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: two fresh descriptors that nothing else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Forks `cmd` and holds the child before `execve`. `inherit` are
+/// close-on-exec descriptors the program must nevertheless inherit.
+pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
+    let (pid_r, pid_w) = pipe().context("creating a pipe")?;
+    let (hold_r, hold_w) = pipe().context("creating a pipe")?;
+    let (pid_w_raw, hold_r_raw) = (pid_w.as_raw_fd(), hold_r.as_raw_fd());
+    let (pid_r_raw, hold_w_raw) = (pid_r.as_raw_fd(), hold_w.as_raw_fd());
+    // SAFETY: the closure runs in the forked child before exec and only
+    // makes async-signal-safe system calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            // The parent's ends: without closing them here, the child would
+            // keep the hold pipe open itself and never see it closed.
+            libc::close(pid_r_raw);
+            libc::close(hold_w_raw);
+            for &fd in &inherit {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let pid = libc::getpid() as u32;
+            libc::write(pid_w_raw, (&pid as *const u32).cast(), 4);
+            let mut byte = 0u8;
+            if libc::read(hold_r_raw, (&mut byte as *mut u8).cast(), 1) != 1 {
+                return Err(io::Error::other("memlive stopped before the program was started"));
+            }
+            Ok(())
+        });
+    }
+    let spawner = thread::Builder::new().name("mlv-launch".into()).spawn(move || {
+        let child = cmd.spawn();
+        // Ends the parent's wait for a pid if the fork itself failed.
+        drop(pid_w);
+        drop(hold_r);
+        child
+    })?;
+    let mut buf = [0u8; 4];
+    let mut file = std::fs::File::from(pid_r);
+    if file.read_exact(&mut buf).is_err() {
+        let err = match spawner.join() {
+            Ok(Err(e)) => anyhow::Error::from(e),
+            _ => anyhow::anyhow!("the child did not report its pid"),
+        };
+        return Err(err.context("starting the program"));
+    }
+    Ok(Held { pid: u32::from_ne_bytes(buf), release: hold_w, spawner })
+}
+
+impl Held {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Lets the child execute its program, and returns it once it has.
+    pub fn release(self) -> Result<Child> {
+        let mut file = std::fs::File::from(self.release);
+        file.write_all(&[1]).context("releasing the program")?;
+        drop(file);
+        match self.spawner.join() {
+            Ok(result) => result.context("starting the program"),
+            Err(_) => bail!("the launcher thread panicked"),
+        }
+    }
+}
+
+/// Stops a launched child: SIGTERM first, so it can clean up, then SIGKILL
+/// if it is still running after a second. The child is always reaped.
+pub fn terminate(child: &mut Child) {
+    // No thread of the child is held stopped while this waits (see `stop`).
+    let _lock = crate::stop::wait_lock();
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    // SAFETY: plain signal delivery to our own child's pid.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Where `program` is found, as `execvp` would find it: as given if it
+/// contains a slash, else in the first directory of PATH that has it.
+pub fn resolve(program: &OsString) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/') {
+        return Some(p.to_path_buf());
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(p))
+        .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// The C library the dynamic loader will map for `program`, asked of the
+/// loader itself: with `LD_TRACE_LOADED_OBJECTS` set, glibc's ld.so lists
+/// the libraries it would load and exits before the program runs, which is
+/// what `ldd` does. The loader finds them by the program's own search path
+/// and the environment memlive passes on, which may lead to another C
+/// library than memlive's own. Only glibc's loader is asked, and not for a
+/// setuid or setgid program or one with file capabilities: another loader
+/// (musl's reads no such variable), or glibc's for such a program, would
+/// run the program itself, an extra time before the launch. A loader that
+/// has not answered within two seconds is stopped.
+pub fn c_library(program: &Path) -> Option<PathBuf> {
+    loaded_objects(program).into_iter().find(|(name, _)| name.starts_with("libc.so")).map(|(_, path)| path)
+}
+
+/// The shared libraries `program` will load, each with its file, as the
+/// dynamic loader lists them without running the program
+/// (`LD_TRACE_LOADED_OBJECTS`, what `ldd` does): its needed libraries,
+/// theirs, and what LD_PRELOAD in this environment adds. Empty for a
+/// static program, or one that does not answer within two seconds. As
+/// for [`c_library`], never for a setuid or setgid program or one with file
+/// capabilities, nor for one whose dynamic loader is not glibc's (see
+/// [`is_glibc_loader`]): asking would run it.
+pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
+    match inspect_program(program) {
+        Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
+        _ => return Vec::new(),
+    }
+    let Ok(mut child) = Command::new(program)
+        .env("LD_TRACE_LOADED_OBJECTS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait().ok().flatten().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Vec::new();
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut out = String::new();
+    if child.stdout.take().is_none_or(|mut o| o.read_to_string(&mut out).is_err()) {
+        return Vec::new();
+    }
+    // Lines such as "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)",
+    // or, for a preloaded library, "\t/usr/lib/libjemalloc.so.2 (0x7f…)".
+    out.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (name, path) = match l.split_once(" => ") {
+                Some((name, rest)) => (name, rest.rsplit_once(" (").map_or(rest, |(p, _)| p)),
+                None => {
+                    let path = l.rsplit_once(" (").map_or(l, |(p, _)| p);
+                    (path.rsplit('/').next().unwrap_or(path), path)
+                }
+            };
+            path.starts_with('/').then(|| (name.to_string(), PathBuf::from(path)))
+        })
+        .collect()
+}
+
+/// What matters about a program file for tracing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramFile {
+    /// It has a program interpreter (the dynamic loader), so LD_PRELOAD
+    /// applies; a statically linked program has none.
+    pub dynamic: bool,
+    /// Runs with other privileges (setuid or setgid, or file capabilities):
+    /// run by a user who gains them, the loader is in secure mode, ignores
+    /// LD_PRELOAD, and runs the program whatever `LD_TRACE_LOADED_OBJECTS`
+    /// says. For a script, its interpreter's count too: the kernel gives
+    /// the program it runs that file's privileges.
+    pub privileged: bool,
+    /// Of those, file capabilities (`setcap`: the `security.capability`
+    /// attribute), which the mode does not show.
+    pub capabilities: bool,
+    /// A script (`#!`): the interpreter is what runs.
+    pub script: bool,
+    /// The dynamic loader the kernel starts for it: the program interpreter
+    /// its `PT_INTERP` header names, or for a script, that of the program
+    /// its `#!` line names (followed through scripts, as the kernel does).
+    /// None for a statically linked program, a script whose interpreter is
+    /// one, or one that could not be read.
+    pub loader: Option<PathBuf>,
+}
+
+impl ProgramFile {
+    /// Whether its dynamic loader is glibc's (see [`is_glibc_loader`]).
+    pub fn glibc_loader(&self) -> bool {
+        self.loader.as_deref().is_some_and(is_glibc_loader)
+    }
+}
+
+/// Whether `loader`, a program interpreter, is glibc's dynamic loader, by
+/// the name glibc gives it, which every distribution keeps, whatever the
+/// directory: `ld-linux-x86-64.so.2` on x86-64 (in /lib64, as the ABI has
+/// it: a real file on Fedora, a link into /lib/x86_64-linux-gnu on Debian
+/// and Ubuntu, a file in the store on NixOS or Guix), `ld-linux-aarch64.so.1`
+/// on 64-bit ARM (in /lib), `ld-linux*.so.N` on the others; up to glibc
+/// 2.33 those names were links to `ld-2.NN.so`. Both the name the program
+/// gives and the file it leads to through links must be glibc's, so that a
+/// link under glibc's name to another loader (a compatibility layer could
+/// make one) is not taken for it. Others, such as musl's
+/// `ld-musl-x86_64.so.1`, run the program whatever
+/// `LD_TRACE_LOADED_OBJECTS` says, and do not take the agent, built for
+/// glibc. A loader that is not there is no one's.
+pub fn is_glibc_loader(loader: &Path) -> bool {
+    let named = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(glibc_loader_name);
+    named(loader) && std::fs::canonicalize(loader).is_ok_and(|file| named(&file))
+}
+
+/// Whether `name` is one glibc gives its dynamic loader: `ld-linux` then a
+/// version after `.so.` (`ld-linux-x86-64.so.2`, `ld-linux-aarch64.so.1`,
+/// `ld-linux.so.2`), or `ld-2.NN.so`.
+fn glibc_loader_name(name: &str) -> bool {
+    let number = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = name.strip_prefix("ld-linux") {
+        return rest.rsplit_once(".so.").is_some_and(|(_, version)| number(version));
+    }
+    name.strip_prefix("ld-2.").and_then(|v| v.strip_suffix(".so")).is_some_and(number)
+}
+
+/// Reads the ELF program headers of `path` to tell whether it is
+/// dynamically linked (a `PT_INTERP` header), and which loader it names.
+/// 64-bit little-endian only, like the rest of memlive.
+pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
+    inspect_at(path, 0)
+}
+
+/// How many scripts the kernel follows to the program that runs them
+/// (`#!` lines naming scripts, `binfmt_script`).
+const MAX_SCRIPTS: u32 = 4;
+
+/// [`inspect_program`], `depth` scripts deep.
+fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(path)?;
+    let capabilities = has_capabilities(path);
+    let privileged = meta.permissions().mode() & 0o6000 != 0 || capabilities;
+    let mut f = std::fs::File::open(path)?;
+    // As much as the kernel reads of a `#!` line (`BINPRM_BUF_SIZE`).
+    let mut head = [0u8; 256];
+    let n = f.read(&mut head)?;
+    if n >= 2 && &head[..2] == b"#!" {
+        // The interpreter: the line's first word. The loader is that of
+        // the program it is, through MAX_SCRIPTS scripts at most.
+        let line = head[2..n].split(|&b| b == b'\n').next().unwrap_or_default();
+        let word = line.split(|&b| b == b' ' || b == b'\t' || b == 0).find(|w| !w.is_empty());
+        use std::os::unix::ffi::OsStrExt;
+        let interpreter = word
+            .filter(|_| depth < MAX_SCRIPTS)
+            .and_then(|w| inspect_at(Path::new(std::ffi::OsStr::from_bytes(w)), depth + 1).ok());
+        let (privileged, capabilities) = match &interpreter {
+            Some(i) => (privileged || i.privileged, capabilities || i.capabilities),
+            None => (privileged, capabilities),
+        };
+        let loader = interpreter.and_then(|i| i.loader);
+        return Ok(ProgramFile { dynamic: true, privileged, capabilities, script: true, loader });
+    }
+    let ehdr = &head[..n.min(64)];
+    if n < 64 || &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err(io::Error::other("not a 64-bit little-endian ELF file"));
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let phoff = u64::from_le_bytes(ehdr[32..40].try_into().expect("8 bytes"));
+    let (phentsize, phnum) = (u16_at(ehdr, 54), u16_at(ehdr, 56));
+    // The table is read whole: only one of ELF's own entries, inside the
+    // file, is, not what any header claims.
+    const PHDR_SIZE: usize = 56;
+    let size = (PHDR_SIZE * phnum) as u64;
+    if phentsize != PHDR_SIZE || phoff.checked_add(size).is_none_or(|end| end > meta.len()) {
+        return Err(io::Error::other(format!(
+            "its program header table ({phnum} entries of {phentsize} bytes at {phoff:#x}) is not ELF's, or lies \
+             past the end of the file"
+        )));
+    }
+    let mut phdrs = vec![0u8; PHDR_SIZE * phnum];
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(phoff))?;
+    f.read_exact(&mut phdrs)?;
+    const PT_INTERP: u32 = 3;
+    let interp = phdrs
+        .as_chunks::<PHDR_SIZE>()
+        .0
+        .iter()
+        .find(|ph| u32::from_le_bytes([ph[0], ph[1], ph[2], ph[3]]) == PT_INTERP);
+    // The loader's path, NUL-terminated in the file: read only if it lies
+    // inside it, and no longer than a path can be.
+    let loader = interp.and_then(|ph| {
+        let at = |i: usize| u64::from_le_bytes(ph[i..i + 8].try_into().expect("8 bytes"));
+        let (offset, size) = (at(8), at(32));
+        if size == 0 || size > libc::PATH_MAX as u64 || offset.checked_add(size).is_none_or(|end| end > meta.len()) {
+            return None;
+        }
+        let mut name = vec![0u8; size as usize];
+        f.seek(SeekFrom::Start(offset)).ok()?;
+        f.read_exact(&mut name).ok()?;
+        let name = name.split(|&b| b == 0).next().filter(|n| !n.is_empty())?;
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
+    });
+    Ok(ProgramFile { dynamic: interp.is_some(), privileged, capabilities, script: false, loader })
+}
+
+/// Whether the file at `path` has file capabilities: a `security.capability`
+/// extended attribute, which `setcap` writes. Run by a user without them,
+/// such a program gains them, and glibc's loader runs it in secure mode
+/// (`AT_SECURE`): measured with glibc 2.43, it then ignores LD_PRELOAD
+/// without a word and runs the program under `LD_TRACE_LOADED_OBJECTS`
+/// rather than list its libraries. An attribute that cannot be read counts
+/// as none.
+fn has_capabilities(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    // SAFETY: two NUL-terminated strings; a null buffer of size 0 only asks
+    // for the attribute's size.
+    let size = unsafe { libc::getxattr(path.as_ptr(), c"security.capability".as_ptr(), std::ptr::null_mut(), 0) };
+    size > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The loader names the C library a program will map, without running
+    /// the program.
+    #[test]
+    fn the_loader_names_the_c_library_a_program_will_map() {
+        let sh = resolve(&OsString::from("sh")).expect("sh is on PATH");
+        let libc = c_library(&sh).expect("sh is dynamically linked");
+        assert!(libc.file_name().is_some_and(|f| f.to_string_lossy().starts_with("libc.so")), "{libc:?}");
+        assert!(libc.exists());
+    }
+
+    #[test]
+    fn a_held_child_runs_only_once_released() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 7"]);
+        let held = spawn_held(cmd, Vec::new()).unwrap();
+        let pid = held.pid();
+        // Before release, the child is still a copy of this test program.
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        assert_eq!(exe, std::env::current_exe().unwrap());
+        let mut child = held.release().unwrap();
+        assert_eq!(child.id(), pid, "the pid survives exec");
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn a_child_never_released_exits_without_running_the_program() {
+        let marker = std::env::temp_dir().join(format!("mlv-held-{}", std::process::id()));
+        let mut cmd = Command::new("touch");
+        cmd.arg(&marker);
+        let held = spawn_held(cmd, Vec::new()).unwrap();
+        let pid = held.pid();
+        drop(held);
+        // The child notices, fails its spawn and exits; wait for that.
+        for _ in 0..100 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            let stat = crate::target::read_text(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.contains(") Z") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn programs_are_recognized() {
+        let sh = resolve(&"sh".into()).unwrap();
+        let p = inspect_program(&std::fs::canonicalize(sh).unwrap()).unwrap();
+        assert!(p.dynamic && !p.privileged && !p.script, "{p:?}");
+        assert!(p.glibc_loader(), "{p:?}");
+        let exe = std::env::current_exe().unwrap();
+        assert!(inspect_program(&exe).unwrap().dynamic);
+    }
+
+    /// The names glibc gives its dynamic loader, and others'.
+    #[test]
+    fn glibc_loaders_are_told_by_name() {
+        for name in
+            ["ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1", "ld-linux.so.2", "ld-linux-armhf.so.3", "ld-2.31.so"]
+        {
+            assert!(glibc_loader_name(name), "{name}");
+        }
+        for name in
+            ["ld-musl-x86_64.so.1", "ld-musl-aarch64.so.1", "ld-uClibc.so.0", "linker64", "libc.so.6", "ld-2.so"]
+        {
+            assert!(!glibc_loader_name(name), "{name}");
+        }
+        assert!(!glibc_loader_name("ld-linux-x86-64.so."));
+    }
+
+    /// A program's loader is read from its file; a script's is its
+    /// interpreter's, followed through scripts. A link under glibc's name
+    /// to another file is not glibc's loader.
+    #[test]
+    fn loaders_are_read_and_followed_through_scripts() {
+        let sh = std::fs::canonicalize(resolve(&"sh".into()).unwrap()).unwrap();
+        let loader = inspect_program(&sh).unwrap().loader.expect("sh names its loader");
+        assert!(is_glibc_loader(&loader), "{loader:?}");
+        let dir = std::env::temp_dir().join(format!("mlv-loader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let script = |name: &str, line: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("{line}\necho\n")).unwrap();
+            path
+        };
+        let one = script("one", format!("#! {} -e", sh.display()));
+        let two = script("two", format!("#!{}", one.display()));
+        let gone = script("gone", "#!/nonexistent/interpreter".into());
+        for (path, expected) in [(&one, Some(&loader)), (&two, Some(&loader)), (&gone, None)] {
+            let p = inspect_program(path).unwrap();
+            assert!(p.script && p.dynamic, "{p:?}");
+            assert_eq!(p.loader.as_ref(), expected, "{path:?}");
+        }
+        // Named as glibc's, leading to another file; and leading to glibc's.
+        let other = dir.join("ld-musl-x86_64.so.1");
+        std::fs::write(&other, "").unwrap();
+        let disguised = dir.join(loader.file_name().unwrap());
+        std::os::unix::fs::symlink(&other, &disguised).unwrap();
+        assert!(!is_glibc_loader(&disguised));
+        std::fs::remove_file(&disguised).unwrap();
+        std::os::unix::fs::symlink(&loader, &disguised).unwrap();
+        assert!(is_glibc_loader(&disguised));
+        assert!(!is_glibc_loader(Path::new("/nonexistent/ld-linux-x86-64.so.2")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// File capabilities count as privileges, also through a script's
+    /// interpreter. Root alone can give them; the copies stay next to this
+    /// test, since a file system mounted `nosuid` (/tmp here) ignores them.
+    #[test]
+    fn file_capabilities_count_as_privileges() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root to give a file capabilities (run the test binary with sudo)");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join(format!("mlv-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let sh = std::fs::canonicalize(resolve(&"sh".into()).unwrap()).unwrap();
+        let (plain, capable) = (dir.join("plain"), dir.join("capable"));
+        std::fs::copy(&sh, &plain).unwrap();
+        std::fs::copy(&sh, &capable).unwrap();
+        // CAP_NET_RAW permitted and effective, as `setcap cap_net_raw+ep`
+        // writes it (VFS_CAP_REVISION_2, little-endian words).
+        let mut caps = Vec::new();
+        for word in [0x0200_0001u32, 1 << 13, 0, 0, 0] {
+            caps.extend_from_slice(&word.to_le_bytes());
+        }
+        let c = std::ffi::CString::new(capable.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated strings and a buffer of the length given.
+        let set =
+            unsafe { libc::setxattr(c.as_ptr(), c"security.capability".as_ptr(), caps.as_ptr().cast(), caps.len(), 0) };
+        assert_eq!(set, 0, "setting the capability: {}", io::Error::last_os_error());
+        let script = dir.join("script");
+        std::fs::write(&script, format!("#!{}\n", capable.display())).unwrap();
+        let p = inspect_program(&plain).unwrap();
+        assert!(!p.privileged && !p.capabilities, "{p:?}");
+        for path in [&capable, &script] {
+            let p = inspect_program(path).unwrap();
+            assert!(p.privileged && p.capabilities, "{path:?}: {p:?}");
+        }
+        assert!(loaded_objects(&capable).is_empty(), "the loader of a program with capabilities was asked");
+        assert!(!loaded_objects(&plain).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

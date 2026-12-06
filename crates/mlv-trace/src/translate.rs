@@ -1,0 +1,897 @@
+//! Turning the kernel side's raw records into model events.
+//!
+//! This is where the effect-timestamp rule is applied: a record carries both
+//! the entry and the exit time of its system call, and a removal is stamped
+//! with the entry time, a creation with the exit time.
+
+use std::sync::Arc;
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::mpsc::Sender;
+
+use mlv_core::heap::StackId;
+use mlv_core::vma::classify;
+use mlv_core::{Body, Event, Loss, Perms, Source, Vma, VmaKind};
+use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
+
+const PAGE: u64 = 4096;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x01;
+const MAP_TYPE: u64 = 0x0f;
+const MAP_SHARED_VALIDATE: u64 = 0x03;
+const MAP_ANONYMOUS: u64 = 0x20;
+const CLONE_VM: u64 = 0x100;
+const CLONE_THREAD: u64 = 0x10000;
+
+fn page_up(n: u64) -> u64 {
+    n.saturating_add(PAGE - 1) & !(PAGE - 1)
+}
+
+/// What the loader can find out about a mapped file while the descriptor
+/// is still open: path, device and inode.
+#[derive(Clone, Debug, Default)]
+pub struct FileInfo {
+    pub path: Arc<str>,
+    pub dev: (u32, u32),
+    pub inode: u64,
+}
+
+/// A fast hash for return addresses (the multiplicative hash of rustc's
+/// FxHasher). Stacks are looked up once per allocation, millions of times a
+/// second, and come from the traced program, not from an attacker who could
+/// choose colliding keys, so the default SipHash's protection is not needed.
+#[derive(Default)]
+pub struct FrameHasher(u64);
+
+impl Hasher for FrameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// How long before a fork a stack may have been announced and still be
+/// named only after it (see [`Translator::fork`]): the symbolizer names
+/// stacks within milliseconds, and a busy machine may take much longer.
+const NAMES_LATE_NS: u64 = 2_000_000_000;
+
+pub struct Translator {
+    /// The current program break (end of the brk heap), once known.
+    brk: Option<u64>,
+    /// Looks up an open file descriptor of the target: `(tgid, fd)`.
+    resolve_fd: fn(u32, i32) -> Option<FileInfo>,
+    /// Interned stacks, with when each was announced. Ids are odd for eBPF
+    /// and even for the preload agent (0 is "no stack"): when both trace
+    /// one program (launched as root, eBPF sees the system calls and the
+    /// agent the allocations), their stacks go to one model and must not
+    /// share an id. The step of two costs a bit per id in a recording.
+    stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>,
+    next_stack: StackId,
+    /// Where new stacks go to be named.
+    symbolize: Option<Sender<(StackId, Vec<u64>)>>,
+    /// Who the events come from.
+    source: Source,
+    /// Per thread, the address it freed last, the size the call gave (0 if
+    /// none) and whether it was the thread's first free, while nothing else
+    /// of that thread came after it: a repeat is the same free reported
+    /// twice (see `translate_with_stack`), and is dropped. Looked up for
+    /// every allocation and free: a fast hash of the thread.
+    last_free: mlv_core::heap::FastMap<u32, (u64, u64, bool)>,
+    /// For each address in `last_free`, the thread whose last free it is.
+    /// Once any thread is given the block again (an allocation returns its
+    /// address), that thread's next free of it is no repeat: glibc hands a
+    /// block one thread freed to the next thread that asks, often at once.
+    freed_by: mlv_core::heap::FastMap<u64, u32>,
+    /// Under eBPF, the threads seen freeing, until they end: the kernel
+    /// reports a thread's first free twice.
+    freeing: mlv_core::heap::FastMap<u32, ()>,
+    /// Frees reported twice, whose repeat was dropped.
+    pub repeated_frees: u64,
+    /// The allocator probed is glibc's, whose chunk header before each
+    /// block gives the size of a block freed that was allocated before
+    /// tracing. Another allocator keeps no such header: the word there is
+    /// whatever lies before the block, and no size is taken from it.
+    pub glibc_headers: bool,
+}
+
+/// The usable size of a glibc chunk from its header: the chunk size is in
+/// the upper bits, flags in the lowest three (bit 1: mapped by mmap, which
+/// has a 16-byte overhead instead of 8). Implausible values give `None`.
+pub fn glibc_usable_size(header: u64) -> Option<u64> {
+    let chunk = header & !7;
+    let overhead = if header & 2 != 0 { 16 } else { 8 };
+    (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
+}
+
+/// Return addresses as the kernel's walk of a program's stack gave them,
+/// without signatures: on aarch64 those it read from frame records may
+/// carry one, as may the link register. Borrowed as they are where none does.
+pub fn unsigned(frames: &[u64]) -> std::borrow::Cow<'_, [u64]> {
+    if frames.iter().all(|&f| crate::cfi::strip_signature(f) == f) {
+        return std::borrow::Cow::Borrowed(frames);
+    }
+    std::borrow::Cow::Owned(frames.iter().map(|&f| crate::cfi::strip_signature(f)).collect())
+}
+
+/// `frames` with `caller` put after the first frame: the kernel side read
+/// it because the first frame is in an allocator function that keeps no
+/// frame pointer (see `frameless`), which the walk skipped. None when there
+/// is nothing to add: no caller, or the walk has it already.
+pub fn with_caller(frames: &[u64], caller: u64) -> Option<Vec<u64>> {
+    // Read from the program's stack: on aarch64 it may carry a signature.
+    let caller = crate::cfi::strip_signature(caller);
+    if caller == 0 || frames.is_empty() || frames.get(1) == Some(&caller) {
+        return None;
+    }
+    let mut fixed = Vec::with_capacity(frames.len() + 1);
+    fixed.push(frames[0]);
+    fixed.push(caller);
+    fixed.extend_from_slice(&frames[1..]);
+    Some(fixed)
+}
+
+fn perms(prot: u64, shared: bool) -> Perms {
+    Perms { read: prot & PROT_READ != 0, write: prot & PROT_WRITE != 0, exec: prot & PROT_EXEC != 0, shared }
+}
+
+/// The name of a task, from the 16 bytes of `comm` a record carries.
+pub(crate) fn comm_name(words: [u64; 2]) -> Arc<str> {
+    name(words)
+}
+
+fn name(words: [u64; 2]) -> Arc<str> {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&words[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&words[1].to_le_bytes());
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(16);
+    String::from_utf8_lossy(&bytes[..len]).into()
+}
+
+impl Translator {
+    /// `brk` is the program break when tracing starts (the end of `[heap]`
+    /// in the maps, or the start of the heap area if it is still empty).
+    pub fn new(brk: Option<u64>, resolve_fd: fn(u32, i32) -> Option<FileInfo>) -> Translator {
+        Translator {
+            brk,
+            resolve_fd,
+            stacks: HashMap::default(),
+            next_stack: 1,
+            symbolize: None,
+            source: Source::Ebpf,
+            last_free: Default::default(),
+            freed_by: Default::default(),
+            freeing: Default::default(),
+            repeated_frees: 0,
+            glibc_headers: true,
+        }
+    }
+
+    /// Marks the events as coming from `source` (the preload agent uses
+    /// the same records), and numbers its stacks accordingly.
+    pub fn with_source(mut self, source: Source) -> Translator {
+        self.source = source;
+        self.next_stack = if source == Source::Agent { 2 } else { 1 };
+        self
+    }
+
+    /// The process executed a new program: the same addresses now hold
+    /// other code, so stacks seen so far must not be reused. Their ids are
+    /// not reused either, since the model still knows them.
+    pub fn forget_stacks(&mut self) {
+        self.stacks.clear();
+    }
+
+    /// The process has ended, and its pid may name another process by now: no
+    /// descriptor is looked up by its pid any more, and a file it mapped is
+    /// named by its descriptor's number only.
+    pub fn forget_descriptors(&mut self) {
+        self.resolve_fd = |_, _| None;
+    }
+
+    /// Sends each new stack to the symbolizer.
+    pub fn with_symbolizer(mut self, tx: Sender<(StackId, Vec<u64>)>) -> Translator {
+        self.symbolize = Some(tx);
+        self
+    }
+
+    /// The translator of a child process this one's process forked at
+    /// `fork_ns`, whose stacks go to `symbolize`. The child's memory is a copy
+    /// of its parent's, so the program break and the stacks seen so far mean
+    /// the same in it, with the same ids: the child's model starts as a copy of
+    /// the parent's, which knows them (`Model::inherit`). It knows only those
+    /// announced before the fork, though, so only those are kept; and the names
+    /// of those announced shortly before it may reach the parent's model only
+    /// after the fork, so the child's symbolizer is asked for them again. New
+    /// stacks take new ids in each process, which never meet in one model.
+    pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<(StackId, Vec<u64>)>>) -> Translator {
+        let stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>> =
+            self.stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect();
+        if let Some(tx) = &symbolize {
+            for (frames, (id, ts)) in &stacks {
+                if fork_ns - ts < NAMES_LATE_NS {
+                    let _ = tx.send((*id, frames.clone()));
+                }
+            }
+        }
+        Translator {
+            brk: self.brk,
+            resolve_fd: self.resolve_fd,
+            stacks,
+            next_stack: self.next_stack,
+            symbolize,
+            source: self.source,
+            last_free: Default::default(),
+            freed_by: Default::default(),
+            freeing: Default::default(),
+            repeated_frees: 0,
+            glibc_headers: self.glibc_headers,
+        }
+    }
+
+    /// The id of `frames`, announcing a new stack with a `Stack` event.
+    pub fn intern(&mut self, frames: &[u64], ts: u64, out: &mut Vec<Event>) -> StackId {
+        if frames.is_empty() {
+            return mlv_core::heap::NO_STACK;
+        }
+        if let Some(&(id, _)) = self.stacks.get(frames) {
+            return id;
+        }
+        let id = self.next_stack;
+        self.next_stack += 2;
+        self.stacks.insert(frames.to_vec(), (id, ts));
+        out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec() }));
+        if let Some(tx) = &self.symbolize {
+            let _ = tx.send((id, frames.to_vec()));
+        }
+        id
+    }
+
+    /// Thread `tid` did something else than free: its last free is no
+    /// longer one that a repeat could follow.
+    fn forget_free(&mut self, tid: u32) {
+        if let Some((addr, ..)) = self.last_free.remove(&tid)
+            && self.freed_by.get(&addr) == Some(&tid)
+        {
+            self.freed_by.remove(&addr);
+        }
+    }
+
+    /// An allocation of any thread returned the block at `addr`: the
+    /// thread that freed it last may be given it and free it again, which
+    /// is then no repeat.
+    fn given(&mut self, addr: u64) {
+        if addr != 0
+            && let Some(tid) = self.freed_by.remove(&addr)
+            && self.last_free.get(&tid).is_some_and(|&(last, ..)| last == addr)
+        {
+            self.last_free.remove(&tid);
+        }
+    }
+
+    /// An annotation from the program's USDT probes: the same events the
+    /// preload agent makes of the same calls.
+    pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
+        self.forget_free(r.tid);
+        let end = r.text.iter().position(|&c| c == 0).unwrap_or(r.text.len());
+        let text: Arc<str> = String::from_utf8_lossy(&r.text[..end]).into();
+        let body = match r.kind {
+            kind::POOL_ALLOC => {
+                let stack = self.intern(&[], r.ts_ns, out);
+                Body::PoolAlloc { pool: text, addr: r.ptr, size: r.size, stack }
+            }
+            kind::POOL_FREE => Body::PoolFree { pool: text, addr: r.ptr },
+            _ => Body::Mark { label: text },
+        };
+        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: Source::Ebpf, body });
+    }
+
+    pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
+        let frames = unsigned(&r.frames[..(r.nframes as usize).min(r.frames.len())]);
+        let fixed = with_caller(&frames, r.caller);
+        let frames = fixed.as_deref().unwrap_or(&frames);
+        self.translate_alloc_parts(r.func, r.tid, r.entry_ns, r.ts_ns, r.args, r.ret, frames, out);
+    }
+
+    /// An allocation call `func(args) = ret` made by thread `tid`, entered
+    /// at `entry_ns` and returned at `ts_ns`.
+    #[allow(clippy::too_many_arguments, reason = "the fields of one record")]
+    pub fn translate_alloc_parts(
+        &mut self,
+        func: u32,
+        tid: u32,
+        entry_ns: u64,
+        ts_ns: u64,
+        a: [u64; 3],
+        ret: u64,
+        frames: &[u64],
+        out: &mut Vec<Event>,
+    ) {
+        self.forget_free(tid);
+        self.given(ret);
+        let stack = self.intern(frames, ts_ns, out);
+        let size = match func {
+            func::CALLOC => a[0].wrapping_mul(a[1]),
+            func::REALLOC => a[1],
+            func::REALLOCARRAY => a[1].wrapping_mul(a[2]),
+            func::ALIGNED_ALLOC | func::MEMALIGN => a[1],
+            func::POSIX_MEMALIGN => a[2],
+            _ => a[0],
+        };
+        let body = match func {
+            func::REALLOC | func::REALLOCARRAY if a[0] != 0 => {
+                Body::Realloc { old: a[0], new: ret, size, begin_ns: entry_ns, stack }
+            }
+            _ => Body::Alloc { addr: ret, size, stack },
+        };
+        out.push(Event { ts_ns, tid, src: self.source, body });
+    }
+
+    /// A change of the address space with its call stack, from the kernel
+    /// side: the stack walked through frame pointers, with the caller of a
+    /// C library function that keeps no frame put back in (see
+    /// [`MapRecord::leaf_ret`]).
+    pub fn translate_map(&mut self, m: &MapRecord, out: &mut Vec<Event>) {
+        let frames = unsigned(&m.frames[..(m.nframes as usize).min(m.frames.len())]);
+        let leaf_ret = crate::cfi::strip_signature(m.leaf_ret);
+        if leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&leaf_ret) {
+            let mut fixed = Vec::with_capacity(frames.len() + 1);
+            fixed.push(frames[0]);
+            fixed.push(leaf_ret);
+            fixed.extend_from_slice(&frames[1..]);
+            self.translate_with_stack(&m.r, &fixed, out);
+        } else {
+            self.translate_with_stack(&m.r, &frames, out);
+        }
+    }
+
+    pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
+        self.translate_with_stack(r, &[], out);
+    }
+
+    /// A record, and for a change of the address space the call stack of
+    /// the system call that made it (innermost first; empty if unknown).
+    pub fn translate_with_stack(&mut self, r: &Record, frames: &[u64], out: &mut Vec<Event>) {
+        let a = r.args;
+        // A free of the same block by the same thread, with no allocation
+        // of that thread between the two, is one call reported twice: the
+        // kernel fired the probe twice, or one probed free function called
+        // another (mimalloc's sized operator delete calls its free), the first
+        // with the size and the second without, so the first is kept. Other
+        // records of the thread can come between the two (a scheduler's sample
+        // of its stack pointer when it is preempted there); no other thread can
+        // be given the block before the inner free has released it. Once any
+        // thread is given it (an allocation returns its address, whoever called
+        // it), the next free of it is a new call: glibc hands a block one
+        // thread freed to the next thread that asks, which may hand it back to
+        // be freed by the first again. (Freeing a block twice in a row is a
+        // double free, which allocators stop the program for.) An allocation
+        // whose state the eBPF programs lost comes between too
+        // (`kind::ALLOC_LOST`, with the address it returned); one whose record
+        // did not fit in the ring is not seen. A repeat that is not a sized
+        // free's inner call is counted and shown, since a double free in a row
+        // looks the same: as the kernel's second report if it repeats the
+        // thread's first free under eBPF, which is expected, and as a repeated
+        // free otherwise. A third report is a repeated free.
+        let first = r.kind == kind::FREE && self.source == Source::Ebpf && self.freeing.insert(r.tid, ()).is_none();
+        if r.kind == kind::FREE {
+            match self.last_free.insert(r.tid, (a[0], a[2], first)) {
+                Some((addr, given, was_first)) if addr == a[0] => {
+                    self.repeated_frees += 1;
+                    if !(given != 0 && a[2] == 0) {
+                        let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
+                        let body = Body::Lost { loss, count: 1 };
+                        out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: self.source, body });
+                    }
+                    return;
+                }
+                Some((addr, ..)) if self.freed_by.get(&addr) == Some(&r.tid) => {
+                    self.freed_by.remove(&addr);
+                }
+                _ => {}
+            }
+            self.freed_by.insert(a[0], r.tid);
+        }
+        let src = self.source;
+        let changes_mappings =
+            matches!(r.kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE);
+        let stack = if changes_mappings { self.intern(frames, r.ts_ns, out) } else { mlv_core::heap::NO_STACK };
+        let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src, body });
+        match r.kind {
+            kind::MMAP => {
+                let (start, len, prot, flags, fd) = (r.ret as u64, page_up(a[1]), a[2], a[3], a[4] as i32);
+                let shared = matches!(flags & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
+                let perms = perms(prot, shared);
+                let anonymous = flags & MAP_ANONYMOUS != 0 || fd < 0;
+                let mut vma = Vma {
+                    start,
+                    end: start + len,
+                    perms,
+                    offset: 0,
+                    dev: (0, 0),
+                    inode: 0,
+                    name: None,
+                    kind: classify(perms, 0, None),
+                };
+                if !anonymous {
+                    vma.offset = a[5];
+                    match (self.resolve_fd)(r.tgid, fd) {
+                        Some(f) => {
+                            vma.name = Some(f.path);
+                            vma.dev = f.dev;
+                            vma.inode = f.inode;
+                        }
+                        // The descriptor was closed before it could be
+                        // looked up (the dynamic loader closes libraries
+                        // right after mapping them). The next /proc
+                        // snapshot names the file.
+                        None => vma.name = Some(format!("[file, fd {fd}]").into()),
+                    }
+                    vma.kind = classify(perms, vma.inode.max(1), vma.name.as_deref());
+                }
+                // Made inside malloc: an arena, or a block too large for one.
+                if r.flags & FLAG_IN_ALLOCATOR != 0 && anonymous {
+                    vma.kind = VmaKind::Malloc;
+                }
+                push(r.ts_ns, Body::Map { vma, stack });
+            }
+            kind::FREE => {
+                let size = match a[2] {
+                    0 if self.glibc_headers => glibc_usable_size(a[1]),
+                    0 => None,
+                    size => Some(size),
+                };
+                push(r.entry_ns, Body::Free { addr: a[0], size, stack: mlv_core::heap::NO_STACK });
+            }
+            kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]), stack }),
+            kind::MREMAP => push(
+                r.ts_ns,
+                Body::Remap {
+                    old_start: a[0],
+                    old_len: page_up(a[1]),
+                    new_start: r.ret as u64,
+                    new_len: page_up(a[2]),
+                    begin_ns: r.entry_ns,
+                    stack,
+                },
+            ),
+            kind::MPROTECT => {
+                push(r.ts_ns, Body::Protect { start: a[0], len: page_up(a[1]), perms: perms(a[2], false), stack })
+            }
+            kind::BRK => {
+                let new = r.ret as u64;
+                // The kernel side sees every call, so the previous one says
+                // where the break was. The preload agent sees only the
+                // program's own calls, not the allocator's, and says it
+                // itself (in the second argument).
+                let previous = self.brk.replace(new);
+                if let Some(old) = if a[1] != 0 { Some(a[1]) } else { previous } {
+                    let (old_end, new_end) = (page_up(old), page_up(new));
+                    if new_end > old_end {
+                        let perms = Perms { read: true, write: true, exec: false, shared: false };
+                        let name: Arc<str> = "[heap]".into();
+                        let kind = classify(perms, 0, Some(&name));
+                        let heap = Vma {
+                            start: old_end,
+                            end: new_end,
+                            perms,
+                            offset: 0,
+                            dev: (0, 0),
+                            inode: 0,
+                            name: Some(name),
+                            kind,
+                        };
+                        push(r.ts_ns, Body::Map { vma: heap, stack });
+                    } else if new_end < old_end {
+                        push(r.entry_ns, Body::Unmap { start: new_end, len: old_end - new_end, stack });
+                    }
+                }
+            }
+            kind::MADVISE => push(r.entry_ns, Body::Discard { start: a[0], len: page_up(a[1]), stack }),
+            kind::CLONE3 => {
+                let (flags, stack, size, tls) = (a[0], a[1], a[2], a[3]);
+                if flags & CLONE_VM != 0 && stack != 0 && size != 0 {
+                    push(r.ts_ns, Body::ThreadStack { tid: r.ret as u32, start: stack, end: stack + size, tls });
+                }
+            }
+            kind::CLONE => {
+                // clone(flags, newsp, parent_tid, child_tid, tls) on x86-64.
+                let (flags, sp, tls) = (a[0], a[1], a[4]);
+                if flags & CLONE_VM != 0 && sp != 0 {
+                    push(r.ts_ns, Body::ThreadStack { tid: r.ret as u32, start: 0, end: sp, tls });
+                }
+            }
+            kind::TASK_NEW => {
+                let (child, flags) = (a[0] as u32, a[1]);
+                let mut n = name([a[2], a[3]]);
+                if flags & (CLONE_THREAD | CLONE_VM) == 0 {
+                    // A forked child process, with an address space of its own.
+                    push(r.ts_ns, Body::Fork { child, name: n });
+                    return;
+                }
+                if flags & CLONE_THREAD == 0 {
+                    // A process sharing the address space (vfork, posix_spawn).
+                    n = format!("{n} (shares memory)").into();
+                }
+                push(r.ts_ns, Body::ThreadStart { tid: child, name: n });
+            }
+            kind::TASK_EXIT => {
+                let tid = a[0] as u32;
+                self.freeing.remove(&tid);
+                self.forget_free(tid);
+                push(r.ts_ns, Body::ThreadExit { tid });
+            }
+            kind::TASK_RENAME => push(r.ts_ns, Body::ThreadRename { tid: a[0] as u32, name: name([a[1], a[2]]) }),
+            kind::EXEC => {
+                if a[1] != 0 {
+                    // A process that shared the address space now has its
+                    // own, with the program it executed: a child process.
+                    let child = a[0] as u32;
+                    push(r.ts_ns, Body::ThreadExit { tid: child });
+                    push(r.ts_ns, Body::Fork { child, name: name([a[2], a[3]]) });
+                } else {
+                    // The target executed a new program: its whole address
+                    // space was replaced, and a new epoch starts. The
+                    // kernel maps the new program without system calls, so
+                    // the next /proc snapshot brings it in.
+                    self.brk = None;
+                    push(r.ts_ns, Body::unmap(0, u64::MAX));
+                    push(r.ts_ns, Body::Exec { name: name([a[2], a[3]]) });
+                }
+            }
+            kind::STACK_POINTER => push(r.ts_ns, Body::StackPointer { tid: r.tid, sp: a[0] }),
+            // An allocation of the thread whose state the eBPF programs
+            // lost (they counted it): it came between the thread's last
+            // free and its next, which is then no repeat; and it returned
+            // the block at `ret`, which another thread may have freed last.
+            kind::ALLOC_LOST => {
+                self.forget_free(r.tid);
+                self.given(r.ret as u64);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(kind: u32, entry: u64, exit: u64, args: [u64; 6], ret: i64) -> Record {
+        Record { kind, tid: 11, tgid: 10, flags: 0, entry_ns: entry, ts_ns: exit, args, ret }
+    }
+
+    fn run(t: &mut Translator, r: Record) -> Vec<Event> {
+        let mut out = Vec::new();
+        t.translate(&r, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_forked_child_keeps_the_stacks_known_before_the_fork() {
+        let mut t = Translator::new(Some(0x55_0000_9000), |_, _| None);
+        let mut out = Vec::new();
+        let old = t.intern(&[0x401000, 0x402000], 10, &mut out);
+        let late = t.intern(&[0x403000], 3_000_000_010, &mut out);
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Forked between the two: the second stack is not in the child's
+        // model (it comes after the fork in the parent's stream).
+        let mut c = t.fork(3_000_000_000, Some(tx));
+        out.clear();
+        assert_eq!(c.intern(&[0x401000, 0x402000], 3_000_000_100, &mut out), old, "the same id, announced already");
+        assert!(out.is_empty());
+        let again = c.intern(&[0x403000], 3_000_000_100, &mut out);
+        assert!(again != late && again > late, "a new id, announced to the child");
+        assert!(matches!(out[0].body, Body::Stack { id, .. } if id == again));
+        // The first stack was announced long before the fork: its names
+        // reached the parent's model in time and are not asked for again.
+        assert_eq!(rx.try_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![again]);
+        assert_eq!(c.brk, Some(0x55_0000_9000));
+    }
+
+    #[test]
+    fn removals_take_the_entry_time_and_creations_the_exit_time() {
+        let mut t = Translator::new(None, |_, _| None);
+        let m = run(&mut t, rec(kind::MMAP, 100, 200, [0, 5000, 3, 0x22, u64::MAX, 0], 0x7f00_0000_0000));
+        assert_eq!(m[0].ts_ns, 200);
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
+        assert_eq!((v.start, v.end, v.perms.to_string()), (0x7f00_0000_0000, 0x7f00_0000_2000, "rw-p".into()));
+        let u = run(&mut t, rec(kind::MUNMAP, 300, 400, [0x7f00_0000_0000, 4096, 0, 0, 0, 0], 0));
+        assert_eq!(u[0].ts_ns, 300);
+        assert_eq!(u[0].body, Body::unmap(0x7f00_0000_0000, 4096));
+    }
+
+    #[test]
+    fn file_mappings_are_named_when_the_descriptor_is_still_open() {
+        let mut t = Translator::new(None, |_, fd| {
+            (fd == 3).then(|| FileInfo { path: "/lib/libc.so.6".into(), dev: (8, 1), inode: 42 })
+        });
+        let m = run(&mut t, rec(kind::MMAP, 1, 2, [0, 8192, 5, 0x02, 3, 4096], 0x1000_0000));
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
+        assert_eq!(
+            (v.display_name(), v.inode, v.offset, v.kind),
+            ("/lib/libc.so.6", 42, 4096, mlv_core::VmaKind::Code)
+        );
+        let m = run(&mut t, rec(kind::MMAP, 1, 2, [0, 8192, 1, 0x02, 7, 0], 0x2000_0000));
+        let Body::Map { vma: v, .. } = &m[0].body else { panic!() };
+        assert_eq!((v.display_name(), v.kind), ("[file, fd 7]", mlv_core::VmaKind::ReadOnly));
+    }
+
+    #[test]
+    fn brk_growth_and_shrinking_become_heap_changes() {
+        let mut t = Translator::new(Some(0x55_0000_1000), |_, _| None);
+        let grow = run(&mut t, rec(kind::BRK, 10, 20, [0x55_0002_2000, 0, 0, 0, 0, 0], 0x55_0002_2000));
+        let Body::Map { vma: v, .. } = &grow[0].body else { panic!() };
+        assert_eq!((v.start, v.end, v.display_name()), (0x55_0000_1000, 0x55_0002_2000, "[heap]"));
+        let shrink = run(&mut t, rec(kind::BRK, 30, 40, [0x55_0001_0000, 0, 0, 0, 0, 0], 0x55_0001_0000));
+        assert_eq!(shrink[0].ts_ns, 30);
+        assert_eq!(shrink[0].body, Body::unmap(0x55_0001_0000, 0x12000));
+        assert!(run(&mut t, rec(kind::BRK, 50, 60, [0, 0, 0, 0, 0, 0], 0x55_0001_0000)).is_empty(), "a query");
+    }
+
+    #[test]
+    fn allocations_reallocs_and_frees() {
+        let mut t = Translator::new(None, |_, _| None);
+        let mut frames = [0u64; mlv_ebpf_common::ALLOC_FRAMES];
+        frames[..3].copy_from_slice(&[0x401000, 0x402000, 0x403000]);
+        let rec = |f, args, ret| AllocRecord {
+            kind: kind::ALLOC,
+            tid: 11,
+            tgid: 10,
+            func: f,
+            entry_ns: 5,
+            ts_ns: 6,
+            args,
+            ret,
+            nframes: 3,
+            _pad: 0,
+            caller: 0,
+            frames,
+        };
+        let mut out = Vec::new();
+        t.translate_alloc(&rec(func::CALLOC, [4, 16, 0], 0x5000), &mut out);
+        assert!(matches!(out[0].body, Body::Stack { id: 1, .. }), "a new stack is announced first");
+        assert_eq!(out[1].body, Body::Alloc { addr: 0x5000, size: 64, stack: 1 });
+        out.clear();
+        t.translate_alloc(&rec(func::REALLOC, [0x5000, 128, 0], 0x6000), &mut out);
+        assert_eq!(
+            out,
+            vec![Event {
+                ts_ns: 6,
+                tid: 11,
+                src: Source::Ebpf,
+                body: Body::Realloc { old: 0x5000, new: 0x6000, size: 128, begin_ns: 5, stack: 1 }
+            }]
+        );
+        // A free of a block from before tracing: glibc's header gives 0x40 - 8.
+        let f = run(&mut t, rec_free(0x7000, 0x41));
+        assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38), stack: mlv_core::heap::NO_STACK });
+    }
+
+    #[test]
+    fn a_caller_the_walk_skipped_goes_after_the_first_frame() {
+        assert_eq!(with_caller(&[1, 3, 4], 2), Some(vec![1, 2, 3, 4]));
+        assert_eq!(with_caller(&[1, 2, 3], 2), None, "the walk has it");
+        assert_eq!(with_caller(&[1, 3], 0), None, "nothing read");
+        assert_eq!(with_caller(&[], 2), None);
+        assert_eq!(with_caller(&[1], 2), Some(vec![1, 2]));
+    }
+
+    fn rec_free(ptr: u64, header: u64) -> Record {
+        rec(kind::FREE, 9, 9, [ptr, header, 0, 0, 0, 0], 0)
+    }
+
+    #[test]
+    fn a_free_the_probe_reported_twice_is_taken_once() {
+        let mut t = Translator::new(None, |_, _| None);
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
+        // The same free, nothing in between: dropped, and counted, since a
+        // double free in a row looks the same. The thread's first free
+        // repeated is the kernel's second report; a third is a repeat.
+        let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
+        let repeat = Body::Lost { loss: Loss::RepeatedFree, count: 1 };
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), std::slice::from_ref(&twice));
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), std::slice::from_ref(&repeat));
+        assert_eq!(t.repeated_frees, 2);
+        // Allocated again and freed again: two frees.
+        let mut out = Vec::new();
+        let alloc = AllocRecord {
+            kind: kind::ALLOC,
+            tid: 11,
+            tgid: 10,
+            func: func::MALLOC,
+            entry_ns: 9,
+            ts_ns: 9,
+            args: [48, 0, 0],
+            ret: 0x7000,
+            nframes: 0,
+            _pad: 0,
+            caller: 0,
+            frames: [0; mlv_ebpf_common::ALLOC_FRAMES],
+        };
+        t.translate_alloc(&alloc, &mut out);
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
+        // Another thread's free of the same block is its own.
+        let mut other = rec_free(0x7000, 0x41);
+        other.tid = 12;
+        assert_eq!(run(&mut t, other).len(), 1);
+        // Something else of the thread in between (a system call, a sample
+        // of its stack pointer) does not make it a second free.
+        run(&mut t, rec(kind::MADVISE, 1, 1, [0x9000, 4096, 4, 0, 0, 0], 0));
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [repeat]);
+        assert_eq!(t.repeated_frees, 3);
+        // A sized free calling the free that is probed too (mimalloc's
+        // sized operator delete): the first, with its size, is kept.
+        let mut out = Vec::new();
+        t.translate_alloc(&alloc, &mut out);
+        let sized = rec(kind::FREE, 9, 9, [0x7000, 0, 48, 0, 0, 0], 0);
+        assert_eq!(
+            run(&mut t, sized)[0].body,
+            Body::Free { addr: 0x7000, size: Some(48), stack: mlv_core::heap::NO_STACK }
+        );
+        // That one is the same call, not a repeat: nothing is counted.
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
+        assert_eq!(t.repeated_frees, 4);
+        // Another thread's first free, reported twice, after a thread that
+        // ended had its id: the kernel's second report again.
+        let mut exit = rec(kind::TASK_EXIT, 9, 9, [12, 0, 0, 0, 0, 0], 0);
+        exit.tid = 12;
+        run(&mut t, exit);
+        let mut other = rec_free(0x8000, 0x41);
+        other.tid = 12;
+        assert_eq!(run(&mut t, other).len(), 1);
+        assert_eq!(bodies(run(&mut t, other)), [twice]);
+        // An allocation whose state the eBPF programs lost came between:
+        // the free of its block, at the same address, is its own.
+        run(&mut t, rec(kind::ALLOC_LOST, 0, 9, [0; 6], 0));
+        assert_eq!(
+            bodies(run(&mut t, rec_free(0x7000, 0x41))),
+            [Body::Free { addr: 0x7000, size: Some(0x38), stack: mlv_core::heap::NO_STACK }]
+        );
+    }
+
+    /// A block one thread frees and another is given at the same address,
+    /// as glibc does when one thread hands blocks to another: thread 12
+    /// allocates, thread 11 frees, and malloc gives 12 the same block back.
+    /// Each free is a call of its own, also when the allocation that gave
+    /// the block out lost its state in the eBPF programs (it says what it
+    /// returned); the same free reported twice is still taken once.
+    #[test]
+    fn a_block_handed_from_thread_to_thread_is_freed_each_time() {
+        let alloc = |ts: u64| AllocRecord {
+            kind: kind::ALLOC,
+            tid: 12,
+            tgid: 10,
+            func: func::MALLOC,
+            entry_ns: ts,
+            ts_ns: ts,
+            args: [64, 0, 0],
+            ret: 0x7000,
+            nframes: 0,
+            _pad: 0,
+            caller: 0,
+            frames: [0; mlv_ebpf_common::ALLOC_FRAMES],
+        };
+        let free = |ts: u64| rec(kind::FREE, ts, ts, [0x7000, 0x51, 0, 0, 0, 0], 0);
+        let mut t = Translator::new(None, |_, _| None);
+        let mut out = Vec::new();
+        for round in 0..3u64 {
+            let ts = 1000 + 10 * round;
+            t.translate_alloc(&alloc(ts), &mut out);
+            out.extend(run(&mut t, free(ts + 5)));
+        }
+        // Given out again by an allocation whose state was lost.
+        let mut lost = rec(kind::ALLOC_LOST, 0, 1040, [0; 6], 0x7000);
+        lost.tid = 12;
+        out.extend(run(&mut t, lost));
+        out.extend(run(&mut t, free(1045)));
+        let frees = out.iter().filter(|e| matches!(e.body, Body::Free { .. })).count();
+        assert_eq!(frees, 4, "{out:?}");
+        assert!(!out.iter().any(|e| matches!(e.body, Body::Lost { .. })), "{out:?}");
+        let mut model = mlv_core::Model::default();
+        out.iter().for_each(|e| model.apply_ref(e));
+        assert_eq!(model.heap().total().live_count, 0);
+        assert_eq!(model.ledger().message_count(), 0);
+        // The same free reported twice, with no allocation between, is
+        // still one call.
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        assert_eq!(bodies(run(&mut t, free(1050))), [Body::Lost { loss: Loss::RepeatedFree, count: 1 }]);
+    }
+
+    #[test]
+    fn threads_and_their_stacks() {
+        let mut t = Translator::new(None, |_, _| None);
+        let comm = u64::from_le_bytes(*b"worker\0\0");
+        let start = run(&mut t, rec(kind::TASK_NEW, 0, 5, [12, CLONE_VM | CLONE_THREAD, comm, 0, 0, 0], 0));
+        assert_eq!(start[0].body, Body::ThreadStart { tid: 12, name: "worker".into() });
+        let st = run(
+            &mut t,
+            rec(kind::CLONE3, 4, 6, [CLONE_VM | CLONE_THREAD, 0x7000_0000, 0x80_0000, 0x7080_0640, 0, 0], 12),
+        );
+        assert_eq!(st[0].body, Body::ThreadStack { tid: 12, start: 0x7000_0000, end: 0x7080_0000, tls: 0x7080_0640 });
+        let vfork = run(&mut t, rec(kind::TASK_NEW, 0, 7, [13, CLONE_VM, comm, 0, 0, 0], 0));
+        assert_eq!(vfork[0].body, Body::ThreadStart { tid: 13, name: "worker (shares memory)".into() });
+    }
+
+    #[test]
+    fn forks_and_spawned_programs_are_child_processes() {
+        let mut t = Translator::new(None, |_, _| None);
+        let comm = |s: &[u8; 8]| u64::from_le_bytes(*s);
+        // fork(): neither CLONE_VM nor CLONE_THREAD.
+        let fork = run(&mut t, rec(kind::TASK_NEW, 0, 5, [20, 0x11, comm(b"server\0\0"), 0, 0, 0], 0));
+        assert_eq!(fork.len(), 1);
+        assert_eq!(fork[0].body, Body::Fork { child: 20, name: "server".into() });
+        // posix_spawn: a process sharing the memory until it executes ls.
+        let exec = run(&mut t, rec(kind::EXEC, 0, 9, [21, 1, comm(b"ls\0\0\0\0\0\0"), 0, 0, 0], 0));
+        let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
+        assert_eq!(bodies, vec![Body::ThreadExit { tid: 21 }, Body::Fork { child: 21, name: "ls".into() }]);
+        // The target itself executes a program: its memory is gone, and a
+        // new epoch starts.
+        let exec = run(&mut t, rec(kind::EXEC, 0, 10, [10, 0, comm(b"worker\0\0"), 0, 0, 0], 0));
+        let bodies: Vec<_> = exec.into_iter().map(|e| e.body).collect();
+        assert_eq!(bodies, vec![Body::unmap(0, u64::MAX), Body::Exec { name: "worker".into() }]);
+    }
+
+    fn map_rec(r: Record, frames: &[u64], leaf_ret: u64) -> MapRecord {
+        let mut m = MapRecord { r, leaf_ret, nframes: frames.len() as u32, ..Default::default() };
+        m.frames[..frames.len()].copy_from_slice(frames);
+        m
+    }
+
+    #[test]
+    fn changes_of_the_address_space_carry_their_call_stack() {
+        let mut t = Translator::new(None, |_, _| None);
+        let mut out = Vec::new();
+        // mmap keeps a frame: the walk has its caller.
+        let m = map_rec(rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000), &[0x7f10, 0x5510], 0);
+        t.translate_map(&m, &mut out);
+        let [Event { body: Body::Stack { id, frames }, .. }, Event { body: Body::Map { stack, .. }, .. }] = &out[..]
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!((id, stack, frames.as_slice()), (&1, &1, &[0x7f10, 0x5510][..]));
+        // munmap keeps none: its caller comes from the top of the stack.
+        out.clear();
+        let u = map_rec(rec(kind::MUNMAP, 3, 4, [0x7000_0000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5590], 0x5520);
+        t.translate_map(&u, &mut out);
+        let Body::Stack { id, frames } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!((id, frames.as_slice()), (&3, &[0x7f20, 0x5520, 0x5590][..]), "odd ids for eBPF");
+        assert_eq!(out[1].body, Body::Unmap { start: 0x7000_0000, len: 4096, stack: 3 });
+        // Unless the walk had it anyway.
+        out.clear();
+        let again = map_rec(rec(kind::MUNMAP, 5, 6, [0x7000_1000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5520], 0x5520);
+        t.translate_map(&again, &mut out);
+        let Body::Stack { frames, .. } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!(frames, &[0x7f20, 0x5520]);
+    }
+
+    #[test]
+    fn the_agent_numbers_its_stacks_apart_and_says_where_the_break_was() {
+        let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent);
+        let mut out = Vec::new();
+        // sbrk(0x2000) at a break the allocator had moved to 0x55_0001_0000.
+        let r = rec(kind::BRK, 1, 2, [0x55_0001_2000, 0x55_0001_0000, 0, 0, 0, 0], 0x55_0001_2000);
+        t.translate_with_stack(&r, &[0x5510], &mut out);
+        let Body::Map { vma, stack } = &out[1].body else { panic!("{out:?}") };
+        assert_eq!((vma.start, vma.end, vma.display_name(), *stack), (0x55_0001_0000, 0x55_0001_2000, "[heap]", 2));
+        assert_eq!(out[1].src, Source::Agent);
+    }
+}

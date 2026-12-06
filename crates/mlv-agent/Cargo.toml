@@ -1,0 +1,19 @@
+[package]
+name = "mlv-agent"
+description = "LD_PRELOAD agent that reports a launched program's allocations to memlive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# A shared library for LD_PRELOAD, never a dependency: linking it into
+# another Rust program would replace that program's malloc. mlv-trace builds
+# it with frame pointers (see its build script) and embeds the result.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Reads call frame information without allocating (`read-core` only, with
+# storage of the agent's own): the agent runs inside malloc.
+gimli = { version = "0.34", default-features = false, features = ["read-core"] }
+libc.workspace = true
+mlv-ebpf-common = { path = "../mlv-ebpf-common" }

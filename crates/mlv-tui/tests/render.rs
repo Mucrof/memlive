@@ -1,0 +1,839 @@
+//! Renders the interface into an in-memory terminal and checks what a user
+//! would see. Run with `--nocapture` to print the screens.
+
+use std::sync::Arc;
+
+use mlv_core::vma::classify;
+use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
+use mlv_tui::app::Tab;
+use mlv_tui::{App, TargetSummary, ui};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn vma(start: u64, end: u64, perms: &str, inode: u64, name: Option<&str>) -> Event {
+    let perms = Perms::parse(perms).unwrap();
+    let name: Option<Arc<str>> = name.map(Arc::from);
+    let v =
+        Vma { start, end, perms, offset: 0, dev: (8, 1), inode, kind: classify(perms, inode, name.as_deref()), name };
+    Event::new(1, Source::ProcPoll, Body::map(v))
+}
+
+/// A small process: an executable, a heap, a glibc-style arena with a guard
+/// reservation, libc and a stack.
+fn sample_app() -> App {
+    let mut app = App::new(TargetSummary {
+        pid: 4242,
+        name: "demo".into(),
+        cmdline: "./demo --level 3".into(),
+        launched: true,
+        residency: "PAGEMAP_SCAN".into(),
+        events: "polling /proc 10 Hz".into(),
+        parent: None,
+        ..TargetSummary::default()
+    });
+    app.truecolor = true;
+    app.ingest(Message::Events(sample_events()));
+    app
+}
+
+/// The events of [`sample_app`]'s process.
+fn sample_events() -> Vec<Event> {
+    vec![
+        vma(0x5555_5555_4000, 0x5555_5555_6000, "r--p", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5555_6000, 0x5555_5555_9000, "r-xp", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5555_9000, 0x5555_5555_a000, "rw-p", 11, Some("/usr/bin/demo")),
+        vma(0x5555_5557_0000, 0x5555_5559_1000, "rw-p", 0, Some("[heap]")),
+        vma(0x7f00_0000_0000, 0x7f00_0002_1000, "rw-p", 0, None),
+        vma(0x7f00_0002_1000, 0x7f00_0400_0000, "---p", 0, None),
+        vma(0x7f00_1000_0000, 0x7f00_1002_8000, "r--p", 22, Some("/usr/lib/libc.so.6")),
+        vma(0x7f00_1002_8000, 0x7f00_101b_0000, "r-xp", 22, Some("/usr/lib/libc.so.6")),
+        vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
+        Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
+        Event::new(1, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+    ]
+}
+
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    println!("{out}");
+    out
+}
+
+#[test]
+fn overview_fits_and_folds_gaps() {
+    let mut app = sample_app();
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("pid 4242"));
+    assert!(screen.contains("unmapped"), "gaps are folded");
+    assert!(screen.contains("555555550000") || screen.contains("555555554000"), "row gutter shows addresses");
+    assert!(screen.contains("[]"), "cursor is drawn");
+    assert!(screen.contains("/usr/bin/demo"), "inspector shows the mapping under the cursor");
+    assert!(app.grid.fit);
+}
+
+#[test]
+fn zooming_to_pages_shows_exact_rows() {
+    let mut app = sample_app();
+    render(&mut app, 120, 30);
+    app.jump_to(0x7f00_0000_0000);
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('Z')));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("7f0000000000"));
+    assert!(!app.grid.fit);
+}
+
+#[test]
+fn other_tabs_render() {
+    let mut app = sample_app();
+    for tab in [Tab::Mappings, Tab::Threads, Tab::Events, Tab::Help] {
+        app.tab = tab;
+        let screen = render(&mut app, 120, 30);
+        match tab {
+            Tab::Mappings => assert!(screen.contains("libc.so.6")),
+            Tab::Threads => assert!(screen.contains("4242")),
+            Tab::Events => assert!(screen.contains("map")),
+            _ => assert!(screen.contains("Reading the map") && screen.contains("shade")),
+        }
+    }
+}
+
+/// The help tab is taller than most terminals: it scrolls to its end.
+#[test]
+fn help_scrolls_to_its_end() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    app.tab = Tab::Help;
+    assert!(!render(&mut app, 120, 30).contains("quit (a launched program is terminated)"));
+    app.handle_key(KeyEvent::from(KeyCode::End));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("quit (a launched program is terminated)"), "the last line is reachable");
+    app.handle_key(KeyEvent::from(KeyCode::Home));
+    assert!(render(&mut app, 120, 30).contains("Reading the map"));
+}
+
+#[test]
+fn terminals_a_row_or_two_tall_do_not_panic() {
+    for h in 1..4 {
+        for w in [3, 20, 80] {
+            render(&mut sample_app(), w, h);
+            let mut empty = App::new(TargetSummary {
+                pid: 1,
+                name: "x".into(),
+                cmdline: "x".into(),
+                launched: true,
+                residency: String::new(),
+                events: String::new(),
+                parent: None,
+                ..TargetSummary::default()
+            });
+            render(&mut empty, w, h);
+        }
+    }
+}
+
+/// Terminals from 0×0 to 4×4 cells draw every tab, in every color mode, live,
+/// paused and replaying, with each of the views that take the place of the map
+/// or of the screen (the full-screen timeline, the hex view, a prompt, a
+/// biography, a selection, a difference), without a panic. The views open after
+/// a first draw, which puts the map's cursor where they start from: the live
+/// sessions read memory, and the replay has a capture, for the hex view. A
+/// biography is read from the recording, which only the replay has here (a
+/// review found the keys pressed before any draw, when the hex view, a
+/// selection and a biography cannot open).
+#[test]
+fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
+    use mlv_tui::palette::ColorMode;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    let heap = 0x5555_5557_0000u64;
+    let mut events = sample_events();
+    events.extend([
+        ebpf(Body::HeapTraced { from_start: true }),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000] }),
+        ebpf(Body::Alloc { addr: heap + 0x10, size: 4000, stack: 1 }),
+        ebpf(Body::Alloc { addr: heap + 0x2000, size: 100, stack: 1 }),
+    ]);
+    let mut capture = mlv_core::contents::Capture::new(heap, heap + 0x1000, "mark 1".into());
+    capture.push_copied(heap, &[0x5a; 0x1000]);
+    events.extend([
+        Event::new(3, Source::Launcher, Body::Mark { label: "mark 1".into() }),
+        Event::new(3, Source::Launcher, Body::Contents(Arc::new(capture))),
+    ]);
+    let path = std::env::temp_dir().join(format!("memlive-tui-test-{}-tiny.mlvr", std::process::id()));
+    let header = mlv_format::Header { version: mlv_format::file::VERSION, target_pid: 4242, ..Default::default() };
+    let mut w = mlv_format::Writer::create(&path, &header, mlv_format::WriterConfig::default()).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    w.finish().unwrap();
+    let modes = [
+        ColorMode::Kind,
+        ColorMode::Perms,
+        ColorMode::Object,
+        ColorMode::Pages,
+        ColorMode::Writes,
+        ColorMode::Accesses,
+        ColorMode::Sharing,
+        ColorMode::Site,
+        ColorMode::Thread,
+        ColorMode::Arena,
+        ColorMode::Age,
+        ColorMode::Size,
+    ];
+    let views: [&[char]; 7] = [&[], &['t'], &['x'], &['g'], &['B'], &['v', 'l'], &['d']];
+    for state in ["live", "paused", "replaying"] {
+        for tab in Tab::ALL {
+            for mode in modes {
+                for keys in views {
+                    let mut app = match state {
+                        "replaying" => {
+                            sample_app().replaying(mlv_format::Player::new(mlv_format::Reader::open(&path).unwrap()))
+                        }
+                        _ => sample_app().with_memory(Box::new(Counting)),
+                    };
+                    if state != "replaying" {
+                        app.ingest(Message::Events(events[sample_events().len()..].to_vec()));
+                    }
+                    app.tab = Tab::Map;
+                    quiet_render(&mut app, 80, 24);
+                    if state == "paused" {
+                        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+                    }
+                    app.color_mode = mode;
+                    for &k in keys {
+                        app.handle_key(KeyEvent::from(KeyCode::Char(k)));
+                    }
+                    let opened = match keys {
+                        ['x'] => app.hex.is_some(),
+                        ['v', 'l'] => app.selection.is_some(),
+                        ['B'] => app.biography.is_some() == (state == "replaying"),
+                        _ => true,
+                    };
+                    assert!(opened, "{state}, keys {keys:?}: {:?}", app.status());
+                    app.tab = tab;
+                    for w in 0..=4 {
+                        for h in 0..=4 {
+                            let screen =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| quiet_render(&mut app, w, h)));
+                            assert!(screen.is_ok(), "{w}×{h}, {state}, {tab:?}, {mode:?}, keys {keys:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Draws `app` on a terminal of `w` by `h` cells, printing nothing.
+fn quiet_render(app: &mut App, w: u16, h: u16) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+}
+
+/// The cell holding the last byte of the address space ends at 2^64.
+#[test]
+fn the_last_cell_of_the_address_space_can_be_watched() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    app.ingest(Message::Events(vec![vma(0xffff_ffff_ff60_0000, 0xffff_ffff_ff60_1000, "--xp", 0, Some("[vsyscall]"))]));
+    render(&mut app, 120, 44);
+    for k in [KeyCode::End, KeyCode::Char('-'), KeyCode::Char('L'), KeyCode::Char('w')] {
+        app.handle_key(KeyEvent::from(k));
+        render(&mut app, 120, 44);
+    }
+    assert!(app.watch.is_some());
+}
+
+/// Memory that reads as its own address's low byte.
+struct Counting;
+
+impl mlv_core::memory::MemoryReader for Counting {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (addr as usize).wrapping_add(i) as u8;
+        }
+        Ok(buf.len())
+    }
+}
+
+/// The hex view on the last pages of the address space: its window stops
+/// short of the end, and moving and drawing there neither panics nor
+/// wraps to address 0.
+#[test]
+fn the_hex_view_at_the_top_of_the_address_space() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app().with_memory(Box::new(Counting));
+    app.ingest(Message::Events(vec![vma(0xffff_ffff_ffff_d000, 0xffff_ffff_ffff_f000, "rw-p", 0, None)]));
+    render(&mut app, 120, 44);
+    app.handle_key(KeyEvent::from(KeyCode::End));
+    for _ in 0..20 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    // Page down to the very end of the address space, and past it.
+    for _ in 0..20_000 {
+        app.handle_key(KeyEvent::from(KeyCode::PageDown));
+    }
+    for k in [KeyCode::Down, KeyCode::Right, KeyCode::PageDown, KeyCode::Up] {
+        app.handle_key(KeyEvent::from(k));
+        render(&mut app, 120, 44);
+        let hex = app.hex.as_ref().expect("open");
+        assert!(hex.top <= mlv_tui::app::hex_top_limit(hex.rows), "{:x}", hex.top);
+        assert!(hex.top > 0xffff_ffff_fff0_0000, "it went to the end, not around: {:x}", hex.top);
+        assert!(hex.cursor >= hex.top && hex.cursor < hex.top + hex.rows * 16, "{:x} {:x}", hex.top, hex.cursor);
+    }
+}
+
+/// The hex view on terminals of up to 4 by 4 cells: its footer goes on the
+/// last row inside its border, and a view without one shows none (opening the
+/// view in the test of terminals of up to four by four cells found it written
+/// outside a terminal 3 cells wide and 0 high, a panic).
+#[test]
+fn the_hex_view_draws_on_terminals_without_rows() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app().with_memory(Box::new(Counting));
+    render(&mut app, 80, 24);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    assert!(app.hex.is_some(), "the hex view is open");
+    for w in 0..=4 {
+        for h in 0..=4 {
+            quiet_render(&mut app, w, h);
+        }
+    }
+}
+
+#[test]
+fn narrow_terminals_drop_the_inspector() {
+    let mut app = sample_app();
+    let screen = render(&mut app, 60, 20);
+    assert!(!screen.contains("inspect"));
+}
+
+/// With allocations traced: the Sites and Stats tabs, the blocks in the
+/// inspector, and the hatching of heap that predates tracing.
+#[test]
+fn traced_heaps_show_sites_blocks_and_unknown_memory() {
+    let mut app = sample_app();
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    let arena = 0x7f00_0000_0000u64;
+    app.ingest(Message::Events(vec![
+        ebpf(Body::HeapTraced { from_start: false }),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000, 0x5555_5555_7100] }),
+        ebpf(Body::StackNames {
+            id: 1,
+            names: vec!["operator new(unsigned long)".into(), "Cache::grow(unsigned long)".into()],
+        }),
+        ebpf(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 1 }),
+        ebpf(Body::Alloc { addr: arena + 0x2000, size: 100, stack: 1 }),
+    ]));
+    // The [heap] existed before tracing and holds no traced block: unknown.
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(0x5555_5557_0000);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("╱╱"), "heap from before tracing is hatched");
+    assert!(screen.contains("heap 4.0K"), "the header counts live heap");
+    app.jump_to(arena);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("Cache::grow"), "the inspector lists the block and its site");
+    app.tab = Tab::Sites;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("Cache::grow(unsigned long)") && screen.contains("4.0K"), "the Sites tab");
+    app.tab = Tab::Stats;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
+}
+
+/// In dense mode a character holds two cells. Where only the lower one is
+/// mapped, the upper half must show the terminal's background: drawn as
+/// `▀` with the default foreground, it showed the text color instead, a
+/// light gray that no legend entry explained.
+#[test]
+fn dense_mode_leaves_empty_upper_halves_dark() {
+    let mut app = App::new(TargetSummary { pid: 1, ..TargetSummary::default() });
+    app.truecolor = true;
+    // The mapping starts one page into a row and fills the next row, which
+    // dense mode draws in the same characters: the row's first cell is
+    // empty above a mapped one.
+    app.ingest(Message::Events(vec![vma(0x7f00_0000_1000, 0x7f00_0020_0000, "rw-p", 0, None)]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.grid.dense = true;
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let cells: Vec<_> = buf.content().iter().collect();
+    assert!(cells.iter().any(|c| c.symbol() == "▄"), "upper half empty, lower half mapped");
+    for c in &cells {
+        if c.symbol() == "▀" || c.symbol() == "▄" {
+            assert_ne!(c.fg, ratatui::style::Color::Reset, "a half block in the text color");
+        }
+    }
+}
+
+/// After a heap walk: the blocks from before tracing are blocks of their own
+/// color, not unknown memory; the inspector says what the walk found, also
+/// where free memory is kept; the Stats tab reports the walk.
+#[test]
+fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
+    use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+    let mut app = sample_app();
+    let heap = 0x5555_5557_0000u64;
+    let walk = HeapWalk {
+        regions: vec![(heap, 0x5555_5559_1000)],
+        chunks: vec![
+            Chunk { addr: heap, size: 0x2010, state: ChunkState::InUse },
+            Chunk { addr: heap + 0x2010, size: 0x90, state: ChunkState::Tcache { tid: 4242 } },
+            Chunk { addr: heap + 0x20a0, size: 0x1ef60, state: ChunkState::Top },
+        ],
+        stopped_ns: 1_500_000,
+        ..HeapWalk::default()
+    };
+    app.ingest(Message::Events(vec![
+        Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body: Body::HeapTraced { from_start: false } },
+        Event::new(3, Source::Walker, Body::HeapWalk(Arc::new(walk))),
+    ]));
+    app.color_mode = mlv_tui::palette::ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(heap);
+    let screen = render(&mut app, 140, 40);
+    let heap_row = screen.lines().find(|l| l.contains("555555570000 ")).expect("the brk heap's row");
+    assert!(!heap_row.contains('╱'), "nothing in the brk heap is unknown any more: {heap_row}");
+    assert!(screen.contains("blocks from before tracing (heap walk)"), "the legend's entry for them");
+    assert!(screen.contains("found by the walk") && screen.contains("(allocated before tracing)"));
+    app.jump_to(heap + 0x2000);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("in the cache (tcache) of thread 4242"), "where the free chunk is kept");
+    app.tab = Tab::Stats;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("heap walk +") && screen.contains("1 block from before tracing found"));
+    assert!(screen.contains("main arena (brk heap) ") && !screen.contains("main arena (brk heap) *"), "complete");
+}
+
+/// The minimap: braille dots for the whole address space under the inspector,
+/// toggled with M.
+#[test]
+fn the_minimap_shows_the_whole_space_in_braille() {
+    let mut app = sample_app();
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
+    let screen = render(&mut app, 160, 50);
+    assert!(screen.contains("minimap · a dot is"), "its title");
+    assert!(screen.contains("lit: mapped (no page scanned)"), "without residency, dots show mapped memory");
+    assert!(screen.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "lit braille dots");
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
+    assert!(!render(&mut app, 160, 50).contains("minimap ·"), "M turns it off");
+}
+
+/// `/` finds blocks by size, thread or name, and `n` and `N` go through the
+/// matches in address order.
+#[test]
+fn search_finds_blocks_and_n_goes_through_them() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let arena = 0x7f00_0000_0000u64;
+    let at = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let mut events = vec![
+        at(Body::HeapTraced { from_start: true }),
+        at(Body::StackNames { id: 1, names: vec!["Cache::grow()".into()] }),
+        at(Body::StackNames { id: 2, names: vec!["Parser::token()".into()] }),
+    ];
+    for (k, (size, stack)) in [(64, 2), (4096, 1), (32, 2), (8192, 1)].into_iter().enumerate() {
+        events.push(at(Body::Alloc { addr: arena + 0x4000 * k as u64, size, stack }));
+    }
+    app.ingest(Message::Events(events));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(0x5555_5555_4000);
+    let type_text = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+    };
+    type_text(&mut app, "/size >1K");
+    assert_eq!(app.grid.cursor, Some(arena + 0x4000), "the first block over 1 KiB");
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("match 1 of 2 for size >1K"), "the status says which");
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.grid.cursor, Some(arena + 0xc000));
+    app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+    assert_eq!(app.grid.cursor, Some(arena + 0x4000), "around the end");
+    type_text(&mut app, "/parser");
+    assert_eq!(app.grid.cursor, Some(arena + 0x8000), "by site name, from the cursor on");
+    app.handle_key(KeyEvent::from(KeyCode::Char('N')));
+    assert_eq!(app.grid.cursor, Some(arena));
+    assert_eq!(mlv_tui::app::Query::parse("tid 77"), Ok(mlv_tui::app::Query::Thread(77)));
+    assert_eq!(mlv_tui::app::Query::parse("1K-2K"), Ok(mlv_tui::app::Query::Size { lo: 1024, hi: 2048 }));
+}
+
+/// Access heat: cells are colored by how long ago a page of theirs was found
+/// used, and cells with no page that could be told about say so, instead of
+/// passing for cold ones.
+#[test]
+fn recent_accesses_color_cells_by_age_and_say_what_is_not_tracked() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let base = 0x7f00_0000_0000u64;
+    let round = |s: u64, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
+        let body = Body::Accesses { start: base, end: base + 0x21000, tracked, accessed };
+        Event::new(s * 1_000_000_000, Source::PageScan, body)
+    };
+    app.ingest(Message::Events(vec![
+        round(1, vec![(base, base + 0x10000)], vec![(base + 0x2000, base + 0x3000)]),
+        round(5, vec![(base, base + 0x10000)], vec![(base, base + 0x1000)]),
+    ]));
+    app.color_mode = mlv_tui::palette::ColorMode::Accesses;
+    render(&mut app, 160, 40);
+    app.jump_to(base);
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    let screen = render(&mut app, 160, 40);
+    for label in [
+        "color: recent accesses",
+        "accessed in the last second",
+        "accessed in the last 10 s",
+        "not accessed in the last minute",
+        "not tracked: not in RAM, or shared",
+    ] {
+        assert!(screen.contains(label), "{label}");
+    }
+    assert!(screen.contains("looks   ██ accessed in the last second"), "the cursor's cell");
+}
+
+/// The copy-on-write view: cells are colored by how widely most of their pages
+/// in RAM share their frames.
+#[test]
+fn the_sharing_view_tells_private_pages_from_shared_ones() {
+    use mlv_core::pages::Sharers;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let base = 0x7f00_0000_0000u64;
+    let runs = vec![
+        (base, base + 0x4000, Sharers::PRIVATE),
+        (base + 0x4000, base + 0x8000, 2),
+        (base + 0x8000, base + 0x9000, 40),
+        (base + 0x9000, base + 0xa000, Sharers::SHARED),
+    ];
+    let body = Body::Sharing { start: base, end: base + 0x21000, runs };
+    app.ingest(Message::Events(vec![Event::new(2_000_000_000, Source::PageScan, body)]));
+    app.color_mode = mlv_tui::palette::ColorMode::Sharing;
+    render(&mut app, 160, 40);
+    app.jump_to(base);
+    app.handle_key(KeyEvent::from(KeyCode::Char('Z')));
+    let screen = render(&mut app, 160, 40);
+    for label in [
+        "color: sharing (copy-on-write)",
+        "private: this process alone",
+        "shared with one other (fork, copy-on-write)",
+        "shared with more mappings",
+        "shared, how widely unknown",
+        "not in RAM, or not scanned yet",
+    ] {
+        assert!(screen.contains(label), "{label}");
+    }
+}
+
+/// The target executed another program: the header names it, the timeline marks
+/// the epoch, and `'` goes to it.
+#[test]
+fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
+    let mut app = sample_app();
+    let at = |ts: u64, body| Event::new(ts, Source::Ebpf, body);
+    app.ingest(Message::Events(vec![
+        at(2_000_000_000, Body::unmap(0, u64::MAX)),
+        at(2_000_000_000, Body::Exec { name: "worker".into() }),
+        at(4_000_000_000, Body::Counters(Counters { rss: 4 << 20, threads: 1, ..Default::default() })),
+    ]));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.lines().next().is_some_and(|l| l.contains("⇒ worker")), "the header names the new program");
+    assert!(screen.contains('▼'), "the timeline marks the epoch");
+    // ' goes to marks and execs (in a session with a rewind buffer).
+    assert_eq!(app.timeline.next_mark(0), Some((2_000_000_000, "exec worker".to_string())));
+}
+
+/// A collector that failed is named in the header, by the layer it stopped, or
+/// by itself when it stopped none; the Events tab lists the failure with its
+/// message.
+#[test]
+fn a_failed_collector_is_named_in_the_header() {
+    use mlv_core::{Collector, Layer, Layers};
+    let mut app = sample_app();
+    let fault = |from: Collector, stops: Layers| {
+        let text = format!("panicked at crates/x.rs:1:1: MEMLIVE_PANIC={} asked it to fail", from.name());
+        Event::new(2_000_000_000, from.source(), Body::Fault { from, stops, text: text.into() })
+    };
+    app.ingest(Message::Events(vec![
+        fault(Collector::Pages, Layers::of(&[Layer::Pages])),
+        fault(Collector::Walker, Layers::NONE),
+    ]));
+    let screen = render(&mut app, 160, 30);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" FAILED pages (the page scanner) · the heap walker "), "{header}");
+    app.tab = Tab::Events;
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("the page scanner stopped: panicked at crates/x.rs:1:1: MEMLIVE_PANIC=pages"), "{screen}");
+}
+
+/// A layer that losses counted in different units degraded says what it
+/// lost in each, in the header, Help and Stats: records and blocks are not
+/// added up (a review found "heap: 10 lost").
+#[test]
+fn a_degraded_layer_says_what_it_lost_in_each_unit() {
+    use mlv_core::Loss;
+    let mut app = sample_app();
+    app.ingest(Message::Events(vec![
+        Event::new(2_000_000_000, Source::Agent, Body::Lost { loss: Loss::AgentRing, count: 7 }),
+        Event::new(2_000_000_000, Source::Ebpf, Body::Lost { loss: Loss::EbpfLive, count: 3 }),
+    ]));
+    let screen = render(&mut app, 200, 40);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" DEGRADED heap: 7 records and 3 blocks lost "), "{header}");
+    for tab in [Tab::Help, Tab::Stats] {
+        app.tab = tab;
+        let screen = render(&mut app, 200, 40);
+        assert!(screen.contains(", 7 records and 3 blocks lost"), "{screen}");
+    }
+}
+
+/// What a heap walk left out, which the model draws from the walk rather
+/// than from a warning that comes as an event, is logged as it comes, as
+/// the warnings are (`--log` missed it).
+#[test]
+fn what_a_heap_walk_left_out_is_logged_as_it_comes() {
+    let path = std::env::temp_dir().join(format!("memlive-tui-test-{}-walk.log", std::process::id()));
+    let log = mlv_tui::messages::MessageLog::new(std::fs::File::create(&path).unwrap(), || 0);
+    let mut app = sample_app().with_log(log);
+    let part = "arena at 0x7f0000000000: a thread held its lock at every try; not walked";
+    let walk = mlv_core::walk::HeapWalk { skipped: vec![part.into()], ..Default::default() };
+    app.ingest(Message::Events(vec![Event::new(5, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    let logged = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let line = format!("pid 4242 (demo): warning: the heap walker: the heap walk left out {part}");
+    assert!(logged.lines().any(|l| l.ends_with(&line)), "{logged}");
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+}
+
+/// Two warnings given at start are counted unread in the header ("⚠ 2"), and
+/// listed in Help's "This session", with the method of collection; opening Help
+/// reads them.
+#[test]
+fn warnings_given_at_start_are_listed_in_help() {
+    use mlv_core::Collector;
+    let mut app = sample_app();
+    let start = 1_000_000_000;
+    app.ingest(Message::Events(vec![
+        Event::new(start, Source::Launcher, Body::Collection { method: "agent (malloc) + polling /proc 10 Hz".into() }),
+        Event::warning(
+            start,
+            Collector::Setup,
+            "--alloc state needs eBPF (root); the agent reports every call instead",
+        ),
+        Event::warning(start, Collector::Setup, "the agent reports every call: --min-alloc applies to eBPF"),
+    ]));
+    assert_eq!(app.unread(), 2);
+    let screen = render(&mut app, 220, 40);
+    let header = screen.lines().nth(1).unwrap_or_default();
+    assert!(header.contains(" ⚠ 2 "), "{header}");
+    assert!(header.contains("events: agent (malloc) + polling /proc 10 Hz"), "{header}");
+    app.tab = Tab::Help;
+    let screen = render(&mut app, 220, 40);
+    assert!(screen.contains("This session"), "{screen}");
+    assert!(screen.contains("collection     agent (malloc) + polling /proc 10 Hz"), "{screen}");
+    assert!(screen.contains("setting up: --alloc state needs eBPF (root); the agent reports every call instead"));
+    assert!(screen.contains("setting up: the agent reports every call: --min-alloc applies to eBPF"), "{screen}");
+    assert_eq!(app.unread(), 0, "opening Help read them");
+    app.tab = Tab::Map;
+    let screen = render(&mut app, 220, 40);
+    assert!(!screen.lines().nth(1).unwrap_or_default().contains('⚠'));
+}
+
+/// A mapping a traced call made says which code made it, in the inspector, the
+/// Mappings tab and the Events tab, and the site mode colors it by that code.
+#[test]
+fn a_traced_mapping_says_who_made_it() {
+    let mut app = sample_app();
+    let perms = Perms::parse("rw-p").unwrap();
+    let region = Vma {
+        start: 0x7f00_2000_0000,
+        end: 0x7f00_2010_0000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    let traced = |body| Event { ts_ns: 5, tid: 4242, src: Source::Agent, body };
+    app.ingest(Message::Events(vec![
+        traced(Body::Stack { id: 2, frames: vec![0x5555_5555_6100, 0x5555_5555_6200] }),
+        traced(Body::StackNames { id: 2, names: vec!["map_tiles(int)".into(), "main".into()] }),
+        traced(Body::Map { vma: region, stack: 2 }),
+    ]));
+    app.jump_to(0x7f00_2000_0000);
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("made by mmap in map_tiles"), "the inspector names the code");
+    assert!(screen.contains("thread 4242 demo"), "and the thread");
+    app.tab = Tab::Mappings;
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("made by") && screen.contains("mmap map_tiles"), "a column in the Mappings tab");
+    let narrow = render(&mut app, 120, 40);
+    assert!(!narrow.contains("made by"), "only where the names keep their room");
+    app.tab = Tab::Events;
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("← map_tiles"), "the Events tab follows the change with its code");
+    app.tab = Tab::Map;
+    for _ in 0..20 {
+        if app.color_mode == mlv_tui::palette::ColorMode::Site {
+            break;
+        }
+        app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('c')));
+    }
+    assert_eq!(app.color_mode, mlv_tui::palette::ColorMode::Site, "c offers the site mode");
+    let screen = render(&mut app, 160, 40);
+    assert!(screen.contains("map_tiles"), "the site mode's legend lists the code that mapped memory");
+}
+
+fn mouse(
+    kind: ratatui::crossterm::event::MouseEventKind,
+    column: u16,
+    row: u16,
+) -> ratatui::crossterm::event::MouseEvent {
+    ratatui::crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+    }
+}
+
+/// The mouse on the map: a click puts the cursor on the cell drawn under the
+/// pointer, a drag selects from where it began, and the wheel zooms in at the
+/// cell under the pointer.
+#[test]
+fn the_mouse_moves_selects_and_zooms() {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = sample_app();
+    render(&mut app, 120, 30);
+    let h = app.grid_hits.clone().expect("the map says where it drew its cells");
+    // The third cell of the first row that shows memory.
+    let row = h.rows.iter().position(|r| r.is_some()).unwrap() as u16;
+    let (x, y) = (h.x + 2 * h.cell_w, h.y + row);
+    let addr = app.cell_at(x, y).unwrap();
+    assert_eq!(addr % app.grid.bytes_per_cell, 0, "a cell's start");
+    assert!(app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y)));
+    assert_eq!(app.grid.cursor, Some(addr));
+    let screen = render(&mut app, 120, 30);
+    let line: String = screen.lines().nth(y as usize).unwrap().chars().skip(x as usize).take(2).collect();
+    assert_eq!(line, "[]", "the cursor is drawn where the click was");
+    // Dragging two cells right selects the three.
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x + 2 * h.cell_w, y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x + 2 * h.cell_w, y));
+    let b = app.grid.bytes_per_cell;
+    assert_eq!(app.selected_range(), Some((addr, addr + 3 * b)));
+    // A click elsewhere ends the selection; the wheel zooms in there.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+    assert_eq!(app.selection, None);
+    assert!(app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y)));
+    assert!(app.grid.bytes_per_cell < b, "zoomed in");
+    assert_eq!(app.geometry().cell_base(app.grid.cursor.unwrap()), app.geometry().cell_base(addr));
+    // Outside the cells, nothing happens.
+    assert!(!app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)));
+}
+
+/// Pools the program names (include/memlive.h) have a color of their own
+/// in the site mode, and the legend names them; the block from malloc that
+/// holds them keeps its site where no pool block is.
+#[test]
+fn pools_get_a_color_of_their_own() {
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: true }),
+        agent(Body::Stack { id: 2, frames: vec![0x5555_5555_7000] }),
+        agent(Body::StackNames { id: 2, names: vec!["Frames::reserve".into()] }),
+        agent(Body::Alloc { addr: arena, size: 0x20000, stack: 2 }),
+        agent(Body::PoolAlloc { pool: "frames".into(), addr: arena, size: 0x3000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.color_mode = mlv_tui::palette::ColorMode::Site;
+    app.jump_to(arena);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("pool frames"), "the legend names the pool");
+    assert!(screen.contains("Frames::reserve"), "and the block that holds it, where no pool block is");
+}
+
+/// `u` draws the map at true scale: nothing folded, so the distance between two
+/// mappings on screen is their distance in memory; the overview then needs
+/// coarser cells.
+#[test]
+fn true_scale_draws_unmapped_memory_at_its_size() {
+    let mut app = sample_app();
+    let folded = render(&mut app, 120, 30);
+    assert!(folded.contains("┄ ") && folded.contains(" unmapped ┄"), "folded by default");
+    let coarse = app.grid.bytes_per_cell;
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('u')));
+    let unfolded = render(&mut app, 120, 30);
+    assert!(!unfolded.contains(" unmapped ┄"), "nothing folded");
+    assert!(unfolded.contains("true scale (u)"), "the map's title says so");
+    assert!(app.grid.bytes_per_cell > coarse, "the whole space on one screen needs coarser cells");
+    let layout = app.layout();
+    assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(mlv_core::layout::Line::Row { .. }))));
+}
+
+/// Text from the program reaches no cell with what a terminal would act on:
+/// escape sequences lose their control characters, which ratatui drops, and the
+/// bidirectional-text controls, which it keeps in the cell before them, are
+/// taken out; on every tab.
+#[test]
+fn text_from_the_program_cannot_drive_the_terminal() {
+    let hostile = "x\u{1b}]0;title\u{7}\u{202e}txt.exe\u{2066}\u{1b}]52;c;cHduZWQ=\u{7}\u{9b}2Jy";
+    let mut app = App::new(TargetSummary {
+        pid: 4242,
+        name: hostile.into(),
+        cmdline: format!("./{hostile} --level {hostile}"),
+        launched: true,
+        residency: "PAGEMAP_SCAN".into(),
+        events: "polling /proc 10 Hz".into(),
+        parent: None,
+        ..TargetSummary::default()
+    });
+    app.truecolor = true;
+    let path = format!("/tmp/{hostile}.so");
+    app.ingest(Message::Events(vec![
+        vma(0x5555_5555_4000, 0x5555_5555_6000, "r-xp", 11, Some(&path)),
+        vma(0x5555_5557_0000, 0x5555_5559_1000, "rw-p", 0, Some("[heap]")),
+        vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
+        Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: hostile.into() }),
+        Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }),
+        Event::new(2, Source::Agent, Body::Stack { id: 1, frames: vec![0x5555_5555_4100, 0x5555_5555_4200] }),
+        Event::new(2, Source::Agent, Body::StackNames { id: 1, names: vec![hostile.into(), hostile.into()] }),
+        Event::new(3, Source::Agent, Body::Alloc { addr: 0x5555_5557_0010, size: 64, stack: 1 }),
+        Event::new(4, Source::Agent, Body::Mark { label: hostile.into() }),
+        Event::new(4, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+    ]));
+    let mut shown = 0;
+    for tab in Tab::ALL {
+        app.tab = tab;
+        let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let acted_on: Vec<char> =
+            cells.iter().flat_map(|c| c.symbol().chars()).filter(|&c| mlv_core::text::is_unsafe(c)).collect();
+        assert!(acted_on.is_empty(), "{tab:?} drew {acted_on:?}");
+        let screen: String = cells.iter().map(|c| c.symbol()).collect();
+        shown += screen.matches("txt.exe").count();
+    }
+    assert!(shown > 0, "the text is shown, without what was taken out");
+}

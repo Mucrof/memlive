@@ -1,0 +1,28 @@
+[package]
+name = "mlv-trace"
+description = "eBPF tracing of system calls and threads for memlive (loader side)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlv-core.workspace = true
+# Calls made by a thread of a running program, for loading the agent into
+# it (src/agent.rs).
+mlv-proc.workspace = true
+mlv-ebpf-common = { path = "../mlv-ebpf-common", features = ["user"] }
+anyhow.workspace = true
+libc.workspace = true
+aya = "0.16"
+# xz: the symbol tables some distributions (Fedora, RHEL, openSUSE) keep
+# compressed in `.gnu_debugdata`; without it blazesym fails on their libraries.
+blazesym = { version = "0.2", features = ["xz"] }
+cpp_demangle = "0.5"
+# The call frame information of C++ libraries (see src/frameless.rs); both
+# are in the build already, through blazesym and aya.
+gimli = "0.34"
+object = { version = "0.40", default-features = false, features = ["elf", "read_core"] }
+rustc-demangle = "0.1"
+
+[dev-dependencies]
+mlv-proc.workspace = true

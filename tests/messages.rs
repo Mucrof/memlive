@@ -1,7 +1,7 @@
 //! Messages that stay: two warnings given at start, by setting up a launch with
 //! options the agent cannot honour, are printed by `record` as they come, and
 //! kept in the recording, whose replay lists them. Help's list and the report
-//! after exit are checked in mv-tui
+//! after exit are checked in mlv-tui
 //! (`warnings_given_at_start_are_listed_in_help`,
 //! `the_report_lists_every_message_and_loss`).
 #![cfg(feature = "collect")]
@@ -9,21 +9,21 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mv_core::ledger::{Loss, NoteKind};
-use mv_core::{Collector, Model};
+use mlv_core::ledger::{Loss, NoteKind};
+use mlv_core::{Collector, Model};
 
-const MVIEWER: &str = env!("CARGO_BIN_EXE_mviewer");
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 const STATE: &str = "--alloc state needs eBPF (root); the agent reports every call instead";
 const MIN_ALLOC: &str =
-    "the agent reports every call: --min-alloc applies to eBPF, and to what `mviewer record --level filtered` keeps";
+    "the agent reports every call: --min-alloc applies to eBPF, and to what `memlive record --level filtered` keeps";
 
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("mviewer-r92-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-r92-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
@@ -52,8 +52,8 @@ impl Drop for Dir {
 
 /// The model at the end of the recording at `path`.
 fn replayed(path: &Path) -> Model {
-    let reader = mv_format::Reader::open(path).expect("opening the recording");
-    let mut player = mv_format::Player::new(reader);
+    let reader = mlv_format::Reader::open(path).expect("opening the recording");
+    let mut player = mlv_format::Player::new(reader);
     player.seek_index(player.total_events()).expect("replaying to the end");
     player.model().clone()
 }
@@ -61,14 +61,14 @@ fn replayed(path: &Path) -> Model {
 #[test]
 fn two_warnings_given_at_start_are_printed_and_kept() {
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 || !mv_trace::agent::built_in() {
+    if unsafe { libc::geteuid() } == 0 || !mlv_trace::agent::built_in() {
         eprintln!("skipped: the warnings are those of the agent, which a launch without root uses");
         return;
     }
     let dir = Dir::new("record");
-    let path = dir.0.join("r.mvr");
+    let path = dir.0.join("r.mlvr");
     let log = dir.0.join("messages.log");
-    let out = Command::new(MVIEWER)
+    let out = Command::new(MEMLIVE)
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -140,14 +140,14 @@ int main(void) {
 #[test]
 fn losses_said_after_the_programs_end_are_printed_and_logged() {
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 || !mv_trace::agent::built_in() {
+    if unsafe { libc::geteuid() } == 0 || !mlv_trace::agent::built_in() {
         println!("skipped: the losses are those of the agent's rings, which a launch without root uses");
         return;
     }
     let dir = Dir::new("late");
     let Some(program) = dir.program("burst", BURST) else { return };
-    let (path, log) = (dir.0.join("r.mvr"), dir.0.join("messages.log"));
-    let out = Command::new(MVIEWER)
+    let (path, log) = (dir.0.join("r.mlvr"), dir.0.join("messages.log"));
+    let out = Command::new(MEMLIVE)
         .arg("record")
         .arg("-o")
         .arg(&path)
@@ -176,7 +176,7 @@ fn losses_said_after_the_programs_end_are_printed_and_logged() {
 /// before anything starts, rather than ignored.
 #[test]
 fn serve_refuses_a_log() {
-    let out = Command::new(MVIEWER)
+    let out = Command::new(MEMLIVE)
         .args(["serve", "--log", "/nonexistent/messages.log", "--", "true"])
         .stdin(Stdio::null())
         .output()
