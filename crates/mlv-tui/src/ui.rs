@@ -1981,7 +1981,10 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         let text = vec![
             Line::raw(""),
             Line::raw("  Allocations are not traced in this session."),
-            Line::styled("  Run memlive with sudo (eBPF uprobes on malloc and free); --alloc chooses how.", dim()),
+            Line::styled(
+                "  Start the program with `memlive run`, or attach as root; the Help tab says why not.",
+                dim(),
+            ),
         ];
         f.render_widget(Paragraph::new(text).block(table_block(" sites ".into())), area);
         return;
@@ -3014,7 +3017,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "one moment; pages not in RAM are not read. Up to 64 MiB in RAM. In a replay, or while paused, x"),
         key("", "then shows them. The recording then holds that memory as it was: passwords and keys too"),
         Line::raw(""),
-        section("Heap (allocations are traced with eBPF uprobes when running as root)"),
+        section("Heap (allocations are traced in a program memlive starts, or as root)"),
         key("{  }", "previous / next traced block"),
         key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack"),
         key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
@@ -3048,7 +3051,11 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM",
         ),
         key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
-        key("Sites tab: s, Enter", "sort by live bytes, blocks, allocations, growth; show a site on the map"),
+        key(
+            "Sites tab: s, Enter",
+            "sort by live bytes, blocks, allocations, temporary ones, growth, growth rate; show",
+        ),
+        key("", "a site on the map"),
         key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation, and trim:"),
         key("", "what malloc_trim(0) would give back of it at the latest heap walk (W)"),
@@ -3111,7 +3118,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "MEMLIVE_NO_MOUSE=1 the mouse stays the terminal's (in tmux, mouse events need `mouse on`)"),
         Line::raw(""),
         section("Everywhere"),
-        key("1-7, Tab, Shift+Tab", "switch tabs"),
+        key("1-8, Tab, Shift+Tab", "switch tabs"),
         key("space", "pause the display (data keeps being collected)"),
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),

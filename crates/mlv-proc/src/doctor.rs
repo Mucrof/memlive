@@ -113,8 +113,11 @@ pub fn run(pid: Option<u32>) -> Report {
             ),
             check(
                 "debuginfod",
-                if debuginfod.is_some() { Status::Yes } else { Status::No },
-                debuginfod.unwrap_or_else(|| "DEBUGINFOD_URLS unset (needed later to locate glibc internals)".into()),
+                Status::Info,
+                format!(
+                    "{} (not used by memlive yet)",
+                    debuginfod.unwrap_or_else(|| "DEBUGINFOD_URLS unset".into())
+                ),
             ),
         ],
     ));

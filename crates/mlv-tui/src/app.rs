@@ -3226,7 +3226,7 @@ impl App {
             return;
         }
         if self.view().heap().since_ns.is_none() {
-            self.set_status("diff compares heaps: it needs allocation tracing (sudo, --alloc events)");
+            self.set_status("diff compares heaps: it needs allocation tracing (`memlive run`, or root)");
             return;
         }
         let ts = self.playhead();
