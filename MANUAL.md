@@ -1,0 +1,661 @@
+# memlive manual
+
+The [README](README.md) gets you started. This manual covers everything
+else: every command, key and option, what each view shows and how it is
+collected, and what to do when something is missing.
+
+`memlive COMMAND --help` lists every option of a command with its default,
+and the Help tab (`?`) of a running session lists every key.
+
+- [Requirements in detail](#requirements-in-detail)
+- [Building and installing](#building-and-installing)
+- [Commands](#commands)
+- [The screen](#the-screen)
+- [Keys](#keys)
+- [What it shows](#what-it-shows)
+- [With or without root](#with-or-without-root)
+- [Recording, replay and export](#recording-replay-and-export)
+- [Options and environment](#options-and-environment)
+- [Annotating your program](#annotating-your-program)
+- [Troubleshooting](#troubleshooting)
+
+## Requirements in detail
+
+**Kernel and architecture.** Linux on x86-64 or arm64 (aarch64), with
+glibc. memlive counts memory in 4 KiB pages, so it does not watch programs
+on a kernel built with 16 or 64 KiB pages (it says so). Replaying works
+anywhere.
+
+**Reading a program's memory.** Heap walks, pointer scans and the hex view
+read the program's memory, which needs the kernel's permission to trace it.
+That permission is set by `kernel.yama.ptrace_scope`:
+
+| `ptrace_scope` | Who memlive may read without root |
+|---|---|
+| 0 | any process of yours |
+| 1 (Ubuntu's default) | programs memlive started |
+| 3 | no one, root included |
+
+In a container, root also needs `CAP_SYS_PTRACE`.
+
+**eBPF tracing as root.** It needs a memlive built with its eBPF programs,
+and a kernel whose lockdown, if it is on, does not block tracing. Tracing
+malloc when attaching also needs uprobes. memlive is tested on Linux 6.6,
+6.12 and 7.0.
+
+**Newer kernels do more.** Linux 6.7 and later scan which pages are in RAM
+faster, and 6.11 and later look up mappings faster. Access heat needs the
+kernel's idle page tracking. Write heat needs its soft-dirty bits, which
+arm64 kernels do not keep so far.
+
+**The allocator views** (heap walk, arenas, the Malloc tab) read glibc 2.30
+to 2.43. Mappings, pages and threads are watched in any program.
+
+**The terminal** needs 256 colors, and a font with braille and block
+characters. memlive uses 24-bit color where `COLORTERM` says the terminal
+has it.
+
+`memlive doctor` checks the kernel's side of all this. Under `sudo` it
+also tries to load the eBPF programs.
+
+**To build:**
+
+- Rust 1.98 or later, stable. aya, the library that loads the eBPF
+  programs, needs it.
+- A C compiler, gcc or clang. Rust links with it, and it builds the zstd
+  and xz libraries memlive includes. xz is linked from the system instead
+  where pkg-config finds it.
+- For the eBPF programs: a nightly toolchain with `rust-src`, and
+  `bpf-linker` ([crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md) says
+  how to install them). Without them the build warns, and memlive polls
+  `/proc` instead, as root too. `MEMLIVE_NO_EBPF=1` leaves them out on
+  purpose.
+- To build for ARM on an x86-64 machine: `gcc-aarch64-linux-gnu` and Rust's
+  `aarch64-unknown-linux-gnu` target (below).
+
+## Building and installing
+
+```
+cargo build --release
+sudo install -m 755 target/release/memlive /usr/local/bin/
+```
+
+The first command builds `target/release/memlive`, with the preload agent
+and, where their tools are installed, the eBPF programs. The binary carries
+both inside it, so you can copy it to another machine of the same
+architecture whose glibc is at least as recent as the build machine's.
+
+The second command matters because `sudo` usually replaces `PATH` with a
+fixed list of system directories (its `secure_path`). Without it,
+`sudo memlive` is not found; you can also run it by its path
+(`sudo ./target/release/memlive`).
+
+**For ARM.** On an ARM machine the same `cargo build` builds for it. From an
+x86-64 machine, install Debian's or Ubuntu's `gcc-aarch64-linux-gnu`, run
+`rustup target add aarch64-unknown-linux-gnu`, then:
+
+```
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+This builds `target/aarch64-unknown-linux-gnu/release/memlive`, with its
+agent and eBPF programs. Two things differ on ARM:
+
+- Write heat needs the kernel's soft-dirty bits, which arm64 kernels do not
+  keep so far, so `c` skips that mode there. `memlive doctor` says whether
+  a kernel keeps them.
+- Some ARM kernels use 16 or 64 KiB pages, on which memlive does not watch
+  programs.
+
+**A viewer only.**
+
+```
+cargo build --release --no-default-features
+```
+
+builds memlive without its collectors. It has only `view`, `replay` and
+`export`, for looking at a recording on another system, and it also
+compiles for macOS (checked by compiling, not by running it on a Mac). Its
+`g` finds addresses and mappings but not functions: memlive reads function
+names from the program's files, which exist only on the machine that traced
+it.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `attach [PID]` | Watch a running process. Without a PID, pick it from the list `top` shows. |
+| `top` | List your processes (every process as root) with their resident memory and its growth over the last ten seconds. `s` sorts by memory or by growth, `/` filters, Enter watches the selected one. |
+| `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `-o FILE` says where to write it. Quitting memlive ends the program. |
+| `record` | Record without the interface (see [Recording](#recording-replay-and-export)). |
+| `serve PID`, `serve -- CMD ARGS` | Collect for a viewer in another terminal (below). |
+| `view SOCKET` | Show what `serve` collects. |
+| `replay FILE...` | Replay recordings. |
+| `export FILE --format FORMAT` | Export a recording for other tools. |
+| `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
+
+### serve and view
+
+`serve` collects and `view` shows. Splitting memlive in two is useful in
+two cases:
+
+- **Collecting as root, viewing as yourself.** `sudo memlive serve PID`
+  collects as root, and `memlive view SOCKET`, run as you in another
+  terminal, shows it with your terminal, environment and files.
+- **Interactive programs.** `memlive serve -- CMD ARGS`, without sudo,
+  starts a program that keeps this terminal, such as a shell or Python's
+  prompt. It starts once the first viewer connects, and `memlive view`
+  watches it from another terminal.
+
+`serve` prints the `memlive view` command to run. Its socket is
+`memlive-PID.sock` in your runtime directory (`/run/user/UID`), else in the
+temporary directory, or where `--socket PATH` says.
+
+- Up to eight viewers can connect, one after the other or at once. A viewer
+  that connects later starts from the program's current state.
+- `serve` ends with its last viewer, and ends a program it started.
+  `--stay` keeps it collecting for a viewer to come back; Ctrl-C then ends
+  it.
+- With `-f`, the viewers follow the program's children through `serve`.
+- `memlive view --record FILE` records what a viewer shows.
+
+## The screen
+
+From top to bottom:
+
+- **The header.** The process and how memlive watches it (`run`,
+  `attach`, or `child of` its parent's pid). Where the view stands in time:
+  LIVE; PAUSED, or PAST and how far behind live; REPLAY. The size of a cell.
+  Then the process's resident memory (RSS) with its anonymous, file and
+  shared parts, its peak, swap and virtual size, its numbers of mappings and
+  threads, the color mode, how memlive collects, and what tracing costs the
+  program per call.
+- **The tabs**, `1` to `8`: the map; Mappings; Sites, the code that
+  allocates; Threads; Events, the log of changes; Stats, per arena; Malloc,
+  glibc's own records; and Help.
+- **The map.** Each row starts with its address, and each cell's address is
+  that address plus its column times the size of a cell. Long unmapped
+  stretches fold into one `┄` line that says how large they are.
+- **The inspector**, beside the map, describes the cell under the cursor:
+  its mapping and file, its pages in RAM, its RSS and PSS, and its heap
+  blocks with the call stacks that allocated them. Under it, the legend
+  explains every color on screen.
+- **The timeline**: resident memory, live heap and events per second over
+  the session, with the marks.
+- **A line with the main keys** of the tab shown.
+
+The Help tab (`?`) starts with this session: how memlive collects, what it
+lost, and its messages, warnings included. Then it explains every color and
+key.
+
+## Keys
+
+### Moving and zooming
+
+| Key | |
+|---|---|
+| `h` `j` `k` `l`, arrows | move the cursor a cell or a row; with Shift, or `H` `J` `K` `L`, eight |
+| PgUp, PgDn, Home, End | a page, the first row, the last row |
+| `+` or Enter, `-` | zoom in four times around the cursor, zoom out |
+| Backspace | back to the previous zoom |
+| `0`, `Z` | fit the whole address space, or the mapping under the cursor |
+| `=` | set the size of a cell: a power of two from 4K to 64G |
+| `[` `]` | previous, next mapping |
+| `g` | go to a hex address, a mapping by its name, or a function or variable of the program (`n` `N` go through several matches) |
+
+### What the map shows
+
+| Key | |
+|---|---|
+| `c` | the color mode: kind, permissions, object, page state, recent writes, recent accesses, sharing, site, thread, arena, block age, block size |
+| `o` | shades: a cell is darker the less of it is in RAM |
+| `f` | bars: as high as the share of the cell that is mapped (in heaps, held by live blocks) |
+| `b` | contours between mappings |
+| `F` | flashes: cells changed in the last second, and ghosts of freed memory |
+| `D` | dense: half blocks, four times as many cells, color only |
+| `u` | true scale: unmapped memory drawn at its size instead of folded |
+| `C` | Hilbert layout: 8×8 tiles that keep nearby addresses together |
+| `M` | a minimap of the whole address space |
+| `d` | take a baseline, then color what grew (green) or shrank (orange) since; `d` again ends it |
+
+### The heap and memory contents
+
+| Key | |
+|---|---|
+| `i` `I` | next, previous block of the cursor's cell, with its call stack in the inspector |
+| `{` `}` | previous, next traced block |
+| `v` | select a range (an array, a run of blocks): the inspector totals it, `Z` fits it, `B` and `p` work on it; `v` or Esc ends it |
+| `s` | solo: only the site under the cursor (or the thread, when coloring by thread) |
+| `/`, `n` `N` | find blocks by size (`1K-4K`, `>1M`, `<64`), thread (`tid N`), or site, pool or mapping name; next, previous |
+| `W` | walk the heap, stopping the program's threads for a second at most |
+| `A` | walk the whole heap, however long the program then stands still |
+| `B` | biography: every recorded event that changed the cursor's cell, or the selection |
+| `p` | who points here: pointers into the block, in memory and in registers |
+| `R` | leak scan: live blocks that no pointer reaches (conservative) |
+| `E` | the latest wrong free, with the call stacks of the frees |
+| `x` | hex view of the memory at the cursor |
+| `X` | keep memory contents in the recording, at a new mark |
+
+### Time
+
+| Key | |
+|---|---|
+| space | pause, play |
+| `,` `.` | one event back, forward |
+| `<` `>` | one second back, forward |
+| `(` `)` | halve, double the playback speed |
+| `^` `$` | the start of the recording; the end, back to live |
+| `m` `'` | set a mark; jump to the next one (yours, the program's, or an exec) |
+| `w` | watch the cursor's cell: playback stops when it changes |
+| `T` | while paused, hold the timeline still too |
+| `t` | the timeline full screen: `h` `l` move its cursor, `+` `-` `0` zoom, `'` `"` go to the marks, Enter shows that moment, `a` scales the curves, `t` or Esc closes |
+
+Pausing freezes only what is shown: collection goes on, the timeline keeps
+growing to the present, and the header says how far behind live the view
+is.
+
+### The hex view (`x`)
+
+| Key | |
+|---|---|
+| `h` `j` `k` `l`, arrows | move by an 8-byte word, a line |
+| `f` or Enter | follow the pointer under the cursor; Backspace comes back |
+| `g` | go to an address, a function or a variable |
+| `X` | keep the lines on screen in the recording, at a new mark |
+| `x` or Esc | close |
+
+### Tabs, and everywhere
+
+| Key | |
+|---|---|
+| `1` to `8`, Tab, Shift+Tab | switch tabs (`8` is Help, as is `?`) |
+| `s` (Mappings) | sort by address, size, RSS or swap; Enter shows the mapping on the map |
+| `s` (Sites) | sort by live bytes, live blocks, allocations, temporary allocations, growth since the baseline, or growth rate (the sites that only grow first); Enter shows the site on the map, `l` `h` open and close its call paths |
+| `f` (Events) | filter by kind, thread, address range or the cursor's cell; Esc clears it |
+| `P` | the next process, with `-f` |
+| Esc | cancel a prompt, clear the message |
+| `q`, Ctrl+C | quit (a program memlive started ends too) |
+
+### The mouse
+
+A click moves the cursor, a drag selects, and the wheel zooms the map and
+scrolls lists. `MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal. In
+tmux, mouse events reach memlive only with `set -g mouse on`.
+
+## What it shows
+
+### Mappings
+
+Every mapping of the address space. Each unmapped gap, however large, folds
+into one line (`u` draws gaps at their size). Color says what the memory is:
+code, heap, stack, file, shared or anonymous. Other color modes (`c`) show
+permissions, objects, page states, recent writes, recent accesses,
+copy-on-write sharing, and, for the heap, the allocation site, thread,
+arena, block age or block size.
+
+When memlive traces the address space (a program it started, or anything
+as root), each change (mmap, munmap, mprotect, mremap, madvise, brk) comes
+with the call stack of the code that made it. The inspector says who made a
+mapping, and the site color mode colors mapped memory by that code too.
+
+### Pages
+
+- **Residency.** How much of each cell is in RAM, shown as darker shades of
+  the same color (`o`).
+- **Fill.** How much of the cell is mapped or, in heaps, held by live
+  blocks, shown as bar height (`f`).
+- **Write heat** (recent writes) comes from the soft-dirty bits, the
+  kernel's marks of written pages. While that mode is on screen live,
+  memlive clears them every second, so the program takes a page fault the
+  first time it writes each page in a second. On the C++ test program this
+  costs about 1% of a core.
+- **Access heat** (recent accesses) uses the kernel's idle page tracking,
+  and needs root.
+- **The minimap** (`M`) of the whole address space is drawn as an image
+  where the terminal can show one (kitty's protocol or sixel, tmux's sixel
+  included; memlive asks the terminal when it starts), and in braille
+  everywhere else. `MEMLIVE_GRAPHICS=off` keeps braille.
+
+### Allocations
+
+Every malloc, free and realloc, with its call stack and thread.
+
+- **Blocks from before tracing started** are found by walking glibc's heap
+  (glibc 2.30 to 2.43, linked dynamically or statically, a program in a
+  container included). When attaching, the walk stops the program for
+  100 ms at most. A heap too large to walk in that time is left out, and the
+  status says which; `A` then walks the whole heap, stopping the program
+  for as long as that takes.
+- **Sites.** A block's site is the code that allocated it: the first call
+  on its stack outside the allocator. Sites and threads have their own
+  tabs, which show their growth since a baseline (`d`). For each site: how
+  long its blocks live, how many are temporary, its live bytes over time,
+  and what it leaked by the latest leak scan. One sort order (`s`) puts
+  first the sites that only grow, the usual sign of a leak.
+- **Arenas**, glibc's separate heaps, get statistics in the Stats tab:
+  bloat (free memory still in RAM), fragmentation, and how much of the
+  bloat `malloc_trim(0)` would give back.
+- **The Malloc tab** shows what glibc's own records said at the latest
+  walk (`W`): its thresholds, each arena's memory and free lists (bins),
+  and each thread's cache.
+
+### Wrong frees
+
+In a program memlive started, traced from its first instruction with
+nothing lost, every free is checked. A double free, or a free of the inside
+of a block or of no block at all, is reported even when glibc then ends the
+program. `E` shows the latest one with the call stacks of the frees.
+
+### Contents
+
+A hex view (`x`) with pointer following, who points at a block (`p`), and a
+conservative leak scan (`R`).
+
+Contents are never recorded unless you ask. `X` keeps those of a range, up
+to 64 MiB, in the recording at a new mark, copied while the program's
+threads stand still. The hex view shows them when the session is paused or
+replayed. A recording that holds contents holds whatever that memory held,
+passwords and keys included: think twice before sharing it.
+
+### Child processes (`-f`)
+
+Each child the program forks or spawns gets a session of its own, and `P`
+switches between them.
+
+- A child of a program started with `memlive run`, or of one attached as
+  root, is traced from its fork, and starts with its parent's memory and
+  heap blocks. Other children are followed from when they are first seen.
+- At most 16 processes are shown. The oldest that have ended make room for
+  new ones.
+- All processes share one clock: pausing, moving in time or playing moves
+  every one of them, and `P` shows the next at the same moment.
+
+### Exec
+
+When the program executes another program, the timeline gets a mark with
+the new program's name, and memlive goes on watching it.
+
+## With or without root
+
+| | Without root | As root (sudo) |
+|---|---|---|
+| Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from `/proc`, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
+| Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each page frame |
+| Allocations | `run`: the preload agent (about 0.2 µs a call, with its call stack) | `attach`: eBPF uprobes (about 6 µs a call), or the preload agent with `--alloc-via agent` (below) |
+| Heap walk, pointer scans | programs memlive started (any of yours where `ptrace_scope` is 0) | any process |
+| Write heat / access heat | yes / no | yes / yes |
+
+The words in this table:
+
+- **eBPF programs** are small programs memlive loads into the kernel. They
+  see every system call that changes the address space as it happens.
+- **uprobes** are breakpoints the kernel places on malloc and free in the
+  program. Each one costs a trap.
+- **The preload agent** is a library memlive puts into a program it starts
+  (through `LD_PRELOAD`). It records each allocation from inside the
+  program.
+- **pagemap** is the kernel's file that says which pages are in RAM.
+
+**`--alloc-via agent` when attaching as root** loads the preload agent into
+the running program instead of using uprobes: about 0.21 µs a call on the
+busy C++ test program, and a program it executes then starts with the agent.
+It cannot load into static programs, or programs with a malloc linked into
+their executable. It is not the default for now, because in rare cases
+loading it can still disturb the program: one stopped with SIGSTOP is set
+running, and a thread that cannot be stopped within two seconds stays traced
+until memlive ends. The cost per call is shown live in the header.
+
+### Call stacks and other allocators
+
+**In a program memlive starts**, or attaches to through the agent, call
+stacks are walked with the call frame information compilers emit for every
+function. Stacks are therefore whole whether or not the program keeps frame
+pointers (plain `gcc -O2` and Rust's release builds do not). This costs
+about 0.1 to 0.25 µs a call once the rules for each return address are
+found, which takes microseconds the first time. `--unwind fp` (`run`,
+`record`, `serve`) walks frame pointers alone: a little cheaper, and exact
+only where every function on the stack keeps one.
+
+**Attached as root through uprobes**, stacks follow frame pointers. For
+code without them, memlive unwinds from a copy of the stack above each
+call, as far as that copy reaches.
+
+**Other allocators.** Programs on a malloc library such as jemalloc or
+mimalloc are traced too, their C++ operators new and delete included:
+without root, the preload agent calls their allocator after recording each
+call. As root, uprobes also follow an allocator linked into the program
+(tcmalloc built in, or the C functions Rust's allocator crates call) and
+static programs, which the agent cannot be loaded before. Without root,
+memlive says that their allocations are not traced. A program stripped of
+its symbol table hides the functions of Rust's allocator crates from both
+methods; memlive then says their allocations are not traced, as root too.
+
+## Recording, replay and export
+
+### The rewind buffer
+
+Every live session keeps a rewind buffer, so you can pause and go back in
+time with the [time keys](#time); `$` returns to the present, and recording
+goes on meanwhile.
+
+- The buffer is a temporary file in your runtime directory (`/run/user/UID`,
+  in RAM on most systems), else in the temporary directory. It is removed
+  when memlive ends.
+- It takes at most half the free space there, and at most 1 GiB
+  (`--rewind-limit`). Once full, it keeps the latest part of the session.
+- `--no-dvr` keeps no buffer.
+
+### Recording
+
+To keep a session, add `--record FILE` to `attach`, `top`, `run` or `view`,
+or record without the interface:
+
+```
+memlive record -o out.mlvr --duration 10m -- cmd args
+memlive record -p PID -o out.mlvr --level snapshots --every 30s
+memlive record -p PID -o out.mlvr --level filtered --site make_buffer --thread TID --min-alloc 4K
+memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
+memlive replay out.mlvr [child.mlvr ...]
+memlive export out.mlvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
+```
+
+`memlive record` records until the process ends, for `--duration`, or
+until Ctrl-C. A program it started after `--` ends when recording stops. It
+prints what it records, then its progress every ten seconds, and fails with
+an exit status that says so when the recording could not be finished.
+
+Durations are a number of seconds, or a number with `ms`, `s`, `m` or `h`
+(`500ms`, `90s`, `10m`). Sizes are a number of bytes, or a number with `K`,
+`M`, `G` or `T` (powers of 1024).
+
+**Levels.**
+
+- **Full** (the default) keeps every event.
+- **Snapshots** (`--level snapshots`) keeps a model of the program every
+  `--every` (10 seconds by default) instead of every event, for programs
+  watched for hours. A replay then steps from one snapshot to the next.
+- **Filtered** (`--level filtered`) keeps only the heap blocks allocated
+  through a function (`--site`, its name as `g` takes one), by a thread
+  (`--thread`), or of a minimum size (`--min-alloc`), with their frees and
+  everything else the program did.
+
+**The flight recorder** (`--keep-last`) keeps only the latest minutes, and
+writes a recording only when something worth keeping happens. `--save-on`
+says what, and can be repeated:
+
+| `--save-on` | Saves when |
+|---|---|
+| `rss>2G`, `heap>1G`, `site:NAME>100M` | resident memory, the heap, or one site goes above a limit |
+| `mark`, `mark:LABEL` | the program sets a mark (see [Annotating your program](#annotating-your-program)) |
+| `signal` | memlive receives `kill -USR1` |
+| `crash`, `exit` | the program crashes, or ends |
+
+Without `--save-on`, it saves on a crash or the signal. It saves the
+minutes before and a few seconds after (`--after`, 5 seconds by default),
+to the file of `-o`, then to `leak-2.mlvr` and so on for `-o leak.mlvr`, and
+then keeps watching for the next time. Meanwhile it keeps the latest
+minutes in a hidden file next to the output (`.leak.mlvr.rolling-PID` for
+`-o leak.mlvr`, with memlive's pid), removed at the end.
+
+### Replay
+
+With `-f`, each child's recording is named after the program's, with the
+child's pid (`out-1234.mlvr`). `memlive replay` shows the recordings of a
+program and its children together, on one clock, as they ran; `P` switches
+between them.
+
+- A recording ends with a summary of its timeline and of what each part
+  touched, so that a replay opens at once and an address's history (`B`)
+  reads only the parts that hold it.
+- Recordings survive a crash up to their last complete chunk.
+- A recording opens only in a memlive that reads its format version, which
+  changes when the format does. Another version refuses it, and names the
+  version and commit of memlive that wrote it.
+
+### What a recording holds
+
+What memlive saw:
+
+- when and where it was made: the kernel, the architecture and page size,
+  and the memlive that recorded it;
+- the program's pid, name and full command line;
+- the paths of its mappings, which can name your home directory;
+- the names of its threads, of its children and of the programs it
+  executes;
+- its marks' labels and its pools' names;
+- the names of the functions in its call stacks;
+- the text of memlive's warnings.
+
+It holds memory contents only where `X` kept them, and never the program's
+environment. A command line can carry a password or a token: look before
+you share a recording.
+
+### Export
+
+`memlive export` writes for other tools:
+
+| Format | What it writes |
+|---|---|
+| `pprof` | the live heap per call stack; with `--range`, what was allocated in the window and how much of it is still live at its end |
+| `chrome` | counters, threads and marks over time, as JSON for Perfetto or `chrome://tracing` |
+| `csv` | the mappings and the live blocks |
+| `jsonl` | the events, one JSON object per line, for scripts |
+
+`--at` gives the moment for `pprof` and `csv` (the end by default), and
+`--range` the window for `pprof` and `jsonl`, in seconds from the start
+(`T1..T2`, `..T2` or `T1..`). An export is written next to the recording,
+under its name with the format's extension (`.pb.gz`, `.json`, `.csv`,
+`.jsonl`), unless `-o` names a file.
+
+### Ending
+
+Stopped by SIGTERM or by its terminal closing, memlive ends as when you
+quit: recordings are finished, and a program it started is ended. Under
+`nohup`, `memlive record` goes on when its terminal closes.
+
+## Options and environment
+
+### What is collected, and what it costs
+
+These apply to `attach`, `top`, `run`, `record` and `serve`:
+
+| Option | Effect |
+|---|---|
+| `--via auto\|ebpf\|poll` | how changes to the address space are followed |
+| `--alloc-via auto\|agent\|uprobes` | how allocations are traced |
+| `--alloc state` | keep only the set of live blocks, read once a second, with no history in between: for programs that allocate millions of times a second (eBPF only). `--alloc off` traces no allocations. |
+| `--min-alloc 4K` | leave out smaller allocations (with eBPF, and from the agent under `record --level filtered`) |
+| `--hz N` | how many times a second the mapping list is read (10; 1 to 100) |
+| `--smaps-every N` | every how many seconds each mapping's RSS, PSS and swap are read (2) |
+| `--no-smaps`, `--no-pages` | leave out those figures, and the page scans |
+| `--no-heap-walk` | skip the heap walk when attaching |
+| `-f` | follow child processes |
+| `--record FILE`, `--no-dvr`, `--rewind-limit SIZE` | see [Recording](#recording-replay-and-export) |
+| `--log FILE` | append every message of the session to a file, with its time and process (not for `serve`, whose viewers show its messages) |
+
+### For a program memlive starts with the agent
+
+These apply to `run`, `record` and `serve`:
+
+| Option | Effect |
+|---|---|
+| `--on-full drop` | when a thread's ring to memlive is full, drop and count its calls; the heap view may then be wrong. By default the program waits until memlive has read them, which loses nothing. |
+| `--unwind fp` | walk call stacks by frame pointers alone (see [Call stacks](#call-stacks-and-other-allocators)) |
+| `--no-free-stacks` | leave out the call stack of each free. It saves about a tenth of what the agent costs, but a double free then has only one stack. |
+| `run -o FILE`, `record --program-output FILE` | send the program's output to a file, which is appended to, or to a terminal, `/dev/null` or a named pipe |
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `MEMLIVE_GRAPHICS=off` | draw the minimap in braille, never as an image |
+| `MEMLIVE_NO_MOUSE=1` | leave the mouse to the terminal (any value does) |
+| `MEMLIVE_REORDER_MS` | how long events are held to put the threads' events in order (60 ms). A machine that stalls threads for longer, an emulated one for example, delivers some late, and the model then counts frees of blocks it never saw allocated. `MEMLIVE_REORDER_MS=200` holds them longer, at the cost of showing them later. |
+| `COLORTERM=truecolor` (or `24bit`) | 24-bit color; otherwise the nearest of 256 colors |
+| `MEMLIVE_NO_EBPF=1` | when building: leave the eBPF programs out |
+
+## Annotating your program
+
+`include/memlive.h` lets a C or C++ program name its own pools and mark
+moments:
+
+```c
+#include "memlive.h"
+
+void *p = my_pool_get(pool, n);
+MLV_ALLOC("particles", p, n);
+/* ... */
+MLV_FREE("particles", p);
+MLV_MARK("level loaded");
+```
+
+Each pool is then listed in the Sites tab, with a color of its own in the
+site mode, and its blocks appear in the inspector and in biographies. Each
+mark goes on the timeline, and can trigger a flight recording
+(`--save-on mark:LABEL`). Names and labels are copied up to 64 bytes.
+
+Nothing needs to be linked:
+
+- In a program memlive starts, the preload agent provides the functions
+  the macros call.
+- Otherwise those functions are null, and each macro costs a test of a null
+  pointer.
+- When attaching as root, memlive places probes on the macros (USDT
+  probes, a `nop` each). Defining `MEMLIVE_NO_USDT` leaves the probes out.
+
+## Troubleshooting
+
+`memlive doctor PID` says what memlive can see of a process, and the Help
+tab (`?`) of a session lists what it lost and why. Common cases:
+
+- **`sudo: memlive: command not found`.** Install it in a directory of
+  sudo's `PATH` (see [Building and installing](#building-and-installing)),
+  or run it by its path.
+- **No allocations without root.** `attach` traces allocations only as
+  root; start the program with `memlive run` instead. Under `run`,
+  memlive says why when it cannot trace them:
+  - a statically linked program has no dynamic loader to load the agent;
+  - a setuid or setgid program's loader ignores `LD_PRELOAD`;
+  - a malloc linked into the program's executable bypasses the agent.
+
+  As root, uprobes trace static programs and a malloc linked in.
+- **No eBPF as root.** `sudo memlive doctor` says whether this memlive was
+  built with its eBPF programs, whether kernel lockdown blocks them, and
+  whether the kernel accepts them.
+- **The hex view, a heap walk or a pointer scan is refused.** Reading a
+  program's memory needs the kernel's permission to trace it (see
+  `ptrace_scope` under [Requirements](#requirements-in-detail)). A heap
+  walk, a pointer scan or a copy with `X` also stops the program's threads.
+  A debugger or strace already tracing them prevents that, since a thread
+  can have only one tracer.
+- **Part of the heap is not walked.** The walk when attaching has 100 ms;
+  `A` walks the whole heap.
+- **Losses, or frees of unknown blocks, on a slow machine.** See
+  `MEMLIVE_REORDER_MS` under [Environment
+  variables](#environment-variables). By default the program waits rather
+  than lose calls (`--on-full`).
+- **A recording is refused.** It was written by a memlive of another
+  format version, which the message names (version and commit). Replay it
+  with that version.
+- **The mouse does nothing in tmux.** Add `set -g mouse on` to your tmux
+  configuration.
