@@ -1,84 +1,105 @@
 //! Calls made by a thread of a running program, for loading the preload
 //! agent into it, on x86-64 and aarch64.
 //!
-//! One thread is stopped with ptrace (`PTRACE_SEIZE`, then
-//! `PTRACE_INTERRUPT`); the others go on, so that locks they hold are
-//! released as they run. Its registers are saved, then set for a call of a
-//! function whose return address is a parking stub (pushed on x86-64, in
-//! the link register x30 on aarch64): a page memlive has the program map
-//! and writes a small stub into, which saves the call's result and then
-//! blocks the thread in a `ppoll` (no processor spent) on the read end of a
-//! pipe whose only write end memlive holds. When the function returns, the
-//! thread runs into the stub; memlive sees it there and reads the result
-//! from the stub's slot. A thread stopped inside a system call has, on
-//! x86-64, `orig_rax` set to -1 for the call, so that the kernel restarts
-//! nothing in it; on aarch64 the kernel has already rewound it to the
-//! system call's instruction, with its first argument back in x0, before
-//! the stop.
+//! # How a call is made
 //!
-//! The thread gets its own state back from the stub itself. Past its wait,
-//! the stub closes its end of the pipe and unmaps its page with libc's
-//! `munmap`, which returns into the
-//! code of `rt_sigreturn` (the C library's on x86-64, the vDSO's on
-//! aarch64) with the stack pointer at a signal frame that memlive wrote
-//! below the thread's stack pointer when it stopped: the frame a signal
-//! handler returns through, holding the thread's registers, its
-//! floating-point and vector registers and its signal mask, which
-//! `rt_sigreturn` puts back together. The system call it was stopped in is
+//! One thread is stopped with ptrace (`PTRACE_SEIZE`, then
+//! `PTRACE_INTERRUPT`). The others go on, so that locks they hold are
+//! released as they run. memlive then:
+//!
+//! 1. saves the thread's registers;
+//! 2. sets them for a call of a function whose return address is a parking
+//!    stub (pushed on x86-64, in the link register x30 on aarch64);
+//! 3. lets the thread run.
+//!
+//! The stub lives in a page memlive has the program map. It saves the
+//! call's result in a slot, then blocks the thread in a `ppoll` (no
+//! processor spent) on the read end of a pipe whose only write end memlive
+//! holds. memlive sees the thread there and reads the result from the slot.
+//!
+//! A thread stopped inside a system call must not have that call restarted
+//! by the kernel on the way into the function. On x86-64 memlive sets
+//! `orig_rax` to -1; on aarch64 the kernel has already rewound the thread to
+//! the system call's instruction, with its first argument back in x0,
+//! before the stop.
+//!
+//! # How the thread gets its state back
+//!
+//! The thread restores itself, from the stub. When it stops waiting, the
+//! stub closes its end of the pipe and unmaps its page with libc's
+//! `munmap`, which returns into `rt_sigreturn` (the C library's on x86-64,
+//! the vDSO's on aarch64). The stack pointer is then at a signal frame that
+//! memlive wrote below the thread's stack pointer when it stopped it: the
+//! frame a signal handler returns through, holding the thread's general,
+//! floating-point and vector registers and its signal mask. `rt_sigreturn`
+//! puts all of it back, and the system call the thread was stopped in is
 //! made again (on x86-64 the frame holds it rewound to the system call's
-//! instruction, as the kernel rewinds a call it restarts). memlive sends
-//! the thread that way when it is done, and then lets it go with its exact
-//! state; the stub takes it by itself when the pipe hangs up, which is
-//! when memlive's end is closed: by memlive, after a call that did not
-//! return in time, or by the kernel, when memlive dies.
+//! instruction, as the kernel rewinds a call it restarts).
+//!
+//! The stub takes that path when its pipe hangs up, which happens when
+//! memlive's end is closed:
+//!
+//! - by memlive, when it is done with the thread (it then lets the thread
+//!   go with its exact state), or after a call that did not return in time;
+//! - by the kernel, when memlive dies.
 //!
 //! So an injection leaves the program as it was even if memlive dies while
-//! a thread's registers are hijacked: the thread, resumed by the kernel when
-//! its tracer is gone, runs into the stub (or stays in it), finds the pipe hung
-//! up and puts its own state back, rather than fault at address 0 and take the
-//! SIGSEGV's default action, death, or stay parked for ever, its signals
-//! blocked (as it did until a review found it). Signals are blocked on the
-//! thread while its registers are hijacked, every catchable one but those a
-//! fault raises (which the kernel would unblock itself, resetting the program's
-//! handler) and, once the pipe is in place, the C library's SIGSETXID, with
-//! which `setuid` has every thread change its credentials and waits for each
-//! (its handler only makes that system call), so no other handler of the
-//! program's runs on borrowed registers. The bootstrap `mmap` of the page
-//! returns to libc's `pause` (the one call whose result is read from the maps,
-//! not a register), and the pipe is made by the next two calls: memlive dying
-//! within that millisecond leaves the thread parked for ever, its signals
+//! a thread's registers are hijacked. The thread, resumed by the kernel once
+//! its tracer is gone, runs into the stub (or is already in it), finds the
+//! pipe hung up and puts its own state back. It neither faults at address 0
+//! and dies of SIGSEGV, nor stays parked for ever with its signals blocked.
+//!
+//! One gap remains. The bootstrap `mmap` of the page returns to libc's
+//! `pause` (the one call whose result is read from the maps, not a
+//! register), and the pipe is made by the next two calls. If memlive dies
+//! within that millisecond, the thread stays parked for ever, its signals
 //! blocked.
 //!
-//! The thread must be at a safe point. `dlopen` allocates and takes the
-//! dynamic loader's lock: a thread stopped inside malloc, or holding that
-//! lock, would wait for itself for ever. [`Thread::at_safe_point`] takes
-//! only a thread blocked in a system call that waits ([`WAITS`]: reads,
-//! polls, sleeps, lock waits), which malloc's internal functions make only
-//! to wait for an arena's lock, in a function given to avoid; and it walks
-//! the thread's stack frame by frame, as the call frame information of the
-//! code says ([`FrameRule`], which the caller reads from the program's
-//! files), up to the outermost frame, refusing a thread with a return
-//! address into code it is given to avoid, or into a signal handler's
-//! return (past which the code the handler interrupted lies), or whose
-//! stack it cannot walk to its end. Its stack must also have
-//! [`STACK_ROOM`] free below the stack pointer, for the loader's own
-//! frames.
+//! # Signals
+//!
+//! While its registers are hijacked, the thread has every catchable signal
+//! blocked, so no handler of the program's runs on borrowed registers. Two
+//! kinds are left open:
+//!
+//! - signals a fault raises: blocked, the kernel would unblock them itself
+//!   and reset the program's handler on the way;
+//! - once the pipe is in place, the C library's SIGSETXID. `setuid` has
+//!   every thread take it to change its credentials, and waits for each;
+//!   its handler only makes that system call.
+//!
+//! # Safe points
+//!
+//! `dlopen` allocates and takes the dynamic loader's lock, so a thread
+//! stopped inside malloc, or holding that lock, would wait for itself for
+//! ever. [`Thread::at_safe_point`] accepts a thread only if:
+//!
+//! - it is blocked in a system call that waits ([`WAITS`]: reads, polls,
+//!   sleeps, lock waits). malloc's internal functions make such a call only
+//!   to wait for an arena's lock, in a function the caller lists to avoid;
+//! - its stack can be walked frame by frame to the outermost frame, as the
+//!   code's call frame information says ([`FrameRule`], which the caller
+//!   reads from the program's files), with no return address into code it
+//!   must avoid, nor into a signal handler's return (past which lies the
+//!   code the handler interrupted);
+//! - it has [`STACK_ROOM`] free below its stack pointer, for the loader's
+//!   own frames.
+//!
+//! # Calls that do not return
 //!
 //! A call that does not return within ten seconds is not given up: its
 //! frames may hold a lock (the loader's, an arena's) that every other
 //! thread would then wait for, for ever. The thread is let go inside the
 //! call, its signals still blocked, and parks in the stub when the call
 //! returns; memlive says the program may be wedged. No other call is made
-//! through it, which would take it out of the call (the agent's load,
-//! closing its files after its `dlopen` had not returned in time, did so
-//! until a review found it). A call that faults cannot go on: the thread
-//! gets its own registers back, and memlive says the same.
+//! through that thread, since one would take it out of the call.
 //!
-//! A thread that dies under the trace (the program killed during the
-//! calls, say) cannot be detached, and is collected instead: the kernel
-//! keeps a traced thread that ends a zombie for its tracer, and until a
-//! review found it, the program's parent could not reap the program
-//! before memlive ended.
+//! A call that faults cannot go on: the thread gets its own registers back,
+//! and memlive says the same.
+//!
+//! A thread that dies under the trace (the program killed during the calls,
+//! say) cannot be detached, and is collected instead. The kernel keeps a
+//! traced thread that ends as a zombie for its tracer, and until it is
+//! collected the program's parent cannot reap the program.
 
 use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

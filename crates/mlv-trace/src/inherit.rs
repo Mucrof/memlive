@@ -1,34 +1,44 @@
 //! Allocation probes that the target's child processes inherit.
 //!
-//! A uprobe fires only in the address spaces it was opened for: aya opens
+//! # The problem
+//!
+//! A uprobe fires only in the address spaces it was opened for. aya opens
 //! one for the target's process, so a child the target forks, which has an
 //! address space of its own, is not traced, even with its process id among
 //! the targets the eBPF programs watch. The kernel removes the breakpoint
-//! from the child the first time the child reaches it. Perf events can be
-//! inherited by the tasks a task creates, though, and a uprobe defined in
-//! tracefs (`uprobe_events`) is opened as an event of tracepoint type,
-//! which the kernel lets children inherit without checking permissions
-//! again, as it does for `perf stat -- PROGRAM`. So when children are
-//! followed, each probe is defined there and opened as a perf event for each
-//! of the target's threads with inheritance on. The kernel then gives every
-//! thread and process they create the same events before it runs, and the
-//! uprobe fires in those too: a child is traced from its first instruction.
+//! from the child the first time the child reaches it.
+//!
+//! # The way round it
+//!
+//! Perf events can be inherited by the tasks a task creates. A uprobe
+//! defined in tracefs (`uprobe_events`) is opened as an event of tracepoint
+//! type, which the kernel lets children inherit without checking permissions
+//! again, as it does for `perf stat -- PROGRAM`.
+//!
+//! So when children are followed, each probe is defined in tracefs and
+//! opened as a perf event for each of the target's threads, with inheritance
+//! on. The kernel then gives every thread and process they create the same
+//! events before it runs, and the uprobe fires in those too: a child is
+//! traced from its first instruction.
+//!
+//! # Where the eBPF program is attached
 //!
 //! The eBPF program goes to one more perf event of the probe, which is not
-//! inherited. A program belongs to the tracefs event, whose hits it sees in
-//! every process the probe fires in, once per hit; but an inherited perf
-//! event takes a reference to its parent's program, and when it goes, with
-//! the child that exited, the kernel takes that program off the tracefs
+//! inherited. A program attached to the tracefs event sees its hits in every
+//! process the probe fires in, once per hit. But an inherited perf event
+//! takes a reference to its parent's program, and when that event goes,
+//! with a child that exited, the kernel takes the program off the tracefs
 //! event for everybody. Measured: with the program on the inherited events,
-//! a program's second child was not traced at all once the first had
-//! exited.
+//! a program's second child was not traced at all once the first had exited.
+//!
+//! # Cleaning up
 //!
 //! The tracefs events are named after memlive's process and removed when
 //! the probes are dropped, after the perf events (the kernel keeps an event
-//! while a perf event uses it, and frees the inherited ones with the
-//! event they came from). A memlive that was killed leaves its events
-//! behind; they cost nothing without perf events, and the next one to
-//! define probes removes them.
+//! while a perf event uses it, and frees the inherited ones with the event
+//! they came from). A memlive that was killed leaves its events behind;
+//! they cost nothing without perf events, and the next one to define probes
+//! removes them.
 
 use std::fs::OpenOptions;
 use std::io::Write;

@@ -12,12 +12,13 @@
 //!
 //! One connection carries several processes: with `-f`, the viewer asks serve
 //! to follow each child it sees in its parent's stream, as the interface asks
-//! its own collectors without serve. Serve keeps a model of each process it
-//! collects from, kept up to date with what it sends, so that a viewer that
-//! connects later, a second one or one that comes back, starts from the state
-//! the process is in and goes on from there; the model also gives a child
-//! followed from its fork its parent's memory at the fork, as the interface
-//! copies it without serve.
+//! its own collectors without serve.
+//!
+//! Serve keeps a model of each process it collects from, kept up to date with
+//! what it sends. A viewer that connects later (a second one, or one that
+//! comes back) starts from the state the process is in and goes on from
+//! there. The model also gives a child followed from its fork its parent's
+//! memory at the fork, as the interface copies it without serve.
 //!
 //! The protocol is `mlv_format::wire`. The viewer asks the collector for
 //! what only the collector can do: scan the range on screen most often,

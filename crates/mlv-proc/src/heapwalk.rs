@@ -3,39 +3,56 @@
 //! reports every chunk and its state.
 //!
 //! What this reads is glibc's malloc, in the layouts of the versions in
-//! [`layout_for`]: 2.43's was checked against its source and a running
-//! program, the older ones against the debug information of the C library of
+//! [`layout_for`]. 2.43's was checked against its source and a running
+//! program; the older ones against the debug information of the C library of
 //! Ubuntu 20.04, 22.04 and 24.04, Debian 13 and Fedora 43, and their programs.
-//! Memory comes in arenas: the main arena, whose state is a variable of the C
-//! library and whose memory is the brk heap (`[heap]`), and arenas for other
-//! threads, each in heaps of 64 MiB reserved address space (aligned to 64 MiB)
-//! that start with a `heap_info` record; the first heap of an arena holds the
-//! arena's state right after it. The states are linked in a ring through their
-//! `next` field. Each heap is a sequence of chunks, each starting with a header
-//! that holds its size and, in its lowest bit, whether the chunk before it is
-//! in use. The last chunk of an arena is its top chunk, free memory new chunks
-//! are cut from.
 //!
-//! Free chunks are in one of two places. Those in the arena's bins have the
-//! in-use bit of the next chunk cleared. Those in a thread's cache (tcache)
-//! still look in use; glibc marks them by writing a process-wide random
-//! value (the tcache key) into their second word, which is how the walker
-//! tells them, and each thread's cache structure lists them in chains whose
-//! links are masked ("safe-linking", from glibc 2.32: each link is XORed
-//! with its own address shifted right by 12 bits). Before glibc 2.43 an
-//! arena also has fast bins: lists of small free chunks that still look in
-//! use, read from the arena's state.
+//! # Arenas, heaps and chunks
+//!
+//! Memory comes in arenas:
+//!
+//! - the main arena, whose state is a variable of the C library and whose
+//!   memory is the brk heap (`[heap]`);
+//! - arenas for other threads, each made of heaps of 64 MiB of reserved
+//!   address space (aligned to 64 MiB) that start with a `heap_info`
+//!   record. The first heap of an arena holds the arena's state right after
+//!   that record.
+//!
+//! The arenas' states are linked in a ring through their `next` field.
+//!
+//! Each heap is a sequence of chunks. A chunk starts with a header that
+//! holds its size and, in its lowest bit, whether the chunk before it is in
+//! use. The last chunk of an arena is its top chunk: free memory that new
+//! chunks are cut from.
+//!
+//! # Free chunks
+//!
+//! Free chunks are in one of three places:
+//!
+//! - the arena's bins: the next chunk's in-use bit is cleared;
+//! - a thread's cache (tcache): the chunk still looks in use. glibc marks it
+//!   by writing a process-wide random value (the tcache key) into its second
+//!   word, which is how the walker tells it. Each thread's cache structure
+//!   lists these chunks in chains whose links are masked ("safe-linking",
+//!   from glibc 2.32: each link is XORed with its own address shifted right
+//!   by 12 bits);
+//! - before glibc 2.43, the arena's fast bins: lists of small free chunks
+//!   that still look in use, read from the arena's state.
+//!
+//! # Finding the records
 //!
 //! The main arena's state is not an exported symbol. With other arenas, the
-//! ring leads to it; without, it is found by its shape: an empty bin is a
+//! ring leads to it. Without, it is found by its shape: an empty bin is a
 //! pair of pointers to just before itself, and most bins of a program's
-//! arena are empty. Each thread's cache structure, and the arena each
-//! thread uses, are found through the threads' thread-local storage: glibc
-//! keeps a pointer to each in a thread-local variable, at the same offset
-//! from every thread's thread pointer, which the walker finds by looking
-//! there for words that point at a block of a structure's size and at a
-//! known arena's state. A block shaped like a cache structure that no
-//! thread names is not taken for one.
+//! arena are empty.
+//!
+//! Each thread's cache structure, and the arena each thread uses, are found
+//! through the threads' thread-local storage. glibc keeps a pointer to each
+//! in a thread-local variable, at the same offset from every thread's thread
+//! pointer. The walker finds that offset by looking there for words that
+//! point at a block of a structure's size and at a known arena's state. A
+//! block shaped like a cache structure that no thread names is not taken for
+//! one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;

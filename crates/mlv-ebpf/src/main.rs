@@ -1,32 +1,44 @@
 //! memlive's eBPF programs: they run inside the kernel, at tracepoints, and
 //! report what the target process does to its address space and threads.
 //!
+//! # Filtering
+//!
 //! Every program first checks that the current task belongs to the target:
 //! its thread group id must be in `TARGETS`. That check is a single hash
-//! lookup, so the programs cost other processes almost nothing, except
-//! `sched_process_exit`, which first removes the exiting thread's entries
-//! from five hash maps, for every thread that exits on the machine. They
-//! cannot wait for the check: a process sharing the target's memory leaves
-//! `TARGETS` at its first thread's exit, or as it executes a program when
-//! children are not followed, while threads of its own that hold entries
-//! may still run.
+//! lookup, so the programs cost other processes almost nothing.
 //!
-//! System calls are traced in two halves. At entry the arguments and the
-//! time are stashed in `STASH`, keyed by thread id. At exit, if the call
-//! succeeded, one record with both times, the arguments and the result is
-//! written to the `EVENTS` ring buffer, with the user call stack of the
-//! thread for the calls that change the address space. The user side stamps
-//! removals with the entry time and creations with the exit time (the
-//! effect-timestamp rule). A failed call produces nothing, so no cancellation
-//! is ever needed.
+//! The exception is `sched_process_exit`, which first removes the exiting
+//! thread's entries from five hash maps, for every thread that exits on the
+//! machine. It cannot wait for the check: a process sharing the target's
+//! memory leaves `TARGETS` at its first thread's exit, or as it executes a
+//! program when children are not followed, while threads of its own that
+//! hold entries may still run.
 //!
-//! The uprobe programs (allocations) keep their stack under 64 bytes: from
-//! that size the kernel runs a program on a per-CPU private stack, which a
-//! uprobe program, preemptible and not guarded against a second run on the
-//! same CPU, shares with any other thread that enters it there. That crashed
-//! the kernel once. So they write their records in place in the ring buffer and
-//! fill map values in place rather than building them on the stack, and a test
-//! in mlv-trace (`bpf_stack`) checks the compiled programs.
+//! # System calls
+//!
+//! System calls are traced in two halves:
+//!
+//! - at entry, the arguments and the time are stashed in `STASH`, keyed by
+//!   thread id;
+//! - at exit, if the call succeeded, one record with both times, the
+//!   arguments and the result is written to the `EVENTS` ring buffer, with
+//!   the thread's user call stack for the calls that change the address
+//!   space.
+//!
+//! The user side stamps removals with the entry time and creations with the
+//! exit time (the effect-timestamp rule). A failed call produces nothing, so
+//! no cancellation is ever needed.
+//!
+//! # Allocations: a small stack
+//!
+//! The uprobe programs (allocations) keep their stack under 64 bytes. From
+//! that size on, the kernel runs a program on a per-CPU private stack. A
+//! uprobe program is preemptible and not guarded against a second run on the
+//! same CPU, so it would share that stack with any other thread that enters
+//! it there, which crashed the kernel once. So these programs write their
+//! records in place in the ring buffer and fill map values in place rather
+//! than build them on the stack, and a test in mlv-trace (`bpf_stack`) checks
+//! the compiled programs.
 #![no_std]
 #![no_main]
 // The 64-bit atomic add of the loss counters (see `count_lost`).

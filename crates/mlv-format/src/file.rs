@@ -42,45 +42,61 @@ use crate::output::{self, Existing};
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"MLVREC\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MLVC";
 const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
-/// Version 2 stores signed timestamp steps and the model of the address space
-/// and its threads; version 3 adds the preload agent's events, heap tracing
-/// from a program's start and the tracer's cost; version 4, heap walks, and
-/// what the model keeps of them; version 5, the pools and marks programs report
-/// themselves, and access heat; version 6, which recent frees found no block
-/// (the heap model pairs them with allocations delivered late); version 7, the
-/// copy-on-write view; version 8, the target's child processes; version 9, the
-/// parent of a child process followed with `-f`; version 10, the heap kept page
-/// by page in keyframes; version 11, costs estimated for uprobes; version 12,
-/// the mappings a creation replaced, which a late mremap may still move;
-/// version 13, the programs the target executed; version 14, the call stacks of
-/// changes to the address space, and which call made each part of it; version
-/// 15, memory contents captured at marks, their bytes in chunks of their own
-/// and their descriptions in the stream and the model; version 16, what a
-/// filtered recording kept, in its header; version 17, blocks across pages and
-/// whole free pages kept apart from the heap's page records; version 18, the
-/// blocks an unmap took whose free has not arrived yet; version 19, a summary
-/// of the timeline and what each event chunk touched, at the end; version 20,
-/// how long the freed blocks of each call stack lived and how many were
-/// temporary, and the last block each thread allocated; version 21, frees that
-/// carry their call stack, and the wrong frees the heap found; version 22, what
-/// a heap walk read of glibc's records (each arena's top, memory from the
-/// system and bins, the threads' caches, malloc's parameters, what malloc_trim
-/// would give back), in walk events and, for the latest walk, in the model;
-/// version 23, the prefix every build reads, after the version: who wrote the
-/// file (the tool, its commit), the machine's architecture and page size, and
-/// how changes were collected; version 24, losses by kind, collectors' warnings
-/// and failures and the collection method as events, and the ledger they make
-/// in the model, which keyframes carry; version 25, in the model's account of
-/// the latest heap walk, the blocks it found that it could not check against
-/// frees newer than it; version 26, how the program ended beyond its status:
-/// whether it dumped core, and whether the out-of-memory killer killed it;
-/// version 27, magic numbers that begin with "MLV", for the program's name,
-/// memlive, at the start, in each chunk's header and in the footer. Earlier
-/// versions began with "MV", for mviewer, as the program was called then, and
-/// this build does not recognize their files at all. Older files cannot be
-/// read: neither their keyframes nor their events decode with the newer model.
-/// A build that cannot read a file still reads its prefix, and its refusal
-/// names the build that wrote the file.
+/// The format's version. Each version added to the one before:
+///
+/// - 2: signed timestamp steps, and the model of the address space and its
+///   threads.
+/// - 3: the preload agent's events, heap tracing from a program's start, and
+///   the tracer's cost.
+/// - 4: heap walks, and what the model keeps of them.
+/// - 5: the pools and marks programs report themselves, and access heat.
+/// - 6: which recent frees found no block (the heap model pairs them with
+///   allocations delivered late).
+/// - 7: the copy-on-write view.
+/// - 8: the target's child processes.
+/// - 9: the parent of a child process followed with `-f`.
+/// - 10: the heap kept page by page in keyframes.
+/// - 11: costs estimated for uprobes.
+/// - 12: the mappings a creation replaced, which a late mremap may still
+///   move.
+/// - 13: the programs the target executed.
+/// - 14: the call stacks of changes to the address space, and which call
+///   made each part of it.
+/// - 15: memory contents captured at marks: their bytes in chunks of their
+///   own, their descriptions in the stream and the model.
+/// - 16: what a filtered recording kept, in its header.
+/// - 17: blocks across pages and whole free pages, kept apart from the
+///   heap's page records.
+/// - 18: the blocks an unmap took whose free has not arrived yet.
+/// - 19: a summary of the timeline and what each event chunk touched, at the
+///   end.
+/// - 20: how long the freed blocks of each call stack lived and how many
+///   were temporary, and the last block each thread allocated.
+/// - 21: frees that carry their call stack, and the wrong frees the heap
+///   found.
+/// - 22: what a heap walk read of glibc's records (each arena's top, memory
+///   from the system and bins, the threads' caches, malloc's parameters,
+///   what malloc_trim would give back), in walk events and, for the latest
+///   walk, in the model.
+/// - 23: the prefix every build reads, after the version: who wrote the file
+///   (the tool, its commit), the machine's architecture and page size, and
+///   how changes were collected.
+/// - 24: losses by kind, collectors' warnings and failures, and the
+///   collection method, as events, and the ledger they make in the model,
+///   which keyframes carry.
+/// - 25: in the model's account of the latest heap walk, the blocks it found
+///   that it could not check against frees newer than it.
+/// - 26: how the program ended beyond its status: whether it dumped core,
+///   and whether the out-of-memory killer killed it.
+/// - 27: magic numbers that begin with "MLV", for memlive, at the start, in
+///   each chunk's header and in the footer. Earlier versions began with
+///   "MV", for the program's former name, mviewer, and this build does not
+///   recognize their files at all.
+///
+/// Files of an older version cannot be read: neither their keyframes nor
+/// their events decode with the newer model. A build that cannot read a file
+/// still reads its prefix, and its refusal names the build that wrote the
+/// file.
 pub const VERSION: u32 = 27;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field

@@ -1,46 +1,62 @@
 //! The agent loaded into a running program by memlive, as root, rather
-//! than preloaded: the program's calls reach it through its global offset
-//! tables (GOT), whose slots for the functions the agent stands in for are
-//! pointed at the agent's own.
+//! than preloaded. The program's calls reach it through the program's
+//! global offset tables (GOT): the agent points the slots of the functions
+//! it stands in for at its own.
 //!
-//! Those functions are the malloc family, the C++ operators new and delete
-//! (through the trampolines of `cxx`), `dlopen`, `dlclose` (whose wrapper
-//! forgets the rules of module `unwind`), and the exec family, whose
-//! wrappers start the program executed with the agent preloaded. Every
-//! loaded object but the agent and the dynamic loader is looked at: its
-//! relocations of the types that fill GOT slots that name one of them, of
-//! which those that hold the program's definition are taken. A slot bound
-//! to another definition of the name keeps it (an allocator of a library's
-//! own, opened with `RTLD_DEEPBIND`, whose blocks the C library's `free`
-//! cannot take), and is counted for memlive, which warns that calls
-//! through it are not traced. The C library's own calls to malloc go
-//! through its slots too, as they reach a preloaded malloc. Objects loaded later, however (the C library opens
-//! some itself: NSS, iconv), bind to the agent too: the entries of those
-//! functions in the symbol table of the object that defines them are
-//! pointed at it. A slot in a RELRO segment, read-only once relocated, and
-//! a symbol in a read-only segment, are written with their page made
-//! writable for the moment.
+//! # What is taken over
 //!
-//! Detaching writes the symbols' old values back, then gives every slot
-//! that points at the agent, whoever wrote it, the program's definition,
-//! which is what each held (one bound through a symbol the agent wrote
-//! would have been bound to that definition); the agent stays loaded,
-//! since a thread may still be inside it. The agent
-//! detaches by itself when memlive is gone, from inside whatever call of the
-//! program noticed it.
+//! The functions are:
 //!
-//! Slots and symbols are written with the dynamic loader's lock of its list
-//! of objects held, which `dl_iterate_phdr` holds while it calls back: the
-//! dlopen wrapper may patch in several threads at once, and the lock is
+//! - the malloc family;
+//! - the C++ operators new and delete (through the trampolines of `cxx`);
+//! - `dlopen`;
+//! - `dlclose`, whose wrapper forgets the rules of module `unwind`;
+//! - the exec family, whose wrappers start the program executed with the
+//!   agent preloaded.
+//!
+//! Every loaded object but the agent and the dynamic loader is looked at.
+//! Among its relocations of the types that fill GOT slots, those that name
+//! one of these functions give the slots; a slot is taken only if it holds
+//! the program's definition. A slot bound to another definition of the name
+//! keeps it: an allocator of a library's own, opened with `RTLD_DEEPBIND`,
+//! whose blocks the C library's `free` cannot take. Such slots are counted
+//! for memlive, which warns that calls through them are not traced.
+//!
+//! The C library's own calls to malloc go through its slots too, as they
+//! reach a preloaded malloc. Objects loaded later (the C library opens some
+//! itself: NSS, iconv) bind to the agent as well, because the entries of
+//! these functions in the symbol table of the object that defines them are
+//! pointed at it.
+//!
+//! A slot in a RELRO segment (read-only once relocated), and a symbol in a
+//! read-only segment, are written with their page made writable for the
+//! moment.
+//!
+//! # Detaching
+//!
+//! Detaching writes the symbols' old values back, then gives every slot that
+//! points at the agent, whoever wrote it, the program's definition. That is
+//! what each held: a slot bound through a symbol the agent wrote would have
+//! been bound to that definition. The agent stays loaded, since a thread may
+//! still be inside it. When memlive is gone, the agent detaches by itself,
+//! from inside whatever call of the program noticed it.
+//!
+//! # Locks
+//!
+//! Slots and symbols are written while holding the dynamic loader's lock on
+//! its list of objects, which `dl_iterate_phdr` holds while it calls back.
+//! The dlopen wrapper may patch in several threads at once. The lock is
 //! recursive, so a thread that detaches from inside a call the program made
 //! in such a callback does not wait for itself.
 //!
-//! Nothing called back takes the loader's other lock, of loading, as `dladdr`,
-//! `dlsym` and `dlopen` do: `dlopen` and `dlclose` take that one first and the
-//! list's second, so a callback that took it could wait for a thread waiting
-//! for the callback's own. The loader lists an object it opens before it
-//! relocates it, so slots are written only once no listed object can still be
-//! awaiting its relocation ([`settled`]).
+//! Nothing called back takes the loader's other lock, the one for loading,
+//! as `dladdr`, `dlsym` and `dlopen` do. `dlopen` and `dlclose` take that
+//! lock first and the list's second, so a callback that took it could wait
+//! for a thread that waits for the callback's own.
+//!
+//! The loader lists an object it opens before it relocates it, so slots are
+//! written only once no listed object can still be awaiting its relocation
+//! ([`settled`]).
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};

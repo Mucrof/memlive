@@ -1,47 +1,63 @@
 //! Call stacks walked with the call frame information of the code in them
 //! (`.eh_frame`), inside the program.
 //!
+//! # Why not frame pointers
+//!
 //! A walk by frame pointers needs every function on the stack to keep one.
 //! Code built without them (plain `gcc -O2`, Rust's release builds, some
 //! C++ libraries) uses that register for anything, and the walk then skips
-//! frames or ends after the first. The call frame information, which
-//! compilers emit for exceptions and debuggers, says for each instruction
-//! of a function where its caller's stack pointer was (the canonical frame
-//! address, CFA, as the stack pointer or the frame pointer plus a
-//! constant), and where the function saved its return address and its
-//! caller's frame pointer. Following it frame by frame gives the stack
-//! whole, whatever each function does with its frame pointer.
+//! frames or ends after the first.
 //!
-//! Finding a function's rule is slow: the loaded object that holds the
-//! address (`dl_iterate_phdr`), its binary search table (`.eh_frame_hdr`),
-//! the function's entry and the instructions that build its rules, a few
-//! microseconds. Rules are therefore kept in a table shared by the
-//! program's threads, keyed by return address: the same few hundred return
-//! addresses come back on every stack, so after the first calls a frame
-//! costs a lookup in that table and two reads of the stack.
+//! Compilers also emit call frame information, for exceptions and
+//! debuggers. For each instruction of a function it says:
 //!
-//! The rules followed are those compilers emit at the places a function
-//! calls from: the CFA is the stack pointer or the frame pointer plus a
-//! constant, and the return address and the caller's frame pointer are
-//! saved at constant distances from it, or the frame pointer is left as
-//! it was. Anything else (expressions, which signal frames and some
-//! hand-written code use) ends the walk rather than guessing. An address
-//! that no loaded object holds, code made at run time, is stepped over by
-//! its frame pointer on x86-64, where such code keeps one, as the walk by
-//! frame pointers would; on aarch64 the walk ends there.
+//! - where the caller's stack pointer was: the canonical frame address
+//!   (CFA), as the stack pointer or the frame pointer plus a constant;
+//! - where the function saved its return address and its caller's frame
+//!   pointer.
+//!
+//! Following it frame by frame gives the whole stack, whatever each function
+//! does with its frame pointer.
+//!
+//! # Cost
+//!
+//! Finding a function's rule takes a few microseconds: the loaded object
+//! that holds the address (`dl_iterate_phdr`), its binary search table
+//! (`.eh_frame_hdr`), the function's entry, and the instructions that build
+//! its rules. So rules are kept in a table shared by the program's threads,
+//! keyed by return address. The same few hundred return addresses come back
+//! on every stack, so after the first calls a frame costs a lookup in that
+//! table and two reads of the stack.
+//!
+//! # What is followed
+//!
+//! The rules followed are those compilers emit where a function makes a
+//! call: the CFA is the stack pointer or the frame pointer plus a constant,
+//! and the return address and the caller's frame pointer are saved at
+//! constant distances from it, or the frame pointer is left as it was.
+//! Anything else (expressions, which signal frames and some hand-written
+//! code use) ends the walk rather than guessing.
+//!
+//! An address that no loaded object holds (code made at run time) is
+//! stepped over by its frame pointer on x86-64, where such code keeps one,
+//! as the walk by frame pointers would. On aarch64 the walk ends there.
+//!
+//! # Libraries closed
 //!
 //! A library closed and another loaded where it was would make the rules
-//! kept for its addresses wrong: the agent forgets them all when the
-//! program calls `dlclose`, and when the dynamic loader's counts of the
-//! objects it loaded and unloaded have changed since the last rule found,
-//! which also catches the libraries the C library closes itself.
+//! kept for its addresses wrong. The agent forgets them all when the program
+//! calls `dlclose`, and when the dynamic loader's counts of the objects it
+//! loaded and unloaded have changed since the last rule found. The latter
+//! also catches the libraries the C library closes itself.
 //!
-//! Every word read lies between the walk's own stack pointer and the top
-//! of the thread's stack, as for the walk by frame pointers: a wrong rule
-//! gives wrong frames, never a bad memory access. Nothing here allocates
-//! or takes a lock, apart from `dl_iterate_phdr`'s lock on a rule not yet
-//! known, which the C runtime's own unwinder takes in the same way, and
-//! under which the rule is read, so that its object stays loaded.
+//! # Safety
+//!
+//! Every word read lies between the walk's own stack pointer and the top of
+//! the thread's stack, as for the walk by frame pointers: a wrong rule gives
+//! wrong frames, never a bad memory access. Nothing here allocates or takes
+//! a lock, apart from `dl_iterate_phdr`'s lock on a rule not yet known. The
+//! C runtime's own unwinder takes it in the same way, and the rule is read
+//! under it, so that its object stays loaded.
 
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
