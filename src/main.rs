@@ -1757,6 +1757,9 @@ struct Collectors {
     /// A child followed from its fork: its stream belongs to the family,
     /// which forgets it when the collectors stop.
     family: Option<(Arc<Family>, u32)>,
+    /// The program's pin, which guards its pid for as long as anything
+    /// here may stop the program's threads (see `Pin::guard`).
+    _pin: Option<Arc<mv_proc::target::Pin>>,
 }
 
 #[cfg(feature = "collect")]
@@ -1788,6 +1791,15 @@ impl Collectors {
             Ok(pin) => (Some(Arc::new(pin)), None),
             Err(e) => (None, Some(e)),
         };
+        // Nothing stops a thread by the pid once the program has ended (see
+        // `Pin::guard`): a heap walk, a pointer scan or a copy of memory
+        // asked for in the moment before the interface hears of the end
+        // would otherwise stop the threads of a process given the pid, as
+        // would the agent's injection. A launched program is guarded too:
+        // the poller reaps it, which frees its pid.
+        if let Some(pin) = &pin {
+            pin.guard();
+        }
         if launch.is_none() {
             cfg.pin = pin.clone();
         }
@@ -2034,6 +2046,7 @@ impl Collectors {
             agent_reader,
             tracer,
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
+            _pin: pin,
         })
     }
 
