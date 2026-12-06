@@ -12,6 +12,16 @@ find the code whose allocations keep growing, to measure how much of a heap
 is fragmented or held in RAM while free, or to see how glibc's malloc lays
 out its memory.
 
+![memlive running examples/memdemo.py: a grid of colored cells maps the address space; a 256 MiB mapping lights up page by page and loses every other MiB; the view fits that mapping, pauses and steps back in time, returns to live, then shows the Sites, Mappings and Events tabs](assets/demo.gif)
+
+Above, the demo of the Quick start below runs under memlive. It maps
+256 MiB and writes it page by page, so the cells brighten as its pages come
+into RAM, then gives every other MiB back to the kernel. The pink block
+under that mapping belongs to memlive: the shared memory in which the
+preload agent, a library memlive puts into the programs it starts, hands
+over the calls it records. The strip under the terminal, which is not part
+of memlive, describes the view and each key as it is pressed.
+
 ## Quick start
 
 ```
