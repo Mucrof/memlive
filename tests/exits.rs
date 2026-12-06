@@ -23,9 +23,13 @@ fn kernel_keeps_status() -> bool {
 
 #[test]
 fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("mviewer-r93-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
+    // Anyone may write in it: as root, mviewer writes its files as the user
+    // who ran sudo.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
     // The test's own child, which kills itself with SIGSEGV after three
     // seconds; the test reaps it at once, as a shell or a service manager
     // would. It is a copy of the shell, which belongs to no package: a

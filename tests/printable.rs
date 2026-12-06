@@ -24,14 +24,17 @@ const CLIPBOARD: &str = "\u{1b}]52;c;cHduZWQ=\u{7}";
 /// A right-to-left override, which shows what follows it reversed.
 const REVERSED: &str = "\u{202e}txt.exe";
 
-/// A directory of the test's own, removed when dropped.
+/// A directory of the test's own, removed when dropped. Anyone may write
+/// in it: as root, mviewer writes its files as the user who ran sudo.
 struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("mviewer-r87-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
         Dir(dir)
     }
 }

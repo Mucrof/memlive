@@ -42,8 +42,12 @@ fn children(pid: u32) -> Vec<u32> {
 
 #[test]
 fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
+    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("mviewer-serve-sigterm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Anyone may make a socket in it: as root, mviewer makes its socket as
+    // the user who ran sudo.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
     let socket = dir.join("serve.sock");
     let busy = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
     let serve = Command::new(env!("CARGO_BIN_EXE_mviewer"))
