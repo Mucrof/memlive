@@ -196,8 +196,8 @@ fn feed(app: &mut App, writer: &mut Writer, e: Event) {
 
 /// Regression test: while paused, the map and everything outside the
 /// timeline stay exactly as they were, however much the present changes
-/// underneath (the grid used to draw the contents of its cells from the live
-/// model). The timeline, on the contrary, keeps growing towards the present,
+/// underneath: the grid must not draw the contents of its cells from the
+/// live model. The timeline, on the contrary, keeps growing towards the present,
 /// and says how far behind it the view is.
 #[test]
 fn a_paused_screen_does_not_change_while_the_present_does() {
@@ -276,7 +276,7 @@ fn t_holds_the_timeline_still_while_paused() {
 }
 
 /// The playhead is visible from the start, at the right end of the timeline
-/// while following the present. (A label used to be drawn over it.)
+/// while following the present, with no label drawn over it.
 #[test]
 fn the_playhead_is_visible_while_following_the_present() {
     let (mut app, mut writer, path) = live_app();

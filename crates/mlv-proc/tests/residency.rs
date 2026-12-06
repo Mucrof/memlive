@@ -128,9 +128,9 @@ fn watcher_scans_the_focus_range() {
 
 /// Once the pinned program has ended, its pid may name another process: the
 /// watcher stops, and sends nothing it scanned after the end. Its page map,
-/// opened while the program ran, read as empty after the end, and it went on
-/// sending what it read, and clearing the soft-dirty bits of whichever process
-/// had the pid while write heat was on, until the session stopped.
+/// opened while the program ran, reads as empty after the end; a watcher that
+/// went on would send what it read, and clear the soft-dirty bits of whichever
+/// process had the pid while write heat was on, until the session stopped.
 #[test]
 fn watcher_stops_once_the_program_has_ended() {
     let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();

@@ -1,10 +1,10 @@
-//! Told to stop by SIGTERM, `memlive serve` stops, also while a viewer
-//! reads nothing (found by a review): its stream waited for that viewer
-//! under a lock that ending serve took too, and serve went on for as long
-//! as the viewer stayed connected. Here serve starts a program that
-//! allocates in a loop, which the preload agent traces without root, a
-//! viewer connects and reads nothing, and SIGTERM ends serve and the
-//! program well before serve would let that viewer go by itself.
+//! Told to stop by SIGTERM, `memlive serve` stops, also while a viewer reads
+//! nothing. The failure this guards against: the viewer's stream waits for it
+//! under a lock that ending serve takes too, and serve goes on for as long as
+//! the viewer stays connected. Here serve starts a program that allocates in a
+//! loop, which the preload agent traces without root, a viewer connects and
+//! reads nothing, and SIGTERM ends serve and the program well before serve
+//! would let that viewer go by itself.
 #![cfg(feature = "collect")]
 
 use std::io::Read;
@@ -166,11 +166,12 @@ impl Drop for Successor {
     }
 }
 
-/// `sudo memlive serve PID` holds the process from its start, and waits for a
-/// first viewer before it collects anything. Should the process end meanwhile,
-/// and its pid go to another process, root's here, serve starts nothing for
-/// that one when the viewer connects: before, it stopped it to walk its heap,
-/// and with `--alloc-via agent` loaded the agent into it. As root only.
+/// `sudo memlive serve PID` holds the process from its start, and waits
+/// for a first viewer before it collects anything. Should the process end
+/// meanwhile, and its pid go to another process, root's here, serve starts
+/// nothing for that one when the viewer connects: before, it stopped it to
+/// walk its heap, and with `--alloc-via agent` loaded the agent into it
+///. As root only.
 #[test]
 fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     if !is_root() {
@@ -233,13 +234,12 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A process served that comes to run as another user, one its own user
-/// may not read, is read no more (found by a review): before, a process
-/// of a user's that executed a set-user-ID program was read by root's
-/// serve for any process of that user. Here a process of nobody's makes
-/// itself undumpable, which gives its files in /proc to root as a
-/// set-user-ID program's are, and a read of its memory that serve made
-/// before is refused after, saying why. As root only.
+/// A process served that comes to run as another user, one its own user may not
+/// read, is read no more: a process of a user's that executed a set-user-ID
+/// program must not stay readable through root's serve for that user. Here a
+/// process of nobody's makes itself undumpable, which gives its files in /proc
+/// to root as a set-user-ID program's are, and a read of its memory that serve
+/// made before is refused after, saying why. As root only.
 #[test]
 fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
     use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};

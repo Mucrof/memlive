@@ -43,8 +43,7 @@ fn replayed(path: &Path) -> Model {
 }
 
 /// The sequencer's fault stops every layer: `record` says so and exits with
-/// failure, and the recording keeps the fault (a review found it exiting
-/// with success).
+/// failure, not success, and the recording keeps the fault.
 #[test]
 fn a_fault_that_stops_every_layer_fails_the_recording() {
     let dir = Dir::new("sequencer");
@@ -71,7 +70,7 @@ fn a_fault_that_stops_every_layer_fails_the_recording() {
 
 /// The recorder's fault is kept as a collector's is, although the
 /// recording it stopped cannot keep it: `record` prints it and logs it, and
-/// fails (a review found it only printed, as a warning).
+/// fails, rather than only print it as a warning.
 #[test]
 fn the_recorders_fault_is_printed_and_logged() {
     let dir = Dir::new("recorder");

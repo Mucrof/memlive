@@ -335,9 +335,9 @@ impl Pin {
     /// once if the process ended in between. Until it has ended, no other
     /// process can have its pid; and while a thread of it is held, the
     /// kernel cannot release it, so that what is then done by the pid is
-    /// done to it. A review found serve, which may be root, stopping a
-    /// process given the pid of one that had ended, and loading the agent
-    /// into it.
+    /// done to it. Without the guard, serve, which may run as root, could
+    /// stop a process that had been given the pid of one that ended, and
+    /// load the agent into it.
     pub fn guard(self: &Arc<Pin>) {
         let mut guards = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
         guards.retain(|g| g.strong_count() > 0);

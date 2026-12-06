@@ -170,11 +170,10 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
 }
 
 /// `untrusted stop`: the program says in the agent's header that its agent
-/// stopped by itself, sealed slots and losses no agent reaches with it.
-/// The reader reports the sealed slots, which the report of each second
-/// had pending, and the losses as large as they are (found by a review:
-/// what that report had pending was dropped, and the count of losses
-/// wrapped).
+/// stopped by itself, sealed slots and losses no agent reaches with it. The
+/// reader reports the sealed slots, which the report of each second had
+/// pending, and the losses as large as they are: what that report had pending
+/// is not dropped, and the count of losses does not wrap.
 #[cfg(untrusted_program)]
 #[test]
 fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {

@@ -810,8 +810,8 @@ int main(int argc, char **argv) {
 /// A program under a seccomp filter that kills on `memfd_create` is left
 /// alone: the agent refuses it (the injected `memfd_create` would be the
 /// program's death) rather than inject, and the program runs on. Asked
-/// for by name (`--alloc-via agent`), the agent is refused all the same;
-/// before a review found it, that forced it past the refusal.
+/// for by name (`--alloc-via agent`), the agent is refused all the same:
+/// asking by name must not force it past the refusal.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_seccomp_filtered_program_is_left_alone() {
@@ -886,10 +886,10 @@ int main(void) {
 }
 "#;
 
-/// A program one thread of which runs under a seccomp filter of its own
-/// (a sandboxed worker's, the other threads unfiltered) is left alone as
-/// one filtered whole is (found by a review): only the main thread's status
-/// was read, and the filtered thread, chosen for the calls, killed the
+/// A program one thread of which runs under a seccomp filter of its own (a
+/// sandboxed worker's, the other threads unfiltered) is left alone as one
+/// filtered whole is. Reading the main thread's status alone would miss the
+/// filter, and the filtered thread, chosen for the calls, would kill the
 /// program at the injected `memfd_create`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
@@ -1047,8 +1047,8 @@ fn a_program_with_sealed_relro_survives_an_injection() {
 /// memlive killed (`kill -9`) while an injected call is in flight leaves the
 /// program as it was: the hijacked thread, parked in the stub rather than
 /// fault at address 0, finds the stub's pipe hung up and goes back to its
-/// own code with its own state, the stub's page gone (it stayed parked for ever
-/// until a review found it). A stand-in injects with `MLV_INJECT_PAUSE` set, so
+/// own code with its own state, the stub's page gone, rather than stay
+/// parked for ever. A stand-in injects with `MLV_INJECT_PAUSE` set, so
 /// it hangs with a call parked; this test kills it at that moment.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
@@ -1106,16 +1106,16 @@ int main(void) {
 }
 "#;
 
-/// A program killed (`kill -9`) while an injected call is parked in one of
-/// its threads is reaped by its parent at once, while memlive goes on, and
-/// the parent sees it killed by SIGKILL, as without memlive (found by a
-/// review): the thread, dead under the trace, stayed a zombie that only
-/// memlive saw, and the parent's wait went on until memlive ended. A stand-in
-/// injects with `MLV_INJECT_PAUSE` set, so that the first call parks, and stays
-/// after its load fails, as memlive does. The calls are made by the main
-/// thread of `CHURN`, which can be collected only once the program's other
-/// threads are gone, and by the second thread of `BUSY_MAIN`, which holds back
-/// the main thread until it is collected.
+/// A program killed (`kill -9`) while an injected call is parked in one of its
+/// threads is reaped by its parent at once, while memlive goes on, and the
+/// parent sees it killed by SIGKILL, as without memlive. Not collected, the
+/// thread, dead under the trace, would stay a zombie that only memlive sees,
+/// and the parent's wait would go on until memlive ended. A stand-in injects
+/// with `MLV_INJECT_PAUSE` set, so that the first call parks, and stays after
+/// its load fails, as memlive does. The calls are made by the main thread of
+/// `CHURN`, which can be collected only once the program's other threads are
+/// gone, and by the second thread of `BUSY_MAIN`, which holds back the main
+/// thread until it is collected.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_killed_mid_injection_is_reaped_by_its_parent() {
@@ -1262,13 +1262,13 @@ fn round(stdin: &mut std::process::ChildStdin, lines: &Receiver<String>, pid: u3
     assert_eq!(said.as_deref(), Ok("done"), "{when}");
 }
 
-/// A library with an allocator of its own, opened with `RTLD_DEEPBIND` so
-/// that its own calls reach it, keeps it while the agent is loaded and
-/// after (found by a review): the agent pointed every slot named malloc or free
-/// at itself, whatever it held, and passed the calls on to the C library's
-/// functions, whose free then took the library's blocks and aborted the
-/// program; detaching wrote the C library's functions into those slots for
-/// good. memlive warns of the slots left to it, whose calls are not traced.
+/// A library with an allocator of its own, opened with `RTLD_DEEPBIND` so that
+/// its own calls reach it, keeps it while the agent is loaded and after. An
+/// agent that pointed every slot named malloc or free at itself, whatever it
+/// held, would pass the calls on to the C library's functions, whose free would
+/// take the library's blocks and abort the program; detaching would write the C
+/// library's functions into those slots for good. memlive warns of the slots
+/// left to it, whose calls are not traced.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
@@ -1386,14 +1386,14 @@ int main(void) {
 }
 "#;
 
-/// An agent left behind in a program whose monotonic clock lags memlive's
-/// (in a time namespace, as a container restored on another machine is)
-/// stops by itself as in any other program (found by a review): its wait for
-/// room in a full ring took memlive's last heartbeat, a time on memlive's
-/// clock, for a recent one as long as its own clock had not reached it, so the
-/// program's allocating threads waited, 50 µs at a time, for as long as the
-/// clocks were apart, and the check that stops the agent, made after the wait,
-/// never came.
+/// An agent left behind in a program whose monotonic clock lags memlive's (in
+/// a time namespace, as a container restored on another machine is) stops by
+/// itself as in any other program. A wait for room in a full ring that compared
+/// memlive's last heartbeat, a time on memlive's clock, with the program's
+/// clock would take it for a recent one as long as the program's clock had not
+/// reached it: the program's allocating threads would wait, 50 µs at a time,
+/// for as long as the clocks were apart, and the check that stops the agent,
+/// made after the wait, would never come.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
@@ -1538,10 +1538,9 @@ int main(void) {
 /// C library's code, whose string functions use those registers and end with
 /// `vzeroupper`, which clears the upper half of every `ymm` register, and run
 /// with the flag clear; the signal frame the thread leaves the stub through
-/// puts all of it back (found by a review, when the general registers alone
-/// were put back). The program's only thread holds values in all sixteen `ymm`
-/// registers and the flag set while it waits, and finds them unchanged after
-/// the load and after the detach.
+/// puts all of it back, not the general registers alone. The program's only
+/// thread holds values in all sixteen `ymm` registers and the flag set while it
+/// waits, and finds them unchanged after the load and after the detach.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn values_in_vector_registers_survive_an_injection() {
@@ -1639,14 +1638,13 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// An agent that could take over no slot of the program (all sealed) is
-/// stopped before memlive gives up on it, so that a later load starts it
-/// anew (found by a review): it stayed in the program started, its memory
-/// files' descriptors closed by memlive under it (the agent closes them again
-/// when it stops, whatever files the program has opened with those numbers
-/// since), and every later load found it started and failed. Here the program
-/// then opens a library with slots of its own, and the second load traces its
-/// allocations.
+/// An agent that could take over no slot of the program (all sealed) is stopped
+/// before memlive gives up on it, so that a later load starts it anew. Left
+/// started, its memory files' descriptors closed by memlive under it, it would
+/// close them again when it stopped, whatever files the program had opened with
+/// those numbers since, and every later load would find it started and fail.
+/// Here the program then opens a library with slots of its own, and the second
+/// load traces its allocations.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
@@ -1732,10 +1730,10 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// The program's calls of dlclose, bound to a library that interposes it,
-/// still reach that library while the agent is loaded (found by a review): the
-/// agent passed them on to the C library's dlclose, which `RTLD_NEXT` gives a
-/// library opened late, and the interposer counted none of them.
+/// The program's calls of dlclose, bound to a library that interposes it, still
+/// reach that library while the agent is loaded, not the C library's dlclose,
+/// which `RTLD_NEXT` gives a library opened late, where the interposer would
+/// count none of them.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_interposed_dlclose_keeps_its_calls_under_the_agent() {
@@ -1824,12 +1822,12 @@ int main(void) {
 }
 "#;
 
-/// A thread parked in the stub when memlive is killed (`kill -9`) leaves
-/// the program its signals (found by a review): the hijack blocked every
-/// signal but the faults' on it, for good once memlive was dead, so that the C
-/// library's SIGSETXID, which setuid has every thread take, was waited for for
-/// ever, and so was a SIGTERM that only that thread could take. Here setuid
-/// returns and SIGTERM ends the program.
+/// A thread parked in the stub when memlive is killed (`kill -9`) leaves the
+/// program its signals. Were they left blocked, every signal but the faults'
+/// for good once memlive was dead, the C library's SIGSETXID, which setuid has
+/// every thread take, would be waited for for ever, and so would a SIGTERM that
+/// only that thread could take. Here setuid returns and SIGTERM ends the
+/// program.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_parked_when_memlive_dies_leaves_the_program_its_signals() {
@@ -2071,14 +2069,14 @@ fn a_new_thread_allocates(cmd: Command, what: &str, allocs: usize) {
     assert_eq!(said.as_deref(), Ok("allocated"), "{what}, after the agent was detached");
 }
 
-/// A thread that a program with canonical PLT entries starts after the
-/// agent is loaded allocates through it and lives (found by a review): the
-/// thread's first call into the agent has the dynamic loader make the
-/// thread's block of the agent's thread-local storage with the loader's
-/// own malloc, which the lookup that gives the canonical entries bound to
-/// the executable's stub, through the slot the agent points at itself; the
-/// agent, called inside the making of the block it needed, had the loader
-/// make it again, until the stack ran out.
+/// A thread that a program with canonical PLT entries starts after the agent is
+/// loaded allocates through it and lives. The thread's first call into the
+/// agent has the dynamic loader make the thread's block of the agent's
+/// thread-local storage with the loader's own malloc, which the lookup that
+/// gives the canonical entries binds to the executable's stub, through the slot
+/// the agent points at itself; an agent that, called inside the making of the
+/// block it needs, had the loader make it again would recurse until the stack
+/// ran out.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_started_after_the_load_survives_canonical_plt_entries() {
@@ -2323,15 +2321,14 @@ fn the_agent_loads_while_threads_open_and_close_libraries() {
     assert!(runs(pid), "the program ended");
 }
 
-/// Threads that open and close libraries run on while the agent records
-/// and after it has stopped by itself, memlive killed (found by a review): the
-/// agent's dlopen wrapper points each new library's slots at the agent, and
-/// its stop writes every slot back, both in passes over the loaded objects
-/// made while other threads open and close theirs, which waited on the dynamic
-/// loader for ever as the load did (see
-/// [`the_agent_loads_while_threads_open_and_close_libraries`]). The libraries
-/// are bound lazily: a slot of a library the agent wrote before the loader
-/// relocated it would send the program nowhere.
+/// Threads that open and close libraries run on while the agent records and
+/// after it has stopped by itself, memlive killed. The agent's dlopen wrapper
+/// points each new library's slots at the agent, and its stop writes every slot
+/// back, both in passes over the loaded objects made while other threads open
+/// and close theirs, which could wait on the dynamic loader for ever as the
+/// load could (see [`the_agent_loads_while_threads_open_and_close_libraries`]).
+/// The libraries are bound lazily: a slot of a library the agent wrote before
+/// the loader relocated it would send the program nowhere.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn threads_opening_libraries_run_on_under_the_agent_and_after_it_stops() {
@@ -2406,15 +2403,14 @@ int main(int argc, char **argv) {
 }
 "#;
 
-/// A thread stopped inside malloc's internal functions, holding its
-/// arena's lock, is not chosen for the injected calls (found by a review):
-/// `dlopen` made there took the dynamic loader's lock, then waited for the
-/// arena's, which its own thread held, for ever; the call, abandoned after ten
-/// seconds, left the loader's lock held, so that the program's other threads
-/// waited for ever at their next `dlopen`. The safe point looked for return
-/// addresses into malloc, which a jump into its internal functions does not
-/// leave. Ten loads and detaches, the thread that opens libraries going on
-/// after each.
+/// A thread stopped inside malloc's internal functions, holding its arena's
+/// lock, is not chosen for the injected calls. A `dlopen` made there takes the
+/// dynamic loader's lock, then waits for the arena's, which its own thread
+/// holds, for ever; the call, abandoned after ten seconds, leaves the loader's
+/// lock held, and the program's other threads wait for ever at their next
+/// `dlopen`. Looking for return addresses into malloc is not enough: a jump
+/// into its internal functions leaves none. Ten loads and detaches, the thread
+/// that opens libraries going on after each.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
@@ -2551,10 +2547,10 @@ fn first_of<'a>(lines: &Receiver<String>, words: &[&'a str]) -> &'a str {
 
 /// A load whose `dlopen` does not return in time leaves the program its
 /// dynamic loader: the thread that made the call is left inside it to
-/// finish, and no other call is made through it. Until a review found it,
-/// the load's cleanup closed the agent's memory files through that thread,
-/// which took it out of `dlopen` with the loader's lock held, and every
-/// later `dlopen` of the program's, from any other thread, waited for ever.
+/// finish, and no other call is made through it. Closing the agent's memory
+/// files through that thread, as the load's cleanup would, takes it out of
+/// `dlopen` with the loader's lock held, and every later `dlopen` of the
+/// program's, from any other thread, waits for ever.
 /// Here a thread of the program holds the loader's other lock for four
 /// seconds, which the injected `dlopen` waits for, and calls are left to
 /// finish after one second rather than ten.
@@ -2677,10 +2673,9 @@ int main(void) {
 "#;
 
 /// A thread that has put itself under seccomp since the load is passed over
-/// for the detach's calls: until a review found it, the detach, as memlive
-/// ended, did not look, chose such a thread when the others were busy, and
-/// its filter killed the program with SIGSYS as the parking page was mapped
-/// executable. With no other thread at a safe point, nothing is called, and
+/// for the detach's calls, made as memlive ends. Chosen when the others
+/// are busy, such a thread's filter would kill the program with SIGSYS as
+/// the parking page is mapped executable. With no other thread at a safe point, nothing is called, and
 /// the agent stops by itself at the program's next call into it, having
 /// seen the stop word.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

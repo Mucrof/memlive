@@ -470,13 +470,12 @@ mod tests {
     }
 
     /// The path here is not taken for a program in another mount namespace,
-    /// where it can name another file than the program's (found by a review):
-    /// as root, a process in a namespace of its own, where an empty file
-    /// system covers a directory of ours, has a file of that directory
-    /// refused, though the file here has the mapping's device and inode,
-    /// while a process in ours has it opened, and so does one that has ended.
-    /// The mapping is one map_files does not list, so that only the paths
-    /// open it.
+    /// where it can name another file than the program's: as root, a process in
+    /// a namespace of its own, where an empty file system covers a directory of
+    /// ours, has a file of that directory refused, though the file here has the
+    /// mapping's device and inode, while a process in ours has it opened, and
+    /// so does one that has ended. The mapping is one map_files does not list,
+    /// so that only the paths open it.
     #[test]
     fn the_path_here_is_not_taken_in_another_mount_namespace() {
         use std::io::{BufRead, BufReader};

@@ -1458,8 +1458,8 @@ mod tests {
     /// A child followed from its fork has collectors of its own but for the
     /// eBPF and agent readers: its parent's other failures and messages are
     /// not its own, and its first collection method is no change; what its
-    /// copy of the parent's heap lost stays (a review found the child with
-    /// its parent's whole ledger).
+    /// copy of the parent's heap lost stays, rather than the parent's whole
+    /// ledger.
     #[test]
     fn a_forked_child_keeps_what_its_copy_lost_but_not_its_parents_collectors() {
         use crate::ledger::{Layers, Loss, NoteKind};

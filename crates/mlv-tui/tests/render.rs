@@ -146,9 +146,9 @@ fn terminals_a_row_or_two_tall_do_not_panic() {
 /// biography, a selection, a difference), without a panic. The views open after
 /// a first draw, which puts the map's cursor where they start from: the live
 /// sessions read memory, and the replay has a capture, for the hex view. A
-/// biography is read from the recording, which only the replay has here (a
-/// review found the keys pressed before any draw, when the hex view, a
-/// selection and a biography cannot open).
+/// biography is read from the recording, which only the replay has here.
+/// Pressed before any draw, the keys would open nothing: the hex view, a
+/// selection and a biography cannot open then.
 #[test]
 fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
     use mlv_tui::palette::ColorMode;
@@ -586,7 +586,7 @@ fn a_failed_collector_is_named_in_the_header() {
 
 /// A layer that losses counted in different units degraded says what it
 /// lost in each, in the header, Help and Stats: records and blocks are not
-/// added up (a review found "heap: 10 lost").
+/// added up into one figure such as "heap: 10 lost".
 #[test]
 fn a_degraded_layer_says_what_it_lost_in_each_unit() {
     use mlv_core::Loss;

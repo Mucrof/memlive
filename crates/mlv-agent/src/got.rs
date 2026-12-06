@@ -472,10 +472,10 @@ fn page_size() -> usize {
 /// `start` to `end`: both ends rounded down to a page, as the loader
 /// rounds them, so that the segment's last page, which it shares with the
 /// data that follows when the segment does not end on a page boundary,
-/// stays writable. Until a review found it, the agent took the segment's
-/// own end and a page of 4 KiB: with 64 KiB pages it would have made that
-/// shared page read-only again after writing a slot in it, and the
-/// program would have faulted at its next write to that data.
+/// stays writable. Taking the segment's own end, or assuming 4 KiB pages,
+/// would make that shared page read-only again after a slot in it is
+/// written (with 64 KiB pages, say), and the program would fault at its
+/// next write to that data.
 fn relro_pages(start: usize, end: usize, page: usize) -> (usize, usize) {
     (start & !(page - 1), end & !(page - 1))
 }
@@ -570,14 +570,13 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
         if real == 0 || old == target || old == 0 {
             return;
         }
-        // Only a slot that holds the program's definition (found by a
-        // review: a slot bound to an allocator of a library's own was
-        // taken, the agent passed its calls on to the C library, whose free
-        // aborted on the library's blocks, and detaching wrote the C
-        // library's functions into it for good). One bound to another
-        // definition keeps it, counted; one not bound yet, which holds its
-        // object's PLT code, binds to the agent through the definition's
-        // symbol at its first call ([`bind`]).
+        // Only a slot that holds the program's definition. A slot bound to an
+        // allocator of a library's own is left alone: taken, its calls would be
+        // passed on to the C library, whose free aborts on the library's
+        // blocks, and detaching would write the C library's functions into it
+        // for good. One bound to another definition keeps it, counted; one not
+        // bound yet, which holds its object's PLT code, binds to the agent
+        // through the definition's symbol at its first call ([`bind`]).
         if old != real {
             if defines(old, name) {
                 pass.foreign += 1;

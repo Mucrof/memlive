@@ -212,13 +212,13 @@ pub struct Thread {
     stranded: bool,
     /// Set as memlive first sets the thread's registers, for a call: only
     /// from then on are they put back through ptrace if need be, `saved`
-    /// holding them since the stop. Until a review found it, a stop that
-    /// failed before the registers were read put back the zeros `saved`
-    /// held then, should the thread have stopped meanwhile: on x86-64 the
-    /// kernel writes the instruction pointer, 0, before it refuses the
-    /// zero segment registers, and the thread, let go, dies of SIGSEGV
-    /// (seen by writing zeros into a stopped thread; the race itself,
-    /// under a millisecond wide, was not met).
+    /// holding them since the stop. Before then `saved` holds zeros, and a
+    /// stop that failed before the registers were read must not put those
+    /// back, should the thread have stopped meanwhile: on x86-64 the kernel
+    /// writes the instruction pointer, 0, before it refuses the zero
+    /// segment registers, and the thread, let go, dies of SIGSEGV (seen by
+    /// writing zeros into a stopped thread; the race itself, under a
+    /// millisecond wide, was not met).
     borrowed: bool,
     /// Test-only (set by [`pause_after_first_call`]): the first call made
     /// through [`Thread::call`], once it has parked, hangs with the
@@ -245,9 +245,8 @@ static PAUSE_AFTER_FIRST_CALL: std::sync::atomic::AtomicBool = std::sync::atomic
 /// hijacked, until the thread ends: so that a test can kill memlive at
 /// that moment and see the program get its thread back, or kill the
 /// program and see its parent reap it while memlive goes on. Never set by
-/// memlive itself: until a review found it, the environment variable
-/// `MLV_INJECT_PAUSE` set it, in every build, so that it hung every
-/// injection of a memlive started with it.
+/// memlive itself, nor by an environment variable, which would let anyone
+/// who starts memlive hang every injection it makes.
 #[doc(hidden)]
 pub fn pause_after_first_call() {
     PAUSE_AFTER_FIRST_CALL.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -767,10 +766,10 @@ impl Thread {
     /// Refused once a call has not returned in time: the thread is inside
     /// it, which it must be left to finish (see the module documentation),
     /// and a new call would take it out of it, its frames abandoned with
-    /// what they hold. Until a review found it, the agent's load, once its
-    /// `dlopen` had not returned in time, closed its memory files through
-    /// the same thread, which left the dynamic loader's lock held for ever,
-    /// and every later `dlopen` of the program's waiting for it. Refused
+    /// what they hold: closing the agent's memory files through the thread
+    /// after its `dlopen` had not returned in time would leave the dynamic
+    /// loader's lock held for ever, and every later `dlopen` of the
+    /// program's waiting for it. Refused
     /// too after a call that did not return as it should (a fault), the
     /// thread's state being in doubt.
     fn launch(&mut self, func: u64, args: &[Arg], ret: u64) -> Result<()> {
@@ -906,10 +905,9 @@ impl Thread {
         }
     }
 
-    /// Puts the thread's own registers back through ptrace: the general
-    /// ones, and the floating-point and vector ones once read (found by a
-    /// review: after a fault, the injected calls' values were left in
-    /// them).
+    /// Puts the thread's own registers back through ptrace: the general ones,
+    /// and the floating-point and vector ones once read, so that a fault does
+    /// not leave the injected calls' values in them.
     fn restore(&self) {
         regs::set(self.tid, &self.saved);
         if let Some(v) = &self.vectors {
@@ -997,13 +995,12 @@ mod regs {
         a
     }
 
-    /// `r` set for a call of `func` with `args`, the stack at `sp`, which
-    /// holds the return address (`_ret`, pushed by the caller); not in a
-    /// system call any more, and with the direction flag clear, as the
-    /// calling convention has a function entered (found by a review: a
-    /// thread stopped in a system call its own code made between `std`
-    /// and `cld` had the calls' string instructions run backwards). The
-    /// frame puts the thread's own flag back.
+    /// `r` set for a call of `func` with `args`, the stack at `sp`, which holds
+    /// the return address (`_ret`, pushed by the caller); not in a system call
+    /// any more, and with the direction flag clear, as the calling convention
+    /// has a function entered: a thread stopped in a system call its own code
+    /// made between `std` and `cld` would otherwise run the calls' string
+    /// instructions backwards. The frame puts the thread's own flag back.
     pub fn set_call(r: &mut Regs, func: u64, args: [u64; 6], sp: u64, _ret: u64) {
         (r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9) = (args[0], args[1], args[2], args[3], args[4], args[5]);
         (r.rsp, r.rip, r.rax, r.orig_rax) = (sp, func, 0, u64::MAX);
@@ -1419,17 +1416,16 @@ impl Drop for Thread {
     }
 }
 
-/// Lets thread `tid` of process `pid`, traced by this thread, go: a
-/// stopped thread is detached (`PTRACE_DETACH`). One that died under the
-/// trace (the program killed during an injection, say) cannot be, and is
-/// collected instead (`waitid` for its exit). The kernel does not release
-/// a traced thread when it ends, as it does an untraced one: it keeps it a
-/// zombie that only its tracer sees, until the tracer waits for it or
-/// ends. Meanwhile the program's parent cannot reap the program: its main
-/// thread, if it is that thread, is a zombie only the tracer sees, and is
-/// otherwise reaped only once the program's other threads are gone. found
-/// by a review: a shell or a supervisor waited for a program killed during
-/// an injection until memlive ended.
+/// Lets thread `tid` of process `pid`, traced by this thread, go: a stopped
+/// thread is detached (`PTRACE_DETACH`). One that died under the trace (the
+/// program killed during an injection, say) cannot be, and is collected instead
+/// (`waitid` for its exit). The kernel does not release a traced thread when it
+/// ends, as it does an untraced one: it keeps it a zombie that only its tracer
+/// sees, until the tracer waits for it or ends. Meanwhile the program's parent
+/// cannot reap the program: its main thread, if it is that thread, is a zombie
+/// only the tracer sees, and is otherwise reaped only once the program's other
+/// threads are gone. A shell or a supervisor would wait for a program killed
+/// during an injection until memlive ended.
 ///
 /// Collected, a thread other than the main one is released, and the
 /// program's parent is told of the main thread if it was the last; the
@@ -1809,11 +1805,11 @@ mod tests {
         assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
     }
 
-    /// The environment does not hang an injection: this test program, run
-    /// again with `MLV_INJECT_PAUSE` set, makes its call in another process
-    /// and ends (found by a review: the variable hung every injection at
-    /// its first call, in release builds too; tests set the pause with
-    /// [`pause_after_first_call`] now).
+    /// The environment does not hang an injection: this test program, run again
+    /// with `MLV_INJECT_PAUSE` set, makes its call in another process and ends.
+    /// Only a test sets the pause, with [`pause_after_first_call`]: the
+    /// testbed's stand-in calls it when it sees the variable, which this
+    /// library never reads.
     #[test]
     fn the_environment_does_not_pause_an_injection() {
         let mut run = std::process::Command::new(std::env::current_exe().expect("this test program"))
@@ -2176,14 +2172,12 @@ mod tests {
         )
     }
 
-    /// The calls run with the direction flag clear, as the calling
-    /// convention has a function entered, whatever the thread's; and a call
-    /// that faults, after it changed the vector registers, leaves the thread
-    /// its own back, the flag and the vector registers with the general
-    /// ones (found by a review: the calls ran with the flag as found, and a
-    /// fault put back the general registers alone). The thread, a child of the
-    /// test's, waits in `pause` in code of its own with the flag set and a
-    /// pattern in its SSE registers ([`hold`]).
+    /// The calls run with the direction flag clear, as the calling convention
+    /// has a function entered, whatever the thread's; and a call that faults,
+    /// after it changed the vector registers, leaves the thread its own back,
+    /// the flag and the vector registers with the general ones. The thread, a
+    /// child of the test's, waits in `pause` in code of its own with the flag
+    /// set and a pattern in its SSE registers ([`hold`]).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn calls_run_with_the_direction_flag_clear_and_a_fault_puts_the_vectors_back() {

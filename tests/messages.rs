@@ -133,10 +133,9 @@ int main(void) {
 }
 "#;
 
-/// What collection says after the program's end, here the losses of the
-/// agent reader's last round, is printed and logged by `record` as the
-/// recording keeps it (found by a review): what `record` reports lost
-/// is the recording's ledger, whole.
+/// What collection says after the program's end, here the losses of the agent
+/// reader's last round, is printed and logged by `record` as the recording
+/// keeps it: what `record` reports lost is the recording's ledger, whole.
 #[test]
 fn losses_said_after_the_programs_end_are_printed_and_logged() {
     // SAFETY: geteuid has no preconditions.

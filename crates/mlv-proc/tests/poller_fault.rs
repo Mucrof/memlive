@@ -1,7 +1,8 @@
 //! A poller that fails stops the layers it alone fed, as it fails: none while
 //! eBPF traces the address space, whose snapshots it only backs up, but the
-//! mappings and the threads once the eBPF reader failed and it took over. A
-//! review found them decided as it started. A binary of its own:
+//! mappings and the threads once the eBPF reader failed and it took over;
+//! which layers those are is decided when it fails, not when it starts. A
+//! binary of its own:
 //! `MEMLIVE_PANIC`, which makes the poller fail as it starts, is read once a
 //! process.
 

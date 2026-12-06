@@ -1056,10 +1056,10 @@ unsafe fn check_heartbeat(beat: u64, now: u64) {
 /// has stood still by this process's clock: 0 if it moved since the agent
 /// last saw it. Its value, a time on memlive's clock, is compared only with
 /// what the agent saw of it before, never with the agent's clock, which in
-/// another time namespace may be offset from memlive's (the wait for room
-/// in a full ring compared them until a review found it: with the program's
-/// clock behind, its threads waited for as long as the clocks were apart
-/// once memlive was gone). The time is stored before the value: a thread
+/// another time namespace may be offset from memlive's: compared with it,
+/// a program whose clock is behind would have its threads wait for room in
+/// a full ring for as long as the clocks are apart once memlive is gone.
+/// The time is stored before the value: a thread
 /// that sees the value sees when it moved, or later.
 #[inline(always)]
 fn beat_still_ns(beat: u64, now: u64) -> u64 {
@@ -1764,11 +1764,11 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
 
 /// Loaded into a running program, the agent passes the program's calls of
 /// dlclose on to the definition they were bound to, found as
-/// `next::look_up_in_program` finds the malloc family's (found by a review):
-/// `RTLD_NEXT` from a library opened late gives the C library's dlclose, past a
-/// library that interposes it, whose own bookkeeping then missed every call the
-/// program made through the agent. Called before the program's calls can reach
-/// the agent, and before it points any symbol at itself.
+/// `next::look_up_in_program` finds the malloc family's. `RTLD_NEXT` from a
+/// library opened late would give the C library's dlclose, past a library that
+/// interposes it, whose own bookkeeping would then miss every call the program
+/// made through the agent. Called before the program's calls can reach the
+/// agent, and before it points any symbol at itself.
 unsafe fn look_up_dlclose_in_program() {
     let f = got::definition(c"dlclose");
     if f != 0 {
@@ -1813,11 +1813,10 @@ pub unsafe extern "C" fn memlive_agent_attach(fd: c_int, lib_fd: c_int) -> c_int
     if slots == 0 {
         // No slot taken (all sealed, say): memlive gives the load up and
         // closes the memory files, so the agent stops now, without their
-        // descriptors (found by a review: it stayed started, libraries
-        // opened later bound to it, when it stopped by itself it closed the
-        // descriptors' numbers again, whatever files the program had opened
-        // under them since, and every later load found it started and
-        // failed).
+        // descriptors. Left started, libraries opened later would bind to it;
+        // when it stopped by itself it would close the descriptors' numbers
+        // again, whatever files the program had opened under them since; and
+        // every later load would find it started and fail.
         got::forget_files();
         stop(false);
     }

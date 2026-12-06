@@ -382,9 +382,10 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
 /// A terminal that hangs up ends `memlive run --record` and `memlive
 /// record` as quitting does, and the recording and the log say why the
 /// session ended. The interface's terminal hangs up as soon as it asks the
-/// terminal where its cursor is, if it does, which it once did as it
-/// started, waiting then for ever; `record` printed its report to the
-/// terminal gone, and Rust's printing panics when a write fails.
+/// terminal where its cursor is, if it asks, and it must not then wait for
+/// the answer for ever; `record` prints its report to a terminal that is
+/// gone, and must not use Rust's printing, which panics when a write
+/// fails.
 #[test]
 fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
     let dir = Dir::new("hangup");
@@ -416,8 +417,7 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
 /// its session ignores SIGHUP (`trap "" HUP`), so the kernel's SIGHUP, which
 /// goes to the leader, never reaches `record`. It goes on recording while
 /// what it prints goes to a dead terminal, finishes its recording as its
-/// program ends, and exits with success: a write that fails is no panic (a
-/// review found it ending with one at its next line).
+/// program ends, and exits with success: a write that fails is no panic.
 #[test]
 fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
     let dir = Dir::new("hangup-unsaid");

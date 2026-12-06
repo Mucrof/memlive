@@ -2266,8 +2266,8 @@ mod tests {
     /// threads degraded past a comparison with /proc only if no comparison
     /// can find what it lost: a thread's start or end, an exec. A name, a
     /// stack pointer or the stack a clone gave a thread, the next
-    /// comparison or record corrects (a review found that the loss of any
-    /// kept them degraded for the rest of the session).
+    /// comparison or record corrects, so losing one must not keep the
+    /// threads degraded for the rest of the session.
     #[test]
     fn only_a_lost_start_end_or_exec_keeps_the_threads_degraded_past_a_sync() {
         let heals = [
@@ -2288,8 +2288,8 @@ mod tests {
     }
 
     /// A reader that fails tells the target and every child it reports,
-    /// which lose what it collected for them too (a review found the
-    /// children told nothing: their heap went stale unmarked).
+    /// which lose what it collected for them too: told nothing, a child's
+    /// heap would go stale unmarked.
     #[test]
     fn a_readers_fault_reaches_every_child_it_reports() {
         struct Children(Vec<SyncSender<Message>>);

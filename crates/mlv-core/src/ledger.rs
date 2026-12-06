@@ -839,11 +839,10 @@ mod tests {
         assert_eq!(l.count(Loss::AgentRing), 9);
     }
 
-    /// A thread's end lost in the eBPF ring is not found by a comparison
-    /// with /proc: the poller tells only what changed since its own last
-    /// list, and a thread that came and went between two stays in the
-    /// model. The threads stay degraded; the mappings heal (a review
-    /// found the threads healed).
+    /// A thread's end lost in the eBPF ring is not found by a comparison with
+    /// /proc: the poller tells only what changed since its own last list, and a
+    /// thread that came and went between two stays in the model. The threads
+    /// stay degraded; the mappings heal.
     #[test]
     fn threads_whose_records_did_not_fit_do_not_heal_at_a_sync() {
         let mut l = Ledger::default();

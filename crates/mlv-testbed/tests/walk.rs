@@ -573,10 +573,9 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
         in_use.len() - blocks.len()
     );
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
-    // Killed a quarter of the way through a walk of the whole heap, by the
-    // time the walk before took: the walk reads part of the heap, then
-    // nothing (a review saw "damaged at ADDRESS: unreadable chunk
-    // header").
+    // Killed a quarter of the way through a walk of the whole heap, by the time
+    // the walk before took: the walk reads part of the heap, then nothing, and
+    // must not report "damaged at ADDRESS: unreadable chunk header".
     walker.requester().send(WalkBound::Whole).expect("asking for another walk of the whole heap");
     std::thread::sleep(said / 4);
     child.0.kill().expect("killing heap-cases");

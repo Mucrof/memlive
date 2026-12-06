@@ -104,9 +104,9 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// A viewer connected to serve. What is sent to it waits in its outbox,
 /// which a thread of its own writes to its connection: a viewer that reads
 /// slowly, or not at all, holds up no lock, no other viewer's greeting and
-/// not serve's end (a review found that a viewer that read nothing stopped
-/// every viewer's stream, kept new viewers from their greeting and serve
-/// from ending when told to). The streams wait for room in its outbox, as
+/// not serve's end. Written to directly, a viewer that read nothing would
+/// stop every viewer's stream, keep new viewers from their greeting and
+/// keep serve from ending when told to. The streams wait for room in its outbox, as
 /// the collectors wait for room in a full ring, so that a viewer that
 /// reads loses nothing; one that has read nothing for [`STALL`] while they
 /// waited is let go, with a message.
@@ -733,37 +733,36 @@ impl Process {
         }
     }
 
-    /// The process exited: its handles go, which act on it by its pid, a pid
-    /// that names another process once this one has been reaped, and every
-    /// request from now on is answered that the program has ended.
+    /// The process exited: its handles go, which act on it by its pid, a
+    /// pid that names another process once this one has been reaped, and
+    /// every request from now on is answered that the program has ended.
     fn exited(&self) {
         self.exited.store(true, Ordering::Relaxed);
         drop(lock(&self.handles).take());
     }
 
-    /// Takes out of `events` what may be of another process than this one
-    /// (found by a review): the copies of memory and the heap walks made by
-    /// its pid, if it has ended by now, since the pid may name the process
-    /// that got it next; and everything after its end, in this batch or
-    /// since an earlier one, which as root eBPF goes on tracing by the pid.
-    /// A copy goes with the mark it was asked for, as when a copy fails.
-    /// Gives the warnings that say what was not kept, and that a viewer's
-    /// mark after the end was not set.
+    /// Takes out of `events` what may be of another process than this one: the
+    /// copies of memory and the heap walks made by its pid, if it has ended by
+    /// now, since the pid may name the process that got it next; and everything
+    /// after its end, in this batch or since an earlier one, which as root eBPF
+    /// goes on tracing by the pid. A copy goes with the mark it was asked for,
+    /// as when a copy fails. Gives the warnings that say what was not kept, and
+    /// that a viewer's mark after the end was not set.
     ///
     /// Of a process that has come to run as another user (see
-    /// [`target::Pin::changed_owner`]), which its own user may no longer
-    /// read, nothing is sent from the program it executed as that user
-    /// on, nor, if no such program is in the batch, from the batch in
-    /// which the change was seen on (found by a review): its copies and
-    /// walks are taken out as after its end, and the viewers are told.
+    /// [`target::Pin::changed_owner`]), which its own user may no longer read,
+    /// nothing is sent from the program it executed as that user on, nor, if no
+    /// such program is in the batch, from the batch in which the change was
+    /// seen on: its copies and walks are taken out as after its end, and the
+    /// viewers are told.
     ///
     /// The names of a stack seen before an end (in `model`, or earlier in
     /// the batch), which the symbolizer gives once it has read the files
     /// mapped, often after the end, are kept: the symbolizer reads by the
     /// pid no more once the program has ended (not so once it runs as
     /// another user). Everything else taken out without a warning of
-    /// its own is counted, for [`Unsent`] to say (a review found nearly
-    /// every stack served without its names).
+    /// its own is counted, for [`Unsent`] to say. Dropping the names too
+    /// would serve nearly every stack without its names.
     fn unless_ended(&self, events: &mut Vec<mlv_core::Event>, model: &Model) -> TakenOut {
         let lost = lost(&self.pin);
         let mut notes = Vec::new();
@@ -820,9 +819,9 @@ impl Process {
                 _ => None,
             })
             .collect();
-        // What a viewer asked for is said to it alone, as a refusal is; to none
-        // if it went; to every viewer, as before, if serve no longer knows who
-        // asked.
+        // What a viewer asked for is said to it alone, as a refusal is
+        //; to none if it went; to every viewer, as
+        // before, if serve no longer knows who asked.
         let mut answers = Vec::new();
         let mut tell = |at: Option<usize>, text: String| match at.and_then(|at| askers.get(at).cloned()).flatten() {
             Some(Some(viewer)) => answers.push((viewer, text)),
@@ -1020,11 +1019,11 @@ fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
 #[cfg(feature = "collect")]
 const MARK_LABEL_MAX: usize = 256;
 
-/// `label`, of a viewer's copy, as a refusal says it back to the viewer:
-/// cut to [`MARK_LABEL_MAX`] bytes, at a character's boundary, with an
-/// ellipsis. A copy is refused before its label is looked at, about a
-/// process that ended or that serve does not serve (a review had a label
-/// of 64 MiB said back whole).
+/// `label`, of a viewer's copy, as a refusal says it back to the viewer: cut to
+/// [`MARK_LABEL_MAX`] bytes, at a character's boundary, with an ellipsis. A
+/// copy is refused before its label is looked at, about a process that ended or
+/// that serve does not serve, so a label of 64 MiB would otherwise be said back
+/// whole.
 #[cfg(feature = "collect")]
 fn said_back(label: &str) -> std::borrow::Cow<'_, str> {
     if label.len() <= MARK_LABEL_MAX {
@@ -1368,8 +1367,8 @@ impl Server {
     /// process serve collects from; otherwise why serve does not follow
     /// it. A viewer names the child, and serve, which may be root, reads
     /// and stops what it follows: any process a viewer named would be
-    /// reached (a review found that a viewer could name any process while
-    /// nothing followed children from their fork). The parent is read by
+    /// reached, even while nothing follows children from their fork. The
+    /// parent is read by
     /// the child's pid after the pin was made, so it is the pinned child's
     /// if the pin still holds its pid after the read; and the pid the
     /// kernel gives is the parent serve collects from if that one has not
@@ -1397,9 +1396,9 @@ impl Server {
             return Err(format!("its parent, process {parent}, has ended"));
         }
         // Nor a child of another user than the program's, which executed a
-        // set-user-ID program, say: serve would read what that user may not, as
-        // the agent's reader refuses it. The children of a program of root's
-        // are any user's.
+        // set-user-ID program, say: serve would read what that user may not
+        //, as the agent's reader refuses it. The
+        // children of a program of root's are any user's.
         match (self.owner, pin.owner()) {
             (Some(0), _) => Ok(pin),
             (Some(program), Some(owner)) if owner == program => Ok(pin),
@@ -1548,10 +1547,10 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     let terminal = started.then(saved_terminal).flatten();
     // With -f, the tracer and the agent follow children from their fork.
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
-    // Ended while serve waited for its first viewer, the process may have
-    // given its pid to another, root's maybe, which collecting by the pid
-    // would stop for a heap walk, and load the agent into with --alloc-via
-    // agent (found by a review): nothing starts.
+    // Ended while serve waited for its first viewer, the process may have given
+    // its pid to another, root's maybe, which collecting by the pid would stop
+    // for a heap walk, and load the agent into with --alloc-via agent: nothing
+    // starts.
     if pin.ended() {
         bail!("process {pid} ended before collection started");
     }
@@ -2392,12 +2391,12 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "the program was stopped");
     }
 
-    /// A viewer's copy of memory is bounded as its mark is (found by a
-    /// review): its label, which goes into the stream with the copy and its
-    /// mark, to every viewer and recording, has at most [`MARK_LABEL_MAX`]
-    /// bytes, and its range is not empty. One that is not is refused, with
-    /// why, to that viewer alone, and nothing of it enters the stream; a
-    /// copy asked for after it is made, and both viewers get it.
+    /// A viewer's copy of memory is bounded as its mark is: its label, which
+    /// goes into the stream with the copy and its mark, to every viewer and
+    /// recording, has at most [`MARK_LABEL_MAX`] bytes, and its range is not
+    /// empty. One that is not is refused, with why, to that viewer alone, and
+    /// nothing of it enters the stream; a copy asked for after it is made, and
+    /// both viewers get it.
     #[test]
     fn a_viewers_copy_is_bounded_as_its_mark_and_refused_to_it_alone() {
         let socket = std::env::temp_dir().join(format!("memlive-test-{}-copies.sock", std::process::id()));
@@ -2458,11 +2457,10 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
-    /// A copy refused because the one before is still being made, or
-    /// because the collectors cannot stop the program, is said to the
-    /// viewer that asked alone (found by a review): before, the refusal
-    /// went into the stream, and every viewer's interface counted it
-    /// against the marks it waited for.
+    /// A copy refused because the one before is still being made, or because
+    /// the collectors cannot stop the program, is said to the viewer that asked
+    /// alone. Put into the stream, the refusal would be counted by every
+    /// viewer's interface against the marks it waited for.
     #[test]
     fn a_copy_refused_is_said_to_its_viewer_alone() {
         let live = Program::sleep();
@@ -2569,13 +2567,13 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
-    /// Serve follows only a child of a process it collects from, as the
-    /// kernel says (found by a review): while nothing follows children
-    /// from their fork, as when polling without root, a viewer could name
-    /// any process as a child, and serve, which may be root, read and
-    /// stopped it for the viewer. A process that is not the target's child
-    /// is refused, with why, and so is the target's child named with a
-    /// parent serve does not collect from; the target's child is followed.
+    /// Serve follows only a child of a process it collects from, as the kernel
+    /// says: while nothing follows children from their fork, as when polling
+    /// without root, a viewer could otherwise name any process as a child, and
+    /// serve, which may be root, would read and stop it for the viewer. A
+    /// process that is not the target's child is refused, with why, and so is
+    /// the target's child named with a parent serve does not collect from; the
+    /// target's child is followed.
     #[test]
     fn serve_follows_only_a_child_the_kernel_confirms() {
         let shell = Program::shell("sleep 1000 & wait");
@@ -2619,9 +2617,9 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
-    /// Serve follows as many processes as the interface shows, the target
-    /// with them, and refuses more, saying why (found by a review): each
-    /// has collectors of its own, and a viewer named any number.
+    /// Serve follows as many processes as the interface shows, the target with
+    /// them, and refuses more, saying why: each has collectors of its own, and
+    /// a viewer could otherwise name any number.
     #[test]
     fn serve_follows_no_more_processes_than_the_interface_shows() {
         let shell = Program::shell(&format!("for i in $(seq {MAX_PROCESSES}); do sleep 1000 & done; wait"));
@@ -2708,12 +2706,11 @@ mod tests {
     /// traces without root: a stream of some MiB a second.
     const BUSY: &str = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
 
-    /// A viewer that reads nothing holds up nobody (found by a review): a
-    /// viewer that connects meanwhile is greeted at once; the one that
-    /// reads nothing is let go once it has read nothing for [`STALL`] while
-    /// the stream waited for room with it; and the stream goes on to the
-    /// viewer that reads. Before, serve wrote to each viewer under the
-    /// stream's lock, and waited for ever.
+    /// A viewer that reads nothing holds up nobody: a viewer that connects
+    /// meanwhile is greeted at once; the one that reads nothing is let go once
+    /// it has read nothing for [`STALL`] while the stream waited for room with
+    /// it; and the stream goes on to the viewer that reads. Serve does not
+    /// write to a viewer under the stream's lock, which would wait for ever.
     #[test]
     fn a_viewer_that_reads_nothing_holds_up_nobody() {
         let socket = std::env::temp_dir().join(format!("memlive-test-{}-stall.sock", std::process::id()));
@@ -2772,12 +2769,11 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
-    /// Viewers that read nothing hold the stream for [`STALL`] in all, not
-    /// for [`STALL`] each (found by a review): the streams wait for room
-    /// with each viewer in turn, and each wait gave its viewer [`STALL`]
-    /// from its own start, so that the second viewer, which had stopped
-    /// reading as early as the first, was let go [`STALL`] after the
-    /// first. Now the time is counted from when each last read.
+    /// Viewers that read nothing hold the stream for [`STALL`] in all, not for
+    /// [`STALL`] each: the streams wait for room with each viewer in turn, and
+    /// the time is counted from when each viewer last read, not from the start
+    /// of its wait, so a second viewer that stopped reading as early as the
+    /// first is let go with it, not [`STALL`] after it.
     #[test]
     fn viewers_that_read_nothing_hold_the_stream_for_one_stall_in_all() {
         let (first, _first_end) = viewer_pair();
@@ -2798,10 +2794,9 @@ mod tests {
         assert!(held < STALL + STALL / 2, "the stream waited {held:?} for two viewers that read nothing");
     }
 
-    /// An answer waits for the frame being written at most, not behind
-    /// the streams' frames (found by a review): with four frames of stream
-    /// waiting, the first of them being written, a reply put into the
-    /// outbox after them comes second.
+    /// An answer waits for the frame being written at most, not behind the
+    /// streams' frames: with four frames of stream waiting, the first of them
+    /// being written, a reply put into the outbox after them comes second.
     #[test]
     fn answers_go_ahead_of_the_streams() {
         let (viewer, mut theirs) = viewer_pair();
@@ -2818,9 +2813,8 @@ mod tests {
         assert_eq!(order, [false, true, false, false, false]);
     }
 
-    /// A copy refused before its label is looked at says the label back
-    /// cut to [`MARK_LABEL_MAX`] bytes, at a character's boundary (a
-    /// review had one of 64 MiB said back whole).
+    /// A copy refused before its label is looked at says the label back cut to
+    /// [`MARK_LABEL_MAX`] bytes, at a character's boundary, even one of 64 MiB.
     #[test]
     fn a_refused_copy_says_its_label_back_cut() {
         let (viewer, mut theirs) = viewer_pair();
@@ -2838,12 +2832,11 @@ mod tests {
         }
     }
 
-    /// A viewer that went leaves no connection behind (found by a review):
-    /// serve's end of it stayed in the target's list of viewers until a
-    /// frame was next sent to them, which a quiet target may never do, so
-    /// that viewers that came and went kept a descriptor each. Serve's
-    /// ends of its connections are the sockets with its path in
-    /// /proc/net/unix, but the one it listens on.
+    /// A viewer that went leaves no connection behind. Serve's end of it must
+    /// not stay in the target's list of viewers until a frame is next sent to
+    /// them, which a quiet target may never do, or viewers that came and went
+    /// would keep a descriptor each. Serve's ends of its connections are the
+    /// sockets with its path in /proc/net/unix, but the one it listens on.
     #[test]
     fn a_viewer_that_went_leaves_no_connection_behind() {
         let quiet = Program::sleep();
@@ -2877,9 +2870,9 @@ mod tests {
         server.join().unwrap().unwrap();
     }
 
-    /// Serve serves at most [`MAX_VIEWERS`] viewers at once (found by a
-    /// review): one more is refused before any greeting, told why if it
-    /// reads; once one goes, another is served.
+    /// Serve serves at most [`MAX_VIEWERS`] viewers at once: one more is
+    /// refused before any greeting, told why if it reads; once one goes,
+    /// another is served.
     #[test]
     fn serve_serves_at_most_max_viewers() {
         let (_program, _pid, socket, server) = serve_sleep("viewers");
@@ -3180,13 +3173,12 @@ mod tests {
         (Viewer::start(&ours, 0).unwrap(), theirs)
     }
 
-    /// What serve reads of a process by its pid is the process's only
-    /// while it has not ended (found by a review): once the pid names
-    /// another process, as when the program ended and a later one got its
-    /// pid, a read and a scan are refused, and a copy of memory and a heap
-    /// walk made by the pid are taken out of the stream, with the copy's
-    /// mark, each with a warning. The process served here holds a pin of
-    /// one that has ended, and the pid of one that runs.
+    /// What serve reads of a process by its pid is the process's only while it
+    /// has not ended: once the pid names another process, as when the program
+    /// ended and a later one got its pid, a read and a scan are refused, and a
+    /// copy of memory and a heap walk made by the pid are taken out of the
+    /// stream, with the copy's mark, each with a warning. The process served
+    /// here holds a pin of one that has ended, and the pid of one that runs.
     #[test]
     fn nothing_is_read_once_the_pid_names_another_process() {
         let _alone = lock(&SCANS);
@@ -3267,15 +3259,15 @@ mod tests {
         );
     }
 
-    /// Nothing of a process's stream after its end reaches a viewer (found
-    /// checking the fixes of a review): as root, eBPF goes on tracing by the
-    /// pid of a process that has ended, and serve sent what it traced of the
-    /// process given that pid next, root's maybe, to every viewer. What follows
-    /// the end, in its batch and in later ones, is taken out; of what a viewer
-    /// waits for, a copy and a heap walk are said not to be made, and a
-    /// viewer's mark not to be set. The names of the stacks seen before the end
-    /// stay, which the symbolizer gives later, after the end for most stacks of
-    /// a program that ends at once; what else is taken out is counted.
+    /// Nothing of a process's stream after its end reaches a viewer: as root,
+    /// eBPF goes on tracing by the pid of a process that has ended, and serve
+    /// must not send what it traced of the process given that pid next, root's
+    /// maybe, to every viewer. What follows the end, in its batch and in later
+    /// ones, is taken out; of what a viewer waits for, a copy and a heap walk
+    /// are said not to be made, and a viewer's mark not to be set. The names of
+    /// the stacks seen before the end stay, which the symbolizer gives later,
+    /// after the end for most stacks of a program that ends at once; what else
+    /// is taken out is counted.
     #[test]
     fn nothing_after_the_end_reaches_a_viewer() {
         let live = Program::sleep();
@@ -3368,11 +3360,12 @@ mod tests {
         assert_eq!(out.unsent, 2);
     }
 
-    /// What a viewer asked for and that is not made is said to it alone, as a
-    /// refusal is: a copy and a mark taken out as after the process's end went
-    /// to every viewer, whose interfaces count the marks they wait for, and a
-    /// copy that failed too. Here one viewer asks for a copy and another for a
-    /// mark of the same label, both of which come after the end.
+    /// What a viewer asked for and that is not made is said to it alone
+    ///, as a refusal is: a copy and a mark taken out as
+    /// after the process's end went to every viewer, whose interfaces count
+    /// the marks they wait for, and a copy that failed too. Here one viewer
+    /// asks for a copy and another for a mark of the same label, both of
+    /// which come after the end.
     #[test]
     fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
         let live = Program::sleep();
@@ -3458,13 +3451,13 @@ mod tests {
         assert!(other.contains(" 1 event ") && other.contains("another user"), "{other}");
     }
 
-    /// A process that comes to run as another user, one its own may not
-    /// read, is served no more from then on (found by a review): a process
-    /// served that executed a set-user-ID program was read, as root, by
-    /// any process of its user. Here the program makes itself undumpable,
-    /// which gives its files in /proc to root as a set-user-ID program's
-    /// are: a read of its memory is refused, saying why, its stream is cut
-    /// at the program it executed, and nothing of later batches is sent.
+    /// A process that comes to run as another user, one its own may not read,
+    /// is served no more from then on: a process served that executed a
+    /// set-user-ID program must not stay readable, as root, by any process of
+    /// its user. Here the program makes itself undumpable, which gives its
+    /// files in /proc to root as a set-user-ID program's are: a read of its
+    /// memory is refused, saying why, its stream is cut at the program it
+    /// executed, and nothing of later batches is sent.
     #[test]
     fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
         use std::io::{BufRead, Write};

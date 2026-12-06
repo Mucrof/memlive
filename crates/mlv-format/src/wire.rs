@@ -251,11 +251,10 @@ pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
     postcard::from_bytes(&read_body(r, MAX_FRAME)?).map_err(invalid)
 }
 
-/// Reads a request of a viewer, refused before it is decoded if its frame
-/// is larger than [`MAX_REQUEST`], or than [`SMALL_REQUEST`] for anything
-/// but a leak scan: a request costs serve its frame and what that decodes
-/// to (a review had serve take a frame of up to 256 MiB, whose blocks
-/// decoded to about eight times as much).
+/// Reads a request of a viewer, refused before it is decoded if its frame is
+/// larger than [`MAX_REQUEST`], or than [`SMALL_REQUEST`] for anything but a
+/// leak scan: a request costs serve its frame and what that decodes to, and a
+/// leak scan's blocks decode to about eight times their frame.
 pub fn read_request(r: &mut impl Read) -> io::Result<ToServer> {
     let body = read_body(r, MAX_REQUEST)?;
     match leak_scan_blocks(&body) {
@@ -337,10 +336,10 @@ mod tests {
     }
 
     /// A request larger than serve takes is refused before it is read or
-    /// decoded (found by a review): past [`MAX_REQUEST`], or past
-    /// [`SMALL_REQUEST`] if it is not a leak scan, or a leak scan of more
-    /// than [`MAX_REACH_BLOCKS`] blocks, from their count. The largest
-    /// leak scan of [`MAX_REACH_BLOCKS`] blocks is taken.
+    /// decoded: past [`MAX_REQUEST`], or past [`SMALL_REQUEST`] if it is not a
+    /// leak scan, or a leak scan of more than [`MAX_REACH_BLOCKS`] blocks, from
+    /// their count. The largest leak scan of [`MAX_REACH_BLOCKS`] blocks is
+    /// taken.
     #[test]
     fn requests_larger_than_serve_takes_are_refused_before_they_are_decoded() {
         let refused = |frame: Vec<u8>| {

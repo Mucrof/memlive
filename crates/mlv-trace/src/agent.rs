@@ -517,12 +517,11 @@ impl Agent {
     }
 }
 
-/// Functions of the C library a thread must not be stopped in, nor be
-/// called from, to call dlopen: the malloc family (its arena locks), the
-/// dynamic loader's entry points (its lock), and fork (which takes both).
-/// And the wait for one of the C library's own locks, an arena's among
-/// them, which malloc's internal functions reach with no return address
-/// into malloc (found by a review; see
+/// Functions of the C library a thread must not be stopped in, nor be called
+/// from, to call dlopen: the malloc family (its arena locks), the dynamic
+/// loader's entry points (its lock), and fork (which takes both). And the wait
+/// for one of the C library's own locks, an arena's among them, which malloc's
+/// internal functions reach with no return address into malloc (see
 /// `mlv_proc::inject::Thread::at_safe_point`).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const UNSAFE_FUNCTIONS: [&str; 31] = [
@@ -774,9 +773,9 @@ const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent i
 /// program at a system call the injection or the agent makes in it, or a thread
 /// whose mode cannot be read. Every thread's `/proc/PID/task/TID/status` is
 /// read, as bytes: a filter may be one thread's own (a sandboxed worker's), and
-/// a name that is not UTF-8 is no reason to see none (both found by a review,
-/// when the process's status alone was read, as text, which such a name failed,
-/// and the check passed).
+/// a name that is not UTF-8 is no reason to see none. Reading the process's
+/// status alone, as text, would miss one thread's filter, and pass the check on
+/// such a name.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn seccomp_blocker(pid: u32) -> Option<String> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
@@ -808,14 +807,14 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
 /// under no seccomp filter: each thread in turn, the main one first, then
 /// all again a few milliseconds later, for at most a second.
 ///
-/// A thread under seccomp is passed over, looked at once it is stopped and
-/// can no longer put itself under a filter: the calls made through it, the
-/// executable mapping of the parking page first, may be ones its filter
-/// kills the program for. The load refuses a program with such a thread
-/// before it gets here, but the detach, as memlive ends, did not look: a
-/// thread that had put itself under a filter since the load was chosen, and the
-/// program killed with SIGSYS as the page was mapped (found by a review, with a
-/// filter that kills on an executable `mmap`).
+/// A thread under seccomp is passed over, looked at once it is stopped and can
+/// no longer put itself under a filter: the calls made through it, the
+/// executable mapping of the parking page first, may be ones its filter kills
+/// the program for. The load refuses a program with such a thread before it
+/// gets here, but a thread may put itself under a filter after the load: chosen
+/// for the detach, as memlive ends, its filter could kill the program with
+/// SIGSYS as the page is mapped (with a filter that kills on an executable
+/// `mmap`, say).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Thread> {
     use crate::cfi::Rule;
@@ -1266,9 +1265,9 @@ impl Reader {
     /// the agent left in the header (records never read, and drops not reported
     /// yet), and says that allocations are no longer traced.
     fn agent_stopped(&mut self) {
-        // Until a review found it, what the next report would have said
-        // was dropped: up to a second of records of unknown processes,
-        // slots sealed, and processes refused.
+        // Report what the next report would have said first, or it is lost:
+        // up to a second of records of unknown processes, slots sealed, and
+        // processes refused.
         self.report_losses();
         self.send(true);
         let h = self.shared.header();

@@ -133,8 +133,8 @@ mod tests {
         assert!(exit_report(&ends[1..]).is_empty());
     }
 
-    /// A count of one is said in the singular (a review found "1
-    /// records" and "1 children").
+    /// A count of one is said in the singular: "1 record", not "1 records",
+    /// and "1 child", not "1 children".
     #[test]
     fn a_count_of_one_is_said_in_the_singular() {
         let mut ledger = Ledger::default();
