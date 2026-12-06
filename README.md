@@ -62,11 +62,23 @@ only system directories, so `sudo memlive` would not find the binary in
   [crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md)). Without them the
   build warns and memlive reads `/proc` instead, as root too.
 
-Mappings, pages and threads are watched in any program. The heap views need
-a program on glibc's malloc (glibc 2.30 to 2.43); programs on other
-allocators such as jemalloc or mimalloc have their allocations traced too
-(see [MANUAL.md](MANUAL.md#call-stacks-and-other-allocators)). Run
-`memlive doctor` to see what your machine allows.
+Run `memlive doctor` to see what your machine allows.
+
+## Languages and allocators
+
+Mappings, pages and threads are watched in any program. Allocations are
+traced in:
+
+- **C and C++**, including every form of `new` and `delete`.
+- **Rust**, whose default allocator is glibc's malloc. Programs on the
+  `mimalloc` or `tikv-jemallocator` crates are traced as root.
+- **Other malloc libraries**: jemalloc and mimalloc with or without root;
+  tcmalloc linked into the program, as root.
+
+The heap walk, and the arena and Malloc tabs built on it, read glibc's own
+records (glibc 2.30 to 2.43), so they are for programs on glibc's malloc.
+memlive says when it cannot trace a program's allocator. The
+[manual](MANUAL.md#languages-and-allocators) has the full table.
 
 ## Usage
 

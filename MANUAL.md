@@ -14,6 +14,7 @@ and the Help tab (`?`) of a running session lists every key.
 - [Keys](#keys)
 - [What it shows](#what-it-shows)
 - [With or without root](#with-or-without-root)
+- [Languages and allocators](#languages-and-allocators)
 - [Recording, replay and export](#recording-replay-and-export)
 - [Options and environment](#options-and-environment)
 - [Annotating your program](#annotating-your-program)
@@ -405,7 +406,7 @@ loading it can still disturb the program: one stopped with SIGSTOP is set
 running, and a thread that cannot be stopped within two seconds stays traced
 until memlive ends. The cost per call is shown live in the header.
 
-### Call stacks and other allocators
+### Call stacks
 
 **In a program memlive starts**, or attaches to through the agent, call
 stacks are walked with the call frame information compilers emit for every
@@ -420,15 +421,34 @@ only where every function on the stack keeps one.
 code without them, memlive unwinds from a copy of the stack above each
 call, as far as that copy reaches.
 
-**Other allocators.** Programs on a malloc library such as jemalloc or
-mimalloc are traced too, their C++ operators new and delete included:
-without root, the preload agent calls their allocator after recording each
-call. As root, uprobes also follow an allocator linked into the program
-(tcmalloc built in, or the C functions Rust's allocator crates call) and
-static programs, which the agent cannot be loaded before. Without root,
-memlive says that their allocations are not traced. A program stripped of
-its symbol table hides the functions of Rust's allocator crates from both
-methods; memlive then says their allocations are not traced, as root too.
+## Languages and allocators
+
+Mappings, pages and threads are watched in any program. What
+memlive sees of allocations depends on the allocator the program uses:
+
+| Program | Allocations traced | How |
+|---|---|---|
+| C on glibc's malloc | yes, with or without root | the preload agent (`run`) or uprobes (as root). Everything memlive shows works, heap walk included. |
+| C++ | yes, with or without root | all twenty forms of `operator new` and `delete`. libstdc++'s operators call glibc's malloc, which is traced; a malloc library's own operators are traced directly. |
+| Rust, default allocator | yes, with or without root | Rust's default allocator calls glibc's malloc, so it is traced as C is. |
+| Rust on the `mimalloc` or `tikv-jemallocator` crate | as root | the crate calls its own C functions, never malloc, so the agent does not see them; uprobes are put on those functions. Without root memlive says the allocator is not traced. |
+| jemalloc, mimalloc as shared libraries | yes, with or without root | the agent records each call, then passes it on to the library. |
+| tcmalloc, or another malloc, linked into the executable | as root | uprobes on the executable's functions. A malloc in the executable wins over every library, the agent included, so without root memlive says it is not traced. |
+| Statically linked programs | as root | uprobes; a static program has no dynamic loader to load the agent. |
+| A stripped program on a Rust allocator crate | no | without a symbol table there are no functions to probe. memlive looks for the allocator's own messages in the file and says it is linked but not traced. |
+| A Rust global allocator that never calls malloc and has no C functions (a bump allocator, say) | no | there is nothing to hook. |
+
+The test programs built against glibc, jemalloc, mimalloc and tcmalloc, and
+the Rust ones on the mimalloc and jemalloc crates, match their own
+accounting per allocation site.
+
+**What is glibc-only.** The heap walk reads glibc's own records (glibc 2.30
+to 2.43, linked dynamically or statically). So do the views built on it:
+the blocks from before tracing started when attaching, the Stats tab's
+arenas, bloat and fragmentation, and the Malloc tab. A program on another
+allocator started with `run` is traced from its first allocation, so no
+block is missing; when attaching to one, only the blocks allocated since
+memlive came are known.
 
 ## Recording, replay and export
 
@@ -580,7 +600,7 @@ These apply to `run`, `record` and `serve`:
 | Option | Effect |
 |---|---|
 | `--on-full drop` | when a thread's ring to memlive is full, drop and count its calls; the heap view may then be wrong. By default the program waits until memlive has read them, which loses nothing. |
-| `--unwind fp` | walk call stacks by frame pointers alone (see [Call stacks](#call-stacks-and-other-allocators)) |
+| `--unwind fp` | walk call stacks by frame pointers alone (see [Call stacks](#call-stacks)) |
 | `--no-free-stacks` | leave out the call stack of each free. It saves about a tenth of what the agent costs, but a double free then has only one stack. |
 | `run -o FILE`, `record --program-output FILE` | send the program's output to a file, which is appended to, or to a terminal, `/dev/null` or a named pipe |
 
