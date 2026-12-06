@@ -12,6 +12,30 @@ memlive top                  # pick one from a list, by memory or by growth
 memlive run -- cmd args      # start a program and watch it from its first instruction
 ```
 
+`memlive run -- python3 examples/memdemo.py` watches a small demo: in a
+loop it maps memory and touches it page by page, gives half of it back,
+maps memory that takes no RAM, and starts threads.
+
+In the interface, `h` `j` `k` `l` or the arrows move the cursor (with Shift,
+by eight), `+` or Enter zooms in four times around it and `-` out, `0` fits
+the whole address space and `Z` the mapping under the cursor, `=` sets the
+size of a cell (4K, 2M, any power of two), `[` `]` jump between mappings,
+`g` goes to an address, to a mapping by its name, or to a function or
+variable of the program, `/` finds blocks by size, thread, site or name (`n`
+`N`: the next, the previous), and `q` quits (a program memlive started ends
+with it). `1` to `7` or Tab switch tabs: the map; Mappings, every mapping
+sorted by address, size, RSS or swap (`s`); Sites, the allocation sites by
+live bytes, blocks, allocations or growth, each opened into its call paths
+(`l`); Threads; Events, every change, filtered with `f`; Stats, per arena;
+Malloc, glibc's own records; and Help (`?`).
+
+On the map, `D` draws four times as many cells as half blocks, `C` draws
+them in tiles of 8×8 (a Hilbert layout) that keep nearby addresses together,
+`b` draws contours between mappings and `F` flashes what changed in the last
+second. `v` selects a range, to ask about several cells at once; `s` shows
+only the site under the cursor; `d` takes a baseline and colors what grew or
+shrank since; `w` watches a cell, and playback stops when it changes.
+
 ## What it shows
 
 - **Mappings**: every mapping of the address space, folded so that the
@@ -36,9 +60,10 @@ memlive run -- cmd args      # start a program and watch it from its first instr
   program in a container included). Attaching, the walk stops the program
   for 100 ms at most: a heap too large to walk in that time is left out,
   and the status says which; `A` then walks the whole heap, the program
-  stopped for as long as that takes. Sites, threads and arenas get tabs and
-  statistics (bloat, fragmentation, and how much of the bloat
-  `malloc_trim(0)` would give back), and diffs between two moments. The
+  stopped for as long as that takes. Sites and threads get tabs, arenas the
+  statistics of the Stats tab (bloat, fragmentation, and how much of the
+  bloat `malloc_trim(0)` would give back), and all of them diffs between
+  two moments. The
   Malloc tab shows what glibc's own records said at the latest walk (`W`):
   its thresholds, each arena's memory and free lists (bins), each thread's
   cache. Per site: how long its
@@ -70,7 +95,7 @@ click moves the cursor, a drag selects, the wheel zooms
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
-| Allocations | `run`: the preload agent (about 50 ns a call) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until memlive ends), until the last fixes to its loading are made. The cost is shown live |
+| Allocations | `run`: the preload agent (about 0.2 µs a call, with its call stack) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until memlive ends), until the last fixes to its loading are made. The cost is shown live |
 | Heap walk, pointer scans | programs memlive started | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
@@ -85,24 +110,58 @@ collecting for a viewer to come back; `memlive view --record FILE` records
 what it shows. `memlive doctor [PID]` reports what this machine allows and
 what tracing costs on it.
 
-Call stacks of a program memlive starts, or attaches to through the
-agent, are walked with the call frame information that compilers emit
-for every function, so they are whole whether or not the program keeps
-frame pointers (plain `gcc -O2` and Rust's release builds do not): about
-0.1 to 0.25 µs a call, its rules found once per return address and kept.
-`--unwind fp` walks frame pointers alone, a little cheaper, and exact
-only where every function on the stack keeps one. Attached as root
+Call stacks of a program memlive starts, or attaches to through the agent,
+are walked with the call frame information that compilers emit for every
+function, so they are whole whether or not the program keeps frame pointers
+(plain `gcc -O2` and Rust's release builds do not): about 0.1 to 0.25 µs a
+call, its rules found once per return address and kept. `--unwind fp`
+(`run`, `record`, `serve`) walks frame pointers alone, a little cheaper, and
+exact only where every function on the stack keeps one. Attached as root
 through uprobes, stacks follow frame pointers, and memlive unwinds the
-frames of code without them from a copy of the stack above each call, as
-far as it reaches. Programs on a malloc library such as jemalloc
-or mimalloc are traced too, their C++ operators new and delete included:
-without root the preload agent calls their allocator after recording each
-call. As root, uprobes also follow an allocator linked into the program
-(tcmalloc built in, or the C functions Rust's allocator crates call) and
-static programs, which the agent cannot come before; without root memlive
-says that their allocations are not traced. A program stripped of its
-symbol table hides the functions of Rust's allocator crates from both:
-memlive then says that their allocations are not traced, as root too.
+frames of code without them from a copy of the stack above each call, as far
+as it reaches. Programs on a malloc library such as jemalloc or mimalloc are
+traced too, their C++ operators new and delete included: without root the
+preload agent calls their allocator after recording each call. As root,
+uprobes also follow an allocator linked into the program (tcmalloc built in,
+or the C functions Rust's allocator crates call) and static programs, which
+the agent cannot come before; without root memlive says that their
+allocations are not traced. A program stripped of its symbol table hides the
+functions of Rust's allocator crates from both: memlive then says that
+their allocations are not traced, as root too.
+
+## Options
+
+`memlive COMMAND --help` lists every option with its default. Those that
+change what `attach`, `top`, `run`, `record` and `serve` collect, and what
+it costs:
+
+- `--via auto|ebpf|poll` chooses how changes to the address space are
+  followed, `--alloc-via auto|agent|uprobes` how allocations are traced,
+  and `--alloc state` keeps only the set of live blocks, read once a
+  second, with no history between reads, for programs that allocate
+  millions of times a second (eBPF only; `--alloc off` traces none).
+- `--min-alloc 4K` leaves out smaller allocations (with eBPF, and from the
+  agent under `record --level filtered`), and `--no-free-stacks` the call
+  stack of each free, which costs less but leaves a double free with one
+  stack.
+- `--on-full drop` drops and counts the calls of a thread whose ring is
+  full, and the heap view may then be wrong; by default the program waits
+  until memlive has read them, which loses nothing.
+- `--hz` sets how many times a second the mapping list is read (10),
+  `--smaps-every` every how many seconds each mapping's RSS, PSS and swap
+  are;
+  `--no-smaps` and `--no-pages` leave those and the page scans out, and
+  `--no-heap-walk` the walk at attach.
+- `--log FILE` appends every message of the session to a file, with its
+  time and process.
+- `run -o FILE` sends the program's output to a file, a terminal or a pipe
+  (`record --program-output` too), and `serve --socket PATH` puts the
+  socket elsewhere than in `/run/user/UID`.
+- `MEMLIVE_REORDER_MS` sets how long events are held to put the threads'
+  events in order (60 ms). A machine that stalls threads for longer, an
+  emulated one say, delivers some late, and the model then counts frees of
+  blocks it never saw allocated: `MEMLIVE_REORDER_MS=200` holds them
+  longer, at the cost of showing them later.
 
 ## Trust model
 
@@ -192,11 +251,15 @@ stood still for five seconds, and an injection interrupted by its death.
 ## Recording
 
 Every live session keeps a rewind buffer: `space` pauses, `<` `>` move by a
-second, `,` `.` by an event, `$` returns to the present while recording
-goes on. `t` shows the timeline full screen (RSS, the live heap and events
-a second, with the marks): `+` `-` zoom around its cursor, Enter shows the
-cursor's moment. To keep a session, add `--record FILE` to `attach` or `run`, or
-record without the interface:
+second, `,` `.` by an event, `$` returns to the present while recording goes
+on, `^` goes back to its start, `(` `)` halve or double the speed of
+playback, and `m` sets a mark, `'` jumps to the next. The buffer is kept in
+your runtime directory (`/run/user/UID`, in RAM on most systems), else the
+temporary directory, and takes at most half its free space and 1 GiB
+(`--rewind-limit`); `--no-dvr` keeps none. `t` shows the timeline full
+screen (RSS, the live heap and events a second, with the marks): `+` `-`
+zoom around its cursor, Enter shows the cursor's moment. To keep a session,
+add `--record FILE` to `attach` or `run`, or record without the interface:
 
 ```
 memlive record -o out.mlvr --duration 10m -- cmd args
@@ -214,16 +277,23 @@ filtered level keeps only the heap blocks allocated through a function
 (`--site`), by a thread (`--thread`) or of a size (`--min-alloc`), with
 their frees and everything else the program did. The flight recorder
 (`--keep-last`) keeps only the latest minutes and writes a recording only
-when something worth keeping happens (`--save-on`): the resident memory,
-the heap or a site above a limit, a mark the program sets, `kill -USR1` to
-memlive, the program's crash or end. It saves the minutes before and a few
-seconds after (`--after`), and goes on for the next time. A recording ends with a
-summary of its timeline and of what each part touched, so that a replay
-opens at once and the history of an address (`B`) reads only the parts
-that hold it. Recordings survive a crash up
-to their last complete chunk. A pprof export with `--range` gives, per call
-stack, what was allocated in the window and what of it is still live at its
-end; `jsonl` writes the events, one JSON object per line, for scripts.
+when something worth keeping happens (`--save-on`, repeated for several):
+the resident memory, the heap or a site above a limit (`rss>2G`, `heap>1G`,
+`site:NAME>100M`), a mark the program sets (`mark`, `mark:LABEL`),
+`kill -USR1` to memlive (`signal`), the program's crash or end (`crash`,
+`exit`); without `--save-on`, a crash or the signal. It saves the minutes
+before and a few seconds after (`--after`) to the file of `-o`, then to
+`NAME-2.mlvr` and so on, and goes on for the next time. A recording ends with
+a summary of its timeline and of what each part touched, so that a replay
+opens at once and the history of an address (`B`) reads only the parts that
+hold it. Recordings survive a crash up to their last complete chunk. `pprof`
+exports the live heap per call stack, and with `--range` what was allocated
+in the window and what of it is still live at its end; `chrome` the
+counters, threads and marks over time, as JSON for Perfetto or
+`chrome://tracing`; `csv` the mappings and live blocks; `jsonl` the events,
+one JSON object per line, for scripts. An export is written next to the
+recording, under its name with the format's extension (`.pb.gz`, `.json`,
+`.csv`, `.jsonl`), unless `-o` names a file.
 
 ## Programs can describe themselves
 
@@ -238,12 +308,15 @@ as root.
 cargo build --release
 ```
 
-builds `target/release/memlive` with stable Rust (1.88 or later: edition
-2024 with let chains), including the preload agent. The eBPF programs need a nightly
-toolchain with `rust-src` and `bpf-linker` (see `crates/mlv-ebpf/README.md`);
-without them the build warns and memlive polls /proc instead.
-`MEMLIVE_NO_EBPF=1` skips them on purpose. Linux on x86-64 or 64-bit ARM
-(aarch64), glibc for the allocator layer.
+builds `target/release/memlive` with stable Rust 1.98 or later (which aya,
+the library that loads the eBPF programs, needs), including the preload
+agent. The eBPF programs need a nightly toolchain with `rust-src` and
+`bpf-linker` (see `crates/mlv-ebpf/README.md`); without them the build warns
+and memlive polls /proc instead. `MEMLIVE_NO_EBPF=1` skips them on
+purpose. Linux on x86-64 or 64-bit ARM (aarch64), glibc for the allocator
+layer; the root tests pass on Linux 6.6, 6.12 and 7.0, and `memlive doctor`
+says what another kernel allows. The binary carries the agent and the eBPF
+programs inside it, so it can be copied to another machine on its own.
 
 On an ARM machine the same command builds for it. From an x86-64 machine,
 with Debian's or Ubuntu's `gcc-aarch64-linux-gnu` installed (and
@@ -278,13 +351,17 @@ cargo test --workspace --release
 
 runs everything that needs no root, the launch test of the preload agent
 included. The tests that trace with eBPF, stop threads or use idle page
-tracking need root; build them, then run each from `crates/mlv-testbed`:
+tracking need root. Build them, then run each with sudo from
+`crates/mlv-testbed`, one test at a time, by the path cargo prints for it:
 
 ```
 cargo test -p mlv-testbed --release --no-run
+#  Executable tests/heap.rs (target/release/build/mlv-testbed/HASH/out/heap-HASH)
 cd crates/mlv-testbed
-sudo ../../target/release/build/mlv-testbed/*/out/heap-[0-9a-f]* --test-threads=1  # and drift, walk, access, ...
+sudo ../../target/release/build/mlv-testbed/HASH/out/heap-HASH --test-threads=1
 ```
+
+and so on for drift, walk, access and the others.
 
 Three scripts there run what a single machine cannot: `glibc-matrix.sh`
 walks the heap of the C++ testbed built in containers of other
