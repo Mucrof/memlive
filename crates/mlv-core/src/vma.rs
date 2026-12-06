@@ -46,9 +46,9 @@ impl fmt::Display for Perms {
 
 /// What a mapping is used for. Drives the default colors of the grid.
 ///
-/// The classification is a best effort from what `/proc/<pid>/maps` exposes;
-/// later milestones refine it with event attribution (for example, telling a
-/// glibc arena apart from any other anonymous mapping).
+/// The classification is a best effort from what `/proc/<pid>/maps` exposes.
+/// Tracing refines it: a mapping made while a thread was inside malloc
+/// becomes [`VmaKind::Malloc`] rather than [`VmaKind::Anon`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VmaKind {
     /// File-backed and executable: program or library text.

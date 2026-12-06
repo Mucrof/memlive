@@ -9,7 +9,7 @@
 //! races between threads happen constantly. Then everything stops, the program
 //! prints how many of each call succeeded (`calls mmap N munmap N mprotect N
 //! mremap N madvise N`), then `quiet`, on stdout, and sleeps until it is
-//! killed, leaving its mappings in place for comparison with /proc/<pid>/maps.
+//! killed, leaving its mappings in place for comparison with `/proc/<pid>/maps`.
 //!
 //! `mlv-testbed alloc-threads THREADS ROUNDS` runs THREADS threads that each
 //! allocate a 64-byte block with malloc and free it at once, ROUNDS times,

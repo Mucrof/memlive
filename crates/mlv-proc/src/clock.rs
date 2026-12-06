@@ -1,9 +1,9 @@
 //! The single clock every event is stamped with.
 
-/// CLOCK_MONOTONIC in nanoseconds. This is the same clock as the kernel's
-/// `bpf_ktime_get_ns` and as `clock_gettime(CLOCK_MONOTONIC)` in the target,
-/// which is what will let events from eBPF, the preload agent and /proc
-/// polling be merged on one timeline in later milestones.
+/// CLOCK_MONOTONIC in nanoseconds. eBPF stamps its events with the same
+/// clock (`bpf_ktime_get_ns`), and so does the preload agent
+/// (`clock_gettime(CLOCK_MONOTONIC)` in the target), so events from eBPF,
+/// the agent and /proc polling fall on one timeline.
 pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid, writable timespec.

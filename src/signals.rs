@@ -1,17 +1,18 @@
 //! Leaving cleanly when a signal says so: SIGTERM, which `kill` and service
 //! managers send, and SIGHUP, which a terminal sends when it closes (an SSH
-//! session that ends, a window closed). Either used to end memlive at once,
-//! leaving behind an agent loaded into the program, or a program it started.
-//! With a handler, memlive stops as when the user quits: the agent is
-//! detached, a program it started is stopped, and recordings are finished.
+//! session that ends, a window closed). memlive then stops as when the user
+//! quits: the agent is detached from the program, a program memlive
+//! started is stopped, and recordings are finished. Without the handler,
+//! either signal would end memlive at once and leave those behind.
 //!
-//! The handler only sets a flag, which the modes poll where they already
-//! watch for the user quitting: the interface's event loop (through
-//! `mlv_tui::LEAVE`), and `record` and `serve` through their own. A terminal
-//! that hangs up also makes its descriptors dead; the interface notices
-//! that directly (`mlv_tui::input_hung_up`, which this flag backs up), so
-//! that its input library does not spin on the end-of-file a dead terminal
-//! returns.
+//! The handler only sets a flag. The modes poll it where they already watch
+//! for the user quitting: the interface's event loop (through
+//! `mlv_tui::LEAVE`), and `record` and `serve` through their own loops.
+//!
+//! A terminal that hangs up also leaves its descriptors dead. The interface
+//! notices that directly, since its wait for input reports the hang-up, and
+//! the flag backs that up. Either way its input library does not spin on the
+//! end-of-file a dead terminal keeps returning.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 

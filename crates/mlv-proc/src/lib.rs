@@ -12,7 +12,6 @@ pub mod doctor;
 pub mod exit;
 pub mod heapwalk;
 pub mod idle;
-/// Calls made by a thread of a running program.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod inject;
 pub mod launch;

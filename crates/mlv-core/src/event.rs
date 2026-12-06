@@ -36,7 +36,7 @@ pub struct Event {
 pub enum Source {
     /// Diff of two `/proc/<pid>/maps` (or task list) snapshots.
     ProcPoll,
-    /// A page-table scan through /proc/<pid>/pagemap.
+    /// A page-table scan through `/proc/<pid>/pagemap`.
     PageScan,
     /// The launcher, for process start and exit.
     Launcher,

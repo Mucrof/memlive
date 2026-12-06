@@ -47,7 +47,7 @@ pub fn kernel_version(release: &str) -> Option<(u32, u32)> {
 }
 
 /// Looks up `CONFIG_<name>` in the kernel's build configuration, which most
-/// distributions ship as /boot/config-<release>.
+/// distributions ship as `/boot/config-<release>`.
 fn kernel_config(release: &str, name: &str) -> Option<bool> {
     let text = fs::read_to_string(format!("/boot/config-{release}")).ok()?;
     let key = format!("CONFIG_{name}=");

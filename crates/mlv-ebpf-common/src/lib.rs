@@ -437,9 +437,10 @@ mod user {
 /// launched program with LD_PRELOAD) and memlive.
 ///
 /// memlive creates a memory file (memfd) and passes its descriptor to the
-/// program, which inherits it. The file holds a [`Header`], then
-/// [`Header::slots`] per-thread rings, then one shared fallback ring. Each
-/// ring is a [`RingHeader`] followed by its bytes.
+/// program, which inherits it. The file holds a [`Header`](agent::Header),
+/// then [`Header::slots`](agent::Header::slots) per-thread rings, then one
+/// shared fallback ring. Each ring is a [`RingHeader`](agent::RingHeader)
+/// followed by its bytes.
 ///
 /// A thread claims a ring of its own on its first allocator call and gives
 /// it back when it exits. Only that thread writes into the ring and only
@@ -449,10 +450,10 @@ mod user {
 /// made from a signal handler while the thread was already in the agent
 /// share the fallback ring, under a spin lock.
 ///
-/// Records are a [`RecordHeader`] followed by `nframes` return addresses,
-/// written contiguously modulo the ring size, each starting at a multiple of
-/// 8 bytes. `head` and `tail` count bytes since the ring was last reset, so
-/// `head - tail` is what is waiting.
+/// Records are a [`RecordHeader`](agent::RecordHeader) followed by
+/// `nframes` return addresses, written contiguously modulo the ring size,
+/// each starting at a multiple of 8 bytes. `head` and `tail` count bytes
+/// since the ring was last reset, so `head - tail` is what is waiting.
 #[cfg(not(target_arch = "bpf"))]
 pub mod agent {
     use core::sync::atomic::{AtomicU32, AtomicU64};

@@ -57,7 +57,7 @@ enum Command {
     /// Watch a running process.
     ///
     /// Works without root for processes of the same user: the address-space
-    /// map comes from /proc/<pid>/maps, which needs only read access.
+    /// map comes from `/proc/<pid>/maps`, which needs only read access.
     /// Allocations are traced only as root, with eBPF uprobes (a few
     /// microseconds per call). `--alloc-via agent` loads the preload agent
     /// into the program instead (well under a microsecond per call); it is
