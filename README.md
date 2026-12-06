@@ -96,7 +96,7 @@ click moves the cursor, a drag selects, the wheel zooms
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from /proc, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each frame |
 | Allocations | `run`: the preload agent (about 0.2 µs a call, with its call stack) | `attach`: eBPF uprobes (about 6 µs a call). `--alloc-via agent` loads the preload agent into the running program instead (about 0.21 µs a call on the busy C++ test program; a program it executes then starts with the agent), but not into static programs or programs with a malloc linked into their executable. The agent is not the default for now: in rare cases loading it can still disturb the program (one stopped with SIGSTOP is set running, and a thread that cannot be stopped within two seconds stays traced until memlive ends), until the last fixes to its loading are made. The cost is shown live |
-| Heap walk, pointer scans | programs memlive started | any process |
+| Heap walk, pointer scans | programs memlive started (any of yours where `kernel.yama.ptrace_scope` is 0) | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
 `sudo memlive serve PID` collects as root and `memlive view SOCKET` shows it
@@ -302,21 +302,72 @@ moments. It costs nothing when memlive is not there, works through the
 preload agent under `memlive run`, and through USDT probes when attaching
 as root.
 
+## Requirements
+
+To run memlive:
+
+- Linux on x86-64 or 64-bit ARM (aarch64), with glibc, and a kernel with
+  pages of 4 KiB: memlive counts memory in them, and does not watch
+  programs on a kernel built with pages of 16 or 64 KiB (it says so;
+  replaying works anywhere).
+- Without root, nothing more: the table under Privileges says what memlive
+  then sees. Reading a program's memory (heap walks, pointer scans, the hex
+  view) needs the kernel's leave to trace it, which
+  `kernel.yama.ptrace_scope` gives for the programs memlive starts when it
+  is 1 (Ubuntu's default), for any of your processes when it is 0, and to
+  no one, root included, when it is 3. In a container, root also needs
+  `CAP_SYS_PTRACE`.
+- As root, eBPF tracing needs a memlive built with its eBPF programs and a
+  kernel whose lockdown, if it is on, does not block tracing, with uprobes
+  to trace malloc when attaching. It is tested on Linux 6.6, 6.12 and 7.0.
+- Newer kernels do more: Linux 6.7 and later scan page residency faster,
+  and 6.11 and later look up mappings faster. Access heat needs idle page
+  tracking, and write heat the soft-dirty bits, which arm64 kernels do not
+  keep so far.
+- The allocator layer is for programs on glibc (the heap walk reads glibc
+  2.30 to 2.43); mappings, pages and threads are watched in any program.
+- A terminal with 256 colors (24-bit color where `COLORTERM` says so), and
+  a font with braille and block characters.
+
+`memlive doctor` checks the kernel's side of this on a machine, and under
+sudo also tries to load the eBPF programs.
+
+To build it:
+
+- Rust 1.98 or later, stable, which aya, the library that loads the eBPF
+  programs, needs; and a C compiler, gcc or clang, with which Rust links
+  and which builds the zstd and xz libraries memlive includes (xz is
+  linked from the system instead where pkg-config finds it).
+- For the eBPF programs, a nightly toolchain with `rust-src`, and
+  `bpf-linker` (see `crates/mlv-ebpf/README.md`). Without them the build
+  warns and memlive polls /proc instead, as root too;
+  `MEMLIVE_NO_EBPF=1` leaves them out on purpose.
+- To build for ARM on an x86-64 machine, `gcc-aarch64-linux-gnu` and Rust's
+  `aarch64-unknown-linux-gnu` target (see Building).
+
+To run the tests:
+
+- Python 3, gcc and g++.
+- For some tests, which are skipped without them: glibc's static library,
+  for the walk of a static program; jemalloc, mimalloc and tcmalloc's
+  static library, for programs on other allocators (on Ubuntu `libc6-dev`,
+  `libjemalloc-dev`, `libmimalloc-dev` and `libgoogle-perftools-dev`); and
+  network access at the first build, for the allocator crates of the Rust
+  test programs.
+- For the tests that need root, sudo, and for those that trace with eBPF a
+  memlive built with its eBPF programs; for the three scripts under
+  Testing, podman, virtme-ng and QEMU.
+
 ## Building
 
 ```
 cargo build --release
 ```
 
-builds `target/release/memlive` with stable Rust 1.98 or later (which aya,
-the library that loads the eBPF programs, needs), including the preload
-agent. The eBPF programs need a nightly toolchain with `rust-src` and
-`bpf-linker` (see `crates/mlv-ebpf/README.md`); without them the build warns
-and memlive polls /proc instead. `MEMLIVE_NO_EBPF=1` skips them on
-purpose. Linux on x86-64 or 64-bit ARM (aarch64), glibc for the allocator
-layer; the root tests pass on Linux 6.6, 6.12 and 7.0, and `memlive doctor`
-says what another kernel allows. The binary carries the agent and the eBPF
-programs inside it, so it can be copied to another machine on its own.
+builds `target/release/memlive`, with the preload agent and, where the
+tools for them are installed, the eBPF programs. The binary carries both
+inside it, so it can be copied to another machine of the same architecture
+whose glibc is as recent as the build machine's.
 
 On an ARM machine the same command builds for it. From an x86-64 machine,
 with Debian's or Ubuntu's `gcc-aarch64-linux-gnu` installed (and
@@ -326,12 +377,12 @@ with Debian's or Ubuntu's `gcc-aarch64-linux-gnu` installed (and
 cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
-builds `target/aarch64-unknown-linux-gnu/release/memlive`, with its agent and
-eBPF programs. Two things differ on ARM: write heat needs the kernel's
+builds `target/aarch64-unknown-linux-gnu/release/memlive`, with its agent
+and eBPF programs. Two things differ on ARM: write heat needs the kernel's
 soft-dirty bits, which arm64 kernels do not keep so far, so `c` skips it
-there (`memlive doctor` says whether a kernel keeps them); and memlive
-counts memory in pages of 4 KiB, so it does not watch programs on kernels
-built with pages of 16 or 64 KiB (it says so; replaying works anywhere).
+there (`memlive doctor` says whether a kernel keeps them); and some ARM
+kernels are built with pages of 16 or 64 KiB, on which memlive does not
+watch programs (see Requirements).
 
 ```
 cargo build --release --no-default-features
@@ -370,6 +421,12 @@ kernels in virtual machines (virtme-ng), and `arm64-machine.sh` runs every
 test, root tests included, in an emulated 64-bit ARM machine (QEMU) booting
 Ubuntu's arm64 kernel, for an x86-64 machine (see the script for how it is
 set up and what the tests are built with).
+
+On a slow machine, a virtual or an emulated one, two variables give the
+tests that time themselves more room: `MLV_WALK_LIMIT_MS`, how long a test
+of the heap walk may take from attaching to a complete map (1500 ms), and
+`MLV_STORM_SCALE`, how many times longer the testbed's storms of calls run.
+The scripts set what their machines need.
 
 `cargo run --release -p mlv-core --example apply_bench` and `sequence_bench`
 measure the model and the sequencer.
