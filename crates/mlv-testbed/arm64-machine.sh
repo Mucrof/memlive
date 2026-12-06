@@ -120,7 +120,8 @@ INIT
 }
 
 # The second disk: the arm64 build's test binaries and programs (hard
-# links), at the path they were built for, and mlv-run.sh for $1.
+# links), at the path they were built for, with the frame snapshots and the
+# golden recordings the tests read, and mlv-run.sh for $1.
 stage() {
     set -e
     local stage=$dir/stage tests
@@ -129,8 +130,9 @@ stage() {
     ln "$build/memlive" "$build/mlv-testbed" "$stage/$build/"
     find "$build/build" -path "*/out/*" -type f -perm -u+x ! -name "*.so" ! -name "*.d" ! -path "*-target/*" |
         while read -r f; do mkdir -p "$stage/$(dirname "$f")" && ln "$f" "$stage/$f"; done
-    mkdir -p "$stage/crates/mlv-tui/tests" "$stage/crates/mlv-testbed"
+    mkdir -p "$stage/crates/mlv-tui/tests" "$stage/crates/mlv-format/tests" "$stage/crates/mlv-testbed"
     cp -r crates/mlv-tui/tests/snapshots "$stage/crates/mlv-tui/tests/"
+    cp -r crates/mlv-format/tests/fixtures "$stage/crates/mlv-format/tests/"
     # The newest binary of each test of each crate: earlier builds leave
     # theirs in the build directory.
     tests=$(cd "$stage" && find "$build/build" -type f -regextype egrep -regex ".*/out/[a-z_-]+-[0-9a-f]{16}" \
