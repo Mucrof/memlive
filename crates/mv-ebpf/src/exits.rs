@@ -8,7 +8,7 @@ use aya_ebpf::macros::{kprobe, tracepoint};
 use aya_ebpf::programs::{ProbeContext, TracePointContext};
 use mv_ebpf_common::{kind, lost};
 
-use crate::{TARGETS, config, emit, field, simple, tracked};
+use crate::{config, emit, field, simple, tracked};
 
 /// `do_exit(code)`, which every thread runs as it ends: `code` is the
 /// status as `wait` reports it, the same in every thread once one of them
@@ -27,18 +27,20 @@ pub fn exit_code(ctx: ProbeContext) -> u32 {
 /// sent it SIGKILL, or found one ending already (an exit or a fatal signal
 /// under way), which it marks without a kill: the user side counts the
 /// mark only for an end by SIGKILL. It runs in the task that ran out of
-/// memory, anywhere on the system, so the victim is looked up by the pid
-/// the tracepoint names: the thread the killer took the memory map from,
-/// the process's leader unless that one has exited already, or the task
-/// that ran out of memory itself when it is ending. TARGETS knows a
-/// process by its leader's pid: another thread's mark is missed, and its
-/// end reads as a plain SIGKILL.
+/// memory, anywhere on the system, and names the victim by the pid of one
+/// of its threads: the one the killer took the memory map from, the
+/// process's leader unless that one has exited already, or the task that
+/// ran out of memory itself when it is ending. Every mark goes to the user
+/// side, which tells the target's by its threads (`Exits` in mv-trace):
+/// `TARGETS` knows a process by its leader's pid alone, and no longer
+/// knows a target whose every thread ended between the killer's SIGKILL
+/// and its mark, which the killer makes right after. Marks are as rare as
+/// the killer's kills.
 #[tracepoint]
 pub fn oom_victim(ctx: TracePointContext) -> u32 {
     let Some(cfg) = config() else { return 0 };
     let victim: i32 = field(&ctx, cfg.oom_victim_pid);
-    // SAFETY: reading a map of plain integers.
-    if victim <= 0 || unsafe { TARGETS.get(&(victim as u32)) }.is_none() {
+    if victim <= 0 {
         return 0;
     }
     let victim = victim as u32;

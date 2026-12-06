@@ -48,6 +48,13 @@ const TRACED_GRACE: Duration = Duration::from_millis(150);
 /// it, when its status is not readable while it is a zombie.
 const REAP_WAIT: Duration = Duration::from_secs(1);
 
+/// How long the poller waits for the out-of-memory killer's mark once eBPF
+/// has said that the process ended by SIGKILL: the killer marks its victim
+/// right after sending the signal, so that a victim whose threads all
+/// ended in between has its mark come after them, a few of the tracer's
+/// reads (every 10 ms) later.
+const MARK_WAIT: Duration = Duration::from_millis(50);
+
 /// Why a zombie's status was not read when the kernel hid it.
 const HIDDEN: &str = "the kernel hid its status from mviewer while it was a zombie, as it does from a reader that \
                       may not trace the process (another user's, or one that ran a set-user-ID or set-group-ID \
@@ -63,6 +70,8 @@ struct Notes {
     status: Option<i32>,
     /// That thread was the process's last, so `status` is the process's.
     last: bool,
+    /// eBPF reports the out-of-memory killer's marks.
+    marks: bool,
     /// The out-of-memory killer chose it.
     oom: bool,
 }
@@ -135,6 +144,11 @@ impl ExitWatch {
         });
     }
 
+    /// eBPF reports the out-of-memory killer's marks.
+    pub fn set_marks(&self) {
+        self.update(|n| n.marks = true);
+    }
+
     /// The out-of-memory killer marked the target as its victim (see
     /// [`ExitWatch::info`] for what that tells).
     pub fn note_oom(&self) {
@@ -177,10 +191,15 @@ impl ExitWatch {
     }
 
     /// What eBPF said, once it has read the records of the target's last
-    /// thread (the out-of-memory killer's comes before them), or once it
-    /// had the time to.
+    /// thread, or once it had the time to; and after an end by SIGKILL,
+    /// once the out-of-memory killer's mark has come, or [`MARK_WAIT`] has
+    /// passed: the killer's mark comes before the records of its victim's
+    /// end as a rule, but after them when the victim's threads all ended
+    /// between its signal and its mark.
     fn traced_notes(&self) -> Notes {
         let start = Instant::now();
+        // When eBPF had said what it would of the end.
+        let mut told_at = None;
         loop {
             let n = self.notes();
             let waited = start.elapsed();
@@ -190,7 +209,11 @@ impl ExitWatch {
                 Some(false) => waited >= TRACED_GRACE,
             };
             if done {
-                return n;
+                let told = *told_at.get_or_insert(waited);
+                let killed = n.status.is_some_and(|s| s & 0x7f == libc::SIGKILL);
+                if !(n.marks && killed && !n.oom) || waited >= told + MARK_WAIT {
+                    return n;
+                }
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -536,6 +559,39 @@ mod tests {
         if kernel_keeps_status() {
             assert_eq!(info.signal, Some(libc::SIGTERM), "{info:?} {why:?}");
         }
+    }
+
+    /// A victim whose threads all ended between the killer's SIGKILL and
+    /// its mark has the mark come after eBPF's word on its last thread: the
+    /// end waits a moment for it, and only after an end by SIGKILL.
+    #[test]
+    fn a_mark_that_comes_after_the_end_by_sigkill_is_waited_for() {
+        let watch = Arc::new(ExitWatch::launched(4242));
+        watch.set_traced(true);
+        watch.set_marks();
+        watch.note_status(libc::SIGKILL, true);
+        let late = watch.clone();
+        let marker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            late.note_oom();
+        });
+        assert!(watch.info(None).0.oom_killed, "the mark that came 20 ms after the end");
+        marker.join().unwrap();
+        // An exit does not wait for a mark: none would count.
+        let exited = ExitWatch::launched(4242);
+        exited.set_traced(true);
+        exited.set_marks();
+        exited.note_status(3 << 8, true);
+        let start = Instant::now();
+        assert_eq!(exited.info(None).0.code, Some(3));
+        assert!(start.elapsed() < MARK_WAIT, "{:?}", start.elapsed());
+        // Nor a kill without eBPF's marks.
+        let unmarked = ExitWatch::launched(4242);
+        unmarked.set_traced(true);
+        unmarked.note_status(libc::SIGKILL, true);
+        let start = Instant::now();
+        assert!(!unmarked.info(None).0.oom_killed);
+        assert!(start.elapsed() < MARK_WAIT, "{:?}", start.elapsed());
     }
 
     /// The kernel also marks as the out-of-memory killer's victim a process

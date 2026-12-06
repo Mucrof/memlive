@@ -1763,6 +1763,19 @@ impl Reader {
                 if tgid == self.own_pid {
                     continue;
                 }
+                // The out-of-memory killer's marks, of any process: the
+                // target's are told by its threads (`exits::Exits::mark`),
+                // also once it has ended.
+                if kind == kind::OOM_VICTIM {
+                    if item.len() >= size_of::<Record>() {
+                        // SAFETY: the kernel side writes a whole `Record`
+                        // of this kind; the ring gives no alignment
+                        // guarantee, hence an unaligned read.
+                        let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                        self.exits.mark(&r);
+                    }
+                    continue;
+                }
                 // Once the program has ended, its pid may name another
                 // process (see `EndWatch`): what comes stamped after the end
                 // under its pid is not the program's.

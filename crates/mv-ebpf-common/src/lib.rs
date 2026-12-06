@@ -80,10 +80,11 @@ pub mod kind {
     /// and the status it exits with, as `wait` reports it; the last thread's is
     /// the process's.
     pub const EXIT_CODE: u32 = 30;
-    /// The out-of-memory killer marked the target as its victim
+    /// The out-of-memory killer marked a process as its victim
     /// (`oom:mark_victim`): it killed it with SIGKILL, or found it ending
-    /// already. Arg is its pid. Written by the task that ran out of memory,
-    /// with the victim's pid as its tid and tgid.
+    /// already. Arg is the pid of one of its threads, which the user side tells
+    /// the target's by. Written by the task that ran out of memory, for any
+    /// process, with that pid as its tid and tgid.
     pub const OOM_VICTIM: u32 = 31;
 }
 

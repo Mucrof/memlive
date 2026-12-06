@@ -277,14 +277,39 @@ fn an_attached_program_killed_by_the_out_of_memory_killer_is_told_so() {
         eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
         return;
     }
-    const EAT: &str = "import sys\nprint('ready', flush=True)\nsys.stdin.readline()\nheld = []\n\
-                       while True:\n    held.append(b'x' * (1 << 20))\n";
+    told_killed_for_memory(
+        "import sys\nprint('ready', flush=True)\nsys.stdin.readline()\nheld = []\n\
+         while True:\n    held.append(b'x' * (1 << 20))\n",
+    );
+}
+
+/// The same, with python3's main thread ended (`pthread_exit`) while
+/// another thread writes: the killer names that thread, by its own id,
+/// where it named the process by its leader's.
+#[test]
+fn a_program_whose_leader_exited_is_told_killed_by_the_out_of_memory_killer() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    told_killed_for_memory(
+        "import ctypes, sys, threading\nprint('ready', flush=True)\nsys.stdin.readline()\n\
+         def eat():\n    held = []\n    while True:\n        held.append(b'x' * (1 << 20))\n\
+         threading.Thread(target=eat).start()\nctypes.CDLL(None).pthread_exit(None)\n",
+    );
+}
+
+/// Runs the python3 `script`, which says "ready", waits for a line and
+/// then writes memory until the out-of-memory killer kills it, in a scope
+/// held to 64 MiB, attached as `mviewer record -p PID` attaches; checks
+/// that its end is told as the killer's.
+fn told_killed_for_memory(script: &str) {
     // `systemd-run --scope` puts itself in the new scope, then becomes
     // python3: the pid stays the test's child.
     let scope = ["--scope", "--collect", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "--"];
     let mut victim = Command::new("systemd-run")
         .args(scope)
-        .args(["python3", "-c", EAT])
+        .args(["python3", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
