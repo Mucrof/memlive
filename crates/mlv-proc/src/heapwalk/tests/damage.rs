@@ -11,9 +11,9 @@ use super::*;
 use crate::heapwalk::chunks::walk_segment;
 
 /// A size that wraps around the address space would move the walk back, and
-/// two such chunks made a loop that never ended, adding a chunk at every
-/// turn. Each step now moves forward, and the walk says where the heap is
-/// damaged.
+/// two such chunks would make a loop that never ends, adding a chunk at
+/// every turn. Each step moves forward instead, and the walk says where the
+/// heap is damaged.
 #[test]
 fn a_size_that_wraps_around_ends_the_walk() {
     let mem = Fake::default();
@@ -37,8 +37,8 @@ fn a_size_that_wraps_around_ends_the_walk() {
     assert_eq!(window(&mem).u64(u64::MAX - 3), None);
 }
 
-/// The heaps of a thread arena that link back to one walked already were
-/// walked again and again; each is walked once.
+/// The heaps of a thread arena can link back to one walked already. Each is
+/// walked once, rather than again and again.
 #[test]
 fn heaps_that_link_in_a_loop_are_walked_once() {
     let l = L;
@@ -76,11 +76,11 @@ fn heaps_that_link_in_a_loop_are_walked_once() {
 
 /// The commonest overflow of the heap, a block written past its end,
 /// reaches the top chunk's size when the block borders it; glibc aborts
-/// only at the next malloc that takes from the top. A walk in between took
-/// the top chunk as the size said, a free chunk running far past [heap],
-/// and the model then evicted every block it knew above it: the main arena
-/// is left out instead, damaged at its top, and the blocks the model knows
-/// keep their stacks.
+/// only at the next malloc that takes from the top. A walk in between that
+/// took the top chunk as its size says would find a free chunk running far
+/// past [heap], and the model would evict every block it knows above it.
+/// The main arena is left out instead, damaged at its top, and the blocks
+/// the model knows keep their stacks.
 #[test]
 fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
     use mlv_core::heap::Heap;
@@ -124,8 +124,9 @@ fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
 /// An older heap of a thread arena ends in the fencepost glibc leaves in
 /// its last 32 bytes. A header of size 0 or 16 elsewhere (zeros written
 /// past a block over the next one's header, say) is damage, named where it
-/// is, rather than the heap's end: the chunks after it went unwalked and
-/// unnamed, and the block before it was taken for free.
+/// is, rather than the heap's end. Taken for the end, it would leave the
+/// chunks after it unwalked and unnamed, and the block before it taken for
+/// free.
 #[test]
 fn a_header_of_size_0_inside_an_older_heap_is_damage() {
     let mem = Fake::default();

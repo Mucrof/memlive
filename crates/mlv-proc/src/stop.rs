@@ -837,9 +837,9 @@ pub(crate) mod tests {
     /// A thread that does not stop in time, here one waiting for its own
     /// child started with CLONE_VFORK, which the kernel stops only once
     /// that wait ends: the stop fails, and the thread, once its wait ends,
-    /// is neither stopped nor traced. Before, only the threads seen stopped
-    /// were let go; that one, still attached, stopped once its wait ended,
-    /// and stayed stopped as long as the thread that had tried lived (the
+    /// is neither stopped nor traced. If only the threads seen stopped were
+    /// let go, that one, still attached, would stop once its wait ends, and
+    /// stay stopped as long as the thread that attached to it lives (the
     /// heap walker's, for the whole session).
     #[test]
     fn a_thread_that_does_not_stop_in_time_is_let_go() {
@@ -858,9 +858,10 @@ pub(crate) mod tests {
     /// A program killed while its threads are stopped: its threads end
     /// while traced, and the kernel keeps a thread that ends so, but for
     /// the main one, until its tracer waits for it, the process with it.
-    /// Its parent, here the test, can reap it once the stop ends. Before,
-    /// letting the threads go failed for those, and the process could not
-    /// be reaped as long as the thread that had stopped it lived.
+    /// Its parent, here the test, can reap it once the stop ends. Letting
+    /// those threads go fails, so without a tracer that ends with the stop,
+    /// the process could not be reaped as long as the thread that stopped
+    /// it lives.
     #[test]
     fn a_program_killed_while_stopped_can_be_reaped() {
         let child = child_without_main_thread();

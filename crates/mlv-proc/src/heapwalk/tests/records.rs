@@ -93,9 +93,9 @@ fn the_glibc_version_is_read_from_its_banner() {
 
 /// Glibc's data is searched for malloc's parameters (and, with no thread
 /// arena, for the main arena's state) a window at a time. A program linked
-/// statically has its whole .bss there, which was read whole into
-/// memlive's memory, for as long as that took, while the program waited;
-/// past the walk's time for its steps, the search gives up.
+/// statically has its whole .bss there: read whole, all of it would land in
+/// memlive's memory, and the program would wait for as long as that takes.
+/// Past the walk's time for its steps, the search gives up.
 #[test]
 fn glibc_data_is_searched_a_window_at_a_time() {
     let img = heap_image(&L, 2, false);

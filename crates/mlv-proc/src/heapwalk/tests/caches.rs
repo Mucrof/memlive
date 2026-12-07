@@ -20,10 +20,10 @@ fn a_broken_chain_is_reported_not_guessed() {
 
 /// A thread's cache structure is read where its storage says it is, in a
 /// heap the walk left out too: the chunks it lists in the heaps walked are
-/// cached, not in use. Before, structures were looked for among the chunks
-/// walked only, and with a thread's heap left out (damaged, or not reached
-/// in time), its cached chunks in the main arena were taken for blocks in
-/// use.
+/// cached, not in use. If structures were looked for among the chunks
+/// walked only, a thread whose heap is left out (damaged, or not reached in
+/// time) would lose its structure, and its cached chunks in the main arena
+/// would be taken for blocks in use.
 #[test]
 fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
     for l in image_layouts() {
@@ -101,10 +101,10 @@ fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
 
 /// A block shaped like a cache structure that no thread's storage names is
 /// not taken for one, however its lists look: a program can make any number
-/// of them. Before, every chunk of a structure's size whose lists start at
-/// chunks of their bins' sizes was taken for one, its lists followed, and
-/// the chunks in them taken for cached ones; and the structure of a thread
-/// whose cache was empty for a block in use.
+/// of them. Taken for one, its lists would be followed, and the chunks in
+/// them taken for cached ones. A thread's structure is found through the
+/// thread's storage instead, so an empty one, whose lists tell nothing, is
+/// still a structure and not a block in use.
 #[test]
 fn a_block_shaped_like_a_cache_structure_that_no_thread_names_is_not_one() {
     let l = L;
