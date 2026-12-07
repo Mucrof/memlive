@@ -7,9 +7,7 @@ use std::sync::Arc;
 
 use mlv_core::Model;
 use mlv_core::arena::ArenaId;
-use mlv_core::heap::{
-    Allocation, FastMap, Heap, HeapError, HeapErrorKind, Lifetimes, StackId, TCACHE_STRUCT, WALKED, part_in,
-};
+use mlv_core::heap::{Allocation, FastMap, Heap, HeapError, HeapErrorKind, Lifetimes, StackId, TCACHE_STRUCT, WALKED};
 
 use crate::history::Trend;
 use mlv_core::pages::PAGE_SIZE;
@@ -78,6 +76,14 @@ struct SiteName {
     untraced: bool,
 }
 
+/// Stacks numbered below this find their site in a list; others, as the
+/// stacks of blocks a heap walk found, numbered from the top, in a map.
+/// Collectors number stacks from 1 up.
+const LISTED_STACKS: usize = 1 << 16;
+
+/// A stack whose site is not looked up yet.
+const NOT_LOOKED_UP: u32 = u32::MAX;
+
 /// Counts the live bytes of ranges by who holds them, so that a cell is
 /// drawn as the site or thread with the most bytes in it: thirty 64-byte
 /// blocks of one site outweigh a 1 KiB block of another.
@@ -86,20 +92,31 @@ struct SiteName {
 /// since they share its name and its color. A stack's site is looked up
 /// once and kept, so one `Holders` serves all the cells of a frame. In solo
 /// mode only the blocks the solo chooses are counted.
+///
+/// Drawing visits every block of every cell on screen, so a block costs a
+/// few list lookups: its stack's site by the stack's number, and its
+/// holder's bytes by a number given to each holder as it is first met.
 pub struct Holders<'h> {
     heap: &'h Heap,
     by: CountBy,
     /// The solo's site, by its index, or its thread.
     solo: Option<Holder>,
-    /// Each stack's site, as an index into `sites`.
-    site_of: FastMap<StackId, u32>,
-    /// The stack looked up last and its site: neighbouring blocks often
-    /// come from one stack.
-    last: Option<(StackId, u32)>,
+    /// Each stack's site, as an index into `sites`, by the stack's number
+    /// ([`NOT_LOOKED_UP`] if not yet); past [`LISTED_STACKS`], `far_sites`.
+    site_of: Vec<u32>,
+    far_sites: FastMap<StackId, u32>,
     sites: Vec<SiteName>,
     by_name: HashMap<Arc<str>, u32>,
-    /// The holders of the range counted last, in the order first met.
-    tally: Vec<(Holder, u64)>,
+    /// Counting by thread: each holder met, by its number, and the numbers
+    /// of threads (0 for blocks of no known thread, whose tid no thread
+    /// has).
+    threads: Vec<u32>,
+    thread_index: FastMap<u32, u32>,
+    /// Bytes counted for each holder (a site's index, or a thread's number)
+    /// in the range counted last, and the holders met there, in the order
+    /// first met.
+    bytes: Vec<u64>,
+    met: Vec<u32>,
 }
 
 impl<'h> Holders<'h> {
@@ -108,11 +125,14 @@ impl<'h> Holders<'h> {
             heap,
             by,
             solo: None,
-            site_of: FastMap::default(),
-            last: None,
+            site_of: Vec::new(),
+            far_sites: FastMap::default(),
             sites: Vec::new(),
             by_name: HashMap::new(),
-            tally: Vec::new(),
+            threads: Vec::new(),
+            thread_index: FastMap::default(),
+            bytes: Vec::new(),
+            met: Vec::new(),
         };
         h.solo = solo.map(|s| match s {
             Solo::Site(name) => Holder::Site(h.intern(name.as_str().into(), false)),
@@ -133,29 +153,58 @@ impl<'h> Holders<'h> {
 
     /// The site of `stack`, as an index into the names.
     fn site(&mut self, stack: StackId) -> u32 {
-        if let Some((s, i)) = self.last
-            && s == stack
+        let n = stack as usize;
+        if n < LISTED_STACKS
+            && let Some(&i) = self.site_of.get(n)
+            && i != NOT_LOOKED_UP
         {
             return i;
         }
-        let i = match self.site_of.get(&stack) {
-            Some(&i) => i,
-            None => {
-                let i = self.intern(site_name(self.heap, stack).into(), untraced(stack));
-                self.site_of.insert(stack, i);
-                i
+        if n >= LISTED_STACKS
+            && let Some(&i) = self.far_sites.get(&stack)
+        {
+            return i;
+        }
+        let i = self.intern(site_name(self.heap, stack).into(), untraced(stack));
+        if n < LISTED_STACKS {
+            if self.site_of.len() <= n {
+                self.site_of.resize(n + 1, NOT_LOOKED_UP);
             }
-        };
-        self.last = Some((stack, i));
+            self.site_of[n] = i;
+        } else {
+            self.far_sites.insert(stack, i);
+        }
         i
     }
 
-    /// Who holds `al`, by what this counts by.
-    fn holder(&mut self, al: &Allocation) -> Holder {
+    /// The number of the holder of `al`, by what this counts by: its site's
+    /// index, or its thread's number.
+    fn holder_of(&mut self, al: &Allocation) -> u32 {
         match self.by {
-            CountBy::Site => Holder::Site(self.site(al.stack)),
-            CountBy::Thread if untraced(al.stack) => Holder::Untraced,
-            CountBy::Thread => Holder::Thread(al.tid),
+            CountBy::Site => self.site(al.stack),
+            CountBy::Thread => {
+                let key = if untraced(al.stack) { 0 } else { al.tid };
+                match self.thread_index.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        let i = self.threads.len() as u32;
+                        self.threads.push(key);
+                        self.thread_index.insert(key, i);
+                        i
+                    }
+                }
+            }
+        }
+    }
+
+    /// The holder numbered `i`.
+    fn holder(&self, i: u32) -> Holder {
+        match self.by {
+            CountBy::Site => Holder::Site(i),
+            CountBy::Thread => match self.threads[i as usize] {
+                0 => Holder::Untraced,
+                tid => Holder::Thread(tid),
+            },
         }
     }
 
@@ -172,30 +221,35 @@ impl<'h> Holders<'h> {
 
     /// Counts the live blocks of `[start, end)`, each by its bytes there.
     pub fn count(&mut self, start: u64, end: u64) -> Held {
-        self.tally.clear();
         let mut held = Held::default();
         let mut largest = 0;
         let heap = self.heap;
-        for (a, al) in heap.overlapping(start, end) {
+        heap.for_each_part(start, end, |a, al, bytes| {
             if !self.keeps(al) {
-                continue;
+                return;
             }
-            let bytes = part_in(a, al, start, end);
             held.bytes += bytes;
             if bytes > largest {
                 (largest, held.largest) = (bytes, Some((a, *al)));
             }
-            let holder = self.holder(al);
-            match self.tally.iter_mut().find(|(h, _)| *h == holder) {
-                Some((_, b)) => *b += bytes,
-                None => self.tally.push((holder, bytes)),
+            let i = self.holder_of(al) as usize;
+            if self.bytes.len() <= i {
+                self.bytes.resize(i + 1, 0);
+            }
+            if self.bytes[i] == 0 {
+                self.met.push(i as u32);
+            }
+            self.bytes[i] += bytes;
+        });
+        let mut top: Option<(u32, u64)> = None;
+        for &i in &self.met {
+            let bytes = std::mem::take(&mut self.bytes[i as usize]);
+            if top.is_none_or(|(_, most)| bytes > most) {
+                top = Some((i, bytes));
             }
         }
-        for &(holder, bytes) in &self.tally {
-            if held.top.is_none_or(|(_, most)| bytes > most) {
-                held.top = Some((holder, bytes));
-            }
-        }
+        self.met.clear();
+        held.top = top.map(|(i, bytes)| (self.holder(i), bytes));
         held
     }
 

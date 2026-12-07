@@ -1297,6 +1297,44 @@ impl Heap {
         by_address(before.into_iter().chain(inside), self.large_overlapping(start, end))
     }
 
+    /// Calls `f` with each live block that intersects `[start, end)`, in
+    /// address order: its address, the block, and its bytes in the range
+    /// ([`part_in`]). The blocks are those of [`Heap::overlapping`], visited
+    /// in plain loops: drawing a cell by who holds its bytes visits every
+    /// block of every cell on screen.
+    pub fn for_each_part(&self, start: u64, end: u64, mut f: impl FnMut(u64, &Allocation, u64)) {
+        if start >= end {
+            return;
+        }
+        // A block within a page reaches `start` only from `start`'s page.
+        // A large block reaching `start` comes first in `large`: two blocks
+        // cannot both reach it.
+        if let Some((a, al)) = self.local_reaching(start, false) {
+            f(a, al, part_in(a, al, start, end));
+        }
+        let mut large = self.large_overlapping(start, end).peekable();
+        for (_, page) in self.pages.range(start / PAGE_SIZE..=(end - 1) / PAGE_SIZE) {
+            let blocks = page.blocks();
+            let first = if blocks.first().is_some_and(|(a, _)| *a < start) {
+                blocks.partition_point(|(a, _)| *a < start)
+            } else {
+                0
+            };
+            for (a, al) in &blocks[first..] {
+                if *a >= end {
+                    break;
+                }
+                while let Some((la, lal)) = large.next_if(|(la, _)| la < a) {
+                    f(la, lal, part_in(la, lal, start, end));
+                }
+                f(*a, al, part_in(*a, al, start, end));
+            }
+        }
+        for (la, lal) in large {
+            f(la, lal, part_in(la, lal, start, end));
+        }
+    }
+
     /// Whether a block overlaps `[start, end)`.
     fn any_overlapping(&self, start: u64, end: u64) -> bool {
         self.overlapping(start, end.max(start + 1)).next().is_some()
@@ -2538,6 +2576,14 @@ mod tests {
                 let s = h.summary(ps, pe);
                 let clipped: Vec<(u64, &Allocation)> =
                     h.overlapping(ps, pe).map(|(a, al)| (part_in(a, al, ps, pe), al)).collect();
+                // Ranges of a page and of parts of pages, aligned or not.
+                for (s0, e0) in [(ps, pe), (ps + 0x10, pe + 0x830), (ps - 0x1f8, ps + 0x8)] {
+                    let mut parts = Vec::new();
+                    h.for_each_part(s0, e0, |a, _, b| parts.push((a, b)));
+                    let expected: Vec<(u64, u64)> =
+                        h.overlapping(s0, e0).map(|(a, al)| (a, part_in(a, al, s0, e0))).collect();
+                    assert_eq!(parts, expected, "parts of {s0:#x}..{e0:#x} at step {step}");
+                }
                 let bytes: u64 = clipped.iter().map(|(b, _)| b).sum();
                 assert_eq!(s.allocated, bytes.min(PAGE_SIZE), "bytes of page {p:#x} at step {step}");
                 assert_eq!(s.count, h.overlapping(ps, pe).filter(|(a, _)| *a >= ps).count() as u64);
