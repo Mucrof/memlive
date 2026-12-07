@@ -58,12 +58,10 @@ enum Command {
     ///
     /// Works without root for processes of the same user: the address-space
     /// map comes from `/proc/<pid>/maps`, which needs only read access.
-    /// Allocations are traced only as root, with eBPF uprobes (a few
-    /// microseconds per call). `--alloc-via agent` loads the preload agent
-    /// into the program instead (well under a microsecond per call); it is
-    /// not the default for now, since in rare cases loading it can still
-    /// disturb the program (if memlive is killed in the millisecond a load
-    /// begins, a thread of it waits for ever).
+    /// Allocations are traced only as root: by the preload agent, loaded into
+    /// the program (well under a microsecond per call), or with eBPF uprobes
+    /// (a few microseconds per call) where the agent cannot be loaded, or
+    /// with `--alloc-via uprobes`.
     Attach {
         /// Process id to watch; without one, pick it from a list, as `top`.
         pid: Option<u32>,
@@ -279,20 +277,19 @@ enum Via {
 /// Where the program's allocations come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum AllocVia {
-    /// A program memlive starts: the preload agent when the program is
-    /// dynamically linked, else uprobes when running as root. A running
-    /// program attached as root: uprobes, since loading the agent into it
-    /// can for now still disturb some programs in rare cases.
+    /// The preload agent when the program is dynamically linked, else
+    /// uprobes when running as root. A running program takes the agent only
+    /// as root. As root, uprobes also trace a program with an allocator
+    /// linked into it (a Rust allocator crate), whose calls the agent would
+    /// not see.
     Auto,
     /// The preload agent: put into a program memlive starts (LD_PRELOAD,
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
-    /// Loading it into a running program can for now still disturb it in
-    /// rare cases: if memlive is killed in the millisecond a load begins, a
-    /// thread of the program waits for ever.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
-    /// statically linked programs too.
+    /// statically linked programs too, and stops none of the program's
+    /// threads, which loading the agent into a running program does briefly.
     Uprobes,
 }
 
@@ -508,12 +505,8 @@ struct PollArgs {
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     via: Via,
     /// How to trace the program's allocations: through the preload agent,
-    /// put into a program memlive starts, or with eBPF uprobes. Attaching
-    /// as root uses uprobes, and loads the agent into the running program
-    /// only with `--alloc-via agent`: it costs the program less per call,
-    /// but in rare cases loading it can for now still disturb the program
-    /// (if memlive is killed in the millisecond a load begins, a thread of
-    /// it waits for ever).
+    /// put into a program memlive starts, or, attaching as root, loaded into
+    /// the running program; or with eBPF uprobes.
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     alloc_via: AllocVia,
     /// How to trace allocations (malloc and free).
@@ -990,17 +983,24 @@ fn page_size() -> u64 {
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Loads the preload agent into running process `pid` when attaching as
-/// root with `--alloc-via agent`. By default, attaching leaves the agent out
-/// and traces allocations with eBPF uprobes: loading it can still, in rare
-/// cases, harm the program (memlive killed in the millisecond a load begins
-/// leaves a thread of it waiting for ever). A program stopped by job control
-/// is left stopped, the agent not loaded. Not loaded either when allocations
-/// are not traced, or the program cannot take it: a statically linked one, or
-/// one whose executable defines malloc, stays with uprobes. Asked for and not
-/// loaded, says why, and what traces the allocations; and, whichever traces
-/// them, what neither would see.
+/// root. It is not loaded when:
+///
+/// - allocations are not traced (`--alloc off`), uprobes were asked for, or
+///   `--alloc state` keeps the live blocks, which only eBPF reads;
+/// - the program cannot take it: a statically linked one, one on musl, or one
+///   whose executable defines malloc, stays with uprobes;
+/// - an allocator linked into the program would escape it (a Rust allocator
+///   crate's, whose calls never reach malloc): uprobes trace that program,
+///   unless the agent was asked for;
+/// - loading it fails: a program stopped by job control, say, is left
+///   stopped, and uprobes trace it.
+///
+/// Says why when the agent was asked for, or when loading it failed, and what
+/// traces the allocations then; and, whichever traces them, what neither
+/// would see. Returns the agent once loaded, and whether memlive said what
+/// traces the allocations in its stead.
 #[cfg(feature = "collect")]
-fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mlv_trace::agent::Agent> {
+fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (Option<mlv_trace::agent::Agent>, bool) {
     let warn = |text: String| {
         let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     };
@@ -1012,21 +1012,30 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     for text in linked.iter().flat_map(linked_unseen) {
         warn(text);
     }
-    if poll.alloc_via != AllocVia::Agent || poll.alloc == Alloc::Off {
-        return None;
+    if poll.alloc_via == AllocVia::Uprobes || poll.alloc == Alloc::Off {
+        return (None, false);
     }
+    // Why the agent is not loaded is said when it was asked for by name, and
+    // by default only when loading it fails.
+    let asked = poll.alloc_via == AllocVia::Agent;
     if !root {
-        // Nor can eBPF trace them without root.
-        warn(
-            "the agent is loaded into a running program only as root (run memlive with sudo): allocations are not \
-             traced"
-                .into(),
-        );
-        return None;
+        // Nor can eBPF trace them without root, which the header says.
+        if asked {
+            warn(
+                "the agent is loaded into a running program only as root (run memlive with sudo): allocations are \
+                 not traced"
+                    .into(),
+            );
+        }
+        return (None, asked);
     }
     if poll.alloc == Alloc::State {
-        warn("the agent is not loaded: --alloc state reads the live blocks with eBPF, which the agent cannot".into());
-        return None;
+        if asked {
+            warn(
+                "the agent is not loaded: --alloc state reads the live blocks with eBPF, which the agent cannot".into(),
+            );
+        }
+        return (None, false);
     }
     // What then traces the allocations: uprobes, where eBPF may run.
     let instead = if poll.via == Via::Poll || !mlv_trace::built_in() {
@@ -1036,26 +1045,31 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
     };
     let not_loaded = |why: &str| warn(format!("the agent could not be loaded into the program ({why}): {instead}"));
     if let Some(why) = injection_blocker(pid) {
-        not_loaded(why);
-        return None;
+        if asked {
+            not_loaded(why);
+        }
+        return (None, asked);
     }
     // An allocator linked into the program, which its code calls directly
     // (Rust's allocator crates): the agent sees none of its calls, which
-    // uprobes on its functions would see. Asked for by name, the agent is
-    // loaded all the same, and memlive says what it misses.
+    // uprobes on its functions see. Such a program is traced with uprobes, as
+    // `run` traces it. Asked for by name, the agent is loaded all the same,
+    // and memlive says what it misses.
     if let Some(linked) = &linked
         && !linked.probed.is_empty()
     {
+        if !asked {
+            return (None, false);
+        }
         warn(linked_untraced(&linked.probed));
     }
     // Stacks are walked with the call frame information.
     let cfg = mlv_trace::agent::AgentConfig::default();
-    // A program under a seccomp filter is refused although the agent was asked
-    // for by name, the only way it is loaded into a running program: the filter
-    // could kill the program.
+    // A program under a seccomp filter is refused, the agent asked for by name
+    // or not: the filter could kill the program.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mlv_trace::agent::Agent::inject(pid, &cfg) {
-        Ok(agent) => return Some(agent),
+        Ok(agent) => return (Some(agent), false),
         // Killed meanwhile, as its threads stood stopped: why the loading
         // failed then says nothing of the program.
         Err(_) if mlv_proc::target::is_ending(pid) => {
@@ -1064,7 +1078,9 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Op
         Err(e) => not_loaded(&format!("{e:#}")),
     }
     let _ = cfg;
-    None
+    // Said above: what traces the allocations, or that the program ended. On
+    // any other architecture `injection_blocker` refused the agent.
+    (None, true)
 }
 
 /// Why the preload agent cannot be loaded into running process `pid`, if
@@ -1131,18 +1147,12 @@ fn linked_untraced(linked: &[&str]) -> String {
     )
 }
 
-/// Said when attaching as root without `--alloc-via` leaves the
-/// allocations untraced, where the agent could have traced them.
-#[cfg(feature = "collect")]
-const AGENT_HINT: &str = "--alloc-via agent would trace them through the preload agent loaded into the program, which \
-                          attaching does only when asked, since in rare cases loading it can for now still disturb \
-                          the program";
-
 /// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
 /// tracer, or why it is not used (for the header). For a launched program,
 /// which has not started yet, allocations are left to the agent if it is
 /// used, and the allocator of a static executable is probed in the file.
-/// As root, says when nothing traces the allocations.
+/// As root, says when nothing traces the allocations, unless `told`: the
+/// agent not loaded into a running program said what traces them.
 #[cfg(feature = "collect")]
 #[allow(clippy::too_many_arguments, reason = "what the tracer of one program starts from, passed once")]
 fn start_tracer(
@@ -1150,6 +1160,7 @@ fn start_tracer(
     poll: &PollArgs,
     launch: Option<&Launch>,
     injected: bool,
+    told: bool,
     tx: &mpsc::SyncSender<Message>,
     family: Option<&Arc<Family>>,
     exit: &Arc<mlv_proc::exit::ExitWatch>,
@@ -1161,21 +1172,11 @@ fn start_tracer(
     let warn = |text: String| {
         let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     };
-    // Attached (no launch) without `--alloc-via`, the agent was left out: where
-    // it could have traced what nothing else does, say so.
-    let hint = || {
-        let could = launch.is_none()
-            && poll.alloc_via == AllocVia::Auto
-            && poll.alloc == Alloc::Events
-            && injection_blocker(pid).is_none();
-        if could { format!("; {AGENT_HINT}") } else { String::new() }
-    };
-    // Without eBPF at all, as root. An agent asked for and not loaded said
-    // so already; without root the header says why.
-    let asked = launch.is_none() && poll.alloc_via == AllocVia::Agent && poll.alloc == Alloc::Events;
+    // Without eBPF at all, as root. An agent not loaded said so already, with
+    // what traces the allocations then; without root the header says why.
     let untraced = |why: &str| {
-        if root && !agent && !asked && poll.alloc != Alloc::Off {
-            warn(format!("allocations are not traced: {why}{}", hint()));
+        if root && !agent && !told && poll.alloc != Alloc::Off {
+            warn(format!("allocations are not traced: {why}"));
         }
     };
     match via {
@@ -1216,7 +1217,7 @@ fn start_tracer(
                 && poll.alloc != Alloc::Off
                 && !agent
             {
-                warn(format!("allocations are not traced: {why}{}", hint()));
+                warn(format!("allocations are not traced: {why}"));
             }
             if !t.missing.is_empty() {
                 warn(format!("eBPF: some detail is unavailable: {}", t.missing.join("; ")));
@@ -1227,10 +1228,9 @@ fn start_tracer(
             // The fall back is a warning, not a loss: each poll reads the
             // address space whole.
             warn(format!("eBPF unavailable, polling /proc instead: {e:#}"));
-            // Uprobes included, which an agent asked for and not loaded
-            // counted on.
+            // Uprobes included, which an agent not loaded counted on.
             if poll.alloc != Alloc::Off && !agent {
-                warn(format!("allocations are not traced: eBPF is unavailable{}", hint()));
+                warn("allocations are not traced: eBPF is unavailable".into());
             }
             Ok((None, "eBPF failed, see doctor".into()))
         }
@@ -1852,9 +1852,9 @@ impl Collectors {
         // been reaped, and loading the agent changes the process it reaches (it
         // stops it with ptrace and maps a library into it), where tracing and
         // polling only read.
-        let injected = match (&launch, fed, target.parent) {
+        let (injected, told) = match (&launch, fed, target.parent) {
             (None, None, None) => inject_agent(pid, poll, &tx),
-            _ => None,
+            _ => (None, false),
         };
         let agent_injected = injected.is_some();
         // Its rings are read from now on, before eBPF starts: the agent
@@ -1872,7 +1872,7 @@ impl Collectors {
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
-            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, &tx, family, &exit, pin.as_ref())?,
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, told, &tx, family, &exit, pin.as_ref())?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
             && t.follows_forks

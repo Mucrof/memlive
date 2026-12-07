@@ -41,8 +41,8 @@ In a container, root also needs `CAP_SYS_PTRACE`.
 
 **eBPF tracing as root.** It needs a memlive built with its eBPF programs,
 and a kernel whose lockdown, if it is on, does not block tracing. Tracing
-malloc when attaching also needs uprobes. memlive is tested on Linux 6.6,
-6.12 and 7.0.
+malloc with uprobes, where the preload agent cannot trace it, also needs
+the kernel's uprobes. memlive is tested on Linux 6.6, 6.12 and 7.0.
 
 **Newer kernels do more.** Linux 6.7 and later scan which pages are in RAM
 faster, and 6.11 and later look up mappings faster. Access heat needs the
@@ -382,7 +382,7 @@ the new program's name, and memlive goes on watching it.
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls through the preload agent, with their stacks; the rest polled from `/proc`, 10 times a second | every change traced with eBPF, exactly, with its call stack (about 1 µs a call) |
 | Page residency, copy-on-write view | yes (pagemap) | also how many mappings share each page frame |
-| Allocations | `run`: the preload agent (about 0.2 µs a call, with its call stack) | `attach`: eBPF uprobes (about 6 µs a call), or the preload agent with `--alloc-via agent` (below) |
+| Allocations | `run`: the preload agent (about 0.2 µs a call, with its call stack) | `attach` too: the preload agent loaded into the program, or eBPF uprobes (about 6 µs a call) where it cannot be (below) |
 | Heap walk, pointer scans | programs memlive started (any of yours where `ptrace_scope` is 0) | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
@@ -397,14 +397,17 @@ The words in this table:
   program.
 - **pagemap** is the kernel's file that says which pages are in RAM.
 
-**`--alloc-via agent` when attaching as root** loads the preload agent into
-the running program instead of using uprobes: about 0.21 µs a call on the
-busy C++ test program, and a program it executes then starts with the agent.
-It cannot load into static programs, or programs with a malloc linked into
-their executable. A program stopped with SIGSTOP or Ctrl-Z is left stopped,
-and the agent is not loaded into it. It is not the default for now, because
-in rare cases loading it can still disturb the program: if memlive is killed
-in the millisecond a load begins, one thread of the program waits for ever.
+**Attaching as root** loads the preload agent into the running program:
+about 0.21 µs a call on the busy C++ test program, and a program it
+executes then starts with the agent. Uprobes trace the allocations of
+static programs, programs on musl, programs with a malloc linked into their
+executable or on a Rust allocator crate, and programs under a seccomp
+filter, which a system call of the load could kill. When the agent cannot
+be loaded otherwise, memlive says why and uprobes take over: a program
+stopped with SIGSTOP or Ctrl-Z, for one, is left stopped. To load the
+agent, memlive borrows one thread of the program; a load takes about 20
+ms. If memlive is killed in the first millisecond of a load, that thread
+waits for ever; `--alloc-via uprobes` stops none of the program's threads.
 The cost per call is shown live in the header.
 
 ### Call stacks
@@ -429,7 +432,7 @@ memlive sees of allocations depends on the allocator the program uses:
 
 | Program | Allocations traced | How |
 |---|---|---|
-| C on glibc's malloc | yes, with or without root | the preload agent (`run`) or uprobes (as root). Everything memlive shows works, heap walk included. |
+| C on glibc's malloc | yes, with or without root | the preload agent, put into the program (`run`) or loaded into it (`attach` as root), or uprobes. Everything memlive shows works, heap walk included. |
 | C++ | yes, with or without root | all twenty forms of `operator new` and `delete`. libstdc++'s operators call glibc's malloc, which is traced; a malloc library's own operators are traced directly. |
 | Rust, default allocator | yes, with or without root | Rust's default allocator calls glibc's malloc, so it is traced as C is. |
 | Rust on the `mimalloc` or `tikv-jemallocator` crate | as root | the crate calls its own C functions, never malloc, so the agent does not see them; uprobes are put on those functions. Without root memlive says the allocator is not traced. |

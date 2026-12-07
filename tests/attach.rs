@@ -1,12 +1,13 @@
-//! How attaching traces allocations: as root, with eBPF uprobes by default, the
-//! preload agent loaded into the running program only with `--alloc-via agent`;
-//! and what memlive says when nothing traces them. Each of those tests records
-//! a small C program, built here with gcc, with `memlive record -p` for a few
-//! seconds. The tests of a pid given away record `sleep`, and give its pid to
-//! another process once it has ended, or record a program that had ended before
-//! (a zombie) and give its pid away then. Most need root (run the test binary
-//! with sudo); the attach without root runs only without it, and the test of a
-//! program whose first thread has exited either way.
+//! How attaching traces allocations: as root, through the preload agent loaded
+//! into the running program by default, with eBPF uprobes when asked for or
+//! where the agent is not loaded; and what memlive says when nothing traces
+//! them. Each of those tests records a small C program, built here with gcc,
+//! with `memlive record -p` for a few seconds. The tests of a pid given away
+//! record `sleep`, and give its pid to another process once it has ended, or
+//! record a program that had ended before (a zombie) and give its pid away
+//! then. Most need root (run the test binary with sudo); the attach without
+//! root runs only without it, and the test of a program whose first thread
+//! has exited either way.
 #![cfg(feature = "collect")]
 
 use std::io::{BufRead, BufReader, Read};
@@ -43,7 +44,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("memlive-d13-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-attach-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
@@ -372,18 +373,38 @@ fn another_process_given_the_pid_of_a_program_that_ended_before_tracing_is_not_t
     the_pid_given_away("pid-zombie", &["--no-heap-walk"], true);
 }
 
+/// The state of process `pid` in `/proc/<pid>/stat`: `T` when job control
+/// stopped it, `Z` once it has ended and its parent has not reaped it yet.
+fn state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
 /// Whether process `pid` is a zombie: it has ended, and its parent has not
 /// reaped it yet.
 fn is_zombie(pid: u32) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    stat.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    state(pid) == Some('Z')
 }
 
-/// Attached as root with no `--alloc-via`, memlive traces the program's
-/// allocations with eBPF uprobes and leaves the agent out of it.
+/// Whether the agent can be loaded into a running program by this memlive,
+/// here, else why not.
+fn able_to_load_the_agent() -> bool {
+    if !mlv_trace::agent::built_in() {
+        eprintln!("skipped: memlive was built without the preload agent");
+        return false;
+    }
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        eprintln!("skipped: the agent is loaded into a running program on x86-64 and aarch64 only");
+        return false;
+    }
+    true
+}
+
+/// Attached as root with no `--alloc-via`, memlive loads the agent into the
+/// program, which then traces its allocations.
 #[test]
-fn a_root_attach_traces_allocations_with_ebpf_by_default() {
-    if !able_as_root() {
+fn a_root_attach_loads_the_agent_by_default() {
+    if !able_as_root() || !able_to_load_the_agent() {
         return;
     }
     let dir = Dir::new("default");
@@ -391,6 +412,27 @@ fn a_root_attach_traces_allocations_with_ebpf_by_default() {
     let pid = program.0.id();
     let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 3, &[]);
+    assert!(ok, "{printed}");
+    assert!(agent_mapped(pid), "the agent was not loaded into the program:\n{printed}");
+    let model = replayed(&out);
+    let heap = model.heap();
+    assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
+    let method = method(&model);
+    assert!(method.contains("agent (malloc), loaded into the program"), "{method}");
+}
+
+/// With `--alloc-via uprobes`, attaching as root traces the program's
+/// allocations with eBPF uprobes and leaves the agent out of it.
+#[test]
+fn a_root_attach_traces_allocations_with_uprobes_when_asked() {
+    if !able_as_root() {
+        return;
+    }
+    let dir = Dir::new("uprobes");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("r.mlvr");
+    let (ok, printed) = record(pid, &out, 3, &["--alloc-via", "uprobes"]);
     assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
     let model = replayed(&out);
@@ -401,39 +443,16 @@ fn a_root_attach_traces_allocations_with_ebpf_by_default() {
     assert!(method.starts_with("eBPF + malloc") && !method.contains("agent"), "{method}");
 }
 
-/// With `--alloc-via agent`, attaching as root loads the agent into the
-/// program, which then traces its allocations.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// Attached as root without eBPF (`--via poll`), the agent loaded into the
+/// program traces its allocations all the same: it needs no eBPF. With
+/// `--alloc-via uprobes`, nothing traces them, and memlive says so.
 #[test]
-fn a_root_attach_loads_the_agent_when_asked() {
-    if !able_as_root() {
-        return;
-    }
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
-    }
-    let dir = Dir::new("agent");
-    let Some(program) = allocating(&dir) else { return };
-    let pid = program.0.id();
-    let out = dir.0.join("r.mlvr");
-    let (ok, printed) = record(pid, &out, 3, &["--alloc-via", "agent"]);
-    assert!(ok, "{printed}");
-    assert!(agent_mapped(pid), "the agent was not loaded into the program:\n{printed}");
-    let model = replayed(&out);
-    let heap = model.heap();
-    assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
-    let method = method(&model);
-    assert!(method.contains("agent (malloc), loaded into the program"), "{method}");
-}
-
-/// Attached as root without eBPF (`--via poll`) and with no `--alloc-via`,
-/// nothing traces the allocations: memlive says so, and that `--alloc-via
-/// agent` would, rather than load the agent.
-#[test]
-fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
+fn a_root_attach_without_ebpf_traces_allocations_through_the_agent() {
     if !is_root() {
         eprintln!("skipped: needs root (run the test binary with sudo)");
+        return;
+    }
+    if !able_to_load_the_agent() {
         return;
     }
     let dir = Dir::new("poll");
@@ -442,15 +461,66 @@ fn a_root_attach_without_ebpf_says_allocations_are_not_traced() {
     let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 2, &["--via", "poll"]);
     assert!(ok, "{printed}");
+    assert!(agent_mapped(pid), "the agent was not loaded into the program:\n{printed}");
+    assert!(!printed.contains("allocations are not traced"), "{printed}");
+    let heap = replayed(&out).heap().total().allocs;
+    assert!(heap > 100, "{heap} allocations recorded:\n{printed}");
+    // A program of its own, which no agent was ever loaded into.
+    drop(program);
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let out = dir.0.join("uprobes.mlvr");
+    let (ok, printed) = record(pid, &out, 2, &["--via", "poll", "--alloc-via", "uprobes"]);
+    assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
     assert!(
         printed.contains("warning: setting up: allocations are not traced: --via poll leaves out eBPF"),
         "{printed}"
     );
-    if mlv_trace::agent::built_in() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        assert!(printed.contains("--alloc-via agent would trace them"), "{printed}");
-    }
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
+}
+
+/// Why the agent is not loaded into a program stopped by job control.
+const STOPPED: &str = "warning: setting up: the agent could not be loaded into the program (the program is stopped, \
+                       by SIGSTOP or Ctrl-Z in its terminal, and calls into it would set one of its threads running)";
+
+/// A program stopped by job control (SIGSTOP, or Ctrl-Z in its terminal) is
+/// left stopped when memlive attaches to it as root: the agent is not loaded
+/// into it, memlive says why, and uprobes trace its allocations. Without
+/// eBPF (`--via poll`), the same warning says that nothing traces them, and
+/// nothing says it again.
+#[test]
+fn a_stopped_program_is_left_stopped_and_traced_with_uprobes() {
+    if !able_as_root() || !able_to_load_the_agent() {
+        return;
+    }
+    let dir = Dir::new("stopped");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    // SAFETY: kill has no memory preconditions; the pid is the test's own child.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state(pid) != Some('T') {
+        assert!(Instant::now() < deadline, "the program did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let out = dir.0.join("r.mlvr");
+    let (ok, printed) = record(pid, &out, 2, &[]);
+    assert!(ok, "{printed}");
+    assert!(printed.contains(&format!("{STOPPED}: its allocations are traced with uprobes")), "{printed}");
+    assert_eq!(state(pid), Some('T'), "the program was set running:\n{printed}");
+    assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
+    let model = replayed(&out);
+    assert!(model.heap().since_ns.is_some(), "allocations were not traced:\n{printed}");
+    let method = method(&model);
+    assert!(method.starts_with("eBPF + malloc") && !method.contains("agent"), "{method}");
+    let out = dir.0.join("poll.mlvr");
+    let (ok, printed) = record(pid, &out, 1, &["--via", "poll"]);
+    assert!(ok, "{printed}");
+    assert!(printed.contains(&format!("{STOPPED}: allocations are not traced")), "{printed}");
+    assert_eq!(printed.matches("allocations are not traced").count(), 1, "said again:\n{printed}");
+    assert_eq!(state(pid), Some('T'), "the program was set running:\n{printed}");
+    assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
 }
 
 /// Without root, `--alloc-via agent` cannot load the agent into a running

@@ -102,7 +102,7 @@ one terminal and `memlive view` in another.
 | | Without root | As root (`sudo`) |
 |---|---|---|
 | Mappings, threads | `run`: the program's own calls, with call stacks; the rest polled from `/proc` 10 times a second | every change traced with eBPF, with its call stack |
-| Allocations | `run` only (about 0.2 µs a call) | `attach` too, through uprobes (about 6 µs a call) |
+| Allocations | `run` only (about 0.2 µs a call) | `attach` too, through the agent loaded into the program (about 0.2 µs a call), or uprobes (about 6 µs) where it cannot be loaded |
 | Page residency | yes | also how many mappings share each page |
 | Hex view, heap walk, pointer scans | programs memlive started¹ | any process |
 | Write heat / access heat | yes / no | yes / yes |

@@ -1550,8 +1550,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     let family = poll.follow_forks.then(|| Arc::new(Family::default()));
     // Ended while serve waited for its first viewer, the process may have given
     // its pid to another, root's maybe, which collecting by the pid would stop
-    // for a heap walk, and load the agent into with --alloc-via agent: nothing
-    // starts.
+    // for a heap walk, and load the agent into: nothing starts.
     if pin.ended() {
         bail!("process {pid} ended before collection started");
     }

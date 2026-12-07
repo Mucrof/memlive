@@ -170,7 +170,10 @@ closed terminal). Two mechanisms keep that from harming the program:
   gives its rings' memory back. If it was loaded into a running program, it
   also unhooks itself so that no call reaches it.
 - **An interrupted injection leaves the program running.** While loading
-  the agent into a running program (`--alloc-via agent`), memlive borrows
+  the agent into a running program (attaching as root), memlive borrows
   one of its threads. Each call it makes there returns into a small stub
   rather than into nothing. If memlive dies mid-load, that thread waits in
   the stub, then gets its registers and signal mask back and carries on.
+  Only a death in the first millisecond of a load, before the stub can
+  tell that memlive is gone, leaves that thread parked for ever.
+  `--alloc-via uprobes` borrows no thread.
