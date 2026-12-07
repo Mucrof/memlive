@@ -287,9 +287,7 @@ enum AllocVia {
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
     /// Loading it into a running program can for now still disturb it in
-    /// rare cases: a program stopped with SIGSTOP is set running, and a
-    /// thread that cannot be stopped within two seconds stays traced until
-    /// memlive ends.
+    /// rare cases: a program stopped with SIGSTOP is set running.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
@@ -991,14 +989,11 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// Loads the preload agent into running process `pid` when attaching as
 /// root with `--alloc-via agent`. By default, attaching leaves the agent out
 /// and traces allocations with eBPF uprobes: loading it can still, in rare
-/// cases, harm the program (a program stopped with SIGSTOP is set running, a
-/// thread that could not be stopped stays traced for the session). Python3 and
-/// programs built without position-independent code, which it crashed before,
-/// take it now. Not loaded either when allocations are not traced, or the
-/// program cannot take it: a statically linked one, or one whose executable
-/// defines malloc, stays with uprobes. Asked for and not loaded, says why, and
-/// what traces the allocations; and, whichever traces them, what neither would
-/// see.
+/// cases, harm the program (a program stopped with SIGSTOP is set running).
+/// Not loaded either when allocations are not traced, or the program cannot
+/// take it: a statically linked one, or one whose executable defines malloc,
+/// stays with uprobes. Asked for and not loaded, says why, and what traces the
+/// allocations; and, whichever traces them, what neither would see.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mlv_trace::agent::Agent> {
     let warn = |text: String| {

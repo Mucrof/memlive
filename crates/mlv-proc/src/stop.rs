@@ -545,14 +545,14 @@ fn stop_signal(tid: u32) -> Option<i32> {
 
 /// The state letter of thread `tid` of `pid` ('Z' for a zombie), if it is
 /// still there.
-fn thread_state(pid: u32, tid: u32) -> Option<char> {
+pub(crate) fn thread_state(pid: u32, tid: u32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
     stat.rsplit_once(") ")?.1.chars().next()
 }
 
 /// The thread id of the tracer of thread `tid` of `pid`, 0 for none, if it
 /// is still there.
-fn traced_by(pid: u32, tid: u32) -> Option<u32> {
+pub(crate) fn traced_by(pid: u32, tid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).ok()?;
     status.lines().find_map(|l| l.strip_prefix("TracerPid:"))?.trim().parse().ok()
 }
@@ -617,13 +617,13 @@ fn read_thread(tid: u32) -> StoppedThread {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A child process of the test, which the test may trace (where
     /// ptrace_scope is 1, a process may trace its descendants): killed and
     /// reaped when dropped, unless it was.
-    struct Child(u32);
+    pub(crate) struct Child(pub(crate) u32);
 
     impl Child {
         /// Whether it could be reaped within `limit`: its exit status taken.
@@ -655,7 +655,7 @@ mod tests {
     }
 
     /// Waits at most 10 s for `ready` to hold.
-    fn until(what: &str, ready: impl Fn() -> bool) {
+    pub(crate) fn until(what: &str, ready: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready() {
             assert!(Instant::now() < deadline, "{what}");
@@ -807,7 +807,7 @@ mod tests {
     /// end of a child of its own, which it starts with CLONE_VFORK (its
     /// parent waits until it ends or executes a program) and which sleeps
     /// for `sleep` first: the child's one thread cannot stop until then.
-    fn child_in_vfork(sleep: Duration) -> Child {
+    pub(crate) fn child_in_vfork(sleep: Duration) -> Child {
         // SAFETY: the child makes system calls only, as a child of a process
         // of several threads may, and never returns.
         let pid = unsafe { libc::fork() };

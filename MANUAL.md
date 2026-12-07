@@ -403,8 +403,7 @@ busy C++ test program, and a program it executes then starts with the agent.
 It cannot load into static programs, or programs with a malloc linked into
 their executable. It is not the default for now, because in rare cases
 loading it can still disturb the program: one stopped with SIGSTOP is set
-running, and a thread that cannot be stopped within two seconds stays traced
-until memlive ends. The cost per call is shown live in the header.
+running. The cost per call is shown live in the header.
 
 ### Call stacks
 

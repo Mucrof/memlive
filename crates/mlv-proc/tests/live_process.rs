@@ -369,8 +369,11 @@ fn nothing_stops_the_process_given_a_guarded_pid() {
     assert!(all.as_ref().err().is_some_and(ended), "every thread: {:?}", all.map(|s| s.threads().len()));
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let one = mlv_proc::inject::Thread::stop(pid, pid);
-        assert!(one.as_ref().err().is_some_and(ended), "one thread: {:?}", one.map(|t| t.tid()));
+        let one = mlv_proc::inject::on_tracer_thread(|| {
+            mlv_proc::inject::Thread::stop(pid, pid, Duration::from_secs(2)).map(|t| t.tid())
+        })
+        .expect("the thread that stops one");
+        assert!(one.as_ref().err().is_some_and(ended), "one thread: {one:?}");
     }
     assert_eq!(next.tracer(), "0");
     // The pin refused, not the process: once the pin is gone, the stop is

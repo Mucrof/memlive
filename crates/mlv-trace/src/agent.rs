@@ -313,9 +313,18 @@ impl Agent {
     /// memlive dies mid-injection. A program any thread of which runs under a
     /// seccomp filter is refused, whoever asks, since the filter could kill it
     /// at a system call the injection or the agent makes (see
-    /// [`seccomp_blocker`]).
+    /// [`seccomp_blocker`]). The threads are stopped from a thread of
+    /// memlive's own, made for the load, which lets go of every one as it
+    /// ends (see `mlv_proc::inject`).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
+        mlv_proc::inject::on_tracer_thread(|| Agent::load_into(pid, cfg))?
+    }
+
+    /// Loads the agent into running process `pid` (see [`Agent::inject`]),
+    /// on the thread made for it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn load_into(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         use mlv_proc::inject::Arg;
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
@@ -803,6 +812,13 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
     }
 }
 
+/// How long a thread is waited for to stop while one is looked for: one
+/// that takes longer is in a wait nothing interrupts (the parent of a
+/// `vfork`, say) and is passed over. The kernel lets go of it once the
+/// injection is over (see `mlv_proc::inject`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const STOP_LIMIT: Duration = Duration::from_millis(200);
+
 /// A thread of `pid` stopped at a safe point (see `mlv_proc::inject`), and
 /// under no seccomp filter: each thread in turn, the main one first, then
 /// all again a few milliseconds later, for at most a second.
@@ -818,7 +834,7 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Thread> {
     use crate::cfi::Rule;
-    use mlv_proc::inject::FrameRule;
+    use mlv_proc::inject::{FrameRule, Thread};
     // The rules by which each thread's stack is walked, read from the
     // program's files once for all threads.
     let mut unwinder = crate::cfi::Unwinder::new(pid);
@@ -836,7 +852,7 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
             .collect();
         tids.sort_by_key(|&t| t != pid);
         for tid in tids {
-            if let Ok(t) = mlv_proc::inject::Thread::stop(pid, tid)
+            if let Ok(t) = Thread::stop(pid, tid, STOP_LIMIT)
                 && thread_seccomp(pid, tid).is_none()
                 && t.at_safe_point(avoid, &mut rule)
                 && t.has_stack_room()
@@ -855,16 +871,19 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
 }
 
 /// Detaches an agent loaded into a running program: its old slots back
-/// (`memlive_agent_detach`, called by a thread at a safe point). The agent
-/// gives the rings' pages back then, of which the program keeps only an
-/// empty mapping (see [`release_rings`]).
+/// (`memlive_agent_detach`, called by a thread at a safe point, stopped from
+/// a thread of memlive's own made for the detach, as for the load). The
+/// agent gives the rings' pages back then, of which the program keeps only
+/// an empty mapping (see [`release_rings`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
-    let mut t = safe_thread(i.pid, avoid)?;
-    let (mmap, pause, munmap, sigreturn) = i.park;
-    t.prepare(mmap, pause, munmap, sigreturn)?;
-    t.call(i.detach, &[])?;
-    Ok(())
+    mlv_proc::inject::on_tracer_thread(|| {
+        let mut t = safe_thread(i.pid, avoid)?;
+        let (mmap, pause, munmap, sigreturn) = i.park;
+        t.prepare(mmap, pause, munmap, sigreturn)?;
+        t.call(i.detach, &[])?;
+        Ok(())
+    })?
 }
 
 /// Gives the pages of the rings back to the system, for every process that maps

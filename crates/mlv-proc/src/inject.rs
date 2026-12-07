@@ -96,11 +96,26 @@
 //! A call that faults cannot go on: the thread gets its own registers back,
 //! and memlive says the same.
 //!
-//! A thread that dies under the trace (the program killed during the calls,
-//! say) cannot be detached, and is collected instead. The kernel keeps a
-//! traced thread that ends as a zombie for its tracer, and until it is
-//! collected the program's parent cannot reap the program.
+//! # The thread that traces
+//!
+//! Only the thread of memlive that attached to a thread may let it go, and
+//! it can let go only a thread that is stopped. So every stop for calls is
+//! made on a thread of memlive's own, made for it ([`on_tracer_thread`]),
+//! which ends after it. When it ends, the kernel lets go of every thread it
+//! still traces:
+//!
+//! - a thread that did not stop in time (one in an uninterruptible wait,
+//!   such as the parent of a `vfork` waiting for its child): the interrupt
+//!   still pending is dropped, so the thread does not stop once its wait
+//!   ends. Traced by a thread that lived on, it would stop then, and stay
+//!   stopped as long as that thread lived;
+//! - a thread that died under the trace (the program killed during the
+//!   calls, say). The kernel keeps such a thread as a zombie for its tracer,
+//!   and until then the program's parent cannot reap the program. When the
+//!   tracer ends, the kernel releases the thread, or gives the program's
+//!   main thread back to its parent with its exit status.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -108,7 +123,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::mapped;
-use crate::stop::wait_lock;
+use crate::stop::{traced_by, wait_lock};
 
 /// An argument of a remote call: a number, or bytes copied below the
 /// thread's stack, whose address is passed.
@@ -302,9 +317,58 @@ const FRAME_ROOM: u64 = 16 * 1024;
 /// alone can use tens of kilobytes.
 pub const STACK_ROOM: u64 = 64 * 1024;
 
+thread_local! {
+    /// Set on a thread made by [`on_tracer_thread`], the only kind that
+    /// stops a thread for calls.
+    static TRACER: Cell<bool> = const { Cell::new(false) };
+    /// The threads this thread could not let go (see `let_go`), as
+    /// `(pid, tid)`: the kernel lets go of them when it ends.
+    static HELD: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `work`, which stops threads for calls ([`Thread::stop`]), on a
+/// thread of memlive's own made for it, and returns what it returned once
+/// that thread has ended and the kernel has let go of every thread it still
+/// traced (see the module documentation). The join returns as soon as the
+/// thread has cleared its id, which the kernel does before it lets go of
+/// those threads: they are watched until it has, for at most 100 ms. That
+/// wait holds `stop::WAIT_LOCK`, so that the poller does not take the stop
+/// of one, were it to stop meanwhile, for the program's exit. Fails if the
+/// thread cannot be made, or if `work` panicked; a thread it had stopped was
+/// let go as it unwound.
+pub fn on_tracer_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
+    std::thread::scope(|s| {
+        let tracer = std::thread::Builder::new()
+            .name("mlv-inject".into())
+            .spawn_scoped(s, move || {
+                TRACER.set(true);
+                let out = work();
+                // SAFETY: gettid has no preconditions.
+                (out, unsafe { libc::gettid() } as u32, HELD.take())
+            })
+            .context("starting a thread to make calls into the program")?;
+        let (out, tracer, held) =
+            tracer.join().map_err(|_| anyhow!("the thread that made calls into the program panicked"))?;
+        let _lock = wait_lock();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        for (pid, tid) in held {
+            while traced_by(pid, tid) == Some(tracer) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        }
+        Ok(out)
+    })
+}
+
 impl Thread {
-    /// Stops thread `tid` of process `pid` (root, or memlive its ancestor).
-    pub fn stop(pid: u32, tid: u32) -> Result<Thread> {
+    /// Stops thread `tid` of process `pid` (root, or memlive its ancestor),
+    /// waiting at most `limit` for it to stop. Only on a thread made by
+    /// [`on_tracer_thread`]: the thread that stops another is the only one
+    /// that can let it go.
+    pub fn stop(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
+        if !TRACER.get() {
+            bail!("a thread of the program is stopped for calls only from a thread of memlive's own made for them");
+        }
         // Not a process given the pid of one that ended (see
         // `target::Pin::guard`).
         if let Some(why) = crate::target::unstoppable(pid) {
@@ -341,7 +405,7 @@ impl Thread {
             running: false,
             _lock: lock,
         };
-        thread.wait_stop(Duration::from_secs(2))?;
+        thread.wait_stop(limit)?;
         thread.saved = regs::get(tid).with_context(|| format!("reading the registers of thread {tid}"))?;
         // Asked again with the thread held: had the process ended before it
         // was stopped, it may be another process's, let go at once as
@@ -1401,9 +1465,9 @@ impl Drop for Thread {
     /// once memlive's end of the pipe is closed; otherwise (a fault, a way
     /// out that did not bring it back, or a stop before the stub was made)
     /// its registers, if a call has set them, and its mask are put back
-    /// through ptrace, and the page, if any, is left in place. A thread
-    /// that died meanwhile is collected rather than detached (see
-    /// `let_go`).
+    /// through ptrace, and the page, if any, is left in place. A thread that
+    /// cannot be let go (it died meanwhile) is left to the kernel, which
+    /// lets go of it when this thread ends (see `let_go`).
     fn drop(&mut self) {
         if self.stranded {
             self.hangup = None;
@@ -1437,59 +1501,17 @@ impl Drop for Thread {
     }
 }
 
-/// Lets thread `tid` of process `pid`, traced by this thread, go: a stopped
-/// thread is detached (`PTRACE_DETACH`). One that died under the trace (the
-/// program killed during an injection, say) cannot be, and is collected instead
-/// (`waitid` for its exit). The kernel does not release a traced thread when it
-/// ends, as it does an untraced one: it keeps it a zombie that only its tracer
-/// sees, until the tracer waits for it or ends. Meanwhile the program's parent
-/// cannot reap the program: its main thread, if it is that thread, is a zombie
-/// only the tracer sees, and is otherwise reaped only once the program's other
-/// threads are gone. A shell or a supervisor would wait for a program killed
-/// during an injection until memlive ended.
-///
-/// Collected, a thread other than the main one is released, and the
-/// program's parent is told of the main thread if it was the last; the
-/// main thread goes back to its parent, which reaps it with its own exit
-/// status, as if it had never been traced. A dying thread takes a moment
-/// to end, and the main thread can be collected only once the program's
-/// other threads are gone, which takes them a moment after a kill: the
-/// thread is looked for every millisecond, for at most two seconds, past
-/// which one that has not died (one that could not be stopped), or a main
-/// thread whose other threads live on, stays traced until this thread
-/// ends. The main thread of a child of memlive's is left alone: memlive's
-/// own wait for its child reaps it through the trace, with its exit
-/// status, which collecting it here would take from that wait.
+/// Lets thread `tid` of process `pid`, traced by this thread, go
+/// (`PTRACE_DETACH`), which the kernel allows only for a stopped thread. One
+/// that is not stopped (its stop did not come in time), or that died under
+/// the trace (the program killed during an injection, say), is kept in
+/// [`HELD`]: the kernel lets go of it when this thread ends (see the module
+/// documentation).
 fn let_go(pid: u32, tid: u32) {
     // SAFETY: a plain ptrace request on a thread id.
-    if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, 0) } == 0 {
-        return;
+    if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid as libc::pid_t, 0, 0) } != 0 {
+        HELD.with_borrow_mut(|held| held.push((pid, tid)));
     }
-    if tid == pid && parent_of(pid) == Some(std::process::id()) {
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        // SAFETY: plain data, filled by waitid.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out-parameter; the exit of this one thread.
-        let r = unsafe {
-            libc::waitid(libc::P_PID, tid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::__WALL)
-        };
-        // Collected; or none to collect (ECHILD): not traced, or gone.
-        // SAFETY: si_pid is valid for the CLD_* codes waitid reports.
-        if r != 0 || unsafe { info.si_pid() } != 0 || Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-/// The process id of the parent of process `pid`, from its status file.
-fn parent_of(pid: u32) -> Option<u32> {
-    let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
-    let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"PPid:"))?;
-    std::str::from_utf8(field).ok()?.trim().parse().ok()
 }
 
 /// Whether thread `tid` of process `pid` has ended: gone, or a zombie.
@@ -1770,6 +1792,40 @@ mod tests {
         }
     }
 
+    /// How long the tests wait for a thread to stop.
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    /// A thread is stopped for calls only from a thread made for them: the
+    /// thread that stops another is the only one that can let it go, and
+    /// one that lives on would keep a thread it could not let go traced.
+    #[test]
+    fn a_thread_is_stopped_for_calls_only_from_a_tracer_thread() {
+        let child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
+        let pid = child.0.id();
+        let Err(e) = Thread::stop(pid, pid, LIMIT) else { panic!("stopped from the test's own thread") };
+        assert!(format!("{e:#}").contains("from a thread of memlive's own"), "{e:#}");
+        assert_eq!(traced_by(pid, pid), Some(0), "the child is traced");
+    }
+
+    /// A thread that does not stop in time, here one waiting for its own
+    /// child started with CLONE_VFORK, which the kernel stops only once
+    /// that wait ends: once the thread that tried to stop it has ended, its
+    /// wait ends with it neither stopped nor traced. Traced by a thread that
+    /// lived on, it would stop as its wait ended, and stay stopped.
+    #[test]
+    fn a_thread_that_does_not_stop_in_time_is_let_go_when_its_tracer_ends() {
+        use crate::stop::tests::{child_in_vfork, until};
+        use crate::stop::thread_state;
+        let child = child_in_vfork(Duration::from_millis(500));
+        let result = on_tracer_thread(|| Thread::stop(child.0, child.0, Duration::from_millis(50)).map(|t| t.tid()));
+        let text = format!("{:#}", result.unwrap().expect_err("a thread in a wait nothing interrupts was stopped"));
+        assert!(text.contains("did not stop"), "{text}");
+        until("the wait for the grandchild ends", || thread_state(child.0, child.0) != Some('D'));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(thread_state(child.0, child.0), Some('S'), "the thread goes on");
+        assert_eq!(traced_by(child.0, child.0), Some(0), "the thread is traced still");
+    }
+
     /// `getpid` called in another process returns that process's id, and
     /// the process goes on afterwards; its stack, inside the C library's
     /// sleep, is not at a safe point when that code is to be avoided.
@@ -1795,26 +1851,32 @@ mod tests {
             return;
         };
         let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
-        let mut t = match Thread::stop(pid, pid) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("skipped: {e:#}");
-                return;
-            }
-        };
-        // The parking trampoline needs the program's mmap, pause and munmap
-        // (its libc is this process's, at another address).
-        let remote = |f: u64| f - ours + theirs;
-        let mmap = remote(libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64);
-        let pause = remote(libc::pause as unsafe extern "C" fn() -> _ as usize as u64);
-        let munmap = remote(libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64);
-        t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
-        let got = t.call(getpid - ours + theirs, &[]).expect("calling getpid");
-        assert_eq!(got, pid as u64);
-        let libc_text = text_of(pid, "libc.so").expect("the C library's code");
-        assert!(!t.at_safe_point(&[libc_text], |_| FrameRule::Outermost), "sleeping inside the C library, yet safe");
-        let page = t.park.expect("the stub").page;
-        drop(t);
+        let page = on_tracer_thread(|| {
+            let mut t = match Thread::stop(pid, pid, LIMIT) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("skipped: {e:#}");
+                    return None;
+                }
+            };
+            // The parking trampoline needs the program's mmap, pause and
+            // munmap (its libc is this process's, at another address).
+            let remote = |f: u64| f - ours + theirs;
+            let mmap = remote(libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64);
+            let pause = remote(libc::pause as unsafe extern "C" fn() -> _ as usize as u64);
+            let munmap = remote(libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64);
+            t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+            let got = t.call(getpid - ours + theirs, &[]).expect("calling getpid");
+            assert_eq!(got, pid as u64);
+            let libc_text = text_of(pid, "libc.so").expect("the C library's code");
+            assert!(
+                !t.at_safe_point(&[libc_text], |_| FrameRule::Outermost),
+                "sleeping inside the C library, yet safe"
+            );
+            Some(t.park.expect("the stub").page)
+        })
+        .expect("the thread that made the calls");
+        let Some(page) = page else { return };
         // Back in its sleep, the stub's page gone.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !asleep() && std::time::Instant::now() < deadline {
@@ -1856,26 +1918,30 @@ mod tests {
     }
 
     /// A child of the test killed while its main thread is stopped keeps
-    /// its exit status for its parent. A thread that dies under the trace is
-    /// now collected when it is let go, but not the main thread of a child
-    /// of the tracer's own: the parent's wait reaps it through the trace,
-    /// and collecting it would take its status from that wait, which would
-    /// then find no child.
+    /// its exit status for its parent. The thread dies under the trace and
+    /// cannot be let go; when the thread that traced it ends, the kernel
+    /// gives it back to its parent, whose wait reaps it with its status.
     #[test]
     fn a_child_killed_while_stopped_keeps_its_exit_status_for_its_parent() {
         use std::os::unix::process::ExitStatusExt;
         let mut child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
         let pid = child.0.id();
-        let t = match Thread::stop(pid, pid) {
-            Ok(t) => t,
+        let stopped = on_tracer_thread(|| match Thread::stop(pid, pid, LIMIT) {
+            Ok(t) => {
+                // SAFETY: a plain system call, to a child of the test.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                drop(t);
+                true
+            }
             Err(e) => {
                 eprintln!("skipped: {e:#}");
-                return;
+                false
             }
-        };
-        // SAFETY: a plain system call, to a child of the test.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        drop(t);
+        })
+        .expect("the thread that stopped the child");
+        if !stopped {
+            return;
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
             match child.0.try_wait() {
@@ -2221,37 +2287,40 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
-        let mut t = match Thread::stop(pid, pid) {
-            Ok(t) => t,
-            Err(e) => {
-                eprintln!("skipped: {e:#}");
-                return;
+        on_tracer_thread(|| {
+            let mut t = match Thread::stop(pid, pid, LIMIT) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("skipped: {e:#}");
+                    return;
+                }
+            };
+            assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
+            // A fork: the C library is where it is in this process.
+            let mmap = libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64;
+            let pause = libc::pause as unsafe extern "C" fn() -> _ as usize as u64;
+            let munmap = libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64;
+            t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+            let probe = flags as extern "C" fn() -> u64 as usize as u64;
+            let seen = t.call(probe, &[]).expect("calling the probe");
+            assert_eq!(seen & DIRECTION_FLAG, 0, "the call ran with the direction flag set");
+            let fault = clobber_and_fault as extern "C" fn() -> ! as usize as u64;
+            assert!(t.call(fault, &[]).is_err(), "the faulting call returned");
+            drop(t);
+            // Back in its `pause`, with its own registers.
+            std::thread::sleep(Duration::from_millis(100));
+            let t = Thread::stop(pid, pid, LIMIT).expect("stopping the child again");
+            assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the direction flag was not put back");
+            let v = vectors::get(pid).expect("reading the child's vector registers");
+            // The SSE registers, sixteen bytes each from byte 160 of the
+            // layout of FXSAVE, which XSAVE's starts with.
+            for i in 0..16 {
+                let at = 160 + 16 * i;
+                let low = u64::from_ne_bytes(v.bytes[at..at + 8].try_into().unwrap());
+                assert_eq!(low, PATTERN, "xmm{i} was not put back");
             }
-        };
-        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
-        // A fork: the C library is where it is in this process.
-        let mmap = libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64;
-        let pause = libc::pause as unsafe extern "C" fn() -> _ as usize as u64;
-        let munmap = libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64;
-        t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
-        let probe = flags as extern "C" fn() -> u64 as usize as u64;
-        let seen = t.call(probe, &[]).expect("calling the probe");
-        assert_eq!(seen & DIRECTION_FLAG, 0, "the call ran with the direction flag set");
-        let fault = clobber_and_fault as extern "C" fn() -> ! as usize as u64;
-        assert!(t.call(fault, &[]).is_err(), "the faulting call returned");
-        drop(t);
-        // Back in its `pause`, with its own registers.
-        std::thread::sleep(Duration::from_millis(100));
-        let t = Thread::stop(pid, pid).expect("stopping the child again");
-        assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the direction flag was not put back");
-        let v = vectors::get(pid).expect("reading the child's vector registers");
-        // The SSE registers, sixteen bytes each from byte 160 of the
-        // layout of FXSAVE, which XSAVE's starts with.
-        for i in 0..16 {
-            let at = 160 + 16 * i;
-            let low = u64::from_ne_bytes(v.bytes[at..at + 8].try_into().unwrap());
-            assert_eq!(low, PATTERN, "xmm{i} was not put back");
-        }
+        })
+        .expect("the thread that made the calls");
     }
 
     /// Where the first mapping of a file whose name starts with `name` starts.

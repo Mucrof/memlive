@@ -2708,3 +2708,120 @@ fn a_thread_put_under_seccomp_after_the_load_is_passed_over_at_the_detach() {
     wait_for(&lines, "ok");
     assert!(runs(pid), "the program died after the detach");
 }
+
+/// Waits at most `limit` for `ready` to hold; `what` is said if it does not.
+fn until(what: &str, limit: Duration, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !ready() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The threads of process `pid`, each with its state letter ('T' for one
+/// stopped by job control, 'D' for one in a wait nothing interrupts) and its
+/// tracer's thread id (0 for none), as /proc shows them.
+fn threads_of(pid: u32) -> Vec<(u32, char, u32)> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    let mut threads: Vec<(u32, char, u32)> = dir
+        .flatten()
+        .filter_map(|e| {
+            let tid: u32 = e.file_name().to_str()?.parse().ok()?;
+            // The state follows the name, which is in parentheses.
+            let stat = std::fs::read(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+            let close = stat.iter().rposition(|&b| b == b')')?;
+            let state = *stat.get(close + 2)? as char;
+            let status = std::fs::read(format!("/proc/{pid}/task/{tid}/status")).ok()?;
+            let status = String::from_utf8_lossy(&status);
+            let tracer = status.lines().find_map(|l| l.strip_prefix("TracerPid:"))?.trim().parse().ok()?;
+            Some((tid, state, tracer))
+        })
+        .collect();
+    threads.sort();
+    threads
+}
+
+/// Starts a thread that waits in `nanosleep` in a loop of its own, says
+/// "ready", then waits for a child of its own started with CLONE_VFORK, whose
+/// parent waits until it ends, in a wait nothing interrupts: the child
+/// sleeps for as many milliseconds as the argument says. Then says
+/// "returned", and waits in `pause`.
+const VFORK_WAITER: &str = r#"
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+static void *napper(void *arg) {
+    (void)arg;
+    struct timespec t = {0, 1000000};
+    for (;;) nanosleep(&t, 0);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    long ms = atol(argv[1]);
+    pthread_t t;
+    pthread_create(&t, 0, napper, 0);
+    printf("ready\n");
+    fflush(stdout);
+    /* Its own copy of the memory (no CLONE_VM), on the stack it returns to. */
+    if (syscall(SYS_clone, CLONE_VFORK | SIGCHLD, 0, 0, 0, 0) == 0) {
+        struct timespec s = {ms / 1000, (ms % 1000) * 1000000};
+        syscall(SYS_nanosleep, &s, 0);
+        _exit(0);
+    }
+    printf("returned\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
+
+/// A thread that cannot be stopped in time, here a main thread waiting for
+/// its child started with CLONE_VFORK, is let go once the load is over: no
+/// thread of the program is traced after it, and when its wait ends the main
+/// thread goes on. The load goes through the other thread. Traced still, with
+/// the interrupt pending, by a thread that lives on, the main thread would
+/// stop as its wait ended, and stay stopped as long as that thread lived.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_that_cannot_be_stopped_goes_on_after_the_load() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("vfork_waiter", VFORK_WAITER, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("2000");
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    wait_for(&lines, "ready");
+    let waits = || threads_of(pid).iter().any(|&(tid, state, _)| tid == pid && state == 'D');
+    until("the main thread does not wait for its child", Duration::from_secs(10), waits);
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent through the other thread");
+    let (tx, rx) = mlv_core::pipeline();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    std::thread::spawn(move || for _ in rx {});
+    assert!(waits(), "the main thread's wait ended before the load did: the test proves nothing");
+    assert!(threads_of(pid).iter().all(|&(_, _, tracer)| tracer == 0), "traced: {:?}", threads_of(pid));
+    // The child sleeps for two seconds from the start of the wait.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = lines
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("the main thread did not go on once its wait was over: {:?}", threads_of(pid)));
+        if line == "returned" {
+            break;
+        }
+    }
+    drop(reader);
+    assert!(runs(pid), "the program ended");
+    assert!(threads_of(pid).iter().all(|&(_, _, tracer)| tracer == 0), "traced: {:?}", threads_of(pid));
+}
