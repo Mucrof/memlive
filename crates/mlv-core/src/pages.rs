@@ -576,12 +576,23 @@ impl Residency {
         Some(PageFlags(f))
     }
 
-    /// Page counts for `[start, end)` (page-aligned). Whole chunks use their
+    /// Page counts for the pages that `[start, end)` touches. A range inside
+    /// one page counts that page, as a cell of the map smaller than a page
+    /// shows the state of the page that holds it. Whole chunks use their
     /// cached counts, so the cost is proportional to the number of populated
     /// chunks in the range plus the pages of at most two partial chunks.
     pub fn counts(&self, start: u64, end: u64) -> PageCounts {
-        let mut out = PageCounts { known: self.known.covered(start, end) / PAGE_SIZE, ..Default::default() };
-        if start >= end || self.chunks.is_empty() {
+        if start >= end {
+            return PageCounts::default();
+        }
+        // Scans cover whole pages, and so does `known`. Counted over the
+        // pages touched, `known` agrees with the flags counted below.
+        // Counted over `[start, end)` itself, a range inside one page would
+        // count no page as scanned, and a page found out of RAM would read
+        // as not scanned yet.
+        let (page_start, page_end) = (start - start % PAGE_SIZE, page_ceil(end));
+        let mut out = PageCounts { known: self.known.covered(page_start, page_end) / PAGE_SIZE, ..Default::default() };
+        if self.chunks.is_empty() {
             return out;
         }
         for (&k, chunk) in self.chunks.range(chunk_of(start)..=chunk_of(end - 1)) {
@@ -660,6 +671,20 @@ mod tests {
         assert_eq!(r.page(3 * P), Some(PRESENT));
         let c = r.counts(0, 16 * P);
         assert_eq!((c.known, c.present), (16, 3));
+    }
+
+    #[test]
+    fn a_range_inside_a_page_counts_that_page() {
+        let mut r = Residency::default();
+        r.apply_scan(0, 4 * P, &[PageRun { start: P, end: 2 * P, flags: PRESENT }]);
+        // 16 bytes of a page found out of RAM, and 16 of a page in RAM.
+        assert_eq!(r.counts(0x10, 0x20), PageCounts { known: 1, ..Default::default() });
+        assert_eq!(r.counts(P + 0x10, P + 0x20), PageCounts { known: 1, present: 1, ..Default::default() });
+        // A range across a page boundary counts both pages.
+        assert_eq!(r.counts(P - 8, P + 8), PageCounts { known: 2, present: 1, ..Default::default() });
+        // A page no scan covered stays unknown, and an empty range counts none.
+        assert_eq!(r.counts(5 * P + 0x10, 5 * P + 0x20), PageCounts::default());
+        assert_eq!(r.counts(P + 0x10, P + 0x10), PageCounts::default());
     }
 
     #[test]
