@@ -377,6 +377,36 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
 }
 
+/// At 16 bytes a cell the inspector counts bytes: a cell inside a block
+/// holds that block, though the block starts before it, and a selection of
+/// 64 bytes in a page in RAM holds 64 bytes in RAM, not the page.
+#[test]
+fn the_inspector_counts_bytes_below_a_page() {
+    use mlv_core::pages::{PageFlags, PageRun};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    let arena = 0x7f00_0000_0000u64;
+    let runs = vec![PageRun { start: arena, end: arena + 0x21000, flags: PageFlags(PageFlags::PRESENT) }];
+    app.ingest(Message::Events(vec![
+        Event::new(2, Source::PageScan, Body::PageRuns { start: arena, end: arena + 0x21000, runs }),
+        ebpf(Body::HeapTraced { from_start: true }),
+        ebpf(Body::Alloc { addr: arena + 0x10, size: 200, stack: 1 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(arena + 0x40);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("16B in 1 block, 0B known free"), "the block that holds the cell");
+    assert!(screen.contains("0x7f0000000010 200B"), "and the inspector lists it");
+    app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    }
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("64B mapped, 64B in RAM"), "the selection's own bytes");
+}
+
 /// A block whose stack went deeper than the frames kept: the inspector ends
 /// its stack with the cut, after the frames it shows.
 #[test]

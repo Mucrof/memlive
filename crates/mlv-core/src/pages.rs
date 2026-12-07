@@ -614,6 +614,25 @@ impl Residency {
         out
     }
 
+    /// Bytes of `[start, end)` in pages that use RAM of their own: present,
+    /// and not the zero page. Of a page the range covers only in part, only
+    /// the range's own bytes count, so that a selection of 64 bytes holds 64
+    /// bytes in RAM at most.
+    pub fn resident_bytes(&self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
+        let in_ram = |addr: u64| self.page(addr).is_some_and(|f| f.has(PageFlags::PRESENT) && !f.has(PageFlags::ZERO));
+        let part = |s: u64, e: u64| if in_ram(s) { e - s } else { 0 };
+        let first_page = start - start % PAGE_SIZE;
+        let last_page = (end - 1) - (end - 1) % PAGE_SIZE;
+        if first_page == last_page {
+            return part(start, end);
+        }
+        let whole_start = first_page + PAGE_SIZE;
+        part(start, whole_start) + self.counts(whole_start, last_page).resident() * PAGE_SIZE + part(last_page, end)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.known.is_empty()
     }
@@ -685,6 +704,23 @@ mod tests {
         // A page no scan covered stays unknown, and an empty range counts none.
         assert_eq!(r.counts(5 * P + 0x10, 5 * P + 0x20), PageCounts::default());
         assert_eq!(r.counts(P + 0x10, P + 0x10), PageCounts::default());
+    }
+
+    #[test]
+    fn resident_bytes_count_only_the_ranges_own_bytes() {
+        let mut r = Residency::default();
+        let zero = PageFlags(PageFlags::PRESENT | PageFlags::ZERO);
+        r.apply_scan(
+            0,
+            4 * P,
+            &[PageRun { start: P, end: 3 * P, flags: PRESENT }, PageRun { start: 3 * P, end: 4 * P, flags: zero }],
+        );
+        assert_eq!(r.resident_bytes(P + 0x10, P + 0x50), 0x40, "64 bytes inside a page in RAM");
+        assert_eq!(r.resident_bytes(0x10, 0x50), 0, "inside a page out of RAM");
+        assert_eq!(r.resident_bytes(P - 0x10, P + 0x10), 0x10, "half in a page in RAM");
+        assert_eq!(r.resident_bytes(0x800, 3 * P + 0x10), 2 * P, "whole pages, the zero page not");
+        assert_eq!(r.resident_bytes(0, 4 * P), 2 * P);
+        assert_eq!(r.resident_bytes(P, P), 0);
     }
 
     #[test]

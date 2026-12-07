@@ -174,10 +174,10 @@ fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
         kv("", format!("…{end:#x}) {}", format_size(end - start))),
     ];
     let mapped: u64 = app.view().overlapping(start, end).map(|v| v.end.min(end) - v.start.max(start)).sum();
-    let pages = app.view().residency().counts(start, end);
+    let residency = app.view().residency();
     let mut what = vec![format!("{} mapped", format_size_short(mapped))];
-    if pages.known > 0 {
-        what.push(format!("{} in RAM", format_size_short(pages.resident() * PAGE_SIZE)));
+    if residency.counts(start, end).known > 0 {
+        what.push(format!("{} in RAM", format_size_short(residency.resident_bytes(start, end))));
     }
     lines.push(kv("", what.join(", ")));
     let heap = app.view().heap();
@@ -235,14 +235,15 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
     if s.allocated == 0 && s.known_free == 0 && heap.pool_blocks_in(start, end).next().is_none() {
         return lines;
     }
+    // A cell small enough to list its blocks counts each block in it, also
+    // one that starts before it: inside a block, a cell of 16 bytes holds
+    // none that starts there. A larger cell counts the blocks that start in
+    // it, as its summary does.
+    let count = if end - start <= BLOCK_LIST_MAX_CELL { heap.overlapping(start, end).count() as u64 } else { s.count };
+    let blocks = if count == 1 { "1 block".to_string() } else { format!("{count} blocks") };
     lines.push(kv(
         "heap",
-        format!(
-            "{} in {} blocks, {} known free",
-            format_size_short(s.allocated),
-            s.count,
-            format_size_short(s.known_free)
-        ),
+        format!("{} in {blocks}, {} known free", format_size_short(s.allocated), format_size_short(s.known_free)),
     ));
     if end - start > BLOCK_LIST_MAX_CELL {
         if s.allocated > 0 {
