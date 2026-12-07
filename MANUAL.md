@@ -226,7 +226,7 @@ key.
 | Key | |
 |---|---|
 | `i` `I` | next, previous block of the cursor's cell, with its call stack in the inspector |
-| `{` `}` | previous, next traced block |
+| `{` `}` | previous, next traced block; in a cell of 64 KiB or less, each of its blocks in turn, shown by the inspector |
 | `v` | select a range (an array, a run of blocks): the inspector totals it, `Z` fits it, `B` and `p` work on it; `v` or Esc ends it |
 | `s` | solo: only the blocks of the site holding most of the cursor's cell (or its thread, when coloring by thread); every cell holding any of them keeps its color, its bar showing their share |
 | `/`, `n` `N` | find blocks by size (`1K-4K`, `>1M`, `<64`), thread (`tid N`), or site, pool or mapping name; next, previous |

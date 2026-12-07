@@ -8,7 +8,7 @@ use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 
 use crate::app::{App, Query, Search, Tab};
-use crate::heapview::{self, Baseline, CountBy, Holder, Holders, Solo};
+use crate::heapview::{self, Baseline, CellBlock, CountBy, Holder, Holders, Solo};
 use crate::palette::ColorMode;
 
 /// Zoom steps multiply or divide the granularity by this factor.
@@ -608,6 +608,8 @@ impl App {
         self.tab = Tab::Map;
         self.grid.cursor = Some(self.geometry().cell_base(addr));
         self.grid.aim = Some(addr);
+        // The inspector shows the block at `addr` (`picked_block`).
+        self.picked = None;
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
     }
@@ -753,22 +755,31 @@ impl App {
             self.set_status("the inspector lists blocks in cells of 64 KiB or less: zoom in (+) to step through them");
             return;
         }
-        let n = heapview::cell_blocks(self.view().heap(), cursor, end).len();
+        let blocks = heapview::cell_blocks(self.view().heap(), cursor, end);
+        let n = blocks.len();
         if n == 0 {
             self.set_status("no traced block in this cell");
             return;
         }
-        let next = (self.picked_block(cursor) as i64 + step).rem_euclid(n as i64) as usize;
+        let next = (self.picked_block(cursor, &blocks) as i64 + step).rem_euclid(n as i64) as usize;
         self.picked = Some((cursor, next));
         self.set_status(format!("block {} of {n} in this cell (i next, I previous)", next + 1));
     }
 
-    /// The index of the block picked in the cell at `cell`: the first one
-    /// until `i` picks another, and again once the cursor moves.
-    pub fn picked_block(&self, cell: u64) -> usize {
+    /// The index, among `blocks` (those of the cell at `cell`, as
+    /// [`heapview::cell_blocks`] lists them), of the block the inspector
+    /// shows: the one `i` picked, else the one holding the address a jump
+    /// went to, else the first. A pick ends once the cursor moves.
+    pub fn picked_block(&self, cell: u64, blocks: &[CellBlock]) -> usize {
+        let last = blocks.len().saturating_sub(1);
         match self.picked {
-            Some((at, i)) if at == cell => i,
-            _ => 0,
+            Some((at, i)) if at == cell => i.min(last),
+            _ => {
+                let end = cell.saturating_add(self.grid.bytes_per_cell);
+                let aim = self.grid.aim.filter(|a| (cell..end).contains(a));
+                aim.and_then(|a| blocks.iter().position(|b| b.addr <= a && a < b.addr.saturating_add(b.size.max(1))))
+                    .unwrap_or(0)
+            }
         }
     }
 
@@ -827,15 +838,34 @@ impl App {
         ));
     }
 
+    /// `{` and `}`: the previous or next traced block. In a cell that lists
+    /// its blocks, steps go from the block the inspector shows, so that
+    /// each block of the cell comes in turn. A larger cell lists none: steps
+    /// go from the cell to the nearest cell holding a block. The cursor goes
+    /// to the block, and the inspector and the status line name it.
     pub(super) fn jump_allocation(&mut self, forward: bool) {
         let Some(cursor) = self.grid.cursor else { return };
         let heap = self.view().heap();
         let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
-        let next = if forward { heap.next_after(cell_end.saturating_sub(1)) } else { heap.prev_before(cursor) };
-        match next.map(|(a, _)| a) {
-            Some(a) => self.jump_to(a),
-            None => self.set_status("no more traced blocks in that direction"),
-        }
+        let shown = (cell_end - cursor <= heapview::BLOCK_LIST_MAX_CELL)
+            .then(|| {
+                let blocks = heapview::cell_blocks(heap, cursor, cell_end);
+                blocks.get(self.picked_block(cursor, &blocks)).map(|b| b.addr)
+            })
+            .flatten();
+        let next = match (shown, forward) {
+            (Some(a), true) => heap.next_after(a),
+            (Some(a), false) => heap.prev_before(a),
+            (None, true) => heap.next_after(cell_end.saturating_sub(1)),
+            (None, false) => heap.prev_before(cursor),
+        };
+        let Some((a, al)) = next.map(|(a, al)| (a, *al)) else {
+            self.set_status("no more traced blocks in that direction");
+            return;
+        };
+        let site = heapview::short_name(&heapview::site_name(heap, al.stack)).to_string();
+        self.jump_to(a);
+        self.set_status(format!("{a:#x}: {} block of {site} ({{ previous, }} next)", format_size(al.size)));
     }
 }
 

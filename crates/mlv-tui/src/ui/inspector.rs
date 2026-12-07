@@ -255,7 +255,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
     }
     let now = app.view().last_ts_ns();
     let blocks = cell_blocks(heap, start, end);
-    let picked = app.picked_block(start).min(blocks.len().saturating_sub(1));
+    let picked = app.picked_block(start, &blocks);
     // Five blocks at a time, the picked one among them.
     const SHOWN: usize = 5;
     let first = (picked + 1).saturating_sub(SHOWN);

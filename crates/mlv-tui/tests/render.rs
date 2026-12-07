@@ -410,6 +410,49 @@ fn a_cell_names_the_site_with_the_most_bytes_and_its_share() {
     assert_eq!(app.solo, Some(Solo::Site("Small::make()".into())));
 }
 
+/// A jump shows the block it lands on, not the first block of its cell:
+/// Enter on a site in the Sites tab shows a block of that site, and `{` `}`
+/// go through the blocks of a cell one by one before leaving it.
+#[test]
+fn jumps_show_the_block_they_land_on() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let mut events = vec![agent(Body::HeapTraced { from_start: true })];
+    for (id, name) in [(1, "Small::make()"), (2, "Big::make()")] {
+        events.push(agent(Body::Stack { id, frames: vec![0x5555_5555_7000 + 0x100 * u64::from(id)], cut: false }));
+        events.push(agent(Body::StackNames { id, names: vec![name.into()] }));
+    }
+    for (addr, size, stack) in [(0x10, 64, 1), (0x60, 1024, 2), (0x470, 64, 1), (0x2010, 64, 1)] {
+        events.push(agent(Body::Alloc { addr: arena + addr, size, stack }));
+    }
+    app.ingest(Message::Events(events));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    let picked = |app: &App| {
+        let cell = app.grid.cursor.unwrap();
+        let blocks = mlv_tui::heapview::cell_blocks(app.view().heap(), cell, cell + app.grid.bytes_per_cell);
+        (cell, blocks[app.picked_block(cell, &blocks)].addr)
+    };
+    // Big::make holds the most live bytes: the Sites tab lists it first.
+    app.tab = Tab::Sites;
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(picked(&app), (arena, arena + 0x60));
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("▸0x7f0000000060"), "the inspector marks Big::make's block: {screen}");
+    let mut key = |c: char| {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        picked(&app)
+    };
+    assert_eq!(key('}'), (arena, arena + 0x470), "the next block of the same cell");
+    assert_eq!(key('}'), (arena + 0x2000, arena + 0x2010));
+    assert_eq!(key('{'), (arena, arena + 0x470));
+    assert_eq!(key('{'), (arena, arena + 0x60));
+    assert_eq!(key('{'), (arena, arena + 0x10));
+    assert_eq!(key('{'), (arena, arena + 0x10), "no block before the first");
+}
+
 /// At 16 bytes a cell the inspector counts bytes: a cell inside a block
 /// holds that block, though the block starts before it, and a selection of
 /// 64 bytes in a page in RAM holds 64 bytes in RAM, not the page.

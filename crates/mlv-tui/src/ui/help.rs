@@ -154,7 +154,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "then shows them. The recording then holds that memory as it was: passwords and keys too"),
         Line::raw(""),
         section("Heap (allocations are traced in a program memlive starts, or as root)"),
-        key("{  }", "previous / next traced block"),
+        key("{  }", "previous / next traced block, each block of the cursor's cell in turn (cells of 64 KiB or less)"),
         key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack, innermost"),
         key("", "frame first; \"cut at N\": it went deeper than the N frames kept, its outer callers missing"),
         key("", "(16 by default; --frames up to 64 keeps more through the preload agent)"),
