@@ -1,0 +1,278 @@
+//! Where each glibc version's malloc keeps what the walker reads, and
+//! which glibc a program has: its C library's version, or, for a program
+//! linked statically, the layout its records fit.
+
+use std::io::Read;
+
+use anyhow::{Context, Result, bail};
+use mlv_core::vma::Vma;
+
+use crate::heapwalk::SIZE_BITS;
+use crate::heapwalk::arenas::{Arenas, struct_sized};
+use crate::heapwalk::memory::Window;
+
+/// Where glibc keeps what the walker reads, in one version of its malloc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The versions of glibc with this layout, as said to users.
+    pub versions: &'static str,
+    /// `sizeof (heap_info)`: arena, previous heap, size, mprotected size,
+    /// then (from glibc 2.35) the page size and padding.
+    pub(super) heap_info: u64,
+    /// Whether `heap_info` has the page size (glibc 2.35 and later).
+    pub(super) heap_pagesize: bool,
+    /// `sizeof (struct malloc_state)`, and where its fields are.
+    pub(super) state_size: u64,
+    pub(super) state_top: usize,
+    pub(super) state_bins: usize,
+    pub(super) state_next: usize,
+    /// Where the fast bins are (glibc before 2.43).
+    pub(super) state_fastbins: Option<usize>,
+    /// The thread's cache structure: `uint16_t num_slots[BINS]` then the
+    /// list heads, in a chunk of `tcache_struct_chunk` bytes.
+    pub(super) tcache_bins: usize,
+    pub(super) tcache_entries: usize,
+    pub(super) tcache_struct_bytes: usize,
+    pub(super) tcache_struct_chunk: u64,
+    /// List links are masked (glibc 2.32 and later).
+    pub(super) safe_linking: bool,
+    /// The key that marks a cached chunk is the address of its thread's
+    /// cache structure (glibc 2.29 to 2.33), not one random value.
+    pub(super) key_is_struct: bool,
+    /// `struct malloc_par`, the variable `mp_`: its size, and where its four
+    /// `int`s start (`n_mmaps`, `n_mmaps_max`, `max_n_mmaps`,
+    /// `no_dyn_threshold`). The fields after them follow 8-aligned:
+    /// `mmapped_mem`, `max_mmapped_mem`, `sbrk_base`, then the caches'
+    /// settings. Before them, glibc 2.35 added the sizes of huge pages
+    /// (`thp_pagesize` 20 bytes before the ints) and 2.43 the mode of
+    /// transparent huge pages.
+    pub(super) par_size: usize,
+    pub(super) par_ints: usize,
+}
+
+/// glibc 2.43: no fast bins, 76 cache bins (64 of one size each, 12 for
+/// larger chunks up to 4 MiB).
+pub(super) const GLIBC_2_43: Layout = Layout {
+    versions: "2.43",
+    heap_info: 0x30,
+    heap_pagesize: true,
+    state_size: 2112,
+    state_top: 8,
+    state_bins: 24,
+    state_next: 2072,
+    state_fastbins: None,
+    tcache_bins: 76,
+    tcache_entries: 152,
+    tcache_struct_bytes: 760,
+    tcache_struct_chunk: 0x300,
+    safe_linking: true,
+    key_is_struct: false,
+    par_size: 144,
+    par_ints: 68,
+};
+
+/// glibc 2.35 to 2.41: ten fast bins before the top chunk, 64 cache bins,
+/// a random key (checked on 2.35, 2.39 and 2.41).
+pub(super) const GLIBC_2_35: Layout = Layout {
+    versions: "2.35 to 2.41",
+    heap_info: 0x30,
+    heap_pagesize: true,
+    state_size: 2200,
+    state_top: 96,
+    state_bins: 112,
+    state_next: 2160,
+    state_fastbins: Some(16),
+    tcache_bins: 64,
+    tcache_entries: 128,
+    tcache_struct_bytes: 640,
+    tcache_struct_chunk: 0x290,
+    safe_linking: true,
+    key_is_struct: false,
+    par_size: 136,
+    par_ints: 60,
+};
+
+/// glibc 2.42: the older arena, with its fast bins, and 2.43's cache of 76
+/// bins (checked on Fedora 43).
+const GLIBC_2_42: Layout = Layout {
+    versions: "2.42",
+    tcache_bins: GLIBC_2_43.tcache_bins,
+    tcache_entries: GLIBC_2_43.tcache_entries,
+    tcache_struct_bytes: GLIBC_2_43.tcache_struct_bytes,
+    tcache_struct_chunk: GLIBC_2_43.tcache_struct_chunk,
+    ..GLIBC_2_35
+};
+
+/// glibc 2.30 to 2.34: a `heap_info` without the page size, `mp_` without
+/// the huge page fields (checked on 2.31). Safe-linking came with 2.32 and
+/// the random key with 2.34; the values here are 2.34's.
+pub(super) const GLIBC_2_30: Layout = Layout {
+    versions: "2.30 to 2.34",
+    heap_info: 0x20,
+    heap_pagesize: false,
+    par_size: 112,
+    par_ints: 40,
+    ..GLIBC_2_35
+};
+
+/// The layouts a program linked statically may have, newest first: such a
+/// program does not say which glibc it carries.
+const STATIC_LAYOUTS: [Layout; 4] = [GLIBC_2_43, GLIBC_2_42, GLIBC_2_35, GLIBC_2_30];
+
+/// The layout of glibc `version`'s malloc, if the walker knows it: 2.30 to
+/// 2.43. 2.32 to 2.34 differ from their neighbours only in fields known
+/// from the source (the size of `heap_info`, safe-linking from 2.32, the
+/// random key from 2.34); 2.42 has the older arena, with its fast bins,
+/// and 2.43's cache of 76 bins (checked on Fedora 43).
+pub fn layout_for(version: &str) -> Option<Layout> {
+    let (major, minor) = version.split_once('.')?;
+    let minor: u32 = minor.split('.').next()?.parse().ok()?;
+    if major != "2" {
+        return None;
+    }
+    match minor {
+        43 => Some(GLIBC_2_43),
+        42 => Some(GLIBC_2_42),
+        35..=41 => Some(GLIBC_2_35),
+        30..=34 => Some(Layout { safe_linking: minor >= 32, key_is_struct: minor < 34, ..GLIBC_2_30 }),
+        _ => None,
+    }
+}
+
+/// The versions of glibc whose layout the walker knows, as said to users.
+pub const GLIBC: &str = "2.30 to 2.43";
+
+/// glibc's malloc in a program: the file whose data holds its state, and
+/// the layouts it may have.
+#[derive(Clone, Debug)]
+pub struct Glibc {
+    /// The file whose writable data holds malloc's state, as the program's
+    /// memory map names it: the C library, or the program itself when it
+    /// is linked statically.
+    pub file: String,
+    /// The version the C library says it is. A program linked statically
+    /// does not carry glibc's version: each layout the walker knows is
+    /// tried, and the one its records fit is taken.
+    pub version: Option<String>,
+    pub(super) layouts: Vec<Layout>,
+}
+
+impl Glibc {
+    /// A C library of a known layout (tests and tools).
+    pub fn with_layout(file: &str, layout: Layout) -> Glibc {
+        Glibc { file: file.to_string(), version: None, layouts: vec![layout] }
+    }
+
+    /// A program linked statically with glibc, whose layout is not known.
+    pub fn statically_linked(file: &str) -> Glibc {
+        Glibc { file: file.to_string(), version: None, layouts: STATIC_LAYOUTS.to_vec() }
+    }
+
+    pub(super) fn is_static(&self) -> bool {
+        self.layouts.len() > 1
+    }
+}
+
+/// How well the records of a program linked statically fit layout `l`
+/// (its arenas were found with it): 2 for finding malloc's parameters, 1
+/// more when the main arena's first chunk is a thread's cache structure of
+/// the layout's size (malloc makes the cache of the thread that calls it
+/// first before anything else), or of no layout's size.
+pub(super) fn fit(w: &mut Window, l: &Layout, arenas: &Arenas) -> u32 {
+    let mut fit = 0;
+    if arenas.par.is_some() {
+        fit += 2;
+    }
+    let first = arenas.par.filter(|p| p.sbrk_base != 0).and_then(|p| p.sbrk_base.checked_next_multiple_of(16));
+    match first.and_then(|c| c.checked_add(8)).and_then(|h| w.u64(h)).map(|f| f & !SIZE_BITS) {
+        Some(size) if struct_sized(size, l) => fit += 1,
+        Some(size) if STATIC_LAYOUTS.iter().any(|o| struct_sized(size, o)) => {}
+        _ => fit += 1,
+    }
+    fit
+}
+
+/// The best fit: malloc's parameters and a cache of the layout's size.
+pub(super) const FIT_ALL: u32 = 3;
+
+/// The glibc version of a C library file, from the banner it carries
+/// ("... release version 2.43.").
+pub fn glibc_version(file: &[u8]) -> Option<String> {
+    const NEEDLE: &[u8] = b"release version ";
+    let at = file.windows(NEEDLE.len()).position(|w| w == NEEDLE)? + NEEDLE.len();
+    let v: String =
+        file[at..].iter().take(16).take_while(|c| c.is_ascii_digit() || **c == b'.').map(|&c| c as char).collect();
+    Some(v.trim_end_matches('.').to_string()).filter(|v| !v.is_empty())
+}
+
+/// A message of glibc's malloc, there since glibc 2.29, which every program
+/// that links glibc's malloc statically carries.
+const MALLOC_MESSAGE: &[u8] = b"malloc(): corrupted top size";
+
+/// Whether `reader` holds `needle`, read in pieces.
+fn holds(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut kept = 0;
+    loop {
+        let n = reader.read(&mut buf[kept..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let len = kept + n;
+        if buf[..len].windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+        // Keep the end, where the needle may begin.
+        kept = (needle.len() - 1).min(len);
+        buf.copy_within(len - kept..len, 0);
+    }
+}
+
+/// How `pid`'s malloc can be walked: its C library is a glibc this walker
+/// knows, or it is linked statically with glibc's malloc. The C library is
+/// read as the very file the program maps (in a container, its own), through
+/// `crate::mapped`.
+pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
+    use crate::mapped;
+    // Read again as bytes: a path need not be UTF-8.
+    let files = mapped::read(pid).with_context(|| format!("reading the mappings of process {pid}"))?;
+    if let Some(m) = files.iter().find(|m| m.is_file() && mapped::is_libc(m.file_name())) {
+        let libc = m.name();
+        if mapped::is_musl(m.file_name()) {
+            bail!("the program's C library is musl ({libc}); the heap walker reads glibc's malloc");
+        }
+        let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
+            .and_then(|f| f.read())
+            .with_context(|| format!("reading {libc}, the program's C library"))?;
+        return match glibc_version(&file) {
+            Some(v) => match layout_for(&v) {
+                Some(layout) => Ok(Glibc { file: libc.into_owned(), version: Some(v), layouts: vec![layout] }),
+                None => {
+                    bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}")
+                }
+            },
+            None => bail!("{libc} does not say which glibc it is"),
+        };
+    }
+    // No shared C library: a program linked statically carries glibc's
+    // malloc itself (a dynamic loader mapped means another C library).
+    let loader = maps
+        .iter()
+        .filter_map(|v| v.name.as_deref())
+        .any(|n| n.rsplit('/').next().is_some_and(|f| f.starts_with("ld-")));
+    if loader {
+        bail!("the program does not use glibc's C library; the heap walker reads glibc's malloc");
+    }
+    let exe = mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
+        .with_context(|| format!("reading the executable of process {pid}"))?;
+    let inode = exe.id().1;
+    let name = maps
+        .iter()
+        .find(|v| v.inode == inode && v.name.is_some())
+        .and_then(|v| v.name.as_deref())
+        .context("the program's own file is not in its memory map")?;
+    if !holds(exe.file().take(exe.size()), MALLOC_MESSAGE).with_context(|| format!("reading {name}"))? {
+        bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
+    }
+    Ok(Glibc::statically_linked(name))
+}
