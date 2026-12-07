@@ -416,7 +416,7 @@ fn task_ids(pid: u32) -> Result<Vec<u32>> {
 /// thread that made it). Told apart by the thread's state and tracer as
 /// `/proc` shows them once the kernel has refused.
 #[derive(Debug, PartialEq)]
-enum Refusal {
+pub(crate) enum Refusal {
     /// The thread has exited: nothing of it is left to stop.
     Exited,
     /// The thread has a tracer already: the thread's id, its tracer's
@@ -429,7 +429,7 @@ enum Refusal {
 impl Refusal {
     /// Why thread `tid` of process `pid` could not be traced (its
     /// `PTRACE_SEIZE` failed with EPERM).
-    fn of(pid: u32, tid: u32) -> Refusal {
+    pub(crate) fn of(pid: u32, tid: u32) -> Refusal {
         // Gone from /proc meanwhile: it had exited.
         let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")) else {
             return Refusal::Exited;

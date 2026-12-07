@@ -824,7 +824,9 @@ const STOP_LIMIT: Duration = Duration::from_millis(200);
 /// under no seccomp filter: each thread in turn, the main one first, then
 /// all again a few milliseconds later, for at most a second. Fails at once
 /// for a program stopped by job control (`mlv_proc::inject::JobStopped`),
-/// which is left stopped.
+/// which is left stopped. When no thread could be stopped at all, says why
+/// the first could not, as the stop of every thread does (a tracer there
+/// already, say).
 ///
 /// A thread under seccomp is passed over, looked at once it is stopped and can
 /// no longer put itself under a filter: the calls made through it, the
@@ -848,6 +850,9 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
         Rule::Outermost => FrameRule::Outermost,
         Rule::Unknown => FrameRule::Unknown,
     };
+    // Why a thread could not be stopped, the first time one could not, and
+    // whether any could.
+    let (mut refused, mut stopped): (Option<anyhow::Error>, bool) = (None, false);
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         let mut tids: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task"))?
@@ -859,17 +864,25 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
                 Ok(t) => t,
                 // Every thread of the program is in that stop.
                 Err(e) if e.is::<JobStopped>() => return Err(e),
-                Err(_) => continue,
+                Err(e) => {
+                    refused.get_or_insert(e);
+                    continue;
+                }
             };
+            stopped = true;
             if thread_seccomp(pid, tid).is_none() && t.at_safe_point(avoid, &mut rule) && t.has_stack_room() {
                 return Ok(t);
             }
         }
         if Instant::now() >= deadline {
-            bail!(
-                "no thread of the program was at a safe point (blocked in a system call that waits, outside malloc \
-                 and the dynamic loader), with stack to spare, to load the agent"
-            );
+            const UNSAFE: &str = "no thread of the program was at a safe point (blocked in a system call that \
+                                  waits, outside malloc and the dynamic loader), with stack to spare, to load the \
+                                  agent";
+            return Err(match (stopped, refused) {
+                (false, Some(why)) => why.context("no thread of the program could be stopped to load the agent"),
+                (true, Some(why)) => anyhow::anyhow!("{UNSAFE}; and a thread could not be stopped: {why:#}"),
+                (_, None) => anyhow::anyhow!("{UNSAFE}"),
+            });
         }
         thread::sleep(Duration::from_millis(5));
     }

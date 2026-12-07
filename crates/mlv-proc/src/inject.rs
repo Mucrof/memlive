@@ -135,7 +135,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::mapped;
-use crate::stop::{thread_state, traced_by, wait_lock};
+use crate::stop::{Refusal, thread_state, traced_by, wait_lock};
 
 /// An argument of a remote call: a number, or bytes copied below the
 /// thread's stack, whose address is passed.
@@ -423,7 +423,8 @@ impl Thread {
     /// waiting at most `limit` for it to stop. Only on a thread made by
     /// [`on_tracer_thread`]: the thread that stops another is the only one
     /// that can let it go. Fails with [`JobStopped`] for a program stopped by
-    /// job control, left stopped.
+    /// job control, left stopped; and for a thread the kernel would not let
+    /// memlive trace, says why (see `stop::Refusal`).
     pub fn stop(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
         if !TRACER.get() {
             bail!("a thread of the program is stopped for calls only from a thread of memlive's own made for them");
@@ -448,7 +449,13 @@ impl Thread {
         // SAFETY: plain ptrace requests on a thread id; results checked.
         unsafe {
             if libc::ptrace(libc::PTRACE_SEIZE, t, 0, 0) != 0 {
-                bail!("cannot trace thread {tid}: {}", std::io::Error::last_os_error());
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::ESRCH) => bail!("thread {tid} of the program ended"),
+                    // Not only a lack of permission.
+                    Some(libc::EPERM) => bail!("{}", Refusal::of(pid, tid)),
+                    _ => bail!("cannot trace thread {tid}: {e}"),
+                }
             }
             if libc::ptrace(libc::PTRACE_INTERRUPT, t, 0, 0) != 0 {
                 let e = std::io::Error::last_os_error();

@@ -2883,3 +2883,58 @@ fn a_thread_that_cannot_be_stopped_goes_on_after_the_load() {
     assert!(runs(pid), "the program ended");
     assert!(threads_of(pid).iter().all(|&(_, _, tracer)| tracer == 0), "traced: {:?}", threads_of(pid));
 }
+
+/// A child of the test: killed and reaped when dropped.
+struct Reaped(libc::pid_t);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls on the test's own child.
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// A thread that has a tracer already (a debugger, say: here a child of the
+/// test that attached to every thread of the program) cannot be stopped:
+/// when no thread can, the load says why, as the stop of every thread does,
+/// rather than that no thread was at a safe point.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_load_with_no_thread_that_can_be_stopped_says_why() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("ticker", TICKER, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "tick");
+    let tids: Vec<libc::pid_t> = threads_of(pid).iter().map(|&(tid, _, _)| tid as libc::pid_t).collect();
+    // SAFETY: the child makes system calls only, on a list made before the
+    // fork, and never returns.
+    let tracer = unsafe { libc::fork() };
+    assert!(tracer >= 0, "fork: {}", std::io::Error::last_os_error());
+    if tracer == 0 {
+        for &tid in &tids {
+            // SAFETY: attaches without stopping; the kernel detaches when
+            // this process ends.
+            unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, 0) };
+        }
+        loop {
+            // SAFETY: waits for the signal that kills it.
+            unsafe { libc::pause() };
+        }
+    }
+    let _tracer = Reaped(tracer);
+    until("the child did not attach", Duration::from_secs(10), || {
+        threads_of(pid).iter().all(|&(_, _, t)| t == tracer as u32)
+    });
+    let e = Agent::inject(pid, &AgentConfig::default()).err().expect("the agent was loaded into a traced program");
+    let text = format!("{e:#}");
+    assert!(text.contains("could be stopped") && text.contains("traced already"), "{text}");
+}
