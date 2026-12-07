@@ -396,7 +396,7 @@ fn hex_view_follows_pointers_only_on_resident_pages() {
     app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
     app.handle_key(key(KeyCode::Char('x')));
     assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10000);
-    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Char('L')));
     app.handle_key(key(KeyCode::Char('f')));
     assert_eq!(app.hex.as_ref().unwrap().cursor, 0x50010, "followed the pointer");
     // The target page was never scanned as resident: it is not read.
@@ -406,6 +406,32 @@ fn hex_view_follows_pointers_only_on_resident_pages() {
     app.handle_key(key(KeyCode::Esc));
     assert!(app.hex.is_none());
     assert_eq!(app.grid.cursor, Some(0x10000));
+}
+
+/// The hex cursor moves by a byte, and with Shift by a word; `f` follows
+/// the pointer in the word under the cursor from any of its bytes, to the
+/// very byte it names, which need not start a word.
+#[test]
+fn the_hex_cursor_moves_by_bytes_and_lands_on_the_byte_a_pointer_names() {
+    use mlv_core::pages::PageRun;
+    let mut app = app_with(&[(0x10000, 0x12000, ""), (0x50000, 0x51000, "")]);
+    app.memory = Some(Box::new(FakeMemory([(0x10008, 0x50013)].into())));
+    fixed_grid(&mut app);
+    let present = PageFlags(PageFlags::PRESENT);
+    let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: present }];
+    app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
+    app.handle_key(key(KeyCode::Char('x')));
+    let mut moved = Vec::new();
+    for k in [KeyCode::Char('l'), KeyCode::Right, KeyCode::Char('L'), KeyCode::Char('j'), KeyCode::Char('h')] {
+        app.handle_key(key(k));
+        moved.push(app.hex.as_ref().unwrap().cursor);
+    }
+    assert_eq!(moved, [0x10001, 0x10002, 0x1000a, 0x1001a, 0x10019]);
+    app.handle_key(key(KeyCode::Char('k')));
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(app.hex.as_ref().unwrap().cursor, 0x50013, "on the byte the pointer names");
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10009, "back on the byte it left");
 }
 
 #[test]

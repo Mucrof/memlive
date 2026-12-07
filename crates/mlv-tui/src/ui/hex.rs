@@ -91,7 +91,8 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 .vma_at(v)
                 .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
                 .unwrap_or_default();
-            format!("{:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", hex.cursor, v as i64, f64::from_bits(v))
+            let word = hex.cursor & !7;
+            format!("{word:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", v as i64, f64::from_bits(v))
         }
         Err(e) => format!("{:#x}: {e}", hex.cursor),
     };
@@ -156,9 +157,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     } else {
                         Style::new()
                     };
-                    let cursor = w_addr == hex.cursor;
-                    let style = |b: usize| match behind[b] {
-                        _ if cursor => cursor_style(truecolor),
+                    let on_block = |b: usize| match behind[b] {
                         // Faint zeros would vanish into the color.
                         Some(bg) if value == 0 => dim().bg(bg),
                         Some(bg) => text.bg(bg),
@@ -167,9 +166,10 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     for (j, byte) in bytes.iter().enumerate() {
                         let b = w * 8 + j;
                         let x = x0 + w as u16 * 25 + j as u16 * 3;
-                        put(x, sy, &format!("{byte:02x}"), style(b));
+                        let style = if addr + b as u64 == hex.cursor { cursor_style(truecolor) } else { on_block(b) };
+                        put(x, sy, &format!("{byte:02x}"), style);
                         if j < 7 {
-                            put(x + 2, sy, " ", if cursor || joined[b] { style(b) } else { text });
+                            put(x + 2, sy, " ", if joined[b] { on_block(b) } else { text });
                         }
                     }
                 }
@@ -179,7 +179,11 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 put(x0 + 51, sy, "|", dim());
                 for (b, &byte) in line.iter().enumerate() {
                     let ch = if byte.is_ascii_graphic() || byte == b' ' { byte as char } else { '.' };
-                    let style = behind[b].map_or(dim(), |bg| dim().bg(bg));
+                    let style = match behind[b] {
+                        _ if addr + b as u64 == hex.cursor => cursor_style(truecolor),
+                        Some(bg) => dim().bg(bg),
+                        None => dim(),
+                    };
                     put(x0 + 52 + b as u16, sy, ch.encode_utf8(&mut [0; 4]), style);
                 }
                 put(x0 + 68, sy, "|", dim());
@@ -192,7 +196,8 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     last_note_page = Some(page);
                 }
                 if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {
-                    put(x0 + ((hex.cursor - addr) / 8) as u16 * 25, sy, "▒▒", Style::new().fg(Color::White));
+                    let off = (hex.cursor - addr) as u16;
+                    put(x0 + off / 8 * 25 + off % 8 * 3, sy, "▒▒", Style::new().fg(Color::White));
                 }
             }
         }

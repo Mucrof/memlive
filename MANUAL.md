@@ -261,8 +261,9 @@ is.
 
 | Key | |
 |---|---|
-| `h` `j` `k` `l`, arrows | move by an 8-byte word, a line |
-| `f` or Enter | follow the pointer under the cursor; Backspace comes back |
+| `h` `j` `k` `l`, arrows | move by a byte, a line |
+| `H` `J` `K` `L`, Shift+arrows | move by an 8-byte word, 8 lines |
+| `f` or Enter | follow the pointer the cursor is on, to the byte it names; Backspace comes back |
 | `g` | go to an address, a function or a variable |
 | `X` | keep the lines on screen in the recording, at a new mark |
 | `x` or Esc | close |

@@ -7,7 +7,7 @@ use mlv_core::Model;
 use mlv_core::contents::{Capture, Missing, PageCopy};
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::App;
 use crate::history::Mode;
@@ -25,7 +25,7 @@ pub fn hex_top_limit(rows: u64) -> u64 {
 /// State of the hex view of memory contents.
 #[derive(Clone, Debug)]
 pub struct HexState {
-    /// Address of the 8-byte word under the hex cursor (8-aligned).
+    /// Address of the byte under the hex cursor.
     pub cursor: u64,
     /// Address of the first line shown (16-aligned).
     pub top: u64,
@@ -75,7 +75,7 @@ impl App {
         let addr = aim.unwrap_or(first);
         let addr = addr.min(hex_top_limit(1));
         self.hex = Some(HexState {
-            cursor: addr & !7,
+            cursor: addr,
             top: (addr & !(HEX_ROW_BYTES - 1)).min(hex_top_limit(16)),
             rows: 16,
             back: Vec::new(),
@@ -106,13 +106,13 @@ impl App {
         }
     }
 
-    /// Moves the hex cursor to `addr` (8-aligned), scrolling as needed.
+    /// Moves the hex cursor to the byte at `addr`, scrolling as needed.
     pub(super) fn hex_jump(&mut self, addr: u64, remember: bool) {
         let Some(hex) = self.hex.as_mut() else { return };
         if remember {
             hex.back.push(hex.cursor);
         }
-        hex.cursor = addr.min(hex_top_limit(1)) & !7;
+        hex.cursor = addr.min(hex_top_limit(1));
         self.hex_scroll();
     }
 
@@ -130,10 +130,13 @@ impl App {
         self.publish_hex_focus();
     }
 
-    /// The 8-byte value under the hex cursor (see [`App::hex_read`]).
+    /// The value of the 8-byte word that holds the hex cursor, which `f`
+    /// follows as a pointer (see [`App::hex_read`]). Pointers sit on words
+    /// of 8 bytes, which the view underlines whole: `f` follows one from
+    /// any of its bytes.
     pub fn hex_word(&mut self) -> Result<u64, String> {
         let cursor = self.hex.as_ref().ok_or("hex view is closed")?.cursor;
-        self.hex_read(cursor, 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
+        self.hex_read(cursor & !7, 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
     }
 
     /// Where the hex view's bytes come from. In the past, from one capture
@@ -190,7 +193,8 @@ impl App {
         }
     }
 
-    /// Follows the pointer under the hex cursor, if it points into a mapping.
+    /// Follows the pointer in the word that holds the hex cursor, if it
+    /// points into a mapping, to the very byte it names.
     fn follow_pointer(&mut self) {
         match self.hex_word() {
             Ok(v) if self.view().vma_at(v).is_some() => {
@@ -204,17 +208,25 @@ impl App {
     }
 
     /// Keys of the hex view. Returns false for keys it does not handle.
+    /// The cursor moves by a byte and a line, and with Shift eight times
+    /// as far, as on the map: by a word of 8 bytes and 8 lines.
     pub(super) fn handle_hex_key(&mut self, key: KeyEvent) -> bool {
         let Some(hex) = self.hex.as_ref() else { return false };
         let page = hex.rows.saturating_sub(1).max(1) * HEX_ROW_BYTES;
         let cursor = hex.cursor;
         let step = |delta: i64| cursor.saturating_add_signed(delta);
+        let times = if key.modifiers.contains(KeyModifiers::SHIFT) { 8 } else { 1 };
+        let line = HEX_ROW_BYTES as i64;
         match key.code {
             KeyCode::Esc | KeyCode::Char('x') => self.close_hex(),
-            KeyCode::Left | KeyCode::Char('h') => self.hex_jump(step(-8), false),
-            KeyCode::Right | KeyCode::Char('l') => self.hex_jump(step(8), false),
-            KeyCode::Up | KeyCode::Char('k') => self.hex_jump(step(-(HEX_ROW_BYTES as i64)), false),
-            KeyCode::Down | KeyCode::Char('j') => self.hex_jump(step(HEX_ROW_BYTES as i64), false),
+            KeyCode::Left | KeyCode::Char('h') => self.hex_jump(step(-times), false),
+            KeyCode::Right | KeyCode::Char('l') => self.hex_jump(step(times), false),
+            KeyCode::Up | KeyCode::Char('k') => self.hex_jump(step(-line * times), false),
+            KeyCode::Down | KeyCode::Char('j') => self.hex_jump(step(line * times), false),
+            KeyCode::Char('H') => self.hex_jump(step(-8), false),
+            KeyCode::Char('L') => self.hex_jump(step(8), false),
+            KeyCode::Char('K') => self.hex_jump(step(-line * 8), false),
+            KeyCode::Char('J') => self.hex_jump(step(line * 8), false),
             KeyCode::PageUp => self.hex_jump(step(-(page as i64)), false),
             KeyCode::PageDown => self.hex_jump(step(page as i64), false),
             KeyCode::Char('f') | KeyCode::Enter => self.follow_pointer(),

@@ -58,9 +58,9 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
 
     let mut lines: Vec<Line> = Vec::new();
     let geom = app.geometry();
-    // With the hex view open, describe the word under the hex cursor.
+    // With the hex view open, describe the byte under the hex cursor.
     let (cursor, cell_bytes) = match &app.hex {
-        Some(h) => (Some(h.cursor), 8),
+        Some(h) => (Some(h.cursor), 1),
         None => (app.grid.cursor, geom.bytes_per_cell),
     };
     if let Some(cursor) = cursor {
