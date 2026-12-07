@@ -33,12 +33,24 @@ Some tests need more, and are skipped without it:
 On Ubuntu the libraries are `libc6-dev`, `libjemalloc-dev`,
 `libmimalloc-dev` and `libgoogle-perftools-dev`.
 
+`crates/mlv-testbed/run-tests.sh user` runs the same tests, and lists at the
+end the ones that skipped (see [Skipped tests](#skipped-tests)).
+
 ## Tests that need root
 
 The tests that trace with eBPF, stop threads or use idle page tracking need
 root, and those that trace with eBPF need a memlive built with its eBPF
-programs. Build them, then run each one with sudo from `crates/mlv-testbed`,
-one test at a time, by the path cargo prints for it:
+programs.
+
+```
+crates/mlv-testbed/run-tests.sh root
+```
+
+builds them, runs each test binary with sudo from its package's directory,
+one test at a time, and lists the tests that skipped. `run-tests.sh root heap
+walk` runs only those binaries; the script lists them all.
+
+By hand, run each one with sudo by the path cargo prints for it:
 
 ```
 cargo test -p mlv-testbed --release --no-run
@@ -47,7 +59,32 @@ cd crates/mlv-testbed
 sudo ../../target/release/build/mlv-testbed/HASH/out/heap-HASH --test-threads=1
 ```
 
-and so on for drift, walk, access and the others.
+## Skipped tests
+
+libtest has no result for a test that did not run: a test that cannot run
+here passes. So that it does not pass unseen, it writes one line past
+libtest's capture, to standard error:
+
+```
+skipped heap::live_heap_matches_the_programs_own_accounting [root]: eBPF needs root (run the test binary with sudo)
+```
+
+The test binary, the test, the need in brackets, and why. A test that
+leaves out only a part, as one allocator of three, says `, in part` after
+its name. The needs are `root`, `user` (a user other than root), `sudo`,
+`passwordless-sudo`, `gcc`, `g++`, `python3`, `static-libc`, `jemalloc`,
+`mimalloc`, `tcmalloc`, `rust-allocators`, `ebpf` and `agent` (memlive
+built with them), `ptrace`, `kernel`, `platform` and `system`.
+
+Two variables steer this, and the scripts here pass them through sudo:
+
+- `MLV_TEST_SKIPS=FILE` appends the lines to FILE, an absolute path,
+  instead. `run-tests.sh` sets it, and lists the file by need at the end.
+- `MLV_TEST_EXPECT` names the needs the machine has, separated by commas,
+  or `all`. A test that would skip for one of them fails instead. `all`
+  leaves out `root`, `user`, `sudo` and `platform`, which no machine
+  installs. On a machine set up for every test, `MLV_TEST_EXPECT=all
+  run-tests.sh root` then fails when a test was left out.
 
 ## Other machines
 

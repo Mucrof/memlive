@@ -21,7 +21,9 @@
 # user runs every test binary as uid 1000, as `cargo test --workspace`
 # would; root runs mlv-testbed's root tests as root, from crates/mlv-testbed;
 # run runs COMMAND as root in the build's directory. Each prints the
-# results and fails if a test failed. CPU sets QEMU's processor (default
+# results and the tests that skipped, by need (run-tests.sh), and fails if a
+# test failed; MLV_TEST_EXPECT reaches the tests, so that a test that skips
+# for a need it names fails instead. CPU sets QEMU's processor (default
 # "max,pauth-impdef=on": pointer authentication and BTI on, as on recent ARM
 # servers; "max,pauth=off" has none), TESTS limits the root tests.
 set -u
@@ -148,6 +150,11 @@ stage() {
         # emulated processors' stalls.
         echo "export INSTA_WORKSPACE_ROOT='$root' MLV_WALK_LIMIT_MS=60000 MLV_STORM_SCALE=6"
         echo 'mkdir -p /tmp/user && chown 1000:1000 /tmp/user'
+        # Where the tests, as root or as uid 1000, say what they skipped.
+        echo ': >/tmp/skips; chmod 666 /tmp/skips; export MLV_TEST_SKIPS=/tmp/skips'
+        if [ -n "${MLV_TEST_EXPECT:-}" ]; then
+            echo "export MLV_TEST_EXPECT='$MLV_TEST_EXPECT'"
+        fi
         case $1 in
         user)
             for b in $tests; do
@@ -169,6 +176,7 @@ stage() {
             ;;
         run) echo "$2" ;;
         esac
+        echo 'cat /tmp/skips'
         echo 'echo "== tests done"'
     } >"$stage/mlv-run.sh"
     chmod +x "$stage/mlv-run.sh"
@@ -183,7 +191,9 @@ boot() {
         -append "console=ttyAMA0 root=/dev/vda rw init=/mlv-init panic=-1 quiet" \
         -drive "file=$dir/root.img,format=raw,if=virtio" -drive "file=$dir/tests.img,format=raw,if=virtio" \
         </dev/null >"$log" 2>&1
-    tr -d '\r' <"$log" | sed -n '/^== mlv-arm64 up/,/^== tests done/p'
+    tr -d '\r' <"$log" | sed -n '/^== mlv-arm64 up/,/^== tests done/p' | grep -v '^skipped '
+    tr -d '\r' <"$log" | grep '^skipped ' >"$dir/skips"
+    "$here/run-tests.sh" skipped "$dir/skips"
     if ! grep -q '^== tests done' "$log"; then
         echo "the machine did not finish (see $log)"
         return 1

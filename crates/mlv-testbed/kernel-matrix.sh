@@ -8,7 +8,9 @@
 # own files and runs the root test binaries of mlv-testbed in it, as root,
 # one after the other. 6.6 has neither PAGEMAP_SCAN nor PROCMAP_QUERY, so
 # it also checks what memlive does without them. Prints each test's
-# result and exits with a failure if one fails.
+# result and the tests that skipped, by need (run-tests.sh), and exits with
+# a failure if one fails. MLV_TEST_EXPECT reaches the tests, so that a test
+# that skips for a need it names fails instead (see run-tests.sh).
 #
 # Needs virtme-ng (qemu with KVM), sudo, network access for the kernels,
 # and the tests built first: cargo test -p mlv-testbed --release --no-run
@@ -30,13 +32,17 @@ done
 # long command given to vng goes through the kernel's command line, which
 # cuts it short.
 runner=$(mktemp -p "${MATRIX_DIR:-$HOME}" mlv-kernel-matrix.XXXXXX)
-trap 'rm -f "$runner"' EXIT
+trap 'rm -f "$runner" "$runner.skips"' EXIT
 {
     echo 'uname -r'
     # Starting eBPF tracing takes seconds in a machine, whose traps cost a
     # nested exit each: the walk test's limit on attaching is set for the
     # machine memlive is developed on.
     echo 'export MLV_WALK_LIMIT_MS=10000'
+    echo ': >/tmp/mlv-skips; export MLV_TEST_SKIPS=/tmp/mlv-skips'
+    if [ -n "${MLV_TEST_EXPECT:-}" ]; then
+        echo "export MLV_TEST_EXPECT='$MLV_TEST_EXPECT'"
+    fi
     for b in $binaries; do
         n=$(basename "$b")
         # A test that hangs (none should) is stopped after ten minutes and
@@ -46,6 +52,7 @@ trap 'rm -f "$runner"' EXIT
         echo "timeout 600 $b --test-threads=1 >/tmp/mlv-test.out 2>&1 </dev/null"
         echo "r=\$(grep -E '^test result' /tmp/mlv-test.out); echo \"${n%-*}: \${r:-no result}\""
     done
+    echo 'cat /tmp/mlv-skips'
 } >"$runner"
 status=0
 for k in "${kernels[@]}"; do
@@ -57,6 +64,8 @@ for k in "${kernels[@]}"; do
     out=$(timeout 3600 script -qec "sudo vng ${run[*]} --memory ${MEMORY:-1500M} -p 2 --cwd $here --exec 'sh $runner'" \
         /dev/null </dev/null 2>&1 | tr -d '\r')
     echo "$out" | grep -E '[0-9]+\.[0-9]+\.[0-9]+-|: test result|: no result'
+    echo "$out" | grep '^skipped ' >"$runner.skips"
+    "$here/run-tests.sh" skipped "$runner.skips"
     if ! echo "$out" | grep -q ': test result' || echo "$out" | grep -qE ': no result|test result: FAILED'; then
         status=1
     fi

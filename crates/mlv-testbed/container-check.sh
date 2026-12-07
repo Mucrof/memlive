@@ -12,6 +12,8 @@
 # through eBPF and uprobes on the container's own C library, and checks the live
 # heap per site and per thread against the program's own accounting at three
 # quiet points. Exits with a failure if one image fails. Images use apt or dnf.
+# The test expects every need but the platform's (MLV_TEST_EXPECT=all, see
+# run-tests.sh): a test that skipped would have checked nothing, so it fails.
 #
 # Needs podman (the containers run as this user), sudo, network access for
 # the compiler when an image is first built, and the test built first:
@@ -48,8 +50,10 @@ EOF
         status=1
         continue
     fi
-    sudo MLV_HEAP_CONTAINER="$tag" "$test" --test-threads=1 --nocapture 2>&1 \
+    sudo env MLV_HEAP_CONTAINER="$tag" MLV_TEST_SKIPS="$ctx/skips" MLV_TEST_EXPECT="${MLV_TEST_EXPECT:-all}" \
+        "$test" --test-threads=1 --nocapture 2>&1 \
         | grep -E 'container|^phase|test result|panicked|left:|right:|^ +[0-9]+ '
     [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
 done
+"$here/run-tests.sh" skipped "$ctx/skips"
 exit $status
