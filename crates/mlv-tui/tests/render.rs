@@ -354,6 +354,36 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
 }
 
+/// A block whose stack went deeper than the frames kept: the inspector ends
+/// its stack with the cut, after the frames it shows.
+#[test]
+fn the_inspector_says_that_a_stack_was_cut() {
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let frames: Vec<u64> = (0..16).map(|i| 0x5555_5555_7000 + 0x10 * i).collect();
+    let mut names: Vec<std::sync::Arc<str>> = vec!["malloc".into(), "PyMem_Malloc".into()];
+    names.extend((2..16).map(|i| format!("eval_frame_{i}").into()));
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: false }),
+        agent(Body::Stack { id: 2, frames, cut: true }),
+        agent(Body::StackNames { id: 2, names }),
+        agent(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(arena);
+    let screen = render(&mut app, 160, 50);
+    assert!(screen.contains("stack   0x7f0000000010, cut at 16"), "said where the stack starts: {screen}");
+    assert!(screen.contains("eval_frame_11"), "the frames shown");
+    assert!(screen.contains("… 4 more frames, cut at 16: the callers above not kept"), "{screen}");
+    // A call path of the site in the Sites tab says so before its callers.
+    app.tab = Tab::Sites;
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('l')));
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("(cut) ← eval_frame_2 ← eval_frame_3"), "{screen}");
+}
+
 /// In dense mode a character holds two cells. Where only the lower one is
 /// mapped, the upper half must show the terminal's background: drawn as
 /// `▀` with the default foreground, it showed the text color instead, a

@@ -479,13 +479,18 @@ pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
 
 /// The callers of the site in a call stack, innermost first: the frames
 /// after the site's own (a site's call paths). Frames not named yet stand as
-/// their addresses.
+/// their addresses. A stack cut at the frames kept ends in "…", so that its
+/// path stays apart from one that ends there.
 pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
     let from = st.site_frame.map_or(st.frames.len(), |i| i + 1);
-    (from..st.frames.len())
+    let mut callers: Vec<String> = (from..st.frames.len())
         .map(|i| st.names.get(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
-        .collect()
+        .collect();
+    if st.cut {
+        callers.push("…".into());
+    }
+    callers
 }
 
 /// One call path of a site: the stacks whose site is the same and whose
@@ -505,6 +510,9 @@ pub struct PathRow {
     pub growth: Option<i64>,
     /// The call stacks of this path.
     pub stacks: Vec<StackId>,
+    /// Its stacks went deeper than the frames kept: its outer callers are
+    /// missing, and its callers end in "…".
+    pub cut: bool,
     /// As [`SiteRow::lifetimes`].
     pub lifetimes: Lifetimes,
 }
@@ -517,7 +525,8 @@ pub fn site_paths(heap: &Heap, baseline: Option<&Baseline>, site: &str, sort: Si
             continue;
         }
         let callers = callers(heap, stack);
-        let row = rows.entry(callers.clone()).or_insert_with(|| PathRow { callers, ..Default::default() });
+        let cut = heap.stack(stack).is_some_and(|st| st.cut);
+        let row = rows.entry(callers.clone()).or_insert_with(|| PathRow { callers, cut, ..Default::default() });
         row.live_bytes += t.live_bytes;
         row.live_count += t.live_count;
         row.allocs += t.allocs;
@@ -646,6 +655,25 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["make_buffer(int)", "init < main false", "worker < main true", "make_vector()"]);
+    }
+
+    /// A path cut at the frames kept ends in "…": it stays apart from a path
+    /// through the same functions that ended there.
+    #[test]
+    fn a_cut_call_path_ends_in_an_ellipsis() {
+        let mut events = Vec::new();
+        events.extend(stack(1, &["make_buffer(int)", "parse", "main"]));
+        let [(tid, Body::Stack { id, frames, .. }), names] = stack(2, &["make_buffer(int)", "parse", "main"]) else {
+            unreachable!()
+        };
+        events.extend([(tid, Body::Stack { id, frames, cut: true }), names]);
+        events.push((3, Body::Alloc { addr: 0x1000, size: 64, stack: 1 }));
+        events.push((3, Body::Alloc { addr: 0x2000, size: 32, stack: 2 }));
+        let m = traced(events);
+        assert_eq!(callers(m.heap(), 2), ["parse", "main", "…"]);
+        let paths = site_paths(m.heap(), None, "make_buffer(int)", SiteSort::Live);
+        let got: Vec<_> = paths.iter().map(|p| (p.callers.join(" < "), p.live_bytes, p.cut)).collect();
+        assert_eq!(got, [("parse < main".to_string(), 64, false), ("parse < main < …".to_string(), 32, true)]);
     }
 
     #[test]

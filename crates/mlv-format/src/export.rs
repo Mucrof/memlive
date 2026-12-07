@@ -101,20 +101,34 @@ fn profile(
         int_field(&mut vt, 2, strings.get(unit));
         bytes_field(&mut out, 1, &vt);
     }
-    // One location per distinct frame address, one function per name.
+    // One location per distinct frame address, one function per name. A
+    // stack cut at the frames kept ends in a location of its own, with no
+    // address, named "[cut at N frames]": pprof shows the cut where the
+    // missing callers would be.
     let mut locations: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut cuts: BTreeMap<usize, u64> = BTreeMap::new();
     let mut functions: HashMap<String, u64> = HashMap::new();
     let mut loc_function: Vec<(u64, u64, u64)> = Vec::new(); // (id, address, function id)
     for (id, values) in samples {
         let mut loc_ids = Vec::new();
         if let Some(st) = heap.stack(*id) {
             for (i, &addr) in st.frames.iter().enumerate() {
-                let next = locations.len() as u64 + 1;
+                let next = (locations.len() + cuts.len()) as u64 + 1;
                 let loc = *locations.entry(addr).or_insert_with(|| {
                     let name = st.names.get(i).map(|n| n.to_string()).unwrap_or_else(|| format!("{addr:#x}"));
                     let next_fn = functions.len() as u64 + 1;
                     let f = *functions.entry(name).or_insert(next_fn);
                     loc_function.push((next, addr, f));
+                    next
+                });
+                loc_ids.push(loc);
+            }
+            if st.cut {
+                let next = (locations.len() + cuts.len()) as u64 + 1;
+                let loc = *cuts.entry(st.frames.len()).or_insert_with(|| {
+                    let next_fn = functions.len() as u64 + 1;
+                    let f = *functions.entry(format!("[cut at {} frames]", st.frames.len())).or_insert(next_fn);
+                    loc_function.push((next, 0, f));
                     next
                 });
                 loc_ids.push(loc);
@@ -777,6 +791,29 @@ mod tests {
         let csv = String::from_utf8(out).unwrap();
         assert!(csv.contains(",\"'=1+2\r\",,\n"), "{csv:?}");
         assert!(csv.contains("block,0x10,0x74,100,,,,9,\"'=cmd|'/C calc'!A0\"\n"), "{csv:?}");
+    }
+
+    /// A stack cut at the frames kept ends in a location that says so, where
+    /// its missing callers would be; a whole stack of the same frames does not.
+    #[test]
+    fn a_cut_stack_ends_in_a_location_that_says_so() {
+        let mut m = Model::default();
+        let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Agent, body };
+        m.apply(ev(Body::HeapTraced { from_start: false }));
+        for (id, cut) in [(2, true), (4, false)] {
+            m.apply(ev(Body::Stack { id, frames: vec![0x1000, 0x2000], cut }));
+            m.apply(ev(Body::StackNames { id, names: vec!["make_thing".into(), "run".into()] }));
+        }
+        m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 2 }));
+        m.apply(ev(Body::Alloc { addr: 0x100, size: 50, stack: 4 }));
+        let p = pprof_profile(&m, 5);
+        assert_eq!(String::from_utf8_lossy(&p).matches("[cut at 2 frames]").count(), 1);
+        // Locations 1 and 2 are the frames, 3 the cut.
+        for locations in [&[1, 2, 3][..], &[1, 2]] {
+            let mut sample = Vec::new();
+            packed_field(&mut sample, 1, locations);
+            assert!(p.windows(sample.len()).any(|w| w == sample), "a sample at {locations:?}");
+        }
     }
 
     #[test]

@@ -1416,7 +1416,9 @@ const INSPECTOR_FRAMES: usize = 12;
 /// allocator dimmed, the site bold, then its callers.
 fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width: usize) -> Vec<Line<'static>> {
     let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
-    let which = if of > 1 { format!("{:#x} (i: next)", b.addr) } else { format!("{:#x}", b.addr) };
+    // Said here too: the inspector may lack the rows to reach the stack's end.
+    let cut = if st.cut { format!(", cut at {}", st.frames.len()) } else { String::new() };
+    let which = if of > 1 { format!("{:#x}{cut} (i: next)", b.addr) } else { format!("{:#x}{cut}", b.addr) };
     let mut lines = vec![kv("stack", which)];
     for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
         let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
@@ -1427,12 +1429,26 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
         };
         lines.push(Line::styled(clip(&format!("  {name}"), width), style));
     }
-    if st.frames.len() > INSPECTOR_FRAMES {
-        lines.push(Line::styled(format!("  … {} more frames", st.frames.len() - INSPECTOR_FRAMES), dim()));
+    if let Some(end) = stack_end(st, INSPECTOR_FRAMES) {
+        lines.push(Line::styled(clip(&end, width), dim()));
     } else if st.names.is_empty() {
         lines.push(Line::styled("  (naming the frames…)", dim()));
     }
     lines
+}
+
+/// What follows the first `shown` frames of a stack: how many more it has,
+/// and whether it was cut, its outer callers missing (it went deeper than
+/// the frames kept).
+fn stack_end(st: &mlv_core::heap::Stack, shown: usize) -> Option<String> {
+    let more = st.frames.len().saturating_sub(shown);
+    let n = st.frames.len();
+    match (more, st.cut) {
+        (0, false) => None,
+        (0, true) => Some(format!("  … cut at {n} frames: the callers above not kept")),
+        (more, false) => Some(format!("  … {more} more frames")),
+        (more, true) => Some(format!("  … {more} more frames, cut at {n}: the callers above not kept")),
+    }
 }
 
 /// Most frames of the call stack that made a mapping the inspector shows.
@@ -1459,6 +1475,9 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
         ),
     ];
     let Some(st) = view.heap().stack(o.stack).filter(|st| with_stack && !st.frames.is_empty()) else { return lines };
+    if st.cut {
+        lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
+    }
     let site = view.call_site(o.stack);
     for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
         let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
@@ -1470,8 +1489,8 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
         };
         lines.push(Line::styled(clip(&format!("  {name}"), width), style));
     }
-    if st.frames.len() > ORIGIN_FRAMES {
-        lines.push(Line::styled(format!("  … {} more frames", st.frames.len() - ORIGIN_FRAMES), dim()));
+    if let Some(end) = stack_end(st, ORIGIN_FRAMES) {
+        lines.push(Line::styled(clip(&end, width), dim()));
     }
     lines
 }
@@ -2045,10 +2064,11 @@ fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
             }
             SitesLine::Path { path, last, .. } => {
                 let branch = if *last { "  └ " } else { "  ├ " };
-                let callers = if path.callers.is_empty() {
-                    "(no callers captured)".to_string()
-                } else {
-                    format!("← {}", path.callers.join(" ← "))
+                // A cut path says so first: its end may not fit.
+                let callers = match (path.callers.is_empty(), path.cut) {
+                    (true, _) => "(no callers captured)".to_string(),
+                    (false, false) => format!("← {}", path.callers.join(" ← ")),
+                    (false, true) => format!("(cut) ← {}", path.callers.join(" ← ")),
                 };
                 let stacks =
                     if path.stacks.len() > 1 { format!("  ({} stacks)", path.stacks.len()) } else { String::new() };
@@ -3019,7 +3039,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Heap (allocations are traced in a program memlive starts, or as root)"),
         key("{  }", "previous / next traced block"),
-        key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack"),
+        key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack, innermost"),
+        key("", "frame first; \"cut at N\": it went deeper than the N frames kept, its outer callers missing"),
         key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
         key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
         key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),
@@ -3056,7 +3077,8 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "sort by live bytes, blocks, allocations, temporary ones, growth, growth rate; show",
         ),
         key("", "a site on the map"),
-        key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it"),
+        key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it; a path"),
+        key("", "marked (cut) went deeper than the frames kept, its outer callers missing"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation, and trim:"),
         key("", "what malloc_trim(0) would give back of it at the latest heap walk (W)"),
         key("Malloc tab: ↑ ↓", "what glibc's own records said at the latest heap walk (W), to learn how malloc"),
