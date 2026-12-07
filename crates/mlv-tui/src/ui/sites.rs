@@ -120,7 +120,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Some(Solo::Site(n)) if *n == r.name => Style::new().fg(Color::Yellow),
                     _ => Style::new(),
                 };
-                let open = match app.sites_open.as_deref() {
+                let open = match app.sites.open.as_deref() {
                     _ if r.stacks == 0 => "  ",
                     Some(n) if n == r.name => "▾ ",
                     _ => "▸ ",
@@ -221,16 +221,16 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         " sites · {n} · {} live in {} blocks · by {} (s){diff}{leaks} · l: call paths · Enter: on the map ",
         size(total.live_bytes),
         total.live_count,
-        app.sites_sort.label()
+        app.sites.sort.label()
     );
-    let mut state = TableState::default().with_selected(Some(app.sites_selected.min(shown.saturating_sub(1))));
-    *state.offset_mut() = app.sites_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
+    let mut state = TableState::default().with_selected(Some(app.sites.selected.min(shown.saturating_sub(1))));
+    *state.offset_mut() = app.sites.selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let table = Table::new(table_rows, widths)
         .header(header)
         .block(table_block(title))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     f.render_stateful_widget(table, area, &mut state);
-    let selected = lines.get(app.sites_selected.min(lines.len().saturating_sub(1)));
+    let selected = lines.get(app.sites.selected.min(lines.len().saturating_sub(1)));
     let lifetimes = match selected {
         Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),
         Some(SitesLine::Path { path, .. }) => Some(lifetime_line(&path.lifetimes, path.allocs)),

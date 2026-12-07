@@ -137,7 +137,7 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
                 String::new()
             };
             let shown = app.biography_shown();
-            let filtered = if app.events_filter.is_empty() {
+            let filtered = if app.events.filter.is_empty() {
                 String::new()
             } else {
                 format!(" · {} shown, filter: {} (f)", shown.len(), filter_label(app))

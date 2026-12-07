@@ -46,7 +46,7 @@ pub use grid::{GridHits, GridState, HILBERT_SIDE, ScreenRow, ZOOM_FACTOR, screen
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
-pub use tabs::SortKey;
+pub use tabs::{EventsTab, HelpTab, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
@@ -304,18 +304,10 @@ pub struct App {
     log: Option<crate::messages::MessageLog>,
     /// The user quit: the collectors are stopping.
     pub stopping: bool,
-    pub mappings_selected: usize,
-    pub mappings_sort: SortKey,
-    pub threads_selected: usize,
-    /// The Threads tab's arenas per thread, and when they were found: they
-    /// are found again at most twice a second.
-    pub thread_arenas: std::cell::RefCell<Option<(Instant, heapview::ThreadArenas)>>,
-    pub sites_selected: usize,
-    pub sites_sort: SiteSort,
-    /// The arena whose bins the Malloc tab shows.
-    pub malloc_selected: usize,
-    /// The site of the Sites tab opened into its call paths (`l`), by name.
-    pub sites_open: Option<String>,
+    pub mappings: MappingsTab,
+    pub threads: ThreadsTab,
+    pub sites: SitesTab,
+    pub malloc: MallocTab,
     /// The block of the cursor's cell whose call stack the inspector shows
     /// (`i` steps through them): the cell's address and the block's index
     /// among [`heapview::cell_blocks`].
@@ -328,12 +320,8 @@ pub struct App {
     /// the last second of the present: each costs the target a uprobe.
     pub heap_rate: f64,
     rate_sample: Option<(Instant, u64)>,
-    /// Lines scrolled up from the newest event; 0 follows new events.
-    pub events_scroll: usize,
-    /// What the Events tab keeps of its list (`f` there).
-    pub events_filter: EventFilter,
-    /// First line of the help tab shown.
-    pub help_scroll: u16,
+    pub events: EventsTab,
+    pub help: HelpTab,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
     /// Access to memory contents, if this session has any.
@@ -406,22 +394,17 @@ impl App {
             exit_ledger: None,
             log: None,
             stopping: false,
-            mappings_selected: 0,
-            mappings_sort: SortKey::Address,
-            threads_selected: 0,
-            thread_arenas: Default::default(),
-            sites_selected: 0,
-            sites_sort: SiteSort::Live,
-            malloc_selected: 0,
-            sites_open: None,
+            mappings: MappingsTab { selected: 0, sort: SortKey::Address },
+            threads: ThreadsTab { selected: 0, arenas: Default::default() },
+            sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },
+            malloc: MallocTab { selected: 0 },
             picked: None,
-            events_filter: EventFilter::default(),
             solo: None,
             diff: None,
             heap_rate: 0.0,
             rate_sample: None,
-            events_scroll: 0,
-            help_scroll: 0,
+            events: EventsTab { scroll: 0, filter: EventFilter::default() },
+            help: HelpTab { scroll: 0 },
             hex: None,
             memory: None,
             focus: None,

@@ -481,7 +481,7 @@ fn sites_open_into_their_call_paths() {
     let mut app = process();
     with_call_stacks(&mut app);
     app.handle_key(KeyEvent::from(KeyCode::Char('3')));
-    let at = sites_lines(app.view().heap(), None, app.sites_sort, None)
+    let at = sites_lines(app.view().heap(), None, app.sites.sort, None)
         .iter()
         .position(|l| matches!(l, SitesLine::Site(r) if r.name == "Cache::grow()"))
         .unwrap();

@@ -135,7 +135,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     // The arenas, the main one first.
     let mut arenas: Vec<&mlv_core::walk::WalkedArena> = report.arenas.iter().collect();
     arenas.sort_by_key(|a| (!a.main, a.heaps.first().map_or(a.state, |h| h.0)));
-    let selected = app.malloc_selected.min(arenas.len().saturating_sub(1));
+    let selected = app.malloc.selected.min(arenas.len().saturating_sub(1));
     let arena_name = |a: &mlv_core::walk::WalkedArena| match (a.main, a.heaps.first()) {
         (true, _) if a.heaps.len() > 1 => format!("main arena, {} parts", a.heaps.len()),
         (true, _) => "main arena".to_string(),

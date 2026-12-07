@@ -1,10 +1,17 @@
-//! What the tables of the tabs list: the mappings in their order, the
-//! events and the biography the Events tab shows, the Sites tab's lines.
+//! The tabs' own state, and what their tables list: the mappings in their
+//! order, the events and the biography the Events tab shows, the Sites
+//! tab's lines. The map's state, which other tabs use too (the grid, the
+//! hex view, the picked block, solo, the diff's baseline, search and
+//! selection), is in `App` itself.
+
+use std::cell::RefCell;
+use std::time::Instant;
 
 use mlv_core::{Event, Vma};
 
 use crate::app::{App, BiographyState, BiographyView};
-use crate::heapview::{self, SitesLine};
+use crate::eventfilter::EventFilter;
+use crate::heapview::{self, SiteSort, SitesLine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
@@ -34,12 +41,54 @@ impl SortKey {
     }
 }
 
+/// The Mappings tab's state.
+pub struct MappingsTab {
+    pub selected: usize,
+    pub sort: SortKey,
+}
+
+/// The Threads tab's state.
+pub struct ThreadsTab {
+    pub selected: usize,
+    /// The arenas per thread, and when they were found: they are found
+    /// again at most twice a second.
+    pub arenas: RefCell<Option<(Instant, heapview::ThreadArenas)>>,
+}
+
+/// The Sites tab's state.
+pub struct SitesTab {
+    pub selected: usize,
+    pub sort: SiteSort,
+    /// The site opened into its call paths (`l`), by name.
+    pub open: Option<String>,
+}
+
+/// The Malloc tab's state.
+pub struct MallocTab {
+    /// The arena whose bins the tab shows.
+    pub selected: usize,
+}
+
+/// The Events tab's state.
+pub struct EventsTab {
+    /// Lines scrolled up from the newest event; 0 follows new events.
+    pub scroll: usize,
+    /// What the tab keeps of its list (`f` there).
+    pub filter: EventFilter,
+}
+
+/// The Help tab's state.
+pub struct HelpTab {
+    /// The first line shown.
+    pub scroll: u16,
+}
+
 impl App {
     /// Mappings in the table's current sort order.
     pub fn sorted_mappings(&self) -> Vec<&Vma> {
         let mut v: Vec<&Vma> = self.view().vmas().collect();
         let usage = |x: &Vma, f: fn(&mlv_core::VmaUsage) -> u64| self.view().usage(x).map(f).unwrap_or(0);
-        match self.mappings_sort {
+        match self.mappings.sort {
             SortKey::Address => {}
             SortKey::Size => v.sort_by_key(|x| std::cmp::Reverse(x.len())),
             SortKey::Rss => v.sort_by_key(|x| std::cmp::Reverse(usage(x, |u| u.rss))),
@@ -51,7 +100,7 @@ impl App {
     /// The events of the log the Events tab lists, through its filter.
     pub fn events_shown(&self) -> Vec<&Event> {
         let cell = self.cursor_cell();
-        self.view().event_log().iter().filter(|e| self.events_filter.matches(e, cell)).collect()
+        self.view().event_log().iter().filter(|e| self.events.filter.matches(e, cell)).collect()
     }
 
     /// The events of the open biography the Events tab lists, through its
@@ -59,18 +108,18 @@ impl App {
     pub fn biography_shown(&self) -> Vec<usize> {
         let Some(BiographyView { state: BiographyState::Done(b), .. }) = &self.biography else { return Vec::new() };
         let cell = self.cursor_cell();
-        (0..b.events.len()).filter(|&i| self.events_filter.matches(&b.events[i].1, cell)).collect()
+        (0..b.events.len()).filter(|&i| self.events.filter.matches(&b.events[i].1, cell)).collect()
     }
 
     /// The lines of the Sites tab as they are drawn.
     pub fn sites_lines(&self) -> Vec<SitesLine> {
-        self.sites_lines_open(self.sites_open.as_deref())
+        self.sites_lines_open(self.sites.open.as_deref())
     }
 
     /// The lines of the Sites tab with the site `open` open, each site with
     /// its trend at the playhead.
     pub(super) fn sites_lines_open(&self, open: Option<&str>) -> Vec<SitesLine> {
         let trends = self.timeline.site_trends(self.playhead());
-        heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites_sort, open, Some(&trends))
+        heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites.sort, open, Some(&trends))
     }
 }

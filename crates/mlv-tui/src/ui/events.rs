@@ -151,10 +151,10 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let log = app.view().event_log();
     let shown = app.events_shown();
     let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
-    let end = shown.len().saturating_sub(app.events_scroll);
+    let end = shown.len().saturating_sub(app.events.scroll);
     let start = end.saturating_sub(height);
     let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, aw)).collect();
-    let follow = if app.events_scroll == 0 { "following" } else { "scrolled (End to follow)" };
+    let follow = if app.events.scroll == 0 { "following" } else { "scrolled (End to follow)" };
     let source = if app.view().is_traced() {
         "traced through eBPF: every change, with the thread and code that made it"
     } else if app.view().calls_traced() {
@@ -162,12 +162,12 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         "from /proc snapshots: changes shorter than one poll are not seen"
     };
-    let title = if app.events_filter.is_empty() {
+    let title = if app.events.filter.is_empty() {
         format!(" events · {} kept · {follow} · {source} · f filters ", log.len())
     } else {
         // The log keeps no allocator calls: the recording has them, and B reads
         // them for a range.
-        let range = app.events_filter.range_with(app.cursor_cell());
+        let range = app.events.filter.range_with(app.cursor_cell());
         let hint = if range.is_some() { " · B: its whole history, allocations included" } else { "" };
         format!(
             " events · {} of {} kept · {} · {follow}{hint} · f, Esc clears ",
@@ -176,7 +176,7 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
             filter_label(app)
         )
     };
-    if shown.is_empty() && !app.events_filter.is_empty() {
+    if shown.is_empty() && !app.events.filter.is_empty() {
         lines.push(Line::styled(" nothing in the log passes the filter", dim()));
         lines.push(Line::styled(
             " the log keeps changes to mappings and threads, not allocator calls: B reads a range's whole history",
@@ -188,7 +188,7 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// The Events tab's filter in words, with the range it stands for.
 pub(super) fn filter_label(app: &App) -> String {
-    let f = &app.events_filter;
+    let f = &app.events.filter;
     match f.range_with(app.cursor_cell()) {
         Some((s, e)) if f.range == crate::eventfilter::Range::Cell => {
             let rest = f.text.split_whitespace().filter(|w| !matches!(*w, "cell" | "here")).collect::<Vec<_>>();

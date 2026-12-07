@@ -264,15 +264,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let text = Text::from(session.into_iter().chain(text.lines).collect::<Vec<_>>());
     let total = text.lines.len() as u16;
     let last = total.saturating_sub(area.height.saturating_sub(2));
-    app.help_scroll = app.help_scroll.min(last);
+    app.help.scroll = app.help.scroll.min(last);
     let title = if last > 0 {
         format!(
             " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll ",
-            app.help_scroll + 1,
-            (app.help_scroll + area.height.saturating_sub(2)).min(total)
+            app.help.scroll + 1,
+            (app.help.scroll + area.height.saturating_sub(2)).min(total)
         )
     } else {
         " help ".to_string()
     };
-    f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help_scroll, 0)), area);
+    f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help.scroll, 0)), area);
 }

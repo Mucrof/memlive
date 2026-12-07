@@ -65,9 +65,9 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     names.push("name");
     let header = Row::new(names).style(dim().bold());
     let title =
-        format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings_sort.label());
-    let mut state = TableState::default().with_selected(Some(app.mappings_selected.min(total.saturating_sub(1))));
-    *state.offset_mut() = app.mappings_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
+        format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings.sort.label());
+    let mut state = TableState::default().with_selected(Some(app.mappings.selected.min(total.saturating_sub(1))));
+    *state.offset_mut() = app.mappings.selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let table = Table::new(rows, widths)
         .header(header)
         .block(table_block(title))

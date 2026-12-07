@@ -164,9 +164,9 @@ impl App {
             KeyCode::Char('N') => self.next_match(false),
             KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
             KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
-            KeyCode::Esc if self.tab == Tab::Events && !self.events_filter.is_empty() => {
-                self.events_filter = EventFilter::default();
-                self.events_scroll = 0;
+            KeyCode::Esc if self.tab == Tab::Events && !self.events.filter.is_empty() => {
+                self.events.filter = EventFilter::default();
+                self.events.scroll = 0;
                 self.set_status("events: everything kept");
             }
             KeyCode::Esc if self.tab == Tab::Map && self.hex.is_none() && self.selection.is_some() => {
@@ -184,7 +184,7 @@ impl App {
                 Tab::Stats => {}
                 Tab::Malloc => {
                     let n = self.view().heap().malloc.as_ref().map_or(0, |m| m.arenas.len());
-                    self.malloc_selected = list_nav(key, self.malloc_selected, n, self.grid.rows_visible as usize);
+                    self.malloc.selected = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
                 }
             },
         }
@@ -279,18 +279,18 @@ impl App {
     fn handle_mappings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('s') => {
-                self.mappings_sort = self.mappings_sort.next();
-                self.mappings_selected = 0;
-                self.set_status(format!("sorted by {}", self.mappings_sort.label()));
+                self.mappings.sort = self.mappings.sort.next();
+                self.mappings.selected = 0;
+                self.set_status(format!("sorted by {}", self.mappings.sort.label()));
             }
             KeyCode::Enter => {
-                if let Some(start) = self.sorted_mappings().get(self.mappings_selected).map(|v| v.start) {
+                if let Some(start) = self.sorted_mappings().get(self.mappings.selected).map(|v| v.start) {
                     self.jump_to(start);
                 }
             }
             _ => {
                 let n = self.view().vma_count();
-                self.mappings_selected = list_nav(key, self.mappings_selected, n, self.grid.rows_visible as usize);
+                self.mappings.selected = list_nav(key, self.mappings.selected, n, self.grid.rows_visible as usize);
             }
         }
     }
@@ -298,20 +298,20 @@ impl App {
     fn handle_sites_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('s') => {
-                self.sites_sort = self.sites_sort.next();
-                self.sites_selected = 0;
-                self.set_status(format!("sites sorted by {}", self.sites_sort.label()));
+                self.sites.sort = self.sites.sort.next();
+                self.sites.selected = 0;
+                self.set_status(format!("sites sorted by {}", self.sites.sort.label()));
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                let Some(line) = self.sites_lines().into_iter().nth(self.sites_selected) else { return };
+                let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
                 match line {
                     SitesLine::Site(row) if row.stacks == 0 => {
                         self.set_status("a pool's blocks are counted by pool: no call paths to show")
                     }
                     SitesLine::Site(row) => {
-                        self.sites_open = Some(row.name.clone());
+                        self.sites.open = Some(row.name.clone());
                         // The site opened before closes: stay on this one.
-                        self.sites_selected = self
+                        self.sites.selected = self
                             .sites_lines()
                             .iter()
                             .position(|l| matches!(l, SitesLine::Site(r) if r.name == row.name))
@@ -326,16 +326,16 @@ impl App {
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 // Back to the site's own line, from one of its paths.
-                if let Some(open) = self.sites_open.take() {
+                if let Some(open) = self.sites.open.take() {
                     let at = self
                         .sites_lines_open(None)
                         .iter()
                         .position(|l| matches!(l, SitesLine::Site(r) if r.name == open));
-                    self.sites_selected = at.unwrap_or(0);
+                    self.sites.selected = at.unwrap_or(0);
                 }
             }
             KeyCode::Enter => {
-                let Some(line) = self.sites_lines().into_iter().nth(self.sites_selected) else { return };
+                let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
                 let (name, stacks) = match line {
                     SitesLine::Site(row) => (row.name, None),
                     SitesLine::Path { site, path, .. } => (site, Some(path.stacks)),
@@ -364,7 +364,7 @@ impl App {
                 // The table has one line per site, and several call stacks
                 // can share one: count the lines, not the stacks.
                 let n = self.sites_lines().len();
-                self.sites_selected = list_nav(key, self.sites_selected, n, self.grid.rows_visible as usize);
+                self.sites.selected = list_nav(key, self.sites.selected, n, self.grid.rows_visible as usize);
             }
         }
     }
@@ -372,10 +372,10 @@ impl App {
     fn handle_threads_key(&mut self, key: KeyEvent) {
         if key.code != KeyCode::Enter {
             let n = self.view().threads().len();
-            self.threads_selected = list_nav(key, self.threads_selected, n, self.grid.rows_visible as usize);
+            self.threads.selected = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
             return;
         }
-        let Some(t) = self.view().threads().values().nth(self.threads_selected) else { return };
+        let Some(t) = self.view().threads().values().nth(self.threads.selected) else { return };
         // Where the thread is in its stack right now, else its stack.
         let main_stack = || self.view().vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| v.end - 1);
         let stack_top =
@@ -388,7 +388,7 @@ impl App {
 
     fn handle_events_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('f') && self.findings.is_none() {
-            let input = self.events_filter.text.clone();
+            let input = self.events.filter.text.clone();
             self.prompt = Some(Prompt { kind: PromptKind::EventFilter, input });
             return;
         }
@@ -432,7 +432,7 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('B') {
-            match self.events_filter.range_with(self.cursor_cell()) {
+            match self.events.filter.range_with(self.cursor_cell()) {
                 Some((start, end)) => self.open_biography_of(start, end),
                 None => self.set_status("B reads the history of a range: give the filter one (f), or `cell`"),
             }
@@ -440,14 +440,14 @@ impl App {
         }
         let n = self.events_shown().len();
         let page = self.grid.rows_visible as usize;
-        self.events_scroll = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.events_scroll + 1,
-            KeyCode::Down | KeyCode::Char('j') => self.events_scroll.saturating_sub(1),
-            KeyCode::PageUp => self.events_scroll + page,
-            KeyCode::PageDown => self.events_scroll.saturating_sub(page),
+        self.events.scroll = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.events.scroll + 1,
+            KeyCode::Down | KeyCode::Char('j') => self.events.scroll.saturating_sub(1),
+            KeyCode::PageUp => self.events.scroll + page,
+            KeyCode::PageDown => self.events.scroll.saturating_sub(page),
             KeyCode::Home => n,
             KeyCode::End => 0,
-            _ => self.events_scroll,
+            _ => self.events.scroll,
         }
         .min(n.saturating_sub(1));
     }
@@ -455,14 +455,14 @@ impl App {
     /// Scrolls the help tab; drawing keeps it within the text.
     fn handle_help_key(&mut self, key: KeyEvent) {
         const PAGE: u16 = 10;
-        self.help_scroll = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.help_scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.help_scroll.saturating_add(1),
-            KeyCode::PageUp => self.help_scroll.saturating_sub(PAGE),
-            KeyCode::PageDown => self.help_scroll.saturating_add(PAGE),
+        self.help.scroll = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.help.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.help.scroll.saturating_add(1),
+            KeyCode::PageUp => self.help.scroll.saturating_sub(PAGE),
+            KeyCode::PageDown => self.help.scroll.saturating_add(PAGE),
             KeyCode::Home => 0,
             KeyCode::End => u16::MAX,
-            _ => self.help_scroll,
+            _ => self.help.scroll,
         };
     }
 
@@ -482,8 +482,8 @@ impl App {
                     PromptKind::Search => self.start_search(&input),
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
-                            self.events_filter = f;
-                            self.events_scroll = 0;
+                            self.events.filter = f;
+                            self.events.scroll = 0;
                             if let Some(view) = self.biography.as_mut() {
                                 view.selected = usize::MAX;
                             }

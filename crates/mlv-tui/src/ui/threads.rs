@@ -44,7 +44,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     // Which arena holds each thread's live bytes: a walk over every block,
     // so done at most twice a second.
     let arenas = {
-        let mut cache = app.thread_arenas.borrow_mut();
+        let mut cache = app.threads.arenas.borrow_mut();
         if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(500)) {
             *cache = Some((std::time::Instant::now(), crate::heapview::thread_arenas(view)));
         }
@@ -151,8 +151,8 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
     };
-    let mut state = TableState::default().with_selected(Some(app.threads_selected.min(n.saturating_sub(1))));
-    *state.offset_mut() = app.threads_selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
+    let mut state = TableState::default().with_selected(Some(app.threads.selected.min(n.saturating_sub(1))));
+    *state.offset_mut() = app.threads.selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
     let widths = [
         Constraint::Length(8),
         Constraint::Length(20),
