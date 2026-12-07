@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use mlv_core::VmaKind;
+use mlv_core::cells::BLOCK_EDGE_MAX_BYTES;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -309,7 +310,12 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
             footer.push(note("?? pages not scanned yet"));
         }
         if app.grid.borders {
-            footer.push(note("thin dark line: mapping boundary (b)"));
+            let blocks = app.grid.bytes_per_cell <= BLOCK_EDGE_MAX_BYTES && app.view().heap().since_ns.is_some();
+            footer.push(note(if blocks {
+                "thin dark line: mapping/block edge (b)"
+            } else {
+                "thin dark line: mapping boundary (b)"
+            }));
         }
     }
     if seen.stack_pointers {

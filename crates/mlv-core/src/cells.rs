@@ -6,6 +6,14 @@ use crate::model::Model;
 use crate::pages::PageCounts;
 use crate::vma::Vma;
 
+/// Cells of this size or smaller name the block that holds them
+/// ([`CellSummary::block`]), so that the map can outline each block. At 16
+/// bytes, the granule glibc aligns blocks to, a cell holds bytes of at most
+/// one glibc block, and the cell before a block holds its chunk header. In
+/// larger cells, several small blocks share a cell, and the outline of the
+/// one with the most bytes would cut across the others.
+pub const BLOCK_EDGE_MAX_BYTES: u64 = 16;
+
 /// What the grid needs to draw one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellSummary {
@@ -19,6 +27,11 @@ pub struct CellSummary {
     /// neighbouring cells with different owners belong to different
     /// mappings, which is where the grid draws a contour.
     pub owner: Option<u64>,
+    /// In cells of [`BLOCK_EDGE_MAX_BYTES`] or less: the start of the live
+    /// block holding the most bytes of the cell, or of the pool's block
+    /// inside it. Where it changes from one cell to the next, a block ends
+    /// or begins.
+    pub block: Option<u64>,
     /// Residency of the cell's pages (only pages inside mappings can have
     /// any state, because unmapping forgets residency).
     pub pages: PageCounts,
@@ -141,10 +154,22 @@ pub fn summarize_row(
                     && summary.heap.allocated == 0
                     && summary.heap.known_free == 0
                     && !heap.is_fresh(cs.max(owner.start), ce.min(owner.end));
+                if b <= BLOCK_EDGE_MAX_BYTES {
+                    summary.block = block_in(heap, cs, ce);
+                }
             }
         }
         out.push(summary);
     }
+}
+
+/// The block with the most bytes in `[start, end)`: a block of one of the
+/// program's pools before the heap block that holds the pool. A block of 0
+/// bytes (malloc(0)) counts as one byte, as the cell's summary counts it.
+fn block_in(heap: &crate::heap::Heap, start: u64, end: u64) -> Option<u64> {
+    let inside = |a: u64, size: u64| (a + size.max(1)).min(end).saturating_sub(a.max(start));
+    let pooled = heap.pool_blocks_in(start, end).max_by_key(|(a, b)| inside(*a, b.size)).map(|(a, _)| a);
+    pooled.or_else(|| heap.overlapping(start, end).max_by_key(|(a, al)| inside(*a, al.size)).map(|(a, _)| a))
 }
 
 #[cfg(test)]
@@ -181,6 +206,30 @@ mod tests {
         // The anonymous mapping owns the first cell (12 of its 16 KiB).
         assert_eq!(out[0].owner, Some(0x0000));
         assert_eq!(out[2].owner, Some(0x9000));
+    }
+
+    #[test]
+    fn cells_of_16_bytes_or_less_name_the_block_that_holds_them() {
+        let mut m = Model::default();
+        add(&mut m, 0x10000, 0x11000, "rw-p");
+        // Two blocks where glibc puts them: 16 bytes into a chunk of 32
+        // bytes, and into the chunk that follows it.
+        m.apply(Event::new(1, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        m.apply(Event::new(2, Source::Ebpf, Body::Alloc { addr: 0x10010, size: 24, stack: 1 }));
+        m.apply(Event::new(3, Source::Ebpf, Body::Alloc { addr: 0x10030, size: 40, stack: 2 }));
+        let mut out = Vec::new();
+        let row = |geom, out: &mut Vec<CellSummary>| {
+            summarize_row(&m, 0x10000, geom, |v| v.kind as u64, |v| m.arena_of(v).is_some(), out)
+        };
+        row(Geometry::new(16, 8), &mut out);
+        let blocks: Vec<Option<u64>> = out.iter().map(|c| c.block).collect();
+        // The first chunk's header; the 24-byte block, whose last 8 bytes
+        // share a cell with the second chunk's size; the 40-byte block.
+        let (a, b) = (Some(0x10010), Some(0x10030));
+        assert_eq!(blocks, [None, a, a, b, b, b, None, None]);
+        // Cells of 32 bytes can hold parts of two blocks: none is named.
+        row(Geometry::new(32, 4), &mut out);
+        assert!(out.iter().all(|c| c.block.is_none()));
     }
 
     #[test]

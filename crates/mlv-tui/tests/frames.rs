@@ -437,6 +437,52 @@ fn flashes_and_ghosts() {
     insta::assert_snapshot!("flashes_heap", snapshot(&mut app));
 }
 
+/// At 16 bytes a cell, malloc's granule, contours outline each block. The
+/// blocks lie as glibc cuts chunks one after another, each block 16 bytes
+/// into its chunk, in an arena traced from the program's start: two blocks
+/// of one site side by side stay apart, a block whose last 8 bytes share a
+/// cell with the next chunk's header ends in a lower bar, a block spans two
+/// rows, and a freed chunk between two blocks shows as free memory in RAM.
+/// The header names the stop, the ruler counts bytes in hex, and the legend
+/// names block edges.
+#[test]
+fn blocks_are_outlined_at_16_bytes_a_cell() {
+    let mut app = App::new(target());
+    let site = |id: u32, name: &str| at(S, Source::Ebpf, Body::StackNames { id, names: vec![name.into()] });
+    let mut events = vec![
+        map(ARENA, ARENA + 0x21000, "rw-p", 0, None),
+        scan(S, ARENA, ARENA + 0x21000, &[(ARENA, ARENA + 0x21000, P)]),
+        at(S, Source::Ebpf, Body::HeapTraced { from_start: true }),
+        site(1, "Cache::grow()"),
+        site(2, "Parser::token()"),
+    ];
+    let mut chunk = ARENA + 0x800;
+    let sizes = [(24, 1), (24, 1), (32, 1), (100, 2), (64, 1), (200, 2), (40, 1), (40, 1), (1000, 2), (16, 1)];
+    let mut addrs = Vec::new();
+    for (k, (size, stack)) in sizes.into_iter().enumerate() {
+        let addr = chunk + 16;
+        events.push(by(2 * S + k as u64, 4242, Body::Alloc { addr, size, stack }));
+        addrs.push(addr);
+        // glibc's chunk: the request and the size word, rounded up to 16
+        // bytes, 32 at least.
+        chunk += ((size + 8 + 15) & !15).max(32);
+    }
+    events.push(by(3 * S, 4242, Body::Free { addr: addrs[4], size: None, stack: mlv_core::heap::NO_STACK }));
+    app.ingest(Message::Events(events));
+    app.color_mode = ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(ARENA + 0x800);
+    for _ in 0..4 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    assert_eq!(app.grid.bytes_per_cell, 16);
+    // The run of chunks a few rows below the top of the map.
+    draw(&mut app, true);
+    app.grid.top_line = app.layout().line_of_addr(ARENA + 0x600).unwrap();
+    insta::assert_snapshot!("blocks_at_16_bytes", snapshot(&mut app));
+}
+
 /// Call stacks with callers for two of the sites, and a cell that holds
 /// blocks of two call paths of the same site, for the inspector and the
 /// Sites tab.

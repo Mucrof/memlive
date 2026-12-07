@@ -142,7 +142,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "them. As root, how many mappings share each frame (one other: the forked child)"),
         key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
         key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
-        key("b", "contours between mappings on/off"),
+        key("b", "contours between mappings on/off; at 16 B a cell or less, between blocks too"),
         key("F", "flashes on/off: cells changed in the last second, ghosts ▏▕ of freed memory"),
         key("D", "dense mode: half blocks, four times as many cells, color only"),
         key("u", "true scale: unmapped memory drawn at its size instead of folded into one line"),

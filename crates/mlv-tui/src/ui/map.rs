@@ -106,8 +106,18 @@ fn line_cells(
         .collect()
 }
 
-fn owners(cells: &[(u64, CellSummary)]) -> Vec<Option<u64>> {
-    cells.iter().map(|(_, c)| c.owner).collect()
+/// What a contour separates: mappings and, in cells of 16 bytes or less,
+/// the blocks in them ([`CellSummary::block`]). There a contour outlines
+/// each block, so that two blocks of one site stay apart where no chunk
+/// header between them shows.
+type Edge = (Option<u64>, Option<u64>);
+
+fn edge(c: &CellSummary) -> Edge {
+    (c.owner, c.block)
+}
+
+fn owners(cells: &[(u64, CellSummary)]) -> Vec<Edge> {
+    cells.iter().map(|(_, c)| edge(c)).collect()
 }
 
 /// The two characters of a full block-mode cell, with a contour along its
@@ -239,9 +249,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let mut cache = RowCache::default();
     // Owners of the line just above the first one drawn, so that contours
     // do not depend on where the screen happens to start.
-    let mut above: Vec<Option<u64>> = match top.checked_sub(1).and_then(|l| layout.line(l)) {
+    let mut above: Vec<Edge> = match top.checked_sub(1).and_then(|l| layout.line(l)) {
         Some(GridLine::Row { base, sub }) => owners(&line_cells(&painter, app, &mut cache, geom, base, sub)),
-        _ => vec![None; geom.columns as usize],
+        _ => vec![(None, None); geom.columns as usize],
     };
 
     let selection = app.selected_range();
@@ -259,7 +269,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             Some(GridLine::Row { base, sub }) => (base, sub),
             Some(GridLine::Gap { start, end }) => {
                 draw_gap(buf, inner, sy, start, end);
-                above = vec![None; geom.columns as usize];
+                above = vec![(None, None); geom.columns as usize];
                 continue;
             }
             None => break,
@@ -343,8 +353,8 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     painter.seen.heap_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::LiveBlocks);
                 }
                 let (a, b) = if glyph == "█" && borders {
-                    let right = first.get(col + 1).is_some_and(|(_, next)| next.owner != cell.owner);
-                    let top_edge = above[col] != cell.owner;
+                    let right = first.get(col + 1).is_some_and(|(_, next)| edge(next) != edge(cell));
+                    let top_edge = above[col] != edge(cell);
                     contour_glyphs(right, top_edge)
                 } else {
                     (glyph, glyph)
