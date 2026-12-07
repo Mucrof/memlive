@@ -1874,6 +1874,7 @@ fn set_sigmask(tid: u32, mask: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_testkit::{Need, skip};
 
     /// A child of the test, which may be traced: it sleeps until dropped.
     struct Sleeper(std::process::Child);
@@ -1968,17 +1969,13 @@ mod tests {
         let getpid = libc::getpid as unsafe extern "C" fn() -> libc::pid_t as usize as u64;
         // The child's C library is this process's, at another address.
         let (Some(ours), Some(theirs)) = (base_of(std::process::id(), "libc.so"), base_of(pid, "libc.so")) else {
-            eprintln!("skipped: no C library found in the maps");
-            return;
+            return skip(Need::Platform, "no C library is named libc.so in the maps");
         };
         let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
         let page = on_tracer_thread(|| {
             let mut t = match Thread::stop(pid, pid, LIMIT) {
                 Ok(t) => t,
-                Err(e) => {
-                    eprintln!("skipped: {e:#}");
-                    return None;
-                }
+                Err(e) => return Err(format!("{e:#}")),
             };
             // The parking trampoline needs the program's mmap, pause and
             // munmap (its libc is this process's, at another address).
@@ -1994,10 +1991,13 @@ mod tests {
                 !t.at_safe_point(&[libc_text], |_| FrameRule::Outermost),
                 "sleeping inside the C library, yet safe"
             );
-            Some(t.park.expect("the stub").page)
+            Ok(t.park.expect("the stub").page)
         })
         .expect("the thread that made the calls");
-        let Some(page) = page else { return };
+        let page = match page {
+            Ok(page) => page,
+            Err(e) => return skip(Need::Ptrace, format!("the test could not stop its child: {e}")),
+        };
         // Back in its sleep, the stub's page gone.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !asleep() && std::time::Instant::now() < deadline {
@@ -2052,16 +2052,13 @@ mod tests {
                 // SAFETY: a plain system call, to a child of the test.
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
                 drop(t);
-                true
+                Ok(())
             }
-            Err(e) => {
-                eprintln!("skipped: {e:#}");
-                false
-            }
+            Err(e) => Err(format!("{e:#}")),
         })
         .expect("the thread that stopped the child");
-        if !stopped {
-            return;
+        if let Err(e) = stopped {
+            return skip(Need::Ptrace, format!("the test could not stop its child: {e}"));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -2408,13 +2405,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
-        on_tracer_thread(|| {
+        let stopped = on_tracer_thread(|| {
             let mut t = match Thread::stop(pid, pid, LIMIT) {
                 Ok(t) => t,
-                Err(e) => {
-                    eprintln!("skipped: {e:#}");
-                    return;
-                }
+                Err(e) => return Err(format!("{e:#}")),
             };
             assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
             // A fork: the C library is where it is in this process.
@@ -2440,8 +2434,12 @@ mod tests {
                 let low = u64::from_ne_bytes(v.bytes[at..at + 8].try_into().unwrap());
                 assert_eq!(low, PATTERN, "xmm{i} was not put back");
             }
+            Ok(())
         })
         .expect("the thread that made the calls");
+        if let Err(e) = stopped {
+            skip(Need::Ptrace, format!("the test could not stop its child: {e}"));
+        }
     }
 
     /// Waits in `pause` for ever, in code of its own, with the address it is

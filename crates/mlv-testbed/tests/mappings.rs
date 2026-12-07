@@ -6,8 +6,8 @@
 //! prints how many of each call succeeded, and the agent must have reported
 //! exactly as many.
 //!
-//! Needs a memlive built with the agent; otherwise the test says so and
-//! passes.
+//! Needs a memlive built with the agent; otherwise the test says it skips
+//! and passes.
 
 mod common;
 
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mlv_core::{Body, Event, Message, Source};
+use mlv_testkit::{Need, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 /// Which of the storm's counts an event answers to.
@@ -36,8 +37,7 @@ fn kind(e: &Event) -> Option<&'static str> {
 #[test]
 fn every_change_of_the_address_space_is_seen_with_its_stack() {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
     agent.report_mappings();

@@ -8,6 +8,7 @@ members = [
     "crates/mlv-ebpf-common",
     "crates/mlv-testbed",
     "crates/mlv-agent",
+    "crates/mlv-testkit",
 ]
 # Built for the BPF target by mlv-trace's build script, with its own toolchain.
 exclude = ["crates/mlv-ebpf"]
@@ -24,6 +25,7 @@ mlv-format = { path = "crates/mlv-format" }
 mlv-proc = { path = "crates/mlv-proc" }
 mlv-trace = { path = "crates/mlv-trace" }
 mlv-tui = { path = "crates/mlv-tui" }
+mlv-testkit = { path = "crates/mlv-testkit" }
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 clap = { version = "4", features = ["derive"] }
@@ -53,3 +55,6 @@ mlv-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+mlv-testkit.workspace = true

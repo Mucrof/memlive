@@ -4,15 +4,15 @@
 //! took mappings instead). In each, every block the program says it holds must
 //! be a chunk in use with the usable size malloc_usable_size gave, no part may
 //! be left out, and every cached chunk's thread must be known. The program is
-//! the test's child, so no root is needed.
-
-#![cfg(any(heap_cases, heap_cases_static))]
+//! the test's child, so no root is needed. Needs gcc, and glibc's static
+//! library for the static program; without them the tests say they skip.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use mlv_core::walk::{ChunkState, HeapWalk};
+use mlv_testkit::built;
 
 /// The program, running: its output after "ready", and the blocks it said
 /// it holds (address, usable size).
@@ -101,24 +101,24 @@ fn scattered(walk: &HeapWalk) {
     assert!(main.heaps.len() > 2, "the main arena's parts: {:x?}", main.heaps);
 }
 
-#[cfg(heap_cases)]
 #[test]
 fn a_main_arena_that_is_not_contiguous_is_walked() {
-    scattered(&walk_case(env!("MLV_HEAP_CASES"), &["scattered", "threads"]));
+    let Some(program) = built!("MLV_HEAP_CASES") else { return };
+    scattered(&walk_case(program, &["scattered", "threads"]));
 }
 
-#[cfg(heap_cases_static)]
 #[test]
 fn a_static_program_is_walked() {
-    let walk = walk_case(env!("MLV_HEAP_CASES_STATIC"), &["threads"]);
+    let Some(program) = built!("MLV_HEAP_CASES_STATIC") else { return };
+    let walk = walk_case(program, &["threads"]);
     let main = walk.arenas.iter().find(|a| a.main).expect("the main arena");
     assert_eq!(main.heaps.len(), 1);
 }
 
-#[cfg(heap_cases_static)]
 #[test]
 fn a_static_program_whose_main_arena_is_not_contiguous_is_walked() {
-    scattered(&walk_case(env!("MLV_HEAP_CASES_STATIC"), &["scattered", "threads"]));
+    let Some(program) = built!("MLV_HEAP_CASES_STATIC") else { return };
+    scattered(&walk_case(program, &["scattered", "threads"]));
 }
 
 /// What a walk says `malloc_trim(0)` would give back is what the program's own
@@ -159,14 +159,14 @@ fn trim_case(program: &str) {
     assert_eq!(estimate, released, "the estimate against malloc_trim(0)");
 }
 
-#[cfg(heap_cases)]
 #[test]
 fn the_trim_estimate_is_what_malloc_trim_gives_back() {
-    trim_case(env!("MLV_HEAP_CASES"));
+    let Some(program) = built!("MLV_HEAP_CASES") else { return };
+    trim_case(program);
 }
 
-#[cfg(heap_cases_static)]
 #[test]
 fn the_trim_estimate_is_what_malloc_trim_gives_back_in_a_static_program() {
-    trim_case(env!("MLV_HEAP_CASES_STATIC"));
+    let Some(program) = built!("MLV_HEAP_CASES_STATIC") else { return };
+    trim_case(program);
 }

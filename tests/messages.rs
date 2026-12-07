@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use mlv_core::ledger::{Loss, NoteKind};
 use mlv_core::{Collector, Model};
+use mlv_testkit::{Need, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -29,8 +30,9 @@ impl Dir {
         Dir(dir)
     }
 
-    /// The C program `source`, built here as `name`, or None without gcc
-    /// (without optimization, which could remove what it does).
+    /// The C program `source`, built here as `name` (without optimization,
+    /// which could remove what it does); `None` once the test skips without
+    /// gcc.
     fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
         let (src, exe) = (self.0.join(format!("{name}.c")), self.0.join(name));
         std::fs::write(&src, source).unwrap();
@@ -38,7 +40,7 @@ impl Dir {
         if built.is_ok_and(|s| s.success()) {
             Some(exe)
         } else {
-            println!("skipped: gcc builds no {name}");
+            skip(Need::Gcc, format!("gcc could not build {name}"));
             None
         }
     }
@@ -60,10 +62,11 @@ fn replayed(path: &Path) -> Model {
 
 #[test]
 fn two_warnings_given_at_start_are_printed_and_kept() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 || !mlv_trace::agent::built_in() {
-        eprintln!("skipped: the warnings are those of the agent, which a launch without root uses");
-        return;
+    if mlv_testkit::is_root() {
+        return skip(Need::User, "the warnings are those of the agent, which a launch without root uses");
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = Dir::new("record");
     let path = dir.0.join("r.mlvr");
@@ -138,10 +141,11 @@ int main(void) {
 /// keeps it: what `record` reports lost is the recording's ledger, whole.
 #[test]
 fn losses_said_after_the_programs_end_are_printed_and_logged() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 || !mlv_trace::agent::built_in() {
-        println!("skipped: the losses are those of the agent's rings, which a launch without root uses");
-        return;
+    if mlv_testkit::is_root() {
+        return skip(Need::User, "the losses are those of the agent's rings, which a launch without root uses");
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = Dir::new("late");
     let Some(program) = dir.program("burst", BURST) else { return };

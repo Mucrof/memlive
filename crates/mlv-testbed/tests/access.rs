@@ -5,7 +5,7 @@
 //!
 //! The program is this test binary itself, run again with an environment
 //! variable that makes it the target. Needs root (idle page tracking);
-//! without it the test says so and passes.
+//! without it the test says it skips and passes.
 
 mod common;
 
@@ -19,6 +19,7 @@ use mlv_core::focus::Focus;
 use mlv_core::pages::PAGE_SIZE;
 use mlv_proc::idle::{AccessWatcher, IdlePages};
 use mlv_proc::residency::SharedMaps;
+use mlv_testkit::{Need, skip};
 
 const CHILD: &str = "MLV_ACCESS_TARGET";
 const PAGES: u64 = 1024;
@@ -96,8 +97,7 @@ fn pages(runs: &[(u64, u64)]) -> u64 {
 #[test]
 fn pages_in_use_and_pages_left_alone_are_told_apart() {
     if !is_root() {
-        eprintln!("skipped: needs root for idle page tracking (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "idle page tracking needs root (run the test binary with sudo)");
     }
     let (child, base) = start_target();
     let pid = child.0.id();

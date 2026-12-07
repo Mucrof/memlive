@@ -352,10 +352,11 @@ impl Drop for Successor {
 /// root only, which may give a process the pid it chooses.
 #[test]
 fn nothing_stops_the_process_given_a_guarded_pid() {
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipped: needs root");
-        return;
+    if !mlv_testkit::is_root() {
+        return mlv_testkit::skip(
+            mlv_testkit::Need::Root,
+            "giving a process the pid it chooses needs root (run the test binary with sudo)",
+        );
     }
     let mut first = std::process::Command::new("sleep").arg("600").spawn().expect("starting sleep");
     let pid = first.id();

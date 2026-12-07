@@ -1134,6 +1134,7 @@ dependencies = [
  "mlv-core",
  "mlv-format",
  "mlv-proc",
+ "mlv-testkit",
  "mlv-trace",
  "mlv-tui",
 ]
@@ -1247,6 +1248,7 @@ dependencies = [
  "anyhow",
  "libc",
  "mlv-core",
+ "mlv-testkit",
  "proptest",
 ]
 
@@ -1258,7 +1260,15 @@ dependencies = [
  "mlv-core",
  "mlv-format",
  "mlv-proc",
+ "mlv-testkit",
  "mlv-trace",
+]
+
+[[package]]
+name = "mlv-testkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1274,6 +1284,7 @@ dependencies = [
  "mlv-core",
  "mlv-ebpf-common",
  "mlv-proc",
+ "mlv-testkit",
  "object 0.40.0",
  "rustc-demangle",
 ]

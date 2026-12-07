@@ -5,7 +5,8 @@
 //! ended the program in std::terminate. The program that catches it must go on,
 //! and its allocations after the throws must still be traced.
 //!
-//! Needs root, and each allocator's development files (see allocators.rs).
+//! Needs root, and each allocator's development files (see allocators.rs);
+//! without them the test, or that allocator's part of it, says it skips.
 
 mod common;
 
@@ -16,22 +17,20 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mlv_core::Message;
+use mlv_testkit::{Need, built_part, skip, skip_part};
 use mlv_trace::{TraceConfig, Tracer};
 
-/// The throwing program built against each malloc library found.
-#[allow(clippy::vec_init_then_push, reason = "each is there or not by its cfg")]
+/// The throwing program built against each malloc library found; each one
+/// the build could not make is a part of the test that says it skips.
 fn programs() -> Vec<(&'static str, &'static str)> {
-    let mut all = Vec::new();
-    #[cfg(throwing_jemalloc)]
-    all.push(("jemalloc", env!("MLV_THROWING_JEMALLOC")));
-    #[cfg(throwing_mimalloc)]
-    all.push(("mimalloc", env!("MLV_THROWING_MIMALLOC")));
-    #[cfg(throwing_tcmalloc)]
-    all.push(("tcmalloc", env!("MLV_THROWING_TCMALLOC")));
-    if all.is_empty() {
-        eprintln!("skipped: no other allocator's development files were found (libjemalloc-dev, ...)");
-    }
-    all
+    [
+        ("jemalloc", built_part!("MLV_THROWING_JEMALLOC")),
+        ("mimalloc", built_part!("MLV_THROWING_MIMALLOC")),
+        ("tcmalloc", built_part!("MLV_THROWING_TCMALLOC")),
+    ]
+    .into_iter()
+    .filter_map(|(name, program)| Some((name, program?)))
+    .collect()
 }
 
 /// Whether `program`, untraced, catches its three std::bad_alloc.
@@ -50,19 +49,17 @@ fn settle(p: &mut Pipeline, rx: &Receiver<Message>, time: Duration) {
 #[test]
 fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     if mlv_trace::signs_return_addresses() {
         // The tracer says so instead.
-        eprintln!("skipped: this processor signs return addresses, which the repair cannot write");
-        return;
+        return skip(Need::Platform, "this processor signs return addresses, which the repair cannot write");
     }
     for (name, program) in programs() {
         // Without memlive first: some allocators abort rather than throw
         // (mimalloc's operator new calls abort when memory runs out).
         if !catches_on_its_own(program) {
-            eprintln!("{name}: skipped, its operator new does not throw");
+            skip_part(Need::Platform, format!("{name}: its operator new aborts instead of throwing std::bad_alloc"));
             continue;
         }
         let mut child = Command::new(program)

@@ -12,6 +12,8 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_testkit::{Need, is_root, skip};
+
 /// Serve, and the program it started, killed when dropped (a test that
 /// failed).
 struct Serve {
@@ -102,11 +104,6 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
-
 /// The arguments of clone3, up to `set_tid_size` (Linux 5.5 on).
 #[repr(C)]
 #[derive(Default)]
@@ -175,8 +172,7 @@ impl Drop for Successor {
 #[test]
 fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     if !is_root() {
-        eprintln!("skipped: needs root");
-        return;
+        return skip(Need::Root, "it gives a pid to another of root's processes (run the test binary with sudo)");
     }
     let dir = std::env::temp_dir().join(format!("memlive-serve-first-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -246,8 +242,7 @@ fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::CommandExt;
     if !is_root() {
-        eprintln!("skipped: needs root");
-        return;
+        return skip(Need::Root, "it serves a process of another user (run the test binary with sudo)");
     }
     let dir = std::env::temp_dir().join(format!("memlive-serve-owner-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

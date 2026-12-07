@@ -13,3 +13,4 @@ mlv-core.workspace = true
 mlv-format.workspace = true
 mlv-proc.workspace = true
 mlv-trace.workspace = true
+mlv-testkit.workspace = true

@@ -1,9 +1,9 @@
 //! Under a multi-threaded mmap/munmap storm, the model built from eBPF events
 //! matches /proc/<pid>/maps with zero drift.
 //!
-//! Needs root (eBPF). Without it the test says so and passes; run it with
-//! `cargo test -p mlv-testbed --no-run` and then the printed test binary
-//! under sudo.
+//! Needs root (eBPF). Without it the test says it skips and passes; run it
+//! with `cargo test -p mlv-testbed --no-run` and then the printed test
+//! binary under sudo.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -15,6 +15,7 @@ mod common;
 use common::{Pipeline, snapshot};
 use mlv_core::{Layer, Loss, Message, Model};
 use mlv_proc::target::{MapsRead, read_maps};
+use mlv_testkit::{Need, skip};
 use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
 /// Which permissions each mapped page has, as sorted (start, end, perms)
@@ -40,8 +41,7 @@ fn coverage<'a>(vmas: impl Iterator<Item = &'a mlv_core::Vma>) -> Vec<(u64, u64,
 #[test]
 fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
         .args(["mmap-storm", &std::env::var("MLV_DRIFT_THREADS").unwrap_or("8".into()), &common::storm_seconds(3)])
@@ -155,8 +155,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
 #[test]
 fn every_traced_mapping_carries_the_stack_that_made_it() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
         .args(["mmap-storm", "2", &common::storm_seconds(1)])

@@ -2953,7 +2953,10 @@ mod tests {
             assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(said.trim(), "read 0", "nobody is refused before the greeting");
         } else {
-            eprintln!("skipped the other user: sudo asks for a password");
+            mlv_testkit::skip_part(
+                mlv_testkit::Need::PasswordlessSudo,
+                "connecting as another user: sudo asks for a password to run as nobody",
+            );
         }
         // The user's viewer is served on.
         let stack = stack_of(&mut reader);

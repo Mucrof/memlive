@@ -4,7 +4,7 @@
 //! frame that calls malloc.
 //!
 //! Needs gcc (the programs are built here) and a memlive built with the
-//! agent; otherwise the test says so and passes.
+//! agent; otherwise the test says it skips and passes.
 
 mod common;
 
@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Message};
+use mlv_testkit::{Need, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 const PROGRAM: &str = r#"
@@ -147,12 +148,10 @@ fn deep_program(name: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> 
 #[test]
 fn a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let Some((dir, exe)) = deep_program("cut") else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     // The stack of the block of 4 000 bytes, DEPTH calls deep, keeping KEEP frames.
     let block = |depth: &str, keep: u32| -> (Vec<u64>, bool) {
@@ -222,8 +221,7 @@ int main(void) {
 #[test]
 fn the_callers_of_a_frameless_operator_new_are_found() {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = std::env::temp_dir().join(format!("mlv-unwind-{}-new", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -247,8 +245,7 @@ fn the_callers_of_a_frameless_operator_new_are_found() {
             .status()
             .is_ok_and(|s| s.success());
     if !built {
-        eprintln!("skipped: gcc could not build the library and the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the library and the program");
     }
     if cfg!(target_arch = "x86_64") {
         let data = std::fs::read(&lib).unwrap();
@@ -306,8 +303,7 @@ fn stacks_of_a_cxx_program_without_frame_pointers_are_whole() {
 /// with the call frame information and by frame pointers alone.
 fn check_unwinding(compiler: &str, file: &str, source: &str) {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = std::env::temp_dir().join(format!("mlv-unwind-{}-{file}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -315,8 +311,8 @@ fn check_unwinding(compiler: &str, file: &str, source: &str) {
     std::fs::write(&src, source).unwrap();
     let built = Command::new(compiler).args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: {compiler} could not build the program");
-        return;
+        let need = if compiler == "g++" { Need::Gxx } else { Need::Gcc };
+        return skip(need, format!("{compiler} could not build the program"));
     }
     // A return address lies in the function after its start, and before
     // the next one (gcc lays leaf, middle and outer out in order; main is
@@ -456,8 +452,7 @@ int main(int argc, char **argv) {
 #[test]
 fn stacks_through_a_library_closed_and_replaced_are_whole() {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = std::env::temp_dir().join(format!("mlv-unwind-{}-plugin", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -483,8 +478,7 @@ fn stacks_through_a_library_closed_and_replaced_are_whole() {
         .status()
         .is_ok_and(|s| s.success());
     if !built {
-        eprintln!("skipped: gcc could not build the libraries and the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the libraries and the program");
     }
     let run = run_with(AgentConfig::default(), &exe, &[&lib(frames[0]), &lib(frames[1])], None);
     assert!(run.status.success(), "the program failed: {:?}", run.status);
@@ -537,12 +531,10 @@ int main(void) {
 #[test]
 fn as_root_a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let Some((dir, exe)) = deep_program("cut-root") else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let block = |depth: &str| -> Vec<(Vec<u64>, bool)> {
         let mut child =
@@ -583,8 +575,7 @@ fn as_root_a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
 #[test]
 fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let dir = std::env::temp_dir().join(format!("mlv-unwind-root-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -592,8 +583,7 @@ fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
     std::fs::write(&src, WAITING_PROGRAM).unwrap();
     let built = Command::new("gcc").args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     }
     let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();

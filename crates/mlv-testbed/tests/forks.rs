@@ -11,8 +11,8 @@
 //! which only its parent learns from `wait`, is told by eBPF, with what no
 //! status says, that the out-of-memory killer killed it.
 //!
-//! Needs root (eBPF). Without it the test says so and passes; run the test
-//! binary under sudo.
+//! Needs root (eBPF). Without it the test says it skips and passes; run the
+//! test binary under sudo.
 
 mod common;
 
@@ -28,6 +28,7 @@ use mlv_core::{Body, Message, Model, Source};
 use mlv_proc::exit::ExitWatch;
 use mlv_proc::target::Pin;
 use mlv_proc::{PollConfig, Poller};
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 use mlv_trace::{AllocMode, Streams, TraceConfig, Tracer};
 
@@ -213,16 +214,14 @@ fn follow_and_check_with(
     check(g, BTreeMap::from([("parent_block", inherited), ("grand_block", (own, own_bytes))]));
 }
 
-#[cfg(forks_program)]
 #[test]
 fn forked_children_are_followed_from_their_fork() {
+    let Some(forks) = built!("MLV_FORKS") else { return };
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    let program = Program::run(
-        Command::new(env!("MLV_FORKS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"),
-    );
+    let program =
+        Program::run(Command::new(forks).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"));
     let pid = program.pid;
     let streams = Arc::new(TestStreams::default());
     let (tx, rx) = mpsc::sync_channel(1 << 16);
@@ -238,15 +237,14 @@ fn forked_children_are_followed_from_their_fork() {
 
 /// The same program launched under the preload agent, without root: each child
 /// goes on recording in rings of its own from its fork, and the grandchild too.
-#[cfg(forks_program)]
 #[test]
 fn forked_children_are_followed_by_the_agent() {
+    let Some(forks) = built!("MLV_FORKS") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_FORKS"));
+    let mut cmd = Command::new(forks);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -274,8 +272,7 @@ fn forked_children_are_followed_by_the_agent() {
 #[test]
 fn an_attached_program_killed_by_the_out_of_memory_killer_is_told_so() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     told_killed_for_memory(
         "import sys\nprint('ready', flush=True)\nsys.stdin.readline()\nheld = []\n\
@@ -289,8 +286,7 @@ fn an_attached_program_killed_by_the_out_of_memory_killer_is_told_so() {
 #[test]
 fn a_program_whose_leader_exited_is_told_killed_by_the_out_of_memory_killer() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     told_killed_for_memory(
         "import ctypes, sys, threading\nprint('ready', flush=True)\nsys.stdin.readline()\n\
@@ -354,10 +350,4 @@ fn told_killed_for_memory(script: &str) {
     assert_eq!(watch.traced_status(), Some(libc::SIGKILL), "eBPF saw the last thread end");
     assert_eq!((exit.signal, exit.oom_killed), (Some(libc::SIGKILL), true), "{exit:?}");
     assert_eq!(exit.describe(), "killed by the out-of-memory killer (SIGKILL)");
-}
-
-#[cfg(not(forks_program))]
-#[test]
-fn forked_children_are_followed_from_their_fork() {
-    eprintln!("skipped: gcc was not available to build the forking program");
 }

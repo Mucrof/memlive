@@ -430,6 +430,7 @@ pub fn open_in(root: Option<&Path>, path: &Path, inode: u64, max_bytes: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_testkit::{Need, skip};
 
     #[test]
     fn maps_are_read_as_bytes() {
@@ -483,8 +484,7 @@ mod tests {
         use std::process::{Command, Stdio};
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root for a mount namespace");
-            return;
+            return skip(Need::Root, "a mount namespace needs root (run the test binary with sudo)");
         }
         let dir = std::env::temp_dir().join(format!("mlv-mapped-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

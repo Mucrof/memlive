@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Model};
+use mlv_testkit::{Need, is_root, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -67,19 +68,14 @@ impl Drop for Reap {
     }
 }
 
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
-}
-
 /// The allocating program, built into `dir` and started, once it has said
-/// it runs; None without gcc.
+/// it runs; `None` once the test skips without gcc.
 fn allocating(dir: &Dir) -> Option<Reap> {
     let (src, exe) = (dir.0.join("allocating.c"), dir.0.join("allocating"));
     std::fs::write(&src, ALLOCATING).unwrap();
     let built = Command::new("gcc").args(["-O2", "-fno-omit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: gcc could not build the test program");
+        skip(Need::Gcc, "gcc could not build the test program");
         return None;
     }
     let mut program = Reap(Command::new(&exe).stdout(Stdio::piped()).spawn().expect("starting the program"));
@@ -167,11 +163,11 @@ fn method(model: &Model) -> String {
 /// Whether the root tests can run here, else why not.
 fn able_as_root() -> bool {
     if !is_root() {
-        eprintln!("skipped: needs root (run the test binary with sudo)");
+        skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
         return false;
     }
     if !mlv_trace::built_in() {
-        eprintln!("skipped: memlive was built without eBPF");
+        skip(Need::Ebpf, "memlive was built without eBPF");
         return false;
     }
     true
@@ -337,8 +333,7 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
 #[test]
 fn another_process_given_the_pid_is_not_taken_for_the_program_when_polling() {
     if !is_root() {
-        eprintln!("skipped: needs root to give a pid away (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "giving a pid away needs root (run the test binary with sudo)");
     }
     the_pid_given_away("pid-poll", &["--via", "poll"], false);
 }
@@ -354,8 +349,7 @@ fn another_process_given_the_pid_is_not_taken_for_the_program_by_ebpf() {
     let format = std::fs::read_to_string("/sys/kernel/tracing/events/sched/sched_process_exit/format")
         .or_else(|_| std::fs::read_to_string("/sys/kernel/debug/tracing/events/sched/sched_process_exit/format"));
     if !format.is_ok_and(|f| f.contains("group_dead")) {
-        eprintln!("skipped: this kernel's sched_process_exit does not say which thread is a process's last");
-        return;
+        return skip(Need::Kernel, "this kernel's sched_process_exit does not say which thread is a process's last");
     }
     the_pid_given_away("pid-ebpf", &["--no-heap-walk"], false);
 }
@@ -390,11 +384,11 @@ fn is_zombie(pid: u32) -> bool {
 /// here, else why not.
 fn able_to_load_the_agent() -> bool {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+        skip(Need::Agent, "memlive was built without the preload agent");
         return false;
     }
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        eprintln!("skipped: the agent is loaded into a running program on x86-64 and aarch64 only");
+        skip(Need::Platform, "the agent is loaded into a running program on x86-64 and aarch64 only");
         return false;
     }
     true
@@ -449,8 +443,7 @@ fn a_root_attach_traces_allocations_with_uprobes_when_asked() {
 #[test]
 fn a_root_attach_without_ebpf_traces_allocations_through_the_agent() {
     if !is_root() {
-        eprintln!("skipped: needs root (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "it attaches as root (run the test binary with sudo)");
     }
     if !able_to_load_the_agent() {
         return;
@@ -528,8 +521,7 @@ fn a_stopped_program_is_left_stopped_and_traced_with_uprobes() {
 #[test]
 fn an_attach_without_root_says_the_agent_needs_root() {
     if is_root() {
-        eprintln!("skipped: runs without root");
-        return;
+        return skip(Need::User, "it checks what memlive does without root");
     }
     let dir = Dir::new("user");
     let Some(program) = allocating(&dir) else { return };
@@ -579,8 +571,7 @@ fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
     std::fs::write(&src, FIRST_THREAD_GONE).unwrap();
     let built = Command::new("gcc").args(["-O2", "-pthread", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: gcc could not build the test program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the test program");
     }
     let mut program = Reap(Command::new(&exe).stdout(Stdio::piped()).spawn().expect("starting the program"));
     let mut line = String::new();

@@ -9,7 +9,7 @@
 //! next phase runs traced, no free may name a block memlive does not know.
 //!
 //! Needs root (ptrace of a process that is not a child, eBPF) and g++;
-//! without them the test says so and passes. The walk of a heap the
+//! without them the test says it skips and passes. The walk of a heap the
 //! program damaged needs only a C compiler.
 
 mod common;
@@ -24,6 +24,7 @@ use common::{Pipeline, snapshot};
 use mlv_core::heap::WALKED;
 use mlv_core::walk::ChunkState;
 use mlv_core::{Body, Event, Source};
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::{TraceConfig, Tracer};
 
 struct Reap(std::process::Child);
@@ -73,16 +74,15 @@ fn blocks_until_quiet(lines: &mpsc::Receiver<String>, phase: i32, mut pump: impl
     }
 }
 
-#[cfg(heap_workers)]
 #[test]
 fn a_walk_completes_the_heap_of_a_running_program() {
     let _one = one_at_a_time();
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !common::is_root() {
-        eprintln!("skipped: needs root for ptrace and eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "ptrace and eBPF need root (run the test binary with sudo)");
     }
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_WORKERS"))
+        Command::new(heap_workers)
             .env("MLV_HEAP_BLOCKS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -187,15 +187,7 @@ fn a_walk_completes_the_heap_of_a_running_program() {
     drop(stdin);
 }
 
-#[cfg(not(heap_workers))]
-#[test]
-fn a_walk_completes_the_heap_of_a_running_program() {
-    let _one = one_at_a_time();
-    eprintln!("skipped: g++ was not available to build heap-workers");
-}
-
 /// The lines of a program's output, from a thread of their own.
-#[cfg(heap_cases)]
 fn lines_of(child: &mut std::process::Child) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel::<String>();
     let stdout = child.stdout.take().expect("piped");
@@ -208,7 +200,6 @@ fn lines_of(child: &mut std::process::Child) -> mpsc::Receiver<String> {
 }
 
 /// The program's next line that starts with `word`, split in words.
-#[cfg(heap_cases)]
 fn next_line(lines: &mpsc::Receiver<String>, word: &str) -> Vec<String> {
     loop {
         let line = lines.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("no line {word:?}"));
@@ -219,7 +210,6 @@ fn next_line(lines: &mpsc::Receiver<String>, word: &str) -> Vec<String> {
 }
 
 /// An address the program printed with `%p`.
-#[cfg(heap_cases)]
 fn address(word: &str) -> u64 {
     u64::from_str_radix(word.trim_start_matches("0x"), 16).unwrap_or_else(|_| panic!("an address: {word}"))
 }
@@ -232,15 +222,15 @@ fn address(word: &str) -> u64 {
 /// is damaged and walks the third whole; the program lives on, and once it puts
 /// its heap back, a walk finds every block it holds. It runs with the other
 /// tests here, as root, but needs none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn a_heap_the_program_damaged_is_walked_within_the_budget() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::WalkBound;
     use mlv_proc::heapwalk::{WALK_BUDGET, walk_process};
 
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .arg("threads")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -308,16 +298,16 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
 /// them go included, names every heap it left out, and finds every block of the
 /// heaps it walked. It runs with the other tests here, as root, but needs none:
 /// the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::HeapWalk;
     use mlv_proc::heapwalk::{WALK_BUDGET, check_glibc, walk_process_within};
     use mlv_proc::target::{MapsRead, read_maps};
 
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["threads", "many=1000000"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -409,15 +399,15 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
 /// lives: 4 MiB a walk for a reservation of 64 GiB the program never touched,
 /// 272 MiB for 4 TiB. The heaps are still found. It runs with the other tests
 /// here, as root, but needs none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn memory_the_program_reserved_and_never_touched_stays_untouched() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::WalkBound;
     use mlv_proc::heapwalk::walk_process;
 
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["threads", "reserve=64"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -465,17 +455,17 @@ fn memory_the_program_reserved_and_never_touched_stays_untouched() {
 /// as root, but needs none: the program is its child. The program holds about
 /// 0.5 GB of heap, the test a list of its blocks (64 MB) and the walks: the
 /// root tests' scope of 1.5 GB holds them.
-#[cfg(heap_cases)]
 #[test]
 fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_demand() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::Message;
     use mlv_core::walk::{ATTACH_BUDGET, Chunk, DOES_NOT_FIT, HeapWalk, WalkBound};
     use mlv_proc::heapwalk::HeapWalker;
 
     const BLOCKS: usize = 4_000_000;
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["tick".to_string(), format!("many={BLOCKS}")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -606,16 +596,16 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
 /// stood still about 0.25 s, the walk said less, without the time letting the
 /// threads go took, and it left the main arena out. It runs with the other
 /// tests here, as root, but needs none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
     const THREADS: usize = 2000;
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["tick".to_string(), format!("idle={THREADS}")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -667,16 +657,16 @@ fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it()
 /// Before, the stop gave up only when its time was over, and the walk then
 /// failed: the threads stood still about 0.2 s. It runs with the other tests
 /// here, as root, but needs none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::{ATTACH_BUDGET, DOES_NOT_FIT, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
     const THREADS: usize = 8000;
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["tick".to_string(), format!("idle={THREADS}")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -726,15 +716,15 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
 /// the walk's 51 tries was a stop of its own within 100 ms, and the program
 /// stood still for several hundred milliseconds in all. It runs with the other
 /// tests here, as root, but needs none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["threads", "tick", "idle=500"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -786,15 +776,15 @@ fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
 /// walk says, its three arenas are found and walked whole, and the walk builds
 /// no page tables in it. It runs with the other tests here, as root, but needs
 /// none: the program is its child.
-#[cfg(heap_cases)]
 #[test]
 fn memory_the_program_only_read_is_not_looked_at_page_by_page() {
     let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
     use mlv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
     let mut child = Reap(
-        Command::new(env!("MLV_HEAP_CASES"))
+        Command::new(heap_cases)
             .args(["threads", "tick", "reserve=32", "zeros"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

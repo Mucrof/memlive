@@ -4,7 +4,7 @@
 //! at the next one.
 //!
 //! The program is a child of the test, which may stop and read it without
-//! root. Needs gcc; without it the test says so and passes.
+//! root. Needs gcc; without it the test says it skips and passes.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use mlv_core::pointers::{Holder, PointerScanner};
 use mlv_core::walk::ChunkState;
 use mlv_proc::pointers::ProcessPointers;
+use mlv_testkit::built;
 
 struct Reap(std::process::Child);
 
@@ -26,12 +27,11 @@ fn hex(s: &str) -> u64 {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).unwrap()
 }
 
-#[cfg(pointers_program)]
 #[test]
 fn leaks_and_the_pointers_to_a_block_are_found() {
-    let mut child = Reap(
-        Command::new(env!("MLV_POINTERS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting it"),
-    );
+    let Some(program) = built!("MLV_POINTERS") else { return };
+    let mut child =
+        Reap(Command::new(program).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting it"));
     let pid = child.0.id();
     let mut out = BufReader::new(child.0.stdout.take().unwrap());
     let mut lines = Vec::new();
@@ -79,10 +79,4 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
     });
     assert!(second.is_some(), "the head node points at the second one");
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
-}
-
-#[cfg(not(pointers_program))]
-#[test]
-fn leaks_and_the_pointers_to_a_block_are_found() {
-    eprintln!("skipped: gcc was not available to build the pointers program");
 }

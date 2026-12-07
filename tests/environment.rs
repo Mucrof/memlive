@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::ledger::NoteKind;
 use mlv_core::{Collector, Model};
+use mlv_testkit::{Need, is_root, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -112,10 +113,11 @@ impl Dir {
         self.0.join(name)
     }
 
-    /// The C program `source`, built here as `name`, or None without gcc.
-    /// Without optimization, so that it makes every call and write its
-    /// source makes: at `-O1`, gcc 15 removes blocks that nothing reads,
-    /// with what is written into them, and so the damage of `DAMAGED_HEAP`.
+    /// The C program `source`, built here as `name`; `None` once the test
+    /// skips without gcc. Without optimization, so that it makes every call
+    /// and write its source makes: at `-O1`, gcc 15 removes blocks that
+    /// nothing reads, with what is written into them, and so the damage of
+    /// `DAMAGED_HEAP`.
     fn program(&self, name: &str, source: &str) -> Option<PathBuf> {
         let (src, exe) = (self.join(&format!("{name}.c")), self.join(name));
         std::fs::write(&src, source).unwrap();
@@ -123,7 +125,7 @@ impl Dir {
         if built.is_ok_and(|s| s.success()) {
             Some(exe)
         } else {
-            println!("skipped: gcc builds no {name}");
+            skip(Need::Gcc, format!("gcc could not build {name}"));
             None
         }
     }
@@ -133,11 +135,6 @@ impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// The model at the end of the recording at `path`, which must open.
@@ -457,9 +454,8 @@ fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
 /// it.
 #[test]
 fn what_a_heap_walk_left_out_is_printed_and_logged() {
-    if !root() {
-        println!("skipped: `record -p` walks the heap as it starts as root only");
-        return;
+    if !is_root() {
+        return skip(Need::Root, "`record -p` walks the heap as it starts as root only");
     }
     let dir = Dir::new("left-out");
     let Some(program) = dir.program("damaged-heap", DAMAGED_HEAP) else { return };
@@ -652,9 +648,8 @@ fn entries_of_proc_that_vanish_end_in_the_programs_end() {
 /// holds.
 #[test]
 fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
-    if !root() {
-        println!("skipped: a full disk needs root, to mount a small tmpfs");
-        return;
+    if !is_root() {
+        return skip(Need::Root, "it fills a small tmpfs, which only root may mount");
     }
     let dir = Dir::new("full");
     let Some(program) = dir.program("churn", CHURN) else { return };
@@ -697,9 +692,11 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
 /// `record -p`): memlive says the program ended, and its recording opens.
 #[test]
 fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
-    if !root() || !mlv_trace::agent::built_in() {
-        println!("skipped: loading the agent into a running program needs root, and the agent");
-        return;
+    if !is_root() {
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = Dir::new("inject");
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
@@ -737,9 +734,8 @@ fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
 /// starts no recording.
 #[test]
 fn ebpf_refused_is_said_and_polling_takes_over() {
-    if !root() {
-        println!("skipped: eBPF is refused here already: the test takes it away from root");
-        return;
+    if !is_root() {
+        return skip(Need::Root, "the test takes eBPF away from root, where it is not refused already");
     }
     let dir = Dir::new("ebpf");
     for via in ["auto", "ebpf"] {

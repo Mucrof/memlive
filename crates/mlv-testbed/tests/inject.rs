@@ -8,8 +8,8 @@
 //!
 //! Needs root (ptrace of a process that is not a child, pidfd_getfd) and
 //! g++ (the programs are built by this crate's build script; two small C
-//! programs by the tests). Without them the tests say so and pass; run the
-//! test binary under sudo.
+//! programs by the tests). Without them the tests say they skip and pass;
+//! run the test binary under sudo.
 
 mod common;
 
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
 use mlv_core::{Body, Message, Model};
+use mlv_testkit::{Need, built, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -59,11 +60,11 @@ impl Drop for Reap {
 /// Whether the tests can run here, else why not.
 fn able() -> bool {
     if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+        skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
         return false;
     }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+        skip(Need::Agent, "memlive was built without the preload agent");
         return false;
     }
     true
@@ -211,36 +212,35 @@ fn check(name: &str, program: &str) {
     assert!(status.success(), "{name}: the program ended with {status} after the agent was detached");
 }
 
-#[cfg(all(heap_workers, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_agent_loaded_into_a_running_program_matches_its_accounting() {
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if able() {
-        check("glibc", env!("MLV_HEAP_WORKERS"));
+        check("glibc", heap_workers);
     }
 }
 
 /// On jemalloc, mimalloc and tcmalloc, whose operators new and delete do
 /// not call malloc: the agent takes theirs over too, through its
 /// trampolines.
-#[cfg(all(heap_workers, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
-#[allow(clippy::vec_init_then_push, reason = "each push depends on a malloc library being installed")]
 fn the_agent_loaded_into_programs_on_malloc_libraries_matches_them() {
     if !able() {
         return;
     }
-    let mut all: Vec<(&str, &str)> = Vec::new();
-    #[cfg(heap_workers_jemalloc)]
-    all.push(("jemalloc", env!("MLV_HEAP_WORKERS_JEMALLOC")));
-    #[cfg(heap_workers_mimalloc)]
-    all.push(("mimalloc", env!("MLV_HEAP_WORKERS_MIMALLOC")));
-    #[cfg(heap_workers_tcmalloc)]
-    all.push(("tcmalloc", env!("MLV_HEAP_WORKERS_TCMALLOC")));
-    if all.is_empty() {
-        eprintln!("skipped: no other allocator's development files were found (libjemalloc-dev, ...)");
-    }
+    // Each one the build could not make is a part of the test that says it
+    // skips.
+    let all = [
+        ("jemalloc", built_part!("MLV_HEAP_WORKERS_JEMALLOC")),
+        ("mimalloc", built_part!("MLV_HEAP_WORKERS_MIMALLOC")),
+        ("tcmalloc", built_part!("MLV_HEAP_WORKERS_TCMALLOC")),
+    ];
     for (name, program) in all {
-        check(name, program);
+        if let Some(program) = program {
+            check(name, program);
+        }
     }
 }
 
@@ -294,18 +294,18 @@ int main(int argc, char **argv) {
 /// the agent's exec wrappers, the testbed starts with the agent preloaded,
 /// is traced from its first instruction into the same rings, and matches
 /// its accounting with every free checked.
-#[cfg(all(heap_workers, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_executed_after_loading_is_traced_from_its_start() {
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !able() {
         return;
     }
     let Some(exe) = build("exec_after", EXEC_AFTER) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
-    cmd.arg(env!("MLV_HEAP_WORKERS"));
+    cmd.arg(heap_workers);
     let (mut child, mut stdin, lines) = spawn(cmd);
     assert_eq!(next_line(&lines), "waiting");
     let pid = child.0.id();
@@ -359,8 +359,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
         return;
     }
     let Some(exe) = build("iconv_after", ICONV_AFTER) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (mut child, mut stdin, lines) = spawn(Command::new(&exe));
     assert_eq!(next_line(&lines), "waiting");
@@ -383,8 +382,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
         })
         .collect();
     if module.is_empty() {
-        eprintln!("skipped: the C library has no UTF-16 module of its own here");
-        return;
+        return skip(Need::Platform, "the C library has no UTF-16 module of its own here");
     }
     let (mut stacks, mut allocs) = (std::collections::HashMap::new(), Vec::new());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -435,8 +433,7 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
         return;
     }
     let Some(exe) = build("exec_bare", EXEC_BARE) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (_child, mut stdin, lines) = spawn(Command::new(&exe));
     assert_eq!(next_line(&lines), "waiting");
@@ -682,8 +679,7 @@ fn a_killed_memlive_leaves_the_program_unharmed() {
         return;
     }
     let Some(exe) = build("churn", CHURN) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let page = 4096;
     // Loaded into the program: first detached cleanly, then killed.
@@ -819,8 +815,7 @@ fn a_seccomp_filtered_program_is_left_alone() {
         return;
     }
     let Some(exe) = build("seccomp", SECCOMP_KILL_MEMFD) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -898,8 +893,7 @@ fn a_program_with_one_seccomp_filtered_thread_is_left_alone() {
         return;
     }
     let Some(exe) = build_with("seccomp_one_thread", SECCOMP_ONE_THREAD, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -926,8 +920,7 @@ fn a_seccomp_filtered_program_named_in_latin1_is_left_alone() {
         return;
     }
     let Some(exe) = build("seccomp_named", SECCOMP_KILL_MEMFD) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(std::ffi::OsStr::from_bytes(b"\xff\xfe-sandboxed"));
@@ -1005,15 +998,13 @@ fn a_program_with_sealed_relro_survives_an_injection() {
     // thread's stack: it refuses a chain it cannot follow, which `-O2`
     // alone makes of this `main`, and the agent would never load.
     let Some(exe) = build_with("seal", SEAL_RELRO, &["-fno-omit-frame-pointer", "-Wl,-z,relro,-z,now"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
     let sealed = wait_for(&lines, "ready");
     if sealed == 0 {
-        eprintln!("skipped: the program could not seal its RELRO (mseal may be unsupported)");
-        return;
+        return skip(Need::Kernel, "the program could not seal its RELRO (mseal may be unsupported)");
     }
     // The C library's own slots are writable: the agent loads through them,
     // without faulting on the program's sealed ones, which are reported as
@@ -1057,8 +1048,7 @@ fn memlive_killed_mid_injection_leaves_the_program() {
         return;
     }
     let Some(exe) = build("churn", CHURN) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -1124,8 +1114,7 @@ fn a_program_killed_mid_injection_is_reaped_by_its_parent() {
         return;
     }
     let (Some(churn), Some(busy)) = (build("churn", CHURN), build_with("busy_main", BUSY_MAIN, &["-pthread"])) else {
-        eprintln!("skipped: gcc could not build the programs");
-        return;
+        return skip(Need::Gcc, "gcc could not build the programs");
     };
     let mut not_reaped = Vec::new();
     for (exe, by_main) in [(churn, true), (busy, false)] {
@@ -1278,8 +1267,7 @@ fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     let (Some(exe), Some(lib)) =
         (build("deepbind_user", DEEPBIND_USER), build_library("own_allocator", OWN_ALLOCATOR, &[]))
     else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(&lib);
@@ -1401,14 +1389,12 @@ fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
         return;
     }
     let Some(exe) = build_with("time_namespace", TIME_NAMESPACE, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (parent, _stdin, lines) = spawn(Command::new(&exe));
     let line = next_line(&lines);
     let Some(pid) = after::<u32>(&line, "child") else {
-        eprintln!("skipped: no time namespace could be made here ({line})");
-        return;
+        return skip(Need::Kernel, format!("no time namespace could be made here ({line})"));
     };
     let lag: u64 = after(&line, "lag").unwrap_or(0);
     let _child = KillPid(pid);
@@ -1574,16 +1560,15 @@ fn values_in_vector_registers_survive_an_injection() {
     }
     // Its function exported, in the program's table of dynamic symbols.
     let Some(exe) = build_with("vectors", VECTORS, &["-rdynamic"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
     let first = next_line(&lines);
-    if first != "ready" {
-        eprintln!("skipped: the program says {first:?}");
-        return;
+    if first == "no AVX" {
+        return skip(Need::Platform, "the processor has no AVX");
     }
+    assert_eq!(first, "ready", "the program could not start");
     // The next `n` reports of the loop that holds the values: the calls of
     // the program's `dl_iterate_phdr` in the last.
     let kept = |n: usize, after: &str| {
@@ -1687,16 +1672,14 @@ fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
         build_with("sealed_all", SEALED_ALL, &["-Wl,-z,relro,-z,now"]),
         build_library("sealed_all_lib", TAKE_GIVE, &[]),
     ) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(&lib);
     let (child, mut stdin, lines) = spawn(cmd);
     let pid = child.0.id();
     if wait_for(&lines, "ready") == 0 {
-        eprintln!("skipped: the program could not seal its mappings (mseal may be unsupported)");
-        return;
+        return skip(Need::Kernel, "the program could not seal its mappings (mseal may be unsupported)");
     }
     let first = Agent::inject(pid, &AgentConfig::default()).err().map(|e| format!("{e:#}"));
     assert!(
@@ -1773,16 +1756,14 @@ fn an_interposed_dlclose_keeps_its_calls_under_the_agent() {
         return;
     }
     let Some(counter) = build_library("dlclose_counter", DLCLOSE_COUNTER, &[]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let dir = counter.parent().expect("a directory").display().to_string();
     let (Some(exe), Some(lib)) = (
         build_with("dlcloser", DLCLOSER, &[&format!("-L{dir}"), "-ldlclose_counter", &format!("-Wl,-rpath,{dir}")]),
         build_library("dlcloser_lib", TAKE_GIVE, &[]),
     ) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(&lib);
@@ -1867,8 +1848,7 @@ fn a_thread_parked_when_memlive_dies_leaves_the_program_its_signals() {
         return;
     }
     let Some(exe) = build_with("signals", SIGNALS, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, mut stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -1955,8 +1935,7 @@ fn a_program_with_canonical_plt_entries_survives_the_agent() {
     // not position-independent, for the canonical PLT entries.
     let flags = ["-fno-omit-frame-pointer", "-fno-pie", "-no-pie"];
     let Some(exe) = build_with("plt", CANONICAL_PLT, &flags) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, mut stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -1998,8 +1977,7 @@ fn an_idle_python3_survives_the_agent() {
         return;
     }
     if Command::new("python3").args(["-c", "pass"]).status().is_err() {
-        eprintln!("skipped: no python3");
-        return;
+        return skip(Need::Python3, "python3 was not found");
     }
     let script = "import sys\nprint('ready', flush=True)\nfor line in sys.stdin:\n    \
                   x = [bytearray(1000) for _ in range(1000)]\n    print('allocated', flush=True)\n";
@@ -2119,8 +2097,7 @@ fn a_thread_started_after_the_load_survives_canonical_plt_entries() {
     // not position-independent, for the canonical PLT entries.
     let flags = ["-fno-omit-frame-pointer", "-fno-pie", "-no-pie", "-pthread"];
     let Some(exe) = build_with("plt_thread", CANONICAL_PLT_THREAD, &flags) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     a_new_thread_allocates(Command::new(&exe), "the program", 2000);
 }
@@ -2137,8 +2114,7 @@ fn a_python3_thread_started_after_the_load_survives_the_agent() {
         return;
     }
     if Command::new("python3").args(["-c", "pass"]).status().is_err() {
-        eprintln!("skipped: no python3");
-        return;
+        return skip(Need::Python3, "python3 was not found");
     }
     let script = "import sys, threading\nprint('ready', flush=True)\ndef work():\n    x = [bytearray(1000) for _ in \
                   range(1000)]\nfor line in sys.stdin:\n    t = threading.Thread(target=work)\n    t.start()\n    \
@@ -2178,8 +2154,7 @@ fn the_rings_are_left_out_of_core_dumps() {
         return;
     }
     let Some(exe) = build("churn", CHURN) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -2334,8 +2309,7 @@ fn the_agent_loads_while_threads_open_and_close_libraries() {
         return;
     }
     let Some((exe, a, b)) = openers() else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg("now").arg(&a).arg(&b);
@@ -2368,8 +2342,7 @@ fn threads_opening_libraries_run_on_under_the_agent_and_after_it_stops() {
         return;
     }
     let Some((exe, a, b)) = openers() else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg("wait").arg(&a).arg(&b);
@@ -2458,8 +2431,7 @@ fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
         build_with("inside_malloc", INSIDE_MALLOC, &["-fno-omit-frame-pointer", "-pthread"]),
         build_library("inside_malloc_lib", TAKE_GIVE, &[]),
     ) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(&lib);
@@ -2598,8 +2570,7 @@ fn a_load_that_did_not_return_in_time_leaves_the_program_its_loader() {
         return;
     }
     let Some(exe) = build_with("loader_holder", LOADER_HOLDER, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, mut stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -2722,8 +2693,7 @@ fn a_thread_put_under_seccomp_after_the_load_is_passed_over_at_the_detach() {
         return;
     }
     let Some(exe) = build_with("late_sandbox", LATE_SANDBOX, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, mut stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -2812,8 +2782,7 @@ fn a_stopped_program_is_refused_and_stays_stopped() {
         return;
     }
     let Some(exe) = build_with("ticker", TICKER, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -2889,8 +2858,7 @@ fn a_thread_that_cannot_be_stopped_goes_on_after_the_load() {
         return;
     }
     let Some(exe) = build_with("vfork_waiter", VFORK_WAITER, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg("2000");
@@ -3042,14 +3010,12 @@ fn a_thread_inside_a_malloc_library_is_not_chosen_for_the_calls() {
         return;
     }
     let Some(lib) = build_library("holdmalloc", HOLD_MALLOC, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the library");
-        return;
+        return skip(Need::Gcc, "gcc could not build the library");
     };
     let dir = lib.parent().expect("the library's directory").display().to_string();
     let flags = ["-pthread", &format!("-L{dir}"), "-lholdmalloc", &format!("-Wl,-rpath,{dir}")];
     let Some(exe) = build_with("malloc_holder", MALLOC_HOLDER, &flags) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg("3000");
@@ -3092,8 +3058,7 @@ fn a_load_with_no_thread_that_can_be_stopped_says_why() {
         return;
     }
     let Some(exe) = build_with("ticker", TICKER, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let (child, _stdin, lines) = spawn(Command::new(&exe));
     let pid = child.0.id();
@@ -3244,8 +3209,7 @@ fn a_thread_waiting_in_a_dl_iterate_phdr_callback_is_not_chosen() {
         return;
     }
     let Some(exe) = build_with("in_callback", IN_CALLBACK, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     refused_below(Command::new(&exe), "inside", "in a dl_iterate_phdr callback");
 }
@@ -3264,8 +3228,7 @@ fn a_thread_waiting_in_a_constructor_is_not_chosen() {
         build_with("opens_one", OPENS_ONE, &["-pthread"]),
         build_library("waiting_constructor", WAITING_CONSTRUCTOR, &[]),
     ) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     let mut cmd = Command::new(&exe);
     cmd.arg(&lib);
@@ -3286,8 +3249,7 @@ fn a_thread_waiting_in_a_signal_handler_is_not_chosen() {
         return;
     }
     let Some(exe) = build_with("in_handler", IN_HANDLER, &["-pthread"]) else {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     };
     refused_below(Command::new(&exe), "handling", "in a signal handler");
 }

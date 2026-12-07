@@ -439,6 +439,7 @@ fn has_capabilities(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_testkit::{Need, skip};
 
     /// The loader names the C library a program will map, without running
     /// the program.
@@ -556,8 +557,7 @@ mod tests {
     fn file_capabilities_count_as_privileges() {
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root to give a file capabilities (run the test binary with sudo)");
-            return;
+            return skip(Need::Root, "giving a file capabilities needs root (run the test binary with sudo)");
         }
         let exe = std::env::current_exe().unwrap();
         let dir = exe.parent().unwrap().join(format!("mlv-caps-{}", std::process::id()));

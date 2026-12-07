@@ -1,0 +1,334 @@
+//! What memlive's tests share: a test that cannot run on this machine says
+//! so, by name and with what it lacks, and fails instead when the run
+//! expects what it lacks.
+//!
+//! # Why
+//!
+//! libtest has no result for a test that did not run. A test that returns
+//! early reports `ok`, and what it printed stays hidden: libtest keeps what
+//! the print macros write and shows it only for a test that failed. Without
+//! this crate, a run without root, gcc or the eBPF programs looks as green
+//! as a complete one.
+//!
+//! # Where a skip is written
+//!
+//! [`skip`] and [`skip_part`] write one line,
+//! `skipped BINARY::TEST [NEED]: WHY` (`skipped BINARY::TEST, in part
+//! [NEED]: WHY` for a part), past libtest's capture:
+//!
+//! - appended to the file that `MLV_TEST_SKIPS` names, an absolute path,
+//!   when it is set. The scripts that run the tests list these lines at the
+//!   end, by need.
+//! - else straight to standard error. libtest captures only the print
+//!   macros, so the line shows in a plain `cargo test`.
+//!
+//! TEST is the name of the calling thread: libtest runs each test on a
+//! thread named after it, also with `--test-threads=1`. Call these
+//! functions on the test's own thread. BINARY is the test binary's name
+//! without the hash cargo adds.
+//!
+//! # Programs a build script made
+//!
+//! A test of a program that a build script compiles takes its path through
+//! [`built!`] (or [`built_part!`], for one program among several). When the
+//! program could not be built, the build script says what it lacked, and
+//! the test skips for that need. A test is never compiled out: one behind a
+//! `cfg` would vanish from the results, not even reported `ok`.
+//!
+//! # Expected needs
+//!
+//! `MLV_TEST_EXPECT` lists the needs the run expects to have, by
+//! [`Need::name`] and separated by commas, or `all`. A test that would skip
+//! for one of them panics instead, so a machine that has everything cannot
+//! pass with tests left out. `all` leaves out the needs no machine provides
+//! by installing something ([`Need::is_given`]): how the run was started
+//! ([`Need::Root`], [`Need::User`], [`Need::Sudo`]) and what the platform is
+//! ([`Need::Platform`]). sudo drops the caller's environment, so a script
+//! gives both variables on sudo's command line
+//! (`sudo MLV_TEST_EXPECT=all BINARY`).
+
+use std::fmt::Display;
+use std::io::Write;
+
+/// What a test needs that a machine, or the way a run was started, may
+/// lack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Running as root: eBPF, ptrace of a process that is not a child,
+    /// idle page tracking, mounts, capabilities, chosen pids.
+    Root,
+    /// Running as a user other than root, to see what memlive does
+    /// without root.
+    User,
+    /// Running as root through sudo, which names the user who ran it, for
+    /// a test that runs memlive as that user too.
+    Sudo,
+    /// sudo without a password, for the user who runs the tests.
+    PasswordlessSudo,
+    /// gcc, which builds the test programs written in C.
+    Gcc,
+    /// g++, which builds the test programs written in C++.
+    Gxx,
+    /// Python 3.
+    Python3,
+    /// glibc's static library, for a static test program.
+    StaticLibc,
+    /// jemalloc's development files.
+    Jemalloc,
+    /// mimalloc's development files.
+    Mimalloc,
+    /// tcmalloc's static library (gperftools).
+    Tcmalloc,
+    /// The Rust test programs whose allocator is an allocator crate's,
+    /// which the first build fetches from crates.io.
+    RustAllocators,
+    /// memlive built with its eBPF programs (a nightly toolchain and
+    /// bpf-linker).
+    Ebpf,
+    /// memlive built with its preload agent.
+    Agent,
+    /// Tracing one's own child with ptrace, which Yama's scope 3 and some
+    /// containers forbid.
+    Ptrace,
+    /// A feature of the running kernel.
+    Kernel,
+    /// What the platform is: the processor's architecture and features, and
+    /// how the system's libraries were built (Ubuntu's mimalloc is built as
+    /// C, so its operator new aborts where C++'s throws; a C library may
+    /// keep its conversions in itself, not in modules).
+    Platform,
+    /// Anything else of the system: its devices, its other processes.
+    System,
+}
+
+impl Need {
+    /// Every need, in the order the scripts list them.
+    pub const ALL: [Need; 18] = [
+        Need::Root,
+        Need::User,
+        Need::Sudo,
+        Need::PasswordlessSudo,
+        Need::Gcc,
+        Need::Gxx,
+        Need::Python3,
+        Need::StaticLibc,
+        Need::Jemalloc,
+        Need::Mimalloc,
+        Need::Tcmalloc,
+        Need::RustAllocators,
+        Need::Ebpf,
+        Need::Agent,
+        Need::Ptrace,
+        Need::Kernel,
+        Need::Platform,
+        Need::System,
+    ];
+
+    /// The need's name in skip lines and in `MLV_TEST_EXPECT`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Need::Root => "root",
+            Need::User => "user",
+            Need::Sudo => "sudo",
+            Need::PasswordlessSudo => "passwordless-sudo",
+            Need::Gcc => "gcc",
+            Need::Gxx => "g++",
+            Need::Python3 => "python3",
+            Need::StaticLibc => "static-libc",
+            Need::Jemalloc => "jemalloc",
+            Need::Mimalloc => "mimalloc",
+            Need::Tcmalloc => "tcmalloc",
+            Need::RustAllocators => "rust-allocators",
+            Need::Ebpf => "ebpf",
+            Need::Agent => "agent",
+            Need::Ptrace => "ptrace",
+            Need::Kernel => "kernel",
+            Need::Platform => "platform",
+            Need::System => "system",
+        }
+    }
+
+    /// The need named `name`.
+    pub fn by_name(name: &str) -> Option<Need> {
+        Need::ALL.into_iter().find(|n| n.name() == name)
+    }
+
+    /// Whether no machine provides the need by installing something: it is
+    /// how the run was started, or what the platform is. `all` does not
+    /// expect it.
+    pub fn is_given(self) -> bool {
+        matches!(self, Need::Root | Need::User | Need::Sudo | Need::Platform)
+    }
+}
+
+/// Whether the tests run as root.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Says that the calling test does not run here, for want of `need`, and
+/// why; the test then returns, and libtest reports it `ok`. Panics instead
+/// when the run expects `need` (`MLV_TEST_EXPECT`), which fails the test.
+pub fn skip(need: Need, why: impl Display) {
+    record(false, need, &why.to_string());
+}
+
+/// Says that the calling test leaves out a part of what it checks, for
+/// want of `need`, and why; the test goes on with the rest. Panics instead
+/// when the run expects `need`.
+pub fn skip_part(need: Need, why: impl Display) {
+    record(true, need, &why.to_string());
+}
+
+/// The path of a program a build script compiled, by the variables it set:
+/// `VAR` names the program, and `VAR_UNBUILT`, when the program could not be
+/// built, says what it lacked as `NEED: WHY`. Evaluates to `None` once the
+/// calling test is skipped for that need.
+#[macro_export]
+macro_rules! built {
+    ($var:literal) => {
+        $crate::built_from(false, option_env!($var), option_env!(concat!($var, "_UNBUILT")), $var)
+    };
+}
+
+/// [`built!`] for a program that is one part of what the test checks, as
+/// one allocator among several: `None` once that part is skipped
+/// ([`skip_part`]), and the test goes on with the rest.
+#[macro_export]
+macro_rules! built_part {
+    ($var:literal) => {
+        $crate::built_from(true, option_env!($var), option_env!(concat!($var, "_UNBUILT")), $var)
+    };
+}
+
+/// [`built!`]'s and [`built_part!`]'s work, given what `option_env!` found.
+#[doc(hidden)]
+pub fn built_from(part: bool, path: Option<&'static str>, unbuilt: Option<&str>, var: &str) -> Option<&'static str> {
+    if path.is_some() {
+        return path;
+    }
+    let Some((need, why)) = unbuilt.and_then(|u| u.split_once(": ")) else {
+        panic!("the build script set neither {var} nor {var}_UNBUILT");
+    };
+    let need = Need::by_name(need).unwrap_or_else(|| panic!("{var}_UNBUILT names no need: {need:?}"));
+    record(part, need, why);
+    None
+}
+
+/// Writes the skip's line, or panics when the run expects `need`.
+fn record(part: bool, need: Need, why: &str) {
+    let line = line(&binary(), std::thread::current().name().unwrap_or("?"), part, need, why);
+    let list = std::env::var("MLV_TEST_EXPECT").unwrap_or_default();
+    if expects(&list, need) {
+        panic!("{}; this run expects {} (MLV_TEST_EXPECT), so the test fails instead", line.trim_end(), need.name());
+    }
+    if let Some(path) = std::env::var_os("MLV_TEST_SKIPS") {
+        // One write of the whole line: with O_APPEND, the kernel puts it at
+        // the file's end in one piece, even while other tests and binaries
+        // append theirs.
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if written.is_ok() {
+            return;
+        }
+    }
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// A skip's line, ending in a newline, the reason on one line.
+fn line(binary: &str, test: &str, part: bool, need: Need, why: &str) -> String {
+    let part = if part { ", in part" } else { "" };
+    format!("skipped {binary}::{test}{part} [{}]: {}\n", need.name(), why.replace('\n', " "))
+}
+
+/// Whether `list`, the value of `MLV_TEST_EXPECT`, names `need`, or is
+/// `all` and `need` is not given ([`Need::is_given`]). Panics on a name that
+/// is no need, which would otherwise expect nothing without a word.
+fn expects(list: &str, need: Need) -> bool {
+    let mut named = false;
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if name == "all" {
+            named |= !need.is_given();
+            continue;
+        }
+        let Some(n) = Need::by_name(name) else {
+            let all: Vec<_> = Need::ALL.iter().map(|n| n.name()).collect();
+            panic!("MLV_TEST_EXPECT names {name:?}, which is no need; the needs are all, {}", all.join(", "));
+        };
+        named |= n == need;
+    }
+    named
+}
+
+/// The test binary's name, without the `-` and the 16 hexadecimal digits
+/// cargo adds.
+fn binary() -> String {
+    let exe = std::env::current_exe().ok();
+    let name = exe.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let name = name.unwrap_or_else(|| "?".into());
+    match name.rsplit_once('-') {
+        Some((stem, hash)) if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => stem.to_owned(),
+        _ => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_need_is_found_by_its_name() {
+        for need in Need::ALL {
+            assert_eq!(Need::by_name(need.name()), Some(need));
+        }
+        assert_eq!(Need::by_name("nothing"), None);
+    }
+
+    #[test]
+    fn a_program_that_was_built_is_its_path() {
+        assert_eq!(built_from(false, Some("/bin/true"), None, "MLV_X"), Some("/bin/true"));
+    }
+
+    #[test]
+    #[should_panic(expected = "neither MLV_X nor MLV_X_UNBUILT")]
+    fn a_program_the_build_script_said_nothing_of_is_a_failure() {
+        built_from(false, None, None, "MLV_X");
+    }
+
+    #[test]
+    fn a_skip_is_one_line_that_names_its_test_and_need() {
+        assert_eq!(
+            line("heap", "live_heap", false, Need::Root, "eBPF needs root\n(run it with sudo)"),
+            "skipped heap::live_heap [root]: eBPF needs root (run it with sudo)\n"
+        );
+        assert_eq!(
+            line("allocators", "x", true, Need::Jemalloc, "y"),
+            "skipped allocators::x, in part [jemalloc]: y\n"
+        );
+    }
+
+    #[test]
+    fn all_expects_what_a_machine_can_have_but_not_what_is_given() {
+        assert!(expects("all", Need::Gcc) && expects("all", Need::Kernel) && expects("all", Need::System));
+        assert!(!expects("all", Need::Root) && !expects("all", Need::User) && !expects("all", Need::Sudo));
+        assert!(!expects("all", Need::Platform));
+        assert!(expects("all,root", Need::Root));
+        assert!(expects(" gcc , g++", Need::Gxx) && !expects("gcc,g++", Need::Python3));
+        assert!(!expects("", Need::Gcc));
+    }
+
+    #[test]
+    #[should_panic(expected = "names \"gc\", which is no need")]
+    fn an_expected_need_misspelt_is_a_failure() {
+        expects("gc", Need::Gcc);
+    }
+
+    #[test]
+    fn the_binary_is_named_without_cargos_hash() {
+        assert_eq!(binary(), "mlv_testkit");
+    }
+}

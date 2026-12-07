@@ -189,6 +189,7 @@ pub fn entries<F: Eq>(pid: u32, done: &mut Vec<F>, id: impl Fn(&Mapping) -> F) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_testkit::{Need, skip};
 
     #[test]
     fn cxx_libraries_are_known_by_name() {
@@ -237,8 +238,7 @@ mod tests {
     #[test]
     fn only_operators_new_without_a_frame_pointer_have_entries() {
         let (Some(without), Some(with)) = (library("-fomit-frame-pointer"), library("-fno-omit-frame-pointer")) else {
-            eprintln!("skipped: needs gcc");
-            return;
+            return skip(Need::Gcc, "gcc could not build the library");
         };
         let t = table(&without).unwrap();
         assert!(!t.is_empty(), "operator new without a frame pointer has no entries");
@@ -254,8 +254,7 @@ mod tests {
     #[test]
     fn operators_new_that_only_jump_on_have_no_entries() {
         let Some(stub) = build(ARRAY_NEW_STUB, "-fomit-frame-pointer") else {
-            eprintln!("skipped: needs gcc");
-            return;
+            return skip(Need::Gcc, "gcc could not build the library");
         };
         let elf = object::File::parse(&*stub).unwrap();
         let size = elf.dynamic_symbols().find(|s| s.name().ok() == Some("_Znam")).map(|s| s.size()).unwrap();

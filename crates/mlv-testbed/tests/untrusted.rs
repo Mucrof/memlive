@@ -25,9 +25,7 @@
 //! Needs gcc (the programs are built by this crate's build script, or
 //! here) and a memlive built with the agent; the tests of `attach` and of
 //! eBPF need root too (the agent is loaded with ptrace and pidfd_getfd).
-//! Without them the tests say so and pass.
-
-#![cfg_attr(not(untrusted_program), allow(dead_code, unused_imports))]
+//! Without them the tests say they skip and pass.
 
 mod common;
 
@@ -43,12 +41,20 @@ use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Loss, Message, Source};
 use mlv_proc::mapped::{self, Mapping};
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig, AgentReader};
 
 /// The size of the blocks the program allocates once it has done its
 /// damage, which the test looks for.
-#[cfg(untrusted_program)]
 const MARKER: u64 = 12345;
+
+/// The program, built by this crate's build script from `cpp/untrusted.c`.
+/// Each test that runs it first asks `built!`, which skips the test when the
+/// build could not make it.
+#[allow(clippy::option_env_unwrap, reason = "each test that runs the program asks built! first")]
+fn untrusted_program() -> &'static str {
+    option_env!("MLV_UNTRUSTED").expect("the test skips without the program")
+}
 
 struct Reap(Child);
 
@@ -89,7 +95,6 @@ struct Seen {
 /// done and the reader has seen its ten blocks of the marker's size, and
 /// counted and said the losses: a record at least in the fallback ring, in
 /// the free ring and in the thread's ring.
-#[cfg(untrusted_program)]
 fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
     let mut seen = Seen::default();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -128,7 +133,6 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
 /// the program's calls after the damage, each once. Then the reader stops
 /// (detaching the agent, when it was loaded into the program), and the
 /// program ends as it would have.
-#[cfg(untrusted_program)]
 fn check(seen: &Seen, mut child: Reap, stdin: ChildStdin, reader: AgentReader) {
     eprintln!("{seen:?}");
     for size in ["0", "twice"] {
@@ -144,15 +148,16 @@ fn check(seen: &Seen, mut child: Reap, stdin: ChildStdin, reader: AgentReader) {
 }
 
 /// `run`: the program launched with the agent preloaded.
-#[cfg(untrusted_program)]
 #[test]
 fn a_program_that_damages_the_agents_memory_leaves_run_going() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_UNTRUSTED"));
+    let mut cmd = Command::new(untrusted_program());
     cmd.arg("rings").stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -174,15 +179,16 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
 /// reader reports the sealed slots, which the report of each second had
 /// pending, and the losses as large as they are: what that report had pending
 /// is not dropped, and the count of losses does not wrap.
-#[cfg(untrusted_program)]
 #[test]
 fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_UNTRUSTED"));
+    let mut cmd = Command::new(untrusted_program());
     cmd.arg("stop").stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -238,19 +244,19 @@ fn a_program_that_says_its_agent_stopped_has_every_loss_reported() {
 }
 
 /// `attach`: the agent loaded into the program as it runs, as root.
-#[cfg(untrusted_program)]
 #[test]
 fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
+    }
+    if !common::is_root() {
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
     }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let mut child = Reap(
-        Command::new(env!("MLV_UNTRUSTED"))
+        Command::new(untrusted_program())
             .arg("rings")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -268,22 +274,15 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
     check(&seen, child, stdin, reader);
 }
 
-#[cfg(not(untrusted_program))]
-#[test]
-fn a_program_that_damages_the_agents_memory_leaves_run_going() {
-    eprintln!("skipped: gcc was not available to build the program");
-}
-
 /// `untrusted` with `args`, launched with the agent preloaded (`run`), once
 /// it said "waiting": the program, its input, its lines, the reader, and
 /// what the reader sends. With `children`, its children are followed.
-#[cfg(untrusted_program)]
 fn launched(
     args: &[&str],
     children: Option<&Arc<Children>>,
 ) -> (Reap, ChildStdin, Receiver<String>, AgentReader, Receiver<Message>) {
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_UNTRUSTED"));
+    let mut cmd = Command::new(untrusted_program());
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -317,7 +316,6 @@ struct Tally {
 
 impl Tally {
     /// Takes in what the reader sent within 20 ms; false once it stopped.
-    #[cfg(untrusted_program)]
     fn take(&mut self, rx: &Receiver<Message>) -> bool {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Message::Events(events)) => {
@@ -350,12 +348,13 @@ impl Tally {
 /// until memlive's stack overflowed and it aborted. Now no ring is read inside
 /// its own reading: every record is read, each a program started anew, and the
 /// program's blocks after them.
-#[cfg(untrusted_program)]
 #[test]
 fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let (mut child, stdin, lines, reader, rx) = launched(&["images", "64"], None);
     let (mut rings, mut done, mut seen) = (0u64, false, Tally::default());
@@ -388,12 +387,13 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
 /// these, and more for every record after, as long as the program went on. Now
 /// it forgets those that are gone: over the second half of the records, once
 /// the first half is refused, it does not grow.
-#[cfg(untrusted_program)]
 #[test]
 fn records_that_each_name_a_new_child_leave_the_reader_small() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let count = 1_000_000;
     let (mut child, mut stdin, lines, reader, rx) = launched(&["forks", &count.to_string()], None);
@@ -448,7 +448,6 @@ impl mlv_trace::Streams for Children {
 }
 
 /// How `untrusted forge` gets the agent.
-#[cfg(untrusted_program)]
 #[derive(Clone, Copy, PartialEq)]
 enum Load {
     Run,
@@ -465,11 +464,10 @@ enum Load {
 /// program's; and when the agent is loaded into the running program, its
 /// first child, which is older than the agent. Neither the sibling nor
 /// process 1 is touched.
-#[cfg(untrusted_program)]
 fn forged_children(load: Load) {
     let sibling = Reap(Command::new("sleep").arg("600").spawn().expect("starting sleep"));
     let sibling_pid = sibling.0.id();
-    let mut cmd = Command::new(env!("MLV_UNTRUSTED"));
+    let mut cmd = Command::new(untrusted_program());
     cmd.args(["forge", &sibling_pid.to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped());
     let children = Arc::new(Children::default());
     let streams = Some(children.clone() as Arc<dyn mlv_trace::Streams>);
@@ -583,33 +581,33 @@ fn forged_children(load: Load) {
     drop(sibling);
 }
 
-#[cfg(untrusted_program)]
 #[test]
 fn processes_named_as_children_are_followed_once_the_kernel_confirms_them_under_run() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     forged_children(Load::Run);
 }
 
-#[cfg(untrusted_program)]
 #[test]
 fn processes_named_as_children_are_followed_once_the_kernel_confirms_them_under_attach() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    if !common::is_root() {
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
+    }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     forged_children(Load::Attach);
 }
 
 /// Starts `cmd` as process `pid`, which no process has, by setting the pid
 /// the kernel gave last (as root); `None` when others keep taking it first.
-#[cfg(untrusted_program)]
 fn spawn_with_pid(pid: u32, cmd: &mut Command) -> Option<Child> {
     for _ in 0..1000 {
         std::fs::write("/proc/sys/kernel/ns_last_pid", (pid - 1).to_string()).ok()?;
@@ -628,7 +626,6 @@ fn spawn_with_pid(pid: u32, cmd: &mut Command) -> Option<Child> {
 
 /// When process `pid` started, in clock ticks since boot (field 22 of its
 /// stat file).
-#[cfg(untrusted_program)]
 fn start_tick(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(22 - 3)?.parse().ok()
@@ -638,7 +635,6 @@ fn start_tick(pid: u32) -> Option<u64> {
 /// said "done", a warning holds `why` and a refused record was counted, or
 /// `child` is followed: whether it was, and what was sent. Gives up after
 /// 30 s.
-#[cfg(untrusted_program)]
 fn refused_or_followed(
     why: &str,
     child: u32,
@@ -667,16 +663,16 @@ fn refused_or_followed(
 /// child of that pid, but not of the process followed under it, which ended: it
 /// is refused. Before, the program's start was not recorded, and any process
 /// running under its pid passed for it.
-#[cfg(untrusted_program)]
 #[test]
 fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root to start a process under a given pid (run the test binary with sudo)");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    if !common::is_root() {
+        return skip(Need::Root, "starting a process under a given pid needs root (run the test binary with sudo)");
+    }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let children = Arc::new(Children::default());
     let (mut child, mut stdin, lines, reader, rx) = launched(&["orphan"], Some(&children));
@@ -696,8 +692,7 @@ fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "sleep 600 & echo $!; wait"]).stdout(Stdio::piped());
     let Some(later) = spawn_with_pid(pid, &mut cmd) else {
-        eprintln!("skipped: other processes took pid {pid} first");
-        return;
+        return skip(Need::System, format!("other processes took pid {pid} first"));
     };
     let mut later = Reap(later);
     assert_ne!(start_tick(pid), Some(started), "the later process started in the program's tick");
@@ -722,18 +717,18 @@ fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
 /// the child's own. The kernel confirms it as the program's child, started
 /// after the agent, but its files in /proc are root's: it is refused, and
 /// memlive, root here, does not follow it.
-#[cfg(untrusted_program)]
 #[test]
 fn a_setuid_child_of_the_program_is_refused() {
+    if built!("MLV_UNTRUSTED").is_none() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
     }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     // Where user nobody can run the programs, and a setuid one works.
     let dir = PathBuf::from(format!("/var/tmp/mlv-untrusted-{}-setuid", std::process::id()));
@@ -741,7 +736,7 @@ fn a_setuid_child_of_the_program_is_refused() {
     std::fs::create_dir(&dir).expect("making a directory");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("opening it to all");
     let (program, sleep) = (dir.join("untrusted"), dir.join("sleep"));
-    std::fs::copy(env!("MLV_UNTRUSTED"), &program).expect("copying the program");
+    std::fs::copy(untrusted_program(), &program).expect("copying the program");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("making it runnable");
     let found = ["/usr/bin/sleep", "/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).expect("sleep");
     std::fs::copy(found, &sleep).expect("copying sleep");
@@ -815,9 +810,8 @@ fn build(source: &str, out: &Path, flags: &[&str]) -> bool {
 /// `untrusted MODE` started with its libraries looked for in `libraries`
 /// first, once it says it is waiting; with its input, and its output's
 /// lines. None if it said something else first (which is printed).
-#[cfg(untrusted_program)]
 fn spawn_waiting(mode: &str, libraries: Option<&Path>) -> Option<(Reap, ChildStdin, Receiver<String>)> {
-    let mut cmd = Command::new(env!("MLV_UNTRUSTED"));
+    let mut cmd = Command::new(untrusted_program());
     cmd.arg(mode).stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(dir) = libraries {
         cmd.env("LD_LIBRARY_PATH", dir);
@@ -837,7 +831,6 @@ fn spawn_waiting(mode: &str, libraries: Option<&Path>) -> Option<(Reap, ChildStd
 /// Tells the waiting program to allocate its ten blocks of the marker's
 /// size, and the number of those the agent's reader reported once the
 /// program said it was done (at most 30 s later).
-#[cfg(untrusted_program)]
 fn markers_seen(stdin: &mut ChildStdin, lines: &Receiver<String>, rx: Option<&Receiver<Message>>) -> usize {
     stdin.write_all(b"go\n").expect("telling the program to go on");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -889,9 +882,11 @@ fn reset_peak() {
 /// library through it, each answer within a second and grow memlive by
 /// less than 50 MiB, having refused the link or read the file the program
 /// maps (root reads it through /proc/PID/map_files), never the link's.
-#[cfg(untrusted_program)]
 #[test]
 fn links_put_in_place_of_a_mapped_c_library_are_never_followed() {
+    if built!("MLV_UNTRUSTED").is_none() {
+        return;
+    }
     let dir = scratch("links");
     let library = copy_c_library(&dir);
     let fifo = dir.join("fifo");
@@ -962,23 +957,22 @@ char *dlerror(void) { return 0; }
 /// agent is loaded through the C library mapped, which root reads through
 /// /proc/PID/map_files, or is refused with a message; the program goes on
 /// either way.
-#[cfg(untrusted_program)]
 #[test]
 fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_why() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    if !common::is_root() {
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
+    }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let dir = scratch("replaced");
     let library = copy_c_library(&dir);
     let other = dir.join("other.so");
     if !build(NOT_A_C_LIBRARY, &other, &["-shared", "-fPIC", "-fno-builtin", "-O2"]) {
-        eprintln!("skipped: gcc could not build the library");
-        return;
+        return skip(Need::Gcc, "gcc could not build the library");
     }
     let Some((mut child, mut stdin, lines)) = spawn_waiting("idle", Some(&dir)) else {
         panic!("the program did not start");
@@ -1015,20 +1009,19 @@ fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_w
 /// its own (`dlmopen`), which maps lower, and so first: the agent is loaded
 /// through the C library of the program's own namespace, and sees the
 /// program's allocations.
-#[cfg(untrusted_program)]
 #[test]
 fn the_agent_is_loaded_through_the_c_library_of_the_programs_own_namespace() {
-    if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
+    if built!("MLV_UNTRUSTED").is_none() {
         return;
+    }
+    if !common::is_root() {
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
     }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let Some((mut child, mut stdin, lines)) = spawn_waiting("dlmopen", None) else {
-        eprintln!("skipped: the C library could not be loaded in a namespace of its own");
-        return;
+        return skip(Need::Platform, "the C library could not be loaded in a namespace of its own");
     };
     let pid = child.0.id();
     let loads = mapped::read(pid)
@@ -1088,8 +1081,7 @@ enum Via {
 fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
     let root = common::is_root();
     if !root && !mlv_trace::agent::built_in() {
-        eprintln!("skipped: needs root for eBPF, or a memlive built with the preload agent");
-        return;
+        return skip(Need::Agent, "without root, the program runs under the preload agent, which this memlive lacks");
     }
     not_utf8(if root { Via::Ebpf } else { Via::Run });
 }
@@ -1100,12 +1092,10 @@ fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites() {
 #[test]
 fn a_program_whose_path_is_not_utf8_has_its_stacks_and_sites_under_attach() {
     if !common::is_root() {
-        eprintln!("skipped: needs root to load the agent into a running program (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "loading the agent into a running program needs root (run the test binary with sudo)");
     }
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     not_utf8(Via::Attach);
 }
@@ -1117,8 +1107,7 @@ fn not_utf8(via: Via) {
     std::fs::create_dir_all(&bin).unwrap();
     let exe = bin.join("chain");
     if !build(CHAIN, &dir.join("chain"), &["-O2", "-fomit-frame-pointer"]) {
-        eprintln!("skipped: gcc could not build the program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the program");
     }
     std::fs::rename(dir.join("chain"), &exe).unwrap();
     let (tx, rx) = mlv_core::pipeline();

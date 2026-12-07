@@ -6,7 +6,8 @@
 //! run` does without root.
 //!
 //! Needs g++ (the program is built by this crate's build script) and an
-//! memlive built with the agent; otherwise the test says so and passes.
+//! memlive built with the agent; otherwise the test says it skips and
+//! passes.
 
 mod common;
 
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mlv_core::{Model, Source};
+use mlv_testkit::{Need, built, skip, skip_part};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -53,12 +55,11 @@ impl Drop for Reap {
     }
 }
 
-#[cfg(heap_workers)]
 #[test]
 fn every_allocation_is_captured_from_the_first_instruction() {
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     // MLV_AGENT_SMALL=1 uses tiny rings, so that threads keep finding their
     // ring full and must wait for the reader: nothing may be lost then.
@@ -75,7 +76,7 @@ fn every_allocation_is_captured_from_the_first_instruction() {
     let unwind = std::env::var("MLV_AGENT_UNWIND").map_or(true, |v| v != "fp");
     let cfg = AgentConfig { unwind, ..cfg };
     let agent = Agent::create(&cfg).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_HEAP_WORKERS"));
+    let mut cmd = Command::new(heap_workers);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -174,14 +175,13 @@ fn every_allocation_is_captured_from_the_first_instruction() {
 /// testbed loses records. They are counted, the heap is marked degraded until a
 /// complete heap walk after the last loss heals it, and a replay of the
 /// session's recording shows the same ledger.
-#[cfg(heap_workers)]
 #[test]
 fn records_full_rings_dropped_are_counted_live_and_in_replay() {
     use mlv_core::ledger::Heal;
     use mlv_core::{Layer, Loss};
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let cfg = AgentConfig {
         slots: 2,
@@ -191,7 +191,7 @@ fn records_full_rings_dropped_are_counted_live_and_in_replay() {
         ..AgentConfig::default()
     };
     let agent = Agent::create(&cfg).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_HEAP_WORKERS"));
+    let mut cmd = Command::new(heap_workers);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -262,12 +262,6 @@ fn records_full_rings_dropped_are_counted_live_and_in_replay() {
     assert_eq!(replayed.ledger(), p.model.ledger(), "the replay shows the same losses and healing");
 }
 
-#[cfg(not(heap_workers))]
-#[test]
-fn every_allocation_is_captured_from_the_first_instruction() {
-    eprintln!("skipped: g++ was not available to build heap-workers");
-}
-
 /// As root, working for the user who ran sudo, every file memlive writes (a
 /// recording, the rewind buffer or the flight recorder's rolling file, a save
 /// of the flight recorder, an export, a started program's output) refuses what
@@ -288,8 +282,7 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
     use mlv_format::{Header, Writer, WriterConfig};
 
     if !common::is_root() {
-        eprintln!("skipped: needs root");
-        return;
+        return skip(Need::Root, "it checks the files memlive writes as root (run the test binary with sudo)");
     }
     let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
     // The user sudo works for, or nobody.
@@ -468,8 +461,7 @@ fn a_programs_output_may_be_a_terminal_null_or_a_pipe() {
     use mlv_format::output;
 
     if !common::is_root() {
-        eprintln!("skipped: needs root");
-        return;
+        return skip(Need::Root, "it checks the program output memlive opens as root (run the test binary with sudo)");
     }
     let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
     // The user sudo works for, or nobody.
@@ -530,7 +522,7 @@ fn a_programs_output_may_be_a_terminal_null_or_a_pipe() {
             eprintln!("a block device the user may open: refused: {refused}");
             drop(disk);
         }
-        None => eprintln!("skipped the block device: no loop device, or no file system for its node"),
+        None => skip_part(Need::System, "the block device: no loop device, or no file system for its node"),
     }
     std::fs::remove_dir_all(&base).unwrap();
 }

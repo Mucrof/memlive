@@ -13,14 +13,20 @@ use std::time::{Duration, Instant};
 use common::Pipeline;
 use mlv_core::Model;
 use mlv_core::heap::{HeapError, HeapErrorKind, StackId};
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 /// Runs `heap-errors MODE` under the agent until it ends; its model, and the
-/// address of its first block and of the one it keeps.
-#[cfg(heap_errors_program)]
-fn run(mode: &str) -> (Model, u64, u64) {
+/// address of its first block and of the one it keeps. `None` once the test
+/// skips, without the program or the agent.
+fn run(mode: &str) -> Option<(Model, u64, u64)> {
+    let program = built!("MLV_HEAP_ERRORS")?;
+    if !mlv_trace::agent::built_in() {
+        skip(Need::Agent, "memlive was built without the preload agent");
+        return None;
+    }
     let agent = Agent::create(&AgentConfig { free_stacks: true, ..AgentConfig::default() }).expect("the agent");
-    let mut cmd = Command::new(env!("MLV_HEAP_ERRORS"));
+    let mut cmd = Command::new(program);
     cmd.arg(mode).stdout(Stdio::piped()).stderr(Stdio::null());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -46,7 +52,7 @@ fn run(mode: &str) -> (Model, u64, u64) {
     }
     // What the rings still hold, and the stacks' names.
     p.settle(&rx, Duration::from_millis(1500));
-    (p.model, block, kept)
+    Some((p.model, block, kept))
 }
 
 /// The names of `stack`'s frames.
@@ -65,14 +71,9 @@ fn only_error(model: &Model) -> HeapError {
     heap.errors()[0].clone()
 }
 
-#[cfg(heap_errors_program)]
 #[test]
 fn a_double_free_shows_the_stacks_of_both_frees() {
-    if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
-    }
-    let (m, block, _) = run("double");
+    let Some((m, block, _)) = run("double") else { return };
     let e = only_error(&m);
     assert_eq!(e.addr, block);
     assert!(calls(&m, e.stack, "second_free"), "{:?}", names(&m, e.stack));
@@ -81,13 +82,9 @@ fn a_double_free_shows_the_stacks_of_both_frees() {
     assert!(calls(&m, f.stack, "first_free"), "{:?}", names(&m, f.stack));
 }
 
-#[cfg(heap_errors_program)]
 #[test]
 fn a_free_inside_a_block_is_told_with_the_block() {
-    if !mlv_trace::agent::built_in() {
-        return;
-    }
-    let (m, _, kept) = run("inside");
+    let Some((m, _, kept)) = run("inside") else { return };
     let e = only_error(&m);
     assert_eq!(e.addr, kept + 16);
     assert!(calls(&m, e.stack, "free_inside"), "{:?}", names(&m, e.stack));
@@ -96,31 +93,17 @@ fn a_free_inside_a_block_is_told_with_the_block() {
     assert!(calls(&m, stack, "make_block"), "{:?}", names(&m, stack));
 }
 
-#[cfg(heap_errors_program)]
 #[test]
 fn a_free_of_no_block_is_told() {
-    if !mlv_trace::agent::built_in() {
-        return;
-    }
-    let (m, _, _) = run("none");
+    let Some((m, _, _)) = run("none") else { return };
     let e = only_error(&m);
     assert_eq!(e.kind, HeapErrorKind::NotABlock);
     assert!(calls(&m, e.stack, "second_free"), "{:?}", names(&m, e.stack));
 }
 
-#[cfg(heap_errors_program)]
 #[test]
 fn right_frees_are_no_errors() {
-    if !mlv_trace::agent::built_in() {
-        return;
-    }
-    let (m, _, _) = run("ok");
+    let Some((m, _, _)) = run("ok") else { return };
     assert!(m.heap().checks_frees());
     assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
-}
-
-#[cfg(not(heap_errors_program))]
-#[test]
-fn a_double_free_shows_the_stacks_of_both_frees() {
-    eprintln!("skipped: gcc was not available to build heap-errors");
 }

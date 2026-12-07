@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_testkit::{Need, is_root, skip};
+
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// The stand-in loader: no C library, system calls made directly. `LOG`
@@ -74,8 +76,8 @@ struct Built {
     log: PathBuf,
 }
 
-/// Builds the stand-in loader and a program naming it into `dir`; None
-/// without gcc.
+/// Builds the stand-in loader and a program naming it into `dir`; `None`
+/// once the test skips without gcc.
 fn build(dir: &Dir) -> Option<Built> {
     let gcc = |args: &[&str]| Command::new("gcc").args(args).status().is_ok_and(|s| s.success());
     let path = |name: &str| dir.0.join(name);
@@ -97,7 +99,7 @@ fn build(dir: &Dir) -> Option<Built> {
             &s(&loader_c),
         ]) && gcc(&["-O2", &format!("-Wl,--dynamic-linker={}", s(&loader)), "-o", &s(&program), &s(&program_c)]);
     if !built {
-        eprintln!("skipped: gcc could not build the stand-in loader and its program");
+        skip(Need::Gcc, "gcc could not build the stand-in loader and its program");
         return None;
     }
     Some(Built { program, loader, log })
@@ -106,11 +108,6 @@ fn build(dir: &Dir) -> Option<Built> {
 /// How many times the program was executed.
 fn executions(built: &Built) -> usize {
     std::fs::read_to_string(&built.log).map_or(0, |s| s.lines().count())
-}
-
-fn is_root() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// What memlive says of the agent for a program on the stand-in loader.

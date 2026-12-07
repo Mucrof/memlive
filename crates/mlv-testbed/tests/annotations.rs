@@ -3,7 +3,7 @@
 //! runs unchanged without memlive.
 //!
 //! Needs no root; needs gcc and a memlive built with the agent, otherwise
-//! the test says so and passes.
+//! the test says it skips and passes.
 
 mod common;
 
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use common::Pipeline;
 use mlv_core::Body;
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 struct Reap(std::process::Child);
@@ -24,15 +25,14 @@ impl Drop for Reap {
     }
 }
 
-#[cfg(pools_program)]
 #[test]
 fn a_programs_own_pool_and_marks_are_reported() {
+    let Some(program) = built!("MLV_POOLS") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_POOLS"));
+    let mut cmd = Command::new(program);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -76,11 +76,11 @@ fn a_programs_own_pool_and_marks_are_reported() {
 
 /// The header puts a USDT probe at each annotation: notes that memlive
 /// finds in the program, each pointing at a nop.
-#[cfg(pools_program)]
 #[test]
 fn the_annotations_are_usdt_probes_in_the_program() {
     use std::os::unix::fs::FileExt;
-    let path = std::path::Path::new(env!("MLV_POOLS"));
+    let Some(program) = built!("MLV_POOLS") else { return };
+    let path = std::path::Path::new(program);
     let probes = mlv_trace::usdt::probes(path).expect("reading the program");
     let mut names: Vec<&str> = probes.iter().filter(|p| p.provider == "memlive").map(|p| p.name.as_str()).collect();
     names.sort_unstable();
@@ -102,16 +102,14 @@ fn the_annotations_are_usdt_probes_in_the_program() {
 
 /// Attached to with eBPF (root), where the preload agent is not there, the
 /// program's annotations arrive through its USDT probes.
-#[cfg(pools_program)]
 #[test]
 fn annotations_arrive_through_usdt_probes_when_attaching() {
     use mlv_trace::{TraceConfig, Tracer};
+    let Some(program) = built!("MLV_POOLS") else { return };
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    let mut child =
-        Reap(Command::new(env!("MLV_POOLS")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting"));
+    let mut child = Reap(Command::new(program).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting"));
     let pid = child.0.id();
     let mut out = BufReader::new(child.0.stdout.take().unwrap());
     let mut line = String::new();
@@ -141,10 +139,4 @@ fn annotations_arrive_through_usdt_probes_when_attaching() {
     assert_eq!(seen, vec![format!("alloc bump {d:#x} 50"), format!("free bump {a:#x}"), "mark again".to_string()]);
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
     drop(tracer);
-}
-
-#[cfg(not(pools_program))]
-#[test]
-fn a_programs_own_pool_and_marks_are_reported() {
-    eprintln!("skipped: gcc was not available to build the pools program");
 }

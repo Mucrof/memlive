@@ -4,7 +4,7 @@
 //! no root) and by uprobes (as root, attached and launched).
 //!
 //! Each needs its allocator's development files, which the build script
-//! looks for; without them the case is skipped. The uprobe tests need
+//! looks for; without them that part of a test says it skips. The uprobe tests need
 //! root: run the test binary with sudo (`cargo test -p mlv-testbed
 //! --no-run` prints it).
 //!
@@ -25,25 +25,23 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mlv_core::{Message, Model};
+use mlv_testkit::{Need, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 use mlv_trace::{TraceConfig, Tracer};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
 
-/// The variants of heap-workers built here, by allocator.
-#[allow(clippy::vec_init_then_push, reason = "each is there or not by its cfg")]
+/// The variants of heap-workers built here, by allocator; each one the
+/// build could not make is a part of the test that says it skips.
 fn programs() -> Vec<(&'static str, &'static str)> {
-    let mut all = Vec::new();
-    #[cfg(heap_workers_jemalloc)]
-    all.push(("jemalloc", env!("MLV_HEAP_WORKERS_JEMALLOC")));
-    #[cfg(heap_workers_mimalloc)]
-    all.push(("mimalloc", env!("MLV_HEAP_WORKERS_MIMALLOC")));
-    #[cfg(heap_workers_tcmalloc)]
-    all.push(("tcmalloc", env!("MLV_HEAP_WORKERS_TCMALLOC")));
-    if all.is_empty() {
-        eprintln!("skipped: no other allocator's development files were found (libjemalloc-dev, ...)");
-    }
-    all
+    [
+        ("jemalloc", built_part!("MLV_HEAP_WORKERS_JEMALLOC")),
+        ("mimalloc", built_part!("MLV_HEAP_WORKERS_MIMALLOC")),
+        ("tcmalloc", built_part!("MLV_HEAP_WORKERS_TCMALLOC")),
+    ]
+    .into_iter()
+    .filter_map(|(name, program)| Some((name, program?)))
+    .collect()
 }
 
 fn site_of(model: &Model, stack: u32) -> Option<&'static str> {
@@ -183,9 +181,7 @@ fn programs_on_other_allocators_are_told_apart() {
         assert_eq!(other.as_deref(), Some(expected), "{name}");
         assert_eq!(mlv_trace::defines_malloc(program), name == "tcmalloc", "{name}");
     }
-    #[cfg(heap_workers)]
-    {
-        let plain = env!("MLV_HEAP_WORKERS");
+    if let Some(plain) = built_part!("MLV_HEAP_WORKERS") {
         let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(plain));
         assert!(objects.iter().any(|(name, _)| name.starts_with("libc.so")), "{objects:?}");
         assert_eq!(mlv_trace::other_allocator(plain, &objects), None);
@@ -200,8 +196,7 @@ fn programs_on_other_allocators_are_told_apart() {
 #[test]
 fn the_agent_follows_malloc_libraries() {
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     for (name, program) in programs() {
         if mlv_trace::defines_malloc(program) {
@@ -230,8 +225,7 @@ fn the_agent_follows_malloc_libraries() {
 #[test]
 fn uprobes_trace_programs_on_other_allocators_when_attached() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     for (name, program) in programs() {
         let mut t = Testbed::new(command(program).spawn().expect("starting heap-workers"));
@@ -253,8 +247,7 @@ fn uprobes_trace_programs_on_other_allocators_when_attached() {
 #[test]
 fn uprobes_trace_programs_on_other_allocators_from_the_start() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     for (name, program) in programs() {
         let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
@@ -282,18 +275,13 @@ fn uprobes_trace_programs_on_other_allocators_from_the_start() {
 }
 
 /// Rust programs whose global allocator is an allocator crate's
-/// (`rust/allocs.rs`), by the allocator each links in.
-#[allow(clippy::vec_init_then_push, reason = "each is there or not by its cfg")]
+/// (`rust/allocs.rs`), by the allocator each links in; each one the build
+/// could not make is a part of the test that says it skips.
 fn rust_programs() -> Vec<(&'static str, &'static str)> {
-    let mut all = Vec::new();
-    #[cfg(rust_on_mimalloc)]
-    all.push(("mimalloc", env!("MLV_ON_MIMALLOC")));
-    #[cfg(rust_on_jemalloc)]
-    all.push(("jemalloc", env!("MLV_ON_JEMALLOC")));
-    if all.is_empty() {
-        eprintln!("skipped: the Rust programs on allocator crates were not built (the build script said why)");
-    }
-    all
+    [("mimalloc", built_part!("MLV_ON_MIMALLOC")), ("jemalloc", built_part!("MLV_ON_JEMALLOC"))]
+        .into_iter()
+        .filter_map(|(name, program)| Some((name, program?)))
+        .collect()
 }
 
 /// What each site holds (bytes, blocks), by site.
@@ -314,10 +302,11 @@ fn memlive() -> PathBuf {
         .expect("no memlive binary in this build's target directory: build it first (cargo build --release)");
     let built = found.metadata().unwrap().modified().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // The sources the binary is built from: all but this crate's.
+    // The sources the binary is built from: all but those of the crates only
+    // tests use, this one and mlv-testkit.
     let mut dirs = vec![root.join("src")];
     let crates = std::fs::read_dir(root.join("crates")).unwrap().flatten().map(|e| e.path());
-    dirs.extend(crates.filter(|c| !c.ends_with("mlv-testbed")).map(|c| c.join("src")));
+    dirs.extend(crates.filter(|c| !c.ends_with("mlv-testbed") && !c.ends_with("mlv-testkit")).map(|c| c.join("src")));
     let mut newest = None;
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -441,8 +430,7 @@ fn record_rust(program: &str, attach: bool) -> (String, Sites, (Sites, u64)) {
 #[test]
 fn rust_programs_on_allocator_crates_are_traced_as_memlive_chooses() {
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     for (name, program) in rust_programs() {
         for attach in [false, true] {
@@ -463,8 +451,7 @@ fn rust_programs_on_allocator_crates_are_traced_as_memlive_chooses() {
 #[test]
 fn rust_programs_on_allocator_crates_say_what_is_not_traced_without_root() {
     if common::is_root() {
-        eprintln!("skipped: runs without root");
-        return;
+        return skip(Need::User, "it checks what memlive does without root");
     }
     for (name, program) in rust_programs() {
         let (printed, _, _) = record_rust(program, false);

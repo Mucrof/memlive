@@ -3,7 +3,7 @@
 //! own ground truth at quiet points.
 //!
 //! Needs root (eBPF) and g++ (the program is built by this crate's build
-//! script). Without them the test says so and passes; run it with
+//! script). Without them the test says it skips and passes; run it with
 //! `cargo test -p mlv-testbed --no-run` and the printed binary under sudo.
 //!
 //! With `MLV_HEAP_CONTAINER=IMAGE`, the program runs in a container of IMAGE
@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
 use mlv_core::Model;
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::{TraceConfig, Tracer};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -109,16 +110,15 @@ fn host_tid(pid: u32, ns_tid: u32) -> u32 {
     panic!("no thread of {pid} is {ns_tid} in its pid namespace");
 }
 
-#[cfg(heap_workers)]
 #[test]
 fn live_heap_matches_the_programs_own_accounting() {
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let container = std::env::var("MLV_HEAP_CONTAINER").ok().map(|image| (image, Container::from_sudo()));
     let mut command = match &container {
-        None => Command::new(env!("MLV_HEAP_WORKERS")),
+        None => Command::new(heap_workers),
         Some((image, c)) => {
             let mut podman = c.podman();
             podman.args(["run", "-i", "--rm", "--name", &c.name, image, "heap-workers"]);
@@ -235,12 +235,6 @@ fn live_heap_matches_the_programs_own_accounting() {
     let _ = child.0.wait();
 }
 
-#[cfg(not(heap_workers))]
-#[test]
-fn live_heap_matches_the_programs_own_accounting() {
-    eprintln!("skipped: g++ was not available to build heap-workers");
-}
-
 /// Starts `program` with `args` held before it runs, traced by eBPF from
 /// its first instruction with uprobes on its C library, and with the
 /// tracer's configuration changed by `cfg`.
@@ -282,8 +276,7 @@ fn launch_traced(
 fn allocation_calls_that_lost_their_state_are_counted() {
     use mlv_core::{Layer, Loss};
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let (mut child, tracer, rx) =
         launch_traced(env!("CARGO_BIN_EXE_mlv-testbed"), &["alloc-threads", "16", "20000"], |cfg| TraceConfig {
@@ -359,16 +352,15 @@ fn allocation_calls_that_lost_their_state_are_counted() {
 /// the translator drops: the dropped free is counted, live and in a replay of
 /// the session's recording. The kernel's second report of a thread's first free
 /// is counted apart, and comes in a right program as well.
-#[cfg(heap_errors_program)]
 #[test]
 fn a_free_repeated_at_once_is_counted() {
     use mlv_core::{Loss, Model};
+    let Some(heap_errors) = built!("MLV_HEAP_ERRORS") else { return };
     if !common::is_root() {
-        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
-        return;
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let run = |mode: &str| -> (Model, Model) {
-        let (mut child, tracer, rx) = launch_traced(env!("MLV_HEAP_ERRORS"), &[mode], |cfg| cfg);
+        let (mut child, tracer, rx) = launch_traced(heap_errors, &[mode], |cfg| cfg);
         let mut p = Pipeline::new();
         p.record(&format!("free-{mode}"));
         let deadline = Instant::now() + Duration::from_secs(30);

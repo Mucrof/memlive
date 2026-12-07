@@ -6,7 +6,7 @@
 //! executes another program.
 //!
 //! Needs gcc (the programs are built by this crate's build script) and an
-//! memlive built with the agent; otherwise the tests say so and pass.
+//! memlive built with the agent; otherwise the tests say they skip and pass.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -15,17 +15,17 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Message, Source};
+use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 
-#[cfg(threads_program)]
 #[test]
 fn every_thread_is_reported_when_it_starts_and_when_it_exits() {
+    let Some(program) = built!("MLV_THREADS") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_THREADS"));
+    let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -93,18 +93,17 @@ fn every_thread_is_reported_when_it_starts_and_when_it_exits() {
 /// set the tail back to that head, and the records in between were read again
 /// in the next round, 6 of 2,000,000 in 10 rounds. Now every block allocated is
 /// read once: none twice, none lost, and no record taken for damage.
-#[cfg(crowded_program)]
 #[test]
 fn a_program_that_executes_while_every_ring_is_taken_is_read_once() {
     use mlv_core::Loss;
     use std::io::Write;
+    let Some(program) = built!("MLV_CROWDED") else { return };
     if !mlv_trace::agent::built_in() {
-        eprintln!("skipped: memlive was built without the preload agent");
-        return;
+        return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let (threads, rounds) = (140, 10);
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
-    let mut cmd = Command::new(env!("MLV_CROWDED"));
+    let mut cmd = Command::new(program);
     cmd.args([threads.to_string(), rounds.to_string(), "5000".into()]).stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);

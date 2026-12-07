@@ -2343,7 +2343,7 @@ mod tests {
     #[test]
     fn uprobe_programs_stay_off_the_private_stack() {
         if !built_in() {
-            return;
+            return mlv_testkit::skip(mlv_testkit::Need::Ebpf, "memlive was built without eBPF");
         }
         let programs = bpf_stack::program_stacks(OBJECT).expect("the eBPF object parses");
         for p in &programs {

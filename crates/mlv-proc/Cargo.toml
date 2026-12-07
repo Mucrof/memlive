@@ -12,3 +12,4 @@ libc.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+mlv-testkit.workspace = true

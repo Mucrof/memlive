@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_testkit::{Need, skip};
+
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// Appends a line to `LOG` each time its main runs.
@@ -79,8 +81,7 @@ fn give_capability(path: &Path) {
 #[test]
 fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     let Some(user) = invoking_user() else {
-        eprintln!("skipped: needs root under sudo, to give a file capabilities and run memlive as the user");
-        return;
+        return skip(Need::Sudo, "it gives a file capabilities as root, then runs memlive as the user who ran sudo");
     };
     let dir = Dir::new("record", user);
     let (source, program, log) = (dir.0.join("program.c"), dir.0.join("program"), dir.0.join("executions"));
@@ -88,8 +89,7 @@ fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     let define = format!("-DLOG=\"{}\"", log.display());
     let built = Command::new("gcc").args(["-O2", &define, "-o"]).arg(&program).arg(&source).status();
     if !built.is_ok_and(|s| s.success()) {
-        eprintln!("skipped: gcc could not build the test program");
-        return;
+        return skip(Need::Gcc, "gcc could not build the test program");
     }
     give_capability(&program);
     let mut cmd = Command::new(MEMLIVE);
