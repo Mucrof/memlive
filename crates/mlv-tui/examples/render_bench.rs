@@ -1,17 +1,26 @@
 //! Measures how long the interface needs to draw one frame of a large
 //! process, and how long applying one residency scan to the model takes.
 //!
-//! Usage: `cargo run --release -p mlv-tui --example render_bench`
+//! Usage: `cargo run --release -p mlv-tui --example render_bench [-- RECORDING]`
 //!
 //! The model imitates a large, sparse program: one 10 GiB mapping whose first
 //! GiB has every other page resident (131 072 separate runs) and whose other 9
 //! GiB map the zero page.
+//!
+//! With a recording, such as a minute of the busy testbed
+//! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
+//! recording as `memlive replay` does and draws whole frames of 250 × 70 in
+//! the site mode, on the page with the most live blocks at the recording's
+//! end: at 16 B a cell, malloc's granule, and at 4 KiB.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
+use mlv_format::{Player, Reader};
+use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -73,6 +82,41 @@ fn main() {
         app.grid.hilbert = hilbert;
         app.grid.top_line = 0;
         app.grid.cursor = Some(BASE);
+        const FRAMES: u32 = 30;
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let t = Instant::now();
+        for _ in 0..FRAMES {
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        }
+        let per = t.elapsed() / FRAMES;
+        println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible)", 1.0 / per.as_secs_f64());
+    }
+    if let Some(path) = std::env::args().nth(1) {
+        recording(&path);
+    }
+}
+
+/// Frames of a recording's heap, at 16 B and 4 KiB a cell.
+fn recording(path: &str) {
+    let target = TargetSummary { pid: 0, name: "replay".into(), ..TargetSummary::default() };
+    let t = Instant::now();
+    let reader = Reader::open(path.as_ref()).expect("opening the recording");
+    let mut app = App::new(target).replaying(Player::new(reader));
+    println!("opened {path} in {:.2?}", t.elapsed());
+    app.truecolor = true;
+    app.color_mode = ColorMode::Site;
+    let mut per_page: HashMap<u64, usize> = HashMap::new();
+    for (addr, _) in app.view().heap().allocations() {
+        *per_page.entry(addr / PAGE_SIZE).or_default() += 1;
+    }
+    let (page, blocks) = per_page.into_iter().max_by_key(|&(_, n)| n).expect("a recording with live heap blocks");
+    let busiest = page * PAGE_SIZE;
+    println!("the busiest page, {busiest:#x}, holds {blocks} live blocks");
+    let mut term = Terminal::new(TestBackend::new(250, 70)).unwrap();
+    for (label, bytes) in [("250x70, 16 B cells, site mode", 16), ("250x70, 4 KiB cells, site mode", PAGE_SIZE)] {
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = bytes;
+        app.jump_to(busiest);
         const FRAMES: u32 = 30;
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
         let t = Instant::now();
