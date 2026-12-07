@@ -2444,6 +2444,60 @@ mod tests {
         .expect("the thread that made the calls");
     }
 
+    /// Waits in `pause` for ever, in code of its own, with the address it is
+    /// called with on top of its stack: the return address of its frame,
+    /// for a walk told that the frame keeps it there.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    extern "C" fn wait_returning_to(_ret: u64) -> ! {
+        core::arch::naked_asm!("push rdi", "2:", "mov eax, 34", "syscall", "jmp 2b")
+    }
+
+    /// A walk that meets a return into a signal handler's return
+    /// (`rt_sigreturn`) refuses the thread: past it lies the code the signal
+    /// interrupted, malloc's as well as any. The thread, a child of the test,
+    /// waits in `pause` with the C library's `rt_sigreturn` as its return
+    /// address, and the walk is told so; with another return address, the
+    /// same walk accepts it. A real signal frame is described by an
+    /// expression the walk does not follow, which ends it as well: this test
+    /// checks the return alone.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_return_into_a_signal_handlers_return_ends_the_walk() {
+        let sigreturn = signal_return(std::process::id()).expect("the code of rt_sigreturn in the test");
+        let code = wait_returning_to as extern "C" fn(u64) -> ! as usize as u64;
+        let ordinary = flags as extern "C" fn() -> u64 as usize as u64;
+        // The waiting function keeps its return address on top of its
+        // stack; the code it returns to is the outermost frame.
+        let rule = |at: u64| {
+            if (code..code + 16).contains(&at) {
+                FrameRule::Frameless { cfa: 8, ra: -8, fp: None }
+            } else {
+                FrameRule::Outermost
+            }
+        };
+        for (ret, safe) in [(sigreturn, false), (ordinary, true)] {
+            // SAFETY: the child runs `wait_returning_to` alone, which makes
+            // system calls only.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                wait_returning_to(ret);
+            }
+            assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
+            let _holder = Holder(child);
+            let pid = child as u32;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while thread_state(pid, pid) != Some('S') {
+                assert!(Instant::now() < deadline, "the child does not wait");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let walked = on_tracer_thread(|| Thread::stop(pid, pid, LIMIT).map(|t| t.at_safe_point(&[], rule)))
+                .expect("the thread that stopped the child")
+                .expect("stopping the child");
+            assert_eq!(walked, safe, "returning to {ret:#x} ({})", if safe { "ordinary code" } else { "rt_sigreturn" });
+        }
+    }
+
     /// Where the first mapping of a file whose name starts with `name` starts.
     fn base_of(pid: u32, name: &str) -> Option<u64> {
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;

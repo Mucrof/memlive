@@ -1436,9 +1436,24 @@ fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
 /// it ends. Says "ready" first, or "no AVX" on a processor without it.
 #[cfg(target_arch = "x86_64")]
 const VECTORS: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
+static int (*real_iterate)(int (*)(struct dl_phdr_info *, size_t, void *), void *);
+static volatile unsigned long calls, flag_set;
+/* Exported, it takes the place of the C library's for the agent: the
+   agent's calls into the program reach it on the thread they are made in,
+   with the direction flag they run with. */
+int dl_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *), void *data) {
+    unsigned long f;
+    __asm__ volatile("pushfq\n\tpopq %0" : "=r"(f));
+    calls++;
+    if (f & 0x400) flag_set++;
+    return real_iterate(cb, data);
+}
 static uint8_t want[512] __attribute__((aligned(64)));
 static uint8_t seen[512] __attribute__((aligned(64)));
 static uint8_t probe[16];
@@ -1518,6 +1533,8 @@ int main(void) {
         printf("no AVX\n");
         return 0;
     }
+    real_iterate = dlsym(RTLD_NEXT, "dl_iterate_phdr");
+    if (!real_iterate) return 1;
     for (int i = 0; i < 512; i++) want[i] = (uint8_t)(0x80 | (i * 37));
     printf("ready\n");
     fflush(stdout);
@@ -1527,27 +1544,36 @@ int main(void) {
             printf("changed %ld\n", changed);
             return 1;
         }
-        printf("kept\n");
+        if (flag_set) {
+            printf("a call ran with the direction flag set\n");
+            return 1;
+        }
+        printf("kept %lu\n", calls);
         fflush(stdout);
     }
 }
 "#;
 
 /// The thread the calls were made in keeps its vector registers and its
-/// direction flag through a load of the agent and its detach: the calls run the
-/// C library's code, whose string functions use those registers and end with
-/// `vzeroupper`, which clears the upper half of every `ymm` register, and run
-/// with the flag clear; the signal frame the thread leaves the stub through
-/// puts all of it back, not the general registers alone. The program's only
-/// thread holds values in all sixteen `ymm` registers and the flag set while it
-/// waits, and finds them unchanged after the load and after the detach.
+/// direction flag through a load of the agent and its detach, and the calls
+/// run with the flag clear, as a function is entered. The program's only
+/// thread holds values in all sixteen `ymm` registers and the flag set while
+/// it waits. The calls run the C library's code, whose string functions use
+/// those registers and end with `vzeroupper`, which clears the upper half of
+/// every `ymm` register: the signal frame the thread leaves the stub through
+/// puts them back with the flag, not the general registers alone. The agent
+/// calls `dl_iterate_phdr` as it loads and detaches, which the program
+/// exports a function of its own for, which looks at the flag. The program
+/// finds its registers unchanged after the load and after the detach, and
+/// its function was called, never with the flag set.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn values_in_vector_registers_survive_an_injection() {
     if !able() {
         return;
     }
-    let Some(exe) = build("vectors", VECTORS) else {
+    // Its function exported, in the program's table of dynamic symbols.
+    let Some(exe) = build_with("vectors", VECTORS, &["-rdynamic"]) else {
         eprintln!("skipped: gcc could not build the program");
         return;
     };
@@ -1558,23 +1584,29 @@ fn values_in_vector_registers_survive_an_injection() {
         eprintln!("skipped: the program says {first:?}");
         return;
     }
-    // The next `n` reports of the loop that holds the values.
+    // The next `n` reports of the loop that holds the values: the calls of
+    // the program's `dl_iterate_phdr` in the last.
     let kept = |n: usize, after: &str| {
+        let mut calls = 0;
         for _ in 0..n {
             let line = next_line(&lines);
-            assert_eq!(line, "kept", "the program's vector registers or flag changed {after}");
+            let count = line.strip_prefix("kept ").and_then(|c| c.parse::<u64>().ok());
+            calls = count.unwrap_or_else(|| panic!("{after}: {line}"));
         }
+        calls
     };
-    kept(1, "before the injection");
+    assert_eq!(kept(1, "before the injection"), 0, "the program's dl_iterate_phdr was called before the agent");
     let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mlv_core::pipeline();
     let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
-    kept(2, "when the agent was loaded");
+    let loaded = kept(2, "when the agent was loaded");
+    assert!(loaded > 0, "the agent did not call the program's dl_iterate_phdr: the flag was not looked at");
     // Detaching makes calls in the thread again. No longer read: the
     // reader's last sends fail at once.
     drop(rx);
     drop(reader);
-    kept(2, "when the agent was detached");
+    let detached = kept(2, "when the agent was detached");
+    assert!(detached > loaded, "the detach did not call the program's dl_iterate_phdr");
     assert!(runs(pid), "the program ended");
 }
 
@@ -2409,8 +2441,13 @@ int main(int argc, char **argv) {
 /// holds, for ever; the call, abandoned after ten seconds, leaves the loader's
 /// lock held, and the program's other threads wait for ever at their next
 /// `dlopen`. Looking for return addresses into malloc is not enough: a jump
-/// into its internal functions leaves none. Ten loads and detaches, the thread
-/// that opens libraries going on after each.
+/// into its internal functions leaves none. Such a thread computes, in no
+/// system call, which is what passes it over here; glibc's malloc makes a
+/// system call that waits only to wait for a lock, in a function avoided by
+/// itself. The walk of the stack below a wait is checked by the tests of
+/// threads waiting inside a malloc library, a `dl_iterate_phdr` callback, a
+/// constructor and a signal handler. Ten loads and detaches, the thread that
+/// opens libraries going on after each.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
@@ -3084,4 +3121,173 @@ fn a_load_with_no_thread_that_can_be_stopped_says_why() {
     let e = Agent::inject(pid, &AgentConfig::default()).err().expect("the agent was loaded into a traced program");
     let text = format!("{e:#}");
     assert!(text.contains("could be stopped") && text.contains("traced already"), "{text}");
+}
+
+/// Main computes for ever, in no system call; a second thread waits in
+/// `nanosleep` inside a `dl_iterate_phdr` callback of its own, with the
+/// dynamic loader's lock of its list of objects held, saying "inside" first.
+const IN_CALLBACK: &str = r#"
+#define _GNU_SOURCE
+#include <link.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+static int inside(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)info; (void)size; (void)data;
+    if (write(1, "inside\n", 7)) {}
+    struct timespec t = {0, 1000000};
+    for (;;) nanosleep(&t, 0);
+    return 0;
+}
+static void *waiter(void *arg) {
+    (void)arg;
+    dl_iterate_phdr(inside, 0);
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, waiter, 0);
+    for (volatile unsigned long n = 0;; n++) {}
+}
+"#;
+
+/// A library whose constructor says "constructing", then waits in
+/// `nanosleep` for ever: a thread that opens it waits inside `dlopen`, with
+/// the dynamic loader's lock held.
+const WAITING_CONSTRUCTOR: &str = r#"
+#include <time.h>
+#include <unistd.h>
+__attribute__((constructor)) static void construct(void) {
+    if (write(1, "constructing\n", 13)) {}
+    struct timespec t = {0, 1000000};
+    for (;;) nanosleep(&t, 0);
+}
+"#;
+
+/// Main computes for ever, in no system call; a second thread opens the
+/// library its argument names.
+const OPENS_ONE: &str = r#"
+#include <dlfcn.h>
+#include <pthread.h>
+static const char *lib;
+static void *opener(void *arg) {
+    (void)arg;
+    dlopen(lib, RTLD_NOW);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    lib = argv[1];
+    pthread_t t;
+    pthread_create(&t, 0, opener, 0);
+    for (volatile unsigned long n = 0;; n++) {}
+}
+"#;
+
+/// Main computes for ever, in no system call, once it has sent SIGUSR1 to
+/// a second thread waiting in `pause`. The signal's handler says
+/// "handling", then waits in `nanosleep` for ever: the thread waits inside
+/// the handler, with the code the signal interrupted below it.
+const IN_HANDLER: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+static void handler(int sig) {
+    (void)sig;
+    if (write(1, "handling\n", 9)) {}
+    struct timespec t = {0, 1000000};
+    for (;;) nanosleep(&t, 0);
+}
+static void *waiter(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return 0;
+}
+int main(void) {
+    signal(SIGUSR1, handler);
+    pthread_t t;
+    pthread_create(&t, 0, waiter, 0);
+    usleep(100000);
+    pthread_kill(t, SIGUSR1);
+    for (volatile unsigned long n = 0;; n++) {}
+}
+"#;
+
+/// Starts `cmd`, a program whose main thread computes and whose other thread
+/// waits in a system call with code below it that a thread chosen for the
+/// calls must not have a frame in, once it says `word`: the load is refused,
+/// no thread being at a safe point, and the program runs on, untraced.
+fn refused_below(cmd: Command, word: &str, what: &str) {
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    wait_for(&lines, word);
+    let e = match Agent::inject(pid, &AgentConfig::default()) {
+        Ok(_) => panic!("the agent was loaded through a thread waiting {what}"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(e.contains("no thread of the program was at a safe point"), "refused otherwise: {e}");
+    assert!(runs(pid), "the program ended");
+    let threads = threads_of(pid);
+    assert!(threads.iter().all(|&(_, _, tracer)| tracer == 0), "traced: {threads:?}");
+    assert!(threads.iter().any(|&(_, state, _)| state == 'S'), "the waiting thread does not wait: {threads:?}");
+}
+
+/// A thread waiting in a system call inside a `dl_iterate_phdr` callback,
+/// which holds the dynamic loader's lock of its list, is not chosen for the
+/// calls: the walk of its stack meets the C library's `dl_iterate_phdr`
+/// below the program's callback.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_waiting_in_a_dl_iterate_phdr_callback_is_not_chosen() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("in_callback", IN_CALLBACK, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    refused_below(Command::new(&exe), "inside", "in a dl_iterate_phdr callback");
+}
+
+/// A thread waiting in a system call inside a library's constructor, which
+/// `dlopen` runs with the dynamic loader's lock held, is not chosen for the
+/// calls: the walk of its stack meets the loader's code below the
+/// constructor.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_waiting_in_a_constructor_is_not_chosen() {
+    if !able() {
+        return;
+    }
+    let (Some(exe), Some(lib)) = (
+        build_with("opens_one", OPENS_ONE, &["-pthread"]),
+        build_library("waiting_constructor", WAITING_CONSTRUCTOR, &[]),
+    ) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg(&lib);
+    refused_below(cmd, "constructing", "in a constructor");
+}
+
+/// A thread waiting in a system call inside a signal handler is not chosen
+/// for the calls: past the handler's return (`rt_sigreturn`) lies the code
+/// the signal interrupted, malloc's as well as any, and the walk of the
+/// stack goes no further. The C library describes the signal's frame with
+/// an expression the walk does not follow, which ends it as well; the unit
+/// test `a_return_into_a_signal_handlers_return_ends_the_walk` checks the
+/// return alone.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_waiting_in_a_signal_handler_is_not_chosen() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("in_handler", IN_HANDLER, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    refused_below(Command::new(&exe), "handling", "in a signal handler");
 }
