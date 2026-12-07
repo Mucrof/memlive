@@ -171,8 +171,8 @@ fn a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
         assert_eq!(seen.len(), 1, "one stack: {seen:x?}");
         seen.remove(0)
     };
-    // Ten calls deep, the whole stack fits in 31 frames.
-    let (whole, cut) = block("10", 31);
+    // Ten calls deep, the whole stack fits in 64 frames, the most kept.
+    let (whole, cut) = block("10", 64);
     let n = whole.len();
     assert!(!cut && (14..31).contains(&n), "{n} frames, cut: {cut}");
     // Kept exactly, it is whole; one frame fewer, it is cut. (Each run
@@ -184,6 +184,10 @@ fn a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
     let (s, cut) = block("40", AgentConfig::default().max_frames);
     assert_eq!((s.len(), cut), (16, true));
     assert_eq!(s[1..], [s[1]; 15], "the frames of the recursion: {s:x?}");
+    // Keeping more (`--frames`): cut at 32, whole within 64.
+    assert_eq!(depth(block("40", 32)), (32, true));
+    let (s, cut) = block("40", 64);
+    assert!(!cut && (44..64).contains(&s.len()), "{} frames, cut: {cut}", s.len());
     std::fs::remove_dir_all(&dir).ok();
 }
 

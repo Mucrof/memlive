@@ -483,8 +483,10 @@ pub mod agent {
     /// has the agent stop by itself when memlive is silent ([`SILENT`]),
     /// with the header's summary of what was lost then, and counts the
     /// slots it could not redirect past a seal ([`Header::skipped_slots`]);
-    /// version 10 has the magic word of the program's new name, `mlvagent`.
-    pub const VERSION: u32 = 10;
+    /// version 10 has the magic word of the program's new name, `mlvagent`;
+    /// version 11 holds 73 words of frames and text a record (32 before),
+    /// for up to 64 frames kept and the frame more that tells a cut stack.
+    pub const VERSION: u32 = 11;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -540,8 +542,18 @@ pub mod agent {
     /// from it, counts what it holds as lost, and never gives it out again.
     pub const RING_BROKEN: u32 = 3;
 
-    /// Most frames an agent captures per allocation.
-    pub const MAX_FRAMES: usize = 32;
+    /// Most frames of a call stack memlive keeps through the agent
+    /// (`--frames`).
+    pub const MOST_FRAMES: usize = 64;
+
+    /// Longest pool name or mark label recorded, in bytes.
+    pub const MAX_TEXT: usize = 64;
+
+    /// Words a record holds after its header: the most frames kept, the one
+    /// more the agent walks to tell a stack that went deeper (see
+    /// [`Header::max_frames`]), and an annotation's text, which takes the
+    /// room of frames after the last one.
+    pub const MAX_FRAMES: usize = MOST_FRAMES + 1 + MAX_TEXT / 8;
 
     #[repr(C)]
     pub struct Header {
@@ -558,7 +570,9 @@ pub mod agent {
         /// environment, record only with [`FLAG_FOLLOW_FORKS`].
         pub target_pid: u32,
         pub flags: u32,
-        /// Frames captured per allocation (at most [`MAX_FRAMES`]).
+        /// Frames the agent walks per call (at most [`MAX_FRAMES`]): one
+        /// more than memlive keeps, so that a stack that has that frame is
+        /// known to go deeper, and is marked as cut.
         pub max_frames: u32,
         /// Calls between two measurements of the agent's own cost.
         pub sample_every: u32,

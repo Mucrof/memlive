@@ -38,6 +38,10 @@ use mlv_ebpf_common::{Record, kind};
 use crate::symbols::Symbols;
 use crate::translate::{Translator, glibc_usable_size};
 
+/// The most frames of a call stack the agent keeps (see
+/// [`AgentConfig::max_frames`]).
+pub use mlv_ebpf_common::agent::MOST_FRAMES;
+
 /// The agent library (empty when it could not be built).
 static LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmlv_agent.so"));
 
@@ -55,9 +59,9 @@ pub struct AgentConfig {
     pub ring_bytes: u32,
     /// Bytes of the shared fallback ring (a power of two).
     pub fallback_bytes: u32,
-    /// Frames of each call stack kept, at most one fewer than the agent's
-    /// records hold ([`MAX_FRAMES`]). The agent walks one frame more, so that
-    /// a stack that goes deeper is told apart: it is cut and marked so.
+    /// Frames of each call stack kept, at most [`MOST_FRAMES`]. The agent
+    /// walks one frame more, so that a stack that goes deeper is told apart:
+    /// it is cut and marked so.
     pub max_frames: u32,
     /// One call in this many has its cost measured.
     pub sample_every: u32,
@@ -283,7 +287,7 @@ impl Agent {
             slots: cfg.slots,
             ring_bytes: cfg.ring_bytes,
             fallback_bytes: cfg.fallback_bytes,
-            cap: cfg.max_frames.min(MAX_FRAMES as u32 - 1),
+            cap: cfg.max_frames.min(MOST_FRAMES as u32),
             made: boot_ticks(),
         };
         // SAFETY: the file is new, zero-filled and at least a header long;

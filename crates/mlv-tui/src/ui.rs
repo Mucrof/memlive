@@ -3041,6 +3041,7 @@ fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("{  }", "previous / next traced block"),
         key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack, innermost"),
         key("", "frame first; \"cut at N\": it went deeper than the N frames kept, its outer callers missing"),
+        key("", "(16 by default; --frames up to 64 keeps more through the preload agent)"),
         key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
         key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
         key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),

@@ -304,6 +304,13 @@ enum OnFull {
     Drop,
 }
 
+/// Frames of each call stack kept by default: as many as eBPF keeps.
+const DEFAULT_FRAMES: u32 = 16;
+/// The most `--frames` allows: what the agent's records hold.
+const MOST_FRAMES: i64 = 64;
+#[cfg(feature = "collect")]
+const _: () = assert!(MOST_FRAMES as usize == mlv_trace::agent::MOST_FRAMES);
+
 #[derive(Args)]
 struct LaunchArgs {
     /// When the agent's ring of a thread is full: wait or drop.
@@ -518,6 +525,15 @@ struct PollArgs {
     /// preload agent reports).
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     min_alloc: Option<u64>,
+    /// How many frames of each call stack the preload agent keeps (1-64).
+    /// A stack that goes deeper is cut there, and memlive marks it as cut:
+    /// its outer callers are missing. Programs that recurse, interpreters and
+    /// compilers, often go deeper than 16; each frame costs about 12 ns a
+    /// call, and memlive's memory grows with the frames of each distinct
+    /// stack. Uprobes keep 16 frames whatever this says (8 with --alloc
+    /// state).
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAMES, value_parser = clap::value_parser!(u32).range(1..=MOST_FRAMES))]
+    frames: u32,
     /// Snapshots of the mapping list per second (1-100).
     #[arg(long, default_value_t = 10)]
     hz: u32,
@@ -1064,7 +1080,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         warn(linked_untraced(&linked.probed));
     }
     // Stacks are walked with the call frame information.
-    let cfg = mlv_trace::agent::AgentConfig::default();
+    let cfg = mlv_trace::agent::AgentConfig { max_frames: poll.frames, ..Default::default() };
     // A program under a seccomp filter is refused, the agent asked for by name
     // or not: the filter could kill the program.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1218,6 +1234,13 @@ fn start_tracer(
                 && !agent
             {
                 warn(format!("allocations are not traced: {why}"));
+            }
+            if t.allocator.is_ok() && poll.alloc != Alloc::Off && !agent && poll.frames != DEFAULT_FRAMES {
+                let kept = if poll.alloc == Alloc::State { 8 } else { 16 };
+                warn(format!(
+                    "--frames applies to the preload agent: uprobes keep {kept} frames of each call stack, and mark \
+                     a stack cut there"
+                ));
             }
             if !t.missing.is_empty() {
                 warn(format!("eBPF: some detail is unavailable: {}", t.missing.join("; ")));
@@ -1679,6 +1702,7 @@ fn prepare_launch(command: &[OsString], io: ProgramIo, poll: &PollArgs, args: &L
             drop_when_full: args.on_full == OnFull::Drop,
             unwind: args.unwind == Unwind::Auto,
             free_stacks: !args.no_free_stacks,
+            max_frames: poll.frames,
             ..Default::default()
         };
         Some(mlv_trace::agent::Agent::create(&cfg)?)
@@ -2873,6 +2897,27 @@ fn run_command() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "collect")]
+    #[test]
+    fn frames_default_to_16_and_go_from_1_to_64() {
+        let frames = |extra: &[&str]| {
+            let mut args = vec!["memlive", "record", "-o", "x.mlvr"];
+            args.extend_from_slice(extra);
+            args.extend(["--", "true"]);
+            match Cli::try_parse_from(args).map(|c| c.command) {
+                Ok(Command::Record { poll, .. }) => Ok(poll.frames),
+                Ok(_) => unreachable!(),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(frames(&[]), Ok(16));
+        assert_eq!(frames(&["--frames", "1"]), Ok(1));
+        assert_eq!(frames(&["--frames", "64"]), Ok(64));
+        for bad in ["0", "65", "-1", "lots"] {
+            assert!(frames(&["--frames", bad]).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn durations_take_units_and_default_to_seconds() {

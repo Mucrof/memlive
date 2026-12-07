@@ -425,6 +425,20 @@ only where every function on the stack keeps one.
 code without them, memlive unwinds from a copy of the stack above each
 call, as far as that copy reaches.
 
+**How deep.** memlive keeps the innermost 16 frames of each stack, 8 for
+the live blocks of `--alloc state`. A stack that goes deeper is cut there
+and marked: the inspector says "cut at 16", a call path in the Sites tab
+starts with "(cut)", and a pprof export ends it in a frame named "[cut at
+16 frames]". Its outer callers are missing, so two paths that differ only
+above the cut look alike. Where C and Rust programs go deeper, the cut
+mostly takes callers all their paths share (`main`, a command's dispatch);
+interpreters and compilers, which recurse, lose paths that differ: about
+half of a Python program's at 16 frames. `--frames N` keeps up to 64
+frames through the preload agent. Each frame costs about 12 ns a call, and
+memlive keeps every distinct stack with its frames, so a program with
+hundreds of thousands of stacks (a compiler) takes about twice the memory
+at 32 frames. Uprobes keep 16 frames whatever `--frames` says.
+
 ## Languages and allocators
 
 Mappings, pages and threads are watched in any program. What
@@ -589,6 +603,7 @@ These apply to `attach`, `top`, `run`, `record` and `serve`:
 | `--alloc-via auto\|agent\|uprobes` | how allocations are traced |
 | `--alloc state` | keep only the set of live blocks, read once a second, with no history in between: for programs that allocate millions of times a second (eBPF only). `--alloc off` traces no allocations. |
 | `--min-alloc 4K` | leave out smaller allocations (with eBPF, and from the agent under `record --level filtered`) |
+| `--frames N` | how many frames of each call stack the preload agent keeps (16; 1 to 64); see [Call stacks](#call-stacks) |
 | `--hz N` | how many times a second the mapping list is read (10; 1 to 100) |
 | `--smaps-every N` | every how many seconds each mapping's RSS, PSS and swap are read (2) |
 | `--no-smaps`, `--no-pages` | leave out those figures, and the page scans |

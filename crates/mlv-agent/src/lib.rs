@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use mlv_ebpf_common::agent::{
     FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
-    MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED, RING_RETIRED,
-    RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
+    MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
+    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
 };
 use mlv_ebpf_common::{func, kind};
 
@@ -614,12 +614,16 @@ unsafe fn claim(tid: u32) -> u32 {
 }
 
 /// A record and its stack, laid out as it is written; a name or a label
-/// takes the room of frames after the last one.
+/// takes the room of frames after the last one. It is built on the stack of
+/// the program's thread that made the call: 648 bytes there, besides the
+/// walk's own.
 #[repr(C)]
 struct Local {
     h: RecordHeader,
     frames: [u64; MAX_FRAMES],
 }
+
+const _: () = assert!(size_of::<Local>() == 648);
 
 /// Copies `rec` into ring `index` (size `size`), waiting for room or
 /// dropping it according to the policy. Returns how long it waited.
@@ -1282,9 +1286,6 @@ unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) 
 }
 
 // ----- the annotation API ---------------------------------------
-
-/// Longest pool name or mark label recorded.
-const MAX_TEXT: usize = 64;
 
 /// A program built with `include/memlive.h` reports blocks of its own
 /// pools, and moments, through these functions. It declares them as weak
