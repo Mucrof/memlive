@@ -114,6 +114,18 @@
 //!   and until then the program's parent cannot reap the program. When the
 //!   tracer ends, the kernel releases the thread, or gives the program's
 //!   main thread back to its parent with its exit status.
+//!
+//! # Stopped programs
+//!
+//! A program stopped by job control (SIGSTOP, or Ctrl-Z in its terminal) is
+//! left alone ([`JobStopped`]): calls would have to run in one of its
+//! threads, out of that stop. A thread of it, attached with `PTRACE_SEIZE`,
+//! reports the stop as a ptrace stop of its own, into which the interrupt
+//! memlive asked for merges. Resuming the thread from there (`PTRACE_CONT`)
+//! would set it running, out of the stop, and no other stop would come;
+//! letting it go (`PTRACE_DETACH`) leaves it stopped. A stop that comes
+//! while a call runs holds the thread as the interrupt's would; the thread
+//! runs the calls out of it, and goes back into it when it is let go.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -123,7 +135,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::mapped;
-use crate::stop::{traced_by, wait_lock};
+use crate::stop::{thread_state, traced_by, wait_lock};
 
 /// An argument of a remote call: a number, or bytes copied below the
 /// thread's stack, whose address is passed.
@@ -360,11 +372,58 @@ pub fn on_tracer_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
     })
 }
 
+/// Why no thread of a program is stopped for calls: the program is stopped
+/// by job control (SIGSTOP, or Ctrl-Z in its terminal), and is left so (see
+/// the module documentation).
+#[derive(Debug)]
+pub struct JobStopped;
+
+impl std::fmt::Display for JobStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the program is stopped, by SIGSTOP or Ctrl-Z in its terminal, and calls into it would set one of its \
+             threads running"
+        )
+    }
+}
+
+impl std::error::Error for JobStopped {}
+
+/// What a traced thread stopped for (see [`Thread::wait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// The stop `PTRACE_INTERRUPT` asked for.
+    Interrupt,
+    /// A job-control stop of the program (see the module documentation).
+    Job,
+    /// A signal on its way to the thread, delivered as it goes on.
+    Signal(i32),
+}
+
+impl Stop {
+    /// The stop that `si`, read with `PTRACE_GETSIGINFO`, describes. A
+    /// thread attached with `PTRACE_SEIZE` reports the interrupt and a
+    /// job-control stop as event stops (`PTRACE_EVENT_STOP` in the code's
+    /// second byte): with SIGTRAP for the interrupt, with the signal that
+    /// stopped the program for a job-control stop.
+    fn of(si: &libc::siginfo_t) -> Stop {
+        if (si.si_code >> 8) != libc::PTRACE_EVENT_STOP {
+            Stop::Signal(si.si_signo)
+        } else if si.si_signo == libc::SIGTRAP {
+            Stop::Interrupt
+        } else {
+            Stop::Job
+        }
+    }
+}
+
 impl Thread {
     /// Stops thread `tid` of process `pid` (root, or memlive its ancestor),
     /// waiting at most `limit` for it to stop. Only on a thread made by
     /// [`on_tracer_thread`]: the thread that stops another is the only one
-    /// that can let it go.
+    /// that can let it go. Fails with [`JobStopped`] for a program stopped by
+    /// job control, left stopped.
     pub fn stop(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
         if !TRACER.get() {
             bail!("a thread of the program is stopped for calls only from a thread of memlive's own made for them");
@@ -374,6 +433,16 @@ impl Thread {
         if let Some(why) = crate::target::unstoppable(pid) {
             bail!("{why}");
         }
+        // 'T': stopped by job control ('t' is a stop for a tracer).
+        if thread_state(pid, tid) == Some('T') {
+            return Err(JobStopped.into());
+        }
+        Thread::seize(pid, tid, limit)
+    }
+
+    /// Attaches to thread `tid` of process `pid` and waits at most `limit`
+    /// for the stop asked for (see [`Thread::stop`]).
+    fn seize(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
         let lock = wait_lock();
         let t = tid as libc::pid_t;
         // SAFETY: plain ptrace requests on a thread id; results checked.
@@ -580,26 +649,31 @@ impl Thread {
     }
 
     /// Waits until the thread is in the stop `PTRACE_INTERRUPT` asked for,
-    /// keeping a signal that comes meanwhile for later.
+    /// delivering a signal that comes meanwhile. Fails with [`JobStopped`]
+    /// if the program is stopped by job control: the thread is left in that
+    /// stop, which letting it go keeps (see the module documentation).
     fn wait_stop(&mut self, limit: Duration) -> Result<()> {
         let start = std::time::Instant::now();
         loop {
-            let (signal, interrupt) = self.wait(limit.saturating_sub(start.elapsed()))?;
-            if interrupt {
-                return Ok(());
-            }
-            // A signal on its way to the thread: delivered, as it would
-            // have been without memlive; the thread goes on to the stop.
-            // SAFETY: the thread is in a ptrace stop.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, signal as libc::c_long) };
+            match self.wait(limit.saturating_sub(start.elapsed()))? {
+                Stop::Interrupt => return Ok(()),
+                Stop::Job => return Err(JobStopped.into()),
+                // A signal on its way to the thread: delivered, as it would
+                // have been without memlive; the thread goes on to the
+                // stop.
+                // SAFETY: the thread is in a ptrace stop.
+                Stop::Signal(signal) => unsafe {
+                    libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, signal as libc::c_long)
+                },
+            };
         }
     }
 
-    /// The next stop of the thread, within `limit`: its signal, and whether
-    /// it is the stop `PTRACE_INTERRUPT` asked for. Only stops are collected
-    /// (`waitid` with `WSTOPPED`): an exit status, which belongs to whoever
-    /// started the program, never is, as in `stop`.
-    fn wait(&self, limit: Duration) -> Result<(i32, bool)> {
+    /// The next stop of the thread, within `limit`, and what it stopped
+    /// for. Only stops are collected (`waitid` with `WSTOPPED`): an exit
+    /// status, which belongs to whoever started the program, never is, as
+    /// in `stop`.
+    fn wait(&self, limit: Duration) -> Result<Stop> {
         let start = std::time::Instant::now();
         let tid = self.tid;
         loop {
@@ -613,14 +687,22 @@ impl Thread {
             if r == 0 && unsafe { info.si_pid() } != 0 {
                 // SAFETY: plain data, filled by the request below.
                 let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // A group stop has no signal information: neither a signal
-                // nor the interrupt.
                 // SAFETY: the thread is in a ptrace stop; a valid out-parameter.
-                unsafe {
+                let got = unsafe {
                     libc::ptrace(libc::PTRACE_GETSIGINFO, tid as libc::pid_t, 0, &mut si as *mut libc::siginfo_t)
                 };
-                let interrupt = si.si_signo == libc::SIGTRAP && (si.si_code >> 8) == libc::PTRACE_EVENT_STOP;
-                return Ok((if interrupt { 0 } else { si.si_signo }, interrupt));
+                if got == 0 {
+                    return Ok(Stop::of(&si));
+                }
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::ESRCH) {
+                    bail!("thread {tid} ended");
+                }
+                // The kernel gives the information for every stop of a
+                // thread attached with `PTRACE_SEIZE`. Without it, the stop
+                // is taken for a job-control one: the thread is then never
+                // set running out of it.
+                return Ok(Stop::Job);
             }
             if r != 0 {
                 bail!("waiting for thread {tid}: {}", std::io::Error::last_os_error());
@@ -951,11 +1033,15 @@ impl Thread {
         // SAFETY: the thread is under our ptrace.
         unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, self.tid as libc::pid_t, 0, 0) };
         loop {
-            let (sig, interrupt) = self.wait(Duration::from_secs(10))?;
-            if interrupt {
-                self.running = false;
-                return Ok(());
-            }
+            let sig = match self.wait(Duration::from_secs(10))? {
+                // A job-control stop holds the thread as well: the
+                // interrupt merges into it (see the module documentation).
+                Stop::Interrupt | Stop::Job => {
+                    self.running = false;
+                    return Ok(());
+                }
+                Stop::Signal(sig) => sig,
+            };
             if sig != 0 && is_fault(self.tid, sig) {
                 self.running = false;
                 let pc = regs::get(self.tid).map(|r| regs::pc(&r)).unwrap_or(0);
@@ -1807,6 +1893,35 @@ mod tests {
         assert_eq!(traced_by(pid, pid), Some(0), "the child is traced");
     }
 
+    /// A program stopped by job control (here a child of the test, stopped
+    /// with SIGSTOP) is refused, and stays stopped and untraced: whether its
+    /// stop is seen before it is attached to, or reported once attached, as
+    /// when the stop comes in between. Resumed from that report, the thread
+    /// would run on, out of the stop.
+    #[test]
+    fn a_program_stopped_by_job_control_is_refused_and_stays_stopped() {
+        let child = Sleeper(std::process::Command::new("sleep").arg("30").spawn().expect("starting sleep"));
+        let pid = child.0.id();
+        // SAFETY: a plain system call, to a child of the test.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        let state = || thread_state(pid, pid);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state() != Some('T') {
+            assert!(Instant::now() < deadline, "the child did not stop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let refused = |e: anyhow::Error| e.is::<JobStopped>();
+        let first = on_tracer_thread(|| Thread::stop(pid, pid, LIMIT).map(|t| t.tid())).unwrap();
+        assert!(first.is_err_and(refused), "seen before attaching");
+        let attached = on_tracer_thread(|| Thread::seize(pid, pid, LIMIT).map(|t| t.tid())).unwrap();
+        assert!(attached.is_err_and(refused), "reported once attached");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(state(), Some('T'), "the child runs");
+        assert_eq!(traced_by(pid, pid), Some(0), "the child is traced");
+        // SAFETY: a plain system call, to a child of the test.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+    }
+
     /// A thread that does not stop in time, here one waiting for its own
     /// child started with CLONE_VFORK, which the kernel stops only once
     /// that wait ends: once the thread that tried to stop it has ended, its
@@ -1815,7 +1930,6 @@ mod tests {
     #[test]
     fn a_thread_that_does_not_stop_in_time_is_let_go_when_its_tracer_ends() {
         use crate::stop::tests::{child_in_vfork, until};
-        use crate::stop::thread_state;
         let child = child_in_vfork(Duration::from_millis(500));
         let result = on_tracer_thread(|| Thread::stop(child.0, child.0, Duration::from_millis(50)).map(|t| t.tid()));
         let text = format!("{:#}", result.unwrap().expect_err("a thread in a wait nothing interrupts was stopped"));

@@ -62,7 +62,8 @@ enum Command {
     /// microseconds per call). `--alloc-via agent` loads the preload agent
     /// into the program instead (well under a microsecond per call); it is
     /// not the default for now, since in rare cases loading it can still
-    /// disturb the program (one stopped with SIGSTOP is set running).
+    /// disturb the program (if memlive is killed in the millisecond a load
+    /// begins, a thread of it waits for ever).
     Attach {
         /// Process id to watch; without one, pick it from a list, as `top`.
         pid: Option<u32>,
@@ -287,7 +288,8 @@ enum AllocVia {
     /// no root needed), or loaded into a running program attached as root
     /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
     /// Loading it into a running program can for now still disturb it in
-    /// rare cases: a program stopped with SIGSTOP is set running.
+    /// rare cases: if memlive is killed in the millisecond a load begins, a
+    /// thread of the program waits for ever.
     Agent,
     /// eBPF uprobes: needs root, a few microseconds per call, but works for
     /// statically linked programs too.
@@ -510,7 +512,8 @@ struct PollArgs {
     /// as root uses uprobes, and loads the agent into the running program
     /// only with `--alloc-via agent`: it costs the program less per call,
     /// but in rare cases loading it can for now still disturb the program
-    /// (one stopped with SIGSTOP is set running).
+    /// (if memlive is killed in the millisecond a load begins, a thread of
+    /// it waits for ever).
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     alloc_via: AllocVia,
     /// How to trace allocations (malloc and free).
@@ -989,11 +992,13 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// Loads the preload agent into running process `pid` when attaching as
 /// root with `--alloc-via agent`. By default, attaching leaves the agent out
 /// and traces allocations with eBPF uprobes: loading it can still, in rare
-/// cases, harm the program (a program stopped with SIGSTOP is set running).
-/// Not loaded either when allocations are not traced, or the program cannot
-/// take it: a statically linked one, or one whose executable defines malloc,
-/// stays with uprobes. Asked for and not loaded, says why, and what traces the
-/// allocations; and, whichever traces them, what neither would see.
+/// cases, harm the program (memlive killed in the millisecond a load begins
+/// leaves a thread of it waiting for ever). A program stopped by job control
+/// is left stopped, the agent not loaded. Not loaded either when allocations
+/// are not traced, or the program cannot take it: a statically linked one, or
+/// one whose executable defines malloc, stays with uprobes. Asked for and not
+/// loaded, says why, and what traces the allocations; and, whichever traces
+/// them, what neither would see.
 #[cfg(feature = "collect")]
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> Option<mlv_trace::agent::Agent> {
     let warn = |text: String| {

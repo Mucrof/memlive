@@ -2741,6 +2741,64 @@ fn threads_of(pid: u32) -> Vec<(u32, char, u32)> {
     threads
 }
 
+/// Says "tick N" every 50 ms, N counting from 1, from a second thread,
+/// while the main thread waits in `pause`: both at a safe point.
+const TICKER: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+static void *ticker(void *arg) {
+    (void)arg;
+    for (unsigned long n = 1;; n++) {
+        usleep(50000);
+        printf("tick %lu\n", n);
+        fflush(stdout);
+    }
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, ticker, 0);
+    for (;;) pause();
+}
+"#;
+
+/// A program stopped by job control (with SIGSTOP here; Ctrl-Z in a
+/// terminal sends SIGTSTP) is refused, and stays stopped: no thread of it
+/// runs until it is continued, and none is traced. A thread attached to
+/// reports the stop as a stop of its own; resumed from there, it would run
+/// on, out of the stop, and the program would tick while stopped.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_stopped_program_is_refused_and_stays_stopped() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("ticker", TICKER, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    wait_for(&lines, "tick");
+    // SAFETY: a plain system call, to a child of the test.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+    let stopped = || threads_of(pid).iter().all(|&(_, state, _)| state == 'T');
+    until("the program did not stop", Duration::from_secs(10), stopped);
+    // Lines said before the stop, still on their way, passed over.
+    std::thread::sleep(Duration::from_millis(200));
+    while lines.try_recv().is_ok() {}
+    let e = Agent::inject(pid, &AgentConfig::default()).err().expect("the agent was loaded into a stopped program");
+    assert!(e.is::<mlv_proc::inject::JobStopped>(), "refused otherwise: {e:#}");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(lines.try_recv().is_err(), "the program ticked while stopped");
+    assert!(stopped(), "a thread of the program runs: {:?}", threads_of(pid));
+    assert!(threads_of(pid).iter().all(|&(_, _, tracer)| tracer == 0), "traced: {:?}", threads_of(pid));
+    // SAFETY: as above.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+    wait_for(&lines, "tick");
+}
+
 /// Starts a thread that waits in `nanosleep` in a loop of its own, says
 /// "ready", then waits for a child of its own started with CLONE_VFORK, whose
 /// parent waits until it ends, in a wait nothing interrupts: the child

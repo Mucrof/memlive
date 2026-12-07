@@ -313,9 +313,10 @@ impl Agent {
     /// memlive dies mid-injection. A program any thread of which runs under a
     /// seccomp filter is refused, whoever asks, since the filter could kill it
     /// at a system call the injection or the agent makes (see
-    /// [`seccomp_blocker`]). The threads are stopped from a thread of
-    /// memlive's own, made for the load, which lets go of every one as it
-    /// ends (see `mlv_proc::inject`).
+    /// [`seccomp_blocker`]); so is a program stopped by job control, left
+    /// stopped. The threads are stopped from a thread of memlive's own, made
+    /// for the load, which lets go of every one as it ends (see
+    /// `mlv_proc::inject`).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         mlv_proc::inject::on_tracer_thread(|| Agent::load_into(pid, cfg))?
@@ -821,7 +822,9 @@ const STOP_LIMIT: Duration = Duration::from_millis(200);
 
 /// A thread of `pid` stopped at a safe point (see `mlv_proc::inject`), and
 /// under no seccomp filter: each thread in turn, the main one first, then
-/// all again a few milliseconds later, for at most a second.
+/// all again a few milliseconds later, for at most a second. Fails at once
+/// for a program stopped by job control (`mlv_proc::inject::JobStopped`),
+/// which is left stopped.
 ///
 /// A thread under seccomp is passed over, looked at once it is stopped and can
 /// no longer put itself under a filter: the calls made through it, the
@@ -834,7 +837,7 @@ const STOP_LIMIT: Duration = Duration::from_millis(200);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Thread> {
     use crate::cfi::Rule;
-    use mlv_proc::inject::{FrameRule, Thread};
+    use mlv_proc::inject::{FrameRule, JobStopped, Thread};
     // The rules by which each thread's stack is walked, read from the
     // program's files once for all threads.
     let mut unwinder = crate::cfi::Unwinder::new(pid);
@@ -852,11 +855,13 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
             .collect();
         tids.sort_by_key(|&t| t != pid);
         for tid in tids {
-            if let Ok(t) = Thread::stop(pid, tid, STOP_LIMIT)
-                && thread_seccomp(pid, tid).is_none()
-                && t.at_safe_point(avoid, &mut rule)
-                && t.has_stack_room()
-            {
+            let t = match Thread::stop(pid, tid, STOP_LIMIT) {
+                Ok(t) => t,
+                // Every thread of the program is in that stop.
+                Err(e) if e.is::<JobStopped>() => return Err(e),
+                Err(_) => continue,
+            };
+            if thread_seccomp(pid, tid).is_none() && t.at_safe_point(avoid, &mut rule) && t.has_stack_room() {
                 return Ok(t);
             }
         }
@@ -960,10 +965,11 @@ impl Drop for AgentReader {
                 .unwrap_or_default();
             let mut avoid = avoid;
             avoid.extend(loader_code(i.pid));
-            // If no thread can make the call (none at a safe point, or each
+            // If no thread can make the call (none at a safe point, each
             // one under seccomp, which a thread may have put itself under
-            // since the load), the agent sees the stop word at the
-            // program's next call into it, and detaches by itself.
+            // since the load, or the program stopped by job control), the
+            // agent sees the stop word at the program's next call into it,
+            // and detaches by itself.
             let _ = detach(&i, &avoid);
         }
         release_rings(&self.rings);

@@ -401,9 +401,11 @@ The words in this table:
 the running program instead of using uprobes: about 0.21 µs a call on the
 busy C++ test program, and a program it executes then starts with the agent.
 It cannot load into static programs, or programs with a malloc linked into
-their executable. It is not the default for now, because in rare cases
-loading it can still disturb the program: one stopped with SIGSTOP is set
-running. The cost per call is shown live in the header.
+their executable. A program stopped with SIGSTOP or Ctrl-Z is left stopped,
+and the agent is not loaded into it. It is not the default for now, because
+in rare cases loading it can still disturb the program: if memlive is killed
+in the millisecond a load begins, one thread of the program waits for ever.
+The cost per call is shown live in the header.
 
 ### Call stacks
 
