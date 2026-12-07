@@ -1,0 +1,981 @@
+//! What starts and feeds a live session: attaching (the agent loaded, eBPF started),
+//! launching a program, the collectors, and watching a process.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use mlv_core::Message;
+use mlv_core::focus::Focus;
+use mlv_format::Recorder;
+use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
+use mlv_tui::{App, TargetSummary};
+
+use crate::cli::{Alloc, AllocVia, DEFAULT_FRAMES, LaunchArgs, OnFull, PollArgs, Unwind, Via};
+use crate::family::{Family, Feed};
+use crate::follow::Follower;
+use crate::monotonic_ns;
+use crate::record::{finish_recording, record_path, start_recording, stopped_by};
+use crate::rewind::{RewindSize, invoking_user};
+use crate::signals;
+
+pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
+    TargetSummary {
+        pid: info.pid,
+        name: info.name.clone(),
+        cmdline: info.cmdline.clone(),
+        launched,
+        residency: String::new(),
+        events: String::new(),
+        parent: None,
+        arch: std::env::consts::ARCH.into(),
+        page_size: page_size(),
+    }
+}
+
+/// This machine's page size, for the header of recordings.
+fn page_size() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+}
+
+/// While eBPF reports every change, /proc snapshots only fill in what
+/// events cannot know (file names of mappings whose descriptor was already
+/// closed, mappings made by the kernel itself at exec, stack growth) and
+/// correct anything missed. Once per second is enough for that.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Loads the preload agent into running process `pid` when attaching as
+/// root. It is not loaded when:
+///
+/// - allocations are not traced (`--alloc off`), uprobes were asked for, or
+///   `--alloc state` keeps the live blocks, which only eBPF reads;
+/// - the program cannot take it: a statically linked one, one on musl, or one
+///   whose executable defines malloc, stays with uprobes;
+/// - an allocator linked into the program would escape it (a Rust allocator
+///   crate's, whose calls never reach malloc): uprobes trace that program,
+///   unless the agent was asked for;
+/// - loading it fails: a program stopped by job control, say, is left
+///   stopped, and uprobes trace it.
+///
+/// Says why when the agent was asked for, or when loading it failed, and what
+/// traces the allocations then; and, whichever traces them, what neither
+/// would see. Returns the agent once loaded, and whether memlive said what
+/// traces the allocations in its stead.
+fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (Option<mlv_trace::agent::Agent>, bool) {
+    let warn = |text: String| {
+        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+    };
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    // What neither the agent nor uprobes would see, whichever traces the
+    // program.
+    let linked = (root && poll.alloc != Alloc::Off).then(|| mlv_trace::linked_allocators(&format!("/proc/{pid}/exe")));
+    for text in linked.iter().flat_map(linked_unseen) {
+        warn(text);
+    }
+    if poll.alloc_via == AllocVia::Uprobes || poll.alloc == Alloc::Off {
+        return (None, false);
+    }
+    // Why the agent is not loaded is said when it was asked for by name, and
+    // by default only when loading it fails.
+    let asked = poll.alloc_via == AllocVia::Agent;
+    if !root {
+        // Nor can eBPF trace them without root, which the header says.
+        if asked {
+            warn(
+                "the agent is loaded into a running program only as root (run memlive with sudo): allocations are \
+                 not traced"
+                    .into(),
+            );
+        }
+        return (None, asked);
+    }
+    if poll.alloc == Alloc::State {
+        if asked {
+            warn(
+                "the agent is not loaded: --alloc state reads the live blocks with eBPF, which the agent cannot".into(),
+            );
+        }
+        return (None, false);
+    }
+    // What then traces the allocations: uprobes, where eBPF may run.
+    let instead = if poll.via == Via::Poll || !mlv_trace::built_in() {
+        "allocations are not traced"
+    } else {
+        "its allocations are traced with uprobes"
+    };
+    let not_loaded = |why: &str| warn(format!("the agent could not be loaded into the program ({why}): {instead}"));
+    if let Some(why) = injection_blocker(pid) {
+        if asked {
+            not_loaded(why);
+        }
+        return (None, asked);
+    }
+    // An allocator linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent sees none of its calls, which
+    // uprobes on its functions see. Such a program is traced with uprobes, as
+    // `run` traces it. Asked for by name, the agent is loaded all the same,
+    // and memlive says what it misses.
+    if let Some(linked) = &linked
+        && !linked.probed.is_empty()
+    {
+        if !asked {
+            return (None, false);
+        }
+        warn(linked_untraced(&linked.probed));
+    }
+    // Stacks are walked with the call frame information.
+    let cfg = mlv_trace::agent::AgentConfig { max_frames: poll.frames, ..Default::default() };
+    // A program under a seccomp filter is refused, the agent asked for by name
+    // or not: the filter could kill the program.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    match mlv_trace::agent::Agent::inject(pid, &cfg) {
+        Ok(agent) => return (Some(agent), false),
+        // Killed meanwhile, as its threads stood stopped: why the loading
+        // failed then says nothing of the program.
+        Err(_) if mlv_proc::target::is_ending(pid) => {
+            warn("the program ended while the agent was being loaded into it".into())
+        }
+        Err(e) => not_loaded(&format!("{e:#}")),
+    }
+    let _ = cfg;
+    // Said above: what traces the allocations, or that the program ended. On
+    // any other architecture `injection_blocker` refused the agent.
+    (None, true)
+}
+
+/// Why the preload agent cannot be loaded into running process `pid`, if
+/// it cannot.
+fn injection_blocker(pid: u32) -> Option<&'static str> {
+    if !mlv_trace::agent::built_in() {
+        return Some("this memlive was built without the preload agent");
+    }
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        return Some("only on x86-64 and aarch64");
+    }
+    // Read as bytes: a path that is not UTF-8 is no reason to call the
+    // program static.
+    let maps = mlv_proc::mapped::read(pid).unwrap_or_default();
+    let libc = maps.iter().find(|m| m.is_file() && mlv_proc::mapped::is_libc(m.file_name()));
+    // Without a dynamic loader nothing can be opened in it; with a malloc
+    // of its own, its own calls pass through no slot the agent could take.
+    if libc.is_none() {
+        Some("it is statically linked")
+    } else if libc.is_some_and(|m| mlv_proc::mapped::is_musl(m.file_name())) {
+        Some("its C library is musl, and the agent is built for glibc's")
+    } else if mlv_trace::agent::defines_malloc(pid) {
+        Some(mlv_trace::agent::OWN_MALLOC)
+    } else {
+        None
+    }
+}
+
+/// What neither the agent nor uprobes traces of a program: an allocator linked
+/// into it whose functions no symbol names, or any, when its file could not be
+/// searched for one.
+fn linked_unseen(linked: &mlv_trace::Linked) -> Vec<String> {
+    let mut texts = Vec::new();
+    if !linked.unnamed.is_empty() {
+        let (it, its) = if linked.unnamed.len() == 1 { ("it", "its") } else { ("them", "their") };
+        texts.push(format!(
+            "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not \
+             traced: the program calls {it} directly, never through malloc, which is all the agent sees, and its \
+             file has no symbol table (it was stripped), so uprobes cannot find {its} functions either",
+            linked.unnamed.join(" and ")
+        ));
+    }
+    if let Some(why) = &linked.unread {
+        texts.push(format!(
+            "memlive could not look for an allocator linked into the program ({why}): one that the program calls \
+             directly, never through malloc (a Rust allocator crate's), would not be traced"
+        ));
+    }
+    texts
+}
+
+/// What the agent does not trace of a program that has allocators linked
+/// into it.
+fn linked_untraced(linked: &[&str]) -> String {
+    let (it, its) = if linked.len() == 1 { ("it", "its") } else { ("them", "their") };
+    format!(
+        "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not traced: \
+         the program calls {it} directly, never through malloc, which is all the agent sees; as root, uprobes on \
+         {its} functions trace them",
+        linked.join(" and ")
+    )
+}
+
+/// Starts eBPF tracing if `via` asks for it and it is possible. Returns the
+/// tracer, or why it is not used (for the header). For a launched program,
+/// which has not started yet, allocations are left to the agent if it is
+/// used, and the allocator of a static executable is probed in the file.
+/// As root, says when nothing traces the allocations, unless `told`: the
+/// agent not loaded into a running program said what traces them.
+#[allow(clippy::too_many_arguments, reason = "what the tracer of one program starts from, passed once")]
+fn start_tracer(
+    pid: u32,
+    poll: &PollArgs,
+    launch: Option<&Launch>,
+    injected: bool,
+    told: bool,
+    tx: &mpsc::SyncSender<Message>,
+    family: Option<&Arc<Family>>,
+    exit: &Arc<mlv_proc::exit::ExitWatch>,
+    pin: Option<&Arc<mlv_proc::target::Pin>>,
+) -> Result<(Option<mlv_trace::Tracer>, String)> {
+    let via = poll.via;
+    let root = unsafe { libc::geteuid() } == 0;
+    let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
+    let warn = |text: String| {
+        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+    };
+    // Without eBPF at all, as root. An agent not loaded said so already, with
+    // what traces the allocations then; without root the header says why.
+    let untraced = |why: &str| {
+        if root && !agent && !told && poll.alloc != Alloc::Off {
+            warn(format!("allocations are not traced: {why}"));
+        }
+    };
+    match via {
+        Via::Poll => {
+            untraced("--via poll leaves out eBPF, whose uprobes trace them");
+            return Ok((None, String::new()));
+        }
+        Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
+        Via::Auto if !mlv_trace::built_in() => {
+            untraced("this memlive was built without eBPF, whose uprobes trace them");
+            return Ok((None, "built without eBPF".into()));
+        }
+        _ => {}
+    }
+    let cfg = mlv_trace::TraceConfig {
+        alloc: match poll.alloc {
+            _ if agent => mlv_trace::AllocMode::Off,
+            Alloc::Events => mlv_trace::AllocMode::Events,
+            Alloc::State => mlv_trace::AllocMode::State,
+            Alloc::Off => mlv_trace::AllocMode::Off,
+        },
+        min_alloc: poll.min_alloc.unwrap_or(0),
+        allocator_objects: launch.map(|l| l.allocator_objects.clone()).unwrap_or_default(),
+        program: launch.and_then(|l| l.program.clone()),
+        from_start: launch.is_some(),
+        agent_allocs: injected,
+        exit: Some(exit.clone()),
+        pin: pin.cloned(),
+        ..Default::default()
+    };
+    // Children are followed from their fork: by the tracer, and for a
+    // launched program, whose allocations the agent traces, by the agent
+    // too, into the same stream.
+    let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
+    match mlv_trace::Tracer::start(pid, cfg, tx.clone(), streams) {
+        Ok(t) => {
+            if let Err(why) = &t.allocator
+                && poll.alloc != Alloc::Off
+                && !agent
+            {
+                warn(format!("allocations are not traced: {why}"));
+            }
+            if t.allocator.is_ok() && poll.alloc != Alloc::Off && !agent && poll.frames != DEFAULT_FRAMES {
+                let kept = if poll.alloc == Alloc::State { 8 } else { 16 };
+                warn(format!(
+                    "--frames applies to the preload agent: uprobes keep {kept} frames of each call stack, and mark \
+                     a stack cut there"
+                ));
+            }
+            if !t.missing.is_empty() {
+                warn(format!("eBPF: some detail is unavailable: {}", t.missing.join("; ")));
+            }
+            Ok((Some(t), String::new()))
+        }
+        Err(e) if via == Via::Auto => {
+            // The fall back is a warning, not a loss: each poll reads the
+            // address space whole.
+            warn(format!("eBPF unavailable, polling /proc instead: {e:#}"));
+            // Uprobes included, which an agent not loaded counted on.
+            if poll.alloc != Alloc::Off && !agent {
+                warn("allocations are not traced: eBPF is unavailable".into());
+            }
+            Ok((None, "eBPF failed, see doctor".into()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A launched program, terminated if memlive fails before the poller (which
+/// then owns it) starts.
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            launch::terminate(child);
+        }
+    }
+}
+
+/// A program started by `memlive run`, held before it executes, with what
+/// will trace it.
+pub(super) struct Launch {
+    pub(super) held: launch::Held,
+    /// The preload agent, when it traces the allocations.
+    agent: Option<mlv_trace::agent::Agent>,
+    /// For uprobes: the files whose allocator is probed before the program
+    /// runs (its C library and malloc libraries, or a static executable).
+    allocator_objects: Vec<String>,
+    /// For uprobes: the program's file, for the allocators linked into it.
+    program: Option<String>,
+    /// Things the user should know about how the program is traced.
+    notes: Vec<String>,
+}
+
+/// The header's description of a program memlive started, `pid`. It has
+/// not executed yet, so /proc still shows a copy of memlive: it is
+/// described from its command line.
+pub(super) fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary {
+    let name = Path::new(&command[0]).file_name().unwrap_or(&command[0]).to_string_lossy().into_owned();
+    TargetSummary {
+        pid,
+        name,
+        cmdline: command.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+        launched: true,
+        residency: String::new(),
+        events: String::new(),
+        parent: None,
+        arch: std::env::consts::ARCH.into(),
+        page_size: page_size(),
+    }
+}
+
+/// Where a launched program's input and output go.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ProgramIo<'a> {
+    /// Away from the terminal, which the interface owns: input from
+    /// /dev/null, output appended to the file or discarded.
+    Away(Option<&'a Path>),
+    /// The terminal memlive was started from, which the program keeps:
+    /// `memlive serve`, whose interface runs elsewhere.
+    Terminal,
+}
+
+/// Prepares `memlive run`: decides how the allocations will be traced,
+/// then forks the program and holds it before it executes.
+pub(super) fn prepare_launch(
+    command: &[OsString],
+    io: ProgramIo,
+    poll: &PollArgs,
+    args: &LaunchArgs,
+) -> Result<Launch> {
+    let (program, rest) = command.split_first().context("no program given")?;
+    let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
+    let file = launch::inspect_program(&path).ok();
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    // The libraries its loader will map: asked only of glibc's loader, and
+    // not for a setuid program or one with file capabilities, since another
+    // loader, or glibc's in secure mode, would run the program.
+    let objects = match &file {
+        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_objects(&path),
+        _ => Vec::new(),
+    };
+    // A dynamic loader other than glibc's (musl's, say) takes no agent,
+    // built for glibc: preloaded, it would keep the program from starting.
+    let loader_blocker: Option<String> = match &file {
+        Some(f) if f.dynamic && !f.privileged && !f.glibc_loader() => Some(match (&f.loader, f.script) {
+            (Some(loader), _) => {
+                format!("it is built for glibc, and the program's dynamic loader, {}, is not glibc's", loader.display())
+            }
+            (None, true) => {
+                "the interpreter the script's #! line names is statically linked, or could not be read".into()
+            }
+            (None, false) => "the program's dynamic loader could not be read".into(),
+        }),
+        _ => None,
+    };
+    let mut notes = Vec::new();
+    // Why the agent cannot work for this program, if it cannot.
+    let agent_blocker: Option<String> = match &file {
+        _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the preload agent".into()),
+        None => None,
+        Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
+        // Measured with glibc 2.43: a user without the program's file
+        // capabilities runs it in the loader's secure mode, which ignores
+        // LD_PRELOAD without a word.
+        Some(f) if f.capabilities => Some(
+            "the program has file capabilities (setcap), so for a user without them the loader runs it in secure \
+             mode, which ignores LD_PRELOAD"
+                .into(),
+        ),
+        Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
+        Some(_) if loader_blocker.is_some() => loader_blocker.clone(),
+        // A malloc library the agent follows; a malloc the program defines
+        // itself is bound before any preloaded library.
+        Some(_) if mlv_trace::defines_malloc(&path.to_string_lossy()) => Some(
+            "the program defines malloc itself (an allocator linked into it), which the loader binds before any \
+             preloaded library"
+                .into(),
+        ),
+        Some(_) => None,
+    };
+    // Allocators linked into the program, which its code calls directly
+    // (Rust's allocator crates): the agent sees none of their calls, so as root
+    // uprobes trace the program instead, and without root memlive says what is
+    // not traced. A script's are its interpreter's.
+    let linked = match &file {
+        Some(f) if !f.privileged && !f.script => mlv_trace::linked_allocators(&path.to_string_lossy()),
+        _ => mlv_trace::Linked::default(),
+    };
+    let use_agent = poll.alloc != Alloc::Off
+        && match poll.alloc_via {
+            AllocVia::Agent => match agent_blocker {
+                Some(why) => bail!("cannot use the preload agent: {why}"),
+                None => true,
+            },
+            AllocVia::Uprobes => false,
+            // State mode exists only in eBPF.
+            AllocVia::Auto => {
+                agent_blocker.is_none() && !(poll.alloc == Alloc::State && root) && !(root && !linked.probed.is_empty())
+            }
+        };
+    if use_agent {
+        if !linked.probed.is_empty() {
+            notes.push(linked_untraced(&linked.probed));
+        }
+        notes.extend(linked_unseen(&linked));
+        if poll.alloc == Alloc::State {
+            notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
+        }
+        if poll.min_alloc.is_some() {
+            notes.push(
+                "the agent reports every call: --min-alloc applies to eBPF, and to what `memlive record --level \
+                 filtered` keeps"
+                    .into(),
+            );
+        }
+    } else if let Some(why) = loader_blocker.as_deref().filter(|_| poll.alloc_via == AllocVia::Auto) {
+        // Said whatever traces the allocations instead.
+        match (root, poll.alloc) {
+            (_, Alloc::Off) => {}
+            (true, Alloc::Events) => {
+                notes.push(format!("the preload agent is not used: {why}; its allocations are traced with uprobes"))
+            }
+            (true, _) => {}
+            (false, _) => notes.push(format!(
+                "the preload agent is not used: {why}; allocations are not traced, since uprobes need root"
+            )),
+        }
+    } else if poll.alloc != Alloc::Off && !root {
+        let why = agent_blocker.as_deref().unwrap_or("--alloc-via uprobes was asked for");
+        notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
+    } else if poll.alloc != Alloc::Off {
+        notes.extend(linked_unseen(&linked));
+    }
+    let agent = if use_agent {
+        let cfg = mlv_trace::agent::AgentConfig {
+            drop_when_full: args.on_full == OnFull::Drop,
+            unwind: args.unwind == Unwind::Auto,
+            free_stacks: !args.no_free_stacks,
+            max_frames: poll.frames,
+            ..Default::default()
+        };
+        Some(mlv_trace::agent::Agent::create(&cfg)?)
+    } else {
+        None
+    };
+    // The files whose allocator uprobes probe, placed before the program
+    // runs: a statically linked program's own executable, or the C library
+    // a dynamically linked one will map, which need not be memlive's, after
+    // the malloc libraries it will map (jemalloc, tcmalloc, mimalloc), which
+    // take malloc over from it. Without an answer, the probes go on memlive's
+    // C library, and the tracer moves them once it sees what is mapped.
+    let allocator_objects: Vec<String> = match &file {
+        Some(f) if !use_agent && !f.dynamic => vec![path.to_string_lossy().into_owned()],
+        Some(f) if !use_agent && root && poll.alloc != Alloc::Off && !f.privileged => {
+            let name = |p: &Path| p.to_string_lossy().into_owned();
+            let mut files: Vec<String> =
+                objects.iter().map(|(_, p)| name(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
+            files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| name(p)));
+            files
+        }
+        _ => Vec::new(),
+    };
+    // Allocators linked into the program are probed in its file, which
+    // /proc does not show as the program's until it has executed.
+    let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
+    let mut cmd = match io {
+        ProgramIo::Away(output) => {
+            // Appended to, if it is a file of the user's, or written as it is
+            // if it is a terminal, /dev/null or a named pipe the user may
+            // write.
+            let file = output
+                .map(|path| mlv_format::output::open_program_output(path, invoking_user()))
+                .transpose()
+                .context("opening the file for the program's output")?;
+            launch::command(program, rest, file)?
+        }
+        ProgramIo::Terminal => launch::command_on_terminal(program, rest),
+    };
+    let mut inherit = Vec::new();
+    if let Some(a) = &agent {
+        for (k, v) in a.env() {
+            cmd.env(k, v);
+        }
+        inherit = a.fds();
+    }
+    let held = launch::spawn_held(cmd, inherit).with_context(|| format!("starting {}", program.to_string_lossy()))?;
+    if let Some(a) = &agent {
+        a.set_target(held.pid());
+    }
+    Ok(Launch { held, agent, allocator_objects, program: program_file, notes })
+}
+
+/// The collectors of a session, from the program to the sequencer, and
+/// what an interface, in this process or another (`memlive serve`), may ask
+/// of them.
+pub(super) struct Collectors {
+    /// Into the sequencer: the collectors' channel, where marks go too.
+    tx: Option<mpsc::SyncSender<Message>>,
+    /// The sequencer's output, in timestamp order, for whoever consumes it.
+    pub(super) collected: Option<mpsc::Receiver<Message>>,
+    sequencer: std::thread::JoinHandle<()>,
+    /// What the interface shows, for the residency scanner.
+    pub(super) focus: Arc<Focus>,
+    pub(super) walker: Option<mlv_proc::heapwalk::HeapWalker>,
+    /// Copies ranges of memory at marks (`X`).
+    pub(super) capturer: Option<mlv_proc::capture::Capturer>,
+    pub(super) pointers: Option<Arc<mlv_proc::pointers::ProcessPointers>>,
+    residency: Option<ResidencyWatcher>,
+    access: Option<mlv_proc::idle::AccessWatcher>,
+    sharing: Option<mlv_proc::sharing::SharingWatcher>,
+    poller: Option<Poller>,
+    agent_reader: Option<mlv_trace::agent::AgentReader>,
+    tracer: Option<mlv_trace::Tracer>,
+    /// A child followed from its fork: its stream belongs to the family,
+    /// which forgets it when the collectors stop.
+    family: Option<(Arc<Family>, u32)>,
+    /// The program's pin, which guards its pid for as long as anything
+    /// here may stop the program's threads (see `Pin::guard`).
+    _pin: Option<Arc<mlv_proc::target::Pin>>,
+}
+
+impl Collectors {
+    /// Starts the collectors for `pid`. With `launch`, the program is held
+    /// before it executes: tracing is set up first, then it is released.
+    /// `descendant` says that memlive may stop and read the process without
+    /// root, being its ancestor: a child of a launched program. With
+    /// `family`, the tracer and the agent follow the target's children
+    /// from their fork. A child followed so comes with its `feed`: its events,
+    /// from its parent's tracer and agent, and the sequencer that orders them.
+    /// Fills in how events and residency are collected in `target`.
+    pub(super) fn start(
+        pid: u32,
+        poll: &PollArgs,
+        target: &mut TargetSummary,
+        launch: Option<Launch>,
+        descendant: bool,
+        family: Option<&Arc<Family>>,
+        feed: Option<Feed>,
+    ) -> Result<Collectors> {
+        // Pages of 4 KiB, which memlive counts in.
+        mlv_proc::target::check_page_size()?;
+        let mut cfg = poll.config()?;
+        // The program is pinned before anything collects from it: should it
+        // end, another process may get its pid, which nothing is then to
+        // take for it. The poller has a launched program's exit status instead.
+        let (pin, unpinned) = match mlv_proc::target::Pin::new(pid) {
+            Ok(pin) => (Some(Arc::new(pin)), None),
+            Err(e) => (None, Some(e)),
+        };
+        // Nothing stops a thread by the pid once the program has ended (see
+        // `Pin::guard`): a heap walk, a pointer scan or a copy of memory
+        // asked for in the moment before the interface hears of the end
+        // would otherwise stop the threads of a process given the pid, as
+        // would the agent's injection. A launched program is guarded too:
+        // the poller reaps it, which frees its pid.
+        if let Some(pin) = &pin {
+            pin.guard();
+        }
+        if launch.is_none() {
+            cfg.pin = pin.clone();
+        }
+        // How the program ends: of one memlive did not start, its pin, made
+        // while it runs, has the kernel keep the status for memlive.
+        let exit = Arc::new(match (&launch, &pin, &unpinned) {
+            (Some(_), _, _) => mlv_proc::exit::ExitWatch::launched(pid),
+            (None, Some(pin), _) => mlv_proc::exit::ExitWatch::attached(pin.clone()),
+            (None, None, why) => mlv_proc::exit::ExitWatch::unpinned(
+                pid,
+                why.as_ref().unwrap_or(&std::io::Error::from_raw_os_error(libc::ESRCH)),
+            ),
+        });
+        cfg.exit = Some(exit.clone());
+        let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
+        // Collectors send into `tx`. The sequencer puts their events into
+        // one timestamp order and sends them on to `collected`.
+        let (tx, collected, sequencer) = match feed {
+            Some(f) => {
+                // The child's reconciler starts from what it inherited.
+                let (sorted_tx, collected) = mlv_core::pipeline();
+                let reconciler = f.seed.map(mlv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
+                let window = mlv_core::sequencer::window_ns();
+                let (sequencer, _) = mlv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
+                (f.tx, collected, sequencer)
+            }
+            None => {
+                let (tx, unsorted) = mlv_core::pipeline();
+                let (sorted_tx, collected) = mlv_core::pipeline();
+                let (sequencer, _seq_stats) =
+                    mlv_proc::sequencer::spawn(unsorted, sorted_tx, mlv_core::sequencer::window_ns());
+                (tx, collected, sequencer)
+            }
+        };
+        // Without a pidfd (Linux before 5.3), nothing knows the program from
+        // a process given its pid once it has ended.
+        if let Some(e) = unpinned {
+            let text = format!(
+                "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
+                 until collection stops"
+            );
+            let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+        }
+        // eBPF first, so that nothing the target does from the first /proc
+        // snapshot on is missed. A child followed from its fork is traced by
+        // its parent's tracer and agent already. Attached as root, the agent
+        // loaded into the running program takes the allocations, eBPF the rest.
+        // Not into a child followed without a stream from its fork: it is named
+        // by a pid, which names another process once the child has ended and
+        // been reaped, and loading the agent changes the process it reaches (it
+        // stops it with ptrace and maps a library into it), where tracing and
+        // polling only read.
+        let (injected, told) = match (&launch, fed, target.parent) {
+            (None, None, None) => inject_agent(pid, poll, &tx),
+            _ => (None, false),
+        };
+        let agent_injected = injected.is_some();
+        // Its rings are read from now on, before eBPF starts: the agent
+        // records from its loading, and stops by itself if memlive's
+        // heartbeat stands still for a few seconds. Should starting the rest
+        // fail, dropping the reader detaches it.
+        let mut agent_reader = None;
+        if let Some(agent) = injected {
+            if let Some(f) = family {
+                agent.follow_forks();
+                f.set_streaming();
+            }
+            let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
+            agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
+        }
+        let (tracer, why_not) = match fed {
+            Some(_) => (None, String::new()),
+            None => start_tracer(pid, poll, launch.as_ref(), agent_injected, told, &tx, family, &exit, pin.as_ref())?,
+        };
+        if let (Some(f), Some(t)) = (family, &tracer)
+            && t.follows_forks
+        {
+            f.set_streaming();
+            f.set_ebpf_failed(t.failed());
+        }
+        let mut sources: Vec<String> = Vec::new();
+        // The rate polling takes over at, should the eBPF reader fail.
+        let polling = cfg.interval;
+        if let Some(t) = &tracer {
+            cfg.interval = RECONCILE_INTERVAL;
+            cfg.always_sync = true;
+            sources.push(
+                match (&t.allocator, poll.alloc) {
+                    (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
+                    (Ok(_), _) => "eBPF + malloc",
+                    (Err(_), _) => "eBPF",
+                }
+                .to_string(),
+            );
+            // The program's own annotations, through its USDT probes.
+            if t.annotations > 0 {
+                sources.push(format!("{} annotation probes", t.annotations));
+            }
+        }
+        // Then the agent, and only then is a launched program let go.
+        if agent_injected {
+            sources.push("agent (malloc), loaded into the program".to_string());
+        }
+        let mut child = ChildGuard(match launch {
+            Some(mut l) => {
+                if let Some(agent) = l.agent.take() {
+                    // Without eBPF, the agent also sees the program's own
+                    // calls that change its address space.
+                    if tracer.is_none() {
+                        agent.report_mappings();
+                    }
+                    let what = if agent.reports_mappings() { "agent (malloc, mmap)" } else { "agent (malloc)" };
+                    // With -f, the agent goes on in the program's children,
+                    // followed from their fork.
+                    if let Some(f) = family {
+                        agent.follow_forks();
+                        f.set_streaming();
+                    }
+                    let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
+                    agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
+                    sources.push(what.to_string());
+                }
+                for note in l.notes.drain(..) {
+                    let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
+                }
+                Some(l.held.release()?)
+            }
+            None => None,
+        });
+        if let Some((ebpf, agent)) = fed {
+            if ebpf {
+                cfg.interval = RECONCILE_INTERVAL;
+                cfg.always_sync = true;
+            }
+            let by = match (ebpf, agent) {
+                (true, true) => "eBPF + agent",
+                (true, false) => "eBPF",
+                _ => "agent",
+            };
+            sources.push(format!("{by} from the fork"));
+        }
+        let hz = 1000 / cfg.interval.as_millis().max(1);
+        // When the eBPF reader fails, polling takes over what it traced,
+        // and the agent goes on: in the target, and in each child it fed from
+        // the fork.
+        let ebpf_failed = match fed {
+            Some((ebpf, _)) => family.filter(|_| ebpf).and_then(|f| f.ebpf_failed()),
+            None => tracer.as_ref().map(|t| t.failed()),
+        };
+        cfg.fallback = ebpf_failed.map(|failed| {
+            let agent: String = match fed {
+                Some((_, true)) => "agent from the fork + ".into(),
+                Some(_) => String::new(),
+                None => sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect(),
+            };
+            let hz = 1000 / polling.as_millis().max(1);
+            mlv_proc::poller::Fallback {
+                failed,
+                interval: polling,
+                method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
+            }
+        });
+        target.events = match (&tracer, why_not.is_empty()) {
+            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 1s", sources.join(" + ")),
+            (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
+            (None, true) => {
+                format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
+            }
+            (None, false) => format!(
+                "{}polling /proc {hz} Hz ({why_not})",
+                sources.iter().map(|s| format!("{s} + ")).collect::<String>()
+            ),
+        };
+        // How changes are collected, from the start: the ledger keeps it,
+        // and a change later.
+        let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
+        let _ =
+            tx.send(Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]));
+        let focus = Arc::new(Focus::default());
+        let maps = Arc::new(SharedMaps::default());
+        // Residency first: it opens pagemap now, so a permission problem is
+        // reported in the header rather than failing silently later.
+        let residency = if poll.no_pages {
+            target.residency = "off (--no-pages)".into();
+            None
+        } else {
+            match ResidencyWatcher::spawn(
+                pid,
+                pin.clone(),
+                ResidencyConfig::default(),
+                maps.clone(),
+                focus.clone(),
+                tx.clone(),
+            ) {
+                Ok(w) => {
+                    target.residency = w.method().label().into();
+                    cfg.publish_maps = Some(maps.clone());
+                    Some(w)
+                }
+                Err(e) => {
+                    target.residency = format!("unavailable ({e:#})");
+                    None
+                }
+            }
+        };
+        // Access heat and the copy-on-write view look at the mappings in
+        // view, so they need them too.
+        let access = residency
+            .is_some()
+            .then(|| mlv_proc::idle::AccessWatcher::spawn(pid, pin.clone(), maps.clone(), focus.clone(), tx.clone()));
+        let sharing = residency
+            .is_some()
+            .then(|| mlv_proc::sharing::SharingWatcher::spawn(pid, pin.clone(), maps, focus.clone(), tx.clone()));
+        // The heap walker and pointer scans stop the program's threads with
+        // ptrace, which needs root or a program memlive started (or one of
+        // its descendants). When attaching while allocations are traced,
+        // the walker walks once right away, so that the blocks from before
+        // tracing are known: what fits in 100 ms. SAFETY: geteuid has no
+        // preconditions.
+        let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant;
+        let walker = can_stop.then(|| {
+            let traced =
+                (agent_injected || tracer.as_ref().is_some_and(|t| t.allocator.is_ok())) && poll.alloc != Alloc::Off;
+            let at_start = traced && child.0.is_none() && !poll.no_heap_walk;
+            mlv_proc::heapwalk::HeapWalker::spawn(pid, at_start, tx.clone(), monotonic_ns)
+        });
+        let pointers = can_stop.then(|| Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
+        // Copies of memory contents stop the threads too.
+        let capturer = can_stop.then(|| mlv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
+        // The poller owns a launched child: it collects the exit status and
+        // terminates the program when dropped.
+        let poller = Poller::spawn(pid, cfg, child.0.take(), tx.clone());
+        Ok(Collectors {
+            tx: Some(tx),
+            collected: Some(collected),
+            sequencer,
+            focus,
+            walker,
+            capturer,
+            pointers,
+            residency,
+            access,
+            sharing,
+            poller: Some(poller),
+            agent_reader,
+            tracer,
+            family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
+            _pin: pin,
+        })
+    }
+
+    pub(super) fn sender(&self) -> mpsc::SyncSender<Message> {
+        self.tx.clone().expect("present until stopped")
+    }
+
+    /// Stops what collects from the program: tracing, scans and polling,
+    /// which hold kernel resources (an eBPF tracer about a hundred file
+    /// descriptors). What the interface can still ask for, heap walks,
+    /// copies of memory contents and marks, stays until
+    /// [`Collectors::stop`].
+    pub(super) fn release_target(&mut self) {
+        drop(self.access.take());
+        drop(self.sharing.take());
+        drop(self.residency.take());
+        drop(self.poller.take());
+        // The program is gone now: the agent's rings are read one last time.
+        drop(self.agent_reader.take());
+        drop(self.tracer.take());
+    }
+
+    /// Stops every collector, which drops the last senders: the sequencer
+    /// releases what it holds and stops, which in turn lets a recorder
+    /// write its index and footer. The interface must be gone: it holds
+    /// senders of its own, for heap walks, copies of memory contents and
+    /// marks.
+    pub(super) fn stop(mut self) {
+        self.tx.take();
+        // Events no interface took: nobody reads them, and the sequencer
+        // must not wait for room for them.
+        self.collected.take();
+        if let Some((family, pid)) = self.family.take() {
+            family.close(pid);
+        }
+        drop(self.walker.take());
+        drop(self.capturer.take());
+        self.release_target();
+        mlv_core::fault::join(self.sequencer);
+    }
+}
+
+/// Runs the interface on the collectors of `pid`, records the session if
+/// asked (or into a temporary rewind buffer), and stops everything when the
+/// user quits.
+pub(super) fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
+    let launched = launch.is_some();
+    // Told to stop, or its terminal closed, memlive leaves as when the user
+    // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
+    // comes from elsewhere, or during the start.
+    signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
+    // With -f, the tracer and the agent follow children from their fork.
+    let family = poll.follow_forks.then(|| Arc::new(Family::default()));
+    let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
+    let collected = c.collected.take().expect("not taken yet");
+    let record_path = record_path(poll, pid, None);
+    let log = poll.message_log()?;
+    let mut app = App::new(target.clone())
+        .with_clock(monotonic_ns)
+        .with_focus(c.focus.clone())
+        .with_memory(Box::new(ProcessMemory::new(pid)))
+        .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
+    if let Some(log) = &log {
+        app = app.with_log(log.clone());
+    }
+    if !mlv_proc::pagemap::soft_dirty_supported() {
+        app = app.without_write_heat();
+    }
+    if let Some(f) = family.clone() {
+        app = app.with_fork_snapshots(move |child| f.copies(child));
+    }
+    let size = RewindSize { asked: poll.rewind_limit, reserved: 0 };
+    let (rx, recorder, limit) =
+        start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
+    if let Some(w) = &c.walker {
+        app = app.with_heap_walker(w.requester(), true);
+    }
+    if let Some(k) = &c.capturer {
+        app = app.with_capturer(k.requester());
+    }
+    if let Some(p) = &c.pointers {
+        app = app.with_pointer_scanner(p.clone());
+    }
+    let mut follower = family.clone().map(|family| {
+        let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
+        Follower::new(poll, launched, buffers, family, log.clone())
+    });
+    // The interface keeps the terminal, saying "stopping…", until the
+    // collectors have stopped and the recordings are closed; what
+    // collection said is printed after.
+    let procs = mlv_tui::Processes::new(vec![(app, rx)]);
+    let (result, mut stopping) =
+        match mlv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mlv_tui::Follow)) {
+            Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
+            Err(e) => (Err(e), None),
+        };
+    // Why the session ended, when it was not its user's choice, goes where
+    // it can still be read: the recording and the log.
+    let hung_up = mlv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(why) = signals::stopped_by(hung_up) {
+        stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
+    }
+    signals::quiet_if_hung_up();
+    // No new child from here on, and no reader waits for one nobody reads.
+    if let Some(f) = &family {
+        f.close_all();
+    }
+    // Stopping takes about a second with eBPF (detaching uprobes waits for
+    // the kernel): the children's sessions stop in parallel with this one.
+    let children = follower.map(|f| std::thread::spawn(move || f.finish()));
+    c.stop();
+    let mut kept = Vec::new();
+    kept.extend(finish_recording(recorder, record_path));
+    if let Some(children) = children {
+        kept.extend(children.join().unwrap_or_default());
+    }
+    let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or_default();
+    drop(stopping);
+    // The terminal may hang up after it was looked at, as the collectors
+    // stop: a write that fails is no panic.
+    {
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{}", mlv_tui::messages::exit_report(&ends));
+    }
+    for k in &kept {
+        say!("{}", k.report);
+    }
+    if kept.len() > 1 {
+        let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
+        say!("replay them together with: memlive replay {}", files.join(" "));
+    }
+    result
+}

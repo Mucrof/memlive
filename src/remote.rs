@@ -44,16 +44,18 @@ use mlv_core::{Body, Message, Model};
 use mlv_format::Recorder;
 use mlv_format::wire::{self, Hello, Reply, Request, ToServer, ToViewer};
 #[cfg(feature = "collect")]
-use mlv_proc::target;
+use mlv_proc::{ProcessMemory, target};
 use mlv_tui::{App, TargetSummary};
 
 #[cfg(feature = "collect")]
-use super::{Collectors, LaunchArgs, PollArgs, ProcessMemory, ProgramIo, launched_summary, prepare_launch, summary};
-use super::{
-    Kept, RewindSize, finish_recording, invoking_user, monotonic_ns, record_path_for, rewind_dir, start_recording,
-};
+use crate::cli::{LaunchArgs, PollArgs};
+#[cfg(feature = "collect")]
+use crate::collectors::{Collectors, ProgramIo, launched_summary, prepare_launch, summary};
 #[cfg(feature = "collect")]
 use crate::family::Family;
+use crate::monotonic_ns;
+use crate::record::{Kept, finish_recording, record_path_for, start_recording};
+use crate::rewind::{RewindSize, invoking_user, rewind_dir};
 
 /// Where `serve` listens unless told otherwise: the runtime directory of
 /// the user memlive works for, which only that user can enter.

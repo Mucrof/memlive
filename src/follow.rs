@@ -1,0 +1,247 @@
+//! Following the children a program forks, each in a session of its own.
+
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+use anyhow::Result;
+use mlv_core::Message;
+use mlv_format::Recorder;
+use mlv_proc::{ProcessMemory, target};
+use mlv_tui::{App, TargetSummary};
+
+use crate::cli::PollArgs;
+use crate::collectors::{Collectors, summary};
+use crate::family::Family;
+use crate::monotonic_ns;
+use crate::record::{Kept, finish_recording, record_path, start_recording};
+use crate::rewind::RewindSize;
+
+/// Starts sessions for the target's child processes when following them
+/// (`-f`), and stops them once the interface is done. Each child is collected
+/// as `memlive attach` would collect it, with the same options, as soon as it
+/// is reported.
+pub(super) struct Follower {
+    poll: PollArgs,
+    /// The children are memlive's descendants (those of a launched
+    /// program), which it may stop and read without root.
+    descendants: bool,
+    /// The streams of children followed from their fork.
+    family: Arc<Family>,
+    /// The limits of the session's rewind buffers and how much each holds:
+    /// a new buffer leaves room for what the others may still grow by.
+    buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
+    /// Collectors started in threads of their own come back here.
+    started_tx: mpsc::Sender<Started>,
+    started_rx: mpsc::Receiver<Started>,
+    children: Vec<FollowedChild>,
+    /// Children no longer shown, being stopped; each thread returns the
+    /// recording it kept.
+    finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
+    /// `--log`, which the children's sessions write too.
+    log: Option<mlv_tui::messages::MessageLog>,
+}
+
+/// A child's collectors, started for the child, with its target summary
+/// and, for a child followed from its fork, its parent's model then.
+type Started = (u32, Result<(Collectors, TargetSummary, Option<mlv_core::Model>), String>);
+
+struct FollowedChild {
+    pid: u32,
+    collectors: Option<Collectors>,
+    /// Once the child exited: the thread that stops what collected from it
+    /// and gives the collectors back. That takes about a second with eBPF,
+    /// more with uprobes, which the kernel detaches one after the other.
+    releasing: Option<std::thread::JoinHandle<Collectors>>,
+    recorder: Option<Recorder>,
+    record: Option<(PathBuf, bool)>,
+}
+
+impl FollowedChild {
+    fn new(pid: u32, collectors: Collectors) -> FollowedChild {
+        FollowedChild { pid, collectors: Some(collectors), releasing: None, recorder: None, record: None }
+    }
+
+    /// The child exited: stops what collects from it, in a thread of its
+    /// own. Its session still shows the recording.
+    fn release(&mut self) {
+        if let Some(mut c) = self.collectors.take() {
+            self.releasing = Some(std::thread::spawn(move || {
+                c.release_target();
+                c
+            }));
+        }
+    }
+
+    /// Stops the collectors, once the session is gone, and finishes the
+    /// recording; returns it if kept.
+    fn finish(mut self) -> Option<Kept> {
+        let c = self.collectors.take().or_else(|| self.releasing.take().and_then(|t| t.join().ok()));
+        if let Some(c) = c {
+            c.stop();
+        }
+        finish_recording(self.recorder, self.record)
+    }
+}
+
+impl Follower {
+    pub(super) fn new(
+        poll: &PollArgs,
+        descendants: bool,
+        buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
+        family: Arc<Family>,
+        log: Option<mlv_tui::messages::MessageLog>,
+    ) -> Self {
+        let (started_tx, started_rx) = mpsc::channel();
+        Follower {
+            poll: poll.clone(),
+            descendants,
+            family,
+            buffers,
+            started_tx,
+            started_rx,
+            children: Vec::new(),
+            finishing: Vec::new(),
+            log,
+        }
+    }
+
+    fn reserved(&self) -> u64 {
+        let held = |s: &mlv_format::recorder::RecordingStats| s.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
+    }
+
+    /// Gives a child's started collectors an interface and a recording,
+    /// both starting from `inherited` for a child followed from its fork.
+    fn open(
+        &mut self,
+        child: u32,
+        mut c: Collectors,
+        target: TargetSummary,
+        inherited: Option<mlv_core::Model>,
+    ) -> Result<(App, mpsc::Receiver<Message>)> {
+        let collected = c.collected.take().expect("not taken yet");
+        let record = record_path(&self.poll, child, target.parent);
+        let family = self.family.clone();
+        let mut app = App::new(target.clone())
+            .with_clock(monotonic_ns)
+            .with_focus(c.focus.clone())
+            .with_memory(Box::new(ProcessMemory::new(child)))
+            .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(child)))
+            .with_fork_snapshots(move |grandchild| family.copies(grandchild));
+        if let Some(log) = &self.log {
+            app = app.with_log(log.clone());
+        }
+        if !mlv_proc::pagemap::soft_dirty_supported() {
+            app = app.without_write_heat();
+        }
+        if let Some(model) = &inherited {
+            app = app.with_model(model.clone());
+        }
+        let size = RewindSize { asked: self.poll.rewind_limit, reserved: self.reserved() };
+        let (rx, recorder, limit) =
+            match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender(), inherited) {
+                Ok(r) => r,
+                Err(e) => {
+                    c.stop();
+                    return Err(e);
+                }
+            };
+        if let (Some(limit), Some(r)) = (limit, &recorder) {
+            self.buffers.push((limit, r.stats()));
+        }
+        if let Some(w) = &c.walker {
+            app = app.with_heap_walker(w.requester(), true);
+        }
+        if let Some(k) = &c.capturer {
+            app = app.with_capturer(k.requester());
+        }
+        if let Some(p) = &c.pointers {
+            app = app.with_pointer_scanner(p.clone());
+        }
+        self.children.push(FollowedChild { recorder, record, ..FollowedChild::new(child, c) });
+        Ok((app, rx))
+    }
+
+    /// Stops every child's collectors, in parallel, and finishes their
+    /// recordings; returns the recordings kept.
+    pub(super) fn finish(mut self) -> Vec<Kept> {
+        // Collectors still starting are stopped as they arrive. Without
+        // this end of the channel, the wait ends when the last thread that
+        // starts some is gone, also if it panicked without a word.
+        drop(self.started_tx);
+        for (pid, started) in self.started_rx.iter() {
+            if let Ok((c, _, _)) = started {
+                self.children.push(FollowedChild::new(pid, c));
+            }
+        }
+        let stops: Vec<_> = self.children.into_iter().map(|c| std::thread::spawn(move || c.finish())).collect();
+        stops.into_iter().chain(self.finishing).filter_map(|t| t.join().ok().flatten()).collect()
+    }
+}
+
+impl mlv_tui::Follow for Follower {
+    fn follow(&mut self, child: u32, parent: u32, inherited: Option<mlv_core::Model>) {
+        let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
+        let family = self.family.clone();
+        // A child followed from its fork has its events collected already,
+        // and starts from its parent's model if it is a copy of it.
+        let mut feed = family.take(child);
+        let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
+        if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
+            f.seed = Some(model.address_space());
+        }
+        let start = move || {
+            let info = match target::inspect(child) {
+                Ok(info) => info,
+                Err(e) => {
+                    family.close(child);
+                    return Err(e);
+                }
+            };
+            let mut target = summary(&info, false);
+            target.parent = Some(parent);
+            let c = Collectors::start(child, &poll, &mut target, None, descendants, Some(&family), feed)?;
+            anyhow::Ok((c, target, inherited))
+        };
+        // Whatever happens, one answer comes back for the child (or its
+        // thread goes away, see `finish`).
+        let spawned = std::thread::Builder::new().name("mlv-follow".into()).spawn(move || {
+            let _ = tx.send((child, start().map_err(|e| format!("{e:#}"))));
+        });
+        if let Err(e) = spawned {
+            let _ = self.started_tx.send((child, Err(format!("cannot start a thread: {e}"))));
+        }
+    }
+
+    fn started(&mut self) -> Vec<(u32, Result<mlv_tui::sessions::Session, String>)> {
+        let mut out = Vec::new();
+        while let Ok((child, result)) = self.started_rx.try_recv() {
+            let session = result.and_then(|(c, target, inherited)| {
+                self.open(child, c, target, inherited).map_err(|e| format!("{e:#}"))
+            });
+            out.push((child, session));
+        }
+        out
+    }
+
+    fn decline(&mut self, child: u32) {
+        self.family.close(child);
+    }
+
+    fn followable(&self, child: u32) -> bool {
+        self.family.followable(child)
+    }
+
+    fn exited(&mut self, child: u32) {
+        if let Some(c) = self.children.iter_mut().find(|c| c.pid == child) {
+            c.release();
+        }
+    }
+
+    fn unfollow(&mut self, child: u32) {
+        if let Some(i) = self.children.iter().position(|c| c.pid == child) {
+            let c = self.children.remove(i);
+            self.finishing.push(std::thread::spawn(move || c.finish()));
+        }
+    }
+}
