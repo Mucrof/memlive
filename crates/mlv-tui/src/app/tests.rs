@@ -15,7 +15,9 @@ use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::grid::{zoomed_in, zoomed_out};
 use super::*;
+use mlv_core::layout::MAX_BYTES_PER_CELL;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -137,10 +139,68 @@ fn zoom_keeps_the_cursor_and_backspace_restores() {
     assert!(!app.grid.fit);
     app.handle_key(key(KeyCode::Backspace));
     assert_eq!(app.grid.bytes_per_cell, 64 * 1024);
-    // Cannot zoom below the page size.
-    app.grid.bytes_per_cell = 4096;
-    app.handle_key(key(KeyCode::Char('+')));
-    assert_eq!(app.grid.bytes_per_cell, 4096);
+}
+
+/// Four presses of `+` go from a page to malloc's 16-byte granule, where
+/// `+` stops and says how to go finer.
+#[test]
+fn plus_goes_from_a_page_to_16_bytes_in_four_presses() {
+    let mut app = app_with(&[(0x10000, 0x110000, "")]);
+    fixed_grid(&mut app);
+    app.jump_to(0x10040);
+    let mut sizes = vec![app.grid.bytes_per_cell];
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Char('+')));
+        sizes.push(app.grid.bytes_per_cell);
+    }
+    assert_eq!(sizes, [4096, 1024, 256, 64, 16, 16]);
+    assert!(app.status().unwrap().contains("= sets finer ones down to 1 B"), "{:?}", app.status());
+    assert_eq!(app.grid.cursor, Some(0x10040), "zoomed in around the address gone to");
+}
+
+/// `+` and `-` stop at a huge page, a page and 16 bytes on their way,
+/// wherever they start.
+#[test]
+fn zoom_steps_stop_at_a_huge_page_a_page_and_16_bytes() {
+    let mut b = 64 << 20;
+    let mut sizes = vec![b];
+    while b > 16 {
+        b = zoomed_in(b);
+        sizes.push(b);
+    }
+    let k = 1024;
+    assert_eq!(sizes, [64 << 20, 16 << 20, 4 << 20, 2 << 20, 512 * k, 128 * k, 32 * k, 8 * k, 4 * k, k, 256, 64, 16]);
+    let mut b = 8;
+    let mut sizes = vec![b];
+    while b < 8 << 20 {
+        b = zoomed_out(b);
+        sizes.push(b);
+    }
+    assert_eq!(sizes, [8, 16, 64, 256, k, 4 * k, 16 * k, 64 * k, 256 * k, 1 << 20, 2 << 20, 8 << 20]);
+    assert_eq!(zoomed_in(2), 1, "a byte a cell at the finest");
+    assert_eq!(zoomed_out(MAX_BYTES_PER_CELL / 2), MAX_BYTES_PER_CELL, "and 64 GiB at the coarsest");
+}
+
+/// The overview keeps a page a cell or more, while `Z` and `=` go below it.
+#[test]
+fn only_the_overview_keeps_a_page_a_cell() {
+    let mut app = app_with(&[(0x10000, 0x11000, "")]);
+    app.prepare_grid(16, 10);
+    assert!(app.grid.fit);
+    assert_eq!(app.grid.bytes_per_cell, 4096, "one page fits at a byte a cell, but the overview stops at a page");
+    app.handle_key(key(KeyCode::Char('Z')));
+    // 4 KiB on 10 rows of 16 cells: 32 B a cell is the finest that fits.
+    assert_eq!(app.grid.bytes_per_cell, 32);
+    for c in "=1".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.bytes_per_cell, 1);
+    for c in "=64G".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.bytes_per_cell, MAX_BYTES_PER_CELL);
 }
 
 #[test]

@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
+use crate::app::{App, stop_name};
 use crate::history::Mode;
 use crate::ui::{dim, format_count, time_state};
 
@@ -51,7 +51,12 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     // recording is closed.
     let state =
         if app.stopping { Span::styled("◌ stopping… ", Style::new().fg(Color::Yellow).bold()) } else { state };
-    let zoom = format!("cell {}{} ", format_size(app.grid.bytes_per_cell), if app.grid.fit { " (fit)" } else { "" });
+    // The cell's size, with the name of the stop it is ("page") and whether
+    // the overview chose it.
+    let b = app.grid.bytes_per_cell;
+    let notes: Vec<&str> = stop_name(b).into_iter().chain(app.grid.fit.then_some("fit")).collect();
+    let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+    let zoom = format!("cell {}{notes} ", format_size(b));
     let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
     let right_width = (right.width() as u16).min(line1.width);
     let [left_area, right_area] =

@@ -22,10 +22,10 @@
 //! one entry per line, because a single large reservation can span millions
 //! of rows at fine granularity.
 
-/// Smallest and largest granularity the grid offers. Below a page there is
-/// nothing to show until the allocator layer exists; the hex view covers
-/// byte-level contents in the meantime.
-pub const MIN_BYTES_PER_CELL: u64 = 4096;
+/// Smallest and largest granularity the grid offers: a byte a cell, and
+/// 64 GiB. Below a page a cell shows the blocks of the allocator in it, and
+/// the residency of the page that holds it.
+pub const MIN_BYTES_PER_CELL: u64 = 1;
 pub const MAX_BYTES_PER_CELL: u64 = 1 << 36;
 
 /// A run of at most this many empty rows between two mappings is drawn as

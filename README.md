@@ -3,10 +3,10 @@
 See the memory of a running Linux process, live, in your terminal.
 
 memlive draws a process's whole address space as a grid of colored cells,
-from 64 GiB down to a single 4 KiB page per cell, with a hex view for
-individual bytes. It follows every mapping, page, thread and heap allocation
-as they change. You can pause and rewind while the program keeps running,
-record a session, and replay it later.
+from 64 GiB down to 16 bytes per cell (one byte with `=`), with a hex view
+for individual bytes. It follows every mapping, page, thread and heap
+allocation as they change. You can pause and rewind while the program keeps
+running, record a session, and replay it later.
 
 ![memlive running examples/memdemo.py: a grid of colored cells maps the address space; a 256 MiB mapping lights up page by page and loses every other MiB; the view fits that mapping, pauses and steps back in time, returns to live, then shows the Sites, Mappings and Events tabs](assets/demo.gif)
 

@@ -91,6 +91,29 @@ fn zooming_to_pages_shows_exact_rows() {
     assert!(!app.grid.fit);
 }
 
+/// Below a page the header names the stop a cell is at, and the ruler counts
+/// bytes in hex, to add onto the row's address in the gutter.
+#[test]
+fn sixteen_bytes_a_cell_is_named_and_the_ruler_counts_bytes() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    render(&mut app, 120, 30);
+    app.jump_to(0x5555_5557_0000);
+    for c in "=4K".chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("cell 4 KiB (page)"), "the header names the stop");
+    assert!(screen.contains("+64K"), "a page or more: the ruler gives sizes");
+    for _ in 0..4 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('+')));
+    }
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("cell 16 B (malloc granule)"));
+    assert!(screen.contains("+0x80") && screen.contains("+0x100"), "below a page: hex offsets");
+}
+
 #[test]
 fn other_tabs_render() {
     let mut app = sample_app();

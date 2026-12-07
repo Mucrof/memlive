@@ -175,8 +175,10 @@ From top to bottom:
   allocates; Threads; Events, the log of changes; Stats, per arena; Malloc,
   glibc's own records; and Help.
 - **The map.** Each row starts with its address, and each cell's address is
-  that address plus its column times the size of a cell. Long unmapped
-  stretches fold into one `┄` line that says how large they are.
+  that address plus its column times the size of a cell. The ruler above
+  the rows gives the offset of every few columns: as a size from a page a
+  cell up, in hex bytes below. Long unmapped stretches fold into one `┄`
+  line that says how large they are.
 - **The inspector**, beside the map, describes the cell under the cursor:
   its mapping and file, its pages in RAM, its RSS and PSS, and its heap
   blocks with the call stacks that allocated them. Under it, the legend
@@ -197,10 +199,10 @@ key.
 |---|---|
 | `h` `j` `k` `l`, arrows | move the cursor a cell or a row; with Shift, or `H` `J` `K` `L`, eight |
 | PgUp, PgDn, Home, End | a page, the first row, the last row |
-| `+` or Enter, `-` | zoom in four times around the cursor, zoom out |
+| `+` or Enter, `-` | zoom in four times around the cursor, zoom out; both stop on their way at 2M (a huge page), 4K (a page) and 16 bytes (malloc's granule), and `+` goes no finer than 16 bytes |
 | Backspace | back to the previous zoom |
-| `0`, `Z` | fit the whole address space, or the mapping under the cursor |
-| `=` | set the size of a cell: a power of two from 4K to 64G |
+| `0`, `Z` | fit the whole address space (at 4K a cell or more), or the mapping under the cursor (at any size of cell) |
+| `=` | set the size of a cell: a power of two from 1 (a byte) to 64G |
 | `[` `]` | previous, next mapping |
 | `g` | go to a hex address, a mapping by its name, or a function or variable of the program (`n` `N` go through several matches) |
 

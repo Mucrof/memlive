@@ -4,6 +4,7 @@
 
 use mlv_core::cells::{CellSummary, summarize_row};
 use mlv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
+use mlv_core::pages::PAGE_SIZE;
 use mlv_core::units::{addr_width, format_size, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -206,6 +207,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     }
 
     // Ruler: byte offset of every few columns (of every tile for Hilbert).
+    // Below a page the offsets are in hex. They add straight onto the row's
+    // address in the gutter, and stay exact where a size would round (1280
+    // bytes reads "1.2K").
     let step = match geom.curve {
         Curve::Linear => 16 / cell_w as u64,
         Curve::Hilbert { side } => side * if dense { 2 } else { 1 },
@@ -214,7 +218,11 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         let x = inner.x + gutter + (col as u16) * cell_w;
         if x < inner.right() {
             let offset = geom.index_at(col, 0) * geom.bytes_per_cell;
-            let label = if offset == 0 { "+0".to_string() } else { format!("+{}", format_size_short(offset)) };
+            let label = match offset {
+                0 => "+0".to_string(),
+                _ if geom.bytes_per_cell < PAGE_SIZE => format!("+{offset:#x}"),
+                _ => format!("+{}", format_size_short(offset)),
+            };
             buf.set_stringn(x, inner.y, label, (inner.right() - x) as usize, faint());
         }
     }

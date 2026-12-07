@@ -14,6 +14,40 @@ use crate::palette::ColorMode;
 /// Zoom steps multiply or divide the granularity by this factor.
 pub const ZOOM_FACTOR: u64 = 4;
 
+/// The granularities `+` and `-` stop at on their way, finest last, with
+/// the name the header gives each: a huge page, a page, and the 16 bytes
+/// that glibc's malloc aligns blocks to, where a cell holds bytes of at
+/// most one of glibc's blocks.
+pub const ZOOM_STOPS: [(u64, &str); 3] = [(2 << 20, "huge page"), (4096, "page"), (16, "malloc granule")];
+
+/// The finest granularity `+` reaches: malloc's granule. `=` goes finer,
+/// down to [`MIN_BYTES_PER_CELL`].
+pub const FINEST_ZOOM: u64 = 16;
+
+/// The finest granularity of the "everything on one screen" overview. Below
+/// a page, a small program would fill the screen with its bytes, which is no
+/// overview; `Z` and `=` have no such floor.
+pub const FIT_MIN_BYTES_PER_CELL: u64 = 4096;
+
+/// The name of a granularity that is one of [`ZOOM_STOPS`].
+pub fn stop_name(bytes_per_cell: u64) -> Option<&'static str> {
+    ZOOM_STOPS.iter().find(|s| s.0 == bytes_per_cell).map(|s| s.1)
+}
+
+/// The granularity a press of `+` goes to from `b`: a quarter of it, or the
+/// stop between the two.
+pub fn zoomed_in(b: u64) -> u64 {
+    let next = (b / ZOOM_FACTOR).max(MIN_BYTES_PER_CELL);
+    ZOOM_STOPS.iter().map(|s| s.0).find(|&s| next < s && s < b).unwrap_or(next)
+}
+
+/// The granularity a press of `-` goes to from `b`: four times it, or the
+/// stop between the two.
+pub fn zoomed_out(b: u64) -> u64 {
+    let next = b.saturating_mul(ZOOM_FACTOR).min(MAX_BYTES_PER_CELL);
+    ZOOM_STOPS.iter().rev().map(|s| s.0).find(|&s| b < s && s < next).unwrap_or(next)
+}
+
 /// Tile side of the Hilbert layout: 8 × 8 cells per tile.
 pub const HILBERT_SIDE: u64 = 8;
 
@@ -267,10 +301,10 @@ impl App {
         lines_fitting(layout, 0, self.grid.term_rows, self.grid.dense) >= layout.total_lines()
     }
 
-    /// Finest granularity at which all of `ranges` fits on screen.
-    fn fit_granularity(&self, ranges: &[(u64, u64)]) -> u64 {
+    /// Finest granularity from `min` at which all of `ranges` fits on screen.
+    fn fit_granularity(&self, ranges: &[(u64, u64)], min: u64) -> u64 {
         let template = self.geometry();
-        let mut b = MIN_BYTES_PER_CELL;
+        let mut b = min;
         while b < MAX_BYTES_PER_CELL {
             let layout =
                 Layout::build_at_scale(ranges.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
@@ -291,7 +325,7 @@ impl App {
         self.grid.term_rows = term_rows.max(1);
         if self.grid.fit {
             let ranges: Vec<(u64, u64)> = self.view().vmas().map(|v| (v.start, v.end)).collect();
-            self.grid.bytes_per_cell = self.fit_granularity(&ranges);
+            self.grid.bytes_per_cell = self.fit_granularity(&ranges, FIT_MIN_BYTES_PER_CELL);
         }
         if self.grid.cursor.is_none() {
             self.grid.cursor = self.view().first_vma().map(|v| v.start);
@@ -446,12 +480,14 @@ impl App {
     }
 
     pub(super) fn zoom_in(&mut self) {
-        let b = self.grid.bytes_per_cell / ZOOM_FACTOR;
-        if self.grid.bytes_per_cell <= MIN_BYTES_PER_CELL {
-            self.set_status(format!("already at the finest granularity ({})", format_size(MIN_BYTES_PER_CELL)));
+        if self.grid.bytes_per_cell <= FINEST_ZOOM {
+            self.set_status(format!(
+                "+ goes down to {} a cell, malloc's granule: = sets finer ones down to 1 B, and x shows the bytes",
+                format_size(FINEST_ZOOM)
+            ));
             return;
         }
-        self.set_bytes_per_cell(b, true);
+        self.set_bytes_per_cell(zoomed_in(self.grid.bytes_per_cell), true);
     }
 
     pub(super) fn zoom_out(&mut self) {
@@ -459,7 +495,7 @@ impl App {
             self.set_status("already at the coarsest granularity");
             return;
         }
-        self.set_bytes_per_cell(self.grid.bytes_per_cell.saturating_mul(ZOOM_FACTOR), true);
+        self.set_bytes_per_cell(zoomed_out(self.grid.bytes_per_cell), true);
     }
 
     pub(super) fn zoom_back(&mut self) {
@@ -504,7 +540,7 @@ impl App {
         if parts.is_empty() {
             parts.push((start, end));
         }
-        let b = self.fit_granularity(&parts);
+        let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL);
         self.set_bytes_per_cell(b, true);
         // The selection keeps its ends: the anchor at its start, the
         // cursor at its last cell.
@@ -528,7 +564,7 @@ impl App {
             self.set_status("no mapping under the cursor");
             return;
         };
-        let b = self.fit_granularity(&[(vma.start, vma.end)]);
+        let b = self.fit_granularity(&[(vma.start, vma.end)], MIN_BYTES_PER_CELL);
         self.grid.cursor = Some(vma.start);
         self.set_bytes_per_cell(b, true);
         let layout = self.layout();
@@ -688,7 +724,7 @@ impl App {
                 format_size(b),
                 format_size(b.next_power_of_two())
             )),
-            None => self.set_status(format!("cannot read {input:?} as a size (examples: 4K, 16K, 2M)")),
+            None => self.set_status(format!("cannot read {input:?} as a size (examples: 16, 4K, 2M)")),
         }
     }
 
