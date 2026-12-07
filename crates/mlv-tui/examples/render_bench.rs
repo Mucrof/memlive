@@ -7,6 +7,12 @@
 //! GiB has every other page resident (131 072 separate runs) and whose other 9
 //! GiB map the zero page.
 //!
+//! A second model holds a heap of 311 473 blocks over 256 MiB, of 48 call
+//! stacks that share 20 sites, from 8 threads, laid out as glibc cuts
+//! chunks: it draws whole frames of 250 × 70 at the overview's granularity,
+//! by site and by thread, and at 4 KiB a cell by site. Each cell is drawn as
+//! the site or thread with the most bytes in it, counted from its blocks.
+//!
 //! With a recording, such as a minute of the busy testbed
 //! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
 //! recording as `memlive replay` does and draws whole frames of 250 × 70 in
@@ -91,8 +97,90 @@ fn main() {
         let per = t.elapsed() / FRAMES;
         println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible)", 1.0 / per.as_secs_f64());
     }
+    heap_of_blocks();
     if let Some(path) = std::env::args().nth(1) {
         recording(&path);
+    }
+}
+
+/// Frames of a heap of 311 473 blocks over 256 MiB.
+fn heap_of_blocks() {
+    const BLOCKS: u64 = 311_473;
+    const SPAN: u64 = 256 << 20;
+    let perms = Perms::parse("rw-p").unwrap();
+    let vma = Vma {
+        start: BASE,
+        end: BASE + SPAN,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    let present = PageFlags(PageFlags::PRESENT);
+    let runs = vec![PageRun { start: BASE, end: BASE + SPAN, flags: present }];
+    let mut events = vec![
+        Event::new(1, Source::ProcPoll, Body::map(vma)),
+        Event::new(1, Source::PageScan, Body::PageRuns { start: BASE, end: BASE + SPAN, runs }),
+        Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }),
+    ];
+    for id in 1..=48u32 {
+        let names = vec!["malloc".into(), format!("Site{}::make()", id % 20).into()];
+        events.push(Event::new(1, Source::Agent, Body::StackNames { id, names }));
+    }
+    // Sizes mostly small, some up to 2 KiB and a few up to 8 KiB, with
+    // free chunks between blocks, so that the blocks spread over the span.
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let mut chunk = BASE;
+    for i in 0..BLOCKS {
+        let size = match next(20) {
+            0..=13 => 16 + next(240),
+            14..=18 => 256 + next(1792),
+            _ => 2048 + next(6144),
+        };
+        let (tid, stack) = (100 + next(8) as u32, 1 + next(48) as u32);
+        let e = Event { ts_ns: 2 + i, tid, src: Source::Agent, body: Body::Alloc { addr: chunk + 16, size, stack } };
+        events.push(e);
+        chunk += (size + 8).div_ceil(16) * 16 + 16 * next(26);
+    }
+    assert!(chunk <= BASE + SPAN, "the blocks fit the mapping");
+    let mut app = App::new(TargetSummary::default());
+    app.truecolor = true;
+    app.ingest(Message::Events(events));
+    println!(
+        "a heap of {} blocks over {} MiB, its last block ending {:.1} MiB in",
+        app.view().heap().len(),
+        SPAN >> 20,
+        (chunk - BASE) as f64 / 1048576.0
+    );
+    let mut term = Terminal::new(TestBackend::new(250, 70)).unwrap();
+    let cases = [
+        ("250x70, overview, site mode", None, ColorMode::Site),
+        ("250x70, overview, thread mode", None, ColorMode::Thread),
+        ("250x70, 4 KiB cells, site mode", Some(PAGE_SIZE), ColorMode::Site),
+    ];
+    for (label, bytes, mode) in cases {
+        app.grid.fit = bytes.is_none();
+        app.grid.bytes_per_cell = bytes.unwrap_or(app.grid.bytes_per_cell);
+        app.color_mode = mode;
+        app.grid.top_line = 0;
+        app.grid.cursor = Some(BASE);
+        const FRAMES: u32 = 30;
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let t = Instant::now();
+        for _ in 0..FRAMES {
+            term.draw(|f| ui::draw(f, &mut app)).unwrap();
+        }
+        let per = t.elapsed() / FRAMES;
+        let cell = mlv_core::units::format_size(app.grid.bytes_per_cell);
+        println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), {cell} a cell", 1.0 / per.as_secs_f64());
     }
 }
 
