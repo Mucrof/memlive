@@ -2884,6 +2884,153 @@ fn a_thread_that_cannot_be_stopped_goes_on_after_the_load() {
     assert!(threads_of(pid).iter().all(|&(_, _, tracer)| tracer == 0), "traced: {:?}", threads_of(pid));
 }
 
+/// A malloc of its own, for a program to link to: blocks carved from one
+/// large mapping, each after a header that keeps its size; free does
+/// nothing. One lock guards it. `hold_next(ms)` has the next allocation
+/// hold that lock while it waits in `nanosleep` for `ms` milliseconds,
+/// saying "holding" first: an allocator that waits in a system call with a
+/// lock held, as jemalloc or tcmalloc can, waiting for another of their
+/// locks.
+const HOLD_MALLOC: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static char *arena, *next_free, *end;
+static volatile long hold_ms;
+void hold_next(long ms) { hold_ms = ms; }
+static void *carve(size_t n, size_t align) {
+    if (align < 16) align = 16;
+    pthread_mutex_lock(&lock);
+    if (!arena) {
+        size_t len = (size_t)1 << 30;
+        void *a = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (a == MAP_FAILED) { pthread_mutex_unlock(&lock); return 0; }
+        arena = next_free = a;
+        end = arena + len;
+    }
+    if (hold_ms) {
+        long ms = hold_ms;
+        hold_ms = 0;
+        if (write(1, "holding\n", 8)) {}
+        struct timespec t = {ms / 1000, (ms % 1000) * 1000000};
+        while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+    }
+    uintptr_t p = ((uintptr_t)next_free + 16 + align - 1) & ~(uintptr_t)(align - 1);
+    if (n > (uintptr_t)end - p) { pthread_mutex_unlock(&lock); return 0; }
+    ((size_t *)p)[-1] = n;
+    next_free = (char *)(p + n);
+    pthread_mutex_unlock(&lock);
+    return (void *)p;
+}
+void *malloc(size_t n) { return carve(n, 16); }
+void free(void *p) { (void)p; }
+/* Never reused, the mapping's pages are still zero. */
+void *calloc(size_t k, size_t n) { return n && k > SIZE_MAX / n ? 0 : carve(k * n, 16); }
+void *realloc(void *old, size_t n) {
+    void *p = carve(n, 16);
+    if (p && old) { size_t was = ((size_t *)old)[-1]; memcpy(p, old, was < n ? was : n); }
+    return p;
+}
+void *memalign(size_t a, size_t n) { return carve(n, a); }
+void *aligned_alloc(size_t a, size_t n) { return carve(n, a); }
+int posix_memalign(void **out, size_t a, size_t n) {
+    void *p = carve(n, a);
+    if (!p) return ENOMEM;
+    *out = p;
+    return 0;
+}
+void *valloc(size_t n) { return carve(n, 4096); }
+void *pvalloc(size_t n) { return carve((n + 4095) & ~(size_t)4095, 4096); }
+size_t malloc_usable_size(void *p) { return p ? ((size_t *)p)[-1] : 0; }
+"#;
+
+/// Linked to the malloc of [`HOLD_MALLOC`]: starts a thread that waits in
+/// `nanosleep` in a loop of its own, then has the main thread's next
+/// allocation hold the allocator's lock for as many milliseconds as the
+/// argument says (the library says "holding"); then says "released", and
+/// allocates every millisecond, saying "allocated N" every 100 times.
+const MALLOC_HOLDER: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+void hold_next(long ms);
+static void *napper(void *arg) {
+    (void)arg;
+    struct timespec t = {0, 1000000};
+    for (;;) nanosleep(&t, 0);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    pthread_t t;
+    pthread_create(&t, 0, napper, 0);
+    hold_next(atol(argv[1]));
+    void *volatile p = malloc(64);
+    printf("released\n");
+    fflush(stdout);
+    struct timespec ms = {0, 1000000};
+    for (unsigned long n = 1;; n++) {
+        p = malloc(64);
+        free(p);
+        nanosleep(&ms, 0);
+        if (n % 100 == 0) {
+            printf("allocated %lu\n", n);
+            fflush(stdout);
+        }
+    }
+}
+"#;
+
+/// A thread that waits in a system call inside the library that provides
+/// the program's malloc, when that is not the C library, is not chosen for
+/// the calls. Here the program's malloc is a library of its own, which holds
+/// its lock while it waits in `nanosleep` for three seconds, in the main
+/// thread. Chosen, that thread would make the injected `dlopen`, whose
+/// allocations wait for the lock it holds itself, for ever. Its stack shows
+/// only the library's code below the wait, which no list of the C library's
+/// functions names. The agent is loaded through the other thread once the
+/// lock is let go, and the program allocates through it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[test]
+fn a_thread_inside_a_malloc_library_is_not_chosen_for_the_calls() {
+    if !able() {
+        return;
+    }
+    let Some(lib) = build_library("holdmalloc", HOLD_MALLOC, &["-pthread"]) else {
+        eprintln!("skipped: gcc could not build the library");
+        return;
+    };
+    let dir = lib.parent().expect("the library's directory").display().to_string();
+    let flags = ["-pthread", &format!("-L{dir}"), "-lholdmalloc", &format!("-Wl,-rpath,{dir}")];
+    let Some(exe) = build_with("malloc_holder", MALLOC_HOLDER, &flags) else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.arg("3000");
+    let (child, _stdin, lines) = spawn(cmd);
+    let pid = child.0.id();
+    wait_for(&lines, "holding");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mlv_core::pipeline();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    std::thread::spawn(move || for _ in rx {});
+    wait_for(&lines, "released");
+    wait_for(&lines, "allocated");
+    wait_for(&lines, "allocated");
+    drop(reader);
+    wait_for(&lines, "allocated");
+    assert!(runs(pid), "the program ended");
+}
+
 /// A child of the test: killed and reaped when dropped.
 struct Reaped(libc::pid_t);
 

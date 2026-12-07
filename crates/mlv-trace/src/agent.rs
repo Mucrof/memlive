@@ -351,8 +351,7 @@ impl Agent {
             ),
         };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
-        let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
-        avoid.extend(loader_code(pid));
+        let avoid = avoided_code(pid, &c)?;
         let mut thread = safe_thread(pid, &avoid)?;
         // The chosen thread, stopped, can no longer put itself under a
         // filter, and `safe_thread` passes over one that has; the others may
@@ -641,18 +640,31 @@ fn loads(maps: &[mlv_proc::mapped::Mapping], wanted: impl Fn(&[u8]) -> bool) -> 
 
 /// Of `loads`, the mappings at offset 0 of one library loaded several times
 /// (`dlmopen` loads a library once in each namespace), the one of the
-/// program's own namespace: the dynamic loader lists that namespace's
-/// libraries from `_r_debug.r_map` (glibc's other namespaces are listed
-/// apart, from `_r_debug_extended.r_next`), and each entry names its
-/// library's dynamic section (`l_ld`), which lies in the load's span.
+/// program's own namespace, whose objects the dynamic loader lists (see
+/// [`objects`]).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn base_namespace<'a>(
     pid: u32,
     maps: &'a [mlv_proc::mapped::Mapping],
     loads: &[&'a mlv_proc::mapped::Mapping],
 ) -> Result<&'a mlv_proc::mapped::Mapping> {
+    objects(pid, maps)?
+        .into_iter()
+        .find(|o| loads.iter().any(|l| std::ptr::eq(*l, *o)))
+        .context("the dynamic loader's list names none of them")
+}
+
+/// The objects of the program's own namespace, in the order of the dynamic
+/// loader's list (`_r_debug.r_map`; glibc lists its other namespaces apart,
+/// from `_r_debug_extended.r_next`), each as the mapping at offset 0 that
+/// loads it: the executable first, the libraries of LD_PRELOAD next, then
+/// those needed, each before those it needs. The loader serves every
+/// namespace from one load. Each entry of its list names its object's
+/// dynamic section (`l_ld`), which lies in the object's span; an entry whose
+/// dynamic section is in no file's mapping (the vDSO's) is left out.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn objects(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<&mlv_proc::mapped::Mapping>> {
     use mlv_core::memory::MemoryReader;
-    // The loader serves every namespace from one load.
     let loader = match self::loads(maps, |name| name.starts_with(b"ld-linux")).as_slice() {
         [one] => ProgramLibrary::read(pid, one).context("reading the dynamic loader")?,
         _ => bail!("the dynamic loader is not mapped once"),
@@ -663,23 +675,22 @@ fn base_namespace<'a>(
         let mut b = [0u8; 8];
         (memory.read(at, &mut b) == Ok(8)).then(|| u64::from_ne_bytes(b)).context("reading the loader's list")
     };
+    let mut found = Vec::new();
     // struct r_debug: an int (padded), then the first entry. struct
     // link_map: l_addr, l_name, l_ld, l_next.
     let mut entry = word(r_debug + 8)?;
     for _ in 0..4096 {
         if entry == 0 {
-            break;
+            return Ok(found);
         }
         let dynamic = word(entry + 16)?;
-        if let Some(m) = maps.iter().find(|m| m.contains(dynamic)) {
-            let load = loads.iter().filter(|l| l.same_file(m) && l.start <= dynamic).max_by_key(|l| l.start);
-            if let Some(load) = load {
-                return Ok(load);
-            }
+        if let Some(m) = maps.iter().find(|m| m.contains(dynamic) && m.is_file()) {
+            let load = loads(maps, |_| true).into_iter().filter(|l| l.same_file(m) && l.start <= dynamic);
+            found.extend(load.max_by_key(|l| l.start));
         }
         entry = word(entry + 24)?;
     }
-    bail!("the dynamic loader's list names none of them")
+    bail!("the dynamic loader's list does not end")
 }
 
 /// Why a program whose executable defines malloc (tcmalloc linked in)
@@ -755,6 +766,48 @@ fn agent_mapped_at(pid: u32, addr: u64) -> bool {
         let (Ok(s), Ok(e)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else { return false };
         (s..e).contains(&addr) && l.contains("libmlv_agent")
     })
+}
+
+/// The code a thread chosen for the calls must not be stopped in, nor have
+/// a frame in (see `mlv_proc::inject::Thread::at_safe_point`), in process
+/// `pid` whose C library is `c`: the C library's functions of
+/// [`UNSAFE_FUNCTIONS`], the dynamic loader's code, and the code of the
+/// library that provides the program's malloc when it is not the C library
+/// (see [`malloc_library_code`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn avoided_code(pid: u32, c: &ProgramLibrary) -> Result<Vec<(u64, u64)>> {
+    let maps = mlv_proc::mapped::read(pid).context("reading the program's mappings")?;
+    let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
+    avoid.extend(loader_code(pid));
+    avoid.extend(malloc_library_code(pid, &maps).context("finding the library that provides the program's malloc")?);
+    Ok(avoid)
+}
+
+/// Every executable mapping of the library that `malloc` resolves to in
+/// process `pid`, when it is not the C library (jemalloc, tcmalloc,
+/// mimalloc); none when it is. Such a library's functions take locks of
+/// their own, which the allocations of the injected `dlopen` take too, and
+/// may wait in a system call while they hold one (for another of its locks,
+/// say), as glibc's malloc never does: a thread with a frame anywhere in its
+/// code is passed over, since no list of its functions could name every one
+/// that holds a lock. The dynamic loader resolves a symbol to the first
+/// object of the program's namespace that defines it, in the order of its
+/// list (see [`objects`]). The objects after the C library, which defines
+/// malloc, are not looked at; nor is the executable, refused before this
+/// when it defines malloc (see [`defines_malloc`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<(u64, u64)>> {
+    for load in objects(pid, maps)?.into_iter().skip(1) {
+        if mlv_proc::mapped::is_libc(load.file_name()) {
+            return Ok(Vec::new());
+        }
+        let library = ProgramLibrary::read(pid, load).with_context(|| format!("reading {}", load.name()))?;
+        if library.symbol("malloc").is_some() {
+            let code = maps.iter().filter(|m| m.executable() && m.same_file(load));
+            return Ok(code.map(|m| (m.start, m.end)).collect());
+        }
+    }
+    bail!("the dynamic loader's list has no C library")
 }
 
 /// The dynamic loader's code in process `pid`.
@@ -973,17 +1026,16 @@ impl Drop for AgentReader {
             && process_state(i.pid).is_some_and(|(_, alive)| alive)
             && agent_mapped_at(i.pid, i.detach)
         {
-            let avoid: Vec<(u64, u64)> = ProgramLibrary::find(i.pid, "libc.so")
-                .map(|c| UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect())
-                .unwrap_or_default();
-            let mut avoid = avoid;
-            avoid.extend(loader_code(i.pid));
             // If no thread can make the call (none at a safe point, each
             // one under seccomp, which a thread may have put itself under
-            // since the load, or the program stopped by job control), the
-            // agent sees the stop word at the program's next call into it,
-            // and detaches by itself.
-            let _ = detach(&i, &avoid);
+            // since the load, or the program stopped by job control), or
+            // the code a thread must not be in cannot be told, the agent
+            // sees the stop word at the program's next call into it, and
+            // detaches by itself.
+            let avoid = ProgramLibrary::find(i.pid, "libc.so").and_then(|c| avoided_code(i.pid, &c));
+            if let Ok(avoid) = avoid {
+                let _ = detach(&i, &avoid);
+            }
         }
         release_rings(&self.rings);
     }
