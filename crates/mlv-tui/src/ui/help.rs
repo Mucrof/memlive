@@ -162,7 +162,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
         key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),
         key("", "pointers into it. v or Esc ends it"),
-        key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
+        key("s", "solo: only the blocks of the site holding most of the cursor's cell (coloring by thread, its"),
+        key("", "thread): every cell holding any of them keeps its color, and its bar shows their share (f)"),
         key(
             "W",
             "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept.",

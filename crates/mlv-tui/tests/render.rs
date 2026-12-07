@@ -377,6 +377,39 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
 }
 
+/// A cell is the site's that holds the most bytes in it, not the largest
+/// block's: thirty 64-byte blocks of one site outweigh a 1 KiB block of
+/// another. At 1 MiB a cell the inspector names that site with its share of
+/// the cell's live bytes, and `s` solos it.
+#[test]
+fn a_cell_names_the_site_with_the_most_bytes_and_its_share() {
+    use mlv_tui::heapview::Solo;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let mut events = vec![
+        agent(Body::HeapTraced { from_start: true }),
+        agent(Body::StackNames { id: 1, names: vec!["Small::make()".into()] }),
+        agent(Body::StackNames { id: 2, names: vec!["Big::make()".into()] }),
+    ];
+    // As glibc cuts chunks: a 16-byte header before each block.
+    let mut chunk = arena;
+    for _ in 0..30 {
+        events.push(agent(Body::Alloc { addr: chunk + 16, size: 64, stack: 1 }));
+        chunk += 80;
+    }
+    events.push(agent(Body::Alloc { addr: chunk + 16, size: 1024, stack: 2 }));
+    app.ingest(Message::Events(events));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1 << 20;
+    app.jump_to(arena);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("mostly  Small::make (65%)"), "1920 of 2944 bytes: {screen}");
+    app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+    assert_eq!(app.solo, Some(Solo::Site("Small::make()".into())));
+}
+
 /// At 16 bytes a cell the inspector counts bytes: a cell inside a block
 /// holds that block, though the block starts before it, and a selection of
 /// 64 bytes in a page in RAM holds 64 bytes in RAM, not the page.

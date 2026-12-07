@@ -97,6 +97,15 @@ impl LegendMemory {
     }
 }
 
+/// What solo mode keeps, in words: a site by its short name, or a thread
+/// by its number.
+pub fn solo_name(solo: &Solo) -> String {
+    match solo {
+        Solo::Site(name) => short_name(name).to_string(),
+        Solo::Thread(tid) => format!("thread {tid}"),
+    }
+}
+
 /// The legend's order: the generated colors first, in the order they were
 /// first drawn, then the fixed palettes in their own order.
 fn order(hue: &Hue) -> (bool, u32, &Hue) {
@@ -292,15 +301,14 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         if seen.heap_glyphs {
             footer.push(note("  in heaps: share in live blocks"));
         }
+        if let Some(solo) = app.solo.as_ref().filter(|_| seen.solo_glyphs) {
+            footer.push(note(&format!("  solo: share in blocks of {}", solo_name(solo))));
+        }
     } else {
         footer.push(note("mapped: not shown (f shows it)"));
     }
     if let Some(solo) = &app.solo {
-        let who = match solo {
-            Solo::Site(name) => short_name(name).to_string(),
-            Solo::Thread(tid) => format!("thread {tid}"),
-        };
-        footer.push(note(&format!("solo: {who} (s ends it)")));
+        footer.push(note(&format!("solo: {} (s ends it)", solo_name(solo))));
     }
     if !dense {
         if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {

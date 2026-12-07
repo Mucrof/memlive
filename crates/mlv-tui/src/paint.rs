@@ -12,7 +12,7 @@ use mlv_core::{Model, Vma};
 use ratatui::style::Color;
 
 use crate::app::App;
-use crate::heapview::{Solo, call_site_key, site_name};
+use crate::heapview::{CountBy, Holder, Holders, Solo, call_site_key, untraced};
 use crate::palette::{
     ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, kind_from_key, object_key,
 };
@@ -96,6 +96,8 @@ pub enum FillOf {
     /// In the allocator's memory while allocations are traced: the share of
     /// the cell in live blocks.
     LiveBlocks,
+    /// In solo mode: the share of the cell in the blocks the solo keeps.
+    Solo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +164,9 @@ pub struct Seen {
     pub hatched: bool,
     /// `??`: not scanned yet.
     pub unscanned: bool,
+    /// Bars drawn in solo mode, which show the share of a cell in the
+    /// chosen site's or thread's blocks.
+    pub solo_glyphs: bool,
     /// `▸◂`: a thread's stack pointer.
     pub stack_pointers: bool,
     /// `<>`: the watched cell.
@@ -188,7 +193,9 @@ pub struct Painter<'a> {
     /// Whether each mapping drawn is allocator memory, by its start
     /// ([`Painter::is_allocator`]).
     allocator: RefCell<HashMap<u64, bool>>,
-    sites: HashMap<StackId, Arc<str>>,
+    /// The cells' blocks counted by site or thread, with the names of the
+    /// sites seen so far in the frame.
+    holders: Holders<'a>,
     /// The function of the call site of a stack that changed the address
     /// space, if it has one, computed once per frame.
     call_sites: HashMap<StackId, Option<Arc<str>>>,
@@ -203,6 +210,7 @@ pub struct Painter<'a> {
 impl<'a> Painter<'a> {
     pub fn new(app: &'a App) -> Painter<'a> {
         let view = app.view();
+        let by = if app.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
         Painter {
             app,
             view,
@@ -212,7 +220,7 @@ impl<'a> Painter<'a> {
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
             allocator: RefCell::new(HashMap::new()),
-            sites: HashMap::new(),
+            holders: Holders::new(view.heap(), by, app.solo.as_ref()),
             call_sites: HashMap::new(),
             pool_names: HashMap::new(),
             arenas: HashMap::new(),
@@ -245,6 +253,7 @@ impl<'a> Painter<'a> {
     pub fn look(&mut self, addr: u64, cell: &CellSummary) -> Option<Look> {
         let class = cell.dominant?;
         let mapped_pages = cell.mapped_pages();
+        let mut kept = None;
         let hue = match self.app.color_mode {
             ColorMode::Kind => Hue::Kind(kind_from_key(class)),
             ColorMode::Perms => Hue::Perms(class),
@@ -266,7 +275,11 @@ impl<'a> Painter<'a> {
             | ColorMode::Arena
             | ColorMode::Age
             | ColorMode::Size
-            | ColorMode::Diff => self.heap_hue(addr, cell),
+            | ColorMode::Diff => {
+                let hue;
+                (hue, kept) = self.heap_hue(addr, cell);
+                hue
+            }
         };
         let base = hue.rgb();
         let in_ram = (self.shading && hue.shows_residency()).then(|| InRam::of(&cell.pages, mapped_pages));
@@ -275,7 +288,7 @@ impl<'a> Painter<'a> {
         if let Some(step) = in_ram {
             self.seen.steps.insert(step);
         }
-        let fill = self.bars.then(|| self.fill(cell, &hue));
+        let fill = self.bars.then(|| self.fill(cell, &hue, kept));
         let look =
             Look { base, rgb: shades.rgb(step), color: shades.color(step), in_ram, fill, unknown: cell.unknown, hue };
         *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
@@ -290,85 +303,73 @@ impl<'a> Painter<'a> {
     /// of it is mapped", and its mapped share elsewhere. Bloat has no live
     /// block by definition, and memory that shrank since the baseline often
     /// has none left: their bar shows the mapped share, so that they are
-    /// solid patches of color rather than dots.
-    fn fill(&self, cell: &CellSummary, hue: &Hue) -> Fill {
+    /// solid patches of color rather than dots. In solo mode, a cell kept
+    /// for the chosen blocks shows their share (`kept`, in bytes): a cell
+    /// they barely touch is kept too, with a low bar.
+    fn fill(&self, cell: &CellSummary, hue: &Hue, kept: Option<u64>) -> Fill {
+        if let Some(bytes) = kept {
+            return Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of: FillOf::Solo };
+        }
         let heap = cell.heap_like && !cell.unknown && !matches!(hue, Hue::Bloat | Hue::Shrank);
         let (of, bytes) = if heap { (FillOf::LiveBlocks, cell.heap.allocated) } else { (FillOf::Mapped, cell.mapped) };
         Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of }
     }
 
     /// In the heap modes: what the blocks of the cell are, or why it has
-    /// none to color.
-    fn heap_hue(&mut self, addr: u64, cell: &CellSummary) -> Hue {
+    /// none to color. In solo mode, also the bytes of the chosen blocks in
+    /// the cell, which its bar shows.
+    fn heap_hue(&mut self, addr: u64, cell: &CellSummary) -> (Hue, Option<u64>) {
         let app = self.app;
         let h = &cell.heap;
+        let end = addr.saturating_add(self.bytes_per_cell);
         // A pool the program names (include/memlive.h) is what its blocks
         // are: it wins over the block from malloc or the mapping that
         // holds it, and gets a color of its own.
         if app.color_mode == ColorMode::Site
-            && let Some(name) = self.pool_in(addr)
+            && let Some((name, bytes)) = self.pool_in(addr)
         {
-            if let Some(Solo::Site(solo)) = &app.solo
-                && *name != **solo
-            {
-                return Hue::SoloOther;
-            }
-            return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
+            let kept = match &app.solo {
+                Some(Solo::Site(solo)) if *name != **solo => return (Hue::SoloOther, None),
+                Some(Solo::Site(_)) => Some(bytes),
+                _ => None,
+            };
+            return (Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }, kept);
         }
         if app.color_mode == ColorMode::Diff {
-            let Some(baseline) = app.diff.as_ref() else { return Hue::NoBlock };
-            let then = baseline.heap.summary(addr, addr.saturating_add(app.grid.bytes_per_cell)).allocated;
-            return match h.allocated.cmp(&then) {
+            let Some(baseline) = app.diff.as_ref() else { return (Hue::NoBlock, None) };
+            let then = baseline.heap.summary(addr, end).allocated;
+            let hue = match h.allocated.cmp(&then) {
                 _ if h.allocated == 0 && then == 0 && cell.unknown => Hue::UnknownHeap,
                 _ if h.allocated == 0 && then == 0 => Hue::NoBlock,
                 std::cmp::Ordering::Greater => Hue::Grew,
                 std::cmp::Ordering::Less => Hue::Shrank,
                 std::cmp::Ordering::Equal => Hue::Same,
             };
+            return (hue, None);
         }
         if h.allocated == 0 {
-            if cell.unknown {
-                return Hue::UnknownHeap;
-            }
-            // Free in the allocator, yet in RAM.
-            if cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0 {
-                return Hue::Bloat;
-            }
-            // Outside the allocator, memory a traced call mapped is the
-            // code's that mapped it, as a block is the code's that
-            // allocated it.
-            if app.color_mode == ColorMode::Site
-                && !cell.heap_like
-                && let Some(name) = self.mapped_by(addr)
-            {
-                if let Some(Solo::Site(solo)) = &app.solo
-                    && *name != **solo
-                {
-                    return Hue::SoloOther;
-                }
-                return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
-            }
-            return Hue::NoBlock;
+            return (self.blockless_hue(addr, cell), None);
         }
-        if let Some(solo) = &app.solo {
-            let keep = match solo {
-                Solo::Site(name) => *self.site(h.top_stack) == **name,
-                Solo::Thread(tid) => h.top_tid == *tid,
-            };
-            if !keep {
-                return Hue::SoloOther;
-            }
-        }
-        // Found by a heap walk: no site, no thread and no time of birth to
-        // color by (its size is known).
-        let untraced = matches!(h.top_stack, mlv_core::heap::WALKED | mlv_core::heap::TCACHE_STRUCT);
-        if untraced && matches!(app.color_mode, ColorMode::Site | ColorMode::Thread | ColorMode::Age) {
-            return Hue::Untraced;
-        }
-        match app.color_mode {
+        // The blocks the cell is drawn from: all of them, or in solo mode
+        // the chosen ones. A cell that holds none of those is dimmed, and
+        // one that holds any is kept, whoever holds most of it.
+        let counted = (matches!(app.color_mode, ColorMode::Site | ColorMode::Thread) || app.solo.is_some())
+            .then(|| self.holders.count(addr, end));
+        let kept = match (&app.solo, counted) {
+            (Some(_), Some(held)) if held.bytes == 0 => return (Hue::SoloOther, None),
+            (Some(_), Some(held)) => Some(held.bytes),
+            _ => None,
+        };
+        let hue = match app.color_mode {
             ColorMode::Age | ColorMode::Size => {
-                let end = addr.saturating_add(self.bytes_per_cell);
-                match self.view.heap().largest_block(addr, end) {
+                let largest = match counted {
+                    Some(held) if app.solo.is_some() => held.largest,
+                    _ => self.view.heap().largest_block(addr, end),
+                };
+                match largest {
+                    // Found by a heap walk: no time of birth to color by
+                    // (its size is known).
+                    Some((_, al)) if app.color_mode == ColorMode::Age && untraced(al.stack) => Hue::Untraced,
                     Some((_, al)) if app.color_mode == ColorMode::Age => {
                         Hue::Born(HeatAge::since(al.born_ns, self.now))
                     }
@@ -376,7 +377,6 @@ impl<'a> Painter<'a> {
                     None => Hue::NoBlock,
                 }
             }
-            ColorMode::Thread => Hue::Thread { tid: h.top_tid, slot: self.slot(Family::Thread, h.top_tid as u64) },
             ColorMode::Arena => {
                 // The brk heap has a color of its own and takes no slot.
                 let slot = match self.arena(cell.owner) {
@@ -386,16 +386,50 @@ impl<'a> Painter<'a> {
                 };
                 Hue::Arena { id: self.arena(cell.owner), slot }
             }
-            _ => {
-                let name = self.site(h.top_stack);
-                Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }
-            }
+            _ => match counted.and_then(|held| held.top) {
+                Some((Holder::Thread(tid), _)) => Hue::Thread { tid, slot: self.slot(Family::Thread, tid as u64) },
+                Some((Holder::Site(i), _)) if !self.holders.is_untraced(i) => {
+                    let name = self.holders.name(i).clone();
+                    Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }
+                }
+                // Found by a heap walk: no site, no thread.
+                Some(_) => Hue::Untraced,
+                None => Hue::NoBlock,
+            },
+        };
+        (hue, kept)
+    }
+
+    /// A cell of the heap modes without a live block: what it is instead.
+    fn blockless_hue(&mut self, addr: u64, cell: &CellSummary) -> Hue {
+        let h = &cell.heap;
+        if cell.unknown {
+            return Hue::UnknownHeap;
         }
+        // Free in the allocator, yet in RAM.
+        if cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0 {
+            return Hue::Bloat;
+        }
+        // Outside the allocator, memory a traced call mapped is the code's
+        // that mapped it, as a block is the code's that allocated it.
+        if self.app.color_mode == ColorMode::Site
+            && !cell.heap_like
+            && let Some(name) = self.mapped_by(addr)
+        {
+            if let Some(Solo::Site(solo)) = &self.app.solo
+                && *name != **solo
+            {
+                return Hue::SoloOther;
+            }
+            return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
+        }
+        Hue::NoBlock
     }
 
     /// The pool holding most of the cell at `addr`, by its name as the
-    /// legend shows it ("pool frames"), if the program names pools.
-    fn pool_in(&mut self, addr: u64) -> Option<Arc<str>> {
+    /// legend shows it ("pool frames"), with its bytes in the cell, if the
+    /// program names pools.
+    fn pool_in(&mut self, addr: u64) -> Option<(Arc<str>, u64)> {
         let heap = self.view.heap();
         if heap.pools().is_empty() {
             return None;
@@ -409,19 +443,15 @@ impl<'a> Painter<'a> {
                 None => bytes.push((&b.pool, inside)),
             }
         }
-        let (pool, _) = bytes.into_iter().max_by_key(|(_, n)| *n)?;
-        Some(self.pool_names.entry(pool.clone()).or_insert_with(|| format!("pool {pool}").into()).clone())
+        let (pool, inside) = bytes.into_iter().max_by_key(|(_, n)| *n)?;
+        let name = self.pool_names.entry(pool.clone()).or_insert_with(|| format!("pool {pool}").into()).clone();
+        Some((name, inside))
     }
 
     /// The color slot of a key: the first keys drawn get the colors
     /// farthest apart, and keep them for the session.
     fn slot(&self, family: Family, key: u64) -> u32 {
         self.app.keyed.borrow_mut().slot(family, key)
-    }
-
-    fn site(&mut self, stack: StackId) -> Arc<str> {
-        let heap = self.view.heap();
-        self.sites.entry(stack).or_insert_with(|| site_name(heap, stack).into()).clone()
     }
 
     /// The function that mapped the first memory of the cell at `addr`
@@ -569,6 +599,110 @@ mod tests {
         assert_eq!(p.seen.cursor, None);
         let look = p.look(0x14000, &cell(0)).unwrap();
         assert_eq!(p.seen.cursor, Some(look));
+    }
+
+    const ARENA: u64 = 0x7f00_0000_0000;
+
+    /// An arena whose first page holds thirty 64-byte blocks of one site,
+    /// half of them from each of two call stacks, then one 1 KiB block of
+    /// another site, laid out as glibc cuts chunks (a 16-byte header before
+    /// each block, 80-byte chunks for 64 bytes, 1040 for 1 KiB). The small
+    /// blocks hold more bytes, 1920 against 1024; the other block is the
+    /// largest, and each of the two stacks holds less than it (960 bytes).
+    /// Small blocks by thread 1, the large one by thread 2.
+    fn page_of_two_sites() -> (App, CellSummary) {
+        let mut app = App::new(TargetSummary::default());
+        app.truecolor = true;
+        let perms = Perms::parse("rw-p").unwrap();
+        let vma = Vma {
+            start: ARENA,
+            end: ARENA + 0x21000,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: None,
+            kind: classify(perms, 0, None),
+        };
+        let by = |tid: u32, body: Body| Event { ts_ns: 2, tid, src: Source::Agent, body };
+        let mut events = vec![
+            Event::new(1, Source::ProcPoll, Body::map(vma)),
+            by(1, Body::HeapTraced { from_start: true }),
+            by(1, Body::StackNames { id: 1, names: vec!["malloc".into(), "Small::make()".into()] }),
+            by(1, Body::StackNames { id: 3, names: vec!["Small::make()".into(), "main".into()] }),
+            by(2, Body::StackNames { id: 2, names: vec!["Big::make()".into()] }),
+            by(2, Body::StackNames { id: 4, names: vec!["Other::make()".into()] }),
+        ];
+        let mut chunk = ARENA;
+        for k in 0..30 {
+            events.push(by(1, Body::Alloc { addr: chunk + 16, size: 64, stack: 1 + 2 * (k % 2) }));
+            chunk += 80;
+        }
+        events.push(by(2, Body::Alloc { addr: chunk + 16, size: 1024, stack: 2 }));
+        chunk += 1040;
+        assert!(chunk <= ARENA + 4096, "the chunks fit a page");
+        // A block of the third site elsewhere, for its stack to be known.
+        events.push(by(2, Body::Alloc { addr: ARENA + 0x8010, size: 64, stack: 4 }));
+        for e in events {
+            app.apply_live(e);
+        }
+        app.grid.bytes_per_cell = 4096;
+        let heap = app.view().heap().summary(ARENA, ARENA + 4096);
+        let cell = CellSummary {
+            mapped: 4096,
+            dominant: Some(mlv_core::VmaKind::Anon as u64),
+            mappings: 1,
+            owner: Some(ARENA),
+            heap,
+            heap_like: true,
+            ..Default::default()
+        };
+        (app, cell)
+    }
+
+    fn site_of(hue: &Hue) -> &str {
+        match hue {
+            Hue::Site { name, .. } => name,
+            other => panic!("not a site: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cell_is_drawn_as_the_site_with_the_most_bytes_in_it() {
+        let (mut app, cell) = page_of_two_sites();
+        assert_eq!(cell.heap.allocated, 1920 + 1024);
+        app.color_mode = ColorMode::Site;
+        let look = Painter::new(&app).look(ARENA, &cell).unwrap();
+        assert_eq!(site_of(&look.hue), "Small::make()", "its two stacks count together");
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::LiveBlocks }));
+        app.color_mode = ColorMode::Thread;
+        let look = Painter::new(&app).look(ARENA, &cell).unwrap();
+        assert!(matches!(look.hue, Hue::Thread { tid: 1, .. }), "{:?}", look.hue);
+    }
+
+    #[test]
+    fn solo_keeps_every_cell_holding_the_chosen_blocks_with_a_bar_for_their_share() {
+        let (mut app, cell) = page_of_two_sites();
+        app.color_mode = ColorMode::Site;
+        let solo = |app: &mut App, solo: Solo| {
+            app.solo = Some(solo);
+            Painter::new(app).look(ARENA, &cell).unwrap()
+        };
+        let look = solo(&mut app, Solo::Site("Small::make()".into()));
+        assert_eq!(site_of(&look.hue), "Small::make()");
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1920 of 4096 bytes");
+        let look = solo(&mut app, Solo::Site("Big::make()".into()));
+        assert_eq!(site_of(&look.hue), "Big::make()", "kept, though another site holds more");
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1024 of 4096 bytes");
+        let look = solo(&mut app, Solo::Site("Other::make()".into()));
+        assert_eq!((look.hue, look.fill.map(|f| f.of)), (Hue::SoloOther, Some(FillOf::LiveBlocks)));
+        // By thread: the cell holds a block of thread 2, colored by its
+        // site, which is all the thread holds there.
+        let look = solo(&mut app, Solo::Thread(2));
+        assert_eq!(site_of(&look.hue), "Big::make()");
+        app.color_mode = ColorMode::Size;
+        let look = solo(&mut app, Solo::Site("Small::make()".into()));
+        assert_eq!(look.hue, Hue::Sized(SizeClass::of(64)), "the size of the largest block kept");
     }
 
     #[test]

@@ -8,7 +8,7 @@ use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 
 use crate::app::{App, Query, Search, Tab};
-use crate::heapview::{self, Baseline, Solo};
+use crate::heapview::{self, Baseline, CountBy, Holder, Holders, Solo};
 use crate::palette::ColorMode;
 
 /// Zoom steps multiply or divide the granularity by this factor.
@@ -772,24 +772,27 @@ impl App {
         }
     }
 
-    /// `s` on the map: keep only the site or thread of the block under the
-    /// cursor, or end solo mode.
+    /// `s` on the map: keep only the site or thread holding the most bytes
+    /// under the cursor, as the cell is drawn, or end solo mode.
     pub(super) fn toggle_solo(&mut self) {
         if self.solo.take().is_some() {
             self.set_status("solo off");
             return;
         }
         let Some(cursor) = self.grid.cursor else { return };
-        let heap = self.view().heap();
-        let s = heap.summary(cursor, cursor.saturating_add(self.grid.bytes_per_cell));
-        if s.allocated == 0 {
-            self.set_status("no traced block under the cursor to solo");
-            return;
-        }
-        let solo = if self.color_mode == ColorMode::Thread {
-            Solo::Thread(s.top_tid)
-        } else {
-            Solo::Site(heapview::site_name(heap, s.top_stack))
+        let by = if self.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
+        let mut holders = Holders::new(self.view().heap(), by, None);
+        let solo = match holders.count(cursor, cursor.saturating_add(self.grid.bytes_per_cell)).top {
+            None => {
+                self.set_status("no traced block under the cursor to solo");
+                return;
+            }
+            Some((Holder::Untraced, _)) => {
+                self.set_status("a heap walk found these blocks, which tells no thread: s on a traced block");
+                return;
+            }
+            Some((Holder::Thread(tid), _)) => Solo::Thread(tid),
+            Some((Holder::Site(i), _)) => Solo::Site(holders.name(i).to_string()),
         };
         if !self.color_mode.is_heap() {
             self.color_mode = ColorMode::Site;

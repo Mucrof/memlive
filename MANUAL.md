@@ -228,7 +228,7 @@ key.
 | `i` `I` | next, previous block of the cursor's cell, with its call stack in the inspector |
 | `{` `}` | previous, next traced block |
 | `v` | select a range (an array, a run of blocks): the inspector totals it, `Z` fits it, `B` and `p` work on it; `v` or Esc ends it |
-| `s` | solo: only the site under the cursor (or the thread, when coloring by thread) |
+| `s` | solo: only the blocks of the site holding most of the cursor's cell (or its thread, when coloring by thread); every cell holding any of them keeps its color, its bar showing their share |
 | `/`, `n` `N` | find blocks by size (`1K-4K`, `>1M`, `<64`), thread (`tid N`), or site, pool or mapping name; next, previous |
 | `W` | walk the heap, stopping the program's threads for a second at most |
 | `A` | walk the whole heap, however long the program then stands still |
@@ -294,7 +294,11 @@ into one line (`u` draws gaps at their size). Color says what the memory is:
 code, heap, stack, file, shared or anonymous. Other color modes (`c`) show
 permissions, objects, page states, recent writes, recent accesses,
 copy-on-write sharing, and, for the heap, the allocation site, thread,
-arena, block age or block size.
+arena, block age or block size. A cell holding blocks of several sites
+takes the site with the most bytes there, or by thread the thread: thirty
+64-byte blocks of one site outweigh a 1 KiB block of another. The
+inspector gives that share ("mostly"). By age or size, a cell takes its
+largest block's.
 
 When memlive traces the address space (a program it started, or anything
 as root), each change (mmap, munmap, mprotect, mremap, madvise, brk) comes

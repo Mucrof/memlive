@@ -14,12 +14,12 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::heapview::{
-    BLOCK_LIST_MAX_CELL, CellBlock, call_site_name, cell_blocks, error_summary, settled_errors, short_name, site_name,
-    stack_line,
+    BLOCK_LIST_MAX_CELL, CellBlock, CountBy, Holder, Holders, call_site_name, cell_blocks, error_summary,
+    settled_errors, short_name, site_name, stack_line,
 };
 use crate::legend;
 use crate::paint::{FillOf, Look, Seen};
-use crate::palette::to_color;
+use crate::palette::{ColorMode, to_color};
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_image, minimap_lines};
 use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
@@ -205,9 +205,11 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
         why.push(step.phrase().to_string());
     }
     if let Some(fill) = look.fill.filter(|_| !look.unknown && !look.unscanned()) {
-        let of = match fill.of {
-            FillOf::Mapped => "mapped",
-            FillOf::LiveBlocks => "in live blocks",
+        let of = match (fill.of, &app.solo) {
+            (FillOf::Mapped, _) => "mapped".to_string(),
+            (FillOf::LiveBlocks, _) => "in live blocks".to_string(),
+            (FillOf::Solo, Some(solo)) => format!("in blocks of {}", legend::solo_name(solo)),
+            (FillOf::Solo, None) => "in the chosen blocks".to_string(),
         };
         why.push(format!("{} {of}", fill.level.phrase()));
     }
@@ -247,7 +249,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
     ));
     if end - start > BLOCK_LIST_MAX_CELL {
         if s.allocated > 0 {
-            lines.push(kv("mostly", short_name(&site_name(heap, s.top_stack)).to_string()));
+            lines.push(kv("mostly", clip(&mostly(app, start, end), width.saturating_sub(8))));
         }
         return lines;
     }
@@ -307,6 +309,24 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
         lines.push(Line::styled(format!("… and {} more free chunks", free.len() - 2), dim()));
     }
     lines
+}
+
+/// Who holds the most live bytes of `[start, end)`, as the map colors its
+/// cell (the thread in the thread mode, the site otherwise), with the share
+/// of the live bytes there that it holds.
+fn mostly(app: &App, start: u64, end: u64) -> String {
+    let by = if app.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
+    let mut holders = Holders::new(app.view().heap(), by, None);
+    let held = holders.count(start, end);
+    let Some((holder, bytes)) = held.top else { return String::new() };
+    let who = match holder {
+        Holder::Site(i) => short_name(holders.name(i)).to_string(),
+        Holder::Thread(tid) => format!("thread {}", thread_label(app, tid)),
+        Holder::Untraced => "blocks found by a heap walk".to_string(),
+    };
+    // Rounded down, so that 100% means all of them.
+    let percent = bytes * 100 / held.bytes.max(1);
+    if percent == 0 { format!("{who} (<1%)") } else { format!("{who} ({percent}%)") }
 }
 
 /// Most frames of a call stack the inspector shows.

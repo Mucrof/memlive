@@ -3,10 +3,13 @@
 //! computed from the model on demand.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use mlv_core::Model;
 use mlv_core::arena::ArenaId;
-use mlv_core::heap::{Heap, HeapError, HeapErrorKind, Lifetimes, StackId};
+use mlv_core::heap::{
+    Allocation, FastMap, Heap, HeapError, HeapErrorKind, Lifetimes, StackId, TCACHE_STRUCT, WALKED, part_in,
+};
 
 use crate::history::Trend;
 use mlv_core::pages::PAGE_SIZE;
@@ -28,6 +31,182 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
         Some(st) if st.site().is_some() => st.site().unwrap_or_default().to_string(),
         Some(st) if !st.frames.is_empty() && st.names.is_empty() => format!("(stack #{stack}, naming…)"),
         _ => format!("(stack #{stack})"),
+    }
+}
+
+/// Whether a block of `stack` was found by a heap walk rather than seen
+/// allocated: it has no site, and no thread or time of birth to color by.
+pub fn untraced(stack: StackId) -> bool {
+    matches!(stack, WALKED | TCACHE_STRUCT)
+}
+
+/// Who holds a block, as the map colors cells: its site, by an index into
+/// the names a [`Holders`] keeps, or its thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Site(u32),
+    Thread(u32),
+    /// Counting by thread: blocks a heap walk found, of no known thread.
+    /// glibc's per-thread caches count here too: the walk tells their
+    /// thread, but no allocation of that thread made them.
+    Untraced,
+}
+
+/// What [`Holders`] counts blocks by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountBy {
+    Site,
+    Thread,
+}
+
+/// What [`Holders::count`] found in a range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The holder with the most bytes, and its bytes. Of equals, the one
+    /// whose first block comes first.
+    pub top: Option<(Holder, u64)>,
+    /// Bytes of the blocks counted: all of the range's live blocks, or in
+    /// solo mode the chosen ones.
+    pub bytes: u64,
+    /// The block counted with the most bytes in the range.
+    pub largest: Option<(u64, Allocation)>,
+}
+
+/// A site's name, and whether it stands for blocks a heap walk found.
+struct SiteName {
+    name: Arc<str>,
+    untraced: bool,
+}
+
+/// Counts the live bytes of ranges by who holds them, so that a cell is
+/// drawn as the site or thread with the most bytes in it: thirty 64-byte
+/// blocks of one site outweigh a 1 KiB block of another.
+///
+/// A site is a function that allocates, and its call stacks count together,
+/// since they share its name and its color. A stack's site is looked up
+/// once and kept, so one `Holders` serves all the cells of a frame. In solo
+/// mode only the blocks the solo chooses are counted.
+pub struct Holders<'h> {
+    heap: &'h Heap,
+    by: CountBy,
+    /// The solo's site, by its index, or its thread.
+    solo: Option<Holder>,
+    /// Each stack's site, as an index into `sites`.
+    site_of: FastMap<StackId, u32>,
+    /// The stack looked up last and its site: neighbouring blocks often
+    /// come from one stack.
+    last: Option<(StackId, u32)>,
+    sites: Vec<SiteName>,
+    by_name: HashMap<Arc<str>, u32>,
+    /// The holders of the range counted last, in the order first met.
+    tally: Vec<(Holder, u64)>,
+}
+
+impl<'h> Holders<'h> {
+    pub fn new(heap: &'h Heap, by: CountBy, solo: Option<&Solo>) -> Holders<'h> {
+        let mut h = Holders {
+            heap,
+            by,
+            solo: None,
+            site_of: FastMap::default(),
+            last: None,
+            sites: Vec::new(),
+            by_name: HashMap::new(),
+            tally: Vec::new(),
+        };
+        h.solo = solo.map(|s| match s {
+            Solo::Site(name) => Holder::Site(h.intern(name.as_str().into(), false)),
+            Solo::Thread(tid) => Holder::Thread(*tid),
+        });
+        h
+    }
+
+    fn intern(&mut self, name: Arc<str>, untraced: bool) -> u32 {
+        if let Some(&i) = self.by_name.get(&name) {
+            return i;
+        }
+        let i = self.sites.len() as u32;
+        self.by_name.insert(name.clone(), i);
+        self.sites.push(SiteName { name, untraced });
+        i
+    }
+
+    /// The site of `stack`, as an index into the names.
+    fn site(&mut self, stack: StackId) -> u32 {
+        if let Some((s, i)) = self.last
+            && s == stack
+        {
+            return i;
+        }
+        let i = match self.site_of.get(&stack) {
+            Some(&i) => i,
+            None => {
+                let i = self.intern(site_name(self.heap, stack).into(), untraced(stack));
+                self.site_of.insert(stack, i);
+                i
+            }
+        };
+        self.last = Some((stack, i));
+        i
+    }
+
+    /// Who holds `al`, by what this counts by.
+    fn holder(&mut self, al: &Allocation) -> Holder {
+        match self.by {
+            CountBy::Site => Holder::Site(self.site(al.stack)),
+            CountBy::Thread if untraced(al.stack) => Holder::Untraced,
+            CountBy::Thread => Holder::Thread(al.tid),
+        }
+    }
+
+    /// Whether solo mode keeps `al`: a block of the solo's site, or a
+    /// traced block of its thread.
+    fn keeps(&mut self, al: &Allocation) -> bool {
+        match self.solo {
+            None => true,
+            Some(Holder::Site(i)) => self.site(al.stack) == i,
+            Some(Holder::Thread(tid)) => al.tid == tid && !untraced(al.stack),
+            Some(Holder::Untraced) => untraced(al.stack),
+        }
+    }
+
+    /// Counts the live blocks of `[start, end)`, each by its bytes there.
+    pub fn count(&mut self, start: u64, end: u64) -> Held {
+        self.tally.clear();
+        let mut held = Held::default();
+        let mut largest = 0;
+        let heap = self.heap;
+        for (a, al) in heap.overlapping(start, end) {
+            if !self.keeps(al) {
+                continue;
+            }
+            let bytes = part_in(a, al, start, end);
+            held.bytes += bytes;
+            if bytes > largest {
+                (largest, held.largest) = (bytes, Some((a, *al)));
+            }
+            let holder = self.holder(al);
+            match self.tally.iter_mut().find(|(h, _)| *h == holder) {
+                Some((_, b)) => *b += bytes,
+                None => self.tally.push((holder, bytes)),
+            }
+        }
+        for &(holder, bytes) in &self.tally {
+            if held.top.is_none_or(|(_, most)| bytes > most) {
+                held.top = Some((holder, bytes));
+            }
+        }
+        held
+    }
+
+    /// The name of site `i`.
+    pub fn name(&self, i: u32) -> &Arc<str> {
+        &self.sites[i as usize].name
+    }
+
+    /// Whether site `i` stands for blocks a heap walk found.
+    pub fn is_untraced(&self, i: u32) -> bool {
+        self.sites[i as usize].untraced
     }
 }
 

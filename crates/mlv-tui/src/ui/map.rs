@@ -351,6 +351,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     painter.seen.unscanned = true;
                 } else {
                     painter.seen.heap_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::LiveBlocks);
+                    painter.seen.solo_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::Solo);
                 }
                 let (a, b) = if glyph == "█" && borders {
                     let right = first.get(col + 1).is_some_and(|(_, next)| edge(next) != edge(cell));
