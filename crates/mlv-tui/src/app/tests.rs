@@ -1,0 +1,409 @@
+//! Tests of the interface's state: the map's cursor, zoom, jumps and
+//! search, what it tells the residency scanner, the hex view, pausing,
+//! heap walks, and what is refused once the program has ended.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use mlv_core::focus::Focus;
+use mlv_core::memory::MemoryReader;
+use mlv_core::pages::PageFlags;
+use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::symbols::{MappedFile, SymbolFinder};
+use mlv_core::vma::classify;
+use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
+use mlv_core::{Body, Event, Message, Perms, Source, Vma};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::*;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// Once the program has ended, its pid may name another process: a walk
+/// (`W`, or `A` for the whole heap), a copy of contents, a pointer scan or
+/// a read of its memory is refused with a message, rather than asked of the
+/// collectors that stop and read the program by its pid. They were asked,
+/// and a walk asked for 2 s after the end stopped the threads of the
+/// process given the pid.
+#[test]
+fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Scans(Arc<AtomicUsize>);
+    impl PointerScanner for Scans {
+        fn who_points(&self, _: u64, _: u64, _: usize) -> Result<Vec<PointerHit>, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+        fn reachability(&self, _: &[(u64, u64)]) -> Result<Reachability, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Reachability::default())
+        }
+    }
+    struct Reads(Arc<AtomicUsize>);
+    impl MemoryReader for Reads {
+        fn read(&self, _: u64, buf: &mut [u8]) -> Result<usize, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+    let (scans, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (walk_tx, walks) = std::sync::mpsc::sync_channel(1);
+    let (copy_tx, copies) = std::sync::mpsc::sync_channel(4);
+    let mut app = app_with(&[(0x10000, 0x30000, "")])
+        .with_heap_walker(walk_tx, true)
+        .with_capturer(copy_tx)
+        .with_pointer_scanner(Arc::new(Scans(scans.clone())))
+        .with_memory(Box::new(Reads(reads.clone())));
+    fixed_grid(&mut app);
+    app.apply_live(Event::new(5, Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default())));
+    for k in ['W', 'A', 'X', 'p', 'R', 'x'] {
+        app.status = None;
+        app.handle_key(key(KeyCode::Char(k)));
+        let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.starts_with("the program has ended: "), "{k}: {status}");
+    }
+    assert!(walks.try_recv().is_err(), "a walk was asked for");
+    assert!(copies.try_recv().is_err(), "a copy was asked for");
+    assert!(app.findings.is_none(), "a pointer scan was started");
+    assert!(app.hex.is_none(), "the hex view opened on the program's memory");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(scans.load(Ordering::Relaxed), 0, "the program was scanned for pointers");
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "the program's memory was read");
+}
+
+fn app_with(ranges: &[(u64, u64, &str)]) -> App {
+    let mut app = App::new(TargetSummary::default());
+    for &(start, end, name) in ranges {
+        let perms = Perms::parse("rw-p").unwrap();
+        let name: Option<std::sync::Arc<str>> = (!name.is_empty()).then(|| name.into());
+        let vma = Vma {
+            start,
+            end,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            kind: classify(perms, 0, name.as_deref()),
+            name,
+        };
+        app.apply_live(Event::new(0, Source::ProcPoll, Body::map(vma)));
+    }
+    app
+}
+
+/// 16 cells of 4 KiB per row (64 KiB rows), 10 visible rows.
+fn fixed_grid(app: &mut App) {
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.prepare_grid(16, 10);
+}
+
+#[test]
+fn cursor_starts_on_the_first_mapping_and_wraps_rows() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    fixed_grid(&mut app);
+    assert_eq!(app.grid.cursor, Some(0x10000));
+    app.handle_key(key(KeyCode::Left)); // already at the first cell
+    assert_eq!(app.grid.cursor, Some(0x10000));
+    for _ in 0..16 {
+        app.handle_key(key(KeyCode::Right));
+    }
+    assert_eq!(app.grid.cursor, Some(0x20000), "wrapped to the next row");
+    app.handle_key(key(KeyCode::Up));
+    assert_eq!(app.grid.cursor, Some(0x10000));
+}
+
+#[test]
+fn vertical_moves_jump_over_folded_gaps() {
+    let mut app = app_with(&[(0x10000, 0x20000, ""), (0x7f00_0000_0000, 0x7f00_0001_0000, "")]);
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.grid.cursor, Some(0x7f00_0000_1000), "same column, next row past the gap");
+}
+
+#[test]
+fn zoom_keeps_the_cursor_and_backspace_restores() {
+    let mut app = app_with(&[(0x10000, 0x110000, "")]);
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 64 * 1024;
+    app.prepare_grid(16, 10);
+    app.jump_to(0x50000);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.bytes_per_cell, 16 * 1024);
+    assert_eq!(app.grid.cursor, Some(0x50000));
+    assert!(!app.grid.fit);
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(app.grid.bytes_per_cell, 64 * 1024);
+    // Cannot zoom below the page size.
+    app.grid.bytes_per_cell = 4096;
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.grid.bytes_per_cell, 4096);
+}
+
+#[test]
+fn bracket_keys_visit_mappings_in_order() {
+    let mut app = app_with(&[(0x10000, 0x11000, ""), (0x40000, 0x41000, ""), (0x90000, 0x91000, "")]);
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(app.grid.cursor, Some(0x40000));
+    app.handle_key(key(KeyCode::Char(']')));
+    assert_eq!(app.grid.cursor, Some(0x90000));
+    app.handle_key(key(KeyCode::Char('[')));
+    assert_eq!(app.grid.cursor, Some(0x40000));
+}
+
+#[test]
+fn goto_accepts_addresses_and_names() {
+    let mut app =
+        app_with(&[(0x10000, 0x11000, "/usr/bin/x"), (0x7f00_0000_0000, 0x7f00_0000_1000, "/usr/lib/libc.so.6")]);
+    fixed_grid(&mut app);
+    for c in "g7f0000000000".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.cursor, Some(0x7f00_0000_0000));
+    for c in "gx".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.cursor, Some(0x10000), "name search wraps around");
+}
+
+/// Two functions named `grow`, and one whose name only contains
+/// `mal`, in the program's executable.
+struct FakeSymbols;
+
+impl SymbolFinder for FakeSymbols {
+    fn find(&self, name: &str, files: &[MappedFile]) -> mlv_core::symbols::SymbolSearch {
+        use mlv_core::symbols::{FoundSymbol, SymbolKind, SymbolSearch};
+        assert_eq!(files.len(), 1, "the executable, not the anonymous mapping");
+        let at = |addr, name: &str| FoundSymbol {
+            name: name.into(),
+            addr,
+            size: 16,
+            kind: SymbolKind::Function,
+            path: files[0].path.clone(),
+        };
+        match name {
+            "grow" => SymbolSearch {
+                found: vec![at(0x12000, "Cache::grow()"), at(0x18000, "Pool::grow()")],
+                exact: true,
+                ..SymbolSearch::default()
+            },
+            "mal" => SymbolSearch { found: vec![at(0x14000, "malloc")], ..SymbolSearch::default() },
+            _ => SymbolSearch::default(),
+        }
+    }
+}
+
+#[test]
+fn goto_finds_functions_by_name_and_n_goes_through_them() {
+    let mut app = app_with(&[(0x10000, 0x20000, "/usr/bin/x"), (0x7f00_0000_0000, 0x7f00_0001_0000, "")]);
+    // The executable is a file: an inode of its own.
+    let mut exe = app.view().vma_at(0x10000).unwrap().clone();
+    exe.inode = 42;
+    app.apply_live(Event::new(1, Source::ProcPoll, Body::map(exe)));
+    app = app.with_symbols(Arc::new(FakeSymbols));
+    fixed_grid(&mut app);
+    let type_in = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+    };
+    type_in(&mut app, "ggrow");
+    assert_eq!(app.grid.cursor, Some(0x12000));
+    assert!(app.status().unwrap().contains("function Cache::grow() (x, 16 B)"), "{:?}", app.status());
+    app.handle_key(key(KeyCode::Char('n')));
+    assert_eq!(app.grid.cursor, Some(0x18000), "n goes to the next one");
+    type_in(&mut app, "gmal");
+    assert_eq!(app.grid.cursor, Some(0x14000));
+    assert!(app.status().unwrap().contains("these contain the name"), "{:?}", app.status());
+    type_in(&mut app, "gnothing");
+    assert!(app.status().unwrap().contains("no mapping, function or variable"), "{:?}", app.status());
+}
+
+#[test]
+fn zooming_in_after_goto_closes_in_on_the_address() {
+    let mut app = app_with(&[(0x100000, 0x200000, "")]);
+    fixed_grid(&mut app);
+    app.grid.bytes_per_cell = 256 * 1024;
+    for c in "g1234f0".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.cursor, Some(0x100000), "the cell holding the address");
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.grid.cursor, Some(0x120000), "64 KiB cells: the one holding it, not the first");
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.grid.cursor, Some(0x120000), "16 KiB cells: 0x1234f0 is in the first");
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.grid.cursor, Some(0x123000));
+    // Moved away, the cursor zooms around itself again.
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.grid.cursor, Some(0x124000));
+}
+
+#[test]
+fn z_fits_the_first_mapping_of_a_cell_that_starts_before_it() {
+    let mut app = app_with(&[(0x101000, 0x102000, "/usr/bin/x")]);
+    fixed_grid(&mut app);
+    app.grid.bytes_per_cell = 64 * 1024;
+    app.jump_to(0x101000);
+    assert_eq!(app.grid.cursor, Some(0x100000), "the cell starts before the mapping");
+    app.handle_key(key(KeyCode::Char('Z')));
+    assert_eq!(app.grid.cursor, Some(0x101000), "the mapping fits the screen");
+    assert!(app.grid.bytes_per_cell < 64 * 1024);
+}
+
+#[test]
+fn granularity_prompt_requires_a_power_of_two() {
+    let mut app = app_with(&[(0x10000, 0x110000, "")]);
+    fixed_grid(&mut app);
+    for c in "=16K".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.bytes_per_cell, 16 * 1024);
+    for c in "=12K".chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.grid.bytes_per_cell, 16 * 1024);
+    assert!(app.status().unwrap().contains("power of two"));
+}
+
+#[test]
+fn hilbert_cursor_moves_spatially_and_round_trips() {
+    let mut app = app_with(&[(0x0, 0x100000, "")]);
+    app.grid.hilbert = true;
+    fixed_grid(&mut app);
+    // 16 columns, 8x8 tiles: two tiles per band. The first cell is the
+    // top-left corner; one step down stays in the first column.
+    assert_eq!(app.grid.cursor, Some(0));
+    app.handle_key(key(KeyCode::Down));
+    let geom = app.geometry();
+    assert_eq!(geom.position(app.grid.cursor.unwrap()), (0, 1));
+    // Walk across the band and back.
+    for _ in 0..15 {
+        app.handle_key(key(KeyCode::Right));
+    }
+    assert_eq!(geom.position(app.grid.cursor.unwrap()), (15, 1));
+    for _ in 0..15 {
+        app.handle_key(key(KeyCode::Left));
+    }
+    assert_eq!(geom.position(app.grid.cursor.unwrap()), (0, 1));
+}
+
+#[test]
+fn dense_mode_pairs_rows_but_not_gaps() {
+    let mut app = app_with(&[(0x10000, 0x30000, ""), (0x7f00_0000_0000, 0x7f00_0003_0000, "")]);
+    app.grid.dense = true;
+    let layout = {
+        fixed_grid(&mut app);
+        app.layout()
+    };
+    // Lines: row, row, gap, row, row, row.
+    let rows = screen_rows(&layout, 0, 10, true);
+    assert_eq!(rows[0], ScreenRow { first: 0, second: Some(1) });
+    assert_eq!(rows[1], ScreenRow { first: 2, second: None }, "the gap stands alone");
+    assert_eq!(rows[2], ScreenRow { first: 3, second: Some(4) });
+    assert_eq!(rows[3], ScreenRow { first: 5, second: None });
+}
+
+struct FakeMemory(std::collections::HashMap<u64, u64>);
+
+impl MemoryReader for FakeMemory {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let v = self.0.get(&addr).copied().unwrap_or(0);
+        buf.copy_from_slice(&v.to_le_bytes()[..buf.len()]);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn hex_view_follows_pointers_only_on_resident_pages() {
+    use mlv_core::pages::PageRun;
+    let mut app = app_with(&[(0x10000, 0x12000, ""), (0x50000, 0x51000, "")]);
+    app.memory = Some(Box::new(FakeMemory([(0x10008, 0x50010)].into())));
+    fixed_grid(&mut app);
+    let present = PageFlags(PageFlags::PRESENT);
+    let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: present }];
+    app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
+    app.handle_key(key(KeyCode::Char('x')));
+    assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10000);
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Char('f')));
+    assert_eq!(app.hex.as_ref().unwrap().cursor, 0x50010, "followed the pointer");
+    // The target page was never scanned as resident: it is not read.
+    assert!(app.hex_word().is_err());
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10008);
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.hex.is_none());
+    assert_eq!(app.grid.cursor, Some(0x10000));
+}
+
+#[test]
+fn focus_follows_the_visible_rows() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    let focus = Arc::new(Focus::default());
+    app.focus = Some(focus.clone());
+    fixed_grid(&mut app);
+    assert_eq!(focus.get(), Some((0x10000, 0x30000)));
+}
+
+#[test]
+fn pause_without_a_recording_freezes_the_view() {
+    let mut app = app_with(&[]);
+    app.handle_key(key(KeyCode::Char(' ')));
+    let perms = Perms::parse("rw-p").unwrap();
+    let vma = Vma {
+        start: 0x1000,
+        end: 0x2000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    app.ingest(Message::Events(vec![Event::new(0, Source::ProcPoll, Body::map(vma))]));
+    assert_eq!(app.view().vma_count(), 0, "the frozen view does not change");
+    assert_eq!(app.live().vma_count(), 1, "but the live model does");
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert_eq!(app.view().vma_count(), 1);
+}
+
+/// `A` asks the walker for a walk of the whole heap and `W` for one within
+/// its budget, and a walk that left a part out because it did not fit says
+/// which part and why, and that `A` walks it. Through serve, whose viewers
+/// can ask only for walks within its budget, `A` says so and asks for
+/// nothing.
+#[test]
+fn a_walks_the_whole_heap_and_a_walk_that_did_not_fit_says_so() {
+    use mlv_core::walk::HeapWalk;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut app = app_with(&[(0x10000, 0x30000, "")]).with_heap_walker(tx, true);
+    app.handle_key(key(KeyCode::Char('A')));
+    assert_eq!(rx.try_recv(), Ok(WalkBound::Whole));
+    app.handle_key(key(KeyCode::Char('W')));
+    assert_eq!(rx.try_recv(), Ok(WalkBound::Budget));
+    let part =
+        format!("main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for: the time ran out at 0x10000");
+    let walk = HeapWalk { skipped: vec![part.clone()], stopped_ns: 52_000_000, ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(1, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    let status = &app.status.as_ref().expect("the walk is announced").0;
+    assert!(status.contains("threads stopped 52.0 ms"), "{status}");
+    assert!(status.contains(&part) && status.contains("A walks the whole heap"), "{status}");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut viewer = app_with(&[(0x10000, 0x30000, "")]).with_heap_walker(tx, false);
+    viewer.handle_key(key(KeyCode::Char('A')));
+    assert!(rx.try_recv().is_err(), "a viewer asked serve for a walk of the whole heap");
+    let status = &viewer.status.as_ref().expect("A is answered").0;
+    assert!(status.contains("not possible through serve"), "{status}");
+}

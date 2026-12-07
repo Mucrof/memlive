@@ -1,0 +1,806 @@
+//! The map: where it looks and at what scale (the cursor, zoom and
+//! granularity, the rows on screen), selections, jumps and search, and
+//! what it singles out (the picked block, solo and the diff's baseline).
+
+use mlv_core::Vma;
+use mlv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
+use mlv_core::symbols::MappedFile;
+use mlv_core::units::{format_size, parse_addr, parse_size};
+
+use crate::app::{App, Query, Search, Tab};
+use crate::heapview::{self, Baseline, Solo};
+use crate::palette::ColorMode;
+
+/// Zoom steps multiply or divide the granularity by this factor.
+pub const ZOOM_FACTOR: u64 = 4;
+
+/// Tile side of the Hilbert layout: 8 × 8 cells per tile.
+pub const HILBERT_SIDE: u64 = 8;
+
+/// The file name of a path, for messages.
+fn short_path(path: &str) -> &str {
+    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path)
+}
+
+/// State of the memory grid.
+#[derive(Clone, Debug)]
+pub struct GridState {
+    pub bytes_per_cell: u64,
+    /// When set, the granularity follows the "everything on one screen"
+    /// overview, re-fitted as mappings change or the terminal is resized.
+    /// Any manual zoom turns it off.
+    pub fit: bool,
+    /// Cell-aligned address under the cursor; `None` until data arrives.
+    pub cursor: Option<u64>,
+    /// The exact address the cursor was sent to (`g`, Enter in a list):
+    /// while the cursor is on its cell, zooming in goes towards it rather
+    /// than to the cell's start.
+    pub aim: Option<u64>,
+    /// First layout line shown.
+    pub top_line: u64,
+    /// Granularities to return to with Backspace.
+    pub history: Vec<u64>,
+    /// Cells per screen line, set by the renderer from the space available.
+    pub columns: u64,
+    /// Terminal rows available to the grid, set by the renderer.
+    pub term_rows: u64,
+    /// Layout lines that fit on screen from `top_line` (twice the terminal
+    /// rows in dense mode, minus folded gaps).
+    pub rows_visible: u64,
+    /// Arrange cells along a Hilbert curve instead of left to right.
+    pub hilbert: bool,
+    /// Half-block mode: two cells per character, stacked vertically.
+    pub dense: bool,
+    /// Draw a dark contour where one mapping ends and the next begins.
+    pub borders: bool,
+    /// Shade cells darker the less of them is in RAM (`o`).
+    pub shading: bool,
+    /// Draw each cell as a bar as high as its mapped share, or in the
+    /// allocator's memory its share in live blocks (`f`).
+    pub bars: bool,
+    /// Unmapped stretches drawn at their size instead of folded (`u`).
+    pub true_scale: bool,
+    /// Cells changed in the last second drawn brighter, and the outline of
+    /// freed memory where nothing lives now (`F`). Off by default: a channel of
+    /// its own over the confirmed colors.
+    pub flashes: bool,
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        GridState {
+            bytes_per_cell: 16 * 1024,
+            fit: true,
+            cursor: None,
+            aim: None,
+            top_line: 0,
+            history: Vec::new(),
+            columns: 64,
+            term_rows: 20,
+            rows_visible: 20,
+            hilbert: false,
+            dense: false,
+            borders: true,
+            shading: true,
+            bars: true,
+            true_scale: false,
+            flashes: false,
+        }
+    }
+}
+
+/// One terminal row of the grid: one layout line, or in dense mode up to two
+/// row lines stacked with half blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenRow {
+    pub first: u64,
+    pub second: Option<u64>,
+}
+
+/// Which layout lines go on which terminal row, starting at line `top`.
+/// In dense mode two consecutive row lines share a terminal row; a folded
+/// gap always gets a terminal row of its own, so its label stays readable.
+pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> Vec<ScreenRow> {
+    let mut out = Vec::with_capacity(term_rows as usize);
+    let mut line = top;
+    while (out.len() as u64) < term_rows && line < layout.total_lines() {
+        let is_row = |l: u64| matches!(layout.line(l), Some(Line::Row { .. }));
+        if dense && is_row(line) && is_row(line + 1) {
+            out.push(ScreenRow { first: line, second: Some(line + 1) });
+            line += 2;
+        } else {
+            out.push(ScreenRow { first: line, second: None });
+            line += 1;
+        }
+    }
+    out
+}
+
+/// Where the map drew its cells, for the mouse: the screen position of the
+/// first cell of the first row, the width of a cell, and the layout line each
+/// screen row shows (in dense mode, the upper of its two).
+#[derive(Clone, Debug)]
+pub struct GridHits {
+    pub x: u16,
+    pub y: u16,
+    /// The first column right of the cells.
+    pub right: u16,
+    pub cell_w: u16,
+    pub geom: Geometry,
+    /// Per screen row from `y`: the base address of the row it shows and
+    /// which of the row's lines, or None for a fold.
+    pub rows: Vec<Option<(u64, u64)>>,
+}
+
+/// Number of layout lines visible from `top` (more than fit when the layout
+/// ends early, so that "does everything fit" questions answer yes).
+fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 {
+    if !dense {
+        return term_rows;
+    }
+    let rows = screen_rows(layout, top, term_rows, true);
+    let shown = rows.last().map_or(0, |r| r.second.unwrap_or(r.first) + 1 - top);
+    if top + shown >= layout.total_lines() { shown + 2 * (term_rows - rows.len() as u64) } else { shown }
+}
+
+impl App {
+    /// What the search matches in the model shown, `(address, length,
+    /// what)`, in address order.
+    pub fn matches(&self, query: &Query) -> Vec<(u64, u64, String)> {
+        if let Query::Places(places) = query {
+            return places.clone();
+        }
+        let view = self.view();
+        let heap = view.heap();
+        let mut out: Vec<(u64, u64, String)> = Vec::new();
+        let mut sites: std::collections::HashMap<mlv_core::heap::StackId, String> = Default::default();
+        let mut site = |stack| sites.entry(stack).or_insert_with(|| heapview::site_name(heap, stack)).clone();
+        for (a, al) in heap.allocations() {
+            let hit = match query {
+                Query::Size { lo, hi } => (*lo..=*hi).contains(&al.size),
+                Query::Thread(t) => al.tid == *t,
+                Query::Text(t) => site(al.stack).to_lowercase().contains(t.as_str()),
+                Query::Places(_) => false,
+            };
+            if hit {
+                out.push((a, al.size.max(1), format!("{} {}", format_size(al.size), site(al.stack))));
+            }
+        }
+        for (a, b) in heap.pool_blocks_in(0, u64::MAX) {
+            let hit = match query {
+                Query::Size { lo, hi } => (*lo..=*hi).contains(&b.size),
+                Query::Thread(t) => b.tid == *t,
+                Query::Text(t) => b.pool.to_lowercase().contains(t.as_str()),
+                Query::Places(_) => false,
+            };
+            if hit {
+                out.push((a, b.size.max(1), format!("{} of pool {}", format_size(b.size), b.pool)));
+            }
+        }
+        match query {
+            Query::Text(t) => out.extend(
+                view.vmas()
+                    .filter(|v| v.display_name().to_lowercase().contains(t.as_str()))
+                    .map(|v| (v.start, v.len(), format!("mapping {}", v.display_name()))),
+            ),
+            Query::Thread(t) => {
+                if let Some((s, e)) = view.threads().get(t).and_then(|th| th.stack) {
+                    out.push((s, e - s, format!("stack of thread {t}")));
+                }
+            }
+            Query::Size { .. } | Query::Places(_) => {}
+        }
+        out.sort_by_key(|m| m.0);
+        out.dedup_by_key(|m| m.0);
+        out
+    }
+
+    /// `/`: looks for `input` and goes to the first match at or after the
+    /// cursor.
+    pub(super) fn start_search(&mut self, input: &str) {
+        match Query::parse(input) {
+            Ok(query) => {
+                self.search = Some(Search { query, text: input.trim().to_string() });
+                self.go_to_match(true, true);
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// `n` and `N`: the next or previous match, around the end.
+    pub(super) fn next_match(&mut self, forward: bool) {
+        if self.search.is_none() {
+            self.set_status("no search yet: / looks for a size (size 1K-4K, >1M), a thread (tid N) or a name");
+            return;
+        }
+        self.go_to_match(forward, false);
+    }
+
+    fn go_to_match(&mut self, forward: bool, here_too: bool) {
+        let Some(search) = self.search.clone() else { return };
+        let hits = self.matches(&search.query);
+        if hits.is_empty() {
+            self.set_status(format!("nothing matches {}", search.text));
+            return;
+        }
+        // From the word under the hex cursor, or the cursor's cell.
+        let (from, step) = match (&self.hex, self.grid.cursor) {
+            (Some(h), _) => (h.cursor, 8),
+            (None, Some(c)) => (c, self.grid.bytes_per_cell),
+            (None, None) => (0, 1),
+        };
+        let i = if forward {
+            let first = if here_too { from } else { from.saturating_add(step) };
+            hits.iter().position(|h| h.0 >= first).unwrap_or(0)
+        } else {
+            hits.iter().rposition(|h| h.0 < from).unwrap_or(hits.len() - 1)
+        };
+        let (addr, _, what) = hits[i].clone();
+        if self.hex.is_some() {
+            self.hex_jump(addr, false);
+        } else {
+            self.jump_to(addr);
+        }
+        self.set_status(format!(
+            "match {} of {} for {}: {addr:#x} {what} (n, N: next, previous)",
+            i + 1,
+            hits.len(),
+            search.text
+        ));
+    }
+
+    pub fn geometry(&self) -> Geometry {
+        let g = &self.grid;
+        if g.hilbert && g.columns >= HILBERT_SIDE {
+            Geometry::hilbert(g.bytes_per_cell, g.columns, HILBERT_SIDE)
+        } else {
+            Geometry::new(g.bytes_per_cell, g.columns)
+        }
+    }
+
+    pub fn layout(&self) -> Layout {
+        Layout::build_at_scale(self.view().vmas().map(|v| (v.start, v.end)), self.geometry(), !self.grid.true_scale)
+    }
+
+    /// Whether the whole layout fits on screen.
+    fn fits(&self, layout: &Layout) -> bool {
+        lines_fitting(layout, 0, self.grid.term_rows, self.grid.dense) >= layout.total_lines()
+    }
+
+    /// Finest granularity at which all of `ranges` fits on screen.
+    fn fit_granularity(&self, ranges: &[(u64, u64)]) -> u64 {
+        let template = self.geometry();
+        let mut b = MIN_BYTES_PER_CELL;
+        while b < MAX_BYTES_PER_CELL {
+            let layout =
+                Layout::build_at_scale(ranges.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
+            if self.fits(&layout) {
+                return b;
+            }
+            b *= 2;
+        }
+        MAX_BYTES_PER_CELL
+    }
+
+    /// Called by the renderer with the space it has, before drawing the grid.
+    /// Re-fits the overview if needed, places the cursor once data exists,
+    /// scrolls so that the cursor stays visible and tells the residency
+    /// scanner what is on screen. Returns the layout to draw.
+    pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Layout {
+        self.grid.columns = columns.max(1);
+        self.grid.term_rows = term_rows.max(1);
+        if self.grid.fit {
+            let ranges: Vec<(u64, u64)> = self.view().vmas().map(|v| (v.start, v.end)).collect();
+            self.grid.bytes_per_cell = self.fit_granularity(&ranges);
+        }
+        if self.grid.cursor.is_none() {
+            self.grid.cursor = self.view().first_vma().map(|v| v.start);
+        }
+        if let Some(c) = self.grid.cursor {
+            self.grid.cursor = Some(self.geometry().cell_base(c));
+        }
+        let layout = self.layout();
+        self.scroll_to_cursor(&layout);
+        if self.hex.is_none() {
+            self.publish_focus(&layout);
+        }
+        layout
+    }
+
+    /// Tells the residency scanner which address range is on screen, and
+    /// keeps it for the minimap.
+    fn publish_focus(&self, layout: &Layout) {
+        let rb = layout.geometry().row_bytes();
+        let (mut first, mut last) = (None, None);
+        for line in self.grid.top_line..self.grid.top_line + self.grid.rows_visible {
+            if let Some(Line::Row { base, .. }) = layout.line(line) {
+                first = first.or(Some(base));
+                last = Some(base.saturating_add(rb));
+            }
+        }
+        if let (Some(s), Some(e)) = (first, last) {
+            self.shown.set(Some((s, e)));
+            if let Some(focus) = &self.focus {
+                focus.set(s, e);
+            }
+        }
+    }
+
+    fn cursor_line(&self, layout: &Layout) -> Option<u64> {
+        layout.nearest_row_line(self.grid.cursor?)
+    }
+
+    fn fitting(&self, layout: &Layout, top: u64) -> u64 {
+        lines_fitting(layout, top, self.grid.term_rows, self.grid.dense)
+    }
+
+    fn scroll_to_cursor(&mut self, layout: &Layout) {
+        let capacity = if self.grid.dense { 2 * self.grid.term_rows } else { self.grid.term_rows };
+        let max_top = layout.total_lines().saturating_sub(capacity);
+        let mut top = self.grid.top_line.min(max_top);
+        if let Some(line) = self.cursor_line(layout) {
+            if line < top {
+                top = line;
+            } else if line >= top + self.fitting(layout, top) {
+                top = line.saturating_sub(capacity.saturating_sub(1));
+            }
+            // In dense mode folded gaps take a whole terminal row, so the
+            // exact number of visible lines depends on where we start.
+            while line >= top + self.fitting(layout, top) {
+                top += 1;
+            }
+        }
+        self.grid.top_line = top;
+        self.grid.rows_visible = self.fitting(layout, top).min(layout.total_lines().saturating_sub(top)).max(1);
+    }
+
+    /// Next row line from `line` in direction `dir` (±1), skipping gap lines.
+    fn step_row(layout: &Layout, line: u64, dir: i64) -> Option<u64> {
+        let mut l = line;
+        loop {
+            l = if dir < 0 { l.checked_sub(1)? } else { l + 1 };
+            match layout.line(l)? {
+                Line::Row { .. } => return Some(l),
+                Line::Gap { .. } => continue,
+            }
+        }
+    }
+
+    /// Moves the cursor by `dx` cells and `dy` rows. Horizontal moves wrap to
+    /// the neighbouring row, and both directions jump over folded gaps.
+    pub fn move_cursor(&mut self, dx: i64, dy: i64) {
+        let layout = self.layout();
+        let geom = layout.geometry();
+        let (Some(cursor), Some(mut line)) = (self.grid.cursor, self.cursor_line(&layout)) else { return };
+        let w = geom.columns as i64;
+        let mut col = if layout.line_of_addr(cursor).is_some() { geom.position(cursor).0 as i64 } else { 0 };
+        for _ in 0..dy.unsigned_abs() {
+            match Self::step_row(&layout, line, dy.signum()) {
+                Some(l) => line = l,
+                None => break,
+            }
+        }
+        col += dx;
+        while col >= w {
+            match Self::step_row(&layout, line, 1) {
+                Some(l) => {
+                    line = l;
+                    col -= w;
+                }
+                None => col = w - 1,
+            }
+        }
+        while col < 0 {
+            match Self::step_row(&layout, line, -1) {
+                Some(l) => {
+                    line = l;
+                    col += w;
+                }
+                None => col = 0,
+            }
+        }
+        if let Some(Line::Row { base, sub }) = layout.line(line) {
+            self.grid.cursor = Some(geom.cell_at(base, col as u64, sub));
+        }
+        self.scroll_to_cursor(&layout);
+    }
+
+    pub(super) fn move_to_line(&mut self, target: LineTarget) {
+        let layout = self.layout();
+        let line = match target {
+            LineTarget::First => 0,
+            LineTarget::Last => layout.total_lines().saturating_sub(1),
+        };
+        let line = match layout.line(line) {
+            Some(Line::Row { .. }) => line,
+            _ => return,
+        };
+        if let Some(Line::Row { base, sub }) = layout.line(line) {
+            self.grid.cursor = Some(layout.geometry().cell_at(base, 0, sub));
+        }
+        self.scroll_to_cursor(&layout);
+    }
+
+    /// Changes the granularity, keeping the cursor on the same screen row.
+    fn set_bytes_per_cell(&mut self, bytes: u64, remember: bool) {
+        let bytes = bytes.clamp(MIN_BYTES_PER_CELL, MAX_BYTES_PER_CELL);
+        if bytes == self.grid.bytes_per_cell && !self.grid.fit {
+            return;
+        }
+        let screen_row = self.cursor_line(&self.layout()).map(|l| l.saturating_sub(self.grid.top_line));
+        if remember {
+            self.grid.history.push(self.grid.bytes_per_cell);
+        }
+        let before = self.grid.bytes_per_cell;
+        self.grid.fit = false;
+        self.grid.bytes_per_cell = bytes;
+        if let Some(c) = self.grid.cursor {
+            let at = self.grid.aim.filter(|a| (c..c.saturating_add(before)).contains(a)).unwrap_or(c);
+            self.grid.cursor = Some(self.geometry().cell_base(at));
+        }
+        let layout = self.layout();
+        if let (Some(row), Some(line)) = (screen_row, self.cursor_line(&layout)) {
+            self.grid.top_line = line.saturating_sub(row);
+        }
+        self.scroll_to_cursor(&layout);
+    }
+
+    pub(super) fn zoom_in(&mut self) {
+        let b = self.grid.bytes_per_cell / ZOOM_FACTOR;
+        if self.grid.bytes_per_cell <= MIN_BYTES_PER_CELL {
+            self.set_status(format!("already at the finest granularity ({})", format_size(MIN_BYTES_PER_CELL)));
+            return;
+        }
+        self.set_bytes_per_cell(b, true);
+    }
+
+    pub(super) fn zoom_out(&mut self) {
+        if self.grid.bytes_per_cell >= MAX_BYTES_PER_CELL {
+            self.set_status("already at the coarsest granularity");
+            return;
+        }
+        self.set_bytes_per_cell(self.grid.bytes_per_cell.saturating_mul(ZOOM_FACTOR), true);
+    }
+
+    pub(super) fn zoom_back(&mut self) {
+        match self.grid.history.pop() {
+            Some(b) => self.set_bytes_per_cell(b, false),
+            None => self.set_status("no earlier zoom level"),
+        }
+    }
+
+    pub(super) fn fit_overview(&mut self) {
+        self.grid.fit = true;
+        self.grid.history.clear();
+        self.set_status("fit: the whole address space on one screen");
+    }
+
+    /// Zooms so that the mapping under the cursor fills the grid.
+    /// The selected range, `[start, end)`: from the anchor's cell to the
+    /// cursor's, both included, at the current granularity.
+    pub fn selected_range(&self) -> Option<(u64, u64)> {
+        let (anchor, cursor) = (self.selection?, self.grid.cursor?);
+        let geom = self.geometry();
+        let (a, c) = (geom.cell_base(anchor), geom.cell_base(cursor));
+        Some((a.min(c), a.max(c).saturating_add(geom.bytes_per_cell)))
+    }
+
+    /// `v`: starts a selection at the cursor's cell, or ends it.
+    pub(super) fn toggle_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.set_status("selection ended");
+            return;
+        }
+        let Some(cursor) = self.grid.cursor else { return };
+        self.selection = Some(cursor);
+        self.set_status("selecting: move to the other end; Z fits it, B tells its biography, p who points into it; v or Esc ends it");
+    }
+
+    /// `Z` with a selection: the selection's mapped parts fill the screen.
+    pub(super) fn fit_selection(&mut self) {
+        let Some((start, end)) = self.selected_range() else { return };
+        let mut parts: Vec<(u64, u64)> =
+            self.view().overlapping(start, end).map(|v| (v.start.max(start), v.end.min(end))).collect();
+        if parts.is_empty() {
+            parts.push((start, end));
+        }
+        let b = self.fit_granularity(&parts);
+        self.set_bytes_per_cell(b, true);
+        // The selection keeps its ends: the anchor at its start, the
+        // cursor at its last cell.
+        let geom = self.geometry();
+        self.selection = Some(start);
+        self.grid.cursor = Some(geom.cell_base(end - 1));
+        let layout = self.layout();
+        if let Some(line) = layout.line_of_addr(geom.cell_base(start)) {
+            self.grid.top_line = line;
+        }
+        self.scroll_to_cursor(&layout);
+        self.set_status(format!("selection {start:#x}…{end:#x} ({}) fits the screen", format_size(end - start)));
+    }
+
+    pub(super) fn fit_vma(&mut self) {
+        // The mapping under the cursor, or when its cell starts before one,
+        // the first mapping in the cell: the one the inspector describes.
+        let cell = self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)));
+        let vma = cell.and_then(|(c, end)| self.view().vma_at(c).or_else(|| self.view().overlapping(c, end).next()));
+        let Some(vma) = vma.cloned() else {
+            self.set_status("no mapping under the cursor");
+            return;
+        };
+        let b = self.fit_granularity(&[(vma.start, vma.end)]);
+        self.grid.cursor = Some(vma.start);
+        self.set_bytes_per_cell(b, true);
+        let layout = self.layout();
+        if let Some(line) = self.cursor_line(&layout) {
+            self.grid.top_line = line;
+        }
+        self.scroll_to_cursor(&layout);
+    }
+
+    /// Jumps to the next (or previous) mapping that starts outside the
+    /// cursor's cell, so that the jump is visible even at coarse zoom.
+    pub(super) fn jump_vma(&mut self, forward: bool) {
+        let Some(cursor) = self.grid.cursor else { return };
+        let b = self.grid.bytes_per_cell;
+        let target = if forward {
+            self.view().next_vma(cursor.saturating_add(b - 1)).map(|v| v.start)
+        } else {
+            self.view().prev_vma(cursor).map(|v| v.start)
+        };
+        match target {
+            Some(addr) => self.jump_to(addr),
+            None => self.set_status(if forward { "no further mapping" } else { "no earlier mapping" }),
+        }
+    }
+
+    /// `E`: the latest wrong free on the map, where the inspector tells it with
+    /// the stacks of the frees.
+    pub(super) fn show_latest_error(&mut self) {
+        let latest = heapview::settled_errors(self.view().heap(), self.errors_now()).last().map(|e| e.addr);
+        match latest {
+            Some(addr) => self.jump_to(addr),
+            None if self.view().heap().checks_frees() => self.set_status("no wrong free so far"),
+            None => self.set_status(
+                "frees are checked when the heap is traced from the program's start (launch) and nothing was lost",
+            ),
+        }
+    }
+
+    /// Puts the cursor on `addr` and shows the Map tab.
+    pub fn jump_to(&mut self, addr: u64) {
+        self.tab = Tab::Map;
+        self.grid.cursor = Some(self.geometry().cell_base(addr));
+        self.grid.aim = Some(addr);
+        let layout = self.layout();
+        self.scroll_to_cursor(&layout);
+    }
+
+    /// The `g` prompt: a hex address, or else part of a mapping's name
+    /// (searched forward from the cursor, wrapping around).
+    pub(super) fn goto(&mut self, input: &str) {
+        let input = input.trim();
+        if input.is_empty() {
+            return;
+        }
+        if let Some(addr) = parse_addr(input) {
+            if self.hex.is_some() {
+                self.hex_jump(addr, true);
+                return;
+            }
+            if self.view().vma_at(addr).is_none() {
+                self.set_status(format!("{addr:#x} is not mapped; showing the nearest row"));
+            }
+            self.jump_to(addr);
+            return;
+        }
+        let needle = input.to_lowercase();
+        let after = self.grid.cursor.unwrap_or(0);
+        let matches = |v: &&Vma| v.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle));
+        let hit = self
+            .view()
+            .vmas()
+            .filter(|v| v.start > after)
+            .find(matches)
+            .or_else(|| self.view().vmas().find(matches))
+            .map(|v| (v.start, v.display_name().to_string()));
+        match hit {
+            Some((start, name)) => {
+                self.jump_to(start);
+                self.set_status(format!("{name} at {start:#x}"));
+            }
+            None => self.goto_symbol(input),
+        }
+    }
+
+    /// `g` with a name no mapping has: the functions and variables named
+    /// so in the files the program maps, or failing any, those whose names
+    /// contain it. `n` and `N` then go through them.
+    fn goto_symbol(&mut self, input: &str) {
+        let Some(finder) = self.symbols.clone() else {
+            self.set_status(format!("no mapping matches {input:?}"));
+            return;
+        };
+        let files: Vec<MappedFile> = self
+            .view()
+            .vmas()
+            .filter_map(|v| {
+                // A memory file (the preload agent's library) has no path to
+                // open.
+                let path = v.name.as_deref().filter(|n| n.starts_with('/') && !n.starts_with("/memfd:"))?;
+                if v.inode == 0 {
+                    return None;
+                }
+                let path = path.trim_end_matches(" (deleted)").to_string();
+                Some(MappedFile { path, start: v.start, end: v.end, offset: v.offset, inode: v.inode })
+            })
+            .collect();
+        let found = finder.find(input, &files);
+        let skipped = match found.skipped.as_slice() {
+            [] => String::new(),
+            [(path, why)] => format!("; not searched: {} ({why})", short_path(path)),
+            more => format!("; {} files not searched, such as {} ({})", more.len(), short_path(&more[0].0), more[0].1),
+        };
+        if found.found.is_empty() {
+            self.set_status(format!(
+                "no mapping, function or variable matches {input:?} (a function the compiler inlined everywhere has \
+                 no address of its own){skipped}"
+            ));
+            return;
+        }
+        let places = found
+            .found
+            .iter()
+            .map(|s| {
+                let size = if s.size > 0 { format!(", {}", format_size(s.size)) } else { String::new() };
+                (s.addr, s.size.max(1), format!("{} {} ({}{size})", s.kind.word(), s.name, short_path(&s.path)))
+            })
+            .collect();
+        self.search = Some(Search { query: Query::Places(places), text: input.to_string() });
+        self.go_to_match(true, true);
+        let mut notes = String::new();
+        if !found.exact {
+            notes.push_str("; nothing is named so: these contain the name");
+        }
+        if found.more > 0 {
+            notes.push_str(&format!("; {} more not listed", found.more));
+        }
+        notes.push_str(&skipped);
+        if let Some((text, _)) = self.status.as_mut() {
+            text.push_str(&notes);
+        }
+    }
+
+    pub(super) fn set_granularity(&mut self, input: &str) {
+        match parse_size(input) {
+            Some(b) if b.is_power_of_two() => {
+                if !(MIN_BYTES_PER_CELL..=MAX_BYTES_PER_CELL).contains(&b) {
+                    self.set_status(format!(
+                        "granularity must be between {} and {}",
+                        format_size(MIN_BYTES_PER_CELL),
+                        format_size(MAX_BYTES_PER_CELL)
+                    ));
+                }
+                self.set_bytes_per_cell(b, true);
+            }
+            Some(b) => self.set_status(format!(
+                "{} is not a power of two; try {}",
+                format_size(b),
+                format_size(b.next_power_of_two())
+            )),
+            None => self.set_status(format!("cannot read {input:?} as a size (examples: 4K, 16K, 2M)")),
+        }
+    }
+
+    /// The map's cell at screen position `(x, y)`, as last drawn.
+    pub fn cell_at(&self, x: u16, y: u16) -> Option<u64> {
+        let h = self.grid_hits.as_ref()?;
+        if x < h.x || x >= h.right || y < h.y {
+            return None;
+        }
+        let (base, sub) = (*h.rows.get((y - h.y) as usize)?)?;
+        let col = ((x - h.x) / h.cell_w) as u64;
+        (col < h.geom.columns).then(|| base + h.geom.index_at(col, sub) * h.geom.bytes_per_cell)
+    }
+
+    /// The cursor's cell, `[start, end)`.
+    pub fn cursor_cell(&self) -> Option<(u64, u64)> {
+        self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)))
+    }
+
+    /// `i` and `I` on the map: the next or previous block of the cursor's
+    /// cell, whose call stack the inspector shows.
+    pub(super) fn pick_block(&mut self, step: i64) {
+        let Some(cursor) = self.grid.cursor else { return };
+        let end = cursor.saturating_add(self.grid.bytes_per_cell);
+        if end - cursor > heapview::BLOCK_LIST_MAX_CELL {
+            self.set_status("the inspector lists blocks in cells of 64 KiB or less: zoom in (+) to step through them");
+            return;
+        }
+        let n = heapview::cell_blocks(self.view().heap(), cursor, end).len();
+        if n == 0 {
+            self.set_status("no traced block in this cell");
+            return;
+        }
+        let next = (self.picked_block(cursor) as i64 + step).rem_euclid(n as i64) as usize;
+        self.picked = Some((cursor, next));
+        self.set_status(format!("block {} of {n} in this cell (i next, I previous)", next + 1));
+    }
+
+    /// The index of the block picked in the cell at `cell`: the first one
+    /// until `i` picks another, and again once the cursor moves.
+    pub fn picked_block(&self, cell: u64) -> usize {
+        match self.picked {
+            Some((at, i)) if at == cell => i,
+            _ => 0,
+        }
+    }
+
+    /// `s` on the map: keep only the site or thread of the block under the
+    /// cursor, or end solo mode.
+    pub(super) fn toggle_solo(&mut self) {
+        if self.solo.take().is_some() {
+            self.set_status("solo off");
+            return;
+        }
+        let Some(cursor) = self.grid.cursor else { return };
+        let heap = self.view().heap();
+        let s = heap.summary(cursor, cursor.saturating_add(self.grid.bytes_per_cell));
+        if s.allocated == 0 {
+            self.set_status("no traced block under the cursor to solo");
+            return;
+        }
+        let solo = if self.color_mode == ColorMode::Thread {
+            Solo::Thread(s.top_tid)
+        } else {
+            Solo::Site(heapview::site_name(heap, s.top_stack))
+        };
+        if !self.color_mode.is_heap() {
+            self.color_mode = ColorMode::Site;
+        }
+        let label = match &solo {
+            Solo::Site(n) => format!("site {}", heapview::short_name(n)),
+            Solo::Thread(t) => format!("thread {t}"),
+        };
+        self.solo = Some(solo);
+        self.set_status(format!("solo: {label} (s again ends it)"));
+    }
+
+    /// `d`: take the current heap as the baseline to compare with, or drop it.
+    pub(super) fn toggle_diff(&mut self) {
+        if self.diff.take().is_some() {
+            if self.color_mode == ColorMode::Diff {
+                self.color_mode = ColorMode::Site;
+            }
+            self.set_status("diff off");
+            return;
+        }
+        if self.view().heap().since_ns.is_none() {
+            self.set_status("diff compares heaps: it needs allocation tracing (`memlive run`, or root)");
+            return;
+        }
+        let ts = self.playhead();
+        self.diff = Some(Baseline { heap: self.view().heap().clone(), ts_ns: ts });
+        self.color_mode = ColorMode::Diff;
+        self.set_status(format!(
+            "baseline taken at +{:.1}s: green grew, orange shrank since; Sites shows growth; d ends it",
+            self.timeline.rel(ts)
+        ));
+    }
+
+    pub(super) fn jump_allocation(&mut self, forward: bool) {
+        let Some(cursor) = self.grid.cursor else { return };
+        let heap = self.view().heap();
+        let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
+        let next = if forward { heap.next_after(cell_end.saturating_sub(1)) } else { heap.prev_before(cursor) };
+        match next.map(|(a, _)| a) {
+            Some(a) => self.jump_to(a),
+            None => self.set_status("no more traced blocks in that direction"),
+        }
+    }
+}
+
+pub(super) enum LineTarget {
+    First,
+    Last,
+}

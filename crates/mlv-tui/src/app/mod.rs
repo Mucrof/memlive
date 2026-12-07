@@ -1,0 +1,858 @@
+//! Application state and input handling, independent of drawing.
+//!
+//! [`App`] holds the state of one process's interface. This module builds
+//! it, applies what the collectors send ([`App::ingest`]) and keeps the
+//! status line. The rest of its methods are in modules by subject:
+//!
+//! - `playback`: time, from the present to a moment of the recording.
+//! - `grid`: the map's place and scale, selections, jumps and search.
+//! - `hex`: the hex view.
+//! - `jobs`: work done beside the interface, whose results it polls for.
+//! - `keys`: the keys and the mouse.
+//! - `tabs`: what the tables of the tabs list.
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+use mlv_core::contents::CaptureRequest;
+use mlv_core::focus::Focus;
+use mlv_core::memory::MemoryReader;
+use mlv_core::pointers::PointerScanner;
+use mlv_core::symbols::SymbolFinder;
+use mlv_core::units::parse_size;
+use mlv_core::walk::WalkBound;
+use mlv_core::{Body, Event, Message, Model};
+use mlv_format::Player;
+
+use crate::eventfilter::EventFilter;
+use crate::flashes::Flashes;
+use crate::heapview::{self, Baseline, SiteSort, Solo};
+use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
+use crate::legend::LegendMemory;
+use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
+use crate::timeview::TimeView;
+
+mod grid;
+mod hex;
+mod jobs;
+mod keys;
+mod playback;
+mod tabs;
+#[cfg(test)]
+mod tests;
+
+pub use grid::{GridHits, GridState, HILBERT_SIDE, ScreenRow, ZOOM_FACTOR, screen_rows};
+pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
+pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
+pub use keys::BIG_STEP;
+pub use tabs::SortKey;
+
+const STATUS_TTL: Duration = Duration::from_secs(4);
+
+/// Who we are looking at, for the header.
+#[derive(Clone, Debug, Default)]
+pub struct TargetSummary {
+    pub pid: u32,
+    pub name: String,
+    pub cmdline: String,
+    /// True when memlive started the process (`memlive run`).
+    pub launched: bool,
+    /// How page residency is collected (for example "PAGEMAP_SCAN"), or why
+    /// it is not available.
+    pub residency: String,
+    /// How changes to the address space and threads are followed: eBPF
+    /// tracing, or polling /proc (and why not eBPF).
+    pub events: String,
+    /// For a child process followed with `-f`: the process that started
+    /// it.
+    pub parent: Option<u32>,
+    /// The architecture of the machine the process runs on, as Rust names
+    /// it ("x86_64"), and its page size in bytes: this machine's, or what
+    /// `serve` or the recording says, for the header of recordings.
+    pub arch: String,
+    pub page_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Map,
+    Mappings,
+    Sites,
+    Threads,
+    Events,
+    Stats,
+    /// What glibc's records said at the latest heap walk.
+    Malloc,
+    Help,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 8] =
+        [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Malloc, Tab::Help];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Map => "Map",
+            Tab::Mappings => "Mappings",
+            Tab::Sites => "Sites",
+            Tab::Threads => "Threads",
+            Tab::Events => "Events",
+            Tab::Stats => "Stats",
+            Tab::Malloc => "Malloc",
+            Tab::Help => "Help",
+        }
+    }
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Goto,
+    Granularity,
+    Search,
+    /// The filter of the Events tab (`f` there).
+    EventFilter,
+}
+
+/// What `/` looks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// Blocks (and pool blocks) of `lo..=hi` bytes.
+    Size { lo: u64, hi: u64 },
+    /// Blocks a thread allocated, and its stack.
+    Thread(u32),
+    /// Places found once and for all, `(address, length, what)` in address
+    /// order: the functions and variables `g` found by name.
+    Places(Vec<(u64, u64, String)>),
+    /// Blocks whose site, and pool blocks whose pool, and mappings whose
+    /// name contain this (lowercase).
+    Text(String),
+}
+
+impl Query {
+    /// `size 1K-4K`, `>1M`, `<64`, `tid 1234`, or text.
+    pub fn parse(input: &str) -> Result<Query, String> {
+        let input = input.trim();
+        let size = |s: &str| parse_size(s.trim()).ok_or_else(|| format!("not a size: {s}"));
+        let rest = input.strip_prefix("size").map(str::trim).unwrap_or(input);
+        if let Some(n) = rest.strip_prefix('>') {
+            return Ok(Query::Size { lo: size(n)?.saturating_add(1), hi: u64::MAX });
+        }
+        if let Some(n) = rest.strip_prefix('<') {
+            return Ok(Query::Size { lo: 0, hi: size(n)?.saturating_sub(1) });
+        }
+        if let Some((a, b)) = rest.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (size(a), size(b))
+        {
+            return Ok(Query::Size { lo, hi });
+        }
+        if input.starts_with("size") {
+            return Ok(Query::Size { lo: size(rest)?, hi: size(rest)? });
+        }
+        for p in ["tid ", "thread ", "t "] {
+            if let Some(n) = input.strip_prefix(p) {
+                return n.trim().parse().map(Query::Thread).map_err(|_| format!("not a thread id: {n}"));
+            }
+        }
+        if input.is_empty() {
+            return Err("nothing to look for".into());
+        }
+        Ok(Query::Text(input.to_lowercase()))
+    }
+}
+
+/// The search of `/`, which `n` and `N` move through.
+#[derive(Clone, Debug)]
+pub struct Search {
+    pub query: Query,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub input: String,
+}
+
+pub struct App {
+    /// The present: every incoming event is applied here, in every mode.
+    /// Private, so that drawing code cannot read it by accident: what is
+    /// drawn must always come from `view()`.
+    live: Model,
+    /// Reads the clock events are stamped with, so that the present keeps
+    /// moving while the target is quiet and sends no events. Replays and
+    /// tests have none: their present is the last event.
+    clock: Option<Box<dyn Fn() -> u64>>,
+    pub target: TargetSummary,
+    pub tab: Tab,
+    pub grid: GridState,
+    pub color_mode: ColorMode,
+    /// The colors given so far to files, sites, threads and arenas.
+    pub keyed: std::cell::RefCell<KeyedHues>,
+    /// What the legend listed lately, so that it holds still while the
+    /// view does.
+    pub legend: std::cell::RefCell<LegendMemory>,
+    pub truecolor: bool,
+    /// What is shown: the present, a frozen copy, or a moment of the recording.
+    pub mode: Mode,
+    /// Reads the recording (live rewind, or a replayed file).
+    pub player: Option<Player>,
+    /// The recording being written, if any.
+    pub recording: Option<RecordingInfo>,
+    /// Where marks set by the user go, so that they are recorded too.
+    pub marks_tx: Option<SyncSender<Message>>,
+    /// What the interface itself found (children not followed) and has not
+    /// sent through `marks_tx` yet, which was full: the interface never
+    /// waits for room there (see [`App::report`]).
+    outbox: Vec<Event>,
+    /// Asks the heap walker for a walk, when this session has one.
+    pub walker: Option<SyncSender<WalkBound>>,
+    /// Whether the walker can walk the whole heap however long it takes
+    /// (`A`): not through serve, whose viewers ask for walks within its budget
+    /// only.
+    walk_whole: bool,
+    /// Asks the collectors to keep the contents of a range at a mark
+    /// (`X`), when this session may stop and read the program.
+    pub capturer: Option<SyncSender<CaptureRequest>>,
+    /// The user's marks asked for and not seen back in the stream yet, so
+    /// that marks set in a row get numbers of their own.
+    marks_pending: usize,
+    /// The biography of an address range shown in the Events tab, while one is
+    /// open.
+    pub biography: Option<BiographyView>,
+    /// Scans the live program for pointers, when this session may stop and read
+    /// it.
+    pub pointers: Option<Arc<dyn PointerScanner>>,
+    /// Finds functions and variables by name in the program's files, for
+    /// `g`, when this session can read them.
+    pub symbols: Option<Arc<dyn SymbolFinder>>,
+    /// The result of a pointer scan shown in the Events tab, while one is
+    /// open.
+    pub findings: Option<FindingsView>,
+    /// The blocks the latest leak scan found unreachable, `(address, birth
+    /// time)`, for the Sites tab's leaked column; a block counts as long as
+    /// it lives.
+    pub leaks: Option<(u64, Vec<(u64, u64)>)>,
+    /// The minimap of the whole address space under the inspector, toggled with
+    /// `M`.
+    pub minimap: bool,
+    /// The minimap's image, where the terminal shows images.
+    pub minimap_image: crate::graphics::MinimapImage,
+    /// The latest search (`/`), which `n` and `N` move through.
+    pub search: Option<Search>,
+    /// Where a range selection (`v`) started: it reaches from this cell to
+    /// the cursor's, both included.
+    pub selection: Option<u64>,
+    /// Where the map drew its cells, for the mouse.
+    pub grid_hits: Option<GridHits>,
+    /// The cell a press of the left button went to, while it is held: a
+    /// drag from there selects.
+    drag_from: Option<u64>,
+    /// The address range the map shows, as last drawn.
+    pub shown: std::cell::Cell<Option<(u64, u64)>>,
+    /// Time of the latest heap walk the status line announced.
+    walk_announced: Option<u64>,
+    /// True when replaying a file: there is no present to return to.
+    pub replay: bool,
+    /// Nothing more will arrive: the collectors are gone (`memlive serve`
+    /// went away) while the program may still run. A live view then says
+    /// so instead of LIVE.
+    pub stream_ended: bool,
+    pub timeline: Timeline,
+    /// The full-screen timeline, while it is open (`t`).
+    pub time_view: Option<TimeView>,
+    /// While paused, the timeline holds still too (`T`): it stops growing
+    /// and stops counting the seconds behind live. Off, it grows to the
+    /// present, as by default.
+    pub hold_timeline: bool,
+    /// The kernel keeps soft-dirty bits, which write heat needs (arm64 kernels
+    /// do not); without them `c` skips it.
+    write_heat: bool,
+    /// The present when the view stopped following it, where a held
+    /// timeline ends.
+    held_at: Option<u64>,
+    /// When several processes share one clock: the latest present among them,
+    /// where every one's timeline ends; zero otherwise. A child that exited, or
+    /// whose recording ends earlier, still draws the span of the others.
+    pub shared_end: u64,
+    /// Samples of a replayed recording's model, for its curves, read in a
+    /// thread of their own (see [`crate::history::sample_recording`]).
+    samples: Option<Receiver<Sample>>,
+    pub watch: Option<Watch>,
+    /// What changed lately in the model shown, while `grid.flashes` is on.
+    pub flashes: Flashes,
+    pub prompt: Option<Prompt>,
+    status: Option<(String, Instant)>,
+    /// The time of the latest wrong free said on the status line.
+    error_announced_ns: u64,
+    /// Where keyframes go when the recorder keeps no model, and the model when
+    /// the session ends, for a recording that is kept.
+    keyframes: Option<std::sync::mpsc::Sender<mlv_format::FromViewer>>,
+    /// The messages of the session's ledger read so far: opening Help reads
+    /// them.
+    pub messages_read: u64,
+    /// In a replay, the recording's ledger as of its end.
+    end_ledger: Option<mlv_core::Ledger>,
+    /// The session's ledger when its model was handed over to the
+    /// recording, at the end.
+    exit_ledger: Option<mlv_core::Ledger>,
+    /// Where each message goes as it comes (`--log FILE`).
+    log: Option<crate::messages::MessageLog>,
+    /// The user quit: the collectors are stopping.
+    pub stopping: bool,
+    pub mappings_selected: usize,
+    pub mappings_sort: SortKey,
+    pub threads_selected: usize,
+    /// The Threads tab's arenas per thread, and when they were found: they
+    /// are found again at most twice a second.
+    pub thread_arenas: std::cell::RefCell<Option<(Instant, heapview::ThreadArenas)>>,
+    pub sites_selected: usize,
+    pub sites_sort: SiteSort,
+    /// The arena whose bins the Malloc tab shows.
+    pub malloc_selected: usize,
+    /// The site of the Sites tab opened into its call paths (`l`), by name.
+    pub sites_open: Option<String>,
+    /// The block of the cursor's cell whose call stack the inspector shows
+    /// (`i` steps through them): the cell's address and the block's index
+    /// among [`heapview::cell_blocks`].
+    pub picked: Option<(u64, usize)>,
+    /// Solo mode: only this site's or thread's blocks are colored.
+    pub solo: Option<Solo>,
+    /// The baseline of the diff mode.
+    pub diff: Option<Baseline>,
+    /// Allocation calls per second (allocations plus frees), measured over
+    /// the last second of the present: each costs the target a uprobe.
+    pub heap_rate: f64,
+    rate_sample: Option<(Instant, u64)>,
+    /// Lines scrolled up from the newest event; 0 follows new events.
+    pub events_scroll: usize,
+    /// What the Events tab keeps of its list (`f` there).
+    pub events_filter: EventFilter,
+    /// First line of the help tab shown.
+    pub help_scroll: u16,
+    /// The hex view, when open (it replaces the grid on the Map tab).
+    pub hex: Option<HexState>,
+    /// Access to memory contents, if this session has any.
+    pub memory: Option<Box<dyn MemoryReader>>,
+    /// Where to tell the residency scanner what is on screen.
+    pub focus: Option<Arc<Focus>>,
+    /// Which forked children start as a copy of this process's model: those
+    /// followed from their fork.
+    fork_copies: Option<Box<dyn Fn(u32) -> bool>>,
+    /// Copies of the present taken at those forks, by child, until the
+    /// child's session takes its own.
+    forks: Vec<(u32, Model)>,
+    /// This is a child's session, followed from its fork: it started from
+    /// its parent's model.
+    pub from_fork: bool,
+    pub quit: bool,
+}
+
+impl App {
+    pub fn new(target: TargetSummary) -> App {
+        App {
+            live: Model::default(),
+            clock: None,
+            target,
+            tab: Tab::Map,
+            grid: GridState::default(),
+            color_mode: ColorMode::Kind,
+            keyed: Default::default(),
+            legend: Default::default(),
+            truecolor: detect_truecolor(),
+            mode: Mode::Live,
+            player: None,
+            recording: None,
+            marks_tx: None,
+            outbox: Vec::new(),
+            walker: None,
+            walk_whole: false,
+            capturer: None,
+            marks_pending: 0,
+            biography: None,
+            pointers: None,
+            symbols: None,
+            findings: None,
+            leaks: None,
+            minimap: false,
+            minimap_image: Default::default(),
+            search: None,
+            selection: None,
+            grid_hits: None,
+            drag_from: None,
+            shown: std::cell::Cell::new(None),
+            walk_announced: None,
+            replay: false,
+            stream_ended: false,
+            timeline: Timeline::default(),
+            time_view: None,
+            hold_timeline: false,
+            write_heat: true,
+            held_at: None,
+            shared_end: 0,
+            samples: None,
+            watch: None,
+            flashes: Flashes::default(),
+            prompt: None,
+            status: None,
+            error_announced_ns: 0,
+            keyframes: None,
+            messages_read: 0,
+            end_ledger: None,
+            exit_ledger: None,
+            log: None,
+            stopping: false,
+            mappings_selected: 0,
+            mappings_sort: SortKey::Address,
+            threads_selected: 0,
+            thread_arenas: Default::default(),
+            sites_selected: 0,
+            sites_sort: SiteSort::Live,
+            malloc_selected: 0,
+            sites_open: None,
+            picked: None,
+            events_filter: EventFilter::default(),
+            solo: None,
+            diff: None,
+            heap_rate: 0.0,
+            rate_sample: None,
+            events_scroll: 0,
+            help_scroll: 0,
+            hex: None,
+            memory: None,
+            focus: None,
+            fork_copies: None,
+            forks: Vec::new(),
+            from_fork: false,
+            quit: false,
+        }
+    }
+
+    /// Copies the present at each fork of a child that `copies` says
+    /// starts as a copy of this process, for the child's session to start from
+    /// (see [`App::take_fork`]). The copy is taken right after the fork is
+    /// applied: the model is then exactly what the child inherits.
+    pub fn with_fork_snapshots(mut self, copies: impl Fn(u32) -> bool + 'static) -> App {
+        self.fork_copies = Some(Box::new(copies));
+        self
+    }
+
+    /// The copy of the present taken when `child` was forked, if one was.
+    pub fn take_fork(&mut self, child: u32) -> Option<Model> {
+        let i = self.forks.iter().position(|(c, _)| *c == child)?;
+        Some(self.forks.swap_remove(i).1)
+    }
+
+    /// Starts the present from `model`: a forked child's, which starts with
+    /// its parent's memory (see `Model::inherit`), or the state a process
+    /// was in when a viewer connected to `memlive serve`. The timeline
+    /// starts there, with the memory curves where the model stands.
+    pub fn with_model(mut self, model: Model) -> App {
+        let ts = model.last_ts_ns();
+        self.timeline.start = Some(ts);
+        self.timeline.end = ts;
+        if model.counters().rss > 0 {
+            self.timeline.rss_at(ts, model.counters().rss);
+        }
+        if model.heap().since_ns.is_some() {
+            self.timeline.heap_at(ts, model.heap().total().live_bytes);
+        }
+        self.live = model;
+        self.from_fork = true;
+        self
+    }
+
+    pub fn with_memory(mut self, memory: Box<dyn MemoryReader>) -> App {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_focus(mut self, focus: Arc<Focus>) -> App {
+        self.focus = Some(focus);
+        self
+    }
+
+    /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
+    /// Each message goes to `log` too, as it comes (`--log FILE`).
+    pub fn with_log(mut self, log: crate::messages::MessageLog) -> App {
+        self.log = Some(log);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
+        self.clock = Some(Box::new(clock));
+        self
+    }
+
+    /// The kernel keeps no soft-dirty bits: write heat is not offered.
+    pub fn without_write_heat(mut self) -> App {
+        self.write_heat = false;
+        self
+    }
+
+    /// Live rewind: `player` reads the recording that `recording` describes.
+    pub fn with_recording(mut self, player: Player, recording: RecordingInfo, marks: SyncSender<Message>) -> App {
+        self.player = Some(player);
+        self.recording = Some(recording);
+        self.marks_tx = Some(marks);
+        self
+    }
+
+    /// `p` and `R` scan the live program for pointers through `scanner`.
+    pub fn with_pointer_scanner(mut self, scanner: Arc<dyn PointerScanner>) -> App {
+        self.pointers = Some(scanner);
+        self
+    }
+
+    /// `g` finds functions and variables through `finder`.
+    pub fn with_symbols(mut self, finder: Arc<dyn SymbolFinder>) -> App {
+        self.symbols = Some(finder);
+        self
+    }
+
+    /// `W` asks `walker` for a walk of the heap within 1 s, and, with
+    /// `whole`, `A` for a walk of the whole heap however long it takes.
+    pub fn with_heap_walker(mut self, walker: SyncSender<WalkBound>, whole: bool) -> App {
+        self.walker = Some(walker);
+        self.walk_whole = whole;
+        self
+    }
+
+    /// `X` asks `capturer` to keep the contents of a range at a mark.
+    pub fn with_capturer(mut self, capturer: SyncSender<CaptureRequest>) -> App {
+        self.capturer = Some(capturer);
+        self
+    }
+
+    /// Without a recording, marks still go into the event stream.
+    pub fn with_marks(mut self, marks: SyncSender<Message>) -> App {
+        self.marks_tx = Some(marks);
+        self
+    }
+
+    /// The present, whatever is shown.
+    pub fn live(&self) -> &Model {
+        &self.live
+    }
+
+    /// Applies an event to the present without going through `ingest`
+    /// (benchmarks and tests).
+    pub fn apply_live(&mut self, event: Event) {
+        self.live.apply(event);
+    }
+
+    /// Makes the recording's keyframes from this session's model, for a
+    /// recorder that keeps none.
+    pub fn with_keyframes(mut self, tx: std::sync::mpsc::Sender<mlv_format::FromViewer>) -> App {
+        self.keyframes = Some(tx);
+        self
+    }
+
+    /// The session ends. A recording that is kept and whose keyframes this
+    /// interface makes goes on after it, until the collectors stop: its
+    /// recorder is told, passes nothing more on, and waits for
+    /// [`App::hand_over`]. True if there is one to hand over to.
+    pub fn leave(&mut self) -> bool {
+        let kept = self.recording.as_ref().is_some_and(|r| r.kept);
+        kept && self.keyframes.as_ref().is_some_and(|tx| tx.send(mlv_format::FromViewer::Leaving).is_ok())
+    }
+
+    /// After [`App::leave`]: applies what the recorder passed on, to the end
+    /// of `stream`, answering the keyframe requests in it, then hands the
+    /// model and the timeline over to the recorder, whose writer goes on
+    /// with them. The session shows nothing after.
+    pub fn hand_over(&mut self, stream: &Receiver<Message>) {
+        while let Ok(msg) = stream.recv() {
+            self.ingest(msg);
+        }
+        let Some(tx) = self.keyframes.take() else { return };
+        let mut timeline = std::mem::take(&mut self.timeline);
+        // Not the recording's: marks kept for this session only, which are
+        // no events, and the origin of a clock shared with other processes,
+        // which a replay sets for itself.
+        timeline.marks.retain(|m| !m.session);
+        timeline.origin = None;
+        self.exit_ledger = Some(self.live.ledger().clone());
+        let model = Box::new(std::mem::take(&mut self.live));
+        let _ = tx.send(mlv_format::FromViewer::Model(model, crate::history::summarizer_from(timeline)));
+    }
+
+    pub fn ingest(&mut self, msg: Message) {
+        match msg {
+            Message::KeyframeWanted(_) => {
+                if let Some(tx) = &self.keyframes
+                    && let Ok(raw) = mlv_format::codec::encode_model(&self.live)
+                {
+                    let keyframe = mlv_format::OutsideKeyframe {
+                        raw,
+                        applied: self.live.events_applied(),
+                        ts: self.live.last_ts_ns(),
+                        blocks: self.live.heap().len() as u64,
+                        frames: self.live.heap().stack_frames(),
+                    };
+                    let _ = tx.send(mlv_format::FromViewer::Keyframe(keyframe));
+                }
+            }
+            Message::Events(events) => {
+                for e in events {
+                    self.timeline.observe(&e);
+                    // A fork reported for the first time, of a child that
+                    // starts as a copy of this process.
+                    let fork = match &e.body {
+                        Body::Fork { child, .. }
+                            if self.fork_copies.as_ref().is_some_and(|copies| copies(*child))
+                                && !self.live.children().iter().any(|c| c.pid == *child) =>
+                        {
+                            Some(*child)
+                        }
+                        _ => None,
+                    };
+                    if self.grid.flashes && self.following() {
+                        self.flashes.observe(&self.live, &e);
+                    }
+                    let said = self.message_of(&e);
+                    self.live.apply_ref(&e);
+                    // What the model draws from a heap walk, the parts it
+                    // left out, is said as the warnings that come as
+                    // events are.
+                    let drawn = match &e.body {
+                        Body::HeapWalk(walk) => walk
+                            .left_out()
+                            .map(|t| format!("warning: {}: {t}", mlv_core::Collector::Walker.describe()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for text in said.into_iter().chain(drawn) {
+                        if let Some(log) = &self.log {
+                            log.write(&e, self.target.pid, &self.target.name, &text);
+                        }
+                        self.set_status(text);
+                    }
+                    if let Some(child) = fork {
+                        self.forks.push((child, self.live.inherit(child, e.tid, e.ts_ns)));
+                    }
+                    match &e.body {
+                        Body::Mark { .. } if e.src == mlv_core::Source::Launcher => {
+                            self.marks_pending = self.marks_pending.saturating_sub(1)
+                        }
+                        // A mark serve could not set, or whose contents
+                        // were not kept, kept as a warning.
+                        Body::Warning { text, .. }
+                            if text.starts_with(mlv_core::MARK_NOT_SET)
+                                || text.starts_with(mlv_core::contents::NOT_KEPT) =>
+                        {
+                            self.marks_pending = self.marks_pending.saturating_sub(1)
+                        }
+                        Body::Contents(c) => self.announce_capture(c),
+                        _ => {}
+                    }
+                    let heap = self.live.heap();
+                    if heap.since_ns.is_some() {
+                        self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
+                    }
+                    if e.ts_ns >= self.timeline.next_sample_ns {
+                        self.timeline.add(Sample::of(&self.live, e.ts_ns));
+                    }
+                    // While following the present, a change to the watched
+                    // cell is announced; playback of the past stops on it
+                    // instead (see `tick`).
+                    if self.following()
+                        && let Some(w) = self.watch.as_mut()
+                        && w.check(&self.live, &e)
+                    {
+                        let msg = format!("watched cell changed: {}", describe(&e));
+                        self.set_status(msg);
+                    }
+                }
+                self.announce_errors();
+            }
+            Message::Warning(w) => {
+                // A mark asked for with `X`, or one serve could not take,
+                // that will not come.
+                if w.starts_with(mlv_core::contents::NOT_KEPT) || w.starts_with(mlv_core::MARK_NOT_SET) {
+                    self.marks_pending = self.marks_pending.saturating_sub(1);
+                }
+                self.set_status(format!("warning: {w}"));
+            }
+        }
+        self.announce_walk();
+    }
+
+    /// Puts `body`, something the interface itself found (a child not
+    /// followed), into the session's stream, so that the recording keeps it as
+    /// it keeps marks; without a stream, into the model shown.
+    pub fn report(&mut self, body: Body) {
+        let ev = Event::new(self.live.last_ts_ns(), mlv_core::Source::Launcher, body);
+        if self.marks_tx.is_none() {
+            self.live.apply(ev);
+            return;
+        }
+        self.outbox.push(ev);
+        self.flush_outbox();
+    }
+
+    /// Sends what [`App::report`] keeps, if there is room now.
+    fn flush_outbox(&mut self) {
+        if self.outbox.is_empty() {
+            return;
+        }
+        let Some(tx) = &self.marks_tx else { return };
+        match tx.try_send(Message::Events(std::mem::take(&mut self.outbox))) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(Message::Events(events))) => self.outbox = events,
+            // The collectors are gone: nothing will be recorded any more.
+            Err(_) => {}
+        }
+    }
+
+    /// Advances playback by `elapsed` wall time. Returns true if the view
+    /// changed and needs drawing.
+    pub fn tick(&mut self, elapsed: Duration) -> bool {
+        self.flush_outbox();
+        let read = self.poll_biography() | self.poll_findings() | self.poll_samples();
+        // A wrong free settles with time even when no event follows it, as
+        // when glibc ends the program on a double free.
+        self.announce_errors();
+        self.tick_playback(elapsed) || read
+    }
+
+    /// The moment wrong frees are settled at: the present while the process
+    /// lives, which goes on with the clock when it stops reporting; once it has
+    /// exited, or at the end of a replay, no free can be taken back any more,
+    /// so all are.
+    pub fn errors_now(&self) -> u64 {
+        match &self.mode {
+            Mode::Live if self.live.exited().is_some() => u64::MAX,
+            Mode::Live => self.present(),
+            Mode::History { .. } if self.playhead() >= self.timeline.end => u64::MAX,
+            Mode::History { .. } => self.playhead(),
+            Mode::Frozen(m) => m.last_ts_ns(),
+        }
+    }
+
+    /// Updates [`App::heap_rate`] about once per second.
+    pub fn update_rates(&mut self) {
+        let t = self.live.heap().total();
+        let calls = t.allocs + t.frees + self.live.heap().frees_of_unknown;
+        match self.rate_sample {
+            Some((at, before)) if at.elapsed() >= Duration::from_secs(1) => {
+                self.heap_rate = calls.saturating_sub(before) as f64 / at.elapsed().as_secs_f64();
+                self.rate_sample = Some((Instant::now(), calls));
+            }
+            None => self.rate_sample = Some((Instant::now(), calls)),
+            _ => {}
+        }
+    }
+
+    /// What `e` says as a message of the session, before it is applied: a
+    /// collector's warning or failure, a change of the collection method,
+    /// or the first loss of a kind.
+    fn message_of(&self, e: &Event) -> Option<String> {
+        let ledger = self.live.ledger();
+        match &e.body {
+            Body::Warning { from, text } => Some(format!("warning: {}: {text}", from.describe())),
+            Body::Fault { from, text, .. } => Some(format!("{} failed: {text}", from.describe())),
+            Body::Collection { method } if ledger.method().is_some_and(|(_, m)| m != &**method) => {
+                Some(format!("collection now: {method}"))
+            }
+            Body::Lost { loss, count } if loss.noted() && ledger.count(*loss) == 0 => {
+                Some(format!("lost: {count} {}", loss.describe()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The session's ledger, for Help and the report after exit: the
+    /// present's, or in a replay the recording's as of its end.
+    pub fn session_ledger(&self) -> &mlv_core::Ledger {
+        match &self.end_ledger {
+            Some(l) if self.replay => l,
+            _ => self.exit_ledger.as_ref().unwrap_or_else(|| self.live.ledger()),
+        }
+    }
+
+    /// Messages of the session not read yet (see [`App::messages_read`]).
+    pub fn unread(&self) -> u64 {
+        self.session_ledger().message_count().saturating_sub(self.messages_read)
+    }
+
+    /// What the session's ledger said at the end.
+    pub fn end(&self) -> crate::messages::SessionEnd {
+        crate::messages::SessionEnd {
+            pid: self.target.pid,
+            name: if self.target.cmdline.is_empty() { self.target.name.clone() } else { self.target.cmdline.clone() },
+            ledger: self.session_ledger().clone(),
+            start_ns: self.timeline.start.unwrap_or(0),
+        }
+    }
+
+    pub fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), Instant::now()));
+    }
+
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL).map(|(s, _)| s.as_str())
+    }
+
+    /// Says on the status line the wrong frees that settled since the last
+    /// one said.
+    fn announce_errors(&mut self) {
+        let now = if self.live.exited().is_some() { u64::MAX } else { self.present() };
+        let heap = self.live.heap();
+        let fresh: Vec<&mlv_core::heap::HeapError> =
+            heapview::settled_errors(heap, now).filter(|e| e.ts_ns > self.error_announced_ns).collect();
+        let Some(last) = fresh.last() else { return };
+        let more = if fresh.len() > 1 { format!(" (and {} more)", fresh.len() - 1) } else { String::new() };
+        let text = format!("{}, thread {}{more} · E: show it", heapview::error_summary(last), last.tid);
+        self.error_announced_ns = last.ts_ns;
+        self.set_status(text);
+    }
+
+    /// Tells the collectors what to collect for the color mode, while this
+    /// session is `shown`. Write heat costs the program page faults, access
+    /// heat and the copy-on-write scan cost memlive time in the kernel:
+    /// each is collected only while shown, and not at all for a process
+    /// whose session is not the one shown.
+    pub fn sync_focus(&self, shown: bool) {
+        if let Some(focus) = &self.focus {
+            focus.set_heat(shown && self.color_mode == ColorMode::Writes);
+            focus.set_access_heat(shown && self.color_mode == ColorMode::Accesses);
+            focus.set_sharing(shown && self.color_mode == ColorMode::Sharing);
+        }
+    }
+
+    /// Shows the map the way `other` does: the same tab, color mode and
+    /// display toggles, while where it looks (cursor, granularity) stays
+    /// this session's own. A heap color mode needs allocations traced here
+    /// too, and the diff mode a baseline of its own; otherwise the color
+    /// mode stays as it was.
+    pub fn adopt_look(&mut self, other: &App) {
+        self.tab = other.tab;
+        let mode = other.color_mode;
+        if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {
+            self.color_mode = mode;
+        }
+        let g = &other.grid;
+        (self.grid.hilbert, self.grid.dense, self.grid.borders, self.grid.shading, self.grid.bars) =
+            (g.hilbert, g.dense, g.borders, g.shading, g.bars);
+        self.grid.true_scale = g.true_scale;
+        self.minimap = other.minimap;
+        // The processes share one clock: the full-screen timeline stays open on
+        // the same window of time.
+        self.hold_timeline = other.hold_timeline;
+        self.time_view = other.time_view.clone();
+    }
+
+    /// Starts this session's view as `other`'s: its look, and where it
+    /// looks, cursor and granularity included. A forked child starts with
+    /// its parent's address space, so it opens on the same memory.
+    pub fn adopt_view(&mut self, other: &App) {
+        self.adopt_look(other);
+        self.grid = other.grid.clone();
+        self.keyed = std::cell::RefCell::new(other.keyed.borrow().clone());
+    }
+}
