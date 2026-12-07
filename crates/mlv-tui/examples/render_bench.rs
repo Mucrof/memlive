@@ -12,6 +12,9 @@
 //! chunks: it draws whole frames of 250 × 70 at the overview's granularity,
 //! by site and by thread, and at 4 KiB a cell by site. Each cell is drawn as
 //! the site or thread with the most bytes in it, counted from its blocks.
+//! Then the hex view over those blocks, by site, with memory in which every
+//! word points into the heap: each byte's block and each pointer's target
+//! are colored.
 //!
 //! With a recording, such as a minute of the busy testbed
 //! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
@@ -22,6 +25,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
@@ -30,6 +34,7 @@ use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 const GIB: u64 = 1 << 30;
 const BASE: u64 = 0x7f00_0000_0000;
@@ -181,6 +186,42 @@ fn heap_of_blocks() {
         let per = t.elapsed() / FRAMES;
         let cell = mlv_core::units::format_size(app.grid.bytes_per_cell);
         println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), {cell} a cell", 1.0 / per.as_secs_f64());
+    }
+    app.memory = Some(Box::new(Pointers { base: BASE, span: SPAN }));
+    app.color_mode = ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(BASE + SPAN / 2);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    assert!(app.hex.is_some(), "the hex view is open");
+    const FRAMES: u32 = 30;
+    term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    let t = Instant::now();
+    for _ in 0..FRAMES {
+        term.draw(|f| ui::draw(f, &mut app)).unwrap();
+    }
+    let per = t.elapsed() / FRAMES;
+    let label = "250x70, hex view, site mode";
+    println!(
+        "{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), every word a pointer",
+        1.0 / per.as_secs_f64()
+    );
+}
+
+/// Memory in which every word points somewhere into `[base, base + span)`.
+struct Pointers {
+    base: u64,
+    span: u64,
+}
+
+impl MemoryReader for Pointers {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        for (i, word) in buf.chunks_mut(8).enumerate() {
+            let at = addr + 8 * i as u64;
+            let target = self.base + at.wrapping_mul(0x9e37_79b9_7f4a_7c15) % self.span;
+            word.copy_from_slice(&target.to_le_bytes()[..word.len()]);
+        }
+        Ok(buf.len())
     }
 }
 
