@@ -433,8 +433,12 @@ pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> R
     let mut stacks: Vec<_> = player.model().heap().stacks().iter().map(|(id, st)| (*id, st.clone())).collect();
     stacks.sort_by_key(|(id, _)| *id);
     for (id, st) in stacks {
-        let at =
-            Event { ts_ns: from, tid: 0, src: mlv_core::Source::Launcher, body: Body::Stack { id, frames: st.frames } };
+        let at = Event {
+            ts_ns: from,
+            tid: 0,
+            src: mlv_core::Source::Launcher,
+            body: Body::Stack { id, frames: st.frames, cut: st.cut },
+        };
         lines.write(out, &at, first)?;
         if !st.names.is_empty() {
             let names = Event { body: Body::StackNames { id, names: st.names }, ..at };
@@ -694,7 +698,7 @@ mod tests {
             Body::Exit(mlv_core::ExitInfo::from_wait_status(3 << 8)),
             Body::Mark { label: "a\",\"tid\":5,\"x\":{\"y\":[1,{\"z\":\"\\\"}]}\u{1b}]0;t\u{7}".into() },
             Body::HeapTraced { from_start: true },
-            Body::Stack { id: 3, frames: vec![0x10, 0x20] },
+            Body::Stack { id: 3, frames: vec![0x10, 0x20], cut: false },
             Body::StackNames { id: 3, names: vec!["make_a".into(), "main".into()] },
             Body::Usage(Vec::new()),
             Body::Counters(mlv_core::Counters { rss: 5, ..Default::default() }),
@@ -765,7 +769,7 @@ mod tests {
         };
         m.apply(ev(Body::map(vma)));
         m.apply(ev(Body::HeapTraced { from_start: false }));
-        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000] }));
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000], cut: false }));
         m.apply(ev(Body::StackNames { id: 1, names: vec!["=cmd|'/C calc'!A0".into()] }));
         m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
         let mut out = Vec::new();
@@ -780,7 +784,7 @@ mod tests {
         let mut m = Model::default();
         let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Ebpf, body };
         m.apply(ev(Body::HeapTraced { from_start: false }));
-        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000] }));
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000], cut: false }));
         m.apply(ev(Body::StackNames { id: 1, names: vec!["make_thing".into(), "main".into()] }));
         m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
         m.apply(ev(Body::Alloc { addr: 0x100, size: 50, stack: 1 }));

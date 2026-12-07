@@ -444,7 +444,7 @@ fn with_call_stacks(app: &mut App) {
     let stack = |id: u32, names: &[&str]| {
         let frames = (0..names.len() as u64).map(|i| EXE + 0x2000 + 0x100 * u64::from(id) + 8 * i).collect();
         [
-            by(32 * S, 4242, Body::Stack { id, frames }),
+            by(32 * S, 4242, Body::Stack { id, frames, cut: false }),
             by(32 * S, 4242, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
         ]
     };

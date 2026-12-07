@@ -1171,7 +1171,7 @@ fn not_utf8(via: Via) {
         if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) {
             for e in events {
                 match e.body {
-                    Body::Stack { id, frames: f } => drop(frames.insert(id, f)),
+                    Body::Stack { id, frames: f, .. } => drop(frames.insert(id, f)),
                     Body::StackNames { id, names: n } => drop(names.insert(id, n)),
                     Body::Alloc { size: 12345..=12400, stack, .. } => stacks.push(stack),
                     _ => {}

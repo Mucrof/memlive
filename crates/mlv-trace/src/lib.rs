@@ -2136,7 +2136,7 @@ impl Reader {
             let frames = translate::unsigned(&b.frames[..(b.nframes as usize).min(b.frames.len())]);
             let fixed = translate::with_caller(&frames, b.caller);
             let frames = fixed.as_deref().unwrap_or(&frames);
-            let stack = target.translator.intern(frames, b.ts_ns, batch);
+            let stack = target.translator.intern_capped(frames, mlv_ebpf_common::LIVE_FRAMES, b.ts_ns, batch);
             let mut e = Event::new(b.ts_ns, Source::Ebpf, Body::Alloc { addr, size: b.size, stack });
             e.tid = b.tid;
             batch.push(e);

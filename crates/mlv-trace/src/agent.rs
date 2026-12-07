@@ -55,7 +55,9 @@ pub struct AgentConfig {
     pub ring_bytes: u32,
     /// Bytes of the shared fallback ring (a power of two).
     pub fallback_bytes: u32,
-    /// Frames captured per allocation.
+    /// Frames of each call stack kept, at most one fewer than the agent's
+    /// records hold ([`MAX_FRAMES`]). The agent walks one frame more, so that
+    /// a stack that goes deeper is told apart: it is cut and marked so.
     pub max_frames: u32,
     /// One call in this many has its cost measured.
     pub sample_every: u32,
@@ -96,6 +98,8 @@ struct Shared {
     slots: u32,
     ring_bytes: u32,
     fallback_bytes: u32,
+    /// Frames of each call stack kept (see [`AgentConfig::max_frames`]).
+    cap: u32,
     /// When the memory was made, in clock ticks since boot: a process the
     /// agent reports as forked or started since started after it.
     made: u64,
@@ -279,6 +283,7 @@ impl Agent {
             slots: cfg.slots,
             ring_bytes: cfg.ring_bytes,
             fallback_bytes: cfg.fallback_bytes,
+            cap: cfg.max_frames.min(MAX_FRAMES as u32 - 1),
             made: boot_ticks(),
         };
         // SAFETY: the file is new, zero-filled and at least a header long;
@@ -293,7 +298,8 @@ impl Agent {
             h.flags = if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 }
                 | if cfg.unwind { FLAG_UNWIND } else { 0 }
                 | if cfg.free_stacks { FLAG_FREE_STACKS } else { 0 };
-            h.max_frames = cfg.max_frames.min(MAX_FRAMES as u32);
+            // One frame more than is kept: a stack that has it went deeper.
+            h.max_frames = shared.cap + 1;
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
@@ -458,8 +464,10 @@ impl Agent {
         streams: Option<Arc<dyn crate::Streams>>,
     ) -> Result<AgentReader> {
         let symbols = Symbols::spawn(pid, self.pin.clone(), tx.clone(), clock, Source::Agent);
-        let translator =
-            Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
+        let translator = Translator::new(None, crate::resolve_fd)
+            .with_source(Source::Agent)
+            .with_cap(self.shared.cap as usize)
+            .with_symbolizer(symbols.sender());
         // From here on every allocation is seen: from the start when the
         // program has not run yet; loaded into it, from now on.
         let from_start = self.injected.is_none();
@@ -1835,8 +1843,10 @@ impl Reader {
             return;
         };
         let symbols = Symbols::spawn(pid, None, tx.clone(), self.clock, Source::Agent);
-        let translator =
-            Translator::new(None, crate::resolve_fd).with_source(Source::Agent).with_symbolizer(symbols.sender());
+        let translator = Translator::new(None, crate::resolve_fd)
+            .with_source(Source::Agent)
+            .with_cap(self.shared.cap as usize)
+            .with_symbolizer(symbols.sender());
         let started = process_state(pid).map(|(t, _)| t);
         let mut p = Proc::new(tx, translator, Some(symbols), started);
         p.images = 1;

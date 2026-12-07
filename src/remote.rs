@@ -3301,13 +3301,13 @@ mod tests {
         let names = |id, name: &str| Body::StackNames { id, names: vec![name.into()] };
         // A stack an earlier batch brought.
         let mut model = Model::default();
-        model.apply_ref(&at(1, ebpf, Body::Stack { id: 3, frames: vec![0x40_1000] }));
+        model.apply_ref(&at(1, ebpf, Body::Stack { id: 3, frames: vec![0x40_1000], cut: false }));
         let mut events = vec![
-            at(4, ebpf, Body::Stack { id: 1, frames: vec![0x40_1010] }),
+            at(4, ebpf, Body::Stack { id: 1, frames: vec![0x40_1010], cut: false }),
             at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 1 }),
             at(6, mlv_core::Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default())),
             // Of the process that got the pid next.
-            at(7, ebpf, Body::Stack { id: 2, frames: vec![0x50_1000] }),
+            at(7, ebpf, Body::Stack { id: 2, frames: vec![0x50_1000], cut: false }),
             at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 2 }),
             // Names of the stacks seen before the end, and of one after.
             at(8, ebpf, names(1, "main")),

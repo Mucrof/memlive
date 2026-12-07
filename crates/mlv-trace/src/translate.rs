@@ -84,6 +84,13 @@ pub struct Translator {
     /// agent the allocations), their stacks go to one model and must not
     /// share an id. The step of two costs a bit per id in a recording.
     stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>,
+    /// Stacks cut at the frames kept, interned apart: a stack that ended
+    /// after those same frames is another stack.
+    cut_stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>,
+    /// The most frames of a stack kept. Whoever walks a stack walks one
+    /// frame more than this (the kernel side, the preload agent), so that a
+    /// stack that goes deeper comes longer, and is cut here and marked so.
+    cap: usize,
     next_stack: StackId,
     /// Where new stacks go to be named.
     symbolize: Option<Sender<(StackId, Vec<u64>)>>,
@@ -173,6 +180,8 @@ impl Translator {
             brk,
             resolve_fd,
             stacks: HashMap::default(),
+            cut_stacks: HashMap::default(),
+            cap: mlv_ebpf_common::ALLOC_FRAMES,
             next_stack: 1,
             symbolize: None,
             source: Source::Ebpf,
@@ -192,11 +201,19 @@ impl Translator {
         self
     }
 
+    /// Keeps at most `cap` frames of each stack (the kernel side's
+    /// [`mlv_ebpf_common::ALLOC_FRAMES`] otherwise).
+    pub fn with_cap(mut self, cap: usize) -> Translator {
+        self.cap = cap;
+        self
+    }
+
     /// The process executed a new program: the same addresses now hold
     /// other code, so stacks seen so far must not be reused. Their ids are
     /// not reused either, since the model still knows them.
     pub fn forget_stacks(&mut self) {
         self.stacks.clear();
+        self.cut_stacks.clear();
     }
 
     /// The process has ended, and its pid may name another process by now: no
@@ -222,10 +239,13 @@ impl Translator {
     /// after the fork, so the child's symbolizer is asked for them again. New
     /// stacks take new ids in each process, which never meet in one model.
     pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<(StackId, Vec<u64>)>>) -> Translator {
-        let stacks: HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>> =
-            self.stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect();
+        type Stacks = HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>;
+        let before = |stacks: &Stacks| -> Stacks {
+            stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect()
+        };
+        let (stacks, cut_stacks) = (before(&self.stacks), before(&self.cut_stacks));
         if let Some(tx) = &symbolize {
-            for (frames, (id, ts)) in &stacks {
+            for (frames, (id, ts)) in stacks.iter().chain(&cut_stacks) {
                 if fork_ns - ts < NAMES_LATE_NS {
                     let _ = tx.send((*id, frames.clone()));
                 }
@@ -235,6 +255,8 @@ impl Translator {
             brk: self.brk,
             resolve_fd: self.resolve_fd,
             stacks,
+            cut_stacks,
+            cap: self.cap,
             next_stack: self.next_stack,
             symbolize,
             source: self.source,
@@ -246,18 +268,29 @@ impl Translator {
         }
     }
 
-    /// The id of `frames`, announcing a new stack with a `Stack` event.
+    /// The id of `frames`, announcing a new stack with a `Stack` event. A
+    /// stack longer than the frames kept (see [`Translator::with_cap`]) is
+    /// cut there and marked so.
     pub fn intern(&mut self, frames: &[u64], ts: u64, out: &mut Vec<Event>) -> StackId {
-        if frames.is_empty() {
+        self.intern_capped(frames, self.cap, ts, out)
+    }
+
+    /// As [`Translator::intern`], keeping at most `cap` frames: for the
+    /// kernel side's live blocks, which keep fewer.
+    pub fn intern_capped(&mut self, frames: &[u64], cap: usize, ts: u64, out: &mut Vec<Event>) -> StackId {
+        if frames.is_empty() || cap == 0 {
             return mlv_core::heap::NO_STACK;
         }
-        if let Some(&(id, _)) = self.stacks.get(frames) {
+        let cut = frames.len() > cap;
+        let frames = &frames[..frames.len().min(cap)];
+        let stacks = if cut { &mut self.cut_stacks } else { &mut self.stacks };
+        if let Some(&(id, _)) = stacks.get(frames) {
             return id;
         }
         let id = self.next_stack;
         self.next_stack += 2;
-        self.stacks.insert(frames.to_vec(), (id, ts));
-        out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec() }));
+        stacks.insert(frames.to_vec(), (id, ts));
+        out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec(), cut }));
         if let Some(tx) = &self.symbolize {
             let _ = tx.send((id, frames.to_vec()));
         }
@@ -649,7 +682,7 @@ mod tests {
     #[test]
     fn allocations_reallocs_and_frees() {
         let mut t = Translator::new(None, |_, _| None);
-        let mut frames = [0u64; mlv_ebpf_common::ALLOC_FRAMES];
+        let mut frames = [0u64; mlv_ebpf_common::ALLOC_WALK];
         frames[..3].copy_from_slice(&[0x401000, 0x402000, 0x403000]);
         let rec = |f, args, ret| AllocRecord {
             kind: kind::ALLOC,
@@ -683,6 +716,50 @@ mod tests {
         // A free of a block from before tracing: glibc's header gives 0x40 - 8.
         let f = run(&mut t, rec_free(0x7000, 0x41));
         assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38), stack: mlv_core::heap::NO_STACK });
+    }
+
+    /// The kernel side walks one frame more than it keeps: a stack that
+    /// fills the walk went deeper, and is cut and marked so; one that ends
+    /// at the frames kept is whole, and another stack.
+    #[test]
+    fn a_stack_deeper_than_the_frames_kept_is_cut_and_marked() {
+        let keep = mlv_ebpf_common::ALLOC_FRAMES;
+        let mut t = Translator::new(None, |_, _| None);
+        let mut out = Vec::new();
+        let deep: Vec<u64> = (0..mlv_ebpf_common::ALLOC_WALK as u64).map(|i| 0x40_1000 + i).collect();
+        let cut = t.intern(&deep, 1, &mut out);
+        let whole = t.intern(&deep[..keep], 2, &mut out);
+        assert_ne!(cut, whole, "two stacks");
+        let stacks: Vec<_> = out.iter().map(|e| e.body.clone()).collect();
+        assert_eq!(
+            stacks,
+            vec![
+                Body::Stack { id: cut, frames: deep[..keep].to_vec(), cut: true },
+                Body::Stack { id: whole, frames: deep[..keep].to_vec(), cut: false },
+            ]
+        );
+        // Each is found again, deeper stacks cut the same way included.
+        out.clear();
+        let deeper: Vec<u64> = deep.iter().copied().chain([0x50_0000, 0x50_0001]).collect();
+        assert_eq!(t.intern(&deeper, 3, &mut out), cut);
+        assert_eq!(t.intern(&deep[..keep], 3, &mut out), whole);
+        assert!(out.is_empty());
+        // A caller put back after the first frame makes the stack one frame
+        // longer than the walk, which can take it past what is kept.
+        let fixed = with_caller(&deep[..keep], 0x60_0000).unwrap();
+        t.intern(&fixed, 4, &mut out);
+        let Body::Stack { frames, cut, .. } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!((frames.len(), *cut, frames[1]), (keep, true, 0x60_0000));
+        // Live blocks keep fewer frames, and their walk one more.
+        out.clear();
+        let live = t.intern_capped(&deep[..mlv_ebpf_common::LIVE_WALK], mlv_ebpf_common::LIVE_FRAMES, 5, &mut out);
+        let Body::Stack { id, frames, cut } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!((*id, frames.len(), *cut), (live, mlv_ebpf_common::LIVE_FRAMES, true));
+        // An agent keeping more frames cuts later.
+        let mut a = Translator::new(None, |_, _| None).with_source(Source::Agent).with_cap(32);
+        out.clear();
+        a.intern(&deep, 6, &mut out);
+        assert!(matches!(&out[0].body, Body::Stack { frames, cut: false, .. } if frames.len() == deep.len()));
     }
 
     #[test]
@@ -725,7 +802,7 @@ mod tests {
             nframes: 0,
             _pad: 0,
             caller: 0,
-            frames: [0; mlv_ebpf_common::ALLOC_FRAMES],
+            frames: [0; mlv_ebpf_common::ALLOC_WALK],
         };
         t.translate_alloc(&alloc, &mut out);
         assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
@@ -788,7 +865,7 @@ mod tests {
             nframes: 0,
             _pad: 0,
             caller: 0,
-            frames: [0; mlv_ebpf_common::ALLOC_FRAMES],
+            frames: [0; mlv_ebpf_common::ALLOC_WALK],
         };
         let free = |ts: u64| rec(kind::FREE, ts, ts, [0x7000, 0x51, 0, 0, 0, 0], 0);
         let mut t = Translator::new(None, |_, _| None);
@@ -863,7 +940,8 @@ mod tests {
         // mmap keeps a frame: the walk has its caller.
         let m = map_rec(rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000), &[0x7f10, 0x5510], 0);
         t.translate_map(&m, &mut out);
-        let [Event { body: Body::Stack { id, frames }, .. }, Event { body: Body::Map { stack, .. }, .. }] = &out[..]
+        let [Event { body: Body::Stack { id, frames, .. }, .. }, Event { body: Body::Map { stack, .. }, .. }] =
+            &out[..]
         else {
             panic!("{out:?}")
         };
@@ -872,7 +950,7 @@ mod tests {
         out.clear();
         let u = map_rec(rec(kind::MUNMAP, 3, 4, [0x7000_0000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5590], 0x5520);
         t.translate_map(&u, &mut out);
-        let Body::Stack { id, frames } = &out[0].body else { panic!("{out:?}") };
+        let Body::Stack { id, frames, .. } = &out[0].body else { panic!("{out:?}") };
         assert_eq!((id, frames.as_slice()), (&3, &[0x7f20, 0x5520, 0x5590][..]), "odd ids for eBPF");
         assert_eq!(out[1].body, Body::Unmap { start: 0x7000_0000, len: 4096, stack: 3 });
         // Unless the walk had it anyway.

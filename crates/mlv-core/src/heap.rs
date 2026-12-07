@@ -64,6 +64,9 @@ pub struct Stack {
     /// Index of the first frame outside the allocator (the allocation
     /// site), once names are known.
     pub site_frame: Option<usize>,
+    /// The stack went deeper than the frames kept: its outer callers are
+    /// missing.
+    pub cut: bool,
 }
 
 impl Stack {
@@ -1207,11 +1210,12 @@ impl Heap {
         &self.threads
     }
 
-    pub fn add_stack(&mut self, id: StackId, frames: Vec<u64>) {
+    pub fn add_stack(&mut self, id: StackId, frames: Vec<u64>, cut: bool) {
         let StackTable { by_id, frames: count } = &mut self.stacks;
         let st = by_id.entry(id).or_default();
         *count = *count - st.frames.len() as u64 + frames.len() as u64;
         st.frames = frames;
+        st.cut = cut;
     }
 
     pub fn name_stack(&mut self, id: StackId, names: Vec<Arc<str>>) {
@@ -2587,18 +2591,18 @@ mod tests {
     #[test]
     fn the_stack_table_counts_its_frames() {
         let mut h = Heap::default();
-        h.add_stack(3, vec![1, 2, 3]);
-        h.add_stack(5, vec![4, 5]);
+        h.add_stack(3, vec![1, 2, 3], false);
+        h.add_stack(5, vec![4, 5], false);
         assert_eq!(h.stack_frames(), 5);
         // Names come later and add no frame; a stack announced again with
         // other frames counts those.
         h.name_stack(3, vec!["a".into(), "b".into(), "c".into()]);
-        h.add_stack(5, vec![6]);
+        h.add_stack(5, vec![6], false);
         assert_eq!(h.stack_frames(), 4);
         // Names that come before the frames make the stack, still without frames.
         h.name_stack(7, vec!["d".into()]);
         assert_eq!(h.stack_frames(), 4);
-        h.add_stack(7, vec![8, 9]);
+        h.add_stack(7, vec![8, 9], false);
         assert_eq!(h.stack_frames(), 6);
         // A program that starts again keeps the stacks, whose ids stay valid.
         h.restart(10);
@@ -2608,7 +2612,7 @@ mod tests {
     #[test]
     fn sites_skip_allocator_frames() {
         let mut h = Heap::default();
-        h.add_stack(3, vec![1, 2, 3]);
+        h.add_stack(3, vec![1, 2, 3], false);
         h.name_stack(3, vec!["operator new(unsigned long)".into(), "Cache::grow()".into(), "main".into()]);
         assert_eq!(h.stack(3).and_then(|s| s.site()), Some("Cache::grow()"));
     }

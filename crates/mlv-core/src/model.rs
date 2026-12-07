@@ -583,8 +583,8 @@ impl Model {
                 }
                 false
             }
-            Body::Stack { id, frames } => {
-                self.heap.add_stack(*id, frames.clone());
+            Body::Stack { id, frames, cut } => {
+                self.heap.add_stack(*id, frames.clone(), *cut);
                 false
             }
             Body::StackNames { id, names } => {
@@ -1739,7 +1739,7 @@ mod tests {
         m.apply(at(11, Body::ThreadStart { tid: 5, name: "server".into() }));
         m.apply(at(11, Body::ThreadStart { tid: 7, name: "worker".into() }));
         m.apply(at(12, Body::ThreadStack { tid: 7, start: 0x11000, end: 0x1f000, tls: 0x1f800 }));
-        m.apply(Event { tid: 7, ..at(13, Body::Stack { id: 3, frames: vec![0x401000] }) });
+        m.apply(Event { tid: 7, ..at(13, Body::Stack { id: 3, frames: vec![0x401000], cut: false }) });
         m.apply(Event { tid: 7, ..at(13, Body::Alloc { addr: 0x40010, size: 100, stack: 3 }) });
         m.apply(at(14, Body::Fork { child: 90, name: "server".into() }));
         m.apply(at(15, Body::Synced { drift_bytes: 0, started_ns: 15 }));
@@ -2043,7 +2043,7 @@ mod tests {
         agent.name = Some("/memfd:libmlv_agent.so (deleted)".into());
         m.apply(ev(Body::map(agent)));
         let named = |m: &mut Model, id: StackId, frames: Vec<u64>, names: &[&str]| {
-            m.apply(ev(Body::Stack { id, frames }));
+            m.apply(ev(Body::Stack { id, frames, cut: false }));
             m.apply(ev(Body::StackNames { id, names: names.iter().map(|&n| n.into()).collect() }));
         };
         // mmap's wrapper, the allocator's unnamed insides, malloc, then the
@@ -2057,7 +2057,7 @@ mod tests {
         named(&mut m, 3, vec![0x7010, 0x7040], &["mmap", "0x7040"]);
         assert_eq!(m.call_site(3), None);
         // Names not known yet.
-        m.apply(ev(Body::Stack { id: 4, frames: vec![0x9030] }));
+        m.apply(ev(Body::Stack { id: 4, frames: vec![0x9030], cut: false }));
         assert_eq!(m.call_site(4), None);
         // A thread's stack, mapped by the C library's pthread_create, which
         // the program called through memlive's agent.

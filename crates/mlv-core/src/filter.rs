@@ -196,7 +196,7 @@ impl Filtering {
             }
             Body::Synced { .. } => self.synced = true,
             &Body::Unmap { start, len, .. } => self.unmapped(start, start.saturating_add(len)),
-            Body::Stack { id, frames } => {
+            Body::Stack { id, frames, .. } => {
                 let through = self.through_site(frames);
                 self.stacks.insert(*id, (frames.clone(), through));
             }
@@ -476,11 +476,11 @@ mod tests {
             code(),
             synced(),
             // Called from make_buffer, and from main elsewhere.
-            ev(1, Body::Stack { id: 1, frames: vec![0x1180, 0x1500] }),
-            ev(1, Body::Stack { id: 2, frames: vec![0x1500] }),
+            ev(1, Body::Stack { id: 1, frames: vec![0x1180, 0x1500], cut: false }),
+            ev(1, Body::Stack { id: 2, frames: vec![0x1500], cut: false }),
             // A return address just past the function's end: its last
             // instruction was the call.
-            ev(1, Body::Stack { id: 3, frames: vec![0x1200] }),
+            ev(1, Body::Stack { id: 3, frames: vec![0x1200], cut: false }),
             ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
             ev(1, Body::Alloc { addr: 0x20, size: 8, stack: 2 }),
             ev(1, Body::Alloc { addr: 0x30, size: 8, stack: 3 }),
@@ -503,7 +503,7 @@ mod tests {
         let filter = Filter { sites: vec!["make_buffer".into()], ..Filter::default() };
         let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
         let mut out = f.apply(vec![
-            ev(1, Body::Stack { id: 1, frames: vec![0x1180] }),
+            ev(1, Body::Stack { id: 1, frames: vec![0x1180], cut: false }),
             ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
             code(),
         ]);
@@ -528,7 +528,7 @@ mod tests {
         let mut f = Filtering::new(filter, Some(Arc::new(Finder)));
         let at = |ts: u64, body: Body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
         let mut out = f.apply(vec![
-            at(1, Body::Stack { id: 1, frames: vec![0x1180] }),
+            at(1, Body::Stack { id: 1, frames: vec![0x1180], cut: false }),
             at(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
         ]);
         out.extend(f.apply(vec![at(2 + STACK_WAIT_NS, Body::Mark { label: "later".into() })]));
@@ -551,7 +551,7 @@ mod tests {
         ]);
         assert_eq!(out.len(), 2, "only the mapping and the snapshot pass; the rest waits");
         out.extend(f.apply(vec![
-            at(12, Body::Stack { id: 5, frames: vec![0x1180] }),
+            at(12, Body::Stack { id: 5, frames: vec![0x1180], cut: false }),
             at(12, Body::Alloc { addr: 0x20, size: 8, stack: 5 }),
         ]));
         assert_eq!(kinds(&out), ["other", "other", "alloc", "other", "other", "alloc"]);
@@ -593,7 +593,7 @@ mod tests {
         // Another file there is not taken for the site; the stack is judged
         // when it is announced, after the unmap.
         let out = f.apply(vec![
-            ev(1, Body::Stack { id: 1, frames: vec![0x1180] }),
+            ev(1, Body::Stack { id: 1, frames: vec![0x1180], cut: false }),
             ev(1, Body::Alloc { addr: 0x10, size: 8, stack: 1 }),
         ]);
         assert_eq!(kinds(&out), ["other"]);

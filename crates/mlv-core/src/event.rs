@@ -370,9 +370,13 @@ pub enum Body {
         stack: StackId,
     },
     /// The frames of a call stack, innermost first, sent once per stack.
+    /// `cut`: the stack went deeper than the frames kept, and its outer
+    /// callers are missing. A stack of exactly as many frames is not cut,
+    /// and is another stack.
     Stack {
         id: StackId,
         frames: Vec<u64>,
+        cut: bool,
     },
     /// Function names for a stack's frames, from the symbolizer.
     StackNames {

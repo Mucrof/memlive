@@ -195,8 +195,9 @@ fn the_ledger_replays_through_keyframes() {
 #[test]
 fn keyframes_are_spaced_by_the_frames_of_the_call_stacks() {
     let frames = |id: u32| (0..10).map(|i| 0x40_0000 + u64::from(id) * 0x100 + i).collect::<Vec<u64>>();
-    let mut events: Vec<Event> =
-        (1..=300).map(|id| Event::new(1_000, Source::Agent, Body::Stack { id: id * 2, frames: frames(id) })).collect();
+    let mut events: Vec<Event> = (1..=300)
+        .map(|id| Event::new(1_000, Source::Agent, Body::Stack { id: id * 2, frames: frames(id), cut: false }))
+        .collect();
     events.extend(
         (0..20_000u64).map(|i| Event::new(2_000 + i * 10_000, Source::ProcPoll, Body::Counters(Counters::default()))),
     );
@@ -803,9 +804,9 @@ fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
     let free = |ts, addr| at(ts, Body::Free { addr, size: None, stack: mlv_core::heap::NO_STACK });
     let events = vec![
         at(1, Body::HeapTraced { from_start: true }),
-        at(1, Body::Stack { id: 1, frames: vec![0x10] }),
+        at(1, Body::Stack { id: 1, frames: vec![0x10], cut: false }),
         at(1, Body::StackNames { id: 1, names: vec!["make_a".into()] }),
-        at(1, Body::Stack { id: 2, frames: vec![0x20] }),
+        at(1, Body::Stack { id: 2, frames: vec![0x20], cut: false }),
         at(1, Body::StackNames { id: 2, names: vec!["make_b".into()] }),
         // Before the window: not counted, even when freed in it.
         alloc(2, 0x1000, 100, 1),

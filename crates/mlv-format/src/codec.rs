@@ -176,7 +176,7 @@ mod tests {
     fn a_keyframe_brings_back_the_count_of_stack_frames() {
         let mut model = Model::default();
         for (id, frames) in [(2, vec![0x10, 0x20, 0x30]), (4, vec![0x10])] {
-            model.apply(Event::new(1, Source::Agent, Body::Stack { id, frames }));
+            model.apply(Event::new(1, Source::Agent, Body::Stack { id, frames, cut: false }));
         }
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![label("f"), label("main")] }));
         assert_eq!(model.heap().stack_frames(), 4);

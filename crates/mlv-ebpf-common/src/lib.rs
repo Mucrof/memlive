@@ -111,10 +111,15 @@ pub mod func {
     pub const PVALLOC: u32 = 9;
 }
 
-/// Frames of user stack captured per allocation. The site of an allocation
+/// Frames of user stack kept per allocation. The site of an allocation
 /// is normally within the first few (malloc's caller, maybe operator new
 /// and a container's growth function, then the code that wanted memory).
 pub const ALLOC_FRAMES: usize = 16;
+
+/// Frames of user stack the kernel walks per allocation: those kept and one
+/// more. A walk that fills them all went past [`ALLOC_FRAMES`], so the
+/// reader keeps [`ALLOC_FRAMES`] and marks the stack as cut.
+pub const ALLOC_WALK: usize = ALLOC_FRAMES + 1;
 
 /// Entries of the `FRAMELESS` map: return addresses inside allocator
 /// functions that keep no frame pointer, each with how far above the stack
@@ -152,8 +157,9 @@ pub struct AllocRecord {
     /// function's own return address, which the frame pointer chain skips:
     /// it belongs right after the first frame. Otherwise 0.
     pub caller: u64,
-    /// Return addresses, innermost first, starting in malloc's caller.
-    pub frames: [u64; ALLOC_FRAMES],
+    /// Return addresses, innermost first, starting in malloc's caller: the
+    /// frames kept and one more (see [`ALLOC_WALK`]).
+    pub frames: [u64; ALLOC_WALK],
 }
 
 /// Words of stack an [`AllocWindowRecord`] carries.
@@ -206,11 +212,16 @@ pub struct LiveBlock {
     pub nframes: u32,
     /// As [`AllocRecord::caller`].
     pub caller: u64,
-    pub frames: [u64; LIVE_FRAMES],
+    /// The frames kept and one more (see [`LIVE_WALK`]).
+    pub frames: [u64; LIVE_WALK],
 }
 
 /// Frames kept per live block in state mode, where memory is per block.
 pub const LIVE_FRAMES: usize = 8;
+
+/// Frames walked per live block: those kept and one more, which says that
+/// the stack was cut (as [`ALLOC_WALK`]).
+pub const LIVE_WALK: usize = LIVE_FRAMES + 1;
 
 /// One traced operation, written by the kernel side into the ring buffer.
 #[repr(C)]
@@ -251,8 +262,9 @@ pub struct MapRecord {
     pub nframes: u32,
     pub _pad: u32,
     /// Return addresses, innermost first: the first is the instruction
-    /// after the system call, in the function that made it.
-    pub frames: [u64; ALLOC_FRAMES],
+    /// after the system call, in the function that made it. The frames
+    /// kept and one more (see [`ALLOC_WALK`]).
+    pub frames: [u64; ALLOC_WALK],
 }
 
 /// Index into the `RSS` array map of each of the kernel's per-process

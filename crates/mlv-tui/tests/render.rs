@@ -158,7 +158,7 @@ fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
     let mut events = sample_events();
     events.extend([
         ebpf(Body::HeapTraced { from_start: true }),
-        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000] }),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000], cut: false }),
         ebpf(Body::Alloc { addr: heap + 0x10, size: 4000, stack: 1 }),
         ebpf(Body::Alloc { addr: heap + 0x2000, size: 100, stack: 1 }),
     ]);
@@ -328,7 +328,7 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     let arena = 0x7f00_0000_0000u64;
     app.ingest(Message::Events(vec![
         ebpf(Body::HeapTraced { from_start: false }),
-        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000, 0x5555_5555_7100] }),
+        ebpf(Body::Stack { id: 1, frames: vec![0x5555_5555_7000, 0x5555_5555_7100], cut: false }),
         ebpf(Body::StackNames {
             id: 1,
             names: vec!["operator new(unsigned long)".into(), "Cache::grow(unsigned long)".into()],
@@ -675,7 +675,7 @@ fn a_traced_mapping_says_who_made_it() {
     };
     let traced = |body| Event { ts_ns: 5, tid: 4242, src: Source::Agent, body };
     app.ingest(Message::Events(vec![
-        traced(Body::Stack { id: 2, frames: vec![0x5555_5555_6100, 0x5555_5555_6200] }),
+        traced(Body::Stack { id: 2, frames: vec![0x5555_5555_6100, 0x5555_5555_6200], cut: false }),
         traced(Body::StackNames { id: 2, names: vec!["map_tiles(int)".into(), "main".into()] }),
         traced(Body::Map { vma: region, stack: 2 }),
     ]));
@@ -760,7 +760,7 @@ fn pools_get_a_color_of_their_own() {
     let arena = 0x7f00_0000_0000u64;
     app.ingest(Message::Events(vec![
         agent(Body::HeapTraced { from_start: true }),
-        agent(Body::Stack { id: 2, frames: vec![0x5555_5555_7000] }),
+        agent(Body::Stack { id: 2, frames: vec![0x5555_5555_7000], cut: false }),
         agent(Body::StackNames { id: 2, names: vec!["Frames::reserve".into()] }),
         agent(Body::Alloc { addr: arena, size: 0x20000, stack: 2 }),
         agent(Body::PoolAlloc { pool: "frames".into(), addr: arena, size: 0x3000, stack: 2 }),
@@ -817,7 +817,11 @@ fn text_from_the_program_cannot_drive_the_terminal() {
         vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
         Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: hostile.into() }),
         Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }),
-        Event::new(2, Source::Agent, Body::Stack { id: 1, frames: vec![0x5555_5555_4100, 0x5555_5555_4200] }),
+        Event::new(
+            2,
+            Source::Agent,
+            Body::Stack { id: 1, frames: vec![0x5555_5555_4100, 0x5555_5555_4200], cut: false },
+        ),
         Event::new(2, Source::Agent, Body::StackNames { id: 1, names: vec![hostile.into(), hostile.into()] }),
         Event::new(3, Source::Agent, Body::Alloc { addr: 0x5555_5557_0010, size: 64, stack: 1 }),
         Event::new(4, Source::Agent, Body::Mark { label: hostile.into() }),

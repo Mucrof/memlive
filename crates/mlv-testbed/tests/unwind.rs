@@ -42,6 +42,8 @@ fn stacks(unwind: bool, exe: &std::path::Path) -> (Vec<Vec<u64>>, [u64; 4]) {
 struct Run {
     /// The size and stack of each allocation of 32 bytes or more.
     allocations: Vec<(u64, Vec<u64>)>,
+    /// Whether each of those stacks was cut at the frames kept.
+    cut: Vec<bool>,
     /// The numbers each line of its output holds.
     lines: Vec<Vec<u64>>,
     status: std::process::ExitStatus,
@@ -74,7 +76,8 @@ fn run_with(
     child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
     let status = child.wait().unwrap();
     let lines = out.lines().map(|l| l.split_whitespace().map(|w| w.parse().unwrap()).collect()).collect();
-    let (mut frames, mut used) = (std::collections::HashMap::new(), Vec::new());
+    let (mut frames, mut cuts, mut used) =
+        (std::collections::HashMap::new(), std::collections::HashMap::new(), Vec::new());
     // Everything the program allocated is in the rings: read until quiet.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut quiet = 0;
@@ -84,7 +87,10 @@ fn run_with(
                 quiet = 0;
                 for e in events {
                     match e.body {
-                        Body::Stack { id, frames: fr } => drop(frames.insert(id, fr)),
+                        Body::Stack { id, frames: fr, cut } => {
+                            frames.insert(id, fr);
+                            cuts.insert(id, cut);
+                        }
                         Body::Alloc { size, stack, .. } if size >= 32 => used.push((size, stack)),
                         _ => {}
                     }
@@ -95,8 +101,90 @@ fn run_with(
         }
     }
     drop(reader);
-    let allocations = used.iter().filter_map(|&(size, s)| Some((size, frames.get(&s)?.clone()))).collect();
-    Run { allocations, lines, status }
+    let used: Vec<_> = used.into_iter().filter(|(_, s)| frames.contains_key(s)).collect();
+    let allocations = used.iter().map(|&(size, s)| (size, frames[&s].clone())).collect();
+    let cut = used.iter().map(|(_, s)| cuts.get(s) == Some(&true)).collect();
+    Run { allocations, cut, lines, status }
+}
+
+/// Calls DEPTH functions deep (its first argument), and allocates a block
+/// of 4 000 bytes there, ten times: its stack is about DEPTH + 5 frames,
+/// main's and the C library's included. With a second argument, it waits
+/// for a line on its input first.
+const DEEP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+static volatile long sink;
+__attribute__((noinline)) static void *down(int depth) {
+    if (depth > 0) { void *p = down(depth - 1); sink++; return p; }
+    void *p = malloc(4000);
+    __asm__ volatile("" : : "r"(p) : "memory");
+    return p;
+}
+int main(int argc, char **argv) {
+    int depth = argc > 1 ? atoi(argv[1]) : 40;
+    char line[8];
+    if (argc > 2 && !fgets(line, sizeof line, stdin)) return 1;
+    for (int i = 0; i < 10; i++) free(down(depth));
+    return 0;
+}
+"#;
+
+/// The DEEP program, built in a directory of its own, or None if gcc could
+/// not build it.
+fn deep_program(name: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let dir = std::env::temp_dir().join(format!("mlv-unwind-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("deep.c"), dir.join("deep"));
+    std::fs::write(&src, DEEP).unwrap();
+    let built = Command::new("gcc").args(["-O1", "-fno-omit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
+    built.is_ok_and(|s| s.success()).then_some((dir, exe))
+}
+
+/// The agent walks one frame more than it keeps: a stack deeper than the
+/// frames kept is cut there, its innermost frames kept, and says so; a
+/// stack that ends at the frames kept is whole.
+#[test]
+fn a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
+    if !mlv_trace::agent::built_in() {
+        eprintln!("skipped: memlive was built without the preload agent");
+        return;
+    }
+    let Some((dir, exe)) = deep_program("cut") else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    // The stack of the block of 4 000 bytes, DEPTH calls deep, keeping KEEP frames.
+    let block = |depth: &str, keep: u32| -> (Vec<u64>, bool) {
+        let cfg = AgentConfig { max_frames: keep, ..AgentConfig::default() };
+        let run = run_with(cfg, &exe, &[std::path::Path::new(depth)], None);
+        assert!(run.status.success());
+        let mut seen: Vec<(Vec<u64>, bool)> = run
+            .allocations
+            .into_iter()
+            .zip(run.cut)
+            .filter(|((size, _), _)| *size == 4000)
+            .map(|((_, s), c)| (s, c))
+            .collect();
+        assert_eq!(seen.len(), 10, "the program's ten blocks");
+        seen.dedup();
+        assert_eq!(seen.len(), 1, "one stack: {seen:x?}");
+        seen.remove(0)
+    };
+    // Ten calls deep, the whole stack fits in 31 frames.
+    let (whole, cut) = block("10", 31);
+    let n = whole.len();
+    assert!(!cut && (14..31).contains(&n), "{n} frames, cut: {cut}");
+    // Kept exactly, it is whole; one frame fewer, it is cut. (Each run
+    // places the program elsewhere: the frames' addresses differ.)
+    let depth = |(s, cut): (Vec<u64>, bool)| (s.len(), cut);
+    assert_eq!(depth(block("10", n as u32)), (n, false));
+    assert_eq!(depth(block("10", n as u32 - 1)), (n - 1, true));
+    // Forty calls deep, by default: its innermost 16 frames, cut.
+    let (s, cut) = block("40", AgentConfig::default().max_frames);
+    assert_eq!((s.len(), cut), (16, true));
+    assert_eq!(s[1..], [s[1]; 15], "the frames of the recursion: {s:x?}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// An operator new without a frame pointer, as Fedora's libstdc++ has: made
@@ -439,6 +527,55 @@ int main(void) {
 }
 "#;
 
+/// The kernel walks one frame more than it keeps: as root, through
+/// uprobes, a stack deeper than 16 frames is cut there and says so, and a
+/// shorter one is whole.
+#[test]
+fn as_root_a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
+    if !common::is_root() {
+        eprintln!("skipped: needs root for eBPF (run the test binary with sudo)");
+        return;
+    }
+    let Some((dir, exe)) = deep_program("cut-root") else {
+        eprintln!("skipped: gcc could not build the program");
+        return;
+    };
+    let block = |depth: &str| -> Vec<(Vec<u64>, bool)> {
+        let mut child =
+            Command::new(&exe).args([depth, "wait"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1 << 16);
+        let tracer = mlv_trace::Tracer::start(child.id(), mlv_trace::TraceConfig::default(), tx, None).expect("eBPF");
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"go\n").unwrap();
+        let (mut stacks, mut used) = (std::collections::HashMap::new(), Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while used.len() < 10 && Instant::now() < deadline {
+            if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
+                for e in events {
+                    match e.body {
+                        Body::Stack { id, frames, cut } => drop(stacks.insert(id, (frames, cut))),
+                        Body::Alloc { size: 4000, stack, .. } => used.push(stack),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = child.wait();
+        drop(tracer);
+        let mut seen: Vec<(Vec<u64>, bool)> = used.iter().filter_map(|s| stacks.get(s).cloned()).collect();
+        assert_eq!(seen.len(), 10, "the program's ten blocks");
+        seen.dedup();
+        seen
+    };
+    // eBPF keeps 16 frames of a stack.
+    let deep = block("40");
+    assert_eq!(deep.len(), 1, "one stack: {deep:x?}");
+    assert_eq!((deep[0].0.len(), deep[0].1), (16, true));
+    let shallow = block("4");
+    assert_eq!(shallow.len(), 1, "one stack: {shallow:x?}");
+    assert!(!shallow[0].1 && shallow[0].0.len() < 16, "{shallow:x?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
     if !common::is_root() {
@@ -468,7 +605,7 @@ fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
         if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
             for e in events {
                 match e.body {
-                    Body::Stack { id, frames: fr } => drop(frames.insert(id, fr)),
+                    Body::Stack { id, frames: fr, .. } => drop(frames.insert(id, fr)),
                     Body::Alloc { size, stack, .. } if size >= 32 => used.push(stack),
                     _ => {}
                 }

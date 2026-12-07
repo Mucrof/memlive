@@ -392,7 +392,7 @@ fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
         if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
             for e in events {
                 match e.body {
-                    Body::Stack { id, frames } => drop(stacks.insert(id, frames)),
+                    Body::Stack { id, frames, .. } => drop(stacks.insert(id, frames)),
                     Body::Alloc { stack, .. } => allocs.push(stack),
                     _ => {}
                 }

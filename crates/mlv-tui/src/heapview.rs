@@ -609,7 +609,7 @@ mod tests {
     fn stack(id: StackId, names: &[&str]) -> [(u32, Body); 2] {
         let frames = (0..names.len() as u64).map(|i| 0x1000 * u64::from(id) + i).collect();
         [
-            (1, Body::Stack { id, frames }),
+            (1, Body::Stack { id, frames, cut: false }),
             (1, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
         ]
     }

@@ -59,7 +59,7 @@ use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use mlv_ebpf_common::{
-    ALLOC_FRAMES, AllocRecord, AllocWindowRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_FRAMES, LiveBlock,
+    ALLOC_WALK, AllocRecord, AllocWindowRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_WALK, LiveBlock,
     MapRecord, NoteRecord, Record, WINDOW_WORDS, entered, func, kind, lost, role, rss,
 };
 
@@ -325,8 +325,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
         (*m).r.args = s.args;
         (*m).r.ret = ret;
         (*m)._pad = 0;
-        let n =
-            bpf_get_stack(ctx.as_ptr(), (*m).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
+        let n = bpf_get_stack(ctx.as_ptr(), (*m).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
         (*m).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*m).leaf_ret = if n > 0 { leaf_return((*m).frames[0]) } else { 0 };
     }
@@ -1062,8 +1061,7 @@ unsafe fn fill_alloc(ctx: &RetProbeContext, st: *const AllocState, addr: u64, r:
         (*r)._pad = 0;
         // At the return the frame pointer chain starts in the caller, so the
         // first frame is the call site itself.
-        let n =
-            bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_FRAMES) as u32, BPF_F_USER_STACK);
+        let n = bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
         (*r).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*r).caller = if n > 0 { frameless_caller(ctx, (*r).frames[0]) } else { 0 };
     }
@@ -1124,8 +1122,7 @@ fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64
         (*b).size = size;
         (*b).ts_ns = bpf_ktime_get_ns();
         (*b).tid = tid;
-        let n =
-            bpf_get_stack(ctx.as_ptr(), (*b).frames.as_mut_ptr().cast(), (8 * LIVE_FRAMES) as u32, BPF_F_USER_STACK);
+        let n = bpf_get_stack(ctx.as_ptr(), (*b).frames.as_mut_ptr().cast(), (8 * LIVE_WALK) as u32, BPF_F_USER_STACK);
         (*b).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*b).caller = if n > 0 { frameless_caller(ctx, (*b).frames[0]) } else { 0 };
         if LIVE.insert(&addr, &*b, 0).is_err() {
