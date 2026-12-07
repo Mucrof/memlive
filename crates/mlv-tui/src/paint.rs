@@ -145,6 +145,10 @@ impl Look {
     }
 }
 
+/// The most bytes the hex view reads from its cursor on for the
+/// inspector: room for the start of a string.
+pub const CURSOR_BYTES: u64 = 64;
+
 /// What a frame drew, for the legend.
 #[derive(Debug, Default)]
 pub struct Seen {
@@ -159,6 +163,12 @@ pub struct Seen {
     pub hex: bool,
     /// The hex view dimmed glibc's chunk headers.
     pub chunk_headers: bool,
+    /// The bytes from the hex cursor on, as many as could be read up to
+    /// [`CURSOR_BYTES`], for the inspector to decode.
+    pub hex_bytes: Vec<u8>,
+    /// The value of the 8-byte word that holds the hex cursor, which `f`
+    /// follows, where it could be read.
+    pub hex_word: Option<u64>,
     /// Bars drawn that show the share of a cell in live blocks (in the
     /// allocator's memory) rather than its mapped share.
     pub heap_glyphs: bool,

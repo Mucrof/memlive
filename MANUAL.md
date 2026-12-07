@@ -275,6 +275,13 @@ blocks, are dimmed: a word counts as one only where the bytes agree with
 the block after it, so another allocator's blocks get none. A value that
 points into a mapping is underlined, in the color of what it points to.
 
+The inspector reads the bytes from the cursor on, least significant
+first: as integers of 1, 2, 4 and 8 bytes (signed too, when negative), as
+a double and as a C string. When the word under the cursor is a pointer,
+the inspector and the line under the view name its target: the block
+that holds it, by size, site and offset (`→ 0x… 24 B make_name +0x8`), or
+else the mapping.
+
 ### Tabs, and everywhere
 
 | Key | |

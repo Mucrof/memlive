@@ -24,7 +24,7 @@ use ratatui::widgets::Block;
 
 use crate::app::{App, HEX_ROW_BYTES, HexSource};
 use crate::chunks;
-use crate::paint::{Painter, Seen};
+use crate::paint::{CURSOR_BYTES, Painter, Seen};
 use crate::palette::{Hue, darken, to_color};
 use crate::ui::{cursor_style, dim, faint};
 
@@ -69,8 +69,9 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let block = Block::bordered().title(Span::styled(title, title_style)).border_style(faint());
     f.render_widget(block, area);
     // One read per page per frame: of pages in RAM in the present, of the
-    // capture shown in the past. The pages of the lines shown, and those
-    // of the size words of chunks reaching into them.
+    // capture shown in the past. The pages of the lines shown, those of
+    // the size words of chunks reaching into them, and the page after the
+    // cursor's, where a string under the cursor may go on.
     let bottom = hex.top + rows * HEX_ROW_BYTES;
     let mut wanted: Vec<u64> = (0..rows)
         .map(|i| hex.top + i * HEX_ROW_BYTES)
@@ -78,25 +79,26 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         .map(|a| a - a % PAGE_SIZE)
         .collect();
     wanted.extend(chunks::header_pages(app.view().heap(), hex.top, bottom));
+    let last = hex.cursor.saturating_add(CURSOR_BYTES - 1);
+    wanted.push(last - last % PAGE_SIZE);
     let mut pages: HashMap<u64, Result<Vec<u8>, String>> = HashMap::new();
     for page in wanted {
         if let Entry::Vacant(e) = pages.entry(page) {
             e.insert(app.hex_read(page, PAGE_SIZE as usize));
         }
     }
-    let footer = match app.hex_word() {
-        Ok(v) => {
-            let target = app
-                .view()
-                .vma_at(v)
-                .map(|t| format!("  → {} +{:#x}", t.display_name(), v - t.start))
-                .unwrap_or_default();
-            let word = hex.cursor & !7;
-            format!("{word:#x}: u64 {v}  i64 {}  f64 {:e}  hex {v:#x}{target}", v as i64, f64::from_bits(v))
-        }
+    let under = app.hex_word();
+    seen.hex_word = under.as_ref().ok().copied();
+    let app = &*app;
+    // The word `f` follows: where it points, else its value.
+    let at = hex.cursor & !7;
+    let footer = match under {
+        Ok(v) => match app.pointer_target(v) {
+            Some((target, what)) => format!("{at:#x} → {target} {what}  (f follows it)"),
+            None => format!("{at:#x}: u64 {v}  i64 {}  f64 {}  hex {v:#x}", v as i64, float(v)),
+        },
         Err(e) => format!("{:#x}: {e}", hex.cursor),
     };
-    let app = &*app;
     let view = app.view();
     let word = |addr: u64| {
         let page = addr - addr % PAGE_SIZE;
@@ -105,6 +107,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
     let headers = chunks::chunk_headers(view, hex.top, bottom, word);
+    seen.hex_bytes = bytes_from(&pages, hex.cursor, CURSOR_BYTES);
     let mut colors = Colors { painter: Painter::with_cells_of(app, 1), cells: Vec::new(), behind: HashMap::new() };
     let truecolor = app.truecolor;
     let buf = f.buffer_mut();
@@ -264,5 +267,97 @@ impl Colors<'_> {
         let color = to_color(look.base, truecolor);
         *seen.hues.entry(look.hue).or_default() += 1;
         Some(color)
+    }
+}
+
+/// Up to `len` bytes from `addr` on, from the pages read: as many as can
+/// be read without a gap.
+fn bytes_from(pages: &HashMap<u64, Result<Vec<u8>, String>>, addr: u64, len: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = addr;
+    while (out.len() as u64) < len {
+        let page = at - at % PAGE_SIZE;
+        let Some(Ok(bytes)) = pages.get(&page) else { break };
+        let from = (at - page) as usize;
+        let take = (len - out.len() as u64).min(PAGE_SIZE - (at - page)) as usize;
+        out.extend_from_slice(&bytes[from..from + take]);
+        let Some(next) = at.checked_add(take as u64) else { break };
+        at = next;
+    }
+    out
+}
+
+/// A double, in the shortest form that reads it back: in full between a
+/// millionth and a quadrillion, where that is short, else with an exponent.
+pub(super) fn float(bits: u64) -> String {
+    let x = f64::from_bits(bits);
+    if x == 0.0 || !x.is_finite() || (1e-6..1e15).contains(&x.abs()) { format!("{x}") } else { format!("{x:e}") }
+}
+
+/// The C string at the start of `bytes`, quoted as C writes strings: up to
+/// the zero that ends it, with `\n`, `\t`, `\r`, quotes and backslashes
+/// escaped and other control bytes as `\x` and their value; bytes that are
+/// not UTF-8 as `\x` too. "…" follows when no zero ends it within `bytes`.
+pub(super) fn c_string(bytes: &[u8]) -> String {
+    let (text, ended) = match bytes.iter().position(|&b| b == 0) {
+        Some(n) => (&bytes[..n], true),
+        None => (bytes, false),
+    };
+    let mut out = String::from("\"");
+    match std::str::from_utf8(text) {
+        Ok(s) => s.chars().for_each(|c| escaped(&mut out, c)),
+        Err(_) => {
+            for &b in text {
+                if b.is_ascii() {
+                    escaped(&mut out, b as char);
+                } else {
+                    out.push_str(&format!("\\x{b:02x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+    if !ended {
+        out.push('…');
+    }
+    out
+}
+
+/// Adds `c` to `out` as a C string holds it.
+fn escaped(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\t' => out.push_str("\\t"),
+        '\r' => out.push_str("\\r"),
+        '"' | '\\' => {
+            out.push('\\');
+            out.push(c);
+        }
+        c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+        c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+        c => out.push(c),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_are_quoted_as_c_writes_them() {
+        assert_eq!(c_string(b"record number 1\0junk"), "\"record number 1\"");
+        assert_eq!(c_string(b"\0"), "\"\"");
+        assert_eq!(c_string(b"a\tb\n\"q\"\\\x01\x7f\0"), r#""a\tb\n\"q\"\\\x01\x7f""#);
+        assert_eq!(c_string("żółw\0".as_bytes()), "\"żółw\"", "UTF-8 text reads as it is");
+        assert_eq!(c_string(b"\x90ab\0"), "\"\\x90ab\"", "other bytes are escaped");
+        assert_eq!(c_string(b"no end"), "\"no end\"…");
+    }
+
+    #[test]
+    fn doubles_are_short() {
+        assert_eq!(float(1.5f64.to_bits()), "1.5");
+        assert_eq!(float(0.0f64.to_bits()), "0");
+        assert_eq!(float(1e300f64.to_bits()), "1e300");
+        assert_eq!(float(0x7f00_4000_0090), "6.8990857654882e-310");
     }
 }

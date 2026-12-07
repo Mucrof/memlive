@@ -733,6 +733,10 @@ fn records() -> (App, u64) {
 /// glibc's chunk headers dimmed, among them the first word of the chunk
 /// after the free one; the pointers to the record before and to the name
 /// underlined, in their targets' colors; the names' text in their color.
+/// The cursor is on the first byte of a record's pointer to its name: the
+/// inspector reads the value there as integers, a double and a string,
+/// and names the block it points into, as the footer does. `f` goes to
+/// that block's first byte, where the inspector reads the name.
 #[test]
 fn the_hex_view_paints_blocks_behind_their_bytes_and_dims_chunk_headers() {
     let (mut app, base) = records();
@@ -744,12 +748,22 @@ fn the_hex_view_paints_blocks_behind_their_bytes_and_dims_chunk_headers() {
     for _ in 0..6 {
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     }
-    assert_eq!(app.hex.as_ref().map(|h| (h.top, h.cursor)), Some((base, base + 0x60)));
+    app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+    assert_eq!(app.hex.as_ref().map(|h| (h.top, h.cursor)), Some((base, base + 0x68)));
     let screen = draw_on(&mut app, true, (140, 34)).rows.join("\n");
-    for said in ["make_rec", "make_name", "dim: glibc's chunk headers"] {
-        assert!(screen.contains(said), "the legend says {said:?}:\n{screen}");
+    for said in [
+        "make_rec",
+        "make_name",
+        "dim: glibc's chunk headers",
+        "0x7f0040000068 → 0x7f0040000090 24 B make_name +0x0  (f follows it)",
+    ] {
+        assert!(screen.contains(said), "the screen says {said:?}:\n{screen}");
     }
     insta::assert_snapshot!("hex_records", snapshot_rows_on(&mut app, 3..29, (140, 34)));
+    app.handle_key(KeyEvent::from(KeyCode::Char('f')));
+    assert_eq!(app.hex.as_ref().map(|h| h.cursor), Some(base + 0x90));
+    let screen = draw_on(&mut app, true, (140, 34)).rows.join("\n");
+    assert!(screen.contains("string  \"record number 1\""), "{screen}");
 }
 
 /// A heap walk that read glibc's records: the main arena with a free chunk in

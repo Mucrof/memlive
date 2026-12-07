@@ -233,6 +233,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("x  Esc", "close the hex view"),
         key("", "each byte of a live block has the block's color behind it, darker, as the map colors it (c);"),
         key("", "glibc's chunk headers, the size words between blocks, are dimmed"),
+        key("", "the inspector reads the bytes from the cursor on as integers of 1 to 8 bytes, a double and a"),
+        key("", "C string; for a pointer, it and the line under the view name the block it points into"),
         key("", "in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
         key("", "moment shown, that cover the cursor; the title names their mark and how long before that"),
         key("", "moment they were kept"),

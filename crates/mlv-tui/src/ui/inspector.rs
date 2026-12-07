@@ -66,8 +66,12 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
     if let Some(cursor) = cursor {
         let cell_end = cursor.saturating_add(cell_bytes);
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
-        lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
-        lines.push(kv("", format!("…{cell_end:#x})")));
+        if app.hex.is_some() {
+            lines.extend(value_lines(app, &seen.hex_bytes, seen.hex_word, inner.width as usize));
+        } else {
+            lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
+            lines.push(kv("", format!("…{cell_end:#x})")));
+        }
         if let Some((start, end)) = app.selected_range().filter(|_| app.hex.is_none()) {
             lines.extend(selection_lines(app, start, end));
         }
@@ -164,6 +168,51 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
     f.render_widget(Paragraph::new(legend), bottom);
+}
+
+/// The value under the hex cursor, from `bytes`, read from the cursor on
+/// with the least significant byte first, as x86-64 and aarch64 store
+/// numbers: as integers of 1, 2, 4 and 8 bytes, signed too where that
+/// differs, as a double and as a C string. Then where `word`, the word
+/// that holds the cursor, points, if it points into a mapping.
+fn value_lines(app: &App, bytes: &[u8], word: Option<u64>, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let value = |n: usize| {
+        let mut le = [0u8; 8];
+        le[..n].copy_from_slice(bytes.get(..n)?);
+        Some(u64::from_le_bytes(le))
+    };
+    for n in [1usize, 2, 4, 8] {
+        let Some(v) = value(n) else { break };
+        let bits = n as u32 * 8;
+        let hex = format!("{v:#0w$x}", w = 2 * n + 2);
+        match n {
+            1 if v.to_le_bytes()[0].is_ascii_graphic() => {
+                lines.push(kv("u8", format!("{v}  {hex}  '{}'", v as u8 as char)))
+            }
+            8 => {
+                lines.push(kv("u64", v.to_string()));
+                lines.push(kv("", hex));
+            }
+            _ => lines.push(kv(&format!("u{bits}"), format!("{v}  {hex}"))),
+        }
+        // Negative as a signed integer: its two's complement value.
+        if v >> (bits - 1) & 1 == 1 {
+            let signed = ((v << (64 - bits)) as i64) >> (64 - bits);
+            lines.push(kv(&format!("i{bits}"), signed.to_string()));
+        }
+    }
+    if let Some(v) = value(8) {
+        lines.push(kv("f64", super::hex::float(v)));
+    }
+    if !bytes.is_empty() {
+        lines.push(kv("string", clip(&super::hex::c_string(bytes), width.saturating_sub(8))));
+    }
+    if let Some((target, what)) = word.and_then(|w| app.pointer_target(w)) {
+        lines.push(kv("pointer", format!("→ {target}")));
+        lines.push(kv("", clip(&what, width.saturating_sub(8))));
+    }
+    lines
 }
 
 /// The range selected with `v`: where it is, and what it holds.

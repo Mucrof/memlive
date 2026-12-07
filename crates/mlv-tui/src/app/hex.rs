@@ -7,9 +7,11 @@ use mlv_core::Model;
 use mlv_core::contents::{Capture, Missing, PageCopy};
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
+use mlv_core::units::format_size;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::App;
+use crate::heapview::{short_name, site_name};
 use crate::history::Mode;
 
 /// Bytes per line of the hex view.
@@ -193,16 +195,35 @@ impl App {
         }
     }
 
+    /// Where a pointer to `value` points: its address, and the block that
+    /// holds that byte, by its size and site and the byte's offset in it
+    /// ("24 B make_name +0x8"), or else the mapping, by its name and the
+    /// offset. `None` for a value that points into no mapping.
+    pub fn pointer_target(&self, value: u64) -> Option<(String, String)> {
+        let view = self.view();
+        let vma = view.vma_at(value).filter(|_| value != 0)?;
+        let target = format!("{value:#x}");
+        let heap = view.heap();
+        Some(match heap.at(value) {
+            Some((block, al)) => {
+                let site = site_name(heap, al.stack);
+                (target, format!("{} {} +{:#x}", format_size(al.size), short_name(&site), value - block))
+            }
+            None => (target, format!("{} +{:#x}", vma.display_name(), value - vma.start)),
+        })
+    }
+
     /// Follows the pointer in the word that holds the hex cursor, if it
     /// points into a mapping, to the very byte it names.
     fn follow_pointer(&mut self) {
         match self.hex_word() {
-            Ok(v) if self.view().vma_at(v).is_some() => {
-                self.hex_jump(v, true);
-                let name = self.view().vma_at(v).map(|m| m.display_name().to_string()).unwrap_or_default();
-                self.set_status(format!("followed {v:#x} into {name} (Backspace returns)"));
-            }
-            Ok(v) => self.set_status(format!("{v:#x} does not point into any mapping")),
+            Ok(v) => match self.pointer_target(v) {
+                Some((target, what)) => {
+                    self.hex_jump(v, true);
+                    self.set_status(format!("followed {target} to {what} (Backspace returns)"));
+                }
+                None => self.set_status(format!("{v:#x} does not point into any mapping")),
+            },
             Err(e) => self.set_status(e),
         }
     }
