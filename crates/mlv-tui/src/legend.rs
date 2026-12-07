@@ -21,7 +21,7 @@ use mlv_core::cells::BLOCK_EDGE_MAX_BYTES;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::app::App;
+use crate::app::{App, HexSource};
 use crate::heapview::{Solo, short_name};
 use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
 use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label};
@@ -258,6 +258,15 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
     let note = |text: &str| Line::styled(clip(text, width), dim());
     let mut footer = Vec::new();
     if seen.hex {
+        // In the past, the bytes of a capture taken before the moment
+        // shown, and the blocks of that moment, as everywhere on screen.
+        if let HexSource::Captured { ts, capture } = app.hex_source() {
+            let before = app.playhead().saturating_sub(ts) as f64 / 1e9;
+            if before >= 0.001 {
+                footer.push(note(&format!("bytes: kept at {}, {before:.1}s before;", capture.label)));
+                footer.push(note("  colors: blocks at this moment"));
+            }
+        }
         footer.push(note("behind a byte: its block's color, dark"));
         footer.push(note("underlined: a pointer, in the color of"));
         footer.push(note("  what it points to (f follows it)"));

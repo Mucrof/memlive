@@ -623,6 +623,7 @@ fn the_full_screen_timeline_zooms_in_until_the_marks_have_names() {
 /// Memory contents kept at a mark, in the hex view of a replay two seconds
 /// later: the bytes the capture copied, the mark that kept them and how long
 /// before the moment shown, and the lines it holds nothing for, saying why.
+/// The legend says that the colors are those of the moment shown.
 #[test]
 fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     use mlv_core::contents::{Capture, PageCopy};
@@ -660,6 +661,9 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     app.grid.bytes_per_cell = 16;
     app.jump_to(ARENA + 0xf60);
     app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    // The legend says that blocks are colored as at the moment shown.
+    let screen = draw(&mut app, true).rows.join("\n");
+    assert!(screen.contains("bytes: kept at mark 1, 2.0s before;"), "{screen}");
     // The hex view: its title, the end of the page copied, and the page
     // that was not.
     insta::assert_snapshot!("hex_contents_kept", snapshot_rows(&mut app, 3..19));
