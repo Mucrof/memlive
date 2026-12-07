@@ -1,0 +1,297 @@
+//! Drawing. Everything here reads the `App`. What it changes is what
+//! drawing finds out, such as the grid's size and scroll position (through
+//! `App::prepare_grid`), the rows each table shows, and that Help's
+//! messages were read.
+//!
+//! This module draws the frame, the tabs' row and the status line, and
+//! holds the helpers several panels use. Each panel and tab has a module:
+//!
+//! - `header`: the two lines at the top.
+//! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
+//!   take its place, and the minimap under the inspector.
+//! - `inspector`: the panel beside the map.
+//! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
+//!   `help`: the other tabs, with `findings` for the pointer scans and the
+//!   biographies the Events tab shows.
+
+use mlv_core::layout::cells_per_row_for;
+use mlv_core::units::format_size_short;
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Tabs};
+
+use crate::app::{App, PromptKind, Tab};
+use crate::history::Mode;
+use crate::paint::Seen;
+use crate::palette::to_color;
+use crate::timeview;
+use crate::ui::events::draw_events;
+use crate::ui::header::draw_header;
+use crate::ui::help::draw_help;
+use crate::ui::hex::draw_hex;
+use crate::ui::inspector::draw_inspector;
+use crate::ui::malloc::draw_malloc;
+use crate::ui::map::{draw_grid, gutter_width};
+use crate::ui::mappings::draw_mappings;
+use crate::ui::sites::draw_sites;
+use crate::ui::stats::draw_stats;
+use crate::ui::threads::draw_threads;
+
+mod events;
+mod findings;
+mod header;
+mod help;
+mod hex;
+mod inspector;
+mod malloc;
+mod map;
+mod mappings;
+mod minimap;
+mod sites;
+mod stats;
+mod threads;
+
+pub use map::{GHOST, flash_rgb, ghost_rgb};
+
+/// Narrowest inspector; it also takes the columns the grid cannot use,
+/// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
+/// legend.
+const INSPECTOR_WIDTH: u16 = 40;
+
+const INSPECTOR_MAX_WIDTH: u16 = 64;
+
+/// Below this width the inspector would squeeze the grid too much.
+const MIN_WIDTH_FOR_INSPECTOR: u16 = 90;
+
+/// From this terminal height on, the timeline draws the live heap and the
+/// rate of events under RSS; below it, RSS alone.
+const TALL_TIMELINE_FROM: u16 = 40;
+
+/// The cursor is bright red in every view. The kind, permission and page-state
+/// palettes avoid saturated red so that it stands out; in the per-object
+/// mode, whose hues come from hashes, the white brackets still tell it apart.
+pub(crate) const CURSOR_RGB: (u8, u8, u8) = (255, 30, 30);
+
+fn cursor_style(truecolor: bool) -> Style {
+    Style::new().fg(Color::White).bg(to_color(CURSOR_RGB, truecolor)).bold()
+}
+
+pub(crate) fn dim() -> Style {
+    Style::new().fg(Color::Indexed(244))
+}
+
+pub(crate) fn faint() -> Style {
+    Style::new().fg(Color::Indexed(238))
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    draw_in(f, f.area(), app);
+    scrub(f.buffer_mut());
+}
+
+/// Takes out of a frame what the terminal would act on instead of showing.
+/// Ratatui drops control characters, but when it draws a line or a table it
+/// keeps a character without width in the cell before it, and the
+/// bidirectional-text controls have none: text from the program (its name, a
+/// path, a function, a mark) could reorder what follows it on screen. Run on
+/// each frame once it is drawn.
+pub fn scrub(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().any(mlv_core::text::is_unsafe) {
+            let kept: String = cell.symbol().chars().filter(|&c| !mlv_core::text::is_unsafe(c)).collect();
+            cell.set_symbol(if kept.is_empty() { " " } else { &kept });
+        }
+    }
+}
+
+/// Draws `app` into `area` of the frame (all of it but the process bar,
+/// when several processes are shown).
+pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
+    if app.time_view.is_some() {
+        // The full-screen timeline takes the place of the tab and the
+        // panel.
+        let [header, tabs, body, status] =
+            Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
+                .areas(area);
+        if let Some(view) = app.time_view.as_mut() {
+            view.columns = body.width.saturating_sub(2 + timeview::GUTTER);
+        }
+        timeview::draw_full(f, body, app);
+        app.update_rates();
+        draw_header(f, header, app);
+        draw_tabs(f, tabs, app);
+        draw_status(f, status, app);
+        return;
+    }
+    // The timeline's three curves when there is room for them and a map.
+    let timeline_rows = if area.height >= TALL_TIMELINE_FROM { 6 } else { 4 };
+    let [header, tabs, body, timeline, status] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(timeline_rows),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    // The body goes first: drawing the grid re-fits the granularity, which
+    // the header then reports.
+    match app.tab {
+        Tab::Map => {
+            if body.width >= MIN_WIDTH_FOR_INSPECTOR {
+                let side_width = inspector_width(app, body.width);
+                let [grid, side] =
+                    Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
+                let seen = draw_map_body(f, grid, app);
+                draw_inspector(f, side, app, &seen);
+            } else {
+                draw_map_body(f, body, app);
+            }
+        }
+        Tab::Mappings => draw_mappings(f, body, app),
+        Tab::Sites => draw_sites(f, body, app),
+        Tab::Stats => draw_stats(f, body, app),
+        Tab::Malloc => draw_malloc(f, body, app),
+        Tab::Threads => draw_threads(f, body, app),
+        Tab::Events => draw_events(f, body, app),
+        Tab::Help => draw_help(f, body, app),
+    }
+    app.update_rates();
+    draw_header(f, header, app);
+    draw_tabs(f, tabs, app);
+    timeview::draw_panel(f, timeline, app);
+    draw_status(f, status, app);
+}
+
+/// What the map draws, for the legend.
+fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
+    if app.hex.is_some() { draw_hex(f, area, app) } else { draw_grid(f, area, app) }
+}
+
+/// The grid uses a power of two of cells per row, so it rarely fills its
+/// area exactly: the inspector takes what is left over, up to
+/// [`INSPECTOR_MAX_WIDTH`].
+fn inspector_width(app: &App, body_width: u16) -> u16 {
+    let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
+    // Borders and gutter.
+    let fixed = 2 + gutter_width(app);
+    let cells = body_width.saturating_sub(INSPECTOR_WIDTH + fixed) / cell_w;
+    let grid = fixed + cells_per_row_for(cells as u64) as u16 * cell_w;
+    body_width.saturating_sub(grid).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH)
+}
+
+fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
+    let titles = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title()));
+    let selected = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
+    f.render_widget(
+        Tabs::new(titles)
+            .select(selected)
+            .style(dim())
+            .highlight_style(Style::new().fg(Color::White).bold().underlined()),
+        area,
+    );
+}
+
+pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
+    if let Some(cell) = buf.cell_mut((x, y)) {
+        cell.set_symbol(symbol).set_style(style);
+    }
+}
+
+pub(crate) fn thread_label(app: &App, tid: u32) -> String {
+    match app.view().threads().get(&tid) {
+        Some(t) => format!("{tid} {}", t.name),
+        None => tid.to_string(),
+    }
+}
+
+/// `text` cut to `width` characters, with an ellipsis if it was longer.
+pub(crate) fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn table_block(title: String) -> Block<'static> {
+    Block::bordered().title(title).border_style(faint())
+}
+
+/// 1234567 as "1.2M", for rates.
+pub(crate) fn format_count(v: f64) -> String {
+    match v {
+        v if v >= 1e6 => format!("{:.1}M", v / 1e6),
+        v if v >= 1e3 => format!("{:.1}k", v / 1e3),
+        v => format!("{v:.0}"),
+    }
+}
+
+fn signed_size(v: i64) -> String {
+    if v >= 0 {
+        format!("+{}", format_size_short(v as u64))
+    } else {
+        format!("-{}", format_size_short(v.unsigned_abs()))
+    }
+}
+
+/// "▶ ×2 +12.3s" and friends: where the view stands in time.
+pub(crate) fn time_state(app: &App) -> String {
+    let at = app.timeline.rel(app.playhead());
+    // How far the view is behind the present. The present keeps moving while
+    // the view is paused, so this keeps growing, as it should.
+    let behind = (app.timeline.rel(app.shared_present()) - at).max(0.0);
+    // Held (`T`): nothing that counts on while the clock runs.
+    if app.timeline_held() {
+        let what = if matches!(app.mode, Mode::Frozen(_)) { "PAUSED" } else { "PAST" };
+        let icon = if matches!(app.mode, Mode::History { playing: true, .. }) { "▶" } else { "❚❚" };
+        return format!("{icon} {what} +{at:.1}s, timeline held (T)");
+    }
+    match &app.mode {
+        Mode::History { playing, speed } => {
+            let icon = if *playing { "▶" } else { "❚❚" };
+            let speed = if *playing { format!(" ×{speed}") } else { String::new() };
+            if app.replay {
+                format!("{icon} REPLAY{speed} +{at:.1}s")
+            } else {
+                format!("{icon} PAST{speed} −{behind:.1}s behind live")
+            }
+        }
+        Mode::Frozen(_) => format!("❚❚ PAUSED −{behind:.1}s behind live"),
+        Mode::Live => format!("● LIVE +{at:.1}s"),
+    }
+}
+
+fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+    let line = if let Some(p) = &app.prompt {
+        let label = match p.kind {
+            PromptKind::Goto => "go to (hex address, mapping, function or variable): ",
+            PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ",
+            PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ",
+            PromptKind::EventFilter => "show events: ",
+        };
+        Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(p.input.clone()), "█".into()])
+    } else if let Some(s) = app.status() {
+        Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow))
+    } else {
+        let hints = match app.tab {
+            _ if app.time_view.is_some() => {
+                " h l cursor  H L ×8  Home End  + - zoom  0 whole session  ' \" marks  Enter show that moment  a scale  t Esc close"
+            }
+            Tab::Map if app.hex.is_some() && app.following() && app.capturer.is_some() => {
+                " hjkl move  f follow pointer  Backspace back  g address  X keep in the recording  x close  q quit"
+            }
+            Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
+            Tab::Map => {
+                " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  f bars  b contour  D dense  C hilbert  x hex  ? help"
+            }
+            Tab::Mappings => " j/k select  Enter show on map  s sort  Tab next tab  q quit",
+            _ => " j/k scroll  Tab next tab  ? help  q quit",
+        };
+        Line::styled(hints, dim())
+    };
+    f.render_widget(Paragraph::new(line), area);
+}

@@ -1,0 +1,543 @@
+//! The inspector beside the map: what the cursor's cell or the selection
+//! holds, its blocks and their call stacks, who made its memory, its
+//! pages, the stack of a thread, and the wrong frees there.
+
+use mlv_core::heap::{HeapErrorKind, TCACHE_STRUCT, WALKED};
+use mlv_core::pages::{PAGE_SIZE, PageFlags};
+use mlv_core::units::{format_size, format_size_short};
+use mlv_core::walk::ChunkState;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph, Wrap};
+
+use crate::app::App;
+use crate::heapview::{
+    BLOCK_LIST_MAX_CELL, CellBlock, call_site_name, cell_blocks, error_summary, settled_errors, short_name, site_name,
+    stack_line,
+};
+use crate::legend;
+use crate::paint::{FillOf, Look, Seen};
+use crate::palette::to_color;
+use crate::ui::map::cell_style;
+use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_image, minimap_lines};
+use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
+
+/// Lines of the inspector kept for the description of the cursor's cell
+/// when the legend is long.
+const INSPECTOR_MIN_LINES: u16 = 16;
+
+fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(value.into())])
+}
+
+pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
+    let block = Block::bordered().title(" inspect ").border_style(faint());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
+    let legend = legend::lines(app, seen, inner.width as usize, budget, std::time::Instant::now());
+    let minimap_rows: u16 = if app.minimap && inner.height >= 30 { MINIMAP_ROWS } else { 0 };
+    let [top, map_area, bottom] = Layout::vertical([
+        Constraint::Min(4),
+        Constraint::Length(if minimap_rows > 0 { minimap_rows + 2 } else { 0 }),
+        Constraint::Length(legend.len() as u16 + 1),
+    ])
+    .areas(inner);
+    if minimap_rows > 0 {
+        match crate::graphics::graphics() {
+            // An image where the terminal shows images.
+            Some(g) => draw_minimap_image(f, map_area, app, g),
+            None => {
+                let lines = minimap_lines(app, map_area.width as usize, minimap_rows as usize);
+                f.render_widget(Paragraph::new(lines), map_area);
+            }
+        }
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let geom = app.geometry();
+    // With the hex view open, describe the word under the hex cursor.
+    let (cursor, cell_bytes) = match &app.hex {
+        Some(h) => (Some(h.cursor), 8),
+        None => (app.grid.cursor, geom.bytes_per_cell),
+    };
+    if let Some(cursor) = cursor {
+        let cell_end = cursor.saturating_add(cell_bytes);
+        lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
+        lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
+        lines.push(kv("", format!("…{cell_end:#x})")));
+        if let Some((start, end)) = app.selected_range().filter(|_| app.hex.is_none()) {
+            lines.extend(selection_lines(app, start, end));
+        }
+        if let Some(look) = &seen.cursor {
+            lines.extend(look_lines(app, look));
+        }
+        lines.extend(error_lines(app, cursor, cell_end, inner.width as usize));
+        lines.extend(page_lines(app, cursor, cell_end));
+        let blocks = block_lines(app, cursor, cell_end, inner.width as usize);
+        let no_blocks = blocks.is_empty();
+        lines.extend(blocks);
+        lines.push(Line::raw(""));
+        let at_start = app.view().vma_at(cursor);
+        let shown = at_start.or_else(|| app.view().overlapping(cursor, cell_end).next());
+        match shown {
+            Some(v) => {
+                if at_start.is_none() {
+                    lines.push(Line::styled("(cell start unmapped; first mapping in it)", dim()));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("mapping ", dim()),
+                    Span::raw(v.display_name().to_string()).bold(),
+                ]));
+                lines.push(kv("range", format!("{:#x}", v.start)));
+                lines.push(kv("", format!("…{:#x}", v.end)));
+                lines.push(kv("size", format!("{}  {}  {}", format_size(v.len()), v.perms, v.kind.label())));
+                lines.extend(origin_lines(app, cursor, cell_end, no_blocks, inner.width as usize));
+                lines.extend(stack_lines(app, cursor, v));
+                if v.is_file_backed() {
+                    lines.push(kv("file", format!("offset {:#x}", v.offset)));
+                    lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
+                }
+                let in_ram = app.view().residency().counts(v.start, v.end);
+                if in_ram.known > 0 {
+                    lines.push(kv(
+                        "in RAM",
+                        format!(
+                            "{} of {}",
+                            format_size_short(in_ram.resident() * PAGE_SIZE),
+                            format_size_short(v.len())
+                        ),
+                    ));
+                }
+                match app.view().usage(v) {
+                    Some(u) => {
+                        lines
+                            .push(kv("RSS", format!("{}  PSS {}", format_size_short(u.rss), format_size_short(u.pss))));
+                        lines.push(kv(
+                            "",
+                            format!("anon {}  swap {}", format_size_short(u.anonymous), format_size_short(u.swap)),
+                        ));
+                        lines.push(kv(
+                            "",
+                            format!("private {}  shared {}", format_size_short(u.private), format_size_short(u.shared)),
+                        ));
+                        if u.anon_huge > 0 {
+                            lines.push(kv("THP", format_size_short(u.anon_huge)));
+                        }
+                    }
+                    None if app.view().has_usage() => lines.push(kv("RSS", "changed since last smaps sample")),
+                    None => lines.push(kv("RSS", "no smaps sample (disabled or pending)")),
+                }
+            }
+            None => {
+                lines.push(Line::styled("nothing mapped in this cell", dim()));
+                if let Some(p) = app.view().prev_vma(cursor) {
+                    lines.push(kv("before", format!("{} ends", p.display_name())));
+                    lines.push(kv("", format!("{} below", format_size(cursor.saturating_sub(p.end)))));
+                }
+                if let Some(n) = app.view().next_vma(cursor) {
+                    lines.push(kv("after", format!("{} starts", n.display_name())));
+                    lines.push(kv("", format!("{} above", format_size(n.start - cursor))));
+                }
+            }
+        }
+        let touching: Vec<_> = app.view().overlapping(cursor, cell_end).collect();
+        if touching.len() > 1 {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!("{} mappings share this cell:", touching.len()), dim()));
+            for v in touching.iter().take(8) {
+                lines.push(Line::raw(format!(
+                    " {} {} {}",
+                    format_size_short(v.len()),
+                    v.perms,
+                    v.display_name().rsplit('/').next().unwrap_or("")
+                )));
+            }
+            if touching.len() > 8 {
+                lines.push(Line::styled(format!(" … and {} more", touching.len() - 8), dim()));
+            }
+        }
+    } else {
+        lines.push(Line::styled("no data yet", dim()));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
+    f.render_widget(Paragraph::new(legend), bottom);
+}
+
+/// The range selected with `v`: where it is, and what it holds.
+fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    let mark = Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold();
+    let mut lines = vec![
+        Line::from(vec![Span::styled(format!("{:<8}", "select"), mark), Span::raw(format!("{start:#x}"))]),
+        kv("", format!("…{end:#x}) {}", format_size(end - start))),
+    ];
+    let mapped: u64 = app.view().overlapping(start, end).map(|v| v.end.min(end) - v.start.max(start)).sum();
+    let pages = app.view().residency().counts(start, end);
+    let mut what = vec![format!("{} mapped", format_size_short(mapped))];
+    if pages.known > 0 {
+        what.push(format!("{} in RAM", format_size_short(pages.resident() * PAGE_SIZE)));
+    }
+    lines.push(kv("", what.join(", ")));
+    let heap = app.view().heap();
+    if heap.since_ns.is_some() {
+        let s = heap.summary(start, end);
+        if s.count > 0 {
+            lines.push(kv("", format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)));
+        }
+    }
+    lines.push(kv("keys", "Z fit · B its history"));
+    lines.push(kv("", "p who points in · v, Esc end"));
+    lines
+}
+
+/// How the cursor's cell looks on the map, which the cursor hides, and
+/// what its color, shade and bar say: the legend's entry for it, in words.
+fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
+    let (style, glyph) = cell_style(look, app.truecolor);
+    let glyph = if app.grid.dense { "█" } else { glyph };
+    let mut why = Vec::new();
+    if look.unknown && !app.grid.dense {
+        why.push("contents unknown".to_string());
+    }
+    if let Some(step) = look.in_ram {
+        why.push(step.phrase().to_string());
+    }
+    if let Some(fill) = look.fill.filter(|_| !look.unknown && !look.unscanned()) {
+        let of = match fill.of {
+            FillOf::Mapped => "mapped",
+            FillOf::LiveBlocks => "in live blocks",
+        };
+        why.push(format!("{} {of}", fill.level.phrase()));
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("{:<8}", "looks"), dim()),
+        Span::styled(glyph.repeat(2), style),
+        Span::raw(format!(" {}", legend::hue_label(app, &look.hue))),
+    ])];
+    if !why.is_empty() {
+        lines.push(kv("", why.join(", ")));
+    }
+    lines
+}
+
+/// The traced heap blocks in the cursor's cell: for a small cell each block
+/// with its size, age, thread and site, and the call stack of the one picked
+/// with `i`; for a large one the totals.
+fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
+    let heap = app.view().heap();
+    if heap.since_ns.is_none() {
+        return Vec::new();
+    }
+    let s = heap.summary(start, end);
+    let mut lines = Vec::new();
+    if s.allocated == 0 && s.known_free == 0 && heap.pool_blocks_in(start, end).next().is_none() {
+        return lines;
+    }
+    lines.push(kv(
+        "heap",
+        format!(
+            "{} in {} blocks, {} known free",
+            format_size_short(s.allocated),
+            s.count,
+            format_size_short(s.known_free)
+        ),
+    ));
+    if end - start > BLOCK_LIST_MAX_CELL {
+        if s.allocated > 0 {
+            lines.push(kv("mostly", short_name(&site_name(heap, s.top_stack)).to_string()));
+        }
+        return lines;
+    }
+    let now = app.view().last_ts_ns();
+    let blocks = cell_blocks(heap, start, end);
+    let picked = app.picked_block(start).min(blocks.len().saturating_sub(1));
+    // Five blocks at a time, the picked one among them.
+    const SHOWN: usize = 5;
+    let first = (picked + 1).saturating_sub(SHOWN);
+    if first > 0 {
+        lines.push(Line::styled(format!("… {first} blocks before"), dim()));
+    }
+    for (i, b) in blocks.iter().enumerate().skip(first).take(SHOWN) {
+        // A block a heap walk found has no age, thread or site of its own.
+        let (when, site) = match (&b.pool, b.stack) {
+            (Some(pool), _) => (format!("pool {pool} t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string()),
+            (None, WALKED) => {
+                (format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
+            }
+            (None, TCACHE_STRUCT) => (
+                format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)),
+                format!("glibc's per-thread cache of thread {}", thread_label(app, b.tid)),
+            ),
+            (None, _) => {
+                let age = now.saturating_sub(b.born_ns) as f64 / 1e9;
+                (format!("{age:.1}s t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string())
+            }
+        };
+        let mark = if blocks.len() > 1 && i == picked { "▸" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(mark, Style::new().fg(Color::Yellow).bold()),
+            Span::styled(format!("{:#x} ", b.addr), Style::new().fg(Color::White)),
+            Span::raw(format!("{} ", format_size_short(b.size))),
+            Span::styled(when, dim()),
+        ]));
+        lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
+    }
+    let after = blocks.len().saturating_sub(first + SHOWN);
+    if after > 0 {
+        lines.push(Line::styled(format!("… and {after} more blocks"), dim()));
+    }
+    if let Some(b) = blocks.get(picked) {
+        lines.extend(call_stack_lines(heap, b, blocks.len(), width));
+    }
+    // Where glibc keeps the free memory here, as the latest walk found it.
+    let free: Vec<_> = heap.walked_free_in(start, end).collect();
+    for &(s, e, state) in free.iter().take(2) {
+        let at = heap.last_walk.map(|w| format!(", as the walk at +{:.1}s found it", app.timeline.rel(w.ts_ns)));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{s:#x} "), Style::new().fg(Color::White)),
+            Span::raw(format!("{} free", format_size_short(e - s))),
+            Span::styled(at.unwrap_or_default(), dim()),
+        ]));
+        lines.push(Line::styled(format!("  {}", free_chunk_place(app, state)), dim()));
+    }
+    if free.len() > 2 {
+        lines.push(Line::styled(format!("… and {} more free chunks", free.len() - 2), dim()));
+    }
+    lines
+}
+
+/// Most frames of a call stack the inspector shows.
+const INSPECTOR_FRAMES: usize = 12;
+
+/// The call stack of a block, innermost frame first: the frames inside the
+/// allocator dimmed, the site bold, then its callers.
+fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width: usize) -> Vec<Line<'static>> {
+    let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
+    // Said here too: the inspector may lack the rows to reach the stack's end.
+    let cut = if st.cut { format!(", cut at {}", st.frames.len()) } else { String::new() };
+    let which = if of > 1 { format!("{:#x}{cut} (i: next)", b.addr) } else { format!("{:#x}{cut}", b.addr) };
+    let mut lines = vec![kv("stack", which)];
+    for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
+        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let style = match st.site_frame {
+            Some(site) if i == site => Style::new().bold(),
+            Some(site) if i < site => dim(),
+            _ => Style::new(),
+        };
+        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+    }
+    if let Some(end) = stack_end(st, INSPECTOR_FRAMES) {
+        lines.push(Line::styled(clip(&end, width), dim()));
+    } else if st.names.is_empty() {
+        lines.push(Line::styled("  (naming the frames…)", dim()));
+    }
+    lines
+}
+
+/// What follows the first `shown` frames of a stack: how many more it has,
+/// and whether it was cut, its outer callers missing (it went deeper than
+/// the frames kept).
+fn stack_end(st: &mlv_core::heap::Stack, shown: usize) -> Option<String> {
+    let more = st.frames.len().saturating_sub(shown);
+    let n = st.frames.len();
+    match (more, st.cut) {
+        (0, false) => None,
+        (0, true) => Some(format!("  … cut at {n} frames: the callers above not kept")),
+        (more, false) => Some(format!("  … {more} more frames")),
+        (more, true) => Some(format!("  … {more} more frames, cut at {n}: the callers above not kept")),
+    }
+}
+
+/// Most frames of the call stack that made a mapping the inspector shows.
+const ORIGIN_FRAMES: usize = 8;
+
+/// Who made the memory under the cursor: the traced call, the function that
+/// made it, its thread and time; and the call stack, innermost first, the C
+/// library's and the allocator's frames dimmed and the call site bold, unless
+/// the cell holds blocks whose own stacks the inspector shows.
+fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize) -> Vec<Line<'static>> {
+    let view = app.view();
+    let Some(o) = view.origin_at(start).or_else(|| view.origins_in(start, end).next()) else { return Vec::new() };
+    let mut lines = vec![
+        kv(
+            "made by",
+            clip(&format!("{} in {}", o.call.name(), call_site_name(view, o.stack)), width.saturating_sub(8)),
+        ),
+        kv(
+            "",
+            clip(
+                &format!("thread {}, +{:.1}s", thread_label(app, o.tid), app.timeline.rel(o.ts_ns)),
+                width.saturating_sub(8),
+            ),
+        ),
+    ];
+    let Some(st) = view.heap().stack(o.stack).filter(|st| with_stack && !st.frames.is_empty()) else { return lines };
+    if st.cut {
+        lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
+    }
+    let site = view.call_site(o.stack);
+    for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
+        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let style = match site {
+            Some(s) if i == s => Style::new().bold(),
+            Some(s) if i < s => dim(),
+            None => dim(),
+            _ => Style::new(),
+        };
+        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+    }
+    if let Some(end) = stack_end(st, ORIGIN_FRAMES) {
+        lines.push(Line::styled(clip(&end, width), dim()));
+    }
+    lines
+}
+
+/// Where a free chunk is kept, in words.
+pub(super) fn free_chunk_place(app: &App, state: ChunkState) -> String {
+    match state {
+        ChunkState::Tcache { tid } if tid != 0 => format!("in the cache (tcache) of thread {}", thread_label(app, tid)),
+        ChunkState::Tcache { .. } => "in a thread's cache (tcache)".into(),
+        ChunkState::Binned => "in a bin of its arena".into(),
+        ChunkState::Top => "the top of its arena, where new chunks are cut".into(),
+        other => other.describe(),
+    }
+}
+
+/// What the inspector says about a thread stack under the cursor: whose it
+/// is, and how deep the thread uses it. A stack grows down from its end.
+fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let depth = |tid: u32, top: u64| {
+        let t = app.view().threads().get(&tid)?;
+        let now = t.sp.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp))?;
+        let deepest = t.sp_lowest.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp)).unwrap_or_default();
+        Some(kv("depth", format!("{now} now, {deepest} deepest")))
+    };
+    if v.name.as_deref() == Some("[stack]") {
+        lines.push(kv("thread", format!("{} (main)", thread_label(app, app.target.pid))));
+        lines.extend(depth(app.target.pid, v.end));
+        return lines;
+    }
+    let Some(st) = app.view().stack_in_mapping_of(cursor) else { return lines };
+    let who = match st.owner {
+        Some(tid) => thread_label(app, tid),
+        None => format!("none: cached by glibc (last {})", thread_label(app, st.last_owner)),
+    };
+    if cursor >= st.end {
+        lines.push(kv("part", "thread descriptor and static TLS"));
+    } else if st.exact {
+        lines.push(kv("part", format!("thread stack, {}", format_size_short(st.end - st.start))));
+    } else {
+        // Created before tracing started: bounds are the whole mapping.
+        lines.push(kv("part", format!("thread stack, {} mapping", format_size_short(st.end - st.start))));
+    }
+    lines.push(kv("thread", who));
+    if let Some(tid) = st.owner {
+        lines.extend(depth(tid, st.end));
+    }
+    lines
+}
+
+/// Residency of the cursor's cell: one page described exactly, or counts.
+fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    let page_start = start - start % PAGE_SIZE;
+    let page_end = end.next_multiple_of(PAGE_SIZE);
+    let mapped: u64 =
+        app.view().overlapping(page_start, page_end).map(|v| v.end.min(page_end) - v.start.max(page_start)).sum();
+    let mapped_pages = mapped / PAGE_SIZE;
+    if mapped_pages == 0 {
+        return Vec::new();
+    }
+    if mapped_pages == 1 {
+        let text = match app.view().residency().page(page_start) {
+            None => "not scanned yet".to_string(),
+            Some(f) => {
+                let mut parts = Vec::new();
+                if f.has(PageFlags::PRESENT) {
+                    parts.push(if f.has(PageFlags::ZERO) { "zero page" } else { "in RAM" });
+                } else if f.has(PageFlags::SWAPPED) {
+                    parts.push("swapped out");
+                } else {
+                    parts.push("not resident");
+                }
+                if f.has(PageFlags::FILE) {
+                    parts.push("file/shared");
+                }
+                if f.has(PageFlags::HUGE) {
+                    parts.push("huge page");
+                }
+                if f.has(PageFlags::GUARD) {
+                    parts.push("guard");
+                }
+                parts.join(", ")
+            }
+        };
+        return vec![kv("page", text)];
+    }
+    let c = app.view().residency().counts(page_start, page_end);
+    if c.known == 0 {
+        return vec![kv("pages", format!("{mapped_pages} mapped, not scanned yet"))];
+    }
+    let mut out = vec![kv("pages", format!("{}/{} in RAM", c.resident(), mapped_pages))];
+    let mut extra = Vec::new();
+    for (n, label) in [(c.swapped, "swapped"), (c.zero, "zero"), (c.huge, "THP"), (c.file, "file")] {
+        if n > 0 {
+            extra.push(format!("{n} {label}"));
+        }
+    }
+    if c.known < mapped_pages {
+        extra.push(format!("{} unscanned", mapped_pages - c.known));
+    }
+    if !extra.is_empty() {
+        out.push(kv("", extra.join(", ")));
+    }
+    out
+}
+
+/// Allocation sites by live bytes: every stack whose first frame outside the
+/// allocator is the same function, together. The latest wrong free at an
+/// address in `[start, end)`, with the stacks of the frees, for the inspector.
+fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
+    let heap = app.view().heap();
+    let Some(e) = settled_errors(heap, app.errors_now()).filter(|e| (start..end).contains(&e.addr)).last() else {
+        return Vec::new();
+    };
+    let red = Style::new().fg(Color::Indexed(203)).bold();
+    let n = 6;
+    let wrap = |s: String| -> String {
+        if s.chars().count() > width.saturating_sub(10) && width > 20 {
+            s.chars().take(width - 11).collect::<String>() + "…"
+        } else {
+            s
+        }
+    };
+    let mut lines = vec![
+        Line::styled(error_summary(e), red),
+        kv("by", format!("thread {} at +{:.3}s", e.tid, app.timeline.rel(e.ts_ns))),
+        kv("", wrap(stack_line(heap, e.stack, n))),
+    ];
+    match &e.kind {
+        HeapErrorKind::DoubleFree { first: Some(f) } => {
+            lines.push(kv("before", format!("thread {} at +{:.3}s", f.tid, app.timeline.rel(f.ts_ns))));
+            lines.push(kv("", wrap(stack_line(heap, f.stack, n))));
+        }
+        HeapErrorKind::DoubleFree { first: None } => {
+            lines.push(Line::styled(
+                "the free before is older than the heap keeps: B tells the address's history",
+                dim(),
+            ));
+        }
+        HeapErrorKind::Inside { block, size, born_ns, tid, stack } => {
+            lines.push(kv(
+                "block",
+                format!("{block:#x}, {} from thread {tid} at +{:.3}s", format_size(*size), app.timeline.rel(*born_ns)),
+            ));
+            lines.push(kv("", wrap(stack_line(heap, *stack, n))));
+        }
+        HeapErrorKind::NotABlock => {}
+    }
+    lines.push(Line::raw(""));
+    lines
+}

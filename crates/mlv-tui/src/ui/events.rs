@@ -1,0 +1,200 @@
+//! The Events tab: the event log through its filter.
+
+use mlv_core::units::{addr_width, format_size_short};
+use mlv_core::{Body, Event};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::App;
+use crate::heapview::call_site_name;
+use crate::ui::findings::{draw_biography, draw_findings};
+use crate::ui::header::exit_text;
+use crate::ui::{dim, table_block};
+
+/// Seconds from where the timeline begins, as the timeline counts them.
+pub(super) fn rel_secs(app: &App, ts: u64) -> f64 {
+    app.timeline.rel(ts)
+}
+
+pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
+    let t = Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim());
+    let (tag, color, text) = match &e.body {
+        Body::Map { vma: v, .. } => (
+            "map   ",
+            Color::Green,
+            format!(
+                "{:0aw$x}-{:0aw$x} {} {:>7} {}",
+                v.start,
+                v.end,
+                v.perms,
+                format_size_short(v.len()),
+                v.display_name()
+            ),
+        ),
+        Body::Unmap { start, len, .. } => {
+            ("unmap ", Color::Red, format!("{start:0aw$x}-{:0aw$x}      {:>7}", start + len, format_size_short(*len)))
+        }
+        Body::ThreadStart { tid, name } => ("thread", Color::Cyan, format!("{tid} started ({name})")),
+        Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
+        Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
+        Body::Fork { child, name } => ("child ", Color::Cyan, format!("process {child} started ({name})")),
+        Body::Exec { name } => ("exec  ", Color::White, format!("executed {name}: a new epoch")),
+        Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
+        Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
+        Body::Contents(c) => (
+            "kept  ",
+            Color::Yellow,
+            format!(
+                "{:0aw$x}-{:0aw$x}      {:>7} contents at {}: {} in RAM, copied",
+                c.start,
+                c.end,
+                format_size_short(c.end - c.start),
+                c.label,
+                format_size_short(c.copied())
+            ),
+        ),
+        Body::Protect { start, len, perms, .. } => (
+            "prot  ",
+            Color::Magenta,
+            format!("{start:0aw$x}-{:0aw$x} {perms} {:>7}", start + len, format_size_short(*len)),
+        ),
+        Body::Remap { old_start, old_len, new_start, new_len, .. } => (
+            "remap ",
+            Color::Green,
+            format!(
+                "{old_start:0aw$x}+{} -> {new_start:0aw$x}+{}",
+                format_size_short(*old_len),
+                format_size_short(*new_len)
+            ),
+        ),
+        Body::Discard { start, len, .. } => (
+            "discrd",
+            Color::Blue,
+            format!("{start:0aw$x}-{:0aw$x}      {:>7} pages dropped", start + len, format_size_short(*len)),
+        ),
+        Body::ThreadStack { tid, start, end, .. } => (
+            "stack ",
+            Color::Cyan,
+            format!("{start:0aw$x}-{end:0aw$x} {:>12} for thread {tid}", format_size_short(end - start)),
+        ),
+        // The kernel's expected second report of a first free is listed,
+        // but not in the color of a loss.
+        Body::Lost { loss, count } if !loss.noted() => {
+            ("lost  ", Color::DarkGray, format!("{count} {}", loss.describe()))
+        }
+        Body::Lost { loss, count } => ("LOST  ", Color::Red, format!("{count} {}", loss.describe())),
+        Body::Warning { from, text } => ("warn  ", Color::Yellow, format!("{}: {text}", from.describe())),
+        Body::Fault { from, text, .. } => ("FAILED", Color::Red, format!("{} stopped: {text}", from.describe())),
+        Body::Collection { method } => ("method", Color::Yellow, format!("collection now: {method}")),
+        Body::Usage(_)
+        | Body::Counters(_)
+        | Body::PageRuns { .. }
+        | Body::Rss { .. }
+        | Body::StackPointer { .. }
+        | Body::VmaSync { .. }
+        | Body::Synced { .. }
+        | Body::Alloc { .. }
+        | Body::Free { .. }
+        | Body::Realloc { .. }
+        | Body::Stack { .. }
+        | Body::StackNames { .. }
+        | Body::TracerCost { .. }
+        | Body::HeapWalk(_)
+        | Body::PoolAlloc { .. }
+        | Body::PoolFree { .. }
+        | Body::Accesses { .. }
+        | Body::Sharing { .. } => ("", Color::Reset, String::new()),
+        Body::HeapTraced { from_start: false } => {
+            ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())
+        }
+        Body::HeapTraced { from_start: true } => {
+            ("heap  ", Color::Yellow, "allocation tracing started with the program".into())
+        }
+    };
+    // While tracing, a change found only by comparing with /proc is either
+    // something events cannot see (a file name, the main stack growing) or
+    // a missed event: mark it as such.
+    let text = if e.src == mlv_core::Source::Reconcile && (app.view().is_traced() || app.view().calls_traced()) {
+        format!("{text}  (from /proc)")
+    } else {
+        text
+    };
+    // A traced change of the address space says which code made it.
+    let text = match e.body.call_stack() {
+        Some(stack) => format!("{text}  ← {}", call_site_name(app.view(), stack)),
+        None => text,
+    };
+    // Traced events know which thread made the change.
+    let tid = if e.tid != 0 { format!("{:>7} ", e.tid) } else { "        ".to_string() };
+    Line::from(vec![
+        t,
+        Span::styled(tid, dim()),
+        Span::styled(format!("{tag} "), Style::new().fg(color)),
+        Span::raw(text),
+    ])
+}
+
+pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
+    let height = area.height.saturating_sub(2) as usize;
+    app.grid.rows_visible = height.max(1) as u64;
+    if app.findings.is_some() {
+        draw_findings(f, area, app);
+        return;
+    }
+    if app.biography.is_some() {
+        draw_biography(f, area, app);
+        return;
+    }
+    let log = app.view().event_log();
+    let shown = app.events_shown();
+    let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let end = shown.len().saturating_sub(app.events_scroll);
+    let start = end.saturating_sub(height);
+    let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, aw)).collect();
+    let follow = if app.events_scroll == 0 { "following" } else { "scrolled (End to follow)" };
+    let source = if app.view().is_traced() {
+        "traced through eBPF: every change, with the thread and code that made it"
+    } else if app.view().calls_traced() {
+        "the program's own calls from the agent; the C library's from /proc snapshots"
+    } else {
+        "from /proc snapshots: changes shorter than one poll are not seen"
+    };
+    let title = if app.events_filter.is_empty() {
+        format!(" events · {} kept · {follow} · {source} · f filters ", log.len())
+    } else {
+        // The log keeps no allocator calls: the recording has them, and B reads
+        // them for a range.
+        let range = app.events_filter.range_with(app.cursor_cell());
+        let hint = if range.is_some() { " · B: its whole history, allocations included" } else { "" };
+        format!(
+            " events · {} of {} kept · {} · {follow}{hint} · f, Esc clears ",
+            shown.len(),
+            log.len(),
+            filter_label(app)
+        )
+    };
+    if shown.is_empty() && !app.events_filter.is_empty() {
+        lines.push(Line::styled(" nothing in the log passes the filter", dim()));
+        lines.push(Line::styled(
+            " the log keeps changes to mappings and threads, not allocator calls: B reads a range's whole history",
+            dim(),
+        ));
+    }
+    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// The Events tab's filter in words, with the range it stands for.
+pub(super) fn filter_label(app: &App) -> String {
+    let f = &app.events_filter;
+    match f.range_with(app.cursor_cell()) {
+        Some((s, e)) if f.range == crate::eventfilter::Range::Cell => {
+            let rest = f.text.split_whitespace().filter(|w| !matches!(*w, "cell" | "here")).collect::<Vec<_>>();
+            let rest = if rest.is_empty() { String::new() } else { format!(" {}", rest.join(" ")) };
+            format!("cell {s:#x}+{}{rest}", format_size_short(e - s))
+        }
+        _ => f.text.clone(),
+    }
+}

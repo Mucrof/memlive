@@ -1,0 +1,224 @@
+//! What the Events tab shows in place of the log: the findings of a
+//! pointer scan, and the biography of an address range.
+
+use mlv_core::units::{addr_width, format_size_short};
+use mlv_core::walk::ChunkState;
+use mlv_core::{Body, Event};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found};
+use crate::heapview::{short_name, site_name};
+use crate::ui::events::{event_line, filter_label, rel_secs};
+use crate::ui::inspector::free_chunk_place;
+use crate::ui::{dim, table_block, thread_label};
+
+/// The result of a pointer scan: who points into a range, or the blocks a leak
+/// scan found unreachable.
+pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
+    let Some(view) = &app.findings else { return };
+    let height = area.height.saturating_sub(2) as usize;
+    let heap = app.live().heap();
+    let aw = addr_width(app.live().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let keys = "j k select, Enter: go there, Esc: the log";
+    let what = match view.what {
+        FindingsKind::WhoPoints { start, end } => format!("who points into [{start:#x}, {end:#x})"),
+        FindingsKind::Leaks => "leak scan".to_string(),
+    };
+    let (title, lines): (String, Vec<Line>) = match &view.state {
+        FindingsState::Working(_) => (
+            format!(" {what} · the program is stopped and read "),
+            vec![Line::styled(" its threads are stopped while its memory is read, usually for milliseconds", dim())],
+        ),
+        FindingsState::Failed(why) => (format!(" {what} "), vec![Line::styled(format!(" failed: {why}"), dim())]),
+        FindingsState::Done(Found::Pointers(hits)) => {
+            let lines = hits
+                .iter()
+                .map(|h| match h.holder {
+                    mlv_core::pointers::Holder::Memory(at) => {
+                        let place = match heap.at(at) {
+                            Some((b, al)) => {
+                                format!("in block {b:#x} (+{:#x}), {}", at - b, short_name(&site_name(heap, al.stack)))
+                            }
+                            None => {
+                                app.live().vma_at(at).map(|v| format!("in {}", v.display_name())).unwrap_or_default()
+                            }
+                        };
+                        Line::from(vec![
+                            Span::styled(format!("{at:0aw$x} "), Style::new().fg(Color::White)),
+                            Span::raw(format!("holds {:#x}  ", h.value)),
+                            Span::styled(place, dim()),
+                        ])
+                    }
+                    mlv_core::pointers::Holder::Register { tid, .. } => Line::from(vec![
+                        Span::styled(
+                            format!("{:>aw$} ", format!("register {}", h.holder.register().unwrap_or("?"))),
+                            Style::new().fg(Color::White),
+                        ),
+                        Span::raw(format!("holds {:#x}  ", h.value)),
+                        Span::styled(format!("of thread {}", thread_label(app, tid)), dim()),
+                    ]),
+                })
+                .collect();
+            (format!(" {what} · {} pointers · {keys} ", hits.len()), lines)
+        }
+        FindingsState::Done(Found::Leaks(r)) => {
+            let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
+            let now = app.live().last_ts_ns();
+            let lines = r
+                .unreachable
+                .iter()
+                .map(|&(s, e)| {
+                    let (site, age) = match heap.at(s) {
+                        Some((_, al)) => (
+                            short_name(&site_name(heap, al.stack)).to_string(),
+                            format!("{:.1}s old", now.saturating_sub(al.born_ns) as f64 / 1e9),
+                        ),
+                        None => (String::new(), String::new()),
+                    };
+                    Line::from(vec![
+                        Span::styled(format!("{s:0aw$x} "), Style::new().fg(Color::White)),
+                        Span::raw(format!("{:>7}  {site}  ", format_size_short(e - s))),
+                        Span::styled(age, dim()),
+                    ])
+                })
+                .collect();
+            (
+                format!(
+                    " {what} · {} of {} blocks unreachable, {} · roots {} and blocks {} read, stopped {:.1} ms · {keys} ",
+                    r.unreachable.len(),
+                    r.blocks,
+                    format_size_short(bytes),
+                    format_size_short(r.root_bytes),
+                    format_size_short(r.block_bytes),
+                    r.stopped_ns as f64 / 1e6
+                ),
+                lines,
+            )
+        }
+    };
+    let first = view.selected.saturating_sub(height.saturating_sub(1));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .skip(first)
+        .take(height)
+        .map(|(i, l)| if i == view.selected && !view.is_empty() { l.style(Style::new().reversed()) } else { l })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// The biography of an address range, read from the recording: every event that
+/// changed it, the selected one highlighted.
+pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
+    let Some(view) = &app.biography else { return };
+    let height = area.height.saturating_sub(2) as usize;
+    let aw = addr_width(view.end.saturating_sub(1));
+    let range = format!("[{:#x}, {:#x})", view.start, view.end);
+    let (title, lines): (String, Vec<Line>) = match &view.state {
+        BiographyState::Reading { progress, .. } => (
+            format!(" biography of {range} · reading the recording {:.0}% ", progress * 100.0),
+            vec![Line::styled(" every recorded event is read once; the interface stays usable meanwhile", dim())],
+        ),
+        BiographyState::Failed(why) => {
+            (format!(" biography of {range} "), vec![Line::styled(format!(" could not be read: {why}"), dim())])
+        }
+        BiographyState::Done(b) if b.events.is_empty() => (
+            format!(" biography of {range} · nothing recorded "),
+            vec![Line::styled(" no recorded event changed these addresses (Esc or B: back to the log)", dim())],
+        ),
+        BiographyState::Done(b) => {
+            let kept = if b.total > b.events.len() as u64 {
+                format!(", the last {} kept", b.events.len())
+            } else {
+                String::new()
+            };
+            let shown = app.biography_shown();
+            let filtered = if app.events_filter.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} shown, filter: {} (f)", shown.len(), filter_label(app))
+            };
+            let title = format!(
+                " biography of {range} · {} events{kept}{filtered} · up to +{:.1}s · j k select, Enter: that moment, Esc: the log ",
+                b.total,
+                app.timeline.rel(b.scanned_to_ns)
+            );
+            // Keep the selection in view, near the bottom like the log.
+            let selected = view.selected.min(shown.len().saturating_sub(1));
+            let first = selected.saturating_sub(height.saturating_sub(1)).min(shown.len().saturating_sub(height));
+            let mut lines: Vec<Line> = shown[first..(first + height).min(shown.len())]
+                .iter()
+                .enumerate()
+                .map(|(i, &k)| {
+                    let line = biography_line(app, &b.events[k].1, view.start, view.end, aw);
+                    if first + i == selected { line.style(Style::new().reversed()) } else { line }
+                })
+                .collect();
+            if shown.is_empty() {
+                lines.push(Line::styled(" no event of the biography passes the filter (f changes it)", dim()));
+            }
+            (title, lines)
+        }
+    };
+    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+}
+
+/// One event of a biography: what `event_line` says, and for allocator
+/// events and walks, which it does not show, what they did here.
+fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line<'static> {
+    // Names arrive after their stacks, so the present knows the most; a
+    // replay has no present, and the moment it shows knows them.
+    let site = |stack| {
+        let heap = if app.live().heap().stack(stack).is_some() { app.live().heap() } else { app.view().heap() };
+        short_name(&site_name(heap, stack)).to_string()
+    };
+    let who = format!("t{}", e.tid);
+    let (tag, color, text) = match &e.body {
+        Body::Alloc { addr, size, stack } => {
+            ("alloc ", Color::Green, format!("{addr:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)))
+        }
+        Body::Free { addr, size, .. } => {
+            ("free  ", Color::Red, format!("{addr:0aw$x} {:>7} {who}", size.map(format_size_short).unwrap_or_default()))
+        }
+        Body::PoolAlloc { pool, addr, size, stack } => (
+            "pool+ ",
+            Color::Green,
+            format!("{addr:0aw$x} {:>7} {who:<8} {} (pool {pool})", format_size_short(*size), site(*stack)),
+        ),
+        Body::PoolFree { pool, addr } => ("pool- ", Color::Red, format!("{addr:0aw$x} {:>7} {who} (pool {pool})", "")),
+        Body::Realloc { old, new, size, stack, .. } => (
+            "realoc",
+            Color::Yellow,
+            format!("{old:0aw$x} -> {new:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)),
+        ),
+        Body::HeapWalk(w) => {
+            let here: Vec<_> = w.chunks.iter().filter(|c| c.addr < end && c.addr + c.size > start).collect();
+            let text = match here.first() {
+                Some(c) => format!(
+                    "{:0aw$x} {:>7} {}{}",
+                    c.block(),
+                    format_size_short(c.size),
+                    match c.state {
+                        ChunkState::Tcache { .. } | ChunkState::Binned | ChunkState::Top => {
+                            format!("free, {}", free_chunk_place(app, c.state))
+                        }
+                        other => other.describe(),
+                    },
+                    if here.len() > 1 { format!(" (and {} more chunks)", here.len() - 1) } else { String::new() }
+                ),
+                None => String::new(),
+            };
+            ("walk  ", Color::Cyan, text)
+        }
+        _ => return event_line(app, e, aw),
+    };
+    Line::from(vec![
+        Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim()),
+        Span::styled(tag, Style::new().fg(color)),
+        Span::raw(format!(" {text}")),
+    ])
+}

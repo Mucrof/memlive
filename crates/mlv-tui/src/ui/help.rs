@@ -1,0 +1,278 @@
+//! The Help tab: this session (what is collected, each layer's state, the
+//! losses and the messages), how to read the map, then the keys.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
+
+use crate::app::App;
+use crate::ui::table_block;
+
+/// Help's first section: how each layer is collected, or why it is not; each
+/// layer's state; the losses; and the messages, with their time and source.
+/// Live, the present's; in a replay, the recording's as of its end.
+fn session_lines(app: &App) -> Vec<Line<'static>> {
+    let ledger = app.session_ledger();
+    let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
+    let field = |name: &str, value: String| {
+        Line::from(vec![Span::styled(format!("  {name:<15}"), Style::new().fg(Color::Cyan)), Span::raw(value)])
+    };
+    let title = if app.replay { "This session (the recording, as of its end)" } else { "This session" };
+    let mut lines = vec![Line::styled(title.to_string(), Style::new().fg(Color::White).bold())];
+    let method = match ledger.method() {
+        Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
+            format!("{m} (since {}; at the start: {})", rel(since), app.target.events)
+        }
+        Some((_, m)) => m.to_string(),
+        None if app.target.events.is_empty() => "unknown".to_string(),
+        None => app.target.events.clone(),
+    };
+    lines.push(field("collection", method));
+    if !app.target.residency.is_empty() {
+        lines.push(field("page residency", app.target.residency.clone()));
+    }
+    let heap = app.view().heap();
+    lines.push(field(
+        "allocations",
+        match heap.since_ns {
+            Some(since) => format!("traced since {}", rel(since)),
+            None => "not traced (see the messages)".to_string(),
+        },
+    ));
+    let mut states: Vec<String> = Vec::new();
+    for (layer, st) in ledger.layers() {
+        states.push(match (st.stopped, st.degraded_since, st.healed) {
+            (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
+            (None, Some(since), _) => {
+                format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), ledger.lost_since(layer))
+            }
+            (None, None, Some((at, _))) => format!("{}: healed at {}", layer.name(), rel(at)),
+            (None, None, None) => format!("{}: whole", layer.name()),
+        });
+    }
+    lines.push(field("layers", if states.is_empty() { "all whole".to_string() } else { states.join(" · ") }));
+    if ledger.losses().is_empty() {
+        lines.push(field("losses", "none".to_string()));
+    }
+    for (i, (loss, t)) in ledger.losses().iter().enumerate() {
+        let what = format!("{}: {}", loss.count_of(t.count), loss.describe());
+        lines.push(field(if i == 0 { "losses" } else { "" }, what));
+    }
+    if ledger.notes().is_empty() {
+        lines.push(field("messages", "none".to_string()));
+    }
+    for (i, n) in ledger.notes().iter().enumerate() {
+        let times = if n.count > 1 { format!(" (×{}, last at {})", n.count, rel(n.last_ns)) } else { String::new() };
+        let what = format!("{} {}: {}{times}", rel(n.first_ns), n.kind.source(), n.text);
+        lines.push(field(if i == 0 { "messages" } else { "" }, what));
+    }
+    let (more, last) = ledger.more();
+    if more > 0 {
+        lines.push(field("", format!("and {more} more, not kept (the last at {})", rel(last))));
+    }
+    lines.push(Line::raw(""));
+    lines
+}
+
+/// The help tab: how to read the map first, then the keys. It scrolls, since
+/// it is taller than most terminals.
+pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
+    // Opening Help reads the session's messages.
+    app.messages_read = app.session_ledger().message_count();
+    let session = session_lines(app);
+    let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
+    let key = |k: &str, what: &str| {
+        Line::from(vec![Span::styled(format!("  {k:<22}"), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
+    };
+    let channel = |name: &str, what: &str| {
+        Line::from(vec![
+            Span::styled(format!("    {name:<7}"), Style::new().fg(Color::Cyan)),
+            Span::raw(what.to_string()),
+        ])
+    };
+    let text = Text::from(vec![
+        section("Reading the map (the legend under the inspector explains every color on screen)"),
+        Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
+        Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line. A cell says three things:"),
+        channel("color", "what the memory is, by the mode c selects (kind, permissions, file, site, ...)"),
+        channel("shade", "how much of it is in RAM: the color itself = all of it, darker = some, darkest = none."),
+        channel("", "Swapped-out pages and the zero page are not in RAM; the page-state mode tells them apart."),
+        channel("bar", "how much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the allocator's memory, while"),
+        channel("", "allocations are traced: how much of it is in live blocks."),
+        Line::raw("  o turns shades off and on, f bars. Each legend entry shows its color in its three shades;"),
+        Line::raw("  the entry of the cursor's cell is highlighted, and the inspector's 'looks' line spells out"),
+        Line::raw("  what that cell shows (the cursor hides it). ?? marks pages not scanned yet, ╱╱ allocator"),
+        Line::raw("  memory from before tracing started, whose contents are unknown."),
+        Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
+        Line::raw("  gray is memory without a live block. Red is always the cursor."),
+        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in. Memory"),
+        Line::raw("  contents are never recorded unless X asks for a range's at a mark."),
+        Line::raw(""),
+        section("Map"),
+        key("h j k l / arrows", "move the cursor one cell / row"),
+        key("Shift+arrows, H J K L", "move 8 cells / rows"),
+        key("PgUp PgDn Home End", "page, first row, last row"),
+        key("+  Enter", "zoom in ×4 around the cursor"),
+        key("-", "zoom out ×4"),
+        key("Backspace", "back to the previous zoom level"),
+        key("0", "fit the whole address space on screen"),
+        key("Z", "fit the mapping under the cursor"),
+        key("= <size>", "set the granularity, e.g. 4K, 16K, 2M (powers of two)"),
+        key("[  ]", "previous / next mapping"),
+        key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text, or else a"),
+        key("", "function or variable of that name in the program's files (main, malloc, Cache::grow, environ);"),
+        key("", "several: n N go through them. Names are read from the files on disk (symbol tables)"),
+        key("c", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
+        key("", "sharing / site / thread / arena / block age / block size"),
+        key("", "site: each heap block by the code that allocated it, and memory outside the allocator by the"),
+        key("", "code that mapped it (mmap, mremap, brk), when that call was traced; the inspector's \"made by\""),
+        key("", "and the Mappings tab name it, the Events tab follows each change with it (←)"),
+        key("", "block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
+        key("", "last second, 10 s, minute, or longer ago; up to 64 B, 1 KiB, 128 KiB, or larger"),
+        key("", "recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
+        key("", "takes a page fault per page it writes per second, about 1% of a core for the C++ testbed)"),
+        key("", "recent accesses (root): each second the pages in view are marked idle, and those read or"),
+        key("", "written since are found (idle page tracking); pages shared with other processes, or not in"),
+        key("", "RAM, are not tracked. It costs memlive about 1 µs of kernel time per page in RAM in view"),
+        key("", "sharing (copy-on-write view): pages in RAM that share their frame with other mappings; after"),
+        key("", "a fork, the parent's pages are shared with the child until one of them writes and copies"),
+        key("", "them. As root, how many mappings share each frame (one other: the forked child)"),
+        key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
+        key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
+        key("b", "contours between mappings on/off"),
+        key("F", "flashes on/off: cells changed in the last second, ghosts ▏▕ of freed memory"),
+        key("D", "dense mode: half blocks, four times as many cells, color only"),
+        key("u", "true scale: unmapped memory drawn at its size instead of folded into one line"),
+        key("C", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
+        key("x", "hex view of the memory at the cursor (needs `memlive run` or root)"),
+        key("X", "keep the memory contents of the selection (v), else of the lines of the hex view, else of the"),
+        key("", "cursor's cell, in the recording, at a new mark: the program's threads stop for the copy, so it is"),
+        key("", "one moment; pages not in RAM are not read. Up to 64 MiB in RAM. In a replay, or while paused, x"),
+        key("", "then shows them. The recording then holds that memory as it was: passwords and keys too"),
+        Line::raw(""),
+        section("Heap (allocations are traced in a program memlive starts, or as root)"),
+        key("{  }", "previous / next traced block"),
+        key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack, innermost"),
+        key("", "frame first; \"cut at N\": it went deeper than the N frames kept, its outer callers missing"),
+        key("", "(16 by default; --frames up to 64 keeps more through the preload agent)"),
+        key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
+        key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
+        key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),
+        key("", "pointers into it. v or Esc ends it"),
+        key("s", "solo: only the site (or, coloring by thread, the thread) under the cursor"),
+        key(
+            "W",
+            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept.",
+        ),
+        key("", "The program's threads stand still while it walks: 1 s at most (100 ms for the walk when attaching);"),
+        key("", "a heap too large to walk in that time is left out, named, its blocks from before tracing unknown"),
+        key("A", "walk the whole heap, however long the program then stands still: the status says how long"),
+        key(
+            "B",
+            "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",
+        ),
+        key(
+            "p",
+            "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
+        ),
+        key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+        key("E", "the latest wrong free (double or invalid), with the stacks of the frees: launch mode, nothing lost"),
+        key(
+            "/  n  N",
+            "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",
+        ),
+        key(
+            "M",
+            "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM",
+        ),
+        key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
+        key(
+            "Sites tab: s, Enter",
+            "sort by live bytes, blocks, allocations, temporary ones, growth, growth rate; show",
+        ),
+        key("", "a site on the map"),
+        key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it; a path"),
+        key("", "marked (cut) went deeper than the frames kept, its outer callers missing"),
+        key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation, and trim:"),
+        key("", "what malloc_trim(0) would give back of it at the latest heap walk (W)"),
+        key("Malloc tab: ↑ ↓", "what glibc's own records said at the latest heap walk (W), to learn how malloc"),
+        key("", "works and to debug it: its thresholds, each arena's memory and free lists (bins), each"),
+        key("", "thread's cache, and what malloc_trim(0) would give back; ↑ ↓ choose the arena shown"),
+        Line::raw(""),
+        section("Time (live sessions record a rewind buffer; `memlive replay FILE` plays recordings)"),
+        key("space", "pause (look at the past) / play / pause"),
+        key(",  .", "step one event back / forward"),
+        key("<  >", "one second back / forward"),
+        key("(  )", "playback speed ÷2 / ×2"),
+        key("^  $", "start of the recording / end (back to live)"),
+        key("m  '", "set a mark / jump to the next mark (yours, the program's, or an exec)"),
+        key("T", "while paused, hold the timeline still too: it stops growing to the present and stops counting"),
+        key("", "the seconds behind live (collection and recording go on); T again lets it grow"),
+        key("t", "the timeline full screen: a band per curve with its scale, the marks named as far as they fit"),
+        key("  h l  H L  Home End", "move its cursor (it starts at the moment shown) by a column, eight, to an end"),
+        key("  + -  0", "zoom in and out around the cursor, down to 100 ms; the whole session"),
+        key("  '  \"", "the cursor to the next / previous mark"),
+        key("  Enter", "show the cursor's moment (pauses a live session; needs a recording)"),
+        key("  a", "scale each curve from zero, or from its lowest value in view; t or Esc closes"),
+        key("w", "watch the cell under the cursor: playback stops when it changes"),
+        key("", "the rewind buffer takes half the free space where it is kept, 1 GiB at most; once full,"),
+        key("", "it keeps the latest part (the timeline title says from when)"),
+        Line::raw(""),
+        section("Hex view"),
+        key("h j k l / arrows", "move by 8-byte word / line"),
+        key("f  Enter", "follow the pointer under the cursor (underlined values point into mappings)"),
+        key("Backspace", "return from a followed pointer"),
+        key("g <addr|name>", "go to an address, a function or a variable"),
+        key("X", "keep the lines on screen in the recording, at a new mark (see X above)"),
+        key("x  Esc", "close the hex view"),
+        key("", "in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
+        key("", "moment shown, that cover the cursor; the title names their mark and how long before that"),
+        key("", "moment they were kept"),
+        Line::raw(""),
+        section("Mappings / Threads / Events / Help"),
+        key("j k PgUp PgDn Home End", "move / scroll"),
+        key("f (Events)", "filter the log or the biography shown: kinds (map unmap prot remap discard thread stack"),
+        key("", "process mark lost alloc free realloc pool walk contents; vm, heap), t TID, a range (0xA-0xB,"),
+        key("", "0xA+16K), cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to"),
+        key("", "mappings and threads; B then reads the range's whole history, allocations included, from the"),
+        key("", "recording"),
+        key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
+        key("Enter (Mappings)", "show the selected mapping on the map"),
+        Line::raw(""),
+        section("Processes (start memlive with -f to follow the child processes the program starts)"),
+        key("P", "show the next process at the same moment; the bar above the header lists them (● live,"),
+        key("", "❚❚ at a moment of the past, ■ exited by then, ○ not started yet then)"),
+        key("", "one clock for all: times count from the first process's start, every timeline spans them all,"),
+        key("", "and pausing, moving in time or playing moves every process with the one shown"),
+        key("", "each child has its own rewind buffer; a forked child opens on its parent's view (the"),
+        key("", "copy-on-write view compares them); `memlive replay A.mlvr B.mlvr` shows recordings the same way"),
+        Line::raw(""),
+        section("Mouse"),
+        key("click, drag", "on the map: move the cursor there; select from where the drag began (as v)"),
+        key("wheel", "on the map: zoom in or out at the cell under the pointer; in lists: scroll; in the"),
+        key("", "full-screen timeline: zoom in time. Shift selects text in most terminals; with"),
+        key("", "MEMLIVE_NO_MOUSE=1 the mouse stays the terminal's (in tmux, mouse events need `mouse on`)"),
+        Line::raw(""),
+        section("Everywhere"),
+        key("1-8, Tab, Shift+Tab", "switch tabs"),
+        key("space", "pause the display (data keeps being collected)"),
+        key("Esc", "cancel a prompt, clear the message"),
+        key("q, Ctrl+C", "quit (a launched program is terminated)"),
+    ]);
+    let text = Text::from(session.into_iter().chain(text.lines).collect::<Vec<_>>());
+    let total = text.lines.len() as u16;
+    let last = total.saturating_sub(area.height.saturating_sub(2));
+    app.help_scroll = app.help_scroll.min(last);
+    let title = if last > 0 {
+        format!(
+            " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll ",
+            app.help_scroll + 1,
+            (app.help_scroll + area.height.saturating_sub(2)).min(total)
+        )
+    } else {
+        " help ".to_string()
+    };
+    f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help_scroll, 0)), area);
+}

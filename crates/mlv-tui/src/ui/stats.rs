@@ -1,0 +1,172 @@
+//! The Stats tab: the heap per arena, and what collection lost, with the
+//! layers the losses touched.
+
+use mlv_core::units::format_size_short;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
+
+use crate::app::App;
+use crate::heapview::{arena_rows, settled_error_count};
+use crate::ui::{dim, table_block};
+
+/// Per arena: how much is live, free, resident, and how fragmented the
+/// free memory is. Answers "why does RSS not drop after free": free memory that
+/// stays resident is bloat.
+pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
+    let heap = app.view().heap();
+    // What collection lost, at the moment shown.
+    let losses = loss_lines(app);
+    let losses_height = (losses.len() as u16 + 2).min(area.height / 3).max(3);
+    let [table_area, losses_area, notes] =
+        Layout::vertical([Constraint::Min(5), Constraint::Length(losses_height), Constraint::Length(9)]).areas(area);
+    f.render_widget(
+        Paragraph::new(losses)
+            .wrap(Wrap { trim: false })
+            .block(table_block(" losses, and the layers they touched ".into())),
+        losses_area,
+    );
+    let rows = arena_rows(app.view());
+    let size = |b: u64| format_size_short(b);
+    let malloc = heap.malloc.clone();
+    // What malloc_trim(0) would give back of an arena's memory in RAM at
+    // the latest walk.
+    let trim = |r: &crate::heapview::ArenaRow| match &malloc {
+        Some(m) if m.trim_known() => size(m.trim_resident_in(r.start, r.end)),
+        Some(_) => "?".to_string(),
+        None => "-".to_string(),
+    };
+    let table_rows: Vec<Row> = rows
+        .iter()
+        .map(|r| {
+            Row::new(vec![
+                Cell::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
+                Cell::from(size(r.usable)),
+                Cell::from(size(r.resident)),
+                Cell::from(size(r.live)),
+                Cell::from(r.blocks.to_string()),
+                Cell::from(size(r.free())),
+                Cell::from(size(r.bloat())),
+                Cell::from(if r.standalone() { "-".into() } else { trim(r) }),
+                Cell::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
+                Cell::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
+            ])
+        })
+        .collect();
+    let header =
+        Row::new(["arena", "usable", "in RAM", "live", "blocks", "free", "bloat", "trim", "largest free", "frag"])
+            .style(dim().bold());
+    let widths = [
+        Constraint::Length(27),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(9),
+        Constraint::Length(13),
+        Constraint::Length(6),
+    ];
+    let t = heap.total();
+    // Traced from the start, a free of an unknown block is a wrong one;
+    // attached, one of a block from before tracing.
+    let unknown = if heap.checks_frees() || heap.error_count() > 0 {
+        match settled_error_count(heap, app.errors_now()) {
+            1 => "1 wrong free (E)".to_string(),
+            n => format!("{n} wrong frees (E)"),
+        }
+    } else {
+        format!("{} frees of blocks from before tracing", heap.frees_of_unknown)
+    };
+    let title = format!(
+        " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
+        size(t.live_bytes),
+        t.live_count,
+        t.allocs,
+        t.frees,
+        heap.inferred_frees
+    );
+    f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
+    let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
+    let walk = match heap.last_walk {
+        Some(w) => format!(
+            " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
+             threads stopped {:.1} ms{}{}{} (W walks again; A walks the whole heap)",
+            app.timeline.rel(w.ts_ns),
+            w.chunks,
+            blocks(w.found),
+            blocks(w.stale),
+            w.stopped_ns as f64 / 1e6,
+            if w.retries > 0 { format!(", {} retries", w.retries) } else { String::new() },
+            if w.skipped > 0 { format!(", {} parts not walked", w.skipped) } else { String::new() },
+            if w.unguarded > 0 {
+                format!(", {} left unknown: the walk came after more frees than are remembered", blocks(w.unguarded))
+            } else {
+                String::new()
+            },
+        ),
+        None if heap.all_known() => {
+            " no heap walk: everything was traced from the start (W walks the heap anyway)".into()
+        }
+        None => " no heap walk yet: blocks from before tracing are unknown until freed (W walks the heap)".into(),
+    };
+    let text = vec![
+        Line::styled(walk, Style::new().fg(Color::White)),
+        Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
+        Line::styled(" free: usable minus live · bloat: in RAM minus live, memory freed but still held", dim()),
+        Line::styled(
+            " trim: the part of it malloc_trim(0) would give back, at the latest walk (whole pages in free chunks, the top's end)",
+            dim(),
+        ),
+        Line::styled(" largest free: the longest stretch without a live block · frag: share of free memory", dim()),
+        Line::styled("   outside it (0% = all free memory in one piece)", dim()),
+        Line::styled(" * the arena existed before tracing started: blocks allocated before are not counted", dim()),
+        Line::styled("   until they are freed, so live is too low and free too high there", dim()),
+    ];
+    f.render_widget(Paragraph::new(text), notes);
+}
+
+/// The losses of the model shown, kind by kind, then the state of each layer
+/// they touched.
+fn loss_lines(app: &App) -> Vec<Line<'static>> {
+    let ledger = app.view().ledger();
+    let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
+    let mut lines = Vec::new();
+    for (loss, t) in ledger.losses() {
+        let when = if t.first_ns == t.last_ns {
+            format!("at {}", rel(t.first_ns))
+        } else {
+            format!("{} to {}, {} reports", rel(t.first_ns), rel(t.last_ns), t.reports)
+        };
+        let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
+            Span::raw(loss.describe()),
+            Span::styled(format!("  ({when})"), dim()),
+        ]));
+    }
+    for (layer, st) in ledger.layers() {
+        let state = match (st.stopped, st.degraded_since, st.healed) {
+            (Some((at, by)), _, _) => format!("stopped at {}: {} failed", rel(at), by.describe()),
+            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), ledger.lost_since(layer)),
+            (None, None, Some((at, how))) => format!(
+                "healed at {} by {}",
+                rel(at),
+                match how {
+                    mlv_core::ledger::Heal::Synced => "a comparison with /proc",
+                    mlv_core::ledger::Heal::Walked => "a complete heap walk",
+                }
+            ),
+            (None, None, None) => "whole".to_string(),
+        };
+        let style = if st.is_marked() { Style::new().fg(Color::Red) } else { dim() };
+        lines.push(Line::styled(format!(" {}: {state}", layer.name()), style));
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled(" nothing lost so far", dim()));
+    }
+    lines
+}

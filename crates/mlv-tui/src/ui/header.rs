@@ -1,0 +1,204 @@
+//! The header: the program and how memlive came to it, the state of
+//! time, the layers a loss or a failure marked, the cost of tracing, and
+//! the messages not read yet.
+
+use mlv_core::units::{format_size, format_size_short};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::App;
+use crate::history::Mode;
+use crate::ui::{dim, format_count, time_state};
+
+pub(super) fn exit_text(app: &App) -> Option<String> {
+    Some(app.view().exited()?.describe())
+}
+
+pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let [line1, line2] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let t = &app.target;
+    let what = if t.cmdline.is_empty() { t.name.clone() } else { t.cmdline.clone() };
+    let mode = match t.parent {
+        Some(parent) => format!("child of {parent}"),
+        None if t.launched => "run".into(),
+        None => "attach".into(),
+    };
+    let mut left = Line::from(vec![
+        " memlive".bold(),
+        Span::styled(format!(" · pid {} · {mode} · ", t.pid), dim()),
+        Span::raw(what),
+    ]);
+    // The program it runs now, if it executed another since it started.
+    if let Some((_, name)) = app.view().execs().last() {
+        left.push_span(Span::styled("  ⇒ ", dim()));
+        left.push_span(Span::raw(name.to_string()).bold());
+    }
+    let state = match (&app.mode, exit_text(app)) {
+        (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
+        (Mode::Live, None) if app.stream_ended => {
+            Span::styled("■ COLLECTION ENDED ", Style::new().fg(Color::DarkGray).bold())
+        }
+        (Mode::Live, None) => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
+        (Mode::Frozen(_), _) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
+        (Mode::History { .. }, _) => {
+            Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold())
+        }
+    };
+    // Once the user quit, until the collectors have stopped and the
+    // recording is closed.
+    let state =
+        if app.stopping { Span::styled("◌ stopping… ", Style::new().fg(Color::Yellow).bold()) } else { state };
+    let zoom = format!("cell {}{} ", format_size(app.grid.bytes_per_cell), if app.grid.fit { " (fit)" } else { "" });
+    let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
+    let right_width = (right.width() as u16).min(line1.width);
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line1);
+    f.render_widget(Paragraph::new(left), left_area);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
+
+    let c = app.view().counters();
+    let sz = |b: u64| format_size_short(b);
+    let line = Line::from(vec![
+        Span::styled(" RSS ", dim()),
+        Span::raw(sz(c.rss)),
+        Span::styled(format!(" (anon {} file {} shmem {})", sz(c.rss_anon), sz(c.rss_file), sz(c.rss_shmem)), dim()),
+        Span::styled("  peak ", dim()),
+        Span::raw(sz(c.rss_peak)),
+        Span::styled("  swap ", dim()),
+        Span::raw(sz(c.swap)),
+        Span::styled("  VSZ ", dim()),
+        Span::raw(sz(app.view().mapped_bytes())),
+        Span::styled("  mappings ", dim()),
+        Span::raw(app.view().vma_count().to_string()),
+        Span::styled("  threads ", dim()),
+        Span::raw(app.view().threads().len().to_string()),
+        // Child processes, once there are any: all those started so far, since
+        // an exit is seen only by a child's own session.
+        match app.view().children().len() {
+            0 => Span::raw(""),
+            n => Span::styled(format!("  children started {n}"), dim()),
+        },
+        Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
+        // How changes are collected at the moment shown: what the session
+        // started with, or what took over.
+        {
+            let method = app.view().ledger().method().map_or(app.target.events.as_str(), |(_, m)| m);
+            Span::styled(if method.is_empty() { String::new() } else { format!("  events: {method}") }, dim())
+        },
+        // While allocations are traced: the live heap.
+        if app.view().heap().since_ns.is_some() {
+            let t = app.view().heap().total();
+            let rate = if app.following() && app.heap_rate > 0.0 {
+                format!(" · {}/s calls", format_count(app.heap_rate))
+            } else {
+                String::new()
+            };
+            Span::styled(
+                format!(
+                    "  heap {} in {} blocks{rate}{}",
+                    format_size_short(t.live_bytes),
+                    t.live_count,
+                    cost_text(app)
+                ),
+                dim(),
+            )
+        } else {
+            Span::raw("")
+        },
+        // While tracing, bytes that comparing with /proc found wrong.
+        if app.view().is_traced() && app.view().syncs() > 0 {
+            let drift = app.view().drift_bytes();
+            let style = if drift == 0 { dim() } else { Style::new().fg(Color::Yellow) };
+            Span::styled(format!(" · drift {}", format_size_short(drift)), style)
+        } else {
+            Span::raw("")
+        },
+        Span::styled(
+            if app.target.residency.is_empty() { String::new() } else { format!("  pages: {}", app.target.residency) },
+            dim(),
+        ),
+    ]);
+    // A loss makes its layer possibly wrong until it heals, and a collector
+    // that failed stops the layers only it fed: say so where it is seen, layer
+    // by layer.
+    let mut spans = unread_badge(app);
+    spans.extend(marked_layers(app));
+    spans.extend(line.spans);
+    f.render_widget(Paragraph::new(Line::from(spans)), line2);
+}
+
+/// "⚠ N": the session's messages not read yet, which opening Help reads.
+fn unread_badge(app: &App) -> Vec<Span<'static>> {
+    match app.unread() {
+        0 => Vec::new(),
+        n => vec![Span::styled(format!(" ⚠ {n} "), Style::new().fg(Color::Black).bg(Color::Yellow).bold())],
+    }
+}
+
+/// The header's badges for the layers of the model shown that a loss made
+/// possibly wrong ("DEGRADED heap: 1204 records lost · W heals"), and for
+/// those a collector's failure stopped, or the collector when it stopped
+/// none ("FAILED heap (the agent) · the heap walker"). Empty when all is
+/// whole.
+fn marked_layers(app: &App) -> Vec<Span<'static>> {
+    let ledger = app.view().ledger();
+    let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
+    let mut degraded = Vec::new();
+    let mut failed = Vec::new();
+    for (layer, st) in ledger.marked() {
+        if let Some((_, by)) = st.stopped {
+            failed.push(format!("{} ({})", layer.name(), by.describe()));
+        } else if st.degraded_since.is_some() {
+            let heals = match layer {
+                mlv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W heals",
+                _ => "",
+            };
+            degraded.push(format!("{}: {} lost{heals}", layer.name(), ledger.lost_since(layer)));
+        }
+    }
+    // A collector that failed with no layer of its own to stop (the heap
+    // walker, or polling while eBPF traces) is named too.
+    for c in ledger.failed() {
+        if !ledger.layers().any(|(_, st)| st.stopped.is_some_and(|(_, by)| by == c)) {
+            failed.push(c.describe().to_string());
+        }
+    }
+    let mut spans = Vec::new();
+    if !failed.is_empty() {
+        spans.push(Span::styled(format!(" FAILED {} ", failed.join(" · ")), badge));
+    }
+    if !degraded.is_empty() {
+        spans.push(Span::styled(format!(" DEGRADED {} ", degraded.join(" · ")), badge));
+    }
+    spans
+}
+
+/// What tracing allocations costs the program: as measured by the agent,
+/// time per call, the share of a core that adds up to, and the time threads
+/// waited for memlive to make room in their rings; with eBPF, the cost of
+/// the uprobes as measured on this machine when tracing started, times the
+/// calls.
+fn cost_text(app: &App) -> String {
+    let Some(c) = app.view().tracer_cost() else { return String::new() };
+    let pct = |cores: f64| {
+        let p = cores * 100.0;
+        if p < 10.0 { format!("{p:.1}%") } else { format!("{p:.0}%") }
+    };
+    if c.estimated {
+        if c.calls_per_s < 1.0 {
+            return String::new();
+        }
+        return format!(" · uprobes ≈ {:.1} µs/call = {} of a core", c.ns_per_call / 1e3, pct(c.cores));
+    }
+    if c.calls_per_s < 1.0 {
+        return format!(" · tracing {:.0} ns/call", c.ns_per_call);
+    }
+    let mut text = format!(" · tracing {:.0} ns/call = {} of a core", c.ns_per_call, pct(c.cores - c.blocked_cores));
+    if c.blocked_cores >= 0.001 {
+        text.push_str(&format!(" + {} waiting for memlive", pct(c.blocked_cores)));
+    }
+    text
+}
