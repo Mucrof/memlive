@@ -83,8 +83,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     app.messages_read = app.session_ledger().message_count();
     let session = session_lines(app);
     let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
+    // At least one space after a key: the longest fill the column.
     let key = |k: &str, what: &str| {
-        Line::from(vec![Span::styled(format!("  {k:<22}"), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
+        Line::from(vec![Span::styled(format!("  {k:<21} "), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
     };
     let channel = |name: &str, what: &str| {
         Line::from(vec![
