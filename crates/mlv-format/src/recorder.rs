@@ -20,13 +20,15 @@ use mlv_core::{Body, Collector, Event, Layers, Message, Model};
 
 /// A keyframe made outside the recorder, by whoever applies the events
 /// (the interface of a live session): the model encoded
-/// (`codec::encode_model`), the events it covers, its time and its heap blocks.
+/// (`codec::encode_model`), the events it covers, its time, its heap blocks
+/// and the frames of its call stacks.
 #[derive(Debug)]
 pub struct OutsideKeyframe {
     pub raw: Vec<u8>,
     pub applied: u64,
     pub ts: u64,
     pub blocks: u64,
+    pub frames: u64,
 }
 
 /// What the interface of a live session sends the recorder whose writer
@@ -270,7 +272,7 @@ fn run(
             while let Ok(m) = from.try_recv() {
                 match m {
                     FromViewer::Keyframe(k) if failed.is_none() && !full && result.is_ok() => {
-                        result = writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks)
+                        result = writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks, k.frames)
                     }
                     FromViewer::Leaving => {
                         left = true;
@@ -496,7 +498,9 @@ fn warn(output: &Out, ts: u64, text: String) {
 fn take_over(writer: &mut Writer, from: &Receiver<FromViewer>, recording: bool) -> Result<Option<String>> {
     loop {
         match from.recv() {
-            Ok(FromViewer::Keyframe(k)) if recording => writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks)?,
+            Ok(FromViewer::Keyframe(k)) if recording => {
+                writer.add_keyframe(k.raw, k.applied, k.ts, k.blocks, k.frames)?
+            }
             Ok(FromViewer::Model(model, summary)) if recording => {
                 return Ok(writer.take_over(*model, summary).err().map(|e| format!("{e:#}")));
             }

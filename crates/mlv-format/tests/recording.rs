@@ -188,6 +188,48 @@ fn the_ledger_replays_through_keyframes() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A model with a large stack table makes large keyframes, which come
+/// further apart: every frame of its call stacks counts as many events
+/// between two keyframes as four heap blocks do. The events here stay
+/// within 2 s, so that the rule by time takes none.
+#[test]
+fn keyframes_are_spaced_by_the_frames_of_the_call_stacks() {
+    let frames = |id: u32| (0..10).map(|i| 0x40_0000 + u64::from(id) * 0x100 + i).collect::<Vec<u64>>();
+    let mut events: Vec<Event> =
+        (1..=300).map(|id| Event::new(1_000, Source::Agent, Body::Stack { id: id * 2, frames: frames(id) })).collect();
+    events.extend(
+        (0..20_000u64).map(|i| Event::new(2_000 + i * 10_000, Source::ProcPoll, Body::Counters(Counters::default()))),
+    );
+    for (name, outside) in [("spacing", false), ("spacing-outside", true)] {
+        let path = temp_path(name);
+        let cfg = WriterConfig { keyframe_every_events: 1_000, ..WriterConfig::default() };
+        let mut w = Writer::create(&path, &header(), cfg).unwrap();
+        let mut model = Model::default();
+        if outside {
+            w.keyframes_from_outside();
+        }
+        for e in &events {
+            model.apply_ref(e);
+            w.push(e.clone()).unwrap();
+            if outside && w.keyframe_wanted().is_some() {
+                let raw = mlv_format::codec::encode_model(&model).unwrap();
+                let (blocks, frames) = (model.heap().len() as u64, model.heap().stack_frames());
+                w.add_keyframe(raw, model.events_applied(), model.last_ts_ns(), blocks, frames).unwrap();
+            }
+        }
+        w.finish().unwrap();
+        assert_eq!(model.heap().stack_frames(), 3_000);
+        let reader = Reader::open(&path).unwrap();
+        let at: Vec<u64> =
+            reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe).map(|c| c.first_index).collect();
+        // The first keyframe comes with the first event, before the stacks;
+        // then one every 3 000 events, not every 1 000.
+        let gaps: Vec<u64> = at.windows(2).skip(1).map(|w| w[1] - w[0]).collect();
+        assert!(at.len() >= 6 && gaps.iter().all(|&g| g >= 3_000), "{name}: keyframes at {at:?}");
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 #[test]
 fn keyframes_from_outside_replay_like_the_writers_own() {
     let events = session(20_000, 9);
@@ -203,7 +245,14 @@ fn keyframes_from_outside_replay_like_the_writers_own() {
         if let Some(at) = w.keyframe_wanted() {
             assert!(model.events_applied() >= at);
             let raw = mlv_format::codec::encode_model(&model).unwrap();
-            w.add_keyframe(raw, model.events_applied(), model.last_ts_ns(), model.heap().len() as u64).unwrap();
+            w.add_keyframe(
+                raw,
+                model.events_applied(),
+                model.last_ts_ns(),
+                model.heap().len() as u64,
+                model.heap().stack_frames(),
+            )
+            .unwrap();
         }
     }
     w.finish().unwrap();
@@ -240,7 +289,14 @@ fn a_writer_goes_on_from_a_model_handed_over() {
         }
         if w.keyframe_wanted().is_some() {
             let raw = mlv_format::codec::encode_model(&model).unwrap();
-            w.add_keyframe(raw, model.events_applied(), model.last_ts_ns(), model.heap().len() as u64).unwrap();
+            w.add_keyframe(
+                raw,
+                model.events_applied(),
+                model.last_ts_ns(),
+                model.heap().len() as u64,
+                model.heap().stack_frames(),
+            )
+            .unwrap();
         }
     }
     let mut short = Model::default();
@@ -287,7 +343,7 @@ fn keyframes_that_come_late_replay_exactly() {
             answers.push_back((i + 2_000, raw, model.events_applied(), model.last_ts_ns()));
         }
         if let Some((_, raw, applied, ts)) = answers.pop_front_if(|a| a.0 == i) {
-            w.add_keyframe(raw, applied, ts, 0).unwrap();
+            w.add_keyframe(raw, applied, ts, 0, 0).unwrap();
         }
     }
     w.finish().unwrap();

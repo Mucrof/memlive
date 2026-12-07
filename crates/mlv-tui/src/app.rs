@@ -1123,6 +1123,7 @@ impl App {
                         applied: self.live.events_applied(),
                         ts: self.live.last_ts_ns(),
                         blocks: self.live.heap().len() as u64,
+                        frames: self.live.heap().stack_frames(),
                     };
                     let _ = tx.send(mlv_format::FromViewer::Keyframe(keyframe));
                 }

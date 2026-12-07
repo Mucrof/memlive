@@ -170,6 +170,20 @@ mod tests {
         assert_eq!(decode_events(&raw, 100).unwrap(), evs);
     }
 
+    /// The count of the stack table's frames, which spaces keyframes, is
+    /// made again when a keyframe is read: it is not stored.
+    #[test]
+    fn a_keyframe_brings_back_the_count_of_stack_frames() {
+        let mut model = Model::default();
+        for (id, frames) in [(2, vec![0x10, 0x20, 0x30]), (4, vec![0x10])] {
+            model.apply(Event::new(1, Source::Agent, Body::Stack { id, frames }));
+        }
+        model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![label("f"), label("main")] }));
+        assert_eq!(model.heap().stack_frames(), 4);
+        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
+    }
+
     #[test]
     fn dense_scans_encode_compactly() {
         // Every other page of 1 GiB: 131 072 runs.

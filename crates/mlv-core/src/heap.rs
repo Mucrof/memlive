@@ -1029,6 +1029,33 @@ struct RecentFree {
     unknown: bool,
 }
 
+/// The call stacks by id, and how many frames they hold in all. A keyframe
+/// carries every stack with its frames and their names, so a program that
+/// makes many stacks, such as a compiler, has keyframes made mostly of them;
+/// the writer spaces keyframes by this count as well as by heap blocks.
+///
+/// It is stored as the map alone, so that keyframes keep their encoding,
+/// and the count is made again when a keyframe is read.
+#[derive(Clone, Debug, Default)]
+struct StackTable {
+    by_id: FastMap<StackId, Stack>,
+    frames: u64,
+}
+
+impl Serialize for StackTable {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.by_id.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for StackTable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let by_id = FastMap::<StackId, Stack>::deserialize(deserializer)?;
+        let frames = by_id.values().map(|st| st.frames.len() as u64).sum();
+        Ok(StackTable { by_id, frames })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Heap {
     /// The live blocks within a page and the memory known to be free, page
@@ -1041,7 +1068,7 @@ pub struct Heap {
     free_pages: RangeSet,
     /// Number of live blocks.
     count: usize,
-    stacks: FastMap<StackId, Stack>,
+    stacks: StackTable,
     sites: FastMap<StackId, Tally>,
     /// How long the freed blocks of each stack lived.
     lifetimes: FastMap<StackId, Lifetimes>,
@@ -1135,11 +1162,16 @@ impl Heap {
     }
 
     pub fn stack(&self, id: StackId) -> Option<&Stack> {
-        self.stacks.get(&id)
+        self.stacks.by_id.get(&id)
     }
 
     pub fn stacks(&self) -> &FastMap<StackId, Stack> {
-        &self.stacks
+        &self.stacks.by_id
+    }
+
+    /// How many frames the call stacks hold in all.
+    pub fn stack_frames(&self) -> u64 {
+        self.stacks.frames
     }
 
     /// Whether every free is checked (see [`HeapError`]).
@@ -1176,11 +1208,14 @@ impl Heap {
     }
 
     pub fn add_stack(&mut self, id: StackId, frames: Vec<u64>) {
-        self.stacks.entry(id).or_default().frames = frames;
+        let StackTable { by_id, frames: count } = &mut self.stacks;
+        let st = by_id.entry(id).or_default();
+        *count = *count - st.frames.len() as u64 + frames.len() as u64;
+        st.frames = frames;
     }
 
     pub fn name_stack(&mut self, id: StackId, names: Vec<Arc<str>>) {
-        let st = self.stacks.entry(id).or_default();
+        let st = self.stacks.by_id.entry(id).or_default();
         st.site_frame = names.iter().position(|n| !is_allocator_frame(n)).or(if names.is_empty() {
             None
         } else {
@@ -2547,6 +2582,27 @@ mod tests {
         // Unmapped, nothing is left.
         h.forget_range(base, base + (2 << 20), 0);
         assert_eq!((h.pages.len(), h.large.len(), h.free_pages.is_empty()), (0, 0, true));
+    }
+
+    #[test]
+    fn the_stack_table_counts_its_frames() {
+        let mut h = Heap::default();
+        h.add_stack(3, vec![1, 2, 3]);
+        h.add_stack(5, vec![4, 5]);
+        assert_eq!(h.stack_frames(), 5);
+        // Names come later and add no frame; a stack announced again with
+        // other frames counts those.
+        h.name_stack(3, vec!["a".into(), "b".into(), "c".into()]);
+        h.add_stack(5, vec![6]);
+        assert_eq!(h.stack_frames(), 4);
+        // Names that come before the frames make the stack, still without frames.
+        h.name_stack(7, vec!["d".into()]);
+        assert_eq!(h.stack_frames(), 4);
+        h.add_stack(7, vec![8, 9]);
+        assert_eq!(h.stack_frames(), 6);
+        // A program that starts again keeps the stacks, whose ids stay valid.
+        h.restart(10);
+        assert_eq!((h.stacks().len(), h.stack_frames()), (3, 6));
     }
 
     #[test]

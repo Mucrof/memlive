@@ -329,8 +329,10 @@ pub struct Writer {
     /// whether the request was handed out.
     asked: Option<u64>,
     told: bool,
-    /// Heap blocks in the latest keyframe from outside, for the rule.
+    /// Heap blocks and frames of call stacks in the latest keyframe from
+    /// outside, for the rule.
     external_blocks: u64,
+    external_frames: u64,
     /// Captures of memory contents written, and the bytes they copied.
     captures: (u64, u64),
     /// Keeps the summary written at the end, if asked for.
@@ -763,6 +765,7 @@ impl Writer {
             asked: None,
             told: false,
             external_blocks: 0,
+            external_frames: 0,
             captures: (0, 0),
             summary: cfg.summarizer.map(|make| make()),
         })
@@ -937,12 +940,13 @@ impl Writer {
 
     /// A keyframe from outside: the model `raw` encodes (see
     /// `codec::encode_model`), after `applied` events, at `ts`, holding
-    /// `blocks` heap blocks.
-    pub fn add_keyframe(&mut self, raw: Vec<u8>, applied: u64, ts: u64, blocks: u64) -> Result<()> {
+    /// `blocks` heap blocks and call stacks of `frames` frames in all.
+    pub fn add_keyframe(&mut self, raw: Vec<u8>, applied: u64, ts: u64, blocks: u64, frames: u64) -> Result<()> {
         self.flush_events()?;
         self.send(Job::Keyframe { raw, applied, ts })?;
         self.last_keyframe = Some((ts, applied));
         self.external_blocks = blocks;
+        self.external_frames = frames;
         if self.asked.is_some_and(|a| a <= applied) {
             self.asked = None;
             self.told = false;
@@ -1004,16 +1008,27 @@ impl Writer {
                 let worth_it = state.event_bytes_since_keyframe.load(Ordering::Relaxed)
                     >= state.last_keyframe_bytes.load(Ordering::Relaxed);
                 // After many events: 50 000, or a quarter as many as the
-                // model holds heap blocks. A keyframe of a million blocks
-                // takes 7 MiB and 0.1 s to write, which every 50 000 events
-                // throttled recording to about 400 000 events a second; a
-                // quarter of the blocks keeps the replay of a seek (or of a
-                // pause, which seeks to the end) to a few hundred thousand
-                // events in such a heap. (Counting events, not the bytes the
-                // writer thread has compressed so far, keeps it the same
-                // from one run to the next.)
-                let blocks = if self.external { self.external_blocks } else { self.model.heap().len() as u64 };
-                let many = self.cfg.keyframe_every_events.max(blocks / 4);
+                // model holds heap blocks, plus as many as its call stacks
+                // hold frames. A keyframe of a million blocks takes 7 MiB and
+                // 0.1 s to write, which every 50 000 events throttled
+                // recording to about 400 000 events a second; a quarter of
+                // the blocks keeps the replay of a seek (or of a pause, which
+                // seeks to the end) to a few hundred thousand events in such
+                // a heap. A keyframe also holds every call stack with the
+                // names of its frames: a frame takes about 50 bytes there and
+                // 0.23 µs to write, a block 14 bytes and 0.11 µs, so a frame
+                // counts as four blocks. Without the frames, a compiler's
+                // hundreds of thousands of stacks would make a keyframe of
+                // 138 MB every 50 000 events and slow the compile 22 times.
+                // (Counting events, not the bytes the writer thread has
+                // compressed so far, keeps it the same from one run to the
+                // next.)
+                let (blocks, frames) = if self.external {
+                    (self.external_blocks, self.external_frames)
+                } else {
+                    (self.model.heap().len() as u64, self.model.heap().stack_frames())
+                };
+                let many = self.cfg.keyframe_every_events.max(blocks / 4 + frames);
                 (waited && worth_it) || applied - n >= many
             }
         };
