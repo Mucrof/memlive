@@ -277,10 +277,17 @@ struct Drawn {
     names: BTreeMap<String, String>,
 }
 
+/// The terminal most snapshots are drawn on.
+const TERMINAL: (u16, u16) = (120, 44);
+
 /// Draws the frame in 24-bit color or in 256 colors.
 fn draw(app: &mut App, truecolor: bool) -> Drawn {
+    draw_on(app, truecolor, TERMINAL)
+}
+
+/// Draws the frame on a terminal of `(w, h)` cells.
+fn draw_on(app: &mut App, truecolor: bool, (w, h): (u16, u16)) -> Drawn {
     app.truecolor = truecolor;
-    let (w, h) = (120, 44);
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
     let buf = term.backend().buffer();
@@ -315,8 +322,13 @@ fn snapshot(app: &mut App) -> String {
 
 /// The snapshot of some rows of one view, with the styles they use.
 fn snapshot_rows(app: &mut App, keep: std::ops::Range<usize>) -> String {
-    let Drawn { rows, runs: deep, names: deep_names } = draw(app, true);
-    let Drawn { rows: rows_256, runs: shallow, names: shallow_names } = draw(app, false);
+    snapshot_rows_on(app, keep, TERMINAL)
+}
+
+/// [`snapshot_rows`] on a terminal of `size` cells.
+fn snapshot_rows_on(app: &mut App, keep: std::ops::Range<usize>, size: (u16, u16)) -> String {
+    let Drawn { rows, runs: deep, names: deep_names } = draw_on(app, true, size);
+    let Drawn { rows: rows_256, runs: shallow, names: shallow_names } = draw_on(app, false, size);
     assert_eq!(rows, rows_256, "the same text in both color depths");
     let used = |runs: &[Vec<(String, usize)>], n: &String| {
         runs.iter().enumerate().any(|(y, line)| keep.contains(&y) && line.iter().any(|(m, _)| m == n))
@@ -651,6 +663,93 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     // The hex view: its title, the end of the page copied, and the page
     // that was not.
     insta::assert_snapshot!("hex_contents_kept", snapshot_rows(&mut app, 3..19));
+}
+
+/// The memory of a process the hex view reads in the present: `bytes` from
+/// `base` on.
+struct Memory {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl mlv_core::memory::MemoryReader for Memory {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let from = addr.checked_sub(self.base).ok_or("not in the test's memory")? as usize;
+        let bytes = self.bytes.get(from..from + buf.len()).ok_or("not in the test's memory")?;
+        buf.copy_from_slice(bytes);
+        Ok(buf.len())
+    }
+}
+
+/// Records of 32 bytes and their names of 24, of two sites, laid out as
+/// glibc lays them out in an arena, with a free chunk between two pairs.
+/// Each record points at the record before it and at its name, and holds
+/// a weight (a double) and a number.
+fn records() -> (App, u64) {
+    const BASE: u64 = 0x7f00_4000_0000;
+    let mut bytes = vec![0u8; 0x1000];
+    let mut put = |addr: u64, data: &[u8]| {
+        let at = (addr - BASE) as usize;
+        bytes[at..at + data.len()].copy_from_slice(data);
+    };
+    let site = |id: u32, name: &str| at(S, Source::Ebpf, Body::StackNames { id, names: vec![name.into()] });
+    let mut events = vec![
+        map(BASE, BASE + 0x21000, "rw-p", 0, None),
+        scan(S, BASE, BASE + 0x21000, &[(BASE, BASE + 0x1000, P)]),
+        at(S, Source::Ebpf, Body::HeapTraced { from_start: true }),
+        site(1, "make_rec"),
+        site(2, "make_name"),
+    ];
+    // glibc's size words: a chunk's size, 1 when the chunk before is in
+    // use. A free chunk's size is repeated in the next chunk's first word.
+    let (mut chunk, mut prev_rec, mut after_free) = (BASE, 0u64, false);
+    for k in 0..4u64 {
+        let (rec, name) = (chunk + 0x10, chunk + 0x40);
+        put(chunk + 8, &(0x30 | u64::from(!after_free)).to_le_bytes());
+        put(rec, &prev_rec.to_le_bytes());
+        put(rec + 8, &name.to_le_bytes());
+        put(rec + 16, &(k as f64 * 1.5).to_le_bytes());
+        put(rec + 24, &k.to_le_bytes());
+        put(chunk + 0x38, &0x21u64.to_le_bytes());
+        put(name, format!("record number {k}\0").as_bytes());
+        events.push(by(2 * S, 4242, Body::Alloc { addr: rec, size: 32, stack: 1 }));
+        events.push(by(2 * S, 4242, Body::Alloc { addr: name, size: 24, stack: 2 }));
+        (chunk, prev_rec, after_free) = (chunk + 0x50, rec, false);
+        if k == 2 {
+            put(chunk + 8, &0x31u64.to_le_bytes());
+            put(chunk + 0x30, &0x30u64.to_le_bytes());
+            (chunk, after_free) = (chunk + 0x30, true);
+        }
+    }
+    // The top chunk, the rest of the mapping.
+    put(chunk + 8, &((BASE + 0x21000 - chunk) | 1).to_le_bytes());
+    let mut app = App::new(target()).with_memory(Box::new(Memory { base: BASE, bytes }));
+    app.ingest(Message::Events(events));
+    (app, BASE)
+}
+
+/// The hex view of records and names: each byte of a block on its site's
+/// color, darkened, the bytes between blocks without one; the words of
+/// glibc's chunk headers dimmed, among them the first word of the chunk
+/// after the free one; the pointers to the record before and to the name
+/// underlined, in their targets' colors; the names' text in their color.
+#[test]
+fn the_hex_view_paints_blocks_behind_their_bytes_and_dims_chunk_headers() {
+    let (mut app, base) = records();
+    app.color_mode = ColorMode::Site;
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(base);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    for _ in 0..6 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    }
+    assert_eq!(app.hex.as_ref().map(|h| (h.top, h.cursor)), Some((base, base + 0x60)));
+    let screen = draw_on(&mut app, true, (140, 34)).rows.join("\n");
+    for said in ["make_rec", "make_name", "dim: glibc's chunk headers"] {
+        assert!(screen.contains(said), "the legend says {said:?}:\n{screen}");
+    }
+    insta::assert_snapshot!("hex_records", snapshot_rows_on(&mut app, 3..29, (140, 34)));
 }
 
 /// A heap walk that read glibc's records: the main arena with a free chunk in

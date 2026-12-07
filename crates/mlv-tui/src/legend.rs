@@ -167,13 +167,9 @@ pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) 
     let truecolor = app.truecolor;
     let shading = !seen.hex && residency_shown(app);
     let dense = app.grid.dense && !seen.hex;
-    let title = if seen.hex {
-        "pointers: colored by the kind they point to".to_string()
-    } else {
-        match (&app.diff, app.color_mode) {
-            (Some(b), ColorMode::Diff) => format!("color: live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
-            _ => format!("color: {} (c)", app.color_mode.label()),
-        }
+    let title = match (&app.diff, app.color_mode) {
+        (Some(b), ColorMode::Diff) => format!("color: live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
+        _ => format!("color: {} (c)", app.color_mode.label()),
     };
     let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
 
@@ -262,7 +258,12 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
     let note = |text: &str| Line::styled(clip(text, width), dim());
     let mut footer = Vec::new();
     if seen.hex {
-        footer.push(note("underlined: points into a mapping (f follows)"));
+        footer.push(note("behind a byte: its block's color, dark"));
+        footer.push(note("underlined: a pointer, in the color of"));
+        footer.push(note("  what it points to (f follows it)"));
+        if seen.chunk_headers {
+            footer.push(note("dim: glibc's chunk headers"));
+        }
         return footer;
     }
     // Shades and bars are shown in a color on screen, the first listed

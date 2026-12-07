@@ -172,8 +172,13 @@ fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
 /// The grid uses a power of two of cells per row, so it rarely fills its
 /// area exactly: the inspector takes what is left over, up to
-/// [`INSPECTOR_MAX_WIDTH`].
+/// [`INSPECTOR_MAX_WIDTH`]. Beside the hex view, it takes what the hex
+/// view's lines leave.
 fn inspector_width(app: &App, body_width: u16) -> u16 {
+    // The hex view's lines have a width of their own.
+    if app.hex.is_some() {
+        return body_width.saturating_sub(hex::HEX_VIEW_WIDTH).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH);
+    }
     let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
     // Borders and gutter.
     let fixed = 2 + gutter_width(app);

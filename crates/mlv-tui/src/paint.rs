@@ -155,8 +155,10 @@ pub struct Seen {
     /// How the cursor's cell looks under the cursor's brackets.
     pub cursor: Option<Look>,
     /// The hex view drew this frame instead of the grid: its colors are
-    /// those of the mappings pointers point into.
+    /// those of the blocks behind bytes and of what pointers point to.
     pub hex: bool,
+    /// The hex view dimmed glibc's chunk headers.
+    pub chunk_headers: bool,
     /// Bars drawn that show the share of a cell in live blocks (in the
     /// allocator's memory) rather than its mapped share.
     pub heap_glyphs: bool,
@@ -208,7 +210,14 @@ pub struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
+    /// A painter for the grid's cells.
     pub fn new(app: &'a App) -> Painter<'a> {
+        Painter::with_cells_of(app, app.grid.bytes_per_cell)
+    }
+
+    /// A painter for cells of `bytes_per_cell` bytes, which the grid need
+    /// not be drawing: the hex view colors each byte as a cell of one byte.
+    pub fn with_cells_of(app: &'a App, bytes_per_cell: u64) -> Painter<'a> {
         let view = app.view();
         let by = if app.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
         Painter {
@@ -216,7 +225,7 @@ impl<'a> Painter<'a> {
             view,
             shading: residency_shown(app),
             bars: app.grid.bars && !app.grid.dense,
-            bytes_per_cell: app.grid.bytes_per_cell,
+            bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
             allocator: RefCell::new(HashMap::new()),

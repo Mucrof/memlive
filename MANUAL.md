@@ -267,6 +267,13 @@ is.
 | `X` | keep the lines on screen in the recording, at a new mark |
 | `x` or Esc | close |
 
+Each byte of a live block has the block's color behind it, as the map
+colors it in the mode chosen with `c` (by site, thread, age, …), darker so
+that the digits read. glibc's chunk headers, the size words between
+blocks, are dimmed: a word counts as one only where the bytes agree with
+the block after it, so another allocator's blocks get none. A value that
+points into a mapping is underlined, in the color of what it points to.
+
 ### Tabs, and everywhere
 
 | Key | |

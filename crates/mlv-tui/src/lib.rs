@@ -5,6 +5,7 @@
 //! the same way.
 
 pub mod app;
+pub mod chunks;
 pub mod eventfilter;
 pub mod flashes;
 pub mod graphics;
