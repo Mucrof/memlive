@@ -591,11 +591,11 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
 /// from the start of the first's longest wait to the end of the second's, the
 /// program stood still no longer, and the walk says at least as long, letting
 /// the threads go included. The heap, small, is walked whole, and the main
-/// thread's cache and arena are found among the threads. Before, the walk read
-/// 16 KiB of every thread's storage, twice, and kept every copy: the program
-/// stood still about 0.25 s, the walk said less, without the time letting the
-/// threads go took, and it left the main arena out. It runs with the other
-/// tests here, as root, but needs none: the program is its child.
+/// thread's cache and arena are found among the threads. A walk that read 16
+/// KiB of every thread's storage, twice, and kept every copy would hold the
+/// program still about 0.25 s, would say less, without the time letting the
+/// threads go takes, and would leave the main arena out. It runs with the
+/// other tests here, as root, but needs none: the program is its child.
 #[test]
 fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it() {
     let _one = one_at_a_time();
@@ -654,9 +654,9 @@ fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it()
 /// the walk names its threads as the reason (or, on a machine fast enough,
 /// walks the heap), the threads stood still 100 ms at most from the first asked
 /// to stop to the last let go, as the walk says, and the first, as it sees it.
-/// Before, the stop gave up only when its time was over, and the walk then
-/// failed: the threads stood still about 0.2 s. It runs with the other tests
-/// here, as root, but needs none: the program is its child.
+/// A stop that gave up only when its time was over would make the walk fail,
+/// the threads standing still about 0.2 s. It runs with the other tests here,
+/// as root, but needs none: the program is its child.
 #[test]
 fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
     let _one = one_at_a_time();
@@ -712,10 +712,10 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
 /// program of 500 threads, so that each try stops and lets go of them all: the
 /// walk tries again while those tries take half the bound at most, then walks
 /// the arenas not locked and names the locked one, and the program stood still
-/// 100 ms at most in all, as it sees it and as the walk says. Before, each of
-/// the walk's 51 tries was a stop of its own within 100 ms, and the program
-/// stood still for several hundred milliseconds in all. It runs with the other
-/// tests here, as root, but needs none: the program is its child.
+/// 100 ms at most in all, as it sees it and as the walk says. Were each of the
+/// walk's 51 tries a stop of its own within 100 ms, the program would stand
+/// still several hundred milliseconds in all. It runs with the other tests
+/// here, as root, but needs none: the program is its child.
 #[test]
 fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
     let _one = one_at_a_time();

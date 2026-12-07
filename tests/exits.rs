@@ -1,8 +1,8 @@
 //! How a program that memlive did not start ended: the flight recorder of
 //! `memlive record -p PID --keep-last 5s`, attached to a program that is then
 //! killed by SIGSEGV, saves its last seconds, and the file says how the program
-//! ended, although its parent, not memlive, reaped it. Before, the end carried
-//! no status, and the default triggers never fired for an attached program.
+//! ended, although its parent, not memlive, reaped it. Without that status,
+//! the default triggers would never fire for an attached program.
 #![cfg(feature = "collect")]
 
 use std::os::unix::process::ExitStatusExt;

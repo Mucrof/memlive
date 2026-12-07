@@ -166,9 +166,9 @@ impl Drop for Successor {
 /// `sudo memlive serve PID` holds the process from its start, and waits
 /// for a first viewer before it collects anything. Should the process end
 /// meanwhile, and its pid go to another process, root's here, serve starts
-/// nothing for that one when the viewer connects: before, it stopped it to
-/// walk its heap, and with `--alloc-via agent` loaded the agent into it
-///. As root only.
+/// nothing for that one when the viewer connects: it neither stops it to
+/// walk its heap nor, with `--alloc-via agent`, loads the agent into it. As
+/// root only.
 #[test]
 fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     if !is_root() {

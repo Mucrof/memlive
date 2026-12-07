@@ -4073,8 +4073,8 @@ mod tests {
     /// chunk of another list's size), when no other cache gives the key that
     /// marks cached chunks, leaves every chunk that looks in use and that it
     /// could hold unknown: left out of the walk with its memory, which the walk
-    /// says. Before, they were taken for blocks in use, the cached ones among
-    /// them.
+    /// says. Without this, they would be taken for blocks in use, the cached
+    /// ones among them.
     #[test]
     fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
         for l in image_layouts() {
@@ -4190,7 +4190,7 @@ mod tests {
 
     /// A cached chunk whose second word, which says it is cached, cannot be
     /// read again is left unknown, its memory with it, which the walk says.
-    /// Before, it was taken for a block in use.
+    /// Without this, it would be taken for a block in use.
     #[test]
     fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
         let img = heap_image(&L, 2, false);

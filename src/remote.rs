@@ -820,9 +820,9 @@ impl Process {
                 _ => None,
             })
             .collect();
-        // What a viewer asked for is said to it alone, as a refusal is
-        //; to none if it went; to every viewer, as
-        // before, if serve no longer knows who asked.
+        // What a viewer asked for is said to it alone, as a refusal is; to
+        // none if it went; to every viewer if serve no longer knows who
+        // asked.
         let mut answers = Vec::new();
         let mut tell = |at: Option<usize>, text: String| match at.and_then(|at| askers.get(at).cloned()).flatten() {
             Some(Some(viewer)) => answers.push((viewer, text)),
@@ -1397,9 +1397,9 @@ impl Server {
             return Err(format!("its parent, process {parent}, has ended"));
         }
         // Nor a child of another user than the program's, which executed a
-        // set-user-ID program, say: serve would read what that user may not
-        //, as the agent's reader refuses it. The
-        // children of a program of root's are any user's.
+        // set-user-ID program, say: serve would read what that user may not,
+        // and the agent's reader refuses such a child too. The children of a
+        // program of root's are any user's.
         match (self.owner, pin.owner()) {
             (Some(0), _) => Ok(pin),
             (Some(program), Some(owner)) if owner == program => Ok(pin),
@@ -3363,12 +3363,12 @@ mod tests {
         assert_eq!(out.unsent, 2);
     }
 
-    /// What a viewer asked for and that is not made is said to it alone
-    ///, as a refusal is: a copy and a mark taken out as
-    /// after the process's end went to every viewer, whose interfaces count
-    /// the marks they wait for, and a copy that failed too. Here one viewer
-    /// asks for a copy and another for a mark of the same label, both of
-    /// which come after the end.
+    /// What a viewer asked for and that is not made is said to it alone, as
+    /// a refusal is. Said to every viewer, a copy and a mark taken out as
+    /// coming after the process's end, and a copy that failed, would reach
+    /// interfaces that count the marks they wait for. Here one viewer asks
+    /// for a copy and another for a mark of the same label, both of which
+    /// come after the end.
     #[test]
     fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
         let live = Program::sleep();

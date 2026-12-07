@@ -661,8 +661,8 @@ fn refused_or_followed(
 /// which the program's child then names, in a record written as that
 /// process's, as a child of the program's pid. The kernel confirms it as a
 /// child of that pid, but not of the process followed under it, which ended: it
-/// is refused. Before, the program's start was not recorded, and any process
-/// running under its pid passed for it.
+/// is refused. Without the program's start recorded, any process running
+/// under its pid would pass for it.
 #[test]
 fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
     if built!("MLV_UNTRUSTED").is_none() {
