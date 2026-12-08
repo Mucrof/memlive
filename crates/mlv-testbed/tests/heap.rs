@@ -391,3 +391,53 @@ fn a_free_repeated_at_once_is_counted() {
     assert_eq!(right_replayed.ledger(), right.ledger(), "the replay shows the same counts");
     assert_eq!(wrong_replayed.ledger(), wrong.ledger(), "the replay shows the same counts");
 }
+
+/// A launched program that keeps blocks and starts another at once, as env
+/// does, traced with uprobes. The reader takes the records of several
+/// milliseconds at a time, which then hold two execs: memlive's launch of
+/// the program, and the program's own exec. Each is handled. The launch is
+/// no new epoch; the exec is one, named after the program started, and the
+/// heap starts over there, without the first program's blocks. Taken for
+/// one, the two would mark the launch as the epoch, under the first
+/// program's name, and the exec would not start the heap over nor have the
+/// new program's C library checked. Three launches, since the reader can
+/// also look between the two execs.
+#[test]
+fn a_program_started_by_another_at_once_starts_an_epoch_of_its_own() {
+    use mlv_core::{Body, Message};
+    let (Some(execs), Some(heap_workers)) = (built!("MLV_EXECS"), built!("MLV_HEAP_WORKERS")) else { return };
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    for run in 1..=3 {
+        let (mut child, tracer, rx) = launch_traced(execs, &[heap_workers], |cfg| cfg);
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("reading heap-workers");
+        assert!(line.starts_with("early "), "heap-workers started: {line:?}");
+        let mut p = Pipeline::new();
+        let (mut epochs, mut seen) = (Vec::new(), 0);
+        let until = Instant::now() + Duration::from_millis(500);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if let Ok(Message::Events(batch)) = rx.recv_timeout(left) {
+                for e in &batch {
+                    match &e.body {
+                        Body::Exec { name } => epochs.push(name.to_string()),
+                        Body::Alloc { size: 4243, .. } => seen += 1,
+                        _ => {}
+                    }
+                }
+                p.feed(batch, false);
+            }
+        }
+        p.feed(Vec::new(), true);
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(tracer);
+        let kept = p.model.heap().allocations().filter(|(_, al)| al.size == 4243).count();
+        eprintln!("run {run}: epochs {epochs:?}; execs' blocks: {seen} allocated, {kept} live once heap-workers runs");
+        assert_eq!(seen, 100, "execs' blocks were traced");
+        assert_eq!(epochs, ["heap-workers"], "the epochs");
+        assert_eq!(kept, 0, "blocks of execs live after it executed heap-workers");
+    }
+}

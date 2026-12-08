@@ -1749,10 +1749,13 @@ impl Reader {
                 self.ended = true;
                 stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
             }
-            // An exec of the target among the records, handled once they
-            // are read (the ring is borrowed meanwhile); its events carry
-            // the exec's time, which orders them.
-            let mut exec_at = None;
+            // The target's execs among the records, handled in their order
+            // once they are read (the ring is borrowed meanwhile); their
+            // events carry each exec's time, which orders them. The records
+            // of several milliseconds are read at once, which can hold two
+            // execs: memlive's launch of a program, and that program's own
+            // exec when it starts another at once, as env does.
+            let mut execs = Vec::new();
             // At most a batch per round, as the pipeline's stages take
             // them: under a steady stream the ring never empties, and the
             // events read would pile up here unsent. What is left is read
@@ -1855,14 +1858,14 @@ impl Reader {
                     self.exits.see(&r);
                     if matches!(kind, kind::TASK_NEW | kind::TASK_EXIT | kind::EXEC) {
                         if kind == kind::EXEC && owner == self.pid && r.args[1] == 0 {
-                            exec_at = Some(r.ts_ns);
+                            execs.push(r.ts_ns);
                         }
                         f.lifecycle(owner, &r);
                     }
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(ts) = exec_at {
+            for ts in execs {
                 if std::mem::take(&mut self.launch_exec) {
                     let batch = &mut self.target().batch;
                     batch.retain(|e| e.ts_ns != ts || !matches!(e.body, Body::Exec { .. }));
