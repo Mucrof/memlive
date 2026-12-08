@@ -158,6 +158,35 @@ fn help_names_every_tab_by_its_number() {
     assert!(screen.contains("? or Esc goes back to the tab it was opened from"));
 }
 
+/// A busy header at 120 columns: the heap, the calls a second and what
+/// tracing them costs come before the process's memory, so the cost per
+/// call fits; how memlive collects is left to Help.
+#[test]
+fn a_busy_header_at_120_columns_shows_the_cost_per_call() {
+    let mut app = sample_app();
+    let agent = |ts, body| Event { ts_ns: ts, tid: 4242, src: Source::Agent, body };
+    let mut events = vec![agent(2, Body::HeapTraced { from_start: true })];
+    events.extend((0..2000u64).map(|i| agent(3, Body::Alloc { addr: 0x5555_5557_0000 + 64 * i, size: 48, stack: 0 })));
+    // Two reports of the agent's counters, a second apart: 1.2 million calls
+    // a second, at 180 ns each.
+    let cost =
+        |calls: u64| Body::TracerCost { calls, sampled: calls / 64, sampled_ns: calls / 64 * 180, blocked_ns: 0 };
+    events.push(agent(1_000_000_000, cost(1_000_000)));
+    events.push(agent(2_000_000_000, cost(2_200_000)));
+    app.ingest(Message::Events(events));
+    app.target.events = "agent (malloc, mmap) + polling /proc 10 Hz (eBPF needs root)".into();
+    let screen = render(&mut app, 120, 44);
+    let header = screen.lines().nth(1).unwrap();
+    assert!(header.contains("heap ") && header.contains("in 2000 blocks"), "{header}");
+    assert!(header.contains("tracing 180 ns/call"), "the cost per call: {header}");
+    assert!(header.contains("RSS"), "{header}");
+    assert!(!header.contains("events:") && !header.contains("pages:"), "collection is said in Help: {header}");
+    // Narrower, the process's memory goes before the cost.
+    let narrow = render(&mut app, 80, 24);
+    let header = narrow.lines().nth(1).unwrap();
+    assert!(header.contains("tracing 180 ns/call") && !header.contains("VSZ"), "{header}");
+}
+
 #[test]
 fn terminals_a_row_or_two_tall_do_not_panic() {
     for h in 1..4 {
@@ -818,7 +847,7 @@ fn warnings_given_at_start_are_listed_in_help() {
     let screen = render(&mut app, 220, 40);
     let header = screen.lines().nth(1).unwrap_or_default();
     assert!(header.contains(" ⚠ 2 "), "{header}");
-    assert!(header.contains("events: agent (malloc) + polling /proc 10 Hz"), "{header}");
+    assert!(!header.contains("agent (malloc)"), "the header leaves the method to Help: {header}");
     app.tab = Tab::Help;
     let screen = render(&mut app, 220, 40);
     assert!(screen.contains("This session"), "{screen}");

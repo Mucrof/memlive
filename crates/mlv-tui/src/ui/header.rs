@@ -64,75 +64,84 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 
+    f.render_widget(Paragraph::new(second_line(app, line2.width)), line2);
+}
+
+/// The header's second line, in order of importance: what is wrong (the
+/// messages not read, the layers a loss or a failure marked), the heap, the
+/// cost of tracing and the drift, then the process's memory. Parts are left
+/// out, least useful first, until the line fits `width`. How memlive
+/// collects, which does not change from frame to frame, is in Help.
+fn second_line(app: &App, width: u16) -> Line<'static> {
     let c = app.view().counters();
     let sz = |b: u64| format_size_short(b);
-    let line = Line::from(vec![
-        Span::styled(" RSS ", dim()),
-        Span::raw(sz(c.rss)),
-        Span::styled(format!(" (anon {} file {} shmem {})", sz(c.rss_anon), sz(c.rss_file), sz(c.rss_shmem)), dim()),
-        Span::styled("  peak ", dim()),
-        Span::raw(sz(c.rss_peak)),
-        Span::styled("  swap ", dim()),
-        Span::raw(sz(c.swap)),
-        Span::styled("  VSZ ", dim()),
-        Span::raw(sz(app.view().mapped_bytes())),
-        Span::styled("  mappings ", dim()),
-        Span::raw(app.view().vma_count().to_string()),
-        Span::styled("  threads ", dim()),
-        Span::raw(app.view().threads().len().to_string()),
-        // Child processes, once there are any: all those started so far, since
-        // an exit is seen only by a child's own session.
-        match app.view().children().len() {
-            0 => Span::raw(""),
-            n => Span::styled(format!("  children started {n}"), dim()),
-        },
-        Span::styled(format!("  color: {}", app.color_mode.label()), dim()),
-        // How changes are collected at the moment shown: what the session
-        // started with, or what took over.
-        {
-            let method = app.view().ledger().method().map_or(app.target.events.as_str(), |(_, m)| m);
-            Span::styled(if method.is_empty() { String::new() } else { format!("  events: {method}") }, dim())
-        },
-        // While allocations are traced: the live heap.
-        if app.view().heap().since_ns.is_some() {
-            let t = app.view().heap().total();
-            let rate = if app.following() && app.heap_rate > 0.0 {
-                format!(" · {}/s calls", format_count(app.heap_rate))
-            } else {
-                String::new()
-            };
-            Span::styled(
-                format!(
-                    "  heap {} in {} blocks{rate}{}",
-                    format_size_short(t.live_bytes),
-                    t.live_count,
-                    cost_text(app)
-                ),
-                dim(),
-            )
-        } else {
-            Span::raw("")
-        },
-        // While tracing, bytes that comparing with /proc found wrong.
-        if app.view().is_traced() && app.view().syncs() > 0 {
-            let drift = app.view().drift_bytes();
-            let style = if drift == 0 { dim() } else { Style::new().fg(Color::Yellow) };
-            Span::styled(format!(" · drift {}", format_size_short(drift)), style)
-        } else {
-            Span::raw("")
-        },
-        Span::styled(
-            if app.target.residency.is_empty() { String::new() } else { format!("  pages: {}", app.target.residency) },
-            dim(),
-        ),
-    ]);
+    // (rank, spans): rank 0 is never left out, and a higher rank goes
+    // first. The parts are shown in the order they are pushed.
+    let mut parts: Vec<(u8, Vec<Span<'static>>)> = Vec::new();
+    let mut part = |rank: u8, spans: Vec<Span<'static>>| parts.push((rank, spans));
     // A loss makes its layer possibly wrong until it heals, and a collector
-    // that failed stops the layers only it fed: say so where it is seen, layer
-    // by layer.
-    let mut spans = unread_badge(app);
-    spans.extend(marked_layers(app));
-    spans.extend(line.spans);
-    f.render_widget(Paragraph::new(Line::from(spans)), line2);
+    // that failed stops the layers only it fed: say so where it is seen,
+    // layer by layer.
+    part(0, unread_badge(app));
+    part(0, marked_layers(app));
+    // While allocations are traced: the live heap, the calls a second, and
+    // what tracing them costs the program.
+    if app.view().heap().since_ns.is_some() {
+        let t = app.view().heap().total();
+        part(
+            1,
+            vec![
+                Span::styled("  heap ", dim()),
+                Span::raw(sz(t.live_bytes)),
+                Span::styled(format!(" in {} blocks", t.live_count), dim()),
+            ],
+        );
+        if app.following() && app.heap_rate > 0.0 {
+            part(6, vec![Span::styled(format!(" · {}/s calls", format_count(app.heap_rate)), dim())]);
+        }
+        part(2, vec![Span::styled(cost_text(app), dim())]);
+    }
+    // While tracing, bytes that comparing with /proc found wrong.
+    if app.view().is_traced() && app.view().syncs() > 0 {
+        let drift = app.view().drift_bytes();
+        let style = if drift == 0 { dim() } else { Style::new().fg(Color::Yellow) };
+        part(3, vec![Span::styled(format!("  drift {}", sz(drift)), style)]);
+    }
+    part(4, vec![Span::styled("  RSS ", dim()), Span::raw(sz(c.rss))]);
+    part(
+        12,
+        vec![Span::styled(
+            format!(" (anon {} file {} shmem {})", sz(c.rss_anon), sz(c.rss_file), sz(c.rss_shmem)),
+            dim(),
+        )],
+    );
+    part(10, vec![Span::styled("  peak ", dim()), Span::raw(sz(c.rss_peak))]);
+    part(11, vec![Span::styled("  swap ", dim()), Span::raw(sz(c.swap))]);
+    part(9, vec![Span::styled("  VSZ ", dim()), Span::raw(sz(app.view().mapped_bytes()))]);
+    part(8, vec![Span::styled("  mappings ", dim()), Span::raw(app.view().vma_count().to_string())]);
+    part(7, vec![Span::styled("  threads ", dim()), Span::raw(app.view().threads().len().to_string())]);
+    // Child processes, once there are any: all those started so far, since
+    // an exit is seen only by a child's own session.
+    if !app.view().children().is_empty() {
+        part(13, vec![Span::styled(format!("  children started {}", app.view().children().len()), dim())]);
+    }
+    part(14, vec![Span::styled(format!("  color: {}", app.color_mode.label()), dim())]);
+    let wide = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
+    let mut total: usize = parts.iter().map(|(_, s)| wide(s)).sum();
+    while total > width as usize {
+        // The least useful part left, the last of its rank.
+        let Some(i) = (0..parts.len()).filter(|&i| parts[i].0 > 0).max_by_key(|&i| (parts[i].0, i)) else { break };
+        total -= wide(&parts[i].1);
+        parts.remove(i);
+    }
+    let mut spans: Vec<Span<'static>> = parts.into_iter().flat_map(|(_, s)| s).collect();
+    // One space before the first part, where the others have two.
+    if let Some(first) = spans.first_mut()
+        && let Some(rest) = first.content.strip_prefix("  ")
+    {
+        first.content = format!(" {rest}").into();
+    }
+    Line::from(spans)
 }
 
 /// "⚠ N": the session's messages not read yet, which opening Help reads.

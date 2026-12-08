@@ -45,9 +45,9 @@ styles, 256 colors:
 00| memlive · pid 4242 · attach · ./demo --level 3                                               ● LIVE cell 256 KiB (fit)
   24  31a5×8 7a69×23 d245×63 b6eb×7 7a69×19
   256 31a5×8 7a69×23 d245×63 b6eb×7 7a69×19
-01| RSS 3M (anon 2M file 1M shmem 0B)  peak 0B  swap 0B  VSZ 76.3M  mappings 17  threads 3  color: diff against baseline  e
-  24  7a69×5 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×1 7a69×33
-  256 7a69×5 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×1 7a69×33
+01| heap 68.7K in 48 blocks  RSS 3M (anon 2M file 1M shmem 0B)  peak 0B  swap 0B  VSZ 76.3M  mappings 17  threads 3
+  24  7a69×6 d245×5 7a69×19 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×9
+  256 7a69×6 d245×5 7a69×19 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×9
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×1 abf8×5 7a69×114
   256 7a69×1 abf8×5 7a69×114
