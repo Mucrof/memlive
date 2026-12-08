@@ -7,6 +7,7 @@
 //! holds the helpers several panels use. Each panel and tab has a module:
 //!
 //! - `header`: the two lines at the top.
+//! - `hints`: the keys on the status line, when no message takes it.
 //! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
 //!   take its place, and the minimap under the inspector.
 //! - `inspector`: the panel beside the map.
@@ -45,6 +46,7 @@ mod findings;
 mod header;
 mod help;
 mod hex;
+mod hints;
 mod inspector;
 mod malloc;
 mod map;
@@ -282,21 +284,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     } else if let Some(s) = app.status() {
         Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow))
     } else {
-        let hints = match app.tab {
-            _ if app.time_view.is_some() => {
-                " h l cursor  H L ×8  Home End  + - zoom  0 whole session  ' \" marks  Enter show that moment  a scale  t Esc close"
-            }
-            Tab::Map if app.hex.is_some() && app.following() && app.capturer.is_some() => {
-                " hjkl move  f follow pointer  Backspace back  g address  X keep in the recording  x close  q quit"
-            }
-            Tab::Map if app.hex.is_some() => " hjkl move  f follow pointer  Backspace back  g address  x close  q quit",
-            Tab::Map => {
-                " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  f bars  b contour  D dense  C hilbert  x hex  ? help"
-            }
-            Tab::Mappings => " j/k select  Enter show on map  s sort  Tab next tab  q quit",
-            Tab::Help => " j/k scroll  ? Esc back  Tab next tab  q quit",
-            _ => " j/k scroll  Tab next tab  ? help  q quit",
-        };
+        let hints = hints::line(app, area.width);
         Line::styled(hints, dim())
     };
     f.render_widget(Paragraph::new(line), area);

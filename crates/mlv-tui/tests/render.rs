@@ -187,6 +187,56 @@ fn a_busy_header_at_120_columns_shows_the_cost_per_call() {
     assert!(header.contains("tracing 180 ns/call") && !header.contains("VSZ"), "{header}");
 }
 
+/// At 80×24 and at 120×44, the hint line of every tab, of the hex view and
+/// of the full-screen timeline ends with the way to Help: hints are left
+/// out, least useful first, until the line fits. On Help it ends with the
+/// way back.
+#[test]
+fn every_hint_line_ends_with_the_way_to_help() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let last = |app: &mut App, w: u16, h: u16| {
+        app.clear_status();
+        render(app, w, h).lines().last().unwrap().trim_end().to_string()
+    };
+    for (w, h) in [(80, 24), (120, 44)] {
+        for tab in Tab::ALL {
+            let mut app = sample_app();
+            app.tab = tab;
+            let line = last(&mut app, w, h);
+            let end = if tab == Tab::Help { "? Esc back" } else { "? help" };
+            assert!(line.ends_with(end), "{tab:?} at {w}×{h}: {line:?}");
+            assert!(line.chars().count() <= w as usize, "{tab:?} at {w}×{h}: {line:?}");
+        }
+        let mut app = sample_app().with_memory(Box::new(Counting));
+        app.jump_to(0x5555_5555_4000);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(app.hex.is_some());
+        let line = last(&mut app, w, h);
+        assert!(line.ends_with("? help") && line.contains("follow pointer"), "hex view at {w}×{h}: {line:?}");
+        let mut app = sample_app();
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        let line = last(&mut app, w, h);
+        assert!(line.ends_with("? help") && line.contains("cursor"), "timeline at {w}×{h}: {line:?}");
+    }
+    // Wide enough, the map's hints are all there.
+    let mut app = sample_app();
+    let line = last(&mut app, 250, 70);
+    assert!(line.contains("C hilbert") && line.ends_with("? help"), "{line:?}");
+}
+
+/// The timeline panel's title names the keys that move in time, as many
+/// as fit.
+#[test]
+fn the_timeline_names_its_keys() {
+    let mut app = sample_app();
+    let screen = render(&mut app, 250, 70);
+    let title = screen.lines().find(|l| l.contains("timeline ·")).unwrap();
+    assert!(title.contains("t full screen") && title.contains("space pause") && title.contains(", . step"), "{title}");
+    let screen = render(&mut app, 80, 24);
+    let title = screen.lines().find(|l| l.contains("timeline ·")).unwrap();
+    assert!(!title.contains("( )"), "the least useful are left out: {title}");
+}
+
 #[test]
 fn terminals_a_row_or_two_tall_do_not_panic() {
     for h in 1..4 {

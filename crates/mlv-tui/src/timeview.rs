@@ -284,18 +284,40 @@ fn playhead_style(app: &App) -> Style {
     Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold()
 }
 
+/// The keys that move in time, for the panel's title, most useful first.
+const TIME_KEYS: [(&str, &str); 10] = [
+    ("t", "full screen"),
+    ("space", "pause"),
+    (", .", "step"),
+    ("< >", "1 s"),
+    ("^ $", "start, live"),
+    ("m", "mark"),
+    ("'", "next mark"),
+    ("( )", "speed"),
+    ("w", "watch a cell"),
+    ("T", "hold"),
+];
+
 /// The timeline panel under every tab: the whole session, a row per curve
 /// with its name, and a row of marks with the playhead.
 pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
     let watch =
         app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
-    let title = format!(
-        " timeline · {} · session {:.1}s{}{watch} · t: full screen · space ,. <> () ^$ m ' w ",
+    let mut title = format!(
+        " timeline · {} · session {:.1}s{}{watch} ",
         time_state(app),
         tl.rel(app.timeline_end()),
-        recording_note(app),
+        recording_note(app)
     );
+    // The keys that move in time, named, as many as fit on the border.
+    for (keys, what) in TIME_KEYS {
+        let more = format!("· {keys} {what} ");
+        if title.chars().count() + more.chars().count() > (area.width as usize).saturating_sub(2) {
+            break;
+        }
+        title.push_str(&more);
+    }
     let Some(start) = tl.first() else {
         f.render_widget(Block::bordered().title(title).border_style(faint()), area);
         return;

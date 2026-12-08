@@ -781,6 +781,11 @@ impl App {
         self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL).map(|(s, _)| s.as_str())
     }
 
+    /// Clears the status line, as Esc does, so that it shows the hints.
+    pub fn clear_status(&mut self) {
+        self.status = None;
+    }
+
     /// Says on the status line the wrong frees that settled since the last
     /// one said.
     fn announce_errors(&mut self) {

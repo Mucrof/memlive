@@ -143,7 +143,7 @@ styles, 256 colors:
 36| trim: what malloc_trim(0) would give back of what is in RAM: whole pages inside free chunks, and the top's end
   24  7a69×111 d245×9
   256 7a69×111 d245×9
-37|┌ timeline · ● LIVE +30.0s · session 30.0s · no recording (rewind off) · t: full screen · space ,. <> () ^$ m ' w ─────┐
+37|┌ timeline · ● LIVE +30.0s · session 30.0s · no recording (rewind off) · t full screen · space pause · , . step ───────┐
   24  50a4×120
   256 50a4×120
 38|│RSS                                                                                                               ████│
