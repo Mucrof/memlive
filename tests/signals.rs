@@ -4,14 +4,22 @@
 //! pseudo-terminal whose session it leads, as a shell's job does, which gets
 //! SIGHUP when an SSH session ends): told by SIGTERM, and by the terminal
 //! hanging up, when its descriptors go dead, which the interface's input
-//! library would otherwise read in a loop without end.
+//! library would otherwise read in a loop without end, also when the hangup
+//! cuts an escape sequence short.
 #![cfg(feature = "collect")]
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Held while a test makes its terminal and starts memlive in it. openpty's
+/// descriptors are inherited until marked close-on-exec, and a memlive that
+/// another test started in between would keep this terminal's other end
+/// open: closing it here would then not hang the terminal up.
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// memlive and the program it runs, killed when dropped (a test that
 /// failed).
@@ -65,6 +73,7 @@ fn drain(terminal: &mut File, seen: &mut Vec<u8>) {
 /// `memlive run -- sleep 600` in a terminal of its own, once its interface
 /// is up and the program runs.
 fn start() -> Session {
+    let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     let (mut master, mut slave) = (0, 0);
     let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: valid out-pointers; the descriptors are owned below.
@@ -81,6 +90,9 @@ fn start() -> Session {
         (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
     };
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
+    // No questions to the terminal about what it can draw: nothing answers
+    // them here, and the input a test sends would be read as an answer.
+    cmd.env("MEMLIVE_GRAPHICS", "off");
     cmd.args(["run", "--", "sleep", "600"])
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
@@ -97,6 +109,7 @@ fn start() -> Session {
         });
     }
     let memlive = cmd.spawn().expect("starting memlive");
+    drop(spawning);
     let mut session = Session { program: 0, memlive, terminal: Some(master) };
     let pid = session.memlive.id();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -161,4 +174,20 @@ fn a_terminal_that_hangs_up_leaves_as_quitting_does() {
     assert!(terminal.as_raw_fd() >= 0);
     drop(terminal);
     ended(session, "the terminal hung up");
+}
+
+/// A terminal that hangs up while the input library waits for the rest of
+/// an escape sequence, such as a mouse report cut short, leaves that
+/// library reading end-of-file at once and for ever: memlive leaves all
+/// the same.
+#[test]
+fn a_terminal_that_hangs_up_inside_an_escape_sequence_leaves_as_quitting_does() {
+    let mut session = start();
+    let mut terminal = session.terminal.take().unwrap();
+    // The first half of a mouse report, and time for the interface to read
+    // it and wait for the rest.
+    terminal.write_all(b"\x1b[<35;10").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(terminal);
+    ended(session, "the terminal hung up inside an escape sequence");
 }

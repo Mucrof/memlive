@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlv_core::units::format_size_short;
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
+
+use crate::input::{Next, TermInput};
 
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
@@ -266,41 +268,49 @@ fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
     p.refresh(uid);
     p.place();
     let mut last = Instant::now();
+    // Read on a thread of its own, so that a terminal that hangs up never
+    // holds this one (see `crate::input`); dropped, and its thread stopped,
+    // before the session asks the terminal what it can draw.
+    let mut input = TermInput::start()?;
     loop {
         terminal.draw(|f| p.draw(f))?;
         let wait = REFRESH.saturating_sub(last.elapsed());
-        if event::poll(wait)? {
-            let TermEvent::Key(key) = event::read()? else { continue };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            if p.typing {
+        match input.next(wait)? {
+            // No one is left to choose.
+            Next::HungUp => return Ok(None),
+            Next::Event(TermEvent::Key(key)) => {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if p.typing {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Esc => p.typing = false,
+                        KeyCode::Backspace => drop(p.filter.pop()),
+                        KeyCode::Char(c) => p.filter.push(c),
+                        _ => {}
+                    }
+                    p.place();
+                    continue;
+                }
                 match key.code {
-                    KeyCode::Enter | KeyCode::Esc => p.typing = false,
-                    KeyCode::Backspace => drop(p.filter.pop()),
-                    KeyCode::Char(c) => p.filter.push(c),
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
+                    KeyCode::Enter => return Ok(p.selected),
+                    KeyCode::Down | KeyCode::Char('j') => p.step(1),
+                    KeyCode::Up | KeyCode::Char('k') => p.step(-1),
+                    KeyCode::PageDown => p.step(20),
+                    KeyCode::PageUp => p.step(-20),
+                    KeyCode::Home | KeyCode::Char('g') => p.step(isize::MIN / 2),
+                    KeyCode::End | KeyCode::Char('G') => p.step(isize::MAX / 2),
+                    KeyCode::Char('s') => {
+                        p.order = if p.order == Order::Memory { Order::Growth } else { Order::Memory };
+                        p.place();
+                    }
+                    KeyCode::Char('/') => p.typing = true,
                     _ => {}
                 }
-                p.place();
-                continue;
             }
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
-                KeyCode::Enter => return Ok(p.selected),
-                KeyCode::Down | KeyCode::Char('j') => p.step(1),
-                KeyCode::Up | KeyCode::Char('k') => p.step(-1),
-                KeyCode::PageDown => p.step(20),
-                KeyCode::PageUp => p.step(-20),
-                KeyCode::Home | KeyCode::Char('g') => p.step(isize::MIN / 2),
-                KeyCode::End | KeyCode::Char('G') => p.step(isize::MAX / 2),
-                KeyCode::Char('s') => {
-                    p.order = if p.order == Order::Memory { Order::Growth } else { Order::Memory };
-                    p.place();
-                }
-                KeyCode::Char('/') => p.typing = true,
-                _ => {}
-            }
+            Next::Event(_) | Next::Idle => {}
         }
         if last.elapsed() >= REFRESH {
             last = Instant::now();

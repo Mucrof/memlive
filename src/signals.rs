@@ -10,9 +10,10 @@
 //! `mlv_tui::LEAVE`), and `record` and `serve` through their own loops.
 //!
 //! A terminal that hangs up also leaves its descriptors dead. The interface
-//! notices that directly, since its wait for input reports the hang-up, and
-//! the flag backs that up. Either way its input library does not spin on the
-//! end-of-file a dead terminal keeps returning.
+//! notices that directly, since it polls its terminal for the hang-up, and
+//! the flag backs that up. Its input library, which reads a dead terminal
+//! in a loop without end, runs on a thread of its own, so that loop never
+//! holds the interface.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
