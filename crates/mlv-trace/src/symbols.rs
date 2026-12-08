@@ -93,13 +93,18 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Arc<s
         Ok(syms) => syms
             .iter()
             .zip(frames)
-            .map(|(s, a)| match s {
+            .map(|(s, &a)| match s {
                 Symbolized::Sym(sym) => Arc::from(&*sym.name),
-                Symbolized::Unknown(_) => format!("{a:#x}").into(),
+                Symbolized::Unknown(_) => address(a),
             })
             .collect(),
-        Err(_) => frames.iter().map(|a| Arc::from(format!("{a:#x}"))).collect(),
+        Err(_) => frames.iter().map(|&a| address(a)).collect(),
     }
+}
+
+/// How a frame that nothing names reads: as its return address.
+fn address(a: u64) -> Arc<str> {
+    format!("{a:#x}").into()
 }
 
 /// The most files kept open to name frames; past it, all are closed.
@@ -110,12 +115,37 @@ const MAX_OPEN_FILES: usize = 256;
 /// the path of its descriptor stays the same meanwhile, and blazesym,
 /// which keeps what it parsed by path and identity, parses it once.
 #[derive(Default)]
-struct Files(HashMap<((u32, u32), u64), mapped::MappedFile>);
+struct Files(HashMap<((u32, u32), u64), OpenFile>);
+
+/// A file of [`Files`], and how the frames in it are named so far.
+///
+/// A program's stacks share most of their return addresses: in a compile
+/// of C++, 5.17 million frames have 18 810 addresses between them. Each
+/// offset is named once, and every frame there shares the name. Asking
+/// blazesym costs about 10 µs a frame. Half of that is the kernel looking
+/// up the descriptor's path, which blazesym stats on every call to see
+/// whether the file changed. A fifth is demangling the name.
+struct OpenFile {
+    file: mapped::MappedFile,
+    /// How the frames at each offset asked for are named. While the file
+    /// is open, no other file can take its identity, so the names hold.
+    names: HashMap<u64, Named>,
+}
+
+/// How the frames at an offset of a file are named.
+enum Named {
+    /// By the function the file has there.
+    Function(Arc<str>),
+    /// By the return address `at`, as the file has no function there: a
+    /// stripped binary keeps no names for its local functions. The same
+    /// offset mapped at another address stands as that address.
+    Address { at: u64, text: Arc<str> },
+}
 
 impl Files {
     /// The file mapping `m` of `pid` maps, if it could be confirmed; once
     /// the process has ended (`pid` None), by its path alone.
-    fn get(&mut self, pid: Option<u32>, m: &Mapping) -> Option<&mapped::MappedFile> {
+    fn get(&mut self, pid: Option<u32>, m: &Mapping) -> Option<&mut OpenFile> {
         let key = (m.dev, m.inode);
         if !self.0.contains_key(&key) {
             let file = match pid {
@@ -126,9 +156,9 @@ impl Files {
             if self.0.len() >= MAX_OPEN_FILES {
                 self.0.clear();
             }
-            self.0.insert(key, file);
+            self.0.insert(key, OpenFile { file, names: HashMap::new() });
         }
-        self.0.get(&key)
+        self.0.get_mut(&key)
     }
 
     /// Closes the files no longer in `maps`.
@@ -146,42 +176,59 @@ impl Files {
 /// process, which loses its mappings before its root (the kernel's
 /// `exit_mm` comes before `exit_fs`), cannot take it away in between.
 /// `pid` is None once the process has ended: its files are then found by
-/// their paths alone.
+/// their paths alone. Each offset of a file is named once (see
+/// [`OpenFile`]): as its function, or as the frame's address where the
+/// file has none.
 fn names_from_files(
     symbolizer: &Symbolizer,
     pid: Option<u32>,
     maps: &[Mapping],
     files: &mut Files,
     frames: &[u64],
-    names: &mut [Arc<str>],
+    names: &mut [Option<Arc<str>>],
 ) {
     for (i, &a) in frames.iter().enumerate() {
-        if !names[i].starts_with("0x") {
+        if names[i].is_some() {
             continue;
         }
         let addr = a.saturating_sub(1);
         let Some(m) = maps.iter().find(|m| m.contains(addr)) else { continue };
-        let Some(file) = files.get(pid, m) else { continue };
-        if let Some(name) = name_at(symbolizer, &file.path(), addr - m.start + m.offset) {
-            names[i] = name;
-        }
+        let Some(OpenFile { file, names: found }) = files.get(pid, m) else { continue };
+        let offset = addr - m.start + m.offset;
+        let named = found.entry(offset).or_insert_with(|| match name_at(symbolizer, &file.path(), offset) {
+            Some(name) => Named::Function(name),
+            None => Named::Address { at: a, text: address(a) },
+        });
+        names[i] = Some(match named {
+            Named::Function(name) => name.clone(),
+            Named::Address { at, text } if *at == a => text.clone(),
+            Named::Address { .. } => address(a),
+        });
     }
 }
 
 /// Names through blazesym's own reading of the process (`src`), for the
 /// frames still unnamed that lie in no file of `maps`: code made at run
 /// time, which a perf map names, and the vDSO. It opens a file it meets
-/// only through `/proc/PID/map_files` (root's), never by its path.
-fn names_elsewhere(symbolizer: &Symbolizer, src: &Source, maps: &[Mapping], frames: &[u64], names: &mut [Arc<str>]) {
+/// only through `/proc/PID/map_files` (root's), never by its path. These
+/// names are not kept: code made at run time can be replaced by other
+/// code at the same address.
+fn names_elsewhere(
+    symbolizer: &Symbolizer,
+    src: &Source,
+    maps: &[Mapping],
+    frames: &[u64],
+    names: &mut [Option<Arc<str>>],
+) {
     let rest: Vec<usize> = (0..frames.len())
-        .filter(|&i| names[i].starts_with("0x") && !maps.iter().any(|m| m.contains(frames[i].saturating_sub(1))))
+        .filter(|&i| names[i].is_none() && !maps.iter().any(|m| m.contains(frames[i].saturating_sub(1))))
         .collect();
     if rest.is_empty() {
         return;
     }
     let picked: Vec<u64> = rest.iter().map(|&i| frames[i]).collect();
     for (i, name) in rest.into_iter().zip(self::names(symbolizer, src, &picked)) {
-        names[i] = name;
+        names[i] = Some(name);
     }
 }
 
@@ -237,12 +284,12 @@ fn run(
         let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
         let now = clock();
         let mut name = |frames: &[u64], by_pid: bool| {
-            let mut n: Vec<Arc<str>> = frames.iter().map(|a| Arc::from(format!("{a:#x}"))).collect();
+            let mut n: Vec<Option<Arc<str>>> = vec![None; frames.len()];
             names_from_files(&symbolizer, by_pid.then_some(pid), &maps, &mut files, frames, &mut n);
             if by_pid {
                 names_elsewhere(&symbolizer, &src, &maps, frames, &mut n);
             }
-            n
+            n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| address(a))).collect::<Vec<_>>()
         };
         let by_pid = !over;
         let mut named: Vec<Vec<Arc<str>>> = batch.iter().map(|(_, frames)| name(frames, by_pid)).collect();
@@ -292,10 +339,38 @@ mod tests {
         let maps = file_mappings(std::process::id()).unwrap();
         let here = functions_of_this_test_binary_are_named_from_its_file as fn() as usize as u64;
         let symbolizer = Symbolizer::new();
-        let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+        let mut n = vec![None];
         // As a return address: one byte past the start of the function.
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut Files::default(), &[here + 1], &mut n);
-        assert!(n[0].contains("functions_of_this_test_binary"), "{}", n[0]);
+        let name = n[0].as_deref().unwrap_or("(none)");
+        assert!(name.contains("functions_of_this_test_binary"), "{name}");
+    }
+
+    /// A return address that many stacks share is named once: the frames
+    /// of the second stack get the very names the first one got, the
+    /// function's, and the address's where the file has no function. The
+    /// names go when the file is no longer mapped.
+    #[test]
+    fn an_address_shared_by_stacks_is_named_once() {
+        let maps = file_mappings(std::process::id()).unwrap();
+        let here = an_address_shared_by_stacks_is_named_once as fn() as usize as u64;
+        // No function covers the start of the binary's first mapping, which
+        // holds its ELF header.
+        let exe = std::env::current_exe().unwrap();
+        let header = maps.iter().find(|m| m.path() == exe && m.offset == 0).expect("the binary's header mapped");
+        let frames = [here + 1, header.start + 0x11];
+        let (symbolizer, mut files) = (Symbolizer::new(), Files::default());
+        let (mut first, mut second) = (vec![None; 2], vec![None; 2]);
+        names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut first);
+        names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut second);
+        let first: Vec<Arc<str>> = first.into_iter().map(|n| n.expect("named")).collect();
+        assert!(first[0].contains("an_address_shared_by_stacks_is_named_once"), "{}", first[0]);
+        assert_eq!(*first[1], format!("{:#x}", frames[1]));
+        for (a, b) in first.iter().zip(second) {
+            assert!(Arc::ptr_eq(a, &b.expect("named")), "named twice: {a}");
+        }
+        files.keep(&[]);
+        assert!(files.0.is_empty(), "files kept, with their names, after their mappings went");
     }
 
     #[test]
@@ -309,9 +384,10 @@ mod tests {
         // (no pid), nothing being read by its pid any more.
         let gone = 1 << 23;
         for pid in [Some(gone), None] {
-            let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+            let mut n = vec![None];
             names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
-            assert!(n[0].contains("named_from_the_paths_of_its_files"), "{pid:?}: {}", n[0]);
+            let name = n[0].as_deref().unwrap_or("(none)");
+            assert!(name.contains("named_from_the_paths_of_its_files"), "{pid:?}: {name}");
         }
     }
 
@@ -343,9 +419,9 @@ mod tests {
         }
         let here = a_file_that_is_not_the_mapped_one_names_nothing as fn() as usize as u64;
         for pid in [Some(std::process::id()), None] {
-            let mut n: Vec<Arc<str>> = vec![format!("{here:#x}").into()];
+            let mut n = vec![None];
             names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
-            assert!(n[0].starts_with("0x"), "{pid:?}: {}", n[0]);
+            assert_eq!(n[0], None, "{pid:?}");
         }
     }
 }
