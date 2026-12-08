@@ -118,6 +118,35 @@ pub fn bare_name(demangled: &str) -> String {
     out
 }
 
+/// A demangled function's name from where its qualified name starts. A
+/// function template's name begins with its return type, which is left
+/// out: `void std::vector<int>::_M_realloc_append<int>(int&&)` starts at
+/// `std::vector`. So is the `<` that opens the name of a Rust method of a
+/// trait's implementation: `<alloc::vec::Vec<u8> as Clone>::clone` starts
+/// at `alloc::vec`. Other names come back whole.
+pub fn qualified_name(demangled: &str) -> &str {
+    // An operator's name holds spaces and angles of its own (`operator
+    // new`, `operator<<`), which neither end a return type nor open
+    // template arguments.
+    let operator = |before: &str| before.trim_end_matches(|c| "<>=!+-*/%^&|~[]".contains(c)).ends_with("operator");
+    let (mut start, mut angle) = (0, 0i32);
+    for (i, c) in demangled.char_indices() {
+        match c {
+            '<' | '>' if angle == 0 && operator(&demangled[..i]) => {}
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            // The parameter list, or a name that begins with a parenthesis
+            // (`(anonymous namespace)::helper`): the qualified name has
+            // started by then.
+            '(' if angle == 0 => break,
+            ' ' if angle == 0 && !operator(&demangled[..i]) => start = i + 1,
+            _ => {}
+        }
+    }
+    let name = &demangled[start..];
+    name.strip_prefix('<').unwrap_or(name)
+}
+
 /// Whether `demangled` is named `name` exactly: its bare name is `name`,
 /// or ends with `::name`.
 pub fn named(demangled: &str, name: &str) -> bool {
@@ -144,6 +173,39 @@ mod tests {
         assert_eq!(bare_name("operator new(unsigned long)"), "operator new");
         assert_eq!(bare_name("operator<<(std::ostream&, int)"), "operator<<");
         assert_eq!(bare_name("Matrix::operator->() const"), "Matrix::operator->");
+    }
+
+    #[test]
+    fn a_qualified_name_starts_after_a_return_type_or_an_opening_angle() {
+        let cases = [
+            ("void std::vector<int>::_M_realloc_append<int>(int&&)", "std::vector<int>::_M_realloc_append<int>(int&&)"),
+            ("Node* Arena::create<Node, int>(int&&)", "Arena::create<Node, int>(int&&)"),
+            ("unsigned long count<int>(int const*)", "count<int>(int const*)"),
+            // A return type of the standard library is not the function's.
+            ("std::vector<int, std::allocator<int> > make<int>(int)", "make<int>(int)"),
+            ("<alloc::vec::Vec<u8> as core::clone::Clone>::clone", "alloc::vec::Vec<u8> as core::clone::Clone>::clone"),
+            ("<alloc::raw_vec::RawVec<u8>>::grow_one", "alloc::raw_vec::RawVec<u8>>::grow_one"),
+            ("void (anonymous namespace)::make<int>(int)", "(anonymous namespace)::make<int>(int)"),
+            ("std::ostream& operator<< <char>(std::ostream&, char)", "operator<< <char>(std::ostream&, char)"),
+        ];
+        for (name, qualified) in cases {
+            assert_eq!(qualified_name(name), qualified, "{name}");
+        }
+        // Names without a return type come back whole.
+        for name in [
+            "xmalloc",
+            "Cache::grow() const",
+            "operator new(unsigned long)",
+            "operator delete[](void*, unsigned long)",
+            "Matrix::operator->() const",
+            "Foo::operator bool() const",
+            "(anonymous namespace)::helper(char*)",
+            "main::{lambda(int)#1}::operator()(int) const",
+            "std::vector<int, std::allocator<int> >::push_back(int const&)",
+            "0x7f12deadbeef",
+        ] {
+            assert_eq!(qualified_name(name), name);
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
 use crate::ledger::{Collector, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
+use crate::site::SiteRule;
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
@@ -1092,22 +1093,35 @@ impl Model {
     /// dynamic loader or memlive's agent (the system call's wrapper, the
     /// allocator's own mappings, a thread's stack made by `pthread_create`,
     /// a library mapped by `dlopen`; see [`crate::heap::is_system_library`])
-    /// nor a function that allocates for its caller (see
-    /// [`crate::heap::is_allocator_frame`]). `None` while the frames have
-    /// no names yet, or when every frame is the C library's: the dynamic
-    /// loader mapping the program's libraries as it starts.
+    /// nor a function that allocates for its caller (by the site rule, see
+    /// [`Model::set_site_rule`]). `None` while the frames have no names
+    /// yet, or when every frame is the C library's: the dynamic loader
+    /// mapping the program's libraries as it starts.
     pub fn call_site(&self, stack: StackId) -> Option<usize> {
         let st = self.heap.stack(stack)?;
         if st.names.is_empty() {
             return None;
         }
+        let rule = self.heap.site_rule();
         st.frames.iter().zip(&st.names).position(|(&pc, name)| {
             let system = self
                 .vma_at(pc.saturating_sub(1))
                 .and_then(|v| v.name.as_deref())
                 .is_some_and(crate::heap::is_system_library);
-            !system && !crate::heap::is_mapping_call(name) && !crate::heap::is_allocator_frame(name)
+            !system && !crate::heap::is_mapping_call(name) && !rule.skips(name)
         })
+    }
+
+    /// The rule that tells an allocation's site in its call stack, and the
+    /// code that made a mapping in its own (see [`crate::site`]).
+    pub fn site_rule(&self) -> &SiteRule {
+        self.heap.site_rule()
+    }
+
+    /// Tells sites by `rule`, from now on and again for the stacks named
+    /// already. A model starts with the process's rule, made or read.
+    pub fn set_site_rule(&mut self, rule: SiteRule) {
+        self.heap.set_site_rule(rule);
     }
 
     /// All mappings in address order.
@@ -2064,5 +2078,11 @@ mod tests {
         let frames = vec![0x7010, 0x7050, 0xb010, 0x9040];
         named(&mut m, 5, frames, &["mmap", "0x7050", "pthread_create", "start_workers"]);
         assert_eq!(m.call_site(5), Some(3));
+        // The program's own wrapper that maps for its callers, which the
+        // site rule names.
+        named(&mut m, 6, vec![0x7010, 0x9050, 0x9060], &["mmap", "xmap", "load_tiles"]);
+        assert_eq!(m.call_site(6), Some(1));
+        m.set_site_rule(crate::site::SiteRule::skipping(["xmap"]));
+        assert_eq!(m.call_site(6), Some(2));
     }
 }

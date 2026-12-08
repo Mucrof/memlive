@@ -141,6 +141,8 @@ pub fn decompress(compressed: &[u8], raw_len: usize) -> Result<Vec<u8>> {
 mod tests {
     use std::sync::Arc;
 
+    use mlv_core::site::SiteRule;
+
     use super::*;
 
     fn label(s: &str) -> Arc<str> {
@@ -182,6 +184,23 @@ mod tests {
         assert_eq!(model.heap().stack_frames(), 4);
         let back = decode_model(&encode_model(&model).unwrap()).unwrap();
         assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
+    }
+
+    /// A keyframe holds the sites its writer's rule chose, which a reader
+    /// given another rule must not show: each is chosen again, by the
+    /// rule of the process that reads (here the built-in one, which this
+    /// test binary never changes).
+    #[test]
+    fn a_keyframe_read_names_its_sites_by_the_readers_rule() {
+        let mut model = Model::default();
+        model.set_site_rule(SiteRule::skipping(["xmalloc"]));
+        model.apply(Event::new(1, Source::Agent, Body::Stack { id: 1, frames: vec![0x10, 0x20], cut: false }));
+        let names = vec![label("xmalloc"), label("parse_config(char const*)")];
+        model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 1, names }));
+        assert_eq!(model.heap().stack(1).and_then(|s| s.site()), Some("parse_config(char const*)"));
+        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        assert_eq!(back.site_rule(), &SiteRule::builtin());
+        assert_eq!(back.heap().stack(1).and_then(|s| s.site()), Some("xmalloc"));
     }
 
     #[test]

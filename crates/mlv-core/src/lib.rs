@@ -21,6 +21,7 @@ pub mod pages;
 pub mod pointers;
 pub mod reconcile;
 pub mod sequencer;
+pub mod site;
 pub mod symbols;
 pub mod text;
 pub mod units;

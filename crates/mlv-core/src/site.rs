@@ -1,0 +1,159 @@
+//! Which frame of a call stack is an allocation's site: the first that is
+//! not part of allocating.
+//!
+//! Frames are told apart by the names of their functions. The built-in
+//! list ([`ALLOCATOR_FRAMES`]) holds the allocators' own functions. A rule
+//! can add the prefixes of a program's own wrappers (`xmalloc`,
+//! `g_malloc`, `PyMem_Malloc`): their blocks are then told apart by the
+//! wrapper's callers, rather than all shown as the wrapper's.
+//!
+//! # The process's rule
+//!
+//! A model holds the rule it tells sites by
+//! ([`crate::Model::set_site_rule`]), but does not store it. A keyframe
+//! holds the sites its writer's rule chose, and a model read from one
+//! chooses them again by the process's rule ([`SiteRule::default`]), which
+//! a new model starts with too. [`SiteRule::set_for_process`] sets it,
+//! before the first model is made.
+
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use crate::symbols::qualified_name;
+
+/// Functions that are part of allocating, not reasons for it: the site of
+/// an allocation is the first frame whose qualified name (see
+/// [`qualified_name`]) does not start with one of these. The C++ standard
+/// library is skipped as a whole: `std::vector::reserve` or
+/// `std::string`'s constructor allocate on behalf of the code that called
+/// them, which is the interesting place. So is Rust's `alloc` crate, its
+/// trait implementations (`<alloc::vec::Vec<T> as Clone>::clone`)
+/// included.
+pub const ALLOCATOR_FRAMES: &[&str] = &[
+    "malloc",
+    "calloc",
+    "realloc",
+    "__libc_",
+    "operator new",
+    "operator delete",
+    "std::",
+    "__gnu_cxx::",
+    "__rust_alloc",
+    "__rdl_alloc",
+    "__rust_realloc",
+    "alloc::",
+    "strdup",
+    "__strdup",
+];
+
+/// Which frames of a call stack are part of allocating: those whose
+/// qualified names start with a prefix of [`ALLOCATOR_FRAMES`] or with one
+/// the rule adds. A prefix is compared with the name from where its
+/// qualified name starts, so `Arena::` takes `Node* Arena::make<Node>()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteRule {
+    /// The prefixes added to the built-in ones, in the order given.
+    added: Arc<[Arc<str>]>,
+}
+
+/// The rule of this process, once set.
+static PROCESS: OnceLock<SiteRule> = OnceLock::new();
+
+/// The built-in prefixes alone: the process's rule until one is set.
+static BUILTIN: LazyLock<SiteRule> = LazyLock::new(SiteRule::builtin);
+
+impl SiteRule {
+    /// The built-in prefixes alone.
+    pub fn builtin() -> SiteRule {
+        SiteRule { added: Arc::new([]) }
+    }
+
+    /// The built-in prefixes and `prefixes`. Blank ones are left out: they
+    /// would take every frame.
+    pub fn skipping<S: AsRef<str>>(prefixes: impl IntoIterator<Item = S>) -> SiteRule {
+        let added = prefixes.into_iter().map(|p| p.as_ref().trim().to_owned()).filter(|p| !p.is_empty());
+        SiteRule { added: added.map(Arc::from).collect() }
+    }
+
+    /// Makes `rule` the one every model of this process starts with (see
+    /// [`SiteRule::default`]), before the first is made. A rule set already
+    /// stays, and `rule` comes back.
+    pub fn set_for_process(rule: SiteRule) -> Result<(), SiteRule> {
+        PROCESS.set(rule)
+    }
+
+    /// The process's rule (see [`SiteRule::default`]), borrowed.
+    pub fn of_process() -> &'static SiteRule {
+        PROCESS.get().unwrap_or(&BUILTIN)
+    }
+
+    /// The prefixes added to the built-in ones.
+    pub fn added(&self) -> &[Arc<str>] {
+        &self.added
+    }
+
+    /// Whether a frame in the function named `name` is part of allocating.
+    pub fn skips(&self, name: &str) -> bool {
+        let name = qualified_name(name);
+        ALLOCATOR_FRAMES.iter().any(|p| name.starts_with(p)) || self.added.iter().any(|p| name.starts_with(&**p))
+    }
+
+    /// The site of a stack whose frames are named `names`, innermost
+    /// first: the first frame not skipped, or the outermost when every
+    /// frame is; `None` without names.
+    pub fn site_frame(&self, names: &[Arc<str>]) -> Option<usize> {
+        names.iter().position(|n| !self.skips(n)).or(names.len().checked_sub(1))
+    }
+}
+
+impl Default for SiteRule {
+    /// The process's rule: the one given to [`SiteRule::set_for_process`],
+    /// or the built-in prefixes alone.
+    fn default() -> SiteRule {
+        SiteRule::of_process().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(names: &[&str]) -> Vec<Arc<str>> {
+        names.iter().map(|&n| n.into()).collect()
+    }
+
+    #[test]
+    fn the_site_is_the_first_frame_outside_the_allocator() {
+        let rule = SiteRule::builtin();
+        let stack = names(&["operator new(unsigned long)", "Cache::grow()", "main"]);
+        assert_eq!(rule.site_frame(&stack), Some(1));
+        // The standard library allocates for its caller, whatever its
+        // function templates return; Rust's alloc crate too.
+        let stack = names(&["void std::vector<int>::_M_realloc_append<int>(int&&)", "fill(int)"]);
+        assert_eq!(rule.site_frame(&stack), Some(1));
+        let stack = names(&["<alloc::vec::Vec<u8> as core::clone::Clone>::clone", "app::load"]);
+        assert_eq!(rule.site_frame(&stack), Some(1));
+        // A function returning a standard type is the program's own.
+        assert_eq!(rule.site_frame(&names(&["malloc", "std::vector<int> make<int>(int)"])), Some(1));
+        // Every frame skipped: the outermost; no names: no site.
+        assert_eq!(rule.site_frame(&names(&["malloc", "operator new(unsigned long)"])), Some(1));
+        assert_eq!(rule.site_frame(&[]), None);
+    }
+
+    #[test]
+    fn prefixes_added_skip_a_programs_own_wrappers() {
+        let stack = names(&["xmalloc", "parse_config(char const*)", "main"]);
+        assert_eq!(SiteRule::builtin().site_frame(&stack), Some(0));
+        let rule = SiteRule::skipping(["xmalloc"]);
+        assert_eq!(rule.site_frame(&stack), Some(1));
+        // A prefix takes every name it begins, a template's after its
+        // return type too.
+        let rule = SiteRule::skipping(["g_malloc", "Arena::"]);
+        assert!(rule.skips("g_malloc0") && rule.skips("g_malloc_n"));
+        assert!(rule.skips("Node* Arena::create<Node, int>(int&&)"));
+        assert!(!rule.skips("make_arena()"));
+        // Blank prefixes would take every frame: they are left out.
+        let rule = SiteRule::skipping(["", "  ", " xmalloc "]);
+        assert_eq!(rule.added(), &[Arc::<str>::from("xmalloc")]);
+        assert!(!rule.skips("main"));
+    }
+}
