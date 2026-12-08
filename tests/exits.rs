@@ -24,7 +24,7 @@ fn kernel_keeps_status() -> bool {
 #[test]
 fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("memlive-r93-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("memlive-exits-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     // Anyone may write in it: as root, memlive writes its files as the user

@@ -287,7 +287,7 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
     let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
     // The user sudo works for, or nobody.
     let owner = (id("SUDO_UID").filter(|&u| u != 0).unwrap_or(65534), id("SUDO_GID").unwrap_or(65534));
-    let base = std::env::temp_dir().join(format!("memlive-r79-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("memlive-launch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (root_dir, user_dir) = (base.join("root"), base.join("user"));
     std::fs::create_dir_all(&root_dir).unwrap();
@@ -494,7 +494,7 @@ fn a_programs_output_may_be_a_terminal_null_or_a_pipe() {
     let refused = write(&roots).expect_err("a terminal of root's");
     eprintln!("a terminal of root's: refused: {refused}");
 
-    let base = std::env::temp_dir().join(format!("memlive-r79-streams-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("memlive-launch-streams-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir(&base).unwrap();
     std::os::unix::fs::chown(&base, Some(owner.0), Some(owner.1)).unwrap();
@@ -581,7 +581,7 @@ impl Disk {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let backing = scratch.join("disk");
         std::fs::write(&backing, vec![0u8; 1 << 20]).ok()?;
-        let dir = std::path::Path::new("/var/tmp").join(format!("memlive-r79-disk-{}", std::process::id()));
+        let dir = std::path::Path::new("/var/tmp").join(format!("memlive-launch-disk-{}", std::process::id()));
         let mut disk = Disk { device: None, node: dir.join("disk"), dir };
         let out = Command::new("losetup").args(["--find", "--show"]).arg(&backing).output().ok()?;
         if !out.status.success() {

@@ -31,7 +31,7 @@ struct Dir(PathBuf);
 impl Dir {
     fn new(what: &str) -> Dir {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("memlive-r87-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-printable-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();

@@ -55,7 +55,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("memlive-r144-{what}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("memlive-loader-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
         Dir(dir)
