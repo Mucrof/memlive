@@ -604,7 +604,9 @@ you share a recording.
 `--range` the window for `pprof` and `jsonl`, in seconds from the start
 (`T1..T2`, `..T2` or `T1..`). An export is written next to the recording,
 under its name with the format's extension (`.pb.gz`, `.json`, `.csv`,
-`.jsonl`), unless `-o` names a file.
+`.jsonl`), unless `-o` names a file. `-o -` writes to standard output, for
+another program to read (`pprof`, which is binary, only to a pipe or a
+file).
 
 ### Ending
 

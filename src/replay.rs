@@ -1,5 +1,6 @@
 //! Replaying and exporting recordings, which need no collectors.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
@@ -35,8 +36,18 @@ pub(super) fn export(
         ExportFormat::Csv => "csv",
         ExportFormat::Jsonl => "jsonl",
     };
+    // `-o -`: standard output, for another program to read.
+    let to_stdout = output.as_deref() == Some(Path::new("-"));
     let out = output.unwrap_or_else(|| file.with_extension(ext));
-    if same_file(file, &out) {
+    if to_stdout {
+        if format == ExportFormat::Pprof && std::io::stdout().is_terminal() {
+            bail!("pprof is gzipped binary data: redirect standard output to a file, or name one with -o");
+        }
+        // Appended to (`>>`), the recording would grow as it is read.
+        if same_file(file, Path::new("/dev/stdout")) {
+            bail!("standard output is the recording exported: name another file with -o");
+        }
+    } else if same_file(file, &out) {
         bail!("{} is the recording exported: name another file with -o", out.display());
     }
     // The recording's times count from the machine's boot; pprof wants
@@ -70,8 +81,12 @@ pub(super) fn export(
     };
     // Replaced if it is a file of the user's; under sudo, written as them.
     let owner = invoking_user();
-    let opened = mlv_format::output::open(&out, mlv_format::output::Existing::Replace, owner)?;
-    let mut writer = std::io::BufWriter::with_capacity(1 << 20, opened);
+    let sink: Box<dyn std::io::Write> = if to_stdout {
+        Box::new(std::io::stdout().lock())
+    } else {
+        Box::new(mlv_format::output::open(&out, mlv_format::output::Existing::Replace, owner)?)
+    };
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, Counted { inner: sink, bytes: 0 });
     let mut events = None;
     let written = (|| -> Result<()> {
         match (format, window) {
@@ -86,12 +101,20 @@ pub(super) fn export(
         writer.flush()?;
         Ok(())
     })();
-    if let Err(e) = written {
-        // Part of an export would pass for all of it.
-        let _ = mlv_format::output::as_owner(owner, || std::fs::remove_file(&out));
-        return Err(e).with_context(|| format!("writing {} (removed)", out.display()));
+    let name = if to_stdout { "standard output".to_string() } else { out.display().to_string() };
+    match written {
+        Ok(()) => {}
+        // The program reading closed the pipe (`| head`): it has what it
+        // wanted, as when SIGPIPE ends a program that writes to it.
+        Err(e) if to_stdout && broken_pipe(&e) => return Ok(()),
+        Err(e) if to_stdout => return Err(e).with_context(|| format!("writing {name}")),
+        Err(e) => {
+            // Part of an export would pass for all of it.
+            let _ = mlv_format::output::as_owner(owner, || std::fs::remove_file(&out));
+            return Err(e).with_context(|| format!("writing {name} (removed)"));
+        }
     }
-    let bytes = writer.get_ref().metadata().map_or(0, |m| m.len());
+    let bytes = writer.get_ref().bytes;
     let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
@@ -101,10 +124,34 @@ pub(super) fn export(
     };
     let size = mlv_core::units::format_size(bytes);
     match events {
-        Some(n) => eprintln!("wrote {} ({size}, {n} events){when}", out.display()),
-        None => eprintln!("wrote {} ({size}){when}", out.display()),
+        Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
+        None => eprintln!("wrote {name} ({size}){when}"),
     }
     Ok(())
+}
+
+/// A writer that counts the bytes written through it: what an export
+/// wrote, to a file or to standard output.
+struct Counted<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: std::io::Write> std::io::Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Whether `e` comes of writing to a pipe whose reader has gone.
+fn broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe))
 }
 
 /// Whether `a` and `b` name the same file (both exist, and are one).

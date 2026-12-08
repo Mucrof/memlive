@@ -213,7 +213,7 @@ pub(super) enum Command {
         #[arg(long, value_parser = parse_range)]
         range: Option<(Option<f64>, Option<f64>)>,
         /// Where to write (default: the recording's name with the format's
-        /// extension).
+        /// extension), or `-` for standard output.
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
@@ -530,6 +530,21 @@ mod tests {
         assert_eq!(frames(&["--frames", "64"]), Ok(64));
         for bad in ["0", "65", "-1", "lots"] {
             assert!(frames(&["--frames", bad]).is_err(), "{bad}");
+        }
+    }
+
+    /// The command `args` parse into, or the kind of error and its text.
+    fn parsed(args: &[&str]) -> Result<Command, (clap::error::ErrorKind, String)> {
+        let args = std::iter::once("memlive").chain(args.iter().copied());
+        Cli::try_parse_from(args).map(|c| c.command).map_err(|e| (e.kind(), e.to_string()))
+    }
+
+    /// `export -o -` names standard output; the writing is `export`'s.
+    #[test]
+    fn export_takes_a_dash_for_standard_output() {
+        match parsed(&["export", "r.mlvr", "--format", "jsonl", "-o", "-"]) {
+            Ok(Command::Export { output, .. }) => assert_eq!(output, Some(PathBuf::from("-"))),
+            _ => panic!("export"),
         }
     }
 
