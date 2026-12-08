@@ -50,6 +50,12 @@ pub use tabs::{EventsTab, HelpTab, MallocTab, MappingsTab, SitesTab, SortKey, Th
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
+/// How long a mode of heat or sharing must be shown before its collector
+/// starts. Pressing `c` on the way to another mode passes through them, and
+/// the collector of recent writes costs the program a page fault for each
+/// page it writes after each clearing of the soft-dirty bits.
+const HEAT_SETTLE: Duration = Duration::from_millis(500);
+
 /// Who we are looking at, for the header.
 #[derive(Clone, Debug, Default)]
 pub struct TargetSummary {
@@ -272,6 +278,8 @@ pub struct App {
     /// The kernel keeps soft-dirty bits, which write heat needs (arm64 kernels
     /// do not); without them `c` skips it.
     write_heat: bool,
+    /// The color mode as `sync_focus` last saw it, and since when.
+    mode_seen: std::cell::Cell<Option<(ColorMode, Instant)>>,
     /// The present when the view stopped following it, where a held
     /// timeline ends.
     held_at: Option<u64>,
@@ -380,6 +388,7 @@ impl App {
             time_view: None,
             hold_timeline: false,
             write_heat: true,
+            mode_seen: std::cell::Cell::new(None),
             held_at: None,
             shared_end: 0,
             samples: None,
@@ -806,10 +815,22 @@ impl App {
     /// each is collected only while shown, and not at all for a process
     /// whose session is not the one shown.
     pub fn sync_focus(&self, shown: bool) {
+        // Each collector starts once its mode has been shown for a while
+        // (see [`HEAT_SETTLE`]); drawing calls this for every frame, which
+        // starts it then.
+        let now = Instant::now();
+        let since = match self.mode_seen.get() {
+            Some((mode, since)) if mode == self.color_mode => since,
+            _ => {
+                self.mode_seen.set(Some((self.color_mode, now)));
+                now
+            }
+        };
+        let settled = shown && now.duration_since(since) >= HEAT_SETTLE;
         if let Some(focus) = &self.focus {
-            focus.set_heat(shown && self.color_mode == ColorMode::Writes);
-            focus.set_access_heat(shown && self.color_mode == ColorMode::Accesses);
-            focus.set_sharing(shown && self.color_mode == ColorMode::Sharing);
+            focus.set_heat(settled && self.color_mode == ColorMode::Writes);
+            focus.set_access_heat(settled && self.color_mode == ColorMode::Accesses);
+            focus.set_sharing(settled && self.color_mode == ColorMode::Sharing);
         }
     }
 

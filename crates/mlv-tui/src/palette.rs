@@ -105,6 +105,22 @@ impl ColorMode {
     }
 
     /// Whether the mode colors heap blocks rather than mappings.
+    /// The modes `c` goes through, from `Kind`, in order: those that need
+    /// allocations traced (`heap`) or calls traced (`calls`) only with
+    /// them, and recent writes only where the kernel has soft-dirty bits
+    /// (`writes`).
+    pub fn cycle(heap: bool, calls: bool, writes: bool) -> Vec<ColorMode> {
+        let mut modes = vec![ColorMode::Kind];
+        let mut mode = ColorMode::Kind.next(heap, calls);
+        while mode != ColorMode::Kind {
+            if writes || mode != ColorMode::Writes {
+                modes.push(mode);
+            }
+            mode = mode.next(heap, calls);
+        }
+        modes
+    }
+
     pub fn is_heap(self) -> bool {
         matches!(
             self,

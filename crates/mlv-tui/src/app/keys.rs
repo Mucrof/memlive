@@ -138,24 +138,26 @@ impl App {
                 if self.color_mode == ColorMode::Writes && !self.write_heat {
                     self.color_mode = self.color_mode.next(traced, calls);
                 }
-                if self.color_mode == ColorMode::Writes && self.focus.is_some() {
-                    self.set_status(
-                        "color by recent writes: memlive clears the program's soft-dirty bits every second, \
-                         and its first write to each page after that costs it a page fault",
-                    );
-                } else if self.color_mode == ColorMode::Sharing && self.focus.is_some() {
-                    self.set_status(
-                        "color by sharing: pages in RAM that share their frame with other mappings, scanned twice \
-                         a second; after a fork, the child's copy-on-write pages",
-                    );
-                } else if self.color_mode == ColorMode::Accesses && self.focus.is_some() {
-                    self.set_status(
-                        "color by recent accesses: every second memlive marks the pages in view idle and reads \
-                         back which were used (needs root; costs memlive about 1 µs per page in RAM)",
-                    );
-                } else {
-                    self.set_status(format!("color by {}", self.color_mode.label()));
-                }
+                // The mode and its place among those `c` goes through.
+                let cycle = ColorMode::cycle(traced, calls, self.write_heat);
+                let place = cycle.iter().position(|m| *m == self.color_mode).map_or(0, |i| i + 1);
+                let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());
+                let why = match self.color_mode {
+                    ColorMode::Writes if self.focus.is_some() => {
+                        ": memlive clears the program's soft-dirty bits every second, and its first write to each \
+                         page after that costs it a page fault"
+                    }
+                    ColorMode::Sharing if self.focus.is_some() => {
+                        ": pages in RAM that share their frame with other mappings, scanned twice a second; after \
+                         a fork, the child's copy-on-write pages"
+                    }
+                    ColorMode::Accesses if self.focus.is_some() => {
+                        ": every second memlive marks the pages in view idle and reads back which were used (needs \
+                         root; costs memlive about 1 µs per page in RAM)"
+                    }
+                    _ => "",
+                };
+                self.set_status(format!("{named}{why}"));
             }
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),

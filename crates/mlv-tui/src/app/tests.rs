@@ -561,3 +561,38 @@ fn the_map_holds_its_place_when_mappings_change_above_it() {
     app.apply_live(Event::new(2, Source::ProcPoll, Body::unmap(start, end - start)));
     assert_eq!(held(&mut app, "unmapped above"), top);
 }
+
+/// `c` names the mode and its place among those it goes through, and a
+/// collector of heat starts only once its mode has been shown for half a
+/// second: passing through recent writes on the way to another mode costs
+/// the program no page faults.
+#[test]
+fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
+    let focus = Arc::new(Focus::default());
+    let mut app = app_with(&[(0x10000, 0x30000, "")]).with_focus(focus.clone());
+    // Kind, then permissions, backing object, page state, recent writes.
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Char('c')));
+    }
+    assert_eq!(app.color_mode, ColorMode::Writes);
+    let status = app.status().unwrap_or_default().to_string();
+    assert!(status.starts_with("color by recent writes (5 of 7): "), "{status}");
+    assert!(!focus.heat(), "not as soon as the mode is passed");
+    std::thread::sleep(HEAT_SETTLE);
+    app.sync_focus(true);
+    assert!(focus.heat(), "once shown for half a second");
+    app.handle_key(key(KeyCode::Char('c')));
+    assert!(!focus.heat() && !focus.access_heat(), "the next mode stops it at once, and waits");
+    assert_eq!(
+        app.status(),
+        Some(
+            "color by recent accesses (6 of 7): every second memlive marks the pages in view idle and reads back which were used (needs root; costs memlive about 1 µs per page in RAM)"
+        )
+    );
+    // Without soft-dirty bits, recent writes are not among them.
+    let mut app = app_with(&[(0x10000, 0x30000, "")]).without_write_heat();
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Char('c')));
+    }
+    assert_eq!(app.status(), Some("color by recent accesses (5 of 6)"));
+}

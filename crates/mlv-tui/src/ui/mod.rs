@@ -112,6 +112,9 @@ pub fn scrub(buf: &mut Buffer) {
 /// Draws `app` into `area` of the frame (all of it but the process bar,
 /// when several processes are shown).
 pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
+    // The session drawn is the one shown: a collector of heat starts once
+    // its mode has been shown long enough, which the frames tell.
+    app.sync_focus(true);
     if app.time_view.is_some() {
         // The full-screen timeline takes the place of the tab and the
         // panel.
