@@ -41,6 +41,14 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             None => "not traced (see the messages)".to_string(),
         },
     ));
+    let skip = app.view().site_rule().added();
+    if !skip.is_empty() {
+        let names: Vec<String> = skip.iter().map(|p| format!("{p}…")).collect();
+        lines.push(field(
+            "sites",
+            format!("the first caller outside the allocator and outside {} (--site-skip)", names.join(", ")),
+        ));
+    }
     let mut states: Vec<String> = Vec::new();
     for (layer, st) in ledger.layers() {
         states.push(match (st.stopped, st.degraded_since, st.healed) {

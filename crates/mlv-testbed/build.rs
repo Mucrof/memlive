@@ -215,6 +215,8 @@ fn main() {
         c("MLV_CROWDED", "crowded", &["-O2", "-pthread"], "cpp/crowded.c"),
         c("MLV_POOLS", "pools", &["-O2", "-fno-omit-frame-pointer", "-I../../include"], "cpp/pools.c"),
         c("MLV_FORKS", "forks", &["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"], "cpp/forks.c"),
+        // Allocations through the program's own wrappers of malloc.
+        c("MLV_WRAPPERS", "wrappers", &["-O2", "-fno-omit-frame-pointer"], "cpp/wrappers.c"),
         // A program that turns against memlive. With frame pointers: the
         // agent is loaded into it at a safe point, which a walk of its frame
         // pointers tells.

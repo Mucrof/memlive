@@ -23,7 +23,7 @@ impl App {
             .reopen()
             .ok()
             .and_then(|mut r| r.summary())
-            .and_then(|raw| crate::history::timeline_from_summary(&raw));
+            .and_then(|raw| crate::history::timeline_from_summary(&raw, player.model().site_rule()));
         let summarized = summary.is_some();
         let mut timeline = summary.unwrap_or_default();
         if !summarized && let Err(e) = player.for_each_event(|e| timeline.observe(e)) {

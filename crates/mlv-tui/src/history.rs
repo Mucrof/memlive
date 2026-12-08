@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use mlv_core::site::SiteRule;
 use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
@@ -584,15 +585,39 @@ pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
 /// model.
 pub struct TimelineSummary {
     timeline: Timeline,
+    /// The site rule of the model observed, which named the site series:
+    /// the first model's, or the one handed over with the timeline.
+    rule: Option<SiteRule>,
 }
 
 /// The version of a stored summary: one of another version is not used
 /// (the replay then reads every event, as without one).
-/// Version 2: the site series.
-const SUMMARY_VERSION: u32 = 2;
+///
+/// - 2: the site series.
+/// - 3: the prefixes the site rule added (`--site-skip`), which named the
+///   site series, before the timeline.
+const SUMMARY_VERSION: u32 = 3;
+
+/// A summary as stored: the prefixes the site rule added, then the
+/// timeline.
+#[derive(serde::Serialize)]
+struct Stored<'a> {
+    site_skip: &'a [Arc<str>],
+    timeline: &'a Timeline,
+}
+
+/// A summary as read back (see [`Stored`]).
+#[derive(serde::Deserialize)]
+struct StoredOwned {
+    site_skip: Vec<String>,
+    timeline: Timeline,
+}
 
 impl mlv_format::Summarizer for TimelineSummary {
     fn observe(&mut self, model: &Model, e: &Event) {
+        if self.rule.is_none() {
+            self.rule = Some(model.site_rule().clone());
+        }
         self.timeline.observe(e);
         let heap = model.heap();
         if heap.since_ns.is_some() {
@@ -605,7 +630,8 @@ impl mlv_format::Summarizer for TimelineSummary {
 
     fn finish(&mut self) -> Vec<u8> {
         let mut out = SUMMARY_VERSION.to_le_bytes().to_vec();
-        match postcard::to_extend(&self.timeline, out) {
+        let site_skip = self.rule.as_ref().map_or(&[][..], SiteRule::added);
+        match postcard::to_extend(&Stored { site_skip, timeline: &self.timeline }, out) {
             Ok(bytes) => {
                 out = bytes;
                 out
@@ -617,23 +643,31 @@ impl mlv_format::Summarizer for TimelineSummary {
 
 /// A summarizer of the timeline, for a recording that is kept.
 pub fn summarizer() -> Box<dyn mlv_format::Summarizer> {
-    Box::new(TimelineSummary { timeline: Timeline::default() })
+    Box::new(TimelineSummary { timeline: Timeline::default(), rule: None })
 }
 
 /// A summarizer that goes on from `timeline`: an interface's, handed over
-/// with its model to the recorder when the session ends, after exactly the
-/// events recorded so far.
-pub fn summarizer_from(timeline: Timeline) -> Box<dyn mlv_format::Summarizer> {
-    Box::new(TimelineSummary { timeline })
+/// with its model, whose site rule is `rule`, to the recorder when the
+/// session ends, after exactly the events recorded so far.
+pub fn summarizer_from(timeline: Timeline, rule: SiteRule) -> Box<dyn mlv_format::Summarizer> {
+    Box::new(TimelineSummary { timeline, rule: Some(rule) })
 }
 
-/// The timeline a recording's summary holds, if it is of this version.
-pub fn timeline_from_summary(raw: &[u8]) -> Option<Timeline> {
+/// The timeline a recording's summary holds, if it is of this version and
+/// its site series were named by `rule`'s prefixes, in any order. A replay
+/// given other prefixes than the recording reads every event, as without a
+/// summary: the series it would show are named by its own rule.
+pub fn timeline_from_summary(raw: &[u8], rule: &SiteRule) -> Option<Timeline> {
     let (version, rest) = raw.split_first_chunk::<4>()?;
     if u32::from_le_bytes(*version) != SUMMARY_VERSION {
         return None;
     }
-    postcard::from_bytes(rest).ok()
+    let stored: StoredOwned = postcard::from_bytes(rest).ok()?;
+    let mut stored_skip: Vec<&str> = stored.site_skip.iter().map(String::as_str).collect();
+    let mut skip: Vec<&str> = rule.added().iter().map(|p| &**p).collect();
+    stored_skip.sort_unstable();
+    skip.sort_unstable();
+    (stored_skip == skip).then_some(stored.timeline)
 }
 
 /// A cell whose changes stop playback ("a data breakpoint in time") or are
@@ -793,6 +827,40 @@ mod tests {
         assert_eq!(tl.next_mark(2 * MS), Some((3 * MS, "frame 2".to_string())));
         assert_eq!(tl.previous_mark(2 * MS), Some((MS, "frame 1".to_string())));
         assert_eq!(tl.previous_mark(MS), Some((3 * MS, "frame 2".to_string())), "wraps around");
+    }
+
+    /// A summary keeps the prefixes of the site rule that named its site
+    /// series: a replay given the same ones, in any order, starts from it,
+    /// and one given others reads every event.
+    #[test]
+    fn a_summary_serves_only_a_replay_with_its_site_rule() {
+        let summary_under = |rule: SiteRule| {
+            let mut model = Model::default();
+            model.set_site_rule(rule);
+            let mut summary = summarizer();
+            for e in [
+                Event::new(MS, Source::Agent, Body::Stack { id: 1, frames: vec![0x10, 0x20], cut: false }),
+                Event::new(MS, Source::Agent, Body::StackNames { id: 1, names: vec!["xmalloc".into(), "load".into()] }),
+                Event::new(MS, Source::Agent, Body::HeapTraced { from_start: true }),
+                Event::new(2 * MS, Source::Agent, Body::Alloc { addr: 0x1000, size: 64, stack: 1 }),
+                // The next sample of the model, with the block live.
+                Event::new(2 * MS + SAMPLE_NS, Source::Agent, Body::Mark { label: "later".into() }),
+            ] {
+                model.apply(e.clone());
+                summary.observe(&model, &e);
+            }
+            summary.finish()
+        };
+        let skipping = SiteRule::skipping(["xmalloc", "g_malloc"]);
+        let raw = summary_under(skipping.clone());
+        let timeline = timeline_from_summary(&raw, &SiteRule::skipping(["g_malloc", "xmalloc"])).expect("the summary");
+        assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["load"]);
+        assert!(timeline_from_summary(&raw, &SiteRule::builtin()).is_none());
+        assert!(timeline_from_summary(&raw, &SiteRule::skipping(["xmalloc"])).is_none());
+        let raw = summary_under(SiteRule::builtin());
+        assert!(timeline_from_summary(&raw, &skipping).is_none());
+        let timeline = timeline_from_summary(&raw, &SiteRule::builtin()).expect("the summary");
+        assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["xmalloc"]);
     }
 
     #[test]

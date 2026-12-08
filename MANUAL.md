@@ -360,7 +360,9 @@ Every malloc, free and realloc, with its call stack and thread.
   tabs, which show their growth since a baseline (`d`). For each site: how
   long its blocks live, how many are temporary, its live bytes over time,
   and what it leaked by the latest leak scan. One sort order (`s`) puts
-  first the sites that only grow, the usual sign of a leak.
+  first the sites that only grow, the usual sign of a leak. A program that
+  allocates through a wrapper of its own shows its blocks as the
+  wrapper's: see [Allocation sites](#allocation-sites).
 - **Arenas**, glibc's separate heaps, get statistics in the Stats tab:
   bloat (free memory still in RAM), fragmentation, and how much of the
   bloat `malloc_trim(0)` would give back.
@@ -649,6 +651,33 @@ with where it belongs:
 | `-f` | follow child processes | `attach`, `top`, `run`, `serve` |
 | `--record FILE`, `--no-dvr`, `--rewind-limit SIZE` | see [Recording](#recording-replay-and-export) | `attach`, `top`, `run` (and `view`) |
 | `--log FILE` | append every message of the session to a file, with its time and process | `attach`, `top`, `run`, `record` |
+
+### Allocation sites
+
+A block's site is the first function on its call stack that is not part of
+allocating: not malloc and its family, not `operator new`, not the C++
+standard library, not Rust's `alloc` crate. A program that allocates
+through a wrapper of its own (`xmalloc`, `g_malloc`, `PyMem_Malloc`) shows
+every block as the wrapper's. `--site-skip PREFIX` counts the functions
+whose names begin with PREFIX as part of allocating too, so the wrapper's
+callers become the sites:
+
+```
+memlive run --site-skip xmalloc --site-skip xstrdup -- ./prog
+```
+
+- Repeat it for several prefixes. A name is compared from where its
+  qualified name starts: `--site-skip Arena::` takes `Node*
+  Arena::make<Node>()`, whose return type comes first, and `alloc::`
+  takes Rust's `<alloc::vec::Vec<u8> as Clone>::clone`.
+- It also names the code that made a mapping, in the Mappings tab and the
+  inspector.
+- `attach`, `top`, `run`, `view`, `replay` and `export` take it, and
+  `record` for its `--save-on site:` triggers. `serve` does not: its
+  viewers tell the sites.
+- A recording keeps the names of the call stacks, not the option: give it
+  to `replay` and `export` again, with the same or other prefixes. Help's
+  first page lists the prefixes in use.
 
 ### For a program memlive starts with the agent
 

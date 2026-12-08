@@ -99,23 +99,26 @@ fn run_command() -> Result<()> {
     #[cfg(feature = "collect")]
     launch::raise_open_files_limit();
     remove_stale_rewind_files();
+    // Every model this process makes or reads tells sites by this rule,
+    // set before the first.
+    let _ = mlv_core::site::SiteRule::set_for_process(mlv_core::site::SiteRule::skipping(cli.command.site_skip()));
     match cli.command {
         #[cfg(feature = "collect")]
-        Command::Attach { pid, poll, session } => {
+        Command::Attach { pid, poll, session, site_rule: _ } => {
             poll.config()?;
             let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(()) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
-        Command::Top { poll, session } => {
+        Command::Top { poll, session, site_rule: _ } => {
             poll.config()?;
             let Some(pid) = pick_process()? else { return Ok(()) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
-        Command::Run { program_output, output: _, poll, session, launch, command } => {
+        Command::Run { program_output, output: _, poll, session, site_rule: _, launch, command } => {
             poll.config()?;
             let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
             let pid = held.held.pid();
@@ -136,6 +139,7 @@ fn run_command() -> Result<()> {
             after,
             log,
             poll,
+            site_rule: _,
             launch,
             command,
         } => {
@@ -189,9 +193,11 @@ fn run_command() -> Result<()> {
                 }
             }
         }
-        Command::View { socket, record, no_dvr, rewind_limit } => remote::view(&socket, record, no_dvr, rewind_limit),
-        Command::Replay { files } => replay(&files),
-        Command::Export { file, format, at, range, output } => export(&file, format, at, range, output),
+        Command::View { socket, record, no_dvr, rewind_limit, site_rule: _ } => {
+            remote::view(&socket, record, no_dvr, rewind_limit)
+        }
+        Command::Replay { files, site_rule: _ } => replay(&files),
+        Command::Export { file, format, at, range, output, site_rule: _ } => export(&file, format, at, range, output),
         #[cfg(feature = "collect")]
         Command::Doctor { pid } => {
             let mut report = mlv_proc::doctor::run(pid);

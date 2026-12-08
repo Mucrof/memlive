@@ -575,7 +575,8 @@ impl App {
         timeline.origin = None;
         self.exit_ledger = Some(self.live.ledger().clone());
         let model = Box::new(std::mem::take(&mut self.live));
-        let _ = tx.send(mlv_format::FromViewer::Model(model, crate::history::summarizer_from(timeline)));
+        let summary = crate::history::summarizer_from(timeline, model.site_rule().clone());
+        let _ = tx.send(mlv_format::FromViewer::Model(model, summary));
     }
 
     pub fn ingest(&mut self, msg: Message) {

@@ -59,6 +59,8 @@ Examples:
         poll: PollArgs,
         #[command(flatten)]
         session: SessionArgs,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
     /// Pick a process to watch from a list, by memory or by growth.
@@ -71,6 +73,8 @@ Examples:
         poll: PollArgs,
         #[command(flatten)]
         session: SessionArgs,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
     /// Start a program and watch it from its first instruction, like strace.
@@ -98,6 +102,8 @@ Examples:
         poll: PollArgs,
         #[command(flatten)]
         session: SessionArgs,
+        #[command(flatten)]
+        site_rule: SiteArgs,
         #[command(flatten)]
         launch: LaunchArgs,
         /// The program and its arguments (put them after `--`).
@@ -178,6 +184,8 @@ Examples:
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
+        site_rule: SiteArgs,
+        #[command(flatten)]
         launch: LaunchArgs,
         /// The program to start and its arguments (put them after `--`).
         #[arg(trailing_var_arg = true, conflicts_with = "pid")]
@@ -239,6 +247,8 @@ Examples:
         /// How large the rewind buffer may grow (as for `attach`).
         #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with = "no_dvr")]
         rewind_limit: Option<u64>,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     /// Replay recordings made with --record or `memlive record`.
     ///
@@ -249,6 +259,8 @@ Examples:
         /// The .mlvr files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     /// Export a recording for other tools (pprof, Perfetto, CSV, JSON lines).
     ///
@@ -279,6 +291,8 @@ Examples:
         /// extension), or `-` for standard output.
         #[arg(long, short)]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
     /// Report what memlive can observe on this machine.
@@ -541,6 +555,49 @@ pub(super) struct ServeArgs {
     pub(super) follow_forks: bool,
 }
 
+/// What tells an allocation's site in its call stack: an option of the
+/// commands that show sites or act on them. A recording does not keep it,
+/// so a replay or an export of one takes its own: the sites are told again
+/// from the call stacks' names, which the recording keeps.
+#[derive(Args, Clone)]
+pub(super) struct SiteArgs {
+    /// Count functions whose names begin with PREFIX as part of allocating,
+    /// as malloc is: a block's site is then the first caller outside them.
+    /// For a program's own wrappers of malloc (xmalloc, g_malloc, PyMem_),
+    /// whose blocks would otherwise all show as the wrapper's. Repeat it
+    /// for several. A recording does not keep it: give it to replay and
+    /// export again.
+    #[arg(long = "site-skip", value_name = "PREFIX", value_parser = parse_site_prefix)]
+    pub(super) site_skip: Vec<String>,
+}
+
+impl Command {
+    /// The prefixes given with `--site-skip`.
+    pub(super) fn site_skip(&self) -> &[String] {
+        match self {
+            #[cfg(feature = "collect")]
+            Command::Attach { site_rule, .. }
+            | Command::Top { site_rule, .. }
+            | Command::Run { site_rule, .. }
+            | Command::Record { site_rule, .. } => &site_rule.site_skip,
+            Command::View { site_rule, .. } | Command::Replay { site_rule, .. } | Command::Export { site_rule, .. } => {
+                &site_rule.site_skip
+            }
+            #[cfg(feature = "collect")]
+            Command::Serve { .. } | Command::Doctor { .. } => &[],
+        }
+    }
+}
+
+/// A prefix of `--site-skip`: a blank one would take every frame.
+fn parse_site_prefix(s: &str) -> Result<String, String> {
+    let prefix = s.trim();
+    if prefix.is_empty() {
+        return Err("give the start of a function's name, such as xmalloc: an empty one would take every frame".into());
+    }
+    Ok(prefix.to_owned())
+}
+
 /// Where an option belongs when it is given to a command that does not take
 /// it: `record` and `serve` share the options of collection with `attach`,
 /// `top` and `run`, but not those of a session with the interface.
@@ -558,6 +615,7 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
             "`memlive view` records what it shows and keeps its own rewind buffer: give these to it"
         }
         ("serve", "--log") => "serve shows nothing, its viewers do: --log is for attach, top, run and record",
+        ("serve", "--site-skip") => "serve's viewers tell the sites: give --site-skip to `memlive view`",
         _ => return None,
     })
 }
@@ -799,6 +857,42 @@ mod tests {
         assert!(late.contains("a process id comes last") && late.contains("-p"), "{late}");
         assert!(target(&["serve"]).is_err(), "a process or a program is needed");
         assert!(target(&["serve", "-p", "1234", "sleep", "1"]).is_err(), "not both");
+    }
+
+    /// Every command that shows sites or acts on them takes `--site-skip`,
+    /// repeated; `serve`, whose viewers show them, refuses it with where
+    /// it belongs, and a blank prefix, which would take every frame, is
+    /// refused.
+    #[test]
+    fn site_skip_goes_to_each_command_that_tells_sites() {
+        let skip = |args: &[&str]| parsed(args).map(|c| c.site_skip().to_vec()).map_err(|(_, text)| text);
+        let twice = ["--site-skip", "xmalloc", "--site-skip=g_malloc"];
+        let mut commands: Vec<Vec<&str>> =
+            vec![vec!["view", "s.sock"], vec!["replay", "r.mlvr"], vec!["export", "r.mlvr", "--format", "csv"]];
+        if cfg!(feature = "collect") {
+            commands.extend([
+                vec!["attach", "1234"],
+                vec!["top"],
+                vec!["run", "--", "true"],
+                vec!["record", "-o", "r.mlvr", "--", "true"],
+            ]);
+        }
+        for command in commands {
+            // Before the program, whose own arguments follow it.
+            let at = command.iter().position(|a| *a == "--").unwrap_or(command.len());
+            let mut args = command.clone();
+            args.splice(at..at, twice);
+            assert_eq!(skip(&args), Ok(vec!["xmalloc".to_string(), "g_malloc".to_string()]), "{args:?}");
+            assert_eq!(skip(&command), Ok(Vec::new()), "{command:?}");
+            let mut blank = command.clone();
+            blank.splice(at..at, ["--site-skip", " "]);
+            let text = skip(&blank).unwrap_err();
+            assert!(text.contains("an empty one would take every frame"), "{blank:?}: {text}");
+        }
+        if cfg!(feature = "collect") {
+            let text = skip(&["serve", "--site-skip", "xmalloc", "sleep", "1"]).unwrap_err();
+            assert!(text.contains("tip: serve's viewers tell the sites"), "{text}");
+        }
     }
 
     /// `export -o -` names standard output; the writing is `export`'s.

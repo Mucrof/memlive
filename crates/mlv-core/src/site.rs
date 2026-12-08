@@ -2,10 +2,11 @@
 //! not part of allocating.
 //!
 //! Frames are told apart by the names of their functions. The built-in
-//! list ([`ALLOCATOR_FRAMES`]) holds the allocators' own functions. A rule
-//! can add the prefixes of a program's own wrappers (`xmalloc`,
-//! `g_malloc`, `PyMem_Malloc`): their blocks are then told apart by the
-//! wrapper's callers, rather than all shown as the wrapper's.
+//! list ([`ALLOCATOR_FRAMES`]) holds the allocators' own functions. A
+//! program that allocates through a wrapper of its own (`xmalloc`,
+//! `g_malloc`, `PyMem_Malloc`) adds the wrapper's prefix with
+//! `--site-skip`: its blocks are then told apart by the wrapper's callers,
+//! rather than all shown as the wrapper's.
 //!
 //! # The process's rule
 //!
@@ -13,8 +14,11 @@
 //! ([`crate::Model::set_site_rule`]), but does not store it. A keyframe
 //! holds the sites its writer's rule chose, and a model read from one
 //! chooses them again by the process's rule ([`SiteRule::default`]), which
-//! a new model starts with too. [`SiteRule::set_for_process`] sets it,
-//! before the first model is made.
+//! a new model starts with too. memlive sets that rule from the command
+//! line before it makes a model ([`SiteRule::set_for_process`]). So a live
+//! session, its rewind buffer, a replay and a viewer of `serve` each tell
+//! sites by the rule they were given, whatever rule the recording or the
+//! collector had.
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
