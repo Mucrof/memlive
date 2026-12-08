@@ -213,6 +213,8 @@ fn main() {
         c("MLV_THREADS", "threads", &["-O2", "-pthread", "-fno-omit-frame-pointer"], "cpp/threads.c"),
         // More threads than the agent has rings, then an exec.
         c("MLV_CROWDED", "crowded", &["-O2", "-pthread"], "cpp/crowded.c"),
+        // Blocks kept, then another program executed, as env starts one.
+        c("MLV_EXECS", "execs", &["-O2"], "cpp/execs.c"),
         c("MLV_POOLS", "pools", &["-O2", "-fno-omit-frame-pointer", "-I../../include"], "cpp/pools.c"),
         c("MLV_FORKS", "forks", &["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"], "cpp/forks.c"),
         // Allocations through the program's own wrappers of malloc.

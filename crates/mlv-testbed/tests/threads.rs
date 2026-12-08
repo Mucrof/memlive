@@ -4,11 +4,14 @@
 //! polling /proc. Each thread of the test program lives about 5 ms.
 //!
 //! A program that executes another is read in order too: one with more
-//! threads than the agent has rings is read exactly, and a program started
-//! through `env` has each of its call stacks announced once.
+//! threads than the agent has rings is read exactly, the blocks of one that
+//! started another go with it, and a program started through `env` has each
+//! of its call stacks announced once.
 //!
 //! Needs gcc (the programs are built by this crate's build script) and an
 //! memlive built with the agent; otherwise the tests say they skip and pass.
+
+mod common;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
@@ -177,6 +180,72 @@ fn a_program_that_executes_while_every_ring_is_taken_is_read_once() {
     drop(reader);
     drop(stdin);
     let _ = child.wait();
+}
+
+/// A program that keeps blocks and then starts another, as env does, with
+/// the agent: the heap starts over when the program it started does, and
+/// the first program's blocks go with it. The reader starts only once the
+/// program started runs its four workers. Its first round begins at the
+/// second ring, so it reads that program's start, in its main thread's
+/// ring, before the first program's start and blocks, in the first ring.
+/// Taken for the exec, the first program's start would restart the heap
+/// before its blocks, which would then stay live.
+///
+/// The reader says that the heap is traced from its start: memlive starts
+/// it before the program, but here that is later, and the heap would start
+/// over then, without the blocks. That one event takes the time the
+/// program was set running instead.
+#[test]
+fn the_blocks_of_a_program_that_started_another_go_with_it() {
+    let (Some(execs), Some(heap_workers)) = (built!("MLV_EXECS"), built!("MLV_HEAP_WORKERS")) else { return };
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(execs);
+    cmd.arg(heap_workers).env("MLV_HEAP_LOOP", "1").stdin(Stdio::null()).stdout(Stdio::null());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking execs");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let released = mlv_proc::clock::monotonic_ns();
+    let mut child = held.release().expect("starting execs");
+    // heap-workers' main thread and its workers. Their rings fill up while
+    // no reader runs, and they wait for it, losing nothing for a second.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |d| d.count()) < 5 {
+        assert!(Instant::now() < deadline, "heap-workers did not start its workers");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (tx, rx) = mlv_core::pipeline();
+    let reading = mlv_proc::clock::monotonic_ns();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut p = common::Pipeline::new();
+    let mut seen = 0;
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        if let Ok(Message::Events(mut batch)) = rx.recv_timeout(left) {
+            seen += batch.iter().filter(|e| matches!(e.body, Body::Alloc { size: 4243, .. })).count();
+            for e in batch.iter_mut().filter(|e| matches!(e.body, Body::HeapTraced { .. }) && e.ts_ns > reading) {
+                e.ts_ns = released;
+            }
+            p.feed(batch, false);
+        }
+    }
+    p.feed(Vec::new(), true);
+    let _ = child.kill();
+    let _ = child.wait();
+    // The pipeline first: a reader waiting for room in it would never stop.
+    drop(rx);
+    drop(reader);
+    let kept = p.model.heap().allocations().filter(|(_, al)| al.size == 4243).count();
+    eprintln!("execs' blocks: {seen} allocated, {kept} live once heap-workers runs");
+    assert_eq!(seen, 100, "execs' blocks were read");
+    assert_eq!(p.model.lost_events(), 0, "records were lost");
+    assert_eq!(p.model.heap().frees_of_unknown, 0, "a free named a block whose allocation was not seen");
+    assert_eq!(kept, 0, "blocks of execs live after it executed heap-workers");
 }
 
 /// The busy C++ program started through `env`, with the agent: each of its

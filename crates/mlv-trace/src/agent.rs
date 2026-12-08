@@ -1125,6 +1125,12 @@ fn record_len(h: &RecordHeader) -> Option<u64> {
     (h.len as usize == RECORD_HEADER_BYTES + body && body <= MAX_FRAMES * 8).then_some(h.len as u64)
 }
 
+/// When the record whose header is `h` was made: the earlier of its entry
+/// and exit times, either of which may be 0 for none.
+fn stamp(h: &RecordHeader) -> Option<u64> {
+    [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min()
+}
+
 /// A process whose records the reader turns into events: the launched
 /// program, or a child followed from its fork, with an address space and so a
 /// translator of its own.
@@ -1535,10 +1541,7 @@ impl Reader {
     fn horizon(&self, pid: u32) -> Option<u64> {
         let slots = self.shared.slots;
         let own = (0..self.used()).filter(|&i| self.shared.ring(i).pid.load(Ordering::Relaxed) == pid);
-        own.chain(std::iter::once(slots))
-            .filter_map(|i| self.next_record(i).map(|(h, _)| h))
-            .filter_map(|h| [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min())
-            .min()
+        own.chain(std::iter::once(slots)).filter_map(|i| self.next_record(i)).filter_map(|(h, _)| stamp(&h)).min()
     }
 
     /// The first unread record of ring `i`, and its length; none in a ring
@@ -1582,6 +1585,12 @@ impl Reader {
     /// while what the ring holds is skipped; a ring two writers wrote is not
     /// read at all, and what it holds is counted as lost.
     fn drain_ring(&mut self, i: u32, quota: usize) -> usize {
+        self.drain_ring_before(i, quota, u64::MAX)
+    }
+
+    /// As [`Reader::drain_ring`], stopping at the first record made at
+    /// `before` or later, which stays unread.
+    fn drain_ring_before(&mut self, i: u32, quota: usize, before: u64) -> usize {
         let shared = self.shared.clone();
         let size = shared.size(i);
         let r = shared.ring(i);
@@ -1619,6 +1628,9 @@ impl Reader {
                 self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentDamaged, 1);
                 break;
             };
+            if stamp(&h).is_some_and(|t| t >= before) {
+                break;
+            }
             let len = len as usize;
             shared.read(i, tail + RECORD_HEADER_BYTES as u64, &mut raw[RECORD_HEADER_BYTES..len]);
             // The record is consumed before it is translated: translating
@@ -1683,15 +1695,16 @@ impl Reader {
     }
 
     /// Reads every ring of process `pid` but `skip`, and the fallback ring
-    /// unless it is `skip`, to their end; but not a ring being read already
-    /// (see [`Reader::draining`]): the program can write records that make
-    /// each ring read lead to the next, which read one inside another without
-    /// end until memlive's stack overflowed.
-    fn drain_rings_of(&mut self, pid: u32, skip: u32) {
+    /// unless it is `skip`, up to the first record made at `before` or later;
+    /// but not a ring being read already (see [`Reader::draining`]): the
+    /// program can write records that make each ring read lead to the next,
+    /// which read one inside another without end until memlive's stack
+    /// overflowed.
+    fn drain_rings_of(&mut self, pid: u32, skip: u32, before: u64) {
         let slots = self.shared.slots;
         for i in (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip) {
             if i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid {
-                self.drain_ring(i, usize::MAX);
+                self.drain_ring_before(i, usize::MAX, before);
             }
         }
     }
@@ -1849,14 +1862,19 @@ impl Reader {
     /// followed as a new process.
     fn image(&mut self, ring: u32, h: &RecordHeader, name: &str) {
         let (pid, parent) = (h.args[0] as u32, h.args[1] as u32);
-        if let Some(p) = self.procs.get_mut(&pid) {
+        if self.procs.contains_key(&pid) {
+            // What the process wrote before this program started comes
+            // first: the records of the program it replaced, and the record
+            // saying when that one started, which the rings read in turn may
+            // hold unread. Counted after this one, that start would be taken
+            // for the exec, and the heap started over before the replaced
+            // program's blocks, which would then stay live.
+            self.drain_rings_of(pid, ring, h.ts_ns);
+            let Some(p) = self.procs.get_mut(&pid) else { return };
             p.images += 1;
             if pid == self.pid && p.images == 1 {
                 return;
             }
-            // What the previous program wrote comes first.
-            self.drain_rings_of(pid, ring);
-            let Some(p) = self.procs.get_mut(&pid) else { return };
             p.translator.forget_stacks_before(h.ts_ns);
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
