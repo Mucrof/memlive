@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use mlv_core::heap::{FastMap, Stack};
 use mlv_core::site::SiteRule;
 use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{Player, RecordingStats};
@@ -190,8 +191,8 @@ pub struct Sample {
     /// changed it, from its start.
     pub heap: Vec<(u64, Extremes)>,
     pub threads: Vec<ThreadSample>,
-    /// Live bytes per site, by the Sites tab's names. Stacks not named yet are
-    /// left out until they are.
+    /// Live bytes per site, by the Sites tab's names. A site with no live
+    /// bytes is left out, and so is a stack until it is named.
     pub sites: Vec<(String, u64)>,
 }
 
@@ -204,7 +205,8 @@ pub struct ThreadSample {
 }
 
 impl Sample {
-    /// The threads of the model as it is at `ts_ns`.
+    /// The threads of the model as it is at `ts_ns`, and its sites' live
+    /// bytes.
     pub fn of(model: &Model, ts_ns: u64) -> Sample {
         let heap = model.heap();
         if heap.since_ns.is_none() {
@@ -215,13 +217,30 @@ impl Sample {
             .iter()
             .map(|(&tid, t)| ThreadSample { tid, allocs: t.tally.allocs, frees: t.frees_done })
             .collect();
+        // A program can have hundreds of thousands of stacks, and a sample
+        // comes every 250 ms. So stacks with nothing live are passed over,
+        // and the rest add up by the address of their site's name: the
+        // symbolizer makes one string for each return address, which the
+        // stacks through it share. Only the strings left are compared as
+        // text, as two can hold the same name.
+        let mut by_string: FastMap<*const u8, (&str, u64)> = FastMap::default();
         let mut sites: HashMap<String, u64> = HashMap::new();
         for (&stack, t) in heap.sites() {
-            // A placeholder name would leave a series of its own behind.
-            if heap.stack(stack).is_some_and(|st| !st.frames.is_empty() && st.names.is_empty()) {
+            if t.live_bytes == 0 {
                 continue;
             }
-            *sites.entry(crate::heapview::site_name(heap, stack)).or_default() += t.live_bytes;
+            let st = heap.stack(stack);
+            // A placeholder name would leave a series of its own behind.
+            if st.is_some_and(|st| !st.frames.is_empty() && st.names.is_empty()) {
+                continue;
+            }
+            match st.and_then(Stack::site) {
+                Some(site) => by_string.entry(site.as_ptr()).or_insert((site, 0)).1 += t.live_bytes,
+                None => *sites.entry(crate::heapview::site_name(heap, stack)).or_default() += t.live_bytes,
+            }
+        }
+        for (site, live) in by_string.into_values() {
+            *sites.entry(site.to_owned()).or_default() += live;
         }
         for (pool, t) in heap.pools() {
             sites.insert(format!("pool: {pool}"), t.live_bytes);
@@ -251,6 +270,23 @@ pub struct Trend {
 pub const TREND_MIN_NS: u64 = 10_000_000_000;
 
 impl SiteSeries {
+    /// Adds `live` at `ts`, if it differs from the latest point. Past
+    /// [`MAX_SITE_SAMPLES`] points, every other one is dropped, the latest
+    /// kept.
+    fn record(&mut self, ts: u64, live: u64) {
+        if self.points.last().is_some_and(|p| p.1 == live) {
+            return;
+        }
+        self.points.push((ts, live));
+        if self.points.len() > MAX_SITE_SAMPLES {
+            let last = *self.points.last().expect("not empty");
+            self.points = self.points.iter().step_by(2).copied().collect();
+            if self.points.last() != Some(&last) {
+                self.points.push(last);
+            }
+        }
+    }
+
     /// The live bytes at `t`: those of the latest point not after it.
     pub fn at(&self, t: u64) -> Option<u64> {
         let i = self.points.partition_point(|p| p.0 <= t);
@@ -423,19 +459,14 @@ impl Timeline {
                 }
             }
         }
-        for (name, live) in sample.sites {
-            let series = self.sites.entry(name).or_default();
-            if series.points.last().is_some_and(|p| p.1 == live) {
-                continue;
-            }
-            series.points.push((ts, live));
-            if series.points.len() > MAX_SITE_SAMPLES {
-                let last = *series.points.last().expect("not empty");
-                series.points = series.points.iter().step_by(2).copied().collect();
-                if series.points.last() != Some(&last) {
-                    series.points.push(last);
-                }
-            }
+        // A sample leaves out the sites with nothing live, whose series
+        // drop to nothing.
+        let mut sites: HashMap<String, u64> = sample.sites.into_iter().collect();
+        for (name, series) in &mut self.sites {
+            series.record(ts, sites.remove(name).unwrap_or(0));
+        }
+        for (name, live) in sites {
+            self.sites.entry(name).or_default().record(ts, live);
         }
     }
 
@@ -861,6 +892,39 @@ mod tests {
         assert!(timeline_from_summary(&raw, &skipping).is_none());
         let timeline = timeline_from_summary(&raw, &SiteRule::builtin()).expect("the summary");
         assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["xmalloc"]);
+    }
+
+    /// A sample counts a site's live bytes over all its stacks, under its
+    /// name however many strings hold it. A site with nothing live has no
+    /// point, and a series whose site empties drops to nothing.
+    #[test]
+    fn a_sites_series_follows_its_live_bytes_down_to_nothing() {
+        let mut model = Model::default();
+        let mut events = vec![Event::new(MS, Source::Agent, Body::HeapTraced { from_start: true })];
+        for (id, name) in [(1, "load"), (2, "load"), (3, "parse")] {
+            events.push(Event::new(MS, Source::Agent, Body::Stack { id, frames: vec![0x10 * id as u64], cut: false }));
+            // Each name its own string, as names read from a recording are.
+            events.push(Event::new(MS, Source::Agent, Body::StackNames { id, names: vec![name.into()] }));
+        }
+        let alloc = |addr, size, stack| Body::Alloc { addr, size, stack };
+        let free = |addr, stack| Body::Free { addr, size: None, stack };
+        events.extend([
+            Event::new(2 * MS, Source::Agent, alloc(0x1000, 64, 1)),
+            Event::new(2 * MS, Source::Agent, alloc(0x2000, 32, 2)),
+            Event::new(2 * MS, Source::Agent, alloc(0x3000, 16, 3)),
+            Event::new(3 * MS, Source::Agent, free(0x3000, 3)),
+        ]);
+        for e in events {
+            model.apply(e);
+        }
+        let mut tl = Timeline::default();
+        tl.add(Sample::of(&model, SAMPLE_NS));
+        assert_eq!(tl.sites.keys().collect::<Vec<_>>(), ["load"], "a site with nothing live has no series");
+        assert_eq!(tl.sites["load"].points, [(SAMPLE_NS, 96)]);
+        model.apply(Event::new(SAMPLE_NS + MS, Source::Agent, free(0x1000, 1)));
+        model.apply(Event::new(SAMPLE_NS + MS, Source::Agent, free(0x2000, 2)));
+        tl.add(Sample::of(&model, 2 * SAMPLE_NS));
+        assert_eq!(tl.sites["load"].points, [(SAMPLE_NS, 96), (2 * SAMPLE_NS, 0)]);
     }
 
     #[test]
