@@ -185,12 +185,24 @@ impl App {
                 Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
                 Tab::Help => self.handle_help_key(key),
-                Tab::Stats => {}
+                Tab::Stats => self.unbound(key),
+                Tab::Malloc if !is_scroll_key(key) => self.unbound(key),
                 Tab::Malloc => {
                     let n = self.view().heap().malloc.as_ref().map_or(0, |m| m.arenas.len());
                     self.malloc.selected = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
                 }
             },
+        }
+    }
+
+    /// Answers a key that does nothing where it was pressed, rather than
+    /// staying silent. Only a plain character: other keys, or a letter with
+    /// Ctrl or Alt, may be the terminal's own.
+    fn unbound(&mut self, key: KeyEvent) {
+        if let KeyCode::Char(c) = key.code
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.set_status(format!("{c} does nothing here (? lists the keys)"));
         }
     }
 
@@ -285,7 +297,7 @@ impl App {
                     "linear layout"
                 });
             }
-            _ => {}
+            _ => self.unbound(key),
         }
     }
 
@@ -301,6 +313,7 @@ impl App {
                     self.jump_to(start);
                 }
             }
+            _ if !is_scroll_key(key) => self.unbound(key),
             _ => {
                 let n = self.view().vma_count();
                 self.mappings.selected = list_nav(key, self.mappings.selected, n, self.grid.rows_visible as usize);
@@ -373,6 +386,7 @@ impl App {
                 }
                 self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
             }
+            _ if !is_scroll_key(key) => self.unbound(key),
             _ => {
                 // The table has one line per site, and several call stacks
                 // can share one: count the lines, not the stacks.
@@ -383,6 +397,9 @@ impl App {
     }
 
     fn handle_threads_key(&mut self, key: KeyEvent) {
+        if key.code != KeyCode::Enter && !is_scroll_key(key) {
+            return self.unbound(key);
+        }
         if key.code != KeyCode::Enter {
             let n = self.view().threads().len();
             self.threads.selected = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
@@ -451,6 +468,9 @@ impl App {
             }
             return;
         }
+        if !is_scroll_key(key) {
+            return self.unbound(key);
+        }
         let n = self.events_shown().len();
         let page = self.grid.rows_visible as usize;
         self.events.scroll = match key.code {
@@ -467,6 +487,9 @@ impl App {
 
     /// Scrolls the help tab; drawing keeps it within the text.
     fn handle_help_key(&mut self, key: KeyEvent) {
+        if !is_scroll_key(key) {
+            return self.unbound(key);
+        }
         const PAGE: u16 = 10;
         self.help.scroll = match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.help.scroll.saturating_sub(1),
@@ -511,6 +534,21 @@ impl App {
 }
 
 /// Up/down/page/home/end navigation in a list of `len` items.
+/// Whether `key` moves through a list or a text: the arrows, `j` `k`,
+/// PgUp, PgDn, Home and End.
+fn is_scroll_key(key: KeyEvent) -> bool {
+    matches!(
+        key.code,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('j' | 'k')
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+    )
+}
+
 fn list_nav(key: KeyEvent, selected: usize, len: usize, page: usize) -> usize {
     if len == 0 {
         return 0;

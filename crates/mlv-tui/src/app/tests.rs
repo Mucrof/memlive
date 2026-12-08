@@ -596,3 +596,23 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
     }
     assert_eq!(app.status(), Some("color by recent accesses (5 of 6)"));
 }
+
+/// A plain key that does nothing where it is pressed is answered on the
+/// status line, rather than ignored without a word; the keys that move
+/// through a tab say nothing.
+#[test]
+fn keys_that_do_nothing_say_so() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    fixed_grid(&mut app);
+    for tab in Tab::ALL {
+        app.tab = tab;
+        app.clear_status();
+        app.handle_key(key(KeyCode::Char('z')));
+        assert_eq!(app.status(), Some("z does nothing here (? lists the keys)"), "{tab:?}");
+        app.clear_status();
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.status(), None, "{tab:?}: Down moves");
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT));
+        assert_eq!(app.status(), None, "{tab:?}: Alt+z may be the terminal's");
+    }
+}
