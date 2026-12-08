@@ -47,6 +47,11 @@ fn page_size() -> u64 {
 /// correct anything missed. Once per second is enough for that.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Said when the agent traces the allocations and `--min-alloc` was given:
+/// only uprobes leave the small ones out.
+const MIN_ALLOC_WITH_THE_AGENT: &str =
+    "the agent reports every call: --min-alloc applies to uprobes, and to what `memlive record --level filtered` keeps";
+
 /// Loads the preload agent into running process `pid` when attaching as
 /// root. It is not loaded when:
 ///
@@ -133,7 +138,12 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     // or not: the filter could kill the program.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mlv_trace::agent::Agent::inject(pid, &cfg) {
-        Ok(agent) => return (Some(agent), false),
+        Ok(agent) => {
+            if poll.min_alloc.is_some() {
+                warn(MIN_ALLOC_WITH_THE_AGENT.into());
+            }
+            return (Some(agent), false);
+        }
         // Killed meanwhile, as its threads stood stopped: why the loading
         // failed then says nothing of the program.
         Err(_) if mlv_proc::target::is_ending(pid) => {
@@ -449,11 +459,7 @@ pub(super) fn prepare_launch(
             notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
         }
         if poll.min_alloc.is_some() {
-            notes.push(
-                "the agent reports every call: --min-alloc applies to eBPF, and to what `memlive record --level \
-                 filtered` keeps"
-                    .into(),
-            );
+            notes.push(MIN_ALLOC_WITH_THE_AGENT.into());
         }
     } else if let Some(why) = loader_blocker.as_deref().filter(|_| poll.alloc_via == AllocVia::Auto) {
         // Said whatever traces the allocations instead.

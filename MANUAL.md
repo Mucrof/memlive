@@ -623,9 +623,9 @@ These apply to `attach`, `top`, `run`, `record` and `serve`:
 | Option | Effect |
 |---|---|
 | `--via auto\|ebpf\|poll` | how changes to the address space are followed |
-| `--alloc-via auto\|agent\|uprobes` | how allocations are traced |
+| `--alloc-via auto\|agent\|uprobes` | which tracer sees the allocations: the preload agent or eBPF uprobes |
 | `--alloc state` | keep only the set of live blocks, read once a second, with no history in between: for programs that allocate millions of times a second (eBPF only). `--alloc off` traces no allocations. |
-| `--min-alloc 4K` | leave out smaller allocations (with eBPF, and from the agent under `record --level filtered`) |
+| `--min-alloc 4K` | leave out smaller allocations: uprobes leave them out, while the agent reports every call (memlive says so), which `record --level filtered` then leaves out of the recording |
 | `--frames N` | how many frames of each call stack the preload agent keeps (16; 1 to 64); see [Call stacks](#call-stacks) |
 | `--hz N` | how many times a second the mapping list is read (10; 1 to 100) |
 | `--smaps-every N` | every how many seconds each mapping's RSS, PSS and swap are read (2) |

@@ -17,7 +17,7 @@ const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 const STATE: &str = "--alloc state needs eBPF (root); the agent reports every call instead";
 const MIN_ALLOC: &str =
-    "the agent reports every call: --min-alloc applies to eBPF, and to what `memlive record --level filtered` keeps";
+    "the agent reports every call: --min-alloc applies to uprobes, and to what `memlive record --level filtered` keeps";
 
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);

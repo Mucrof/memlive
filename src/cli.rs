@@ -356,8 +356,8 @@ fn parse_range(s: &str) -> Result<(Option<f64>, Option<f64>), String> {
     Ok((a, b))
 }
 
-/// How allocations are traced: by eBPF when attaching (needs root), by the
-/// preload agent or eBPF when launching.
+/// What is kept of the program's allocations, whichever tracer sees them
+/// ([`AllocVia`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Alloc {
     /// Every malloc, free and realloc, with its stack and thread. With eBPF
@@ -376,18 +376,20 @@ pub(super) struct PollArgs {
     /// How to follow changes to the address space and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     pub(super) via: Via,
-    /// How to trace the program's allocations: through the preload agent,
-    /// put into a program memlive starts, or, attaching as root, loaded into
-    /// the running program; or with eBPF uprobes.
+    /// Which tracer sees the program's allocations: the preload agent, put
+    /// into a program memlive starts or, attaching as root, loaded into the
+    /// running program; or eBPF uprobes on the allocator's functions.
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     pub(super) alloc_via: AllocVia,
-    /// How to trace allocations (malloc and free).
+    /// What is kept of the program's allocations (malloc, free, realloc):
+    /// every call, only the set of live blocks, or nothing.
     #[arg(long, value_enum, default_value_t = Alloc::Events)]
     pub(super) alloc: Alloc,
     /// Do not trace allocations smaller than this (for example 4K), which
-    /// lowers the cost for programs that make many small ones (eBPF only;
-    /// `memlive record --level filtered` also leaves them out of what the
-    /// preload agent reports).
+    /// lowers the cost for programs that make many small ones. Only uprobes
+    /// leave them out: the preload agent reports every call, and memlive
+    /// says so when it uses the agent (`memlive record --level filtered`
+    /// then leaves them out of the recording).
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     pub(super) min_alloc: Option<u64>,
     /// How many frames of each call stack the preload agent keeps (1-64).
@@ -546,6 +548,22 @@ mod tests {
             Ok(Command::Export { output, .. }) => assert_eq!(output, Some(PathBuf::from("-"))),
             _ => panic!("export"),
         }
+    }
+
+    /// The two allocation options say different things from their first
+    /// words: which tracer, and what is kept.
+    #[test]
+    fn the_allocation_options_are_told_apart() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let Some(attach) = cmd.find_subcommand("attach") else { return };
+        let help = |id: &str| {
+            let arg = attach.get_arguments().find(|a| a.get_id() == id).expect(id);
+            arg.get_help().map(|h| h.to_string()).unwrap_or_default()
+        };
+        let (via, alloc) = (help("alloc_via"), help("alloc"));
+        assert!(via.starts_with("Which tracer"), "{via}");
+        assert!(alloc.starts_with("What is kept"), "{alloc}");
     }
 
     #[test]
