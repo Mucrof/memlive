@@ -91,10 +91,11 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if ctrl => self.quit = true,
-            KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()],
-            KeyCode::BackTab => self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()],
-            KeyCode::Char(d @ '1'..='8') => self.tab = Tab::ALL[(d as u8 - b'1') as usize],
-            KeyCode::Char('?') => self.tab = Tab::Help,
+            KeyCode::Tab => self.show_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
+            KeyCode::BackTab => self.show_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
+            KeyCode::Char(d @ '1'..='8') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
+            KeyCode::Char('?') if self.tab == Tab::Help => self.tab = self.help.from,
+            KeyCode::Char('?') => self.show_tab(Tab::Help),
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char(',') => self.step(false),
             KeyCode::Char('.') => self.step(true),
@@ -169,6 +170,7 @@ impl App {
                 self.events.scroll = 0;
                 self.set_status("events: everything kept");
             }
+            KeyCode::Esc if self.tab == Tab::Help => self.tab = self.help.from,
             KeyCode::Esc if self.tab == Tab::Map && self.hex.is_none() && self.selection.is_some() => {
                 self.selection = None;
                 self.set_status("selection ended");
@@ -188,6 +190,15 @@ impl App {
                 }
             },
         }
+    }
+
+    /// Shows the tab `to`. Opening Help remembers the tab it was opened from,
+    /// whatever key opened it, so that `?` and Esc on Help go back there.
+    fn show_tab(&mut self, to: Tab) {
+        if to == Tab::Help && self.tab != Tab::Help {
+            self.help.from = self.tab;
+        }
+        self.tab = to;
     }
 
     fn handle_map_key(&mut self, key: KeyEvent) {

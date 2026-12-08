@@ -7,7 +7,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
+use crate::app::{App, Tab};
 use crate::ui::table_block;
 
 /// Help's first section: how each layer is collected, or why it is not; each
@@ -93,6 +93,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             Span::raw(what.to_string()),
         ])
     };
+    // Every tab with its number, as the tab line shows them.
+    let tabs: Vec<String> = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title())).collect();
+    let tabs = format!("switch tabs: {}", tabs.join(", "));
     let text = Text::from(vec![
         section("Reading the map (the legend under the inspector explains every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
@@ -265,7 +268,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "MEMLIVE_NO_MOUSE=1 the mouse stays the terminal's (in tmux, mouse events need `mouse on`)"),
         Line::raw(""),
         section("Everywhere"),
-        key("1-8, Tab, Shift+Tab", "switch tabs"),
+        key("1-8, Tab, Shift+Tab", &tabs),
+        key("?", "this help; on it, ? or Esc goes back to the tab it was opened from"),
         key("space", "pause the display (data keeps being collected)"),
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
@@ -276,12 +280,12 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     app.help.scroll = app.help.scroll.min(last);
     let title = if last > 0 {
         format!(
-            " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll ",
+            " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll · ? Esc back ",
             app.help.scroll + 1,
             (app.help.scroll + area.height.saturating_sub(2)).min(total)
         )
     } else {
-        " help ".to_string()
+        " help · ? Esc back ".to_string()
     };
     f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help.scroll, 0)), area);
 }

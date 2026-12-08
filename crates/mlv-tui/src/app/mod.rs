@@ -404,7 +404,7 @@ impl App {
             heap_rate: 0.0,
             rate_sample: None,
             events: EventsTab { scroll: 0, filter: EventFilter::default() },
-            help: HelpTab { scroll: 0 },
+            help: HelpTab { scroll: 0, from: Tab::Map },
             hex: None,
             memory: None,
             focus: None,
@@ -814,7 +814,7 @@ impl App {
     /// too, and the diff mode a baseline of its own; otherwise the color
     /// mode stays as it was.
     pub fn adopt_look(&mut self, other: &App) {
-        self.tab = other.tab;
+        (self.tab, self.help.from) = (other.tab, other.help.from);
         let mode = other.color_mode;
         if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {
             self.color_mode = mode;

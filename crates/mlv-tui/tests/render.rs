@@ -143,6 +143,21 @@ fn help_scrolls_to_its_end() {
     assert!(render(&mut app, 120, 30).contains("Reading the map"));
 }
 
+/// Help lists every tab with the number that shows it, as the tab line
+/// does, and says how to go back.
+#[test]
+fn help_names_every_tab_by_its_number() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    app.tab = Tab::Help;
+    app.handle_key(KeyEvent::from(KeyCode::End));
+    let screen = render(&mut app, 120, 30);
+    let tabs = "switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Stats, 7 Malloc, 8 Help";
+    assert!(screen.contains(tabs), "the tabs are named");
+    assert_eq!(Tab::ALL.len(), 8, "a new tab needs its name in this test");
+    assert!(screen.contains("? or Esc goes back to the tab it was opened from"));
+}
+
 #[test]
 fn terminals_a_row_or_two_tall_do_not_panic() {
     for h in 1..4 {

@@ -294,6 +294,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
                 " hjkl move  +/- zoom  0 fit  Z fit  [ ] mapping  g goto  c color  o shade  f bars  b contour  D dense  C hilbert  x hex  ? help"
             }
             Tab::Mappings => " j/k select  Enter show on map  s sort  Tab next tab  q quit",
+            Tab::Help => " j/k scroll  ? Esc back  Tab next tab  q quit",
             _ => " j/k scroll  Tab next tab  ? help  q quit",
         };
         Line::styled(hints, dim())

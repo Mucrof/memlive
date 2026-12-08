@@ -493,3 +493,34 @@ fn a_walks_the_whole_heap_and_a_walk_that_did_not_fit_says_so() {
     let status = &viewer.status.as_ref().expect("A is answered").0;
     assert!(status.contains("not possible through serve"), "{status}");
 }
+
+/// `?` and Esc on Help go back to the tab Help was opened from, whichever
+/// key opened it. Without that, Help could be left only by choosing a tab.
+#[test]
+fn help_goes_back_to_the_tab_it_was_opened_from() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.tab, Tab::Help);
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.tab, Tab::Map, "Esc goes back to the map");
+    app.handle_key(key(KeyCode::Char('3')));
+    app.handle_key(key(KeyCode::Char('?')));
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.tab, Tab::Sites, "? goes back too");
+    app.handle_key(key(KeyCode::Char('8')));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.tab, Tab::Sites, "Help opened by its number");
+    app.handle_key(key(KeyCode::Char('7')));
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.tab, Tab::Help);
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.tab, Tab::Malloc, "Help reached with Tab");
+    // The full-screen timeline opened over Help: `?` closes it and shows
+    // Help, rather than leaving Help unseen.
+    app.handle_key(key(KeyCode::Char('?')));
+    app.handle_key(key(KeyCode::Char('t')));
+    assert!(app.time_view.is_some());
+    app.handle_key(key(KeyCode::Char('?')));
+    assert!(app.time_view.is_none());
+    assert_eq!(app.tab, Tab::Help);
+}

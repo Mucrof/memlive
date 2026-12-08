@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use mlv_core::{Event, Vma};
 
-use crate::app::{App, BiographyState, BiographyView};
+use crate::app::{App, BiographyState, BiographyView, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SiteSort, SitesLine};
 
@@ -81,6 +81,8 @@ pub struct EventsTab {
 pub struct HelpTab {
     /// The first line shown.
     pub scroll: u16,
+    /// The tab Help was opened from: `?` and Esc on Help go back to it.
+    pub from: Tab,
 }
 
 impl App {
