@@ -93,9 +93,9 @@ memlive doctor [PID]         # what this machine, and that process, let memlive 
 `run` starts the program with memlive's preload agent, a small library
 that records each allocation from inside the program. The interface takes
 the terminal, so the program reads from `/dev/null` and its output is
-discarded unless `-o FILE` says where to write it. For an interactive
-program such as a shell or Python's prompt, run `memlive serve -- cmd` in
-one terminal and `memlive view` in another.
+discarded unless `--program-output FILE` says where to write it. For an
+interactive program such as a shell or Python's prompt, run `memlive serve
+cmd` in one terminal and `memlive view` in another.
 
 ### With or without root
 

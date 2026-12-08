@@ -11,7 +11,7 @@ use mlv_format::{Header, Player, Reader, Recorder, WriterConfig};
 use mlv_tui::history::RecordingInfo;
 use mlv_tui::{App, TargetSummary};
 
-use crate::cli::PollArgs;
+use crate::cli::{PollArgs, SessionArgs};
 #[cfg(feature = "collect")]
 use crate::collectors::{Collectors, Launch};
 use crate::monotonic_ns;
@@ -36,6 +36,8 @@ pub(super) struct RecordArgs<'a> {
     pub(super) filter: Option<mlv_core::filter::Filter>,
     /// The flight recorder.
     pub(super) flight: Option<FlightArgs>,
+    /// `--log`: where to append each message as it comes.
+    pub(super) log: Option<&'a Path>,
 }
 
 /// What `--keep-last`, `--save-on` and `--after` asked for.
@@ -87,13 +89,7 @@ pub(super) fn record(
     launch: Option<Launch>,
     args: RecordArgs,
 ) -> Result<()> {
-    let RecordArgs { path, duration, snapshots, filter, flight } = args;
-    if poll.record.is_some() || poll.no_dvr || poll.rewind_limit.is_some() {
-        bail!("`memlive record` writes the file given with -o: --record, --no-dvr and --rewind-limit do not apply");
-    }
-    if poll.follow_forks {
-        bail!("`memlive record` records one process: follow children with `memlive attach -f --record FILE`");
-    }
+    let RecordArgs { path, duration, snapshots, filter, flight, log } = args;
     // The flight recorder rolls in a file next to where it saves, which
     // must be able to give back its oldest part.
     let rolling = flight.as_ref().map(|_| rolling_path(path));
@@ -205,7 +201,7 @@ pub(super) fn record(
     // What collection says, printed as it comes: each message once, the
     // losses at the end.
     let mut said = mlv_core::Ledger::default();
-    let log = poll.message_log()?;
+    let log = crate::cli::message_log(log)?;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(msg) => exit = exit.or(record_message(&mut said, msg, log.as_ref(), pid, &target.name)),
@@ -458,8 +454,8 @@ fn recording_header(target: &TargetSummary) -> Header {
 /// Where the session of `pid` is recorded, and whether the file is kept:
 /// the file given with --record (for a child, `parent`, named after it with
 /// the child's pid), else a temporary rewind buffer, unless --no-dvr.
-pub(super) fn record_path(poll: &PollArgs, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
-    record_path_for(poll.record.as_ref(), poll.no_dvr, pid, parent)
+pub(super) fn record_path(session: &SessionArgs, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
+    record_path_for(session.record.as_ref(), session.no_dvr, pid, parent)
 }
 
 /// [`record_path`] for `record` and `no_dvr` given apart (`memlive view`).

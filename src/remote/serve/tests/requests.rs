@@ -28,11 +28,10 @@ fn viewers_are_served_the_stream_and_their_requests() {
     let program = Program::sleep();
     let pid = program.pid();
     let socket = std::env::temp_dir().join(format!("memlive-test-{}.sock", std::process::id()));
-    let args = ["memlive", "serve", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
-    let (pid, path, poll, _, _, stay) = serve_args(&args);
-    let pid = pid.expect("a pid");
+    let args = ["memlive", "serve", "-p", &pid.to_string(), "--socket", socket.to_str().unwrap(), "--via", "poll"];
+    let (ServeTarget::Pid(pid), opts, poll, _) = serve_args(&args) else { panic!("a pid") };
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (hello, processes) = greeting(&mut reader);
@@ -88,10 +87,9 @@ fn viewers_are_served_the_stream_and_their_requests() {
 fn a_program_serve_starts_waits_for_the_viewer_and_ends_with_it() {
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-started.sock", std::process::id()));
     let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
-    let (pid, path, poll, launch, command, stay) = serve_args(&args);
-    assert!(pid.is_none());
+    let (ServeTarget::Program(command), opts, poll, launch) = serve_args(&args) else { panic!("a program") };
     assert_eq!(command, ["sleep", "1000"]);
-    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (_, processes) = greeting(&mut reader);
@@ -140,8 +138,8 @@ fn a_program_serve_starts_waits_for_the_viewer_and_ends_with_it() {
 fn a_viewers_copy_is_bounded_as_its_mark_and_refused_to_it_alone() {
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-copies.sock", std::process::id()));
     let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
-    let (_, path, poll, launch, command, stay) = serve_args(&args);
-    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+    let (ServeTarget::Program(command), opts, poll, launch) = serve_args(&args) else { panic!("a program") };
+    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, opts));
     let first = connect(&socket);
     let mut first_reader = first.try_clone().unwrap();
     let (_, processes) = greeting(&mut first_reader);
@@ -366,8 +364,8 @@ fn requests_are_answered_when_the_program_ends() {
     let _alone = lock(&SCANS);
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-ends.sock", std::process::id()));
     let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "sleep", "1000"];
-    let (_, path, poll, launch, command, stay) = serve_args(&args);
-    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+    let (ServeTarget::Program(command), opts, poll, launch) = serve_args(&args) else { panic!("a program") };
+    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (_, processes) = greeting(&mut reader);

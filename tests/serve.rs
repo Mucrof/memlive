@@ -182,7 +182,7 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
         let mut target = Command::new("sleep").arg("600").spawn().expect("starting sleep");
         let pid = target.id();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
-        cmd.args(["serve", &pid.to_string(), "--socket"])
+        cmd.args(["serve", "-p", &pid.to_string(), "--socket"])
             .arg(&socket)
             .args(args)
             .stdin(Stdio::null())
@@ -260,7 +260,7 @@ fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
     let pid = program.id();
     let (mut tell, mut said) = (program.stdin.take().unwrap(), BufReader::new(program.stdout.take().unwrap()).lines());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
-    cmd.args(["serve", &pid.to_string(), "--socket"]).arg(&socket).stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.args(["serve", "-p", &pid.to_string(), "--socket"]).arg(&socket).stdin(Stdio::null()).stdout(Stdio::null());
     for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
         cmd.env_remove(var);
     }

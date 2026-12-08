@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use mlv_format::wire::{self, Hello, ToServer, ToViewer};
 use mlv_proc::target;
 use mlv_tui::TargetSummary;
 
-use crate::cli::{LaunchArgs, PollArgs};
+use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
 use crate::collectors::{Collectors, ProgramIo, launched_summary, prepare_launch, summary};
 use crate::family::Family;
 use crate::monotonic_ns;
@@ -379,13 +379,14 @@ fn admitted(stream: &UnixStream) -> Result<u32, String> {
     }
 }
 
-/// `memlive serve`: collects for the viewers that connect to `socket`, from
-/// the first one until the last goes away (with `stay`, until Ctrl-C). A
-/// program to start is held before it executes until the first viewer
-/// connects, so that it is traced from its first instruction; its pid
-/// names the socket. With -f in `poll`, the viewers may ask serve to follow
-/// the target's children.
-pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool) -> Result<()> {
+/// `memlive serve`: collects for the viewers that connect to the socket of
+/// `args`, from the first one until the last goes away (with `--stay`, until
+/// Ctrl-C). A program to start is held before it executes until the first
+/// viewer connects, so that it is traced from its first instruction; its pid
+/// names the socket. With -f, the viewers may ask serve to follow the
+/// target's children.
+pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
+    let ServeArgs { socket, stay, follow_forks } = args;
     let (pid, mut target, launch) = match what {
         Served::Running(pid, target) => (pid, target, None),
         Served::Started(command, args) => {
@@ -439,7 +440,7 @@ pub fn serve(what: Served, poll: &PollArgs, socket: Option<PathBuf>, stay: bool)
     // interactive one stopped while it reads a line leaves it raw.
     let terminal = started.then(saved_terminal).flatten();
     // With -f, the tracer and the agent follow children from their fork.
-    let family = poll.follow_forks.then(|| Arc::new(Family::default()));
+    let family = follow_forks.then(|| Arc::new(Family::default()));
     // Ended while serve waited for its first viewer, the process may have given
     // its pid to another, root's maybe, which collecting by the pid would stop
     // for a heap walk, and load the agent into: nothing starts.

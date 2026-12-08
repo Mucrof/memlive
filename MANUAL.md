@@ -127,9 +127,9 @@ it.
 |---|---|
 | `attach [PID]` | Watch a running process. Without a PID, pick it from the list `top` shows. |
 | `top` | List your processes (every process as root) with their resident memory and its growth over the last ten seconds. `s` sorts by memory or by growth, `/` filters, Enter watches the selected one. |
-| `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `-o FILE` says where to write it. Quitting memlive ends the program. |
+| `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `--program-output FILE` says where to write it. Quitting memlive ends the program. |
 | `record` | Record without the interface (see [Recording](#recording-replay-and-export)). |
-| `serve PID`, `serve -- CMD ARGS` | Collect for a viewer in another terminal (below). |
+| `serve PID`, `serve CMD ARGS` | Collect for a viewer in another terminal (below). |
 | `view SOCKET` | Show what `serve` collects. |
 | `replay FILE...` | Replay recordings. |
 | `export FILE --format FORMAT` | Export a recording for other tools. |
@@ -142,8 +142,11 @@ two cases:
 
 - **Collecting as root, viewing as yourself.** `sudo memlive serve PID`
   collects as root, and `memlive view SOCKET`, run as you in another
-  terminal, shows it with your terminal, environment and files.
-- **Interactive programs.** `memlive serve -- CMD ARGS`, without sudo,
+  terminal, shows it with your terminal, environment and files. A lone
+  number is a process id; `-p PID` gives one too. Put `serve`'s options
+  before the process id or the program: what follows a program's name is
+  the program's own.
+- **Interactive programs.** `memlive serve CMD ARGS`, without sudo,
   starts a program that keeps this terminal, such as a shell or Python's
   prompt. It starts once the first viewer connects, and `memlive view`
   watches it from another terminal.
@@ -631,9 +634,17 @@ These apply to `attach`, `top`, `run`, `record` and `serve`:
 | `--smaps-every N` | every how many seconds each mapping's RSS, PSS and swap are read (2) |
 | `--no-smaps`, `--no-pages` | leave out those figures, and the page scans |
 | `--no-heap-walk` | skip the heap walk when attaching |
-| `-f` | follow child processes |
-| `--record FILE`, `--no-dvr`, `--rewind-limit SIZE` | see [Recording](#recording-replay-and-export) |
-| `--log FILE` | append every message of the session to a file, with its time and process (not for `serve`, whose viewers show its messages) |
+
+### What a session keeps, and its children
+
+Each command takes only the options it uses, and a misplaced one is refused
+with where it belongs:
+
+| Option | Effect | Commands |
+|---|---|---|
+| `-f` | follow child processes | `attach`, `top`, `run`, `serve` |
+| `--record FILE`, `--no-dvr`, `--rewind-limit SIZE` | see [Recording](#recording-replay-and-export) | `attach`, `top`, `run` (and `view`) |
+| `--log FILE` | append every message of the session to a file, with its time and process | `attach`, `top`, `run`, `record` |
 
 ### For a program memlive starts with the agent
 
@@ -644,7 +655,7 @@ These apply to `run`, `record` and `serve`:
 | `--on-full drop` | when a thread's ring to memlive is full, drop and count its calls; the heap view may then be wrong. By default the program waits until memlive has read them, which loses nothing. |
 | `--unwind fp` | walk call stacks by frame pointers alone (see [Call stacks](#call-stacks)) |
 | `--no-free-stacks` | leave out the call stack of each free. It saves about a tenth of what the agent costs, but a double free then has only one stack. |
-| `run -o FILE`, `record --program-output FILE` | send the program's output to a file, which is appended to, or to a terminal, `/dev/null` or a named pipe |
+| `--program-output FILE` (`run`, `record`) | send the program's output to a file, which is appended to, or to a terminal, `/dev/null` or a named pipe. `run` takes no `-o`, which names a recording in `record`: it is refused with these two options named |
 
 ### Environment variables
 

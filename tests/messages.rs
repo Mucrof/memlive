@@ -175,8 +175,8 @@ fn losses_said_after_the_programs_end_are_printed_and_logged() {
     assert!(logged.lines().any(|l| l.ends_with(&format!("): {said}"))), "the log has {said:?}:\n{logged}");
 }
 
-/// `serve` shows nothing, so it keeps no log: `--log` is refused there,
-/// before anything starts, rather than ignored.
+/// `serve` shows nothing, so it keeps no log: it does not take `--log`,
+/// which is refused before anything starts, with where it belongs.
 #[test]
 fn serve_refuses_a_log() {
     let out = Command::new(MEMLIVE)
@@ -186,5 +186,6 @@ fn serve_refuses_a_log() {
         .unwrap();
     let printed = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{printed}");
-    assert!(printed.contains("--log belongs to `attach`, `run`, `top` and `record`"), "{printed}");
+    assert!(printed.contains("unexpected argument '--log'"), "{printed}");
+    assert!(printed.contains("--log is for attach, top, run and record"), "{printed}");
 }

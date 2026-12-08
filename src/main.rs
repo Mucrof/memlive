@@ -10,11 +10,11 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use clap::Parser;
+use clap::Parser as _;
 #[cfg(feature = "collect")]
 use mlv_proc::{launch, target};
 
-use crate::cli::{Cli, Command, Level};
+use crate::cli::{Cli, Command, Level, ServeTarget, serve_target};
 #[cfg(feature = "collect")]
 use crate::collectors::{ProgramIo, launched_summary, prepare_launch, summary, watch};
 #[cfg(feature = "collect")]
@@ -94,31 +94,32 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run_command() -> Result<()> {
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| cli::with_tip(e, &args).exit());
     #[cfg(feature = "collect")]
     launch::raise_open_files_limit();
     remove_stale_rewind_files();
     match cli.command {
         #[cfg(feature = "collect")]
-        Command::Attach { pid, poll } => {
+        Command::Attach { pid, poll, session } => {
             poll.config()?;
             let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(()) };
             let info = target::inspect(pid)?;
-            watch(pid, &poll, summary(&info, false), None)
+            watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
-        Command::Top { poll } => {
+        Command::Top { poll, session } => {
             poll.config()?;
             let Some(pid) = pick_process()? else { return Ok(()) };
             let info = target::inspect(pid)?;
-            watch(pid, &poll, summary(&info, false), None)
+            watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
-        Command::Run { output, poll, launch, command } => {
+        Command::Run { program_output, output: _, poll, session, launch, command } => {
             poll.config()?;
-            let held = prepare_launch(&command, ProgramIo::Away(output.as_deref()), &poll, &launch)?;
+            let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
             let pid = held.held.pid();
-            watch(pid, &poll, launched_summary(pid, &command), Some(held))
+            watch(pid, &poll, &session, launched_summary(pid, &command), Some(held))
         }
         #[cfg(feature = "collect")]
         Command::Record {
@@ -133,6 +134,7 @@ fn run_command() -> Result<()> {
             keep_last,
             save_on,
             after,
+            log,
             poll,
             launch,
             command,
@@ -161,7 +163,7 @@ fn run_command() -> Result<()> {
                 }
                 _ => None,
             };
-            let args = RecordArgs { path: &output, duration, snapshots, filter, flight };
+            let args = RecordArgs { path: &output, duration, snapshots, filter, flight, log: log.as_deref() };
             match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;
@@ -175,20 +177,16 @@ fn run_command() -> Result<()> {
             }
         }
         #[cfg(feature = "collect")]
-        Command::Serve { pid, socket, stay, poll, launch, command } => {
+        Command::Serve { pid, serve, poll, launch, command } => {
             poll.config()?;
-            if poll.record.is_some() {
-                bail!("--record belongs to `memlive view`, which records what it shows");
-            }
-            if poll.log.is_some() {
-                bail!("--log belongs to `attach`, `run`, `top` and `record`: serve shows nothing, its viewers do");
-            }
-            match pid {
-                Some(pid) => {
+            match serve_target(pid, command)? {
+                ServeTarget::Pid(pid) => {
                     let info = target::inspect(pid)?;
-                    remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, socket, stay)
+                    remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, serve)
                 }
-                None => remote::serve(remote::Served::Started(&command, &launch), &poll, socket, stay),
+                ServeTarget::Program(command) => {
+                    remote::serve(remote::Served::Started(&command, &launch), &poll, serve)
+                }
             }
         }
         Command::View { socket, record, no_dvr, rewind_limit } => remote::view(&socket, record, no_dvr, rewind_limit),

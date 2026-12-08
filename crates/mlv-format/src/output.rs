@@ -60,7 +60,7 @@ pub fn open(path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Resul
     open_as(path, existing, owner, false)
 }
 
-/// Opens `path` for the output of a program memlive starts (`run --output`,
+/// Opens `path` for the output of a program memlive starts (`run --program-output`,
 /// `record --program-output`), to write after its end: a regular file as
 /// [`open`] opens one with [`Existing::Append`], or a character device or
 /// a named pipe that is there, such as `/dev/null` or a terminal

@@ -24,8 +24,8 @@ fn serve_follows_a_forked_child_from_its_fork_for_the_viewer() {
                   pid == 0:\n    libc.prctl(1, 9)\n    y = [bytearray(5000) for _ in range(100)]\n    \
                   time.sleep(1000)\n    os._exit(0)\nos.waitpid(pid, 0)";
     let args = ["memlive", "serve", "-f", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", script];
-    let (_, path, poll, launch, command, stay) = serve_args(&args);
-    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+    let (ServeTarget::Program(command), opts, poll, launch) = serve_args(&args) else { panic!("a program") };
+    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (hello, processes) = greeting(&mut reader);
@@ -85,10 +85,10 @@ fn serve_follows_only_a_child_the_kernel_confirms() {
     let other = Program::sleep();
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-confirms.sock", std::process::id()));
     let pid_arg = pid.to_string();
-    let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
-    let (_, path, poll, _, _, stay) = serve_args(&args);
+    let args = ["memlive", "serve", "-p", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+    let (_, opts, poll, _) = serve_args(&args);
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (hello, _) = greeting(&mut reader);
@@ -139,10 +139,10 @@ fn serve_follows_no_more_processes_than_the_interface_shows() {
     };
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-follows.sock", std::process::id()));
     let pid_arg = pid.to_string();
-    let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
-    let (_, path, poll, _, _, stay) = serve_args(&args);
+    let args = ["memlive", "serve", "-p", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+    let (_, opts, poll, _) = serve_args(&args);
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     greeting(&mut reader);
@@ -182,10 +182,10 @@ fn serve_follows_no_child_of_another_user() {
     }
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-owner.sock", std::process::id()));
     let pid_arg = pid.to_string();
-    let args = ["memlive", "serve", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
-    let (_, path, poll, _, _, stay) = serve_args(&args);
+    let args = ["memlive", "serve", "-p", &pid_arg, "-f", "--socket", socket.to_str().unwrap(), "--via", "poll"];
+    let (_, opts, poll, _) = serve_args(&args);
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     let stream = connect(&socket);
     let mut reader = stream.try_clone().unwrap();
     let (hello, _) = greeting(&mut reader);

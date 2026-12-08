@@ -1,7 +1,6 @@
 //! Tests of serve, with real programs and connections, and what they
 //! share.
 
-use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,7 +12,7 @@ use mlv_core::Body;
 use mlv_format::wire::{self, Hello, ToViewer};
 
 use super::*;
-use crate::cli::{LaunchArgs, PollArgs};
+use crate::cli::{LaunchArgs, PollArgs, ServeArgs, ServeTarget};
 
 mod ended;
 mod follow;
@@ -133,13 +132,14 @@ fn stack_of(reader: &mut UnixStream) -> u64 {
     })
 }
 
-fn serve_args(args: &[&str]) -> (Option<u32>, Option<PathBuf>, PollArgs, LaunchArgs, Vec<OsString>, bool) {
-    let crate::cli::Command::Serve { pid, socket, poll, launch, command, stay } =
-        crate::cli::Cli::parse_from(args).command
+/// The process or program `args` name, serve's own options, and how to
+/// collect and launch.
+fn serve_args(args: &[&str]) -> (ServeTarget, ServeArgs, PollArgs, LaunchArgs) {
+    let crate::cli::Command::Serve { pid, serve, poll, launch, command } = crate::cli::Cli::parse_from(args).command
     else {
         panic!("parsed as another command");
     };
-    (pid, socket, poll, launch, command, stay)
+    (crate::cli::serve_target(pid, command).unwrap(), serve, poll, launch)
 }
 
 /// Serve against a child of the test, at a socket in a directory of its
@@ -152,11 +152,10 @@ fn serve_sleep(what: &str) -> (Program, u32, PathBuf, std::thread::JoinHandle<Re
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let socket = dir.join("serve.sock");
     let pid = child.pid().to_string();
-    let args = ["memlive", "serve", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
-    let (pid, path, poll, _, _, stay) = serve_args(&args);
-    let pid = pid.expect("a pid");
+    let args = ["memlive", "serve", "-p", &pid, "--socket", socket.to_str().unwrap(), "--via", "poll"];
+    let (ServeTarget::Pid(pid), opts, poll, _) = serve_args(&args) else { panic!("a pid") };
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     (child, pid, socket, server)
 }
 

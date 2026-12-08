@@ -24,8 +24,8 @@ const BUSY: &str = "while True:\n    x = [bytearray(5000) for _ in range(1000)]"
 fn a_viewer_that_reads_nothing_holds_up_nobody() {
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-stall.sock", std::process::id()));
     let args = ["memlive", "serve", "--socket", socket.to_str().unwrap(), "--", "python3", "-c", BUSY];
-    let (_, path, poll, launch, command, stay) = serve_args(&args);
-    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, path, stay));
+    let (ServeTarget::Program(command), opts, poll, launch) = serve_args(&args) else { panic!("a program") };
+    let server = std::thread::spawn(move || serve(Served::Started(&command, &launch), &poll, opts));
     // The viewer that reads, in a thread of its own: when each frame of
     // events came.
     let reads = connect(&socket);
@@ -133,10 +133,10 @@ fn a_viewer_that_went_leaves_no_connection_behind() {
     let socket = std::env::temp_dir().join(format!("memlive-test-{}-churn.sock", std::process::id()));
     let pid_arg = pid.to_string();
     let path_arg = socket.to_str().unwrap();
-    let args = ["memlive", "serve", &pid_arg, "--socket", path_arg, "--via", "poll", "--no-smaps", "--no-pages"];
-    let (_, path, poll, _, _, stay) = serve_args(&args);
+    let args = ["memlive", "serve", "-p", &pid_arg, "--socket", path_arg, "--via", "poll", "--no-smaps", "--no-pages"];
+    let (_, opts, poll, _) = serve_args(&args);
     let target = crate::collectors::summary(&mlv_proc::target::inspect(pid).unwrap(), false);
-    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, path, stay));
+    let server = std::thread::spawn(move || serve(Served::Running(pid, target), &poll, opts));
     let ends = || {
         let unix = std::fs::read_to_string("/proc/self/net/unix").unwrap();
         unix.lines().filter(|l| l.ends_with(&format!(" {path_arg}"))).count().saturating_sub(1)

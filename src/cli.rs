@@ -12,8 +12,25 @@ use mlv_proc::PollConfig;
 use crate::monotonic_ns;
 use crate::rewind::invoking_user;
 
+/// Examples under `memlive --help`.
+const EXAMPLES: &str = "\
+Examples:
+  memlive run -- ./server --port 8080     start a program and watch it, without root
+  memlive top                             pick a running process from a list
+  sudo memlive attach 1234                watch a running process, its allocations too
+  memlive run --record s.mlvr -- ./prog   keep the session in a recording
+  memlive record -o s.mlvr -- ./prog      record without the interface
+  memlive replay s.mlvr                   replay a recording
+  memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
+  memlive doctor                          what memlive can see on this machine";
+
 #[derive(Parser)]
-#[command(name = "memlive", version, about = "Live, zoomable memory-layout viewer for Linux processes")]
+#[command(
+    name = "memlive",
+    version,
+    about = "Live, zoomable memory-layout viewer for Linux processes",
+    after_help = EXAMPLES
+)]
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Command,
@@ -30,11 +47,18 @@ pub(super) enum Command {
     /// the program (well under a microsecond per call), or with eBPF uprobes
     /// (a few microseconds per call) where the agent cannot be loaded, or
     /// with `--alloc-via uprobes`.
+    #[command(after_help = "\
+Examples:
+  memlive attach 1234                     the mappings and pages of process 1234
+  sudo memlive attach 1234                its allocations too, through the agent or uprobes
+  memlive attach --record s.mlvr 1234     keep the session in a recording")]
     Attach {
         /// Process id to watch; without one, pick it from a list, as `top`.
         pid: Option<u32>,
         #[command(flatten)]
         poll: PollArgs,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     #[cfg(feature = "collect")]
     /// Pick a process to watch from a list, by memory or by growth.
@@ -45,24 +69,39 @@ pub(super) enum Command {
     Top {
         #[command(flatten)]
         poll: PollArgs,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     #[cfg(feature = "collect")]
     /// Start a program and watch it from its first instruction, like strace.
     ///
     /// The program's stdin is /dev/null and its output is discarded unless
-    /// --output is given, because the interface owns the terminal. Quitting
-    /// memlive terminates the program.
+    /// --program-output is given, because the interface owns the terminal.
+    /// Quitting memlive terminates the program.
+    #[command(after_help = "\
+Examples:
+  memlive run -- python3 script.py                 watch a program from its first instruction
+  memlive run --program-output out.log -- ./prog   keep what the program prints
+  memlive run -f -- make -j4                       follow the children it starts too
+  memlive run --record s.mlvr -- ./prog            keep the session in a recording")]
     Run {
         /// Append the program's stdout and stderr to this file, or write
         /// them to this terminal, /dev/null or named pipe.
-        #[arg(long, short)]
+        #[arg(long, value_name = "FILE")]
+        program_output: Option<PathBuf>,
+        /// Refused: `-o` names the file a command writes, a recording in
+        /// `record`, while `run` writes none of its own (see
+        /// [`refuse_output_in_run`]).
+        #[arg(long, short = 'o', value_name = "FILE", hide = true, value_parser = refuse_output_in_run)]
         output: Option<PathBuf>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
+        session: SessionArgs,
+        #[command(flatten)]
         launch: LaunchArgs,
         /// The program and its arguments (put them after `--`).
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(required = true, trailing_var_arg = true)]
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
@@ -72,6 +111,13 @@ pub(super) enum Command {
     /// Ctrl-C. Give a process with -p, or a program to start after `--`, as
     /// `run` does (it is terminated when recording stops). Replay the file
     /// with `memlive replay`.
+    #[command(after_help = "\
+Examples:
+  memlive record -o s.mlvr -- ./prog               record a program from its start
+  sudo memlive record -p 1234 -o s.mlvr --duration 10m
+                                                   record a running process for ten minutes
+  memlive record -o s.mlvr --keep-last 5m --save-on rss>2G -- ./prog
+                                                   keep the five minutes before RSS passes 2 GiB")]
     Record {
         /// Process id to record, instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
@@ -123,12 +169,18 @@ pub(super) enum Command {
         /// before saving (default 5s).
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, requires = "keep_last")]
         after: Option<Duration>,
+        /// Append each message of the recording to this file as it comes,
+        /// with the time: what collection lost, the collectors' warnings and
+        /// failures, and changes of the collection method. They are printed
+        /// as they come and kept in the recording too.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
         launch: LaunchArgs,
         /// The program to start and its arguments (put them after `--`).
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, conflicts_with = "pid")]
+        #[arg(trailing_var_arg = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
@@ -137,7 +189,7 @@ pub(super) enum Command {
     /// To watch a running process as root, run this with sudo (eBPF and
     /// stopping threads need root), then `memlive view SOCKET` as yourself:
     /// the interface then has your terminal and environment, and keeps its
-    /// files as you. Or start a program after `--`, without root as with
+    /// files as you. Or name a program to start, without root as with
     /// `run`: it keeps this terminal, which suits interactive programs (a
     /// shell, Python), and starts once the first viewer connects. Several
     /// viewers can connect, one after the other or at once: one that
@@ -146,23 +198,29 @@ pub(super) enum Command {
     /// quitting `run` does, unless --stay keeps it collecting for a viewer
     /// to come back. With -f, the viewers follow the program's children
     /// through serve.
+    #[command(after_help = "\
+Examples:
+  sudo memlive serve 1234     collect from process 1234 as root; it prints the
+                              `memlive view SOCKET` to run as yourself elsewhere
+  memlive serve python3       start an interactive program on this terminal")]
     Serve {
         /// Process id to watch, instead of starting a program.
-        #[arg(required_unless_present = "command")]
+        #[arg(long, short = 'p', value_name = "PID")]
         pid: Option<u32>,
-        /// Where to listen (default: your runtime directory, /run/user/UID).
-        #[arg(long, value_name = "PATH")]
-        socket: Option<PathBuf>,
-        /// Keep collecting when the last viewer quits, until Ctrl-C, so
-        /// that a viewer can connect again and go on from the present.
-        #[arg(long)]
-        stay: bool,
+        #[command(flatten)]
+        serve: ServeArgs,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
         launch: LaunchArgs,
-        /// The program to start and its arguments (after `--`).
-        #[arg(last = true, conflicts_with = "pid")]
+        /// A process id to watch (a lone number), or the program to start
+        /// and its arguments.
+        #[arg(
+            value_name = "PID | PROGRAM",
+            required_unless_present = "pid",
+            conflicts_with = "pid",
+            trailing_var_arg = true
+        )]
         command: Vec<OsString>,
     },
     /// Show what `memlive serve` collects.
@@ -197,6 +255,11 @@ pub(super) enum Command {
     /// The live heap as a pprof profile, or with --range what a window of
     /// time allocated; the whole session as a Chrome trace (Perfetto); the
     /// mappings and live blocks as CSV; or the events as JSON lines.
+    #[command(after_help = "\
+Examples:
+  memlive export s.mlvr --format pprof                the live heap at the end, in s.pb.gz
+  memlive export s.mlvr --format pprof --range 10..20 what seconds 10 to 20 allocated
+  memlive export s.mlvr --format jsonl -o - | less    the events, to another program")]
     Export {
         /// The .mlvr file.
         file: PathBuf,
@@ -415,6 +478,23 @@ pub(super) struct PollArgs {
     /// Do not scan page tables (no residency shading or page states).
     #[arg(long)]
     pub(super) no_pages: bool,
+    /// Do not walk the heap when attaching. A walk reads glibc's records of
+    /// the heap while the program's threads are stopped, and finds the
+    /// blocks allocated before tracing started, which are unknown otherwise
+    /// until they are freed. The walk when attaching stops the program for
+    /// 100 ms at most, stopping it included: a heap too large to walk in
+    /// that time (half a million chunks, about) is left out, which the
+    /// interface says. W walks the heap on request in any case, within
+    /// 1 s, and A walks it whole, the program stopped as long as that
+    /// takes.
+    #[arg(long)]
+    pub(super) no_heap_walk: bool,
+}
+
+/// The options of a session with the interface (`attach`, `top` and `run`):
+/// what it keeps, and whether it follows the program's children.
+#[derive(Args, Clone)]
+pub(super) struct SessionArgs {
     /// Record the session to this file (replay it with `memlive replay`).
     #[arg(long, value_name = "FILE")]
     pub(super) record: Option<PathBuf>,
@@ -437,35 +517,125 @@ pub(super) struct PollArgs {
     /// after the program's, with the child's pid.
     #[arg(long, short = 'f')]
     pub(super) follow_forks: bool,
-    /// Do not walk the heap when attaching. A walk reads glibc's records of
-    /// the heap while the program's threads are stopped, and finds the
-    /// blocks allocated before tracing started, which are unknown otherwise
-    /// until they are freed. The walk when attaching stops the program for
-    /// 100 ms at most, stopping it included: a heap too large to walk in
-    /// that time (half a million chunks, about) is left out, which the
-    /// interface says. W walks the heap on request in any case, within
-    /// 1 s, and A walks it whole, the program stopped as long as that
-    /// takes.
-    #[arg(long)]
-    pub(super) no_heap_walk: bool,
     /// Append each message of the session to this file as it comes, with
     /// the time and the process: what collection lost, the collectors'
-    /// warnings and failures, and changes of the collection method. Not
-    /// for serve, whose viewers show its messages.
+    /// warnings and failures, and changes of the collection method.
     #[arg(long, value_name = "FILE")]
     pub(super) log: Option<PathBuf>,
 }
 
+/// `serve`'s own options.
+#[derive(Args, Clone)]
+pub(super) struct ServeArgs {
+    /// Where to listen (default: your runtime directory, /run/user/UID).
+    #[arg(long, value_name = "PATH")]
+    pub(super) socket: Option<PathBuf>,
+    /// Keep collecting when the last viewer quits, until Ctrl-C, so that a
+    /// viewer can connect again and go on from the present.
+    #[arg(long)]
+    pub(super) stay: bool,
+    /// Follow child processes: each process the program forks or spawns is
+    /// collected like the program, and a viewer shows each in a session of
+    /// its own (P switches between them).
+    #[arg(long, short = 'f')]
+    pub(super) follow_forks: bool,
+}
+
+/// Where an option belongs when it is given to a command that does not take
+/// it: `record` and `serve` share the options of collection with `attach`,
+/// `top` and `run`, but not those of a session with the interface.
+fn belongs(command: &str, option: &str) -> Option<&'static str> {
+    let option = option.split('=').next().unwrap_or(option);
+    Some(match (command, option) {
+        ("record", "--record" | "--no-dvr" | "--rewind-limit") => {
+            "`memlive record` writes the file given with -o: --record, --no-dvr and --rewind-limit are for attach, \
+             top and run"
+        }
+        ("record", "-f" | "--follow-forks") => {
+            "`memlive record` records one process: follow children with `memlive attach -f --record FILE`"
+        }
+        ("serve", "--record" | "--no-dvr" | "--rewind-limit") => {
+            "`memlive view` records what it shows and keeps its own rewind buffer: give these to it"
+        }
+        ("serve", "--log") => "serve shows nothing, its viewers do: --log is for attach, top, run and record",
+        _ => return None,
+    })
+}
+
+/// `e`, with a tip saying where an option belongs when `args` gave it to a
+/// command that does not take it (see [`belongs`]).
+pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if e.kind() != ErrorKind::UnknownArgument {
+        return e;
+    }
+    // The command: the first argument that is not an option.
+    let command = args.iter().skip(1).map(|a| a.to_string_lossy()).find(|a| !a.starts_with('-'));
+    let tip = match (command, e.get(ContextKind::InvalidArg)) {
+        (Some(command), Some(ContextValue::String(option))) => belongs(&command, option),
+        _ => None,
+    };
+    if let Some(tip) = tip {
+        let mut tips = match e.get(ContextKind::Suggested) {
+            Some(ContextValue::StyledStrs(tips)) => tips.clone(),
+            _ => Vec::new(),
+        };
+        tips.push(tip.into());
+        e.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
+    }
+    e
+}
+
+/// `run -o`: refused, with where to go instead. `-o` names the file a
+/// command writes: `record`'s recording, `export`'s export. In `run` it
+/// named the program's output, so `memlive run -o out.mlvr -- prog`
+/// recorded nothing and filled out.mlvr with what the program printed.
+fn refuse_output_in_run(path: &str) -> Result<PathBuf, String> {
+    Err(format!(
+        "`memlive run` takes no -o: to record the session, give --record {path}; for what the program prints, \
+         --program-output {path}"
+    ))
+}
+
+/// The file of `--log`, opened to append, for the user memlive works for.
+#[cfg(feature = "collect")]
+pub(super) fn message_log(path: Option<&std::path::Path>) -> Result<Option<mlv_tui::messages::MessageLog>> {
+    let Some(path) = path else { return Ok(None) };
+    let file = mlv_format::output::open(path, mlv_format::output::Existing::Append, invoking_user())
+        .with_context(|| format!("opening the log {}", path.display()))?;
+    Ok(Some(mlv_tui::messages::MessageLog::new(file, monotonic_ns)))
+}
+
+/// What `memlive serve` collects from: a running process, or a program to
+/// start.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ServeTarget {
+    Pid(u32),
+    Program(Vec<OsString>),
+}
+
+/// `serve`'s process: the one given with `-p`, else a lone number among the
+/// arguments, else the program they name. A number followed by more
+/// arguments is refused rather than started as a program: `serve 1234
+/// --stay` would otherwise try to run a program named 1234, since what
+/// follows a program's name is its own.
+pub(super) fn serve_target(pid: Option<u32>, command: Vec<OsString>) -> Result<ServeTarget> {
+    if let Some(pid) = pid {
+        return Ok(ServeTarget::Pid(pid));
+    }
+    let number = command.first().and_then(|a| a.to_str()).and_then(|a| a.parse::<u32>().ok());
+    match (number, command.len()) {
+        (Some(pid), 1) => Ok(ServeTarget::Pid(pid)),
+        (Some(pid), _) => bail!(
+            "a process id comes last, after serve's options (memlive serve --stay {pid}), or with -p anywhere: what \
+             follows a program's name is the program's"
+        ),
+        (None, _) => Ok(ServeTarget::Program(command)),
+    }
+}
+
 #[cfg(feature = "collect")]
 impl PollArgs {
-    /// The file of `--log`, opened to append, for the user memlive works for.
-    pub(super) fn message_log(&self) -> Result<Option<mlv_tui::messages::MessageLog>> {
-        let Some(path) = &self.log else { return Ok(None) };
-        let file = mlv_format::output::open(path, mlv_format::output::Existing::Append, invoking_user())
-            .with_context(|| format!("opening the log {}", path.display()))?;
-        Ok(Some(mlv_tui::messages::MessageLog::new(file, monotonic_ns)))
-    }
-
     pub(super) fn config(&self) -> Result<PollConfig> {
         if !(1..=100).contains(&self.hz) {
             bail!("--hz must be between 1 and 100");
@@ -535,10 +705,100 @@ mod tests {
         }
     }
 
-    /// The command `args` parse into, or the kind of error and its text.
+    /// The command `args` parse into, or the kind of error and its text,
+    /// with the tip memlive adds.
     fn parsed(args: &[&str]) -> Result<Command, (clap::error::ErrorKind, String)> {
-        let args = std::iter::once("memlive").chain(args.iter().copied());
-        Cli::try_parse_from(args).map(|c| c.command).map_err(|e| (e.kind(), e.to_string()))
+        let args: Vec<OsString> = std::iter::once("memlive").chain(args.iter().copied()).map(OsString::from).collect();
+        Cli::try_parse_from(&args)
+            .map(|c| c.command)
+            .map_err(|e| with_tip(e, &args))
+            .map_err(|e| (e.kind(), e.to_string()))
+    }
+
+    /// `-o` names the file a command writes: `run` refuses it and says
+    /// where to go, since in `run` it named the program's output, and
+    /// `run -o out.mlvr` recorded nothing.
+    #[cfg(feature = "collect")]
+    #[test]
+    fn run_refuses_o_and_names_the_options_meant() {
+        for o in ["-o", "--output"] {
+            let (_, text) = parsed(&["run", o, "out.mlvr", "--", "true"]).err().expect(o);
+            assert!(text.contains("--record out.mlvr") && text.contains("--program-output out.mlvr"), "{text}");
+        }
+        match parsed(&["run", "--program-output", "out.log", "--", "true"]) {
+            Ok(Command::Run { program_output, command, .. }) => {
+                assert_eq!(program_output, Some(PathBuf::from("out.log")));
+                assert_eq!(command, ["true"]);
+            }
+            _ => panic!("--program-output is run's"),
+        }
+    }
+
+    /// Each command lists, and takes, only the options it uses: `record`
+    /// writes the file of `-o` and follows no children, and `serve` keeps
+    /// nothing of its own and shows nothing. An option a command does not
+    /// take is refused as an option, never started as the program.
+    #[cfg(feature = "collect")]
+    #[test]
+    fn each_command_takes_only_its_own_options() {
+        use clap::error::ErrorKind::UnknownArgument;
+        let record = ["record", "-o", "x.mlvr"];
+        // Refused, with where each belongs.
+        let refused = |args: &[&str], tip: &str| {
+            let (kind, text) = parsed(args).err().unwrap_or_else(|| panic!("{args:?} parsed"));
+            assert_eq!(kind, UnknownArgument, "{text}");
+            assert!(text.contains(tip), "{args:?}: {text}");
+        };
+        for extra in [&["--record", "y.mlvr"][..], &["--no-dvr"], &["--rewind-limit=1G"], &["-f"]] {
+            let args: Vec<&str> = record.iter().chain(extra).chain(&["--", "true"]).copied().collect();
+            refused(&args, "tip: `memlive record` ");
+        }
+        for extra in [&["--record", "y.mlvr"][..], &["--no-dvr"], &["--rewind-limit", "1G"]] {
+            let args: Vec<&str> = ["serve"].iter().chain(extra).chain(&["sleep", "1"]).copied().collect();
+            refused(&args, "tip: `memlive view` records what it shows");
+        }
+        refused(&["serve", "--log", "l", "sleep", "1"], "tip: serve shows nothing, its viewers do");
+        assert_eq!(parsed(&["run", "--bogus", "true"]).err().map(|e| e.0), Some(UnknownArgument));
+        // What they do take.
+        let args = ["record", "-o", "x.mlvr", "--log", "l", "--", "true"];
+        assert!(matches!(parsed(&args), Ok(Command::Record { log: Some(_), .. })));
+        let args = ["attach", "--record", "s.mlvr", "-f", "--log", "l", "1234"];
+        assert!(matches!(parsed(&args), Ok(Command::Attach { pid: Some(1234), .. })));
+        let args = ["attach", "--rewind-limit", "1G", "1234"];
+        assert!(matches!(
+            parsed(&args),
+            Ok(Command::Attach { session: SessionArgs { rewind_limit: Some(_), .. }, .. })
+        ));
+        let args = ["top", "--no-dvr", "-f"];
+        assert!(matches!(parsed(&args), Ok(Command::Top { session: SessionArgs { no_dvr: true, .. }, .. })));
+        // What follows the program's name is the program's, options alike.
+        match parsed(&["run", "--via", "poll", "sh", "-c", "echo --record"]) {
+            Ok(Command::Run { command, .. }) => assert_eq!(command, ["sh", "-c", "echo --record"]),
+            _ => panic!("a program and its arguments"),
+        }
+    }
+
+    /// `serve` takes a lone number as a process id, as `-p` does, and
+    /// anything else as the program to start, with or without `--`.
+    #[cfg(feature = "collect")]
+    #[test]
+    fn serve_takes_a_pid_or_a_program() {
+        let target = |args: &[&str]| match parsed(args) {
+            Ok(Command::Serve { pid, command, serve, .. }) => serve_target(pid, command).map(|t| (t, serve.stay)),
+            Ok(_) => unreachable!(),
+            Err((_, text)) => Err(anyhow::anyhow!(text)),
+        };
+        let program = |a: &[&str]| ServeTarget::Program(a.iter().map(OsString::from).collect());
+        assert_eq!(target(&["serve", "1234"]).unwrap(), (ServeTarget::Pid(1234), false));
+        assert_eq!(target(&["serve", "--stay", "1234"]).unwrap(), (ServeTarget::Pid(1234), true));
+        assert_eq!(target(&["serve", "-p", "1234", "--stay"]).unwrap(), (ServeTarget::Pid(1234), true));
+        assert_eq!(target(&["serve", "sleep", "100"]).unwrap(), (program(&["sleep", "100"]), false));
+        assert_eq!(target(&["serve", "--", "python3", "-i"]).unwrap(), (program(&["python3", "-i"]), false));
+        assert_eq!(target(&["serve", "--stay", "python3", "-i"]).unwrap(), (program(&["python3", "-i"]), true));
+        let late = target(&["serve", "1234", "--stay"]).unwrap_err().to_string();
+        assert!(late.contains("a process id comes last") && late.contains("-p"), "{late}");
+        assert!(target(&["serve"]).is_err(), "a process or a program is needed");
+        assert!(target(&["serve", "-p", "1234", "sleep", "1"]).is_err(), "not both");
     }
 
     /// `export -o -` names standard output; the writing is `export`'s.

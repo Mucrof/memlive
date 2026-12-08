@@ -9,7 +9,7 @@ use mlv_format::Recorder;
 use mlv_proc::{ProcessMemory, target};
 use mlv_tui::{App, TargetSummary};
 
-use crate::cli::PollArgs;
+use crate::cli::{PollArgs, SessionArgs};
 use crate::collectors::{Collectors, summary};
 use crate::family::Family;
 use crate::monotonic_ns;
@@ -22,6 +22,8 @@ use crate::rewind::RewindSize;
 /// is reported.
 pub(super) struct Follower {
     poll: PollArgs,
+    /// What each child's session keeps: its recording or rewind buffer.
+    session: SessionArgs,
     /// The children are memlive's descendants (those of a launched
     /// program), which it may stop and read without root.
     descendants: bool,
@@ -86,6 +88,7 @@ impl FollowedChild {
 impl Follower {
     pub(super) fn new(
         poll: &PollArgs,
+        session: &SessionArgs,
         descendants: bool,
         buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
         family: Arc<Family>,
@@ -94,6 +97,7 @@ impl Follower {
         let (started_tx, started_rx) = mpsc::channel();
         Follower {
             poll: poll.clone(),
+            session: session.clone(),
             descendants,
             family,
             buffers,
@@ -120,7 +124,7 @@ impl Follower {
         inherited: Option<mlv_core::Model>,
     ) -> Result<(App, mpsc::Receiver<Message>)> {
         let collected = c.collected.take().expect("not taken yet");
-        let record = record_path(&self.poll, child, target.parent);
+        let record = record_path(&self.session, child, target.parent);
         let family = self.family.clone();
         let mut app = App::new(target.clone())
             .with_clock(monotonic_ns)
@@ -137,7 +141,7 @@ impl Follower {
         if let Some(model) = &inherited {
             app = app.with_model(model.clone());
         }
-        let size = RewindSize { asked: self.poll.rewind_limit, reserved: self.reserved() };
+        let size = RewindSize { asked: self.session.rewind_limit, reserved: self.reserved() };
         let (rx, recorder, limit) =
             match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender(), inherited) {
                 Ok(r) => r,

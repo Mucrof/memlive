@@ -13,7 +13,7 @@ use mlv_format::Recorder;
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
 
-use crate::cli::{Alloc, AllocVia, DEFAULT_FRAMES, LaunchArgs, OnFull, PollArgs, Unwind, Via};
+use crate::cli::{Alloc, AllocVia, DEFAULT_FRAMES, LaunchArgs, OnFull, PollArgs, SessionArgs, Unwind, Via};
 use crate::family::{Family, Feed};
 use crate::follow::Follower;
 use crate::monotonic_ns;
@@ -897,18 +897,24 @@ impl Collectors {
 /// Runs the interface on the collectors of `pid`, records the session if
 /// asked (or into a temporary rewind buffer), and stops everything when the
 /// user quits.
-pub(super) fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch: Option<Launch>) -> Result<()> {
+pub(super) fn watch(
+    pid: u32,
+    poll: &PollArgs,
+    session: &SessionArgs,
+    mut target: TargetSummary,
+    launch: Option<Launch>,
+) -> Result<()> {
     let launched = launch.is_some();
     // Told to stop, or its terminal closed, memlive leaves as when the user
     // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
     // comes from elsewhere, or during the start.
     signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     // With -f, the tracer and the agent follow children from their fork.
-    let family = poll.follow_forks.then(|| Arc::new(Family::default()));
+    let family = session.follow_forks.then(|| Arc::new(Family::default()));
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     let collected = c.collected.take().expect("not taken yet");
-    let record_path = record_path(poll, pid, None);
-    let log = poll.message_log()?;
+    let record_path = record_path(session, pid, None);
+    let log = crate::cli::message_log(session.log.as_deref())?;
     let mut app = App::new(target.clone())
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
@@ -923,7 +929,7 @@ pub(super) fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch
     if let Some(f) = family.clone() {
         app = app.with_fork_snapshots(move |child| f.copies(child));
     }
-    let size = RewindSize { asked: poll.rewind_limit, reserved: 0 };
+    let size = RewindSize { asked: session.rewind_limit, reserved: 0 };
     let (rx, recorder, limit) =
         start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {
@@ -937,7 +943,7 @@ pub(super) fn watch(pid: u32, poll: &PollArgs, mut target: TargetSummary, launch
     }
     let mut follower = family.clone().map(|family| {
         let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
-        Follower::new(poll, launched, buffers, family, log.clone())
+        Follower::new(poll, session, launched, buffers, family, log.clone())
     });
     // The interface keeps the terminal, saying "stopping…", until the
     // collectors have stopped and the recordings are closed; what
