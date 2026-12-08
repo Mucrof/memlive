@@ -31,7 +31,7 @@ top=$(cd "$here/../.." && pwd)
 # The tests that need root, or whose behaviour differs as root, by binary:
 # mlv-testbed's, the root package's, and mlv-proc's unit tests and its
 # tests of a live process.
-root_tests="access allocators annotations drift exceptions forks heap inject launch mappings pointers sharing
+root_tests="access allocators annotations doctor drift exceptions forks heap inject launch mappings pointers sharing
 threads unwind untrusted walk attach capabilities environment exits faults loader messages printable serve signals
 mlv_proc live_process"
 

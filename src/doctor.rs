@@ -1,6 +1,66 @@
-//! The checks `memlive doctor` makes of the preload agent and of eBPF.
+//! The checks `memlive doctor` makes of the preload agent and of eBPF, and
+//! for `memlive doctor PID`, of how attaching would trace the program's
+//! allocations.
 
 use mlv_proc::doctor;
+
+use crate::collectors::{AttachPath, attach_path};
+
+/// How attaching to `pid` traces its allocations: as root, the path memlive
+/// would take and why, with what it costs a call and, under uprobes,
+/// whether the program's code keeps the frame pointers their stacks follow;
+/// as anyone else, that attaching traces none.
+pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
+    use doctor::{Check, Status};
+    let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
+    let mut checks = Vec::new();
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        checks.push(check(
+            "allocations, attached as you",
+            Status::No,
+            "not traced: the agent is loaded into a running program only as root, and uprobes need root; \
+             `memlive run` starts a program with the agent, without root"
+                .into(),
+        ));
+    }
+    let path = attach_path(pid);
+    checks.push(match &path {
+        AttachPath::Agent => check(
+            "allocations, attached as root",
+            Status::Yes,
+            "the preload agent, loaded into it while its threads stand still for a moment: tens to hundreds of \
+             nanoseconds a call, call stacks walked by the call frame information"
+                .into(),
+        ),
+        AttachPath::Uprobes(why) => check(
+            "allocations, attached as root",
+            Status::Yes,
+            format!("eBPF uprobes on its allocator, a few microseconds a call (measured above, as root): {why}"),
+        ),
+        AttachPath::Untraced(why) => check("allocations, attached as root", Status::No, format!("not traced: {why}")),
+    });
+    // Uprobes walk the stack by frame pointers; where the program's code
+    // keeps none, they unwind only the window of the stack sent with each
+    // allocation (see `mlv_trace::cfi`).
+    if let AttachPath::Uprobes(_) = path {
+        let data = mlv_proc::mapped::open_exe(pid, mlv_proc::mapped::MAX_FILE_BYTES).and_then(|f| f.read());
+        checks.push(match data.map(|d| mlv_trace::frameless::keeps_no_frame_pointers(&d)) {
+            Ok(false) => {
+                check("frame pointers", Status::Yes, "its code keeps them: uprobes' call stacks are whole".into())
+            }
+            Ok(true) => check(
+                "frame pointers",
+                Status::No,
+                "its code keeps none: under uprobes a call stack holds only the callers found within 256 bytes \
+                 of stack above each allocation; `memlive run` walks them all by the call frame information"
+                    .into(),
+            ),
+            Err(e) => check("frame pointers", Status::Unknown, format!("its file could not be read ({e:#})")),
+        });
+    }
+    checks
+}
 
 /// The preload agent's part of `memlive doctor`: whether it is built in, and
 /// whether it starts inside a program.

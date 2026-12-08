@@ -195,6 +195,12 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Doctor { pid } => {
             let mut report = mlv_proc::doctor::run(pid);
+            // The target's own section, last, takes how attaching traces it.
+            if let (Some(pid), Some((title, checks))) = (pid, report.sections.last_mut())
+                && title.starts_with("Target")
+            {
+                checks.extend(doctor::target_checks(pid));
+            }
             // After "Kernel features", before the target's own section.
             let at = report.sections.len().min(3);
             report.sections.insert(at, ebpf_checks());

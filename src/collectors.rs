@@ -164,7 +164,7 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
         return Some("this memlive was built without the preload agent");
     }
     if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        return Some("only on x86-64 and aarch64");
+        return Some("it is loaded into running programs only on x86-64 and aarch64");
     }
     // Read as bytes: a path that is not UTF-8 is no reason to call the
     // program static.
@@ -181,6 +181,45 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// What traces the allocations of running program `pid` when memlive
+/// attaches to it as root with the default options, and why: the choice
+/// [`inject_agent`] makes, told without making it (`memlive doctor PID`).
+pub(super) enum AttachPath {
+    /// The preload agent, loaded into the program.
+    Agent,
+    /// eBPF uprobes on the allocator's functions, for the reason given.
+    Uprobes(String),
+    /// Nothing, for the reason given.
+    Untraced(String),
+}
+
+pub(super) fn attach_path(pid: u32) -> AttachPath {
+    // What the agent cannot trace, uprobes do, where eBPF may run.
+    let instead = |why: String| {
+        if mlv_trace::built_in() {
+            AttachPath::Uprobes(why)
+        } else {
+            AttachPath::Untraced(format!("{why}, and this memlive was built without eBPF, which uprobes need"))
+        }
+    };
+    if let Some(why) = injection_blocker(pid) {
+        return instead(format!("the agent cannot be loaded, as {why}"));
+    }
+    let linked = mlv_trace::linked_allocators(&format!("/proc/{pid}/exe"));
+    if !linked.probed.is_empty() {
+        let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
+        return instead(format!(
+            "{names} is linked into the program (by a Rust allocator crate, most likely), which calls {it} directly, \
+             never through malloc, which is all the agent sees"
+        ));
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(why) = mlv_trace::agent::load_blocker(pid) {
+        return instead(format!("the agent cannot be loaded, as {why}"));
+    }
+    AttachPath::Agent
 }
 
 /// What neither the agent nor uprobes traces of a program: an allocator linked

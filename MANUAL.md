@@ -133,7 +133,7 @@ it.
 | `view SOCKET` | Show what `serve` collects. |
 | `replay FILE...` | Replay recordings. |
 | `export FILE --format FORMAT` | Export a recording for other tools. |
-| `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
+| `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched, and how attaching as root would trace its allocations (the agent, uprobes or nothing) and why: a static program, a malloc of its own, a Rust allocator crate, musl, a seccomp filter, a stop by job control, a debugger. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
 
 ### serve and view
 

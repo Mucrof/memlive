@@ -838,6 +838,41 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Why loading the agent into running process `pid` would be refused or fail
+/// for the state of the program's threads, told without stopping any (for
+/// `memlive doctor PID`): a thread under seccomp, a program stopped by job
+/// control, or a thread another tracer holds already (a debugger, or
+/// strace), since a thread can have only one tracer and the load needs to
+/// trace one. `None` when none of these holds; the load may still fail for a
+/// reason only trying tells.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn load_blocker(pid: u32) -> Option<String> {
+    if let Some(why) = seccomp_blocker(pid) {
+        return Some(why);
+    }
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    for tid in tasks.filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok()) {
+        let Ok(status) = std::fs::read(format!("/proc/{pid}/task/{tid}/status")) else { continue };
+        let status = String::from_utf8_lossy(&status);
+        let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map_or("", str::trim);
+        // 'T': stopped by job control ('t' is a stop for a tracer).
+        if field("State:").starts_with('T') {
+            return Some(mlv_proc::inject::JobStopped.to_string());
+        }
+        if let Ok(tracer) = field("TracerPid:").parse::<u32>()
+            && tracer != 0
+        {
+            let name = std::fs::read_to_string(format!("/proc/{tracer}/comm")).unwrap_or_default();
+            return Some(format!(
+                "thread {tid} of the program is traced already, by {} (thread {tracer}): a debugger or strace, say, \
+                 and a thread can have only one tracer",
+                mlv_core::text::printable(name.trim_end())
+            ));
+        }
+    }
+    None
+}
+
 /// Said after the reason a program's seccomp state rules the agent out.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent is asked for by name, since a \

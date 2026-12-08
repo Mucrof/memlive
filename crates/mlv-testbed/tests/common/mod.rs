@@ -3,7 +3,7 @@
 //! The collection pipeline memlive runs, in-process, for the tests that
 //! trace a testbed program with eBPF (they need root).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -171,4 +171,47 @@ pub fn said(batch: &[Event]) -> Option<String> {
 pub fn storm_seconds(seconds: u64) -> String {
     let scale = std::env::var("MLV_STORM_SCALE").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1).max(1);
     (seconds * scale).to_string()
+}
+
+/// The `memlive` binary of this build, in the target directory the test
+/// runs from, so that a test runs the code memlive itself runs. One older
+/// than the sources would test other code: building it is the caller's
+/// part (`cargo build --release`).
+pub fn memlive() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let found = exe
+        .ancestors()
+        .map(|d| d.join("memlive"))
+        .find(|p| p.is_file())
+        .expect("no memlive binary in this build's target directory: build it first (cargo build --release)");
+    let built = found.metadata().unwrap().modified().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The sources the binary is built from: all but those of the crates only
+    // tests use, this one and mlv-testkit.
+    let mut dirs = vec![root.join("src")];
+    let crates = std::fs::read_dir(root.join("crates")).unwrap().flatten().map(|e| e.path());
+    dirs.extend(crates.filter(|c| !c.ends_with("mlv-testbed") && !c.ends_with("mlv-testkit")).map(|c| c.join("src")));
+    let mut newest = None;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let t = entry.metadata().unwrap().modified().unwrap();
+                if newest.as_ref().is_none_or(|(n, _)| t > *n) {
+                    newest = Some((t, path));
+                }
+            }
+        }
+    }
+    if let Some((t, path)) = newest {
+        assert!(
+            built >= t,
+            "{} is older than {}: build it first (cargo build --release)",
+            found.display(),
+            path.display()
+        );
+    }
+    found
 }
