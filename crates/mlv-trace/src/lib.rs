@@ -1572,10 +1572,18 @@ impl Followed {
                 // addresses hold other code.
                 let traced = self.heap_traced;
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.forget_stacks();
+                    p.translator.forget_stacks_before(r.ts_ns);
                     if traced {
                         p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
                     }
+                }
+            }
+            kind::EXEC => {
+                // The target executed a program: its addresses hold other
+                // code too. Its new epoch is marked once the records read
+                // with this one are translated (`after_exec`).
+                if let Some(p) = self.procs.get_mut(&owner) {
+                    p.translator.forget_stacks_before(r.ts_ns);
                 }
             }
             kind::TASK_EXIT => {

@@ -1857,7 +1857,7 @@ impl Reader {
             // What the previous program wrote comes first.
             self.drain_rings_of(pid, ring);
             let Some(p) = self.procs.get_mut(&pid) else { return };
-            p.translator.forget_stacks();
+            p.translator.forget_stacks_before(h.ts_ns);
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
         }

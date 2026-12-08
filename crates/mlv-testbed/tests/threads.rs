@@ -1,14 +1,16 @@
 //! A program launched with the preload agent has every thread it starts
 //! reported when it starts and when it exits, whether it returns, calls
 //! `pthread_exit` or was started by another thread, without root and without
-//! polling /proc. Each thread of the test program lives about 5 ms. And a
-//! program with more threads than the agent has rings is read exactly when it
-//! executes another program.
+//! polling /proc. Each thread of the test program lives about 5 ms.
+//!
+//! A program that executes another is read in order too: one with more
+//! threads than the agent has rings is read exactly, and a program started
+//! through `env` has each of its call stacks announced once.
 //!
 //! Needs gcc (the programs are built by this crate's build script) and an
 //! memlive built with the agent; otherwise the tests say they skip and pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -175,4 +177,63 @@ fn a_program_that_executes_while_every_ring_is_taken_is_read_once() {
     drop(reader);
     drop(stdin);
     let _ = child.wait();
+}
+
+/// The busy C++ program started through `env`, with the agent: each of its
+/// call stacks is announced once. The reader reads one ring at a time, so
+/// the program's first records in its threads' rings can be read before the
+/// record saying that it started, in its main thread's ring. Reading that
+/// record forgets the stacks of `env`, whose addresses now hold other code;
+/// forgetting the new program's with them would announce those again, under
+/// new ids, to be named twice. Whether a run reads the rings in that order
+/// depends on when the reader looks.
+#[test]
+fn a_program_started_through_env_has_each_stack_announced_once() {
+    let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new("env");
+    cmd.arg("MLV_HEAP_LOOP=1").arg(heap_workers).stdin(Stdio::null()).stdout(Stdio::null());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking env");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mlv_core::pipeline();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = held.release().expect("starting env");
+    // When the heap is traced from: the reader's start, then each program
+    // started (heap-workers, which env executes).
+    let mut starts = Vec::new();
+    let mut stacks = Vec::new();
+    // Three seconds: six of the program's phases, each using its stacks.
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) {
+            for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                match e.body {
+                    Body::HeapTraced { from_start: true } => starts.push(e.ts_ns),
+                    Body::Stack { frames, cut, .. } => stacks.push((e.ts_ns, frames, cut)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    // The pipeline first: a reader waiting for room in it would never stop.
+    drop(rx);
+    drop(reader);
+    assert_eq!(starts.len(), 2, "the reader's start, and heap-workers': {starts:?}");
+    let mut announced: HashMap<(Vec<u64>, bool), u32> = HashMap::new();
+    for (_, frames, cut) in stacks.into_iter().filter(|&(ts, ..)| ts >= starts[1]) {
+        *announced.entry((frames, cut)).or_default() += 1;
+    }
+    let again = announced.values().filter(|&&n| n > 1).count();
+    eprintln!("heap-workers through env: {} stacks, {again} announced more than once", announced.len());
+    assert!(announced.len() >= 20, "heap-workers' stacks were read: {}", announced.len());
+    assert_eq!(again, 0, "stacks of heap-workers announced more than once");
 }

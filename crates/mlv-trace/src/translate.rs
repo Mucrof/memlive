@@ -208,12 +208,19 @@ impl Translator {
         self
     }
 
-    /// The process executed a new program: the same addresses now hold
-    /// other code, so stacks seen so far must not be reused. Their ids are
-    /// not reused either, since the model still knows them.
-    pub fn forget_stacks(&mut self) {
-        self.stacks.clear();
-        self.cut_stacks.clear();
+    /// The process executed a new program at `exec_ns`: the same addresses
+    /// now hold other code, so the stacks first seen before it must not be
+    /// reused. Their ids are not reused either, since the model still knows
+    /// them.
+    ///
+    /// Stacks first seen at `exec_ns` or later are the new program's, and
+    /// are kept. The agent's reader reads one ring at a time, so the new
+    /// program's first records in other rings can be read before the
+    /// exec's own record. Forgotten, their stacks would be announced again
+    /// under new ids, and named twice.
+    pub fn forget_stacks_before(&mut self, exec_ns: u64) {
+        self.stacks.retain(|_, &mut (_, first)| first >= exec_ns);
+        self.cut_stacks.retain(|_, &mut (_, first)| first >= exec_ns);
     }
 
     /// The process has ended, and its pid may name another process by now: no
@@ -637,6 +644,35 @@ mod tests {
         // reached the parent's model in time and are not asked for again.
         assert_eq!(rx.try_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![again]);
         assert_eq!(c.brk, Some(0x55_0000_9000));
+    }
+
+    /// The new program's first records can be read before the exec's own
+    /// record: its stacks keep their ids, while the replaced program's are
+    /// announced again, under new ids, once the new program uses them.
+    #[test]
+    fn an_exec_forgets_only_the_stacks_first_seen_before_it() {
+        let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent);
+        let mut out = Vec::new();
+        let (old, old_cut) =
+            (t.intern(&[0x401000], 10, &mut out), t.intern_capped(&[0x401000, 0x402000], 1, 20, &mut out));
+        let (new, new_cut) =
+            (t.intern(&[0x403000], 50, &mut out), t.intern_capped(&[0x403000, 0x404000], 1, 60, &mut out));
+        t.forget_stacks_before(50);
+        out.clear();
+        assert_eq!(t.intern(&[0x403000], 70, &mut out), new);
+        assert_eq!(t.intern_capped(&[0x403000, 0x404000], 1, 70, &mut out), new_cut);
+        assert!(out.is_empty(), "the new program's stacks are not announced again: {out:?}");
+        let again = t.intern(&[0x401000], 70, &mut out);
+        let again_cut = t.intern_capped(&[0x401000, 0x402000], 1, 70, &mut out);
+        assert!(again > new_cut && again_cut > again, "new ids, never the old ones ({old}, {old_cut})");
+        let announced: Vec<_> = out.iter().map(|e| e.body.clone()).collect();
+        assert_eq!(
+            announced,
+            vec![
+                Body::Stack { id: again, frames: vec![0x401000], cut: false },
+                Body::Stack { id: again_cut, frames: vec![0x401000], cut: true },
+            ]
+        );
     }
 
     #[test]
