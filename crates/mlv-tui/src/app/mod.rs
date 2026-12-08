@@ -258,6 +258,10 @@ pub struct App {
     /// The cell a press of the left button went to, while it is held: a
     /// drag from there selects.
     drag_from: Option<u64>,
+    /// The pointer's column and row at the wheel's last zoom of the map, and
+    /// the cursor that zoom left. The next turn there zooms at the cursor
+    /// again, unless something else moved it (`handle_mouse`).
+    wheel_at: Option<(u16, u16, u64)>,
     /// The address range the map shows, as last drawn.
     pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
@@ -380,6 +384,7 @@ impl App {
             selection: None,
             grid_hits: None,
             drag_from: None,
+            wheel_at: None,
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,

@@ -27,7 +27,21 @@ impl App {
     /// as `v` does, and the wheel zooms in or out at the cell under the
     /// pointer; elsewhere the wheel scrolls as `k` and `j` do, and zooms in
     /// time in the full-screen timeline. Returns whether anything changed.
+    ///
+    /// While the pointer stays still, the wheel keeps zooming at the cell it
+    /// zoomed at first, as Enter and `-` keep zooming at the cursor. A zoom
+    /// moves that cell to another column, since every row starts at a
+    /// multiple of its size. Without the hold, each turn would zoom at
+    /// whatever cell then lay under the pointer, and the view would drift
+    /// away from the place pointed at.
     pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
+        if ev.kind == MouseEventKind::Moved {
+            // A pointer moved to another cell points anew.
+            if self.wheel_at.is_some_and(|(x, y, _)| (x, y) != (ev.column, ev.row)) {
+                self.wheel_at = None;
+            }
+            return false;
+        }
         if self.prompt.is_some() {
             return false;
         }
@@ -54,9 +68,20 @@ impl App {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = ev.kind == MouseEventKind::ScrollUp;
                 if on_map {
-                    let Some(addr) = cell else { return false };
-                    (self.grid.cursor, self.grid.aim) = (Some(addr), None);
-                    if up { self.zoom_in() } else { self.zoom_out() }
+                    let held = self.grid.cursor.is_some_and(|c| self.wheel_at == Some((ev.column, ev.row, c)));
+                    if !held {
+                        // Aimed at the cell's start, zooming out and back in
+                        // returns to this cell, not to the start of the
+                        // larger cell that holds it.
+                        let Some(addr) = cell else { return false };
+                        (self.grid.cursor, self.grid.aim) = (Some(addr), Some(addr));
+                    }
+                    if up {
+                        self.zoom_in()
+                    } else {
+                        self.zoom_out()
+                    }
+                    self.wheel_at = self.grid.cursor.map(|c| (ev.column, ev.row, c));
                 } else {
                     let key = match (self.time_view.is_some(), up) {
                         (true, true) => '+',

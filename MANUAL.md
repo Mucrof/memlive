@@ -300,8 +300,12 @@ else the mapping.
 ### The mouse
 
 A click moves the cursor, a drag selects, and the wheel zooms the map and
-scrolls lists. `MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal. In
-tmux, mouse events reach memlive only with `set -g mouse on`.
+scrolls lists. The wheel zooms at the cell under the pointer. A zoom moves
+that cell to another column, so while the pointer stays still the wheel
+keeps zooming at that same cell, as Enter and `-` do at the cursor.
+
+`MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal. In tmux, mouse
+events reach memlive only with `set -g mouse on`.
 
 ## What it shows
 

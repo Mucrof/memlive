@@ -1003,6 +1003,56 @@ fn the_mouse_moves_selects_and_zooms() {
     assert!(!app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0)));
 }
 
+/// A zoom moves a cell to another column, since each row starts at a
+/// multiple of its size. While the pointer stays still, the wheel keeps
+/// zooming at the cell it zoomed at first, as Enter and `-` keep zooming at
+/// the cursor, and turning it back returns there. A pointer that moves to
+/// another cell, or a cursor moved by a key, starts again from the cell
+/// under the pointer.
+#[test]
+fn the_wheel_keeps_zooming_at_its_cell_while_the_pointer_stays() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
+    let mut app = sample_app();
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 64 * 1024;
+    render(&mut app, 120, 30);
+    let h = app.grid_hits.clone().unwrap();
+    // The sixth cell of the first row of the arena's reservation.
+    let row = h.rows.iter().position(|r| r.is_some_and(|(base, _)| base >= 0x7f00_0000_0000)).unwrap() as u16;
+    let (x, y) = (h.x + 5 * h.cell_w, h.y + row);
+    let addr = app.cell_at(x, y).unwrap();
+    for _ in 0..3 {
+        assert!(app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y)));
+        render(&mut app, 120, 30);
+        assert_eq!(app.grid.cursor, Some(addr), "zoomed in at the cell first pointed at");
+    }
+    assert_eq!(app.grid.bytes_per_cell, 1024);
+    assert_ne!(app.cell_at(x, y), Some(addr), "the cell has moved from under the pointer");
+    for _ in 0..3 {
+        assert!(app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, y)));
+        render(&mut app, 120, 30);
+    }
+    assert_eq!((app.grid.bytes_per_cell, app.grid.cursor), (64 * 1024, Some(addr)), "back where it began");
+    // In at the cell, then the pointer goes away and back: it points at
+    // what now lies under it.
+    app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y));
+    render(&mut app, 120, 30);
+    app.handle_mouse(mouse(MouseEventKind::Moved, x + h.cell_w, y));
+    app.handle_mouse(mouse(MouseEventKind::Moved, x, y));
+    let under = app.cell_at(x, y).unwrap();
+    assert_ne!(under, addr);
+    app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y));
+    render(&mut app, 120, 30);
+    assert_eq!(app.grid.cursor, Some(under), "zoomed in at the cell now under the pointer");
+    // So after a key moves the cursor.
+    app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    let (under, cursor) = (app.cell_at(x, y).unwrap(), app.grid.cursor.unwrap());
+    app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, y));
+    let cell = |a| app.geometry().cell_base(a);
+    assert_ne!(cell(under), cell(cursor), "zooming out at the cursor would go elsewhere");
+    assert_eq!(app.grid.cursor, Some(cell(under)), "zoomed out at the cell under the pointer");
+}
+
 /// Pools the program names (include/memlive.h) have a color of their own
 /// in the site mode, and the legend names them; the block from malloc that
 /// holds them keeps its site where no pool block is.

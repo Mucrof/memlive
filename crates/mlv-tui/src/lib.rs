@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use mlv_core::Message;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, MouseEventKind};
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 
 pub use app::{App, TargetSummary};
 pub use sessions::{Follow, Processes};
@@ -247,8 +247,9 @@ fn event_loop(
                             procs.handle_key(key);
                             dirty = true;
                         }
-                        // A pointer that only moves changes nothing.
-                        TermEvent::Mouse(m) if m.kind != MouseEventKind::Moved => dirty |= procs.handle_mouse(m),
+                        // A pointer that only moves changes nothing drawn, and
+                        // `handle_mouse` says so.
+                        TermEvent::Mouse(m) => dirty |= procs.handle_mouse(m),
                         _ => dirty = true,
                     }
                     // The poll for more is crossterm's, which reads nothing
