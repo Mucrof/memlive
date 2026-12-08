@@ -14,14 +14,15 @@
 //! ended, its pid may name another process: nothing is read by the pid any
 //! more, and its stacks are named from the mappings read before the end.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use blazesym::Pid;
+use blazesym::symbolize::cache::{self, Cache};
 use blazesym::symbolize::source::{Elf, Process, Source};
 use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
@@ -77,12 +78,36 @@ impl Drop for Symbols {
     }
 }
 
-/// The file mappings of process `pid`, its maps read as bytes (a path
-/// need not be UTF-8). A memory file (the agent's library) has no path to
-/// open.
-fn file_mappings(pid: u32) -> std::io::Result<Vec<Mapping>> {
-    Ok(mapped::read(pid)?.into_iter().filter(Mapping::is_file).collect())
+/// The mapping of `maps` that holds `addr`. The kernel lists a process's
+/// mappings by address, so the lookup is a binary search: a program can
+/// have tens of thousands.
+fn mapping_at(maps: &[Mapping], addr: u64) -> Option<&Mapping> {
+    maps.get(maps.partition_point(|m| m.end <= addr)).filter(|m| m.contains(addr))
 }
+
+/// The shortest time between two readings of the mappings while nothing
+/// asks for one sooner.
+const READ_EVERY: Duration = Duration::from_millis(500);
+
+/// Whether to read the mappings again, read `since` ago in `took`, or never
+/// (`since` None). Reading them, here and by blazesym, costs about 2.5 µs a
+/// mapping on the development machine: 50 ms for a program with 20 000.
+/// They are read again
+/// - at once when a frame lies in none of them (`unknown`): it is in memory
+///   mapped since, such as a library loaded;
+/// - otherwise every [`READ_EVERY`], or 1000 times what a reading takes
+///   when that is longer, which keeps the readings to 0.1% of a core: as
+///   root, the agent's stacks and eBPF's are named by a thread each. They
+///   keep the names of what is mapped when the process ends, which its
+///   stacks named after the end are named from, and close the files
+///   unmapped.
+fn read_again(since: Option<Duration>, took: Duration, unknown: bool) -> bool {
+    unknown || since.is_none_or(|since| since >= READ_EVERY.max(took * 1000))
+}
+
+/// The most addresses kept as lying in no mapping; past it, all are
+/// forgotten.
+const MAX_OUTSIDE: usize = 4096;
 
 /// Names for `frames`, which are return addresses: the call instruction is
 /// just before each one, so the byte before is what gets looked up (the
@@ -192,7 +217,7 @@ fn names_from_files(
             continue;
         }
         let addr = a.saturating_sub(1);
-        let Some(m) = maps.iter().find(|m| m.contains(addr)) else { continue };
+        let Some(m) = mapping_at(maps, addr).filter(|m| m.is_file()) else { continue };
         let Some(OpenFile { file, names: found }) = files.get(pid, m) else { continue };
         let offset = addr - m.start + m.offset;
         let named = found.entry(offset).or_insert_with(|| match name_at(symbolizer, &file.path(), offset) {
@@ -221,7 +246,7 @@ fn names_elsewhere(
     names: &mut [Option<Arc<str>>],
 ) {
     let rest: Vec<usize> = (0..frames.len())
-        .filter(|&i| names[i].is_none() && !maps.iter().any(|m| m.contains(frames[i].saturating_sub(1))))
+        .filter(|&i| names[i].is_none() && !mapping_at(maps, frames[i].saturating_sub(1)).is_some_and(Mapping::is_file))
         .collect();
     if rest.is_empty() {
         return;
@@ -259,29 +284,61 @@ fn run(
     // SAFETY: geteuid has no preconditions.
     process.perf_map = unsafe { libc::geteuid() } != 0;
     let src = Source::Process(process);
-    // The target's mappings as last seen, refreshed while it runs, and the
-    // files opened to name frames in them. What is read by the pid is the
-    // pinned process's only if it had not ended when reading was over:
-    // until then no other process can have its pid. Once it has (`over`),
-    // nothing is read by the pid any more.
+    // The target's mappings as last seen, read again while it runs (see
+    // `read_again`), and the files opened to name frames in them. What is
+    // read by the pid is the pinned process's only if it had not ended when
+    // reading was over: until then no other process can have its pid. Once
+    // it has (`over`), nothing is read by the pid any more.
     let ended = || pin.is_none_or(Pin::ended);
     let mut over = false;
     let mut maps: Vec<Mapping> = Vec::new();
     let mut files = Files::default();
+    // When they were read last, and what that took.
+    let (mut read_at, mut took): (Option<Instant>, Duration) = (None, Duration::ZERO);
+    // Frames that lay in no mapping just after a reading: return addresses a
+    // walk of the stack took from something else than a frame. They ask for
+    // no reading again: one per stack would cost what reading every batch
+    // did.
+    let mut outside: HashSet<u64> = HashSet::new();
+    let mut read = |maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool, unknown: bool| {
+        if !read_again(read_at.map(|t| t.elapsed()), took, unknown) {
+            return;
+        }
+        let start = Instant::now();
+        refresh(pid, pin, maps, files, over);
+        if !*over {
+            // blazesym's own reading of the process, for the frames in no
+            // file, keeps them too, instead of reading them for each stack.
+            let mut vmas = cache::Process::new(Pid::from(pid));
+            vmas.cache_perf_map = false;
+            let _ = symbolizer.cache(&Cache::Process(vmas));
+        }
+        (read_at, took) = (Some(start), start.elapsed());
+    };
     loop {
-        let first = match rx.recv_timeout(Duration::from_millis(500)) {
+        let first = match rx.recv_timeout(READ_EVERY) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                refresh(pid, pin, &mut maps, &mut files, &mut over);
+                read(&mut maps, &mut files, &mut over, false);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        refresh(pid, pin, &mut maps, &mut files, &mut over);
         // Resolve everything that is waiting in one go: from the files the
         // process maps, each opened as the very file mapped, and through
         // blazesym's reading of the process by its pid, while it runs.
         let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
+        let addrs = || batch.iter().flat_map(|(_, frames)| frames).map(|a| a.saturating_sub(1));
+        let unknown = addrs().any(|a| !outside.contains(&a) && mapping_at(&maps, a).is_none());
+        read(&mut maps, &mut files, &mut over, unknown);
+        if unknown {
+            for a in addrs().filter(|&a| mapping_at(&maps, a).is_none()) {
+                if outside.len() >= MAX_OUTSIDE {
+                    outside.clear();
+                }
+                outside.insert(a);
+            }
+        }
         let now = clock();
         let mut name = |frames: &[u64], by_pid: bool| {
             let mut n: Vec<Option<Arc<str>>> = vec![None; frames.len()];
@@ -319,7 +376,7 @@ fn refresh(pid: u32, pin: Option<&Pin>, maps: &mut Vec<Mapping>, files: &mut Fil
     if *over {
         return;
     }
-    if let Ok(fresh) = file_mappings(pid)
+    if let Ok(fresh) = mapped::read(pid)
         && !fresh.is_empty()
     {
         *over = ended();
@@ -336,7 +393,7 @@ mod tests {
 
     #[test]
     fn functions_of_this_test_binary_are_named_from_its_file() {
-        let maps = file_mappings(std::process::id()).unwrap();
+        let maps = mapped::read(std::process::id()).unwrap();
         let here = functions_of_this_test_binary_are_named_from_its_file as fn() as usize as u64;
         let symbolizer = Symbolizer::new();
         let mut n = vec![None];
@@ -352,7 +409,7 @@ mod tests {
     /// names go when the file is no longer mapped.
     #[test]
     fn an_address_shared_by_stacks_is_named_once() {
-        let maps = file_mappings(std::process::id()).unwrap();
+        let maps = mapped::read(std::process::id()).unwrap();
         let here = an_address_shared_by_stacks_is_named_once as fn() as usize as u64;
         // No function covers the start of the binary's first mapping, which
         // holds its ELF header.
@@ -377,7 +434,7 @@ mod tests {
     fn a_process_that_ended_is_named_from_the_paths_of_its_files() {
         // As when an ending process's mappings and root are gone: its files
         // are found by their paths here, if they are still the files mapped.
-        let maps = file_mappings(std::process::id()).unwrap();
+        let maps = mapped::read(std::process::id()).unwrap();
         let here = a_process_that_ended_is_named_from_the_paths_of_its_files as fn() as usize as u64;
         // No process has this id (it is above the kernel's largest). Once
         // the process has ended, its files are found by their paths alone
@@ -409,11 +466,49 @@ mod tests {
         assert!(!maps.is_empty(), "the mappings of a process that runs");
     }
 
+    /// The mappings are read again at once for a frame in none of them, and
+    /// otherwise every 500 ms, or 1000 times what a reading takes when that
+    /// is longer.
+    #[test]
+    fn the_mappings_are_read_again_when_a_frame_needs_it_and_seldom_else() {
+        let ms = Duration::from_millis;
+        assert!(read_again(None, ms(0), false), "never read");
+        // A few hundred mappings: 0.3 ms a reading.
+        let quick = Duration::from_micros(300);
+        assert!(read_again(Some(ms(0)), quick, true));
+        assert!(!read_again(Some(ms(499)), quick, false));
+        assert!(read_again(Some(ms(500)), quick, false));
+        // 20 000 mappings: 50 ms a reading.
+        let slow = ms(50);
+        assert!(read_again(Some(ms(0)), slow, true));
+        assert!(!read_again(Some(ms(49_999)), slow, false));
+        assert!(read_again(Some(ms(50_000)), slow, false));
+    }
+
+    /// Among 20 000 mappings with gaps between them, each address is found
+    /// in the one that holds it, and one in a gap or past the last in none.
+    #[test]
+    fn a_frame_is_found_in_its_mapping_among_many() {
+        let one = mapped::read(std::process::id()).unwrap().remove(0);
+        let maps: Vec<Mapping> = (0..20_000u64)
+            .map(|i| Mapping { start: 0x1000_0000 + i * 0x3000, end: 0x1000_0000 + i * 0x3000 + 0x2000, ..one.clone() })
+            .collect();
+        for (i, m) in maps.iter().enumerate().step_by(997) {
+            for a in [m.start, m.start + 0x1234, m.end - 1] {
+                assert_eq!(mapping_at(&maps, a).map(|m| m.start), Some(m.start), "mapping {i}, {a:#x}");
+            }
+            assert_eq!(mapping_at(&maps, m.end), None, "the gap after mapping {i}");
+        }
+        assert_eq!(mapping_at(&maps, 0x0fff_ffff), None, "below the first");
+        assert_eq!(mapping_at(&maps, maps[19_999].end), None, "past the last");
+        assert_eq!(mapping_at(&[], 0x1000_0000), None);
+    }
+
     #[test]
     fn a_file_that_is_not_the_mapped_one_names_nothing() {
         // The same path with another inode: the file was replaced, or the
         // path is a container's and names another file here.
-        let mut maps = file_mappings(std::process::id()).unwrap();
+        let mut maps = mapped::read(std::process::id()).unwrap();
         for m in &mut maps {
             m.inode += 1;
         }
