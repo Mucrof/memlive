@@ -52,7 +52,7 @@ fn hints(app: &App) -> Vec<Hint> {
             (14, "f", "bars"),
             (15, "b", "contour"),
             (16, "D", "dense"),
-            (17, "C", "hilbert"),
+            (17, "#", "hilbert"),
             (5, "x", "hex"),
             (12, "t", "timeline"),
             (7, "space", "pause"),

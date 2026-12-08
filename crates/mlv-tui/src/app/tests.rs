@@ -597,6 +597,24 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
     assert_eq!(app.status(), Some("color by recent accesses (5 of 6)"));
 }
 
+/// `C` goes back through the color modes `c` goes through, naming each
+/// as `c` does, and `#` switches the map to the Hilbert layout and back.
+#[test]
+fn capital_c_goes_back_through_the_colors_and_hash_switches_the_layout() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Char('C')));
+    assert_eq!(app.color_mode, ColorMode::Sharing);
+    assert_eq!(app.status(), Some("color by sharing (copy-on-write) (7 of 7)"));
+    app.handle_key(key(KeyCode::Char('c')));
+    assert_eq!(app.status(), Some("color by kind (1 of 7)"));
+    assert!(!app.grid.hilbert, "C changes the colors only");
+    app.handle_key(key(KeyCode::Char('#')));
+    assert!(app.grid.hilbert);
+    app.handle_key(key(KeyCode::Char('#')));
+    assert!(!app.grid.hilbert);
+}
+
 /// A plain key that does nothing where it is pressed is answered on the
 /// status line, rather than ignored without a word; the keys that move
 /// through a tab say nothing.

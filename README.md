@@ -132,7 +132,7 @@ into a single `┄` line that says how large they are.
 | arrows or `h` `j` `k` `l` | move the cursor (with Shift, eight cells) |
 | `+` `-`, `0`, `Z` | zoom in and out, fit everything, fit the mapping under the cursor |
 | `g` | go to an address, a mapping, or a function or variable of the program |
-| `c`, `o` | change the color mode (kind, permissions, page state, heat, site, thread, age…); shade by share in RAM |
+| `c` `C`, `o` | next or previous color mode (kind, permissions, page state, heat, site, thread, age…); shade by share in RAM |
 | space, `,` `.`, `<` `>` | pause; one event back or forward; one second back or forward |
 | `$`, `m` `'` | back to live; set a mark, jump to the next |
 | `i` `I` | next, previous heap block in the cell, with the call stack that allocated it |

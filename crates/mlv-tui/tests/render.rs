@@ -221,7 +221,7 @@ fn every_hint_line_ends_with_the_way_to_help() {
     // Wide enough, the map's hints are all there.
     let mut app = sample_app();
     let line = last(&mut app, 250, 70);
-    assert!(line.contains("C hilbert") && line.ends_with("? help"), "{line:?}");
+    assert!(line.contains("# hilbert") && line.ends_with("? help"), "{line:?}");
 }
 
 /// The timeline panel's title names the keys that move in time, as many

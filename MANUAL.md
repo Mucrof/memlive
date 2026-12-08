@@ -213,14 +213,14 @@ key.
 
 | Key | |
 |---|---|
-| `c` | the color mode: kind, permissions, object, page state, recent writes, recent accesses, sharing, site, thread, arena, block age, block size |
+| `c`, `C` | the next or previous color mode: kind, permissions, object, page state, recent writes, recent accesses, sharing, site, thread, arena, block age, block size |
 | `o` | shades: a cell is darker the less of it is in RAM |
 | `f` | bars: as high as the share of the cell that is mapped (in heaps, held by live blocks) |
 | `b` | contours between mappings, and at 16 bytes a cell or less around each block |
 | `F` | flashes: cells changed in the last second, and ghosts of freed memory |
 | `D` | dense: half blocks, four times as many cells, color only |
 | `u` | true scale: unmapped memory drawn at its size instead of folded |
-| `C` | Hilbert layout: 8×8 tiles that keep nearby addresses together |
+| `#` | Hilbert layout: 8×8 tiles that keep nearby addresses together |
 | `M` | a minimap of the whole address space |
 | `d` | take a baseline, then color what grew (green) or shrank (orange) since; `d` again ends it |
 

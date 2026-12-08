@@ -131,34 +131,7 @@ impl App {
             }
             KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
             KeyCode::Char('E') => self.show_latest_error(),
-            KeyCode::Char('c') => {
-                let traced = self.view().heap().since_ns.is_some();
-                let calls = self.view().origins_in(0, u64::MAX).next().is_some();
-                self.color_mode = self.color_mode.next(traced, calls);
-                if self.color_mode == ColorMode::Writes && !self.write_heat {
-                    self.color_mode = self.color_mode.next(traced, calls);
-                }
-                // The mode and its place among those `c` goes through.
-                let cycle = ColorMode::cycle(traced, calls, self.write_heat);
-                let place = cycle.iter().position(|m| *m == self.color_mode).map_or(0, |i| i + 1);
-                let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());
-                let why = match self.color_mode {
-                    ColorMode::Writes if self.focus.is_some() => {
-                        ": memlive clears the program's soft-dirty bits every second, and its first write to each \
-                         page after that costs it a page fault"
-                    }
-                    ColorMode::Sharing if self.focus.is_some() => {
-                        ": pages in RAM that share their frame with other mappings, scanned twice a second; after \
-                         a fork, the child's copy-on-write pages"
-                    }
-                    ColorMode::Accesses if self.focus.is_some() => {
-                        ": every second memlive marks the pages in view idle and reads back which were used (needs \
-                         root; costs memlive about 1 µs per page in RAM)"
-                    }
-                    _ => "",
-                };
-                self.set_status(format!("{named}{why}"));
-            }
+            KeyCode::Char(k @ ('c' | 'C')) => self.step_color_mode(k == 'c'),
             KeyCode::Char('d') => self.toggle_diff(),
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
@@ -204,6 +177,34 @@ impl App {
         {
             self.set_status(format!("{c} does nothing here (? lists the keys)"));
         }
+    }
+
+    /// `c` (`forward`) and `C`: the next or previous color mode, named with
+    /// its place among those the keys go through ("color by page state (4 of
+    /// 12)"), and what a mode that costs something does.
+    fn step_color_mode(&mut self, forward: bool) {
+        let traced = self.view().heap().since_ns.is_some();
+        let calls = self.view().origins_in(0, u64::MAX).next().is_some();
+        self.color_mode = self.color_mode.step(traced, calls, self.write_heat, forward);
+        let cycle = ColorMode::cycle(traced, calls, self.write_heat);
+        let place = cycle.iter().position(|m| *m == self.color_mode).map_or(0, |i| i + 1);
+        let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());
+        let why = match self.color_mode {
+            ColorMode::Writes if self.focus.is_some() => {
+                ": memlive clears the program's soft-dirty bits every second, and its first write to each page after \
+                 that costs it a page fault"
+            }
+            ColorMode::Sharing if self.focus.is_some() => {
+                ": pages in RAM that share their frame with other mappings, scanned twice a second; after a fork, \
+                 the child's copy-on-write pages"
+            }
+            ColorMode::Accesses if self.focus.is_some() => {
+                ": every second memlive marks the pages in view idle and reads back which were used (needs root; \
+                 costs memlive about 1 µs per page in RAM)"
+            }
+            _ => "",
+        };
+        self.set_status(format!("{named}{why}"));
     }
 
     /// Shows the tab `to`. Opening Help remembers the tab it was opened from,
@@ -289,7 +290,7 @@ impl App {
                 self.grid.dense = !self.grid.dense;
                 self.set_status(if self.grid.dense { "dense mode: two cells per character" } else { "block mode" });
             }
-            KeyCode::Char('C') => {
+            KeyCode::Char('#') => {
                 self.grid.hilbert = !self.grid.hilbert;
                 self.set_status(if self.grid.hilbert {
                     "Hilbert layout: 8×8 tiles keep nearby addresses together"
