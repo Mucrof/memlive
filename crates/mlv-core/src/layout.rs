@@ -313,6 +313,27 @@ impl Layout {
         }
     }
 
+    /// The address `line` starts at: the first cell of a row line (in a
+    /// Hilbert layout, the cell in its first column), or the start of a
+    /// folded gap. `None` past the last line.
+    pub fn line_start(&self, line: u64) -> Option<u64> {
+        Some(match self.line(line)? {
+            Line::Row { base, sub } => self.geom.cell_at(base, 0, sub),
+            Line::Gap { start, .. } => start,
+        })
+    }
+
+    /// The line that shows `addr`: the line of its cell, or the folded gap
+    /// it lies in. `None` before the first line or past the last. The
+    /// inverse of [`line_start`](Self::line_start).
+    pub fn line_showing(&self, addr: u64) -> Option<u64> {
+        let idx = self.addr_starts.partition_point(|&a| a <= addr).checked_sub(1)?;
+        match self.segments[idx] {
+            Segment::Rows { .. } => self.line_of_addr(addr),
+            Segment::Gap { end, .. } => (addr < end).then_some(self.line_starts[idx]),
+        }
+    }
+
     /// Like [`line_of_addr`](Self::line_of_addr), but an address in a gap or
     /// outside the layout snaps to the nearest row line (the following one
     /// when inside a gap). Returns `None` only for an empty layout.
@@ -402,6 +423,26 @@ mod tests {
         assert_eq!(l.nearest_row_line(0x40000), Some(3));
         assert_eq!(l.nearest_row_line(0x0), Some(0));
         assert_eq!(l.nearest_row_line(u64::MAX), Some(4));
+    }
+
+    /// Every line, a gap's too, is found again from the address it starts
+    /// at, in linear and Hilbert layouts alike.
+    #[test]
+    fn a_line_is_found_from_the_address_it_starts_at() {
+        let ranges = [(0x10000, 0x30000), (0x7f00_0000_0000, 0x7f00_0002_0000)];
+        for g in [geom(), Geometry::hilbert(K4, 16, 4)] {
+            let l = Layout::build(ranges, g);
+            for line in 0..l.total_lines() {
+                let start = l.line_start(line).expect("a line starts somewhere");
+                assert_eq!(l.line_showing(start), Some(line), "line {line} at {start:#x}");
+            }
+            assert_eq!(l.line_start(l.total_lines()), None);
+        }
+        let l = Layout::build(ranges, geom());
+        assert_eq!(l.line_start(2), Some(0x30000), "a gap starts where the rows before it end");
+        assert_eq!(l.line_showing(0x40000), Some(2), "an address in a gap");
+        assert_eq!(l.line_showing(0xffff), None, "before the first row");
+        assert_eq!(l.line_showing(0x7f00_0002_0000), None, "past the last row");
     }
 
     #[test]

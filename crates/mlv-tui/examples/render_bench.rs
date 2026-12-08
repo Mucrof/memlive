@@ -91,7 +91,7 @@ fn main() {
         app.grid.bytes_per_cell = bytes.unwrap_or(app.grid.bytes_per_cell);
         app.grid.dense = dense;
         app.grid.hilbert = hilbert;
-        app.grid.top_line = 0;
+        (app.grid.top_line, app.grid.top_addr) = (0, None);
         app.grid.cursor = Some(BASE);
         const FRAMES: u32 = 30;
         term.draw(|f| ui::draw(f, &mut app)).unwrap();
@@ -175,7 +175,7 @@ fn heap_of_blocks() {
         app.grid.fit = bytes.is_none();
         app.grid.bytes_per_cell = bytes.unwrap_or(app.grid.bytes_per_cell);
         app.color_mode = mode;
-        app.grid.top_line = 0;
+        (app.grid.top_line, app.grid.top_addr) = (0, None);
         app.grid.cursor = Some(BASE);
         const FRAMES: u32 = 30;
         term.draw(|f| ui::draw(f, &mut app)).unwrap();

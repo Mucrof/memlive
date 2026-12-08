@@ -491,7 +491,7 @@ fn blocks_are_outlined_at_16_bytes_a_cell() {
     assert_eq!(app.grid.bytes_per_cell, 16);
     // The run of chunks a few rows below the top of the map.
     draw(&mut app, true);
-    app.grid.top_line = app.layout().line_of_addr(ARENA + 0x600).unwrap();
+    app.grid.top_addr = Some(ARENA + 0x600);
     insta::assert_snapshot!("blocks_at_16_bytes", snapshot(&mut app));
 }
 

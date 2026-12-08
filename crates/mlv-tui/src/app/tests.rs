@@ -524,3 +524,40 @@ fn help_goes_back_to_the_tab_it_was_opened_from() {
     assert!(app.time_view.is_none());
     assert_eq!(app.tab, Tab::Help);
 }
+
+/// Zoomed in, mappings that appear or go away above the screen leave the
+/// view where it is: the same address on the top line and the cursor on the
+/// same screen row. Held by its line index, the view was pushed down by the
+/// rows a new mapping added above it.
+#[test]
+fn the_map_holds_its_place_when_mappings_change_above_it() {
+    // 256 rows of 64 KiB, 10 on screen; the cursor in the middle of the
+    // screen, where the rows added above would push it down without a
+    // scroll.
+    let mut app = app_with(&[(0x7f00_0000_0000, 0x7f00_0100_0000, "")]);
+    fixed_grid(&mut app);
+    app.jump_to(0x7f00_0050_0000);
+    for _ in 0..5 {
+        app.handle_key(key(KeyCode::Up));
+    }
+    let cursor = 0x7f00_004b_0000;
+    let layout = app.prepare_grid(16, 10);
+    let (top, row) = (app.grid.top_line, layout.line_of_addr(cursor).unwrap() - app.grid.top_line);
+    assert_eq!((layout.line_start(top), row), (Some(0x7f00_0047_0000), 4));
+    let held = |app: &mut App, what: &str| {
+        let layout = app.prepare_grid(16, 10);
+        let top = app.grid.top_line;
+        assert_eq!(layout.line_start(top), Some(0x7f00_0047_0000), "{what}: the same address on top");
+        assert_eq!(app.grid.cursor, Some(cursor), "{what}");
+        assert_eq!(layout.line_of_addr(cursor).unwrap() - top, row, "{what}: the cursor's row");
+        top
+    };
+    // Four rows and a folded gap appear above the screen.
+    let perms = Perms::parse("rw-p").unwrap();
+    let (start, end) = (0x10000, 0x50000);
+    let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind: classify(perms, 0, None), name: None };
+    app.apply_live(Event::new(1, Source::ProcPoll, Body::map(vma)));
+    assert_eq!(held(&mut app, "mapped above"), top + 5);
+    app.apply_live(Event::new(2, Source::ProcPoll, Body::unmap(start, end - start)));
+    assert_eq!(held(&mut app, "unmapped above"), top);
+}

@@ -40,7 +40,7 @@ pub const LINGER: Duration = Duration::from_secs(10);
 struct ViewKey {
     mode: ColorMode,
     bytes_per_cell: u64,
-    top_line: u64,
+    top_addr: Option<u64>,
     columns: u64,
     term_rows: u64,
     dense: bool,
@@ -56,7 +56,7 @@ impl ViewKey {
         ViewKey {
             mode: app.color_mode,
             bytes_per_cell: g.bytes_per_cell,
-            top_line: g.top_line,
+            top_addr: g.top_addr,
             columns: g.columns,
             term_rows: g.term_rows,
             dense: g.dense,
@@ -394,7 +394,7 @@ mod tests {
         assert!(!text(&gone).iter().any(|l| l.ends_with("make_buffer")), "expired: {:?}", text(&gone));
         // Moving the view lists what is on screen at once.
         lines(&app, &seen(&[(buffer.clone(), 10), (vector.clone(), 10)]), 40, 20, now);
-        app.grid.top_line += 1;
+        app.grid.top_addr = Some(0x10000);
         let moved = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, now);
         assert!(!text(&moved).iter().any(|l| l.ends_with("make_buffer")), "{:?}", text(&moved));
     }

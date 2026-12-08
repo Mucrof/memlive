@@ -72,6 +72,11 @@ pub struct GridState {
     pub aim: Option<u64>,
     /// First layout line shown.
     pub top_line: u64,
+    /// The address the first line shown starts at (`Layout::line_start`).
+    /// The view holds its place by this address: `top_line` is found from it
+    /// in each new layout, so mappings that appear or go away above the
+    /// screen do not move what is shown.
+    pub top_addr: Option<u64>,
     /// Granularities to return to with Backspace.
     pub history: Vec<u64>,
     /// Cells per screen line, set by the renderer from the space available.
@@ -108,6 +113,7 @@ impl Default for GridState {
             cursor: None,
             aim: None,
             top_line: 0,
+            top_addr: None,
             history: Vec::new(),
             columns: 64,
             term_rows: 20,
@@ -368,10 +374,21 @@ impl App {
         lines_fitting(layout, top, self.grid.term_rows, self.grid.dense)
     }
 
+    /// Shows `line` of `layout` first, and holds the view there by the
+    /// address the line starts at.
+    fn place_top(&mut self, layout: &Layout, line: u64) {
+        self.grid.top_line = line;
+        self.grid.top_addr = layout.line_start(line);
+    }
+
     fn scroll_to_cursor(&mut self, layout: &Layout) {
         let capacity = if self.grid.dense { 2 * self.grid.term_rows } else { self.grid.term_rows };
         let max_top = layout.total_lines().saturating_sub(capacity);
-        let mut top = self.grid.top_line.min(max_top);
+        // The line index of the same place changes when mappings appear or go
+        // away above it: find the place by its address. An address no longer
+        // in the layout snaps to the nearest row.
+        let held = self.grid.top_addr.and_then(|a| layout.line_showing(a).or_else(|| layout.nearest_row_line(a)));
+        let mut top = held.unwrap_or(self.grid.top_line).min(max_top);
         if let Some(line) = self.cursor_line(layout) {
             if line < top {
                 top = line;
@@ -384,7 +401,7 @@ impl App {
                 top += 1;
             }
         }
-        self.grid.top_line = top;
+        self.place_top(layout, top);
         self.grid.rows_visible = self.fitting(layout, top).min(layout.total_lines().saturating_sub(top)).max(1);
     }
 
@@ -474,7 +491,7 @@ impl App {
         }
         let layout = self.layout();
         if let (Some(row), Some(line)) = (screen_row, self.cursor_line(&layout)) {
-            self.grid.top_line = line.saturating_sub(row);
+            self.place_top(&layout, line.saturating_sub(row));
         }
         self.scroll_to_cursor(&layout);
     }
@@ -549,7 +566,7 @@ impl App {
         self.grid.cursor = Some(geom.cell_base(end - 1));
         let layout = self.layout();
         if let Some(line) = layout.line_of_addr(geom.cell_base(start)) {
-            self.grid.top_line = line;
+            self.place_top(&layout, line);
         }
         self.scroll_to_cursor(&layout);
         self.set_status(format!("selection {start:#x}…{end:#x} ({}) fits the screen", format_size(end - start)));
@@ -569,7 +586,7 @@ impl App {
         self.set_bytes_per_cell(b, true);
         let layout = self.layout();
         if let Some(line) = self.cursor_line(&layout) {
-            self.grid.top_line = line;
+            self.place_top(&layout, line);
         }
         self.scroll_to_cursor(&layout);
     }
