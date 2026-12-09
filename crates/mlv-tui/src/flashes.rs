@@ -15,11 +15,31 @@
 //! the range they cover, in powers of two, so that the changes reaching
 //! into a row of the map are found by looking back from the row's start
 //! at most twice the length of the longest change of each class.
+//!
+//! A busy program changes millions of ranges a second: a row that looked
+//! at each change under it would make a frame of a large heap cost tens of
+//! milliseconds. So each generation also keeps, for every group of 64
+//! pages, the latest change shorter than a group that touches it, and for
+//! each of its pages the latest change shorter than a page. A row of cells
+//! of a page or more takes those, one per group or page under it, and
+//! looks at the longer changes alone one by one: there are few of those
+//! under a row, as each covers a page or a group at least.
 
 use std::collections::BTreeMap;
 
 use mlv_core::layout::Geometry;
+use mlv_core::pages::PAGE_SIZE;
 use mlv_core::{Body, Event, Model};
+
+/// Pages in a group whose latest change a generation keeps, and the bytes
+/// they cover.
+const GROUP_PAGES: u64 = 64;
+const GROUP_BYTES: u64 = GROUP_PAGES * PAGE_SIZE;
+
+/// The length classes shorter than a page, and than a group of pages: a
+/// change of class `c` covers `[2^c, 2^(c+1))` bytes.
+const PAGE_CLASSES: usize = PAGE_SIZE.trailing_zeros() as usize;
+const GROUP_CLASSES: usize = GROUP_BYTES.trailing_zeros() as usize;
 
 /// How long a flash takes to fade, and a ghost to go.
 pub const FADE_NS: u64 = 1_000_000_000;
@@ -56,6 +76,53 @@ struct Entry {
     recent: Recent,
 }
 
+/// A change as a cell sees it: its time, and what decides between changes
+/// of the same moment. A row takes, for each cell, the change that comes
+/// last in this order: by time, then by generation, length class and
+/// start. A change looked at alone and the latest of a page or group that
+/// stands for it compare alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    ts: u64,
+    generation: u8,
+    class: u8,
+    start: u64,
+}
+
+/// The latest change that touches a page or a group of pages, among the
+/// changes of a generation shorter than it.
+#[derive(Clone, Copy, Debug)]
+struct Latest {
+    ts: u64,
+    start: u64,
+    class: u8,
+    change: Change,
+}
+
+impl Latest {
+    fn order(&self, generation: u8) -> Order {
+        Order { ts: self.ts, generation, class: self.class, start: self.start }
+    }
+
+    /// Puts `self` in place of `kept` if it comes after it in a cell's
+    /// order.
+    fn keep(self, kept: &mut Latest) {
+        if self.order(0) >= kept.order(0) {
+            *kept = self;
+        }
+    }
+}
+
+/// The latest changes that touch a group of pages.
+#[derive(Debug)]
+struct GroupLatest {
+    /// The latest of those shorter than a group.
+    latest: Latest,
+    /// The latest of those shorter than a page, for each page they touch,
+    /// by its place in the group, in order.
+    pages: Vec<(u8, Latest)>,
+}
+
 /// The changes of about a second, by length class and start address.
 #[derive(Debug, Default)]
 struct Generation {
@@ -63,6 +130,10 @@ struct Generation {
     /// Class `c` holds the changes of `[2^c, 2^(c+1))` bytes.
     classes: Vec<BTreeMap<u64, Entry>>,
     len: usize,
+    /// The latest changes that touch each group of pages, by group number.
+    groups: BTreeMap<u64, GroupLatest>,
+    /// The time of the latest change.
+    newest: u64,
 }
 
 impl Generation {
@@ -73,6 +144,27 @@ impl Generation {
         }
         if self.classes[class].insert(start, entry).is_none() {
             self.len += 1;
+        }
+        self.newest = self.newest.max(entry.recent.ts);
+        if class >= GROUP_CLASSES {
+            return;
+        }
+        let latest = Latest { ts: entry.recent.ts, start, class: class as u8, change: entry.recent.change };
+        let (first_page, last_page) = (start / PAGE_SIZE, (entry.end - 1) / PAGE_SIZE);
+        for group in start / GROUP_BYTES..=(entry.end - 1) / GROUP_BYTES {
+            let g = self.groups.entry(group).or_insert(GroupLatest { latest, pages: Vec::new() });
+            latest.keep(&mut g.latest);
+            if class >= PAGE_CLASSES {
+                continue;
+            }
+            let pages = group * GROUP_PAGES..(group + 1) * GROUP_PAGES;
+            for page in first_page.max(pages.start)..=last_page.min(pages.end - 1) {
+                let slot = (page % GROUP_PAGES) as u8;
+                match g.pages.binary_search_by_key(&slot, |(s, _)| *s) {
+                    Ok(i) => latest.keep(&mut g.pages[i].1),
+                    Err(i) => g.pages.insert(i, (slot, latest)),
+                }
+            }
         }
     }
 }
@@ -162,14 +254,54 @@ impl Flashes {
     /// The latest change of each cell of the row at `base`, by its index in
     /// the row in address order (as `summarize_row` gives cells), among the
     /// changes of the second before `now`.
+    ///
+    /// In cells of a group of pages or more, each group's latest change
+    /// shorter than a group stands for all of those, and in cells of a page
+    /// or more each page's latest change shorter than a page: rows start at
+    /// a multiple of their length, so each page or group lies in one cell.
+    /// A generation with a change after `now`, which the moment shown does
+    /// not see yet, has every change looked at instead.
     pub fn row(&self, base: u64, geom: Geometry, now: u64, out: &mut Vec<Option<Recent>>) {
         let cells = geom.cells_per_row() as usize;
-        out.clear();
-        out.resize(cells, None);
+        let mut best: Vec<Option<(Order, Change)>> = vec![None; cells];
         let end = base.saturating_add(geom.row_bytes());
         let since = now.saturating_sub(FADE_NS);
-        for generation in [&self.old, &self.new] {
-            for (class, changes) in generation.classes.iter().enumerate() {
+        let cell = geom.bytes_per_cell;
+        let mut offer = |slots: std::ops::RangeInclusive<usize>, order: Order, change: Change| {
+            for slot in &mut best[*slots.start()..=(*slots.end()).min(cells - 1)] {
+                if slot.is_none_or(|(o, _)| o <= order) {
+                    *slot = Some((order, change));
+                }
+            }
+        };
+        for (g, generation) in [&self.old, &self.new].into_iter().enumerate() {
+            // The changes shorter than a group, or than a page, by the
+            // latest of each group or page: the classes left to look at.
+            let shorter = match () {
+                _ if generation.newest > now || cell < PAGE_SIZE => 0,
+                _ if cell >= GROUP_BYTES => GROUP_CLASSES,
+                _ => PAGE_CLASSES,
+            };
+            let mut take = |at: u64, latest: &Latest| {
+                if latest.ts >= since {
+                    let slot = ((at - base) / cell) as usize;
+                    offer(slot..=slot, latest.order(g as u8), latest.change);
+                }
+            };
+            let groups = (shorter > 0).then(|| generation.groups.range(base / GROUP_BYTES..end.div_ceil(GROUP_BYTES)));
+            for (&group, gl) in groups.into_iter().flatten() {
+                if shorter == GROUP_CLASSES {
+                    take(group * GROUP_BYTES, &gl.latest);
+                    continue;
+                }
+                for (slot, latest) in &gl.pages {
+                    let at = group * GROUP_BYTES + u64::from(*slot) * PAGE_SIZE;
+                    if (base..end).contains(&at) {
+                        take(at, latest);
+                    }
+                }
+            }
+            for (class, changes) in generation.classes.iter().enumerate().skip(shorter) {
                 if changes.is_empty() {
                     continue;
                 }
@@ -179,16 +311,15 @@ impl Flashes {
                     if entry.end <= base || r.ts > now || r.ts < since {
                         continue;
                     }
-                    let first = ((start.max(base) - base) / geom.bytes_per_cell) as usize;
-                    let last = ((entry.end.min(end) - 1 - base) / geom.bytes_per_cell) as usize;
-                    for slot in &mut out[first..=last.min(cells - 1)] {
-                        if slot.is_none_or(|s| s.ts <= r.ts) {
-                            *slot = Some(r);
-                        }
-                    }
+                    let first = ((start.max(base) - base) / cell) as usize;
+                    let last = ((entry.end.min(end) - 1 - base) / cell) as usize;
+                    let order = Order { ts: r.ts, generation: g as u8, class: class as u8, start };
+                    offer(first..=last, order, r.change);
                 }
             }
         }
+        out.clear();
+        out.extend(best.into_iter().map(|b| b.map(|(o, change)| Recent { ts: o.ts, change })));
     }
 }
 
@@ -238,6 +369,89 @@ mod tests {
         let mut out = Vec::new();
         f.row(base, geom, S, &mut out);
         assert_eq!(out.iter().filter(|r| r.is_some()).count(), 2);
+    }
+
+    /// Random changes over 16 MiB, from a byte to 4 MiB long, over two
+    /// generations, some of them at the same moment as the one before:
+    /// each row, at every cell size, must show what looking at every change
+    /// under it shows, where the latest of each page and group stands for
+    /// those shorter than it in cells of a page or more.
+    #[test]
+    fn rows_show_the_latest_change_of_each_cell_at_every_size() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (base, span) = (0x7f00_0000_0000u64, 16u64 << 20);
+        let mut f = Flashes::default();
+        // Every change noted, with its generation: 1 while new, 0 once old.
+        let mut noted: Vec<(u64, u64, Order, Change)> = Vec::new();
+        let mut starts = std::collections::HashSet::new();
+        let (mut ts, mut start) = (10 * S, base);
+        for _ in 0..6_000 {
+            // Most changes come later than the one before, some a little
+            // earlier, as from another thread's ring, and some at the same
+            // moment close to it, as a realloc frees and allocates.
+            let t = match next(10) {
+                0 => ts,
+                1 => ts - next(S / 100),
+                _ => ts + next(S / 2_000),
+            };
+            ts = ts.max(t);
+            start = if t == ts && next(2) == 0 { start + next(4096) } else { base + next(span) };
+            let len = match next(100) {
+                0 => 1 + next(4 << 20),
+                1..=4 => 1 + next(512 << 10),
+                5..=24 => 1 + next(8 << 10),
+                _ => 1 + next(256),
+            };
+            // One change per start, as one per start is kept.
+            if !starts.insert(start) {
+                continue;
+            }
+            let change = if next(2) == 0 { Change::Made } else { Change::Freed };
+            let since = f.new.since;
+            f.note(start, start + len, t, change);
+            if f.new.since != since {
+                noted.retain(|n| n.2.generation == 1);
+                noted.iter_mut().for_each(|n| n.2.generation = 0);
+            }
+            let class = (63 - len.leading_zeros()) as u8;
+            noted.push((start, start + len, Order { ts: t, generation: 1, class, start }, change));
+        }
+        assert!(f.old.len > 0 && f.new.len > 0, "two generations");
+        let mut out = Vec::new();
+        // The moment of the last change, and one before some of them, when
+        // every change is looked at.
+        for now in [ts, ts - S / 4] {
+            let since = now.saturating_sub(FADE_NS);
+            let shown: Vec<_> = noted.iter().filter(|(_, _, o, _)| o.ts >= since && o.ts <= now).collect();
+            for cell in [16, 1 << 10, PAGE_SIZE, 64 << 10, GROUP_BYTES, 2 << 20] {
+                let geom = Geometry::new(cell, 64);
+                let rows = span.div_ceil(geom.row_bytes());
+                // Every row of cells of a page or more, 300 of the smaller.
+                let picked: Vec<u64> =
+                    if cell >= PAGE_SIZE { (0..rows).collect() } else { (0..300).map(|_| next(rows)).collect() };
+                for row in picked {
+                    let row_base = base / geom.row_bytes() * geom.row_bytes() + row * geom.row_bytes();
+                    let row_end = row_base + geom.row_bytes();
+                    let under: Vec<_> = shown.iter().filter(|(s, e, _, _)| *s < row_end && *e > row_base).collect();
+                    f.row(row_base, geom, now, &mut out);
+                    for (i, got) in out.iter().enumerate() {
+                        let (cs, ce) = (row_base + i as u64 * cell, row_base + (i as u64 + 1) * cell);
+                        let want = under
+                            .iter()
+                            .filter(|(s, e, _, _)| *s < ce && *e > cs)
+                            .max_by_key(|(_, _, o, _)| *o)
+                            .map(|(_, _, o, change)| Recent { ts: o.ts, change: *change });
+                        assert_eq!(*got, want, "cell {i} of the row at {row_base:#x}, {cell} B a cell");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

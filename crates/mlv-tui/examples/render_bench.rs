@@ -22,7 +22,7 @@
 //! 490 MiB then hold 256 live blocks and two million freed ranges, all
 //! changed less than a second before the moment shown: whole frames of
 //! 200 × 60 with the heap fitted on screen, in the kind mode, with and
-//! without flashes.
+//! without flashes, then with flashes at 64 KiB a cell.
 //!
 //! A fourth holds 4 GiB of heap with 4 million live blocks of 16 bytes to 4
 //! KiB, a freed block before one in four of them, and nearly a fifth of
@@ -287,6 +287,11 @@ fn churned_heap() {
         let label = if on { "200x60, churned, flashes on" } else { "200x60, churned, flashes off" };
         time_frames(label, &mut app, &mut term);
     }
+    // Cells of 64 KiB, under which each page's latest change counts.
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 64 << 10;
+    app.jump_to(start);
+    time_frames("200x60, churned, 64 KiB, flashes", &mut app, &mut term);
 }
 
 /// Frames of 4 GiB of heap holding 4 million blocks.
