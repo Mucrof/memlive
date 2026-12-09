@@ -6,12 +6,15 @@
 //! (allocated bytes, number of blocks, and the block with the most bytes in
 //! it). Blocks that cross into another page are kept apart, by address.
 //! Each group of 64 pages (256 KiB) keeps the sums of its pages' summaries,
-//! and of what the blocks across pages hold of it. An allocation or a free
-//! of a block within one page, the usual case, costs one lookup of its
-//! group; a program allocating millions of times a second needs that. A
-//! frame of the map costs a lookup per group shown in cells of 256 KiB or
-//! more, and per page in smaller cells: not one per block, nor per free
-//! range.
+//! and of what the blocks across pages hold of it, with their live bytes by
+//! call stack and by thread. An allocation or a free of a block within one
+//! page, the usual case, costs one lookup of its group; a program
+//! allocating millions of times a second needs that. A frame of the map
+//! costs a lookup per group shown in cells of 256 KiB or more, and per page
+//! in smaller cells: not one per block, nor per free range. Telling who
+//! holds a cell's bytes reads the tallies of the groups the cell covers
+//! whole, an entry per stack or thread there, and visits blocks only where
+//! the cell covers a group in part ([`Heap::for_each_holding`]).
 //!
 //! The same guarded rules as for mappings apply: a free stamped `R` removes a
 //! block only if it was allocated at or before `R`, and an allocation that
@@ -42,6 +45,29 @@ pub const WALKED: StackId = u32::MAX;
 /// The "stack" of glibc's per-thread cache structures, which the allocator
 /// allocates for itself without going through malloc.
 pub const TCACHE_STRUCT: StackId = u32::MAX - 1;
+
+/// Whether a block of `stack` was found by a heap walk rather than seen
+/// allocated: it has no site, and no thread or time of birth to color by.
+pub fn untraced(stack: StackId) -> bool {
+    matches!(stack, WALKED | TCACHE_STRUCT)
+}
+
+/// The thread a block counts under when blocks are told apart by thread:
+/// the thread that allocated it, or 0 for a block a heap walk found. glibc's
+/// per-thread caches count there too: the walk tells their thread, but no
+/// allocation of that thread made them.
+pub fn holding_thread(al: &Allocation) -> u32 {
+    if untraced(al.stack) { 0 } else { al.tid }
+}
+
+/// What [`Heap::for_each_holding`] tells live bytes apart by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldBy {
+    /// The block's call stack.
+    Stack,
+    /// The thread it counts under ([`holding_thread`]).
+    Thread,
+}
 
 /// How long after a heap walk a traced allocation at the address of a
 /// block the walk found is taken to be that same block: the walk can stop a
@@ -477,6 +503,61 @@ const GROUP_PAGES: u64 = 64;
 /// Bytes a group of pages covers.
 const GROUP_BYTES: u64 = GROUP_PAGES * PAGE_SIZE;
 
+/// Live bytes by call stack and by thread, of the blocks of one group of
+/// pages: kept for a group's page records ([`PageGroup`]), and for the
+/// parts in a group of the blocks across pages shorter than a group
+/// ([`LargeSums`]). A cell is drawn as the site or thread holding the most
+/// of its bytes, so a cell covering whole groups reads an entry per stack
+/// or thread of each, not every block there.
+///
+/// An entry left with no bytes is dropped: a group's entries are the
+/// stacks and threads that hold some of it now. Recordings store none of
+/// it; the blocks read make it again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Holdings {
+    /// Bytes by call stack.
+    stacks: FastMap<StackId, u32>,
+    /// Bytes by the thread each block counts under ([`holding_thread`]).
+    threads: FastMap<u32, u32>,
+}
+
+impl Holdings {
+    /// Counts `bytes` of `al`.
+    #[inline]
+    fn add(&mut self, al: &Allocation, bytes: u32) {
+        *self.stacks.entry(al.stack).or_default() += bytes;
+        *self.threads.entry(holding_thread(al)).or_default() += bytes;
+    }
+
+    /// Takes `bytes` of `al` out, counted before.
+    #[inline]
+    fn remove(&mut self, al: &Allocation, bytes: u32) {
+        Holdings::take(&mut self.stacks, al.stack, bytes);
+        Holdings::take(&mut self.threads, holding_thread(al), bytes);
+    }
+
+    /// Takes `bytes` out of the tally of `key`, dropped when none are left.
+    #[inline]
+    fn take(tallies: &mut FastMap<u32, u32>, key: u32, bytes: u32) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = tallies.entry(key) {
+            let left = *e.get() - bytes;
+            if left == 0 {
+                e.remove();
+            } else {
+                *e.get_mut() = left;
+            }
+        }
+    }
+
+    /// The bytes by `by`.
+    fn by(&self, by: HeldBy) -> &FastMap<u32, u32> {
+        match by {
+            HeldBy::Stack => &self.stacks,
+            HeldBy::Thread => &self.threads,
+        }
+    }
+}
+
 /// The page records, by page number: groups of 64 consecutive pages, each
 /// a mask of the pages that have a record and their records in a list, in
 /// order. A heap with a block every page or so has a record for most pages
@@ -485,12 +566,14 @@ const GROUP_BYTES: u64 = GROUP_PAGES * PAGE_SIZE;
 /// empty: 123 bytes per such block against 64 now. Recordings store it as
 /// the ordered map it was.
 ///
-/// Each group keeps sums over its records ([`Sums`]), brought up to date by
-/// every change. A range that covers whole groups is summed a group at a
-/// time: drawing a cell of 256 KiB or more costs a lookup per group under
-/// it, not a visit to every page and every free range. Records change only
-/// through [`PageMap::edit`] and its kin, which keep the sums and drop a
-/// record left empty.
+/// Each group keeps sums over its records ([`Sums`]) and their blocks'
+/// bytes by stack and thread ([`Holdings`]), brought up to date by every
+/// change. A range that covers whole groups is summed a group at a time:
+/// drawing a cell of 256 KiB or more costs a lookup per group under it, not
+/// a visit to every page and every free range. Records change only through
+/// [`PageMap::edit`] and its kin, which keep the sums and drop a record left
+/// empty; their blocks only through [`Page::insert_block`] and
+/// [`Page::remove_block`], which keep the holdings the edit hands them.
 #[derive(Clone, Debug, Default)]
 struct PageMap {
     groups: BTreeMap<u64, PageGroup>,
@@ -503,6 +586,9 @@ struct PageGroup {
     /// One per bit of `mask`, in order; each knows its bit (`Page::slot`).
     pages: Vec<Page>,
     sums: Sums,
+    /// The bytes of the records' blocks by stack and by thread, kept apart
+    /// so that the sums a frame reads for each group stay close together.
+    held: Box<Holdings>,
 }
 
 /// What the records of a group hold in all.
@@ -569,13 +655,14 @@ impl PageGroup {
         (self.sums.top > 0 && self.has(slot)).then(|| (key * GROUP_PAGES + slot, &self.pages[self.index(slot)]))
     }
 
-    /// Changes the record at `i` with `f`, brings the sums up to date, and
-    /// drops the record if it is left empty. Says whether it did.
+    /// Changes the record at `i` with `f`, which a change of its blocks
+    /// passes the group's holdings to, brings the sums up to date, and drops
+    /// the record if it is left empty. Says whether it did.
     #[inline]
-    fn edit<R>(&mut self, i: usize, f: impl FnOnce(&mut Page) -> R) -> (R, bool) {
+    fn edit<R>(&mut self, i: usize, f: impl FnOnce(&mut Page, &mut Holdings) -> R) -> (R, bool) {
         let page = &mut self.pages[i];
         let before = Share::of(page);
-        let r = f(page);
+        let r = f(page, &mut self.held);
         let (after, slot) = (Share::of(page), page.meta().slot);
         // A free range holds a byte at least: a record without blocks or
         // free bytes is empty.
@@ -618,6 +705,13 @@ impl PageGroup {
     }
 }
 
+/// The units of `unit` bytes that `[start, end)` covers from end to end:
+/// `first..last` as unit numbers, if it covers any.
+fn whole_units(start: u64, end: u64, unit: u64) -> Option<(u64, u64)> {
+    let (first, last) = (start.div_ceil(unit), end / unit);
+    (first < last).then_some((first, last))
+}
+
 /// The pages `range` takes, as inclusive bounds; None if it takes none.
 fn page_bounds(range: impl std::ops::RangeBounds<u64>) -> Option<(u64, u64)> {
     use std::ops::Bound::*;
@@ -650,8 +744,9 @@ impl PageMap {
     }
 
     /// Changes the record of page `p` with `f`, if it has one: the group's
-    /// sums follow, and a record left empty is dropped.
-    fn edit<R>(&mut self, p: u64, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
+    /// sums follow, and a record left empty is dropped. `f` is given the
+    /// group's holdings, for the blocks it inserts or removes.
+    fn edit<R>(&mut self, p: u64, f: impl FnOnce(&mut Page, &mut Holdings) -> R) -> Option<R> {
         let key = p / GROUP_PAGES;
         let g = self.groups.get_mut(&key)?;
         let slot = p % GROUP_PAGES;
@@ -668,8 +763,13 @@ impl PageMap {
     }
 
     /// As [`PageMap::edit`], with a record made by `make` if page `p` has
-    /// none.
-    fn edit_or_make<R>(&mut self, p: u64, make: impl FnOnce() -> Page, f: impl FnOnce(&mut Page) -> R) -> R {
+    /// none. The blocks a record is made with count in the holdings.
+    fn edit_or_make<R>(
+        &mut self,
+        p: u64,
+        make: impl FnOnce() -> Page,
+        f: impl FnOnce(&mut Page, &mut Holdings) -> R,
+    ) -> R {
         let key = p / GROUP_PAGES;
         let g = self.groups.entry(key).or_default();
         let slot = p % GROUP_PAGES;
@@ -677,6 +777,9 @@ impl PageMap {
         if !g.has(slot) {
             let mut page = make();
             page.meta_mut().slot = slot as u8;
+            for (_, al) in page.blocks() {
+                g.held.add(al, page_bytes(al));
+            }
             let share = Share::of(&page);
             g.pages.insert(i, page);
             g.mask |= 1 << slot;
@@ -693,7 +796,7 @@ impl PageMap {
     }
 
     /// Changes each record of the pages in `range` with `f`, in order, as
-    /// [`PageMap::edit`] does.
+    /// [`PageMap::edit`] does, but for their blocks, which stay as they are.
     fn edit_range(&mut self, range: impl std::ops::RangeBounds<u64>, mut f: impl FnMut(u64, &mut Page)) {
         let Some((lo, hi)) = page_bounds(range) else { return };
         let mut emptied = Vec::new();
@@ -703,7 +806,7 @@ impl PageMap {
             let std::ops::Range { start: mut i, mut end } = g.span(first, last);
             while i < end {
                 let p = key * GROUP_PAGES + u64::from(g.pages[i].meta().slot);
-                if g.edit(i, |page| f(p, page)).1 {
+                if g.edit(i, |page, _| f(p, page)).1 {
                     end -= 1;
                     self.len -= 1;
                 } else {
@@ -816,7 +919,7 @@ impl<'de> Deserialize<'de> for PageMap {
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<PageMap, A::Error> {
                 let mut map = PageMap::default();
                 while let Some((p, page)) = access.next_entry::<u64, Page>()? {
-                    map.edit_or_make(p, || page, |_| ());
+                    map.edit_or_make(p, || page, |_, _| ());
                 }
                 Ok(map)
             }
@@ -830,11 +933,11 @@ impl<'de> Deserialize<'de> for PageMap {
 /// groups count them a group at a time, as [`PageMap`] does its records.
 ///
 /// A block shorter than a group reaches into one group or two: each
-/// group's sums hold its bytes in the group, and the group where it starts
-/// counts it and knows its longest. A block of a group's length or more,
-/// which can cover thousands of groups, is kept apart in `giants`. Blocks
-/// do not overlap, so a range meets at most one of those per group's
-/// length it spans, and two more at its ends.
+/// group's sums hold its bytes in the group, by stack and thread too, and
+/// the group where it starts counts it and knows its longest. A block of a
+/// group's length or more, which can cover thousands of groups, is kept
+/// apart in `giants`. Blocks do not overlap, so a range meets at most one of
+/// those per group's length it spans, and two more at its ends.
 ///
 /// Recordings store the blocks alone, as the ordered map they were; the
 /// sums are made again when they are read.
@@ -847,7 +950,7 @@ struct LargeBlocks {
 }
 
 /// What the blocks shorter than a group hold of one group.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LargeSums {
     /// Their bytes in the group.
     bytes: u64,
@@ -856,6 +959,9 @@ struct LargeSums {
     /// The longest of those that start in the group, by its length and its
     /// address: the first of equals.
     longest: (u64, u64),
+    /// Their bytes in the group by stack and by thread, kept apart as a
+    /// group's page records keep theirs.
+    held: Box<Holdings>,
 }
 
 /// The blocks are read straight from their map; they change only through
@@ -887,7 +993,7 @@ impl<'de> Deserialize<'de> for LargeBlocks {
 impl LargeBlocks {
     fn insert(&mut self, addr: u64, al: Allocation) {
         if let Some(old) = self.blocks.insert(addr, al) {
-            self.uncount(addr, old.size);
+            self.uncount(addr, &old);
         }
         if al.size >= GROUP_BYTES {
             self.giants.insert(addr, addr + al.size);
@@ -897,7 +1003,9 @@ impl LargeBlocks {
         for g in addr / GROUP_BYTES..=(end - 1) / GROUP_BYTES {
             let base = g * GROUP_BYTES;
             let sums = self.groups.entry(g).or_default();
-            sums.bytes += end.min(base + GROUP_BYTES) - addr.max(base);
+            let part = end.min(base + GROUP_BYTES) - addr.max(base);
+            sums.bytes += part;
+            sums.held.add(&al, part as u32);
             if addr >= base {
                 sums.starts += 1;
                 let (len, at) = sums.longest;
@@ -910,13 +1018,14 @@ impl LargeBlocks {
 
     fn remove(&mut self, addr: u64) -> Option<Allocation> {
         let al = self.blocks.remove(&addr)?;
-        self.uncount(addr, al.size);
+        self.uncount(addr, &al);
         Some(al)
     }
 
-    /// Takes the block `[addr, addr + size)`, out of `blocks` already, out
-    /// of the sums.
-    fn uncount(&mut self, addr: u64, size: u64) {
+    /// Takes the block `al` at `addr`, out of `blocks` already, out of the
+    /// sums.
+    fn uncount(&mut self, addr: u64, al: &Allocation) {
+        let size = al.size;
         if size >= GROUP_BYTES {
             self.giants.remove(&addr);
             return;
@@ -925,7 +1034,9 @@ impl LargeBlocks {
         for g in addr / GROUP_BYTES..=(end - 1) / GROUP_BYTES {
             let base = g * GROUP_BYTES;
             let Some(sums) = self.groups.get_mut(&g) else { continue };
-            sums.bytes -= end.min(base + GROUP_BYTES) - addr.max(base);
+            let part = end.min(base + GROUP_BYTES) - addr.max(base);
+            sums.bytes -= part;
+            sums.held.remove(al, part as u32);
             if addr >= base {
                 sums.starts -= 1;
                 if sums.longest.1 == addr {
@@ -955,13 +1066,6 @@ impl LargeBlocks {
         before.into_iter().chain(self.giants.range(start..end.max(start))).map(|(a, e)| (*a, *e))
     }
 
-    /// The groups `[start, end)` covers from end to end: `start..end` as
-    /// group numbers, if the range covers any.
-    fn whole_groups(start: u64, end: u64) -> Option<(u64, u64)> {
-        let (first, last) = (start.div_ceil(GROUP_BYTES), end / GROUP_BYTES);
-        (first < last).then_some((first, last))
-    }
-
     /// The blocks' bytes in `[start, end)`, and how many of them start
     /// there.
     fn in_range(&self, start: u64, end: u64) -> (u64, u64) {
@@ -972,7 +1076,7 @@ impl LargeBlocks {
         if self.blocks.is_empty() || start >= end {
             return (0, 0);
         }
-        let Some((first, last)) = LargeBlocks::whole_groups(start, end) else { return direct(start, end, true) };
+        let Some((first, last)) = whole_units(start, end, GROUP_BYTES) else { return direct(start, end, true) };
         // The parts of the range before and after its whole groups, then
         // the whole groups by their sums, then the giants over it all.
         let (from, to) = (first * GROUP_BYTES, last * GROUP_BYTES);
@@ -1001,7 +1105,7 @@ impl LargeBlocks {
         if self.blocks.is_empty() || start >= end {
             return None;
         }
-        let Some((first, last)) = LargeBlocks::whole_groups(start, end) else {
+        let Some((first, last)) = whole_units(start, end, GROUP_BYTES) else {
             for (a, al) in self.overlapping(start, end, true) {
                 offer(part(a, al), a);
             }
@@ -1136,15 +1240,17 @@ impl Page {
         }
     }
 
-    /// Inserts `b` at position `i`. The block with the most bytes stays
-    /// the summary's unless the new one has more.
-    fn insert_block(&mut self, i: usize, b: (u64, Allocation)) {
+    /// Inserts `b` at position `i`, and counts it in `held`, its group's.
+    /// The block with the most bytes stays the summary's unless the new one
+    /// has more.
+    fn insert_block(&mut self, i: usize, b: (u64, Allocation), held: &mut Holdings) {
+        let bb = page_bytes(&b.1);
+        held.add(&b.1, bb);
         if let Page::Bare(meta) = *self {
             *self = Page::One(meta, b);
             return;
         }
         let r = self.rich();
-        let bb = page_bytes(&b.1);
         r.bytes += bb;
         if bb > r.top.2 {
             r.top = (b.1.stack, b.1.tid, bb);
@@ -1152,17 +1258,20 @@ impl Page {
         r.blocks.insert(i, b);
     }
 
-    /// Takes out the block at position `i`. When it was the one with the
-    /// most bytes, the next is found among the others.
-    fn remove_block(&mut self, i: usize) -> (u64, Allocation) {
+    /// Takes out the block at position `i`, and out of `held`, its group's.
+    /// When it was the one with the most bytes, the next is found among the
+    /// others.
+    fn remove_block(&mut self, i: usize, held: &mut Holdings) -> (u64, Allocation) {
         if let Page::One(meta, b) = *self {
             assert_eq!(i, 0, "no block {i} to remove");
+            held.remove(&b.1, page_bytes(&b.1));
             *self = Page::Bare(meta);
             return b;
         }
         let r = self.rich();
         let b = r.blocks.remove(i);
         let bb = page_bytes(&b.1);
+        held.remove(&b.1, bb);
         r.bytes -= bb;
         if r.top == (b.1.stack, b.1.tid, bb) {
             r.find_top();
@@ -1311,9 +1420,9 @@ fn by_address<'h>(
 }
 
 /// What a range of addresses holds, for one grid cell. Which site or
-/// thread holds the most of it is counted from the blocks themselves
-/// ([`Heap::overlapping`]): one site has many call stacks, and only the
-/// interface knows which stacks share a site's name.
+/// thread holds the most of it is told by [`Heap::for_each_holding`], by
+/// call stack rather than by site: one site has many call stacks, and only
+/// the interface knows which stacks share a site's name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeapSummary {
     pub allocated: u64,
@@ -1726,8 +1835,11 @@ impl Heap {
     /// Calls `f` with each live block that intersects `[start, end)`, in
     /// address order: its address, the block, and its bytes in the range
     /// ([`part_in`]). The blocks are those of [`Heap::overlapping`], visited
-    /// in plain loops: drawing a cell by who holds its bytes visits every
-    /// block of every cell on screen.
+    /// in plain loops: telling who holds the bytes of a cell visits each
+    /// block where the cell covers a group of pages in part
+    /// ([`Heap::for_each_holding`]), and every block of the cell when its
+    /// bytes are told apart by stack and thread at once (a thread's bytes by
+    /// site), which no tally holds.
     pub fn for_each_part(&self, start: u64, end: u64, mut f: impl FnMut(u64, &Allocation, u64)) {
         if start >= end {
             return;
@@ -1758,6 +1870,51 @@ impl Heap {
         }
         for (la, lal) in large {
             f(la, lal, part_in(la, lal, start, end));
+        }
+    }
+
+    /// Calls `f` with live bytes of `[start, end)` and the call stack or
+    /// thread holding them, as `by` tells them apart: for each group of 64
+    /// pages the range covers whole, each stack or thread with its bytes
+    /// there, from the group's tallies; elsewhere each block with its bytes
+    /// in the range ([`Heap::for_each_part`]). A stack or thread can come
+    /// several times. Added up, its bytes are those of its blocks in the
+    /// range, each block counting as [`part_in`] counts it.
+    ///
+    /// A cell of 256 KiB or more covers whole groups, and costs an entry
+    /// per stack or thread of each, however many blocks it holds.
+    pub fn for_each_holding(&self, start: u64, end: u64, by: HeldBy, mut f: impl FnMut(u32, u64)) {
+        let key = |al: &Allocation| match by {
+            HeldBy::Stack => al.stack,
+            HeldBy::Thread => holding_thread(al),
+        };
+        let Some((first, last)) = whole_units(start, end, GROUP_BYTES) else {
+            self.for_each_part(start, end, |_, al, bytes| f(key(al), bytes));
+            return;
+        };
+        let (from, to) = (first * GROUP_BYTES, last * GROUP_BYTES);
+        self.for_each_part(start, from, |_, al, bytes| f(key(al), bytes));
+        // The page records' blocks, then the blocks across pages shorter
+        // than a group by their parts in each.
+        let pages = self.pages.groups.range(first..last).map(|(_, g)| &g.held);
+        let large = self.large.groups.range(first..last).map(|(_, s)| &s.held);
+        for held in pages.chain(large) {
+            for (&k, &bytes) in held.by(by) {
+                f(k, u64::from(bytes));
+            }
+        }
+        self.giants_holding(from, to, by, &mut f);
+        self.for_each_part(to, end, |_, al, bytes| f(key(al), bytes));
+    }
+
+    /// Calls `f` with the bytes in `[start, end)` of each block of a group's
+    /// length or more, which no tally holds, and its stack or thread.
+    fn giants_holding(&self, start: u64, end: u64, by: HeldBy, f: &mut impl FnMut(u32, u64)) {
+        for (a, e) in self.large.giants_in(start, end) {
+            if let Some(al) = self.large.get(&a) {
+                let key = if by == HeldBy::Stack { al.stack } else { holding_thread(al) };
+                f(key, e.min(end) - a.max(start));
+            }
         }
     }
 
@@ -1882,8 +2039,9 @@ impl Heap {
         }
     }
 
-    /// For tests: makes the sums kept per group of pages again, from the
-    /// records and the blocks, and says where they differ from those kept.
+    /// For tests: makes the sums and holdings kept per group of pages again,
+    /// from the records and the blocks, and says where they differ from
+    /// those kept.
     #[doc(hidden)]
     pub fn check_sums(&self) -> Result<(), String> {
         let mut records = 0;
@@ -1891,8 +2049,11 @@ impl Heap {
             if g.pages.len() != g.mask.count_ones() as usize || g.pages.is_empty() {
                 return Err(format!("group {key:#x}: {} records for the mask {:#x}", g.pages.len(), g.mask));
             }
-            let mut want = Sums::default();
+            let (mut want, mut held) = (Sums::default(), Holdings::default());
             for page in &g.pages {
+                for (_, al) in page.blocks() {
+                    held.add(al, page_bytes(al));
+                }
                 let free: u32 = page.free().iter().map(|&(lo, hi)| u32::from(hi - lo)).sum();
                 if page.is_empty() || free != page.free_bytes() {
                     let slot = page.meta().slot;
@@ -1911,6 +2072,9 @@ impl Heap {
             }
             if want != g.sums {
                 return Err(format!("group {key:#x}: sums {:?}, but its records hold {want:?}", g.sums));
+            }
+            if held != *g.held {
+                return Err(format!("group {key:#x}: holdings {:?}, but its records hold {held:?}", g.held));
             }
             records += g.pages.len();
         }
@@ -1991,7 +2155,7 @@ impl Heap {
         self.pages.edit_or_make(
             p,
             || Page::fresh(large, free_pages, p),
-            |page| {
+            |page, _| {
                 if !page.meta().whole_free {
                     page.insert_free(lo, hi);
                 }
@@ -2044,8 +2208,9 @@ impl Heap {
     }
 
     /// Records a live block at `addr`, which nothing overlaps: in its page,
-    /// or with the large blocks if it crosses into another page. Its
-    /// tallies are the caller's.
+    /// or with the large blocks if it crosses into another page. The bytes
+    /// its group holds by stack and thread follow; the heap's tallies
+    /// (`total`, `sites`, `threads`) are the caller's.
     fn insert_block(&mut self, addr: u64, al: Allocation) {
         let end = addr + al.size.max(1);
         let (first, last) = (addr / PAGE_SIZE, (end - 1) / PAGE_SIZE);
@@ -2054,9 +2219,9 @@ impl Heap {
             self.pages.edit_or_make(
                 first,
                 || Page::fresh(large, free_pages, first),
-                |page| {
+                |page, held| {
                     let i = page.blocks().partition_point(|(a, _)| *a < addr);
-                    page.insert_block(i, (addr, al));
+                    page.insert_block(i, (addr, al), held);
                 },
             );
         } else {
@@ -2066,12 +2231,13 @@ impl Heap {
         self.count += 1;
     }
 
-    /// Takes the live block at `addr` out. Its tallies are the caller's.
+    /// Takes the live block at `addr` out, and out of the bytes its group
+    /// holds by stack and thread. The heap's tallies are the caller's.
     fn remove_block(&mut self, addr: u64) -> Option<Allocation> {
         let p = addr / PAGE_SIZE;
-        let local = self.pages.edit(p, |page| {
+        let local = self.pages.edit(p, |page, held| {
             let i = page.blocks().binary_search_by_key(&addr, |(a, _)| *a).ok()?;
-            Some(page.remove_block(i).1)
+            Some(page.remove_block(i, held).1)
         });
         if let Some(al) = local.flatten() {
             self.count -= 1;
@@ -2170,7 +2336,7 @@ impl Heap {
         let done = self.pages.edit_or_make(
             p,
             || Page::fresh(large, free_pages, p),
-            |page| {
+            |page, held| {
                 // Blocks do not overlap, so the last one starting before
                 // `end` is the only one that may reach `addr`, among the
                 // page's own blocks and among the large ones.
@@ -2196,7 +2362,7 @@ impl Heap {
                 } else {
                     page.remove_free(lo, hi);
                 }
-                page.insert_block(i, (addr, al));
+                page.insert_block(i, (addr, al), held);
                 Some(whole_free)
             },
         );
@@ -2308,14 +2474,14 @@ impl Heap {
     fn free_in_one_page(&mut self, addr: u64, ts: u64) -> Option<Allocation> {
         let p = addr / PAGE_SIZE;
         let base = p * PAGE_SIZE;
-        let al = self.pages.edit(p, |page| {
+        let al = self.pages.edit(p, |page, held| {
             let i = page.blocks().binary_search_by_key(&addr, |(a, _)| *a).ok()?;
             let al = page.blocks()[i].1;
             let end = addr + al.size.max(1);
             if al.born_ns > ts {
                 return None;
             }
-            page.remove_block(i);
+            page.remove_block(i, held);
             if !page.meta().whole_free {
                 page.insert_free((addr - base) as u16, (end - base) as u16);
             }
@@ -3220,6 +3386,105 @@ mod tests {
                 assert_eq!(h.largest_block(start, end), largest_by_pages(&h, start, end), "{start:#x}..{end:#x}");
             }
         }
+    }
+
+    /// Bytes by stack or thread in `[start, end)`, from the tallies where the
+    /// range covers whole groups.
+    fn holdings(h: &Heap, start: u64, end: u64, by: HeldBy) -> BTreeMap<u32, u64> {
+        let mut held = BTreeMap::new();
+        h.for_each_holding(start, end, by, |k, bytes| *held.entry(k).or_default() += bytes);
+        held
+    }
+
+    /// The same, from the blocks one by one.
+    fn holdings_by_blocks(h: &Heap, start: u64, end: u64, by: HeldBy) -> BTreeMap<u32, u64> {
+        let mut held = BTreeMap::new();
+        h.for_each_part(start, end, |_, al, bytes| {
+            let k = if by == HeldBy::Stack { al.stack } else { holding_thread(al) };
+            *held.entry(k).or_default() += bytes;
+        });
+        held
+    }
+
+    /// Who holds the bytes of a range, read from the tallies of the groups
+    /// it covers whole, is who holds them block by block: for blocks within
+    /// a page, across pages and of a group's length or more, blocks a heap
+    /// walk found (of no thread), and ranges that start and end inside
+    /// groups.
+    #[test]
+    fn holdings_of_whole_groups_are_those_of_their_blocks() {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        // 28 groups, 7 MiB, starting halfway into a group, for cells of up
+        // to 8 MiB.
+        const MIB: u64 = 1 << 20;
+        let base = 0x4000_0000u64 + 3 * GROUP_BYTES + GROUP_BYTES / 2;
+        let span = 28 * GROUP_BYTES;
+        let mut h = Heap::default();
+        let mut ts = 100;
+        for step in 0..6_000 {
+            ts += 1 + next(10);
+            let addr = base + 16 * next(span / 16);
+            match next(20) {
+                0..=10 => {
+                    let size = match next(16) {
+                        0 => GROUP_BYTES + next(2 * GROUP_BYTES),
+                        1..=2 => 1 + next(GROUP_BYTES),
+                        3..=5 => 1 + next(3 * PAGE_SIZE),
+                        _ => next(500),
+                    };
+                    h.alloc(addr, size, 1 + next(3) as u32, 1 + next(7) as u32, ts);
+                }
+                11..=16 => {
+                    let a = h.next_after(addr).map_or(addr, |(a, _)| a);
+                    h.free(a, None, 1, ts);
+                }
+                17 => h.forget_range(addr, addr + next(2 * MIB), ts),
+                _ => {
+                    use crate::walk::Chunk;
+                    let chunks = if next(4) == 0 { GROUP_BYTES / 8 } else { 300 };
+                    let size = 32 + 16 * next(chunks);
+                    let state = match next(3) {
+                        0 => ChunkState::Binned,
+                        1 => ChunkState::InUse,
+                        _ => ChunkState::TcacheStruct { tid: 2 },
+                    };
+                    let chunks = vec![Chunk { addr, size, state }];
+                    h.apply_walk(&HeapWalk { regions: vec![(addr, addr + size)], chunks, ..HeapWalk::default() }, ts);
+                }
+            }
+            h.check_sums().unwrap_or_else(|e| panic!("step {step}: {e}"));
+            if step % 293 != 0 {
+                continue;
+            }
+            for cell in [PAGE_SIZE, GROUP_BYTES, 2 * GROUP_BYTES, 2 * MIB, 4 * MIB, 8 * MIB] {
+                let first = (base - 2 * MIB) / cell * cell;
+                for start in (first..base + span + 2 * MIB).step_by(cell as usize) {
+                    for by in [HeldBy::Stack, HeldBy::Thread] {
+                        let end = start + cell;
+                        let (got, want) = (holdings(&h, start, end, by), holdings_by_blocks(&h, start, end, by));
+                        assert_eq!(got, want, "{by:?} in {start:#x}+{cell:#x} at step {step}");
+                    }
+                }
+            }
+            for _ in 0..40 {
+                let start = base - PAGE_SIZE + next(span);
+                let end = start + 1 + next(6 * MIB);
+                for by in [HeldBy::Stack, HeldBy::Thread] {
+                    assert_eq!(
+                        holdings(&h, start, end, by),
+                        holdings_by_blocks(&h, start, end, by),
+                        "{start:#x}..{end:#x}"
+                    );
+                }
+            }
+        }
+        assert!(h.allocations().any(|(_, al)| al.stack == TCACHE_STRUCT && holding_thread(al) == 0));
     }
 
     /// The largest block of a range of whole groups is the longest of a

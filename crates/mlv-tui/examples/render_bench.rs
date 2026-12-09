@@ -11,10 +11,12 @@
 //! stacks that share 20 sites, from 8 threads, laid out as glibc cuts
 //! chunks: it draws whole frames of 250 × 70 at the overview's granularity,
 //! by site and by thread, and at 4 KiB a cell by site. Each cell is drawn as
-//! the site or thread with the most bytes in it, counted from its blocks.
-//! Then the hex view over those blocks, by site, with memory in which every
-//! word points into the heap: each byte's block and each pointer's target
-//! are colored.
+//! the site or thread with the most bytes in it, counted from the bytes
+//! each group of 64 pages holds by stack and by thread where the cell
+//! covers whole groups, and from its blocks elsewhere: at the overview, 128
+//! KiB a cell, from the blocks. Then the hex view over those blocks, by
+//! site, with memory in which every word points into the heap: each byte's
+//! block and each pointer's target are colored.
 //!
 //! A third model holds what a churn leaves, as ingest_bench churns: four
 //! threads allocate two million blocks of 16 to 215 bytes, 256 bytes apart,

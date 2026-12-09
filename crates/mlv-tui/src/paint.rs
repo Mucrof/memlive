@@ -381,9 +381,9 @@ impl<'a> Painter<'a> {
         };
         let hue = match app.color_mode {
             ColorMode::Age | ColorMode::Size => {
-                let largest = match counted {
-                    Some(held) if app.solo.is_some() => held.largest,
-                    _ => self.view.heap().largest_block(addr, end),
+                let largest = match app.solo {
+                    Some(_) => self.holders.largest(addr, end),
+                    None => self.view.heap().largest_block(addr, end),
                 };
                 match largest {
                     // Found by a heap walk: no time of birth to color by
