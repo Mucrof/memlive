@@ -1735,8 +1735,8 @@ struct CallCounts {
 const COST_EVERY: Duration = Duration::from_secs(1);
 
 /// How often records are collected. The kernel side does not wake the
-/// reader for each record (only when a lot is waiting), so this is also the
-/// usual delay before an event is seen.
+/// reader for each record (only when a lot is waiting, and at a program's
+/// start), so this is also the usual delay before an event is seen.
 const POLL_MS: i32 = 10;
 
 const CLONE_VM: u64 = 0x100;
@@ -1766,10 +1766,10 @@ impl Reader {
             }
             // The target's execs among the records, handled in their order
             // once they are read (the ring is borrowed meanwhile); their
-            // events carry each exec's time, which orders them. The records
-            // of several milliseconds are read at once, which can hold two
-            // execs: memlive's launch of a program, and that program's own
-            // exec when it starts another at once, as env does.
+            // events carry each exec's time, which orders them. Each exec
+            // wakes the reader, but one read can still hold two: memlive's
+            // launch of a program, and that program's own exec when it
+            // starts another before the reader has taken the first.
             let mut execs = Vec::new();
             // At most a batch per round, as the pipeline's stages take
             // them: under a steady stream the ring never empties, and the

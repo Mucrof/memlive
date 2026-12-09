@@ -404,7 +404,11 @@ switches between them.
 ### Exec
 
 When the program executes another program, the timeline gets a mark with
-the new program's name, and memlive goes on watching it.
+the new program's name, and memlive goes on watching it. Each program's
+call stacks are named from the files that program mapped, never from the
+next one's: a program that executes another within milliseconds of its
+start, before memlive has read what it mapped, can keep some frames as
+addresses.
 
 ## With or without root
 

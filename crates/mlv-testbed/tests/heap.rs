@@ -243,10 +243,19 @@ fn launch_traced(
     args: &[&str],
     cfg: impl FnOnce(TraceConfig) -> TraceConfig,
 ) -> (std::process::Child, Tracer, mpsc::Receiver<mlv_core::Message>) {
-    let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
-    let libc = objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| p.to_string_lossy().into_owned());
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    launch_command_traced(program, cmd, cfg)
+}
+
+/// As [`launch_traced`], with `cmd`, a command that runs `program`.
+fn launch_command_traced(
+    program: &str,
+    cmd: Command,
+    cfg: impl FnOnce(TraceConfig) -> TraceConfig,
+) -> (std::process::Child, Tracer, mpsc::Receiver<mlv_core::Message>) {
+    let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
+    let libc = objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| p.to_string_lossy().into_owned());
     let held = mlv_proc::launch::spawn_held(cmd, Vec::new()).expect("forking the program");
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let base = TraceConfig {
@@ -393,15 +402,15 @@ fn a_free_repeated_at_once_is_counted() {
 }
 
 /// A launched program that keeps blocks and starts another at once, as env
-/// does, traced with uprobes. The reader takes the records of several
-/// milliseconds at a time, which then hold two execs: memlive's launch of
-/// the program, and the program's own exec. Each is handled. The launch is
-/// no new epoch; the exec is one, named after the program started, and the
-/// heap starts over there, without the first program's blocks. Taken for
-/// one, the two would mark the launch as the epoch, under the first
+/// does, traced with uprobes. There are two execs: memlive's launch of the
+/// program, and the program's own exec. Each wakes the reader, which can
+/// still take both in one read when it is late. Each is handled. The launch
+/// is no new epoch; the exec is one, named after the program started, and
+/// the heap starts over there, without the first program's blocks. Taken
+/// for one, the two would mark the launch as the epoch, under the first
 /// program's name, and the exec would not start the heap over nor have the
-/// new program's C library checked. Three launches, since the reader can
-/// also look between the two execs.
+/// new program's C library checked. Three launches, since when the reader
+/// looks varies.
 #[test]
 fn a_program_started_by_another_at_once_starts_an_epoch_of_its_own() {
     use mlv_core::{Body, Message};
@@ -439,5 +448,79 @@ fn a_program_started_by_another_at_once_starts_an_epoch_of_its_own() {
         assert_eq!(seen, 100, "execs' blocks were traced");
         assert_eq!(epochs, ["heap-workers"], "the epochs");
         assert_eq!(kept, 0, "blocks of execs live after it executed heap-workers");
+    }
+}
+
+/// A program started at once by another, with addresses not randomized,
+/// as under a debugger: a first `execs`, once its own stacks are named,
+/// starts a second, which keeps its blocks and starts heap-workers a few
+/// milliseconds after its own start. Each exec record wakes the reader and
+/// says who the program is, so memlive reads the second `execs`'s mappings
+/// while it runs and keeps that reading: the stack of its blocks has its
+/// main named. Its C library's frames are named from a later reading, or
+/// stand as addresses when that reading shows heap-workers, which maps
+/// libstdc++ where `execs` had the C library: never with names of
+/// heap-workers. A reading taken without that check would name them so,
+/// and one refused for a wrong identity would leave main as an address.
+/// Three launches, since when the reader looks varies.
+#[test]
+fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
+    use mlv_core::{Body, Message};
+    use std::os::unix::process::CommandExt;
+    let (Some(execs), Some(heap_workers)) = (built!("MLV_EXECS"), built!("MLV_HEAP_WORKERS")) else { return };
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    // The names `execs`'s frames may have, from its own files: the blocks
+    // are allocated in main.
+    let own = |f: &str| {
+        f.starts_with("0x") || ["main", "_start"].contains(&f) || f.starts_with("__libc_start") || f.contains("malloc")
+    };
+    for run in 1..=3 {
+        let mut cmd = Command::new(execs);
+        cmd.args(["--wait", "200", execs, heap_workers]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        // SAFETY: personality is a system call, safe between fork and exec,
+        // and the closure touches nothing of the parent's.
+        unsafe {
+            cmd.pre_exec(|| {
+                let persona = libc::personality(0xffff_ffff) as libc::c_ulong;
+                libc::personality(persona | libc::ADDR_NO_RANDOMIZE as libc::c_ulong);
+                Ok(())
+            });
+        }
+        let (mut child, tracer, rx) = launch_command_traced(execs, cmd, |cfg| cfg);
+        // The epochs with their times (the second `execs`, then
+        // heap-workers), the blocks of 4243 bytes with theirs, and the names
+        // of the stacks.
+        let (mut epochs, mut blocks, mut names) = (Vec::new(), Vec::new(), std::collections::HashMap::new());
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if let Ok(Message::Events(batch)) = rx.recv_timeout(left) {
+                for e in batch {
+                    match e.body {
+                        Body::Exec { name } => epochs.push((e.ts_ns, name.to_string())),
+                        Body::Alloc { size: 4243, stack, .. } => blocks.push((e.ts_ns, stack)),
+                        Body::StackNames { id, names: n } => {
+                            names.insert(id, n);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(rx);
+        drop(tracer);
+        let programs: Vec<&str> = epochs.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(programs, ["execs", "heap-workers"], "run {run}: the epochs");
+        let second = epochs[0].0..epochs[1].0;
+        let stacks: Vec<_> = blocks.iter().filter(|(ts, _)| second.contains(ts)).map(|(_, s)| *s).collect();
+        assert_eq!(stacks.len(), 100, "run {run}: the blocks of the second execs");
+        let n = names.get(&stacks[0]).unwrap_or_else(|| panic!("run {run}: stack {} was not named", stacks[0]));
+        eprintln!("run {run}: the stack of the second execs' blocks, named {n:?}");
+        assert!(stacks.iter().all(|s| *s == stacks[0]), "run {run}: one stack for the blocks of main");
+        assert_eq!(n.first().map(|f| &**f), Some("main"), "run {run}: main named from the program's own mappings");
+        assert!(n.iter().all(|f| own(f)), "run {run}: named from another program's mappings: {n:?}");
     }
 }

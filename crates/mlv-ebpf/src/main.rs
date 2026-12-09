@@ -136,7 +136,8 @@ fn tracked() -> Option<(u32, u32, u32)> {
 /// Waking the reader for every record would cost an interrupt-time wakeup
 /// per traced system call, and the reader would handle records one by one.
 /// Instead records are written silently and the reader collects them every
-/// few milliseconds, unless this much is already waiting.
+/// few milliseconds, unless this much is already waiting. A program's start
+/// wakes it at once (see `sched_process_exec`).
 const WAKE_ABOVE_BYTES: u64 = 1 << 20;
 const BPF_RB_NO_WAKEUP: u64 = 1;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
@@ -246,6 +247,14 @@ fn emit(r: &Record, slot: u32) {
 #[inline(always)]
 fn emit_thread(r: &Record) {
     emit(r, lost::thread_ring(r.kind));
+}
+
+/// As [`emit_thread`], waking the reader at once.
+#[inline(always)]
+fn emit_thread_now(r: &Record) {
+    if EVENTS.output(r, BPF_RB_FORCE_WAKEUP).is_err() {
+        count_lost(lost::thread_ring(r.kind));
+    }
 }
 
 /// Who the program the current task runs is, as an exec record says it:
@@ -596,11 +605,12 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let name = bpf_get_current_comm().unwrap_or_default();
     let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
     let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
-    // Who the program is: the user side reads the program's mappings to
-    // name its call stacks, and the identity tells those mappings from the
-    // next program's, should this one execute another first.
+    // Who the program is, and the reader woken at once: the user side reads
+    // the program's mappings to name its call stacks, as soon as it learns
+    // of the start. The identity tells those mappings from the next
+    // program's, should this one execute another first.
     let [vdso, inode] = program_identity();
-    emit_thread(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, vdso, inode]));
+    emit_thread_now(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, vdso, inode]));
     0
 }
 
