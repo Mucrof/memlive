@@ -20,7 +20,8 @@
 //!   little late and some so late that they arrive after newer events were
 //!   released (stragglers), the model ends in the same state as in order;
 //! - after every event, whatever the order, the model is consistent: no two
-//!   mappings or blocks overlap, and its totals add up.
+//!   mappings or blocks overlap, its totals add up, and so do the sums the
+//!   heap keeps per group of pages.
 //!
 //! `PROPTEST_CASES` sets how many histories are tried (default 1000).
 
@@ -586,7 +587,7 @@ fn check_invariants(m: &Model) -> Result<(), String> {
     if sites != (bytes, count) || threads != (bytes, count) {
         return Err(format!("live per site {sites:?} and per thread {threads:?}, but {bytes} B in {count} blocks"));
     }
-    Ok(())
+    heap.check_sums()
 }
 
 fn apply_in_order(history: &[Event]) -> Result<Model, String> {

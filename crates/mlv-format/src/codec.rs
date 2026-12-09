@@ -186,6 +186,38 @@ mod tests {
         assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
     }
 
+    /// The sums the heap keeps per group of pages are not stored either:
+    /// read back, they are made again from the pages and the blocks, so
+    /// that a cell summed a group at a time shows what it showed.
+    #[test]
+    fn a_keyframe_brings_back_the_sums_of_each_group_of_pages() {
+        let mut model = Model::default();
+        model.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+        let base = 0x7f00_0000_0000u64;
+        let alloc = |addr, size| Body::Alloc { addr, size, stack: 1 };
+        // Small blocks, one freed; a block across two pages; a block of
+        // 1 MiB, longer than a group of pages.
+        for (i, body) in [
+            alloc(base + 0x10, 100),
+            alloc(base + 0x100, 300),
+            alloc(base + 0xf00, 0x300),
+            alloc(base + 0x4_0000, 1 << 20),
+            Body::Free { addr: base + 0x10, size: None, stack: 0 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            model.apply(Event::new(2 + i as u64, Source::Agent, body));
+        }
+        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        back.heap().check_sums().unwrap();
+        for (start, len) in [(base, 1 << 18), (base, 1 << 21), (base + 0x4_0000, 1 << 18)] {
+            assert_eq!(back.heap().summary(start, start + len), model.heap().summary(start, start + len));
+            assert_eq!(back.heap().largest_block(start, start + len), model.heap().largest_block(start, start + len));
+        }
+        assert_eq!(back.heap().summary(base, base + (1 << 21)).known_free, 100);
+    }
+
     /// A keyframe holds the sites its writer's rule chose, which a reader
     /// given another rule must not show: each is chosen again, by the
     /// rule of the process that reads (here the built-in one, which this
