@@ -16,6 +16,19 @@
 //! word points into the heap: each byte's block and each pointer's target
 //! are colored.
 //!
+//! A third model holds what a churn leaves, as ingest_bench churns: four
+//! threads allocate two million blocks of 16 to 215 bytes, 256 bytes apart,
+//! each thread keeping 64 and freeing one as it allocates the next. About
+//! 490 MiB then hold 256 live blocks and two million freed ranges, all
+//! changed less than a second before the moment shown: whole frames of
+//! 200 × 60 with the heap fitted on screen, in the kind mode, with and
+//! without flashes.
+//!
+//! A fourth holds 4 GiB of heap with 4 million live blocks of 16 bytes to 4
+//! KiB, a freed block before one in four of them, and nearly a fifth of
+//! them crossing into the next page: whole frames of 250 × 70 with the heap
+//! fitted on screen, in the kind, age and site modes.
+//!
 //! With a recording, such as a minute of the busy testbed
 //! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
 //! recording as `memlive replay` does and draws whole frames of 250 × 70 in
@@ -103,6 +116,8 @@ fn main() {
         println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible)", 1.0 / per.as_secs_f64());
     }
     heap_of_blocks();
+    churned_heap();
+    large_heap();
     if let Some(path) = std::env::args().nth(1) {
         recording(&path);
     }
@@ -206,6 +221,156 @@ fn heap_of_blocks() {
         "{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), every word a pointer",
         1.0 / per.as_secs_f64()
     );
+}
+
+/// Draws `FRAMES` frames of `app` on `term` after a first one, and prints
+/// the time a frame took.
+fn time_frames(label: &str, app: &mut App, term: &mut Terminal<TestBackend>) {
+    const FRAMES: u32 = 10;
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let t = Instant::now();
+    for _ in 0..FRAMES {
+        term.draw(|f| ui::draw(f, app)).unwrap();
+    }
+    let per = t.elapsed() / FRAMES;
+    let cell = mlv_core::units::format_size(app.grid.bytes_per_cell);
+    println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), {cell} a cell", 1.0 / per.as_secs_f64());
+}
+
+/// Frames of the heap that ingest_bench's churn leaves.
+fn churned_heap() {
+    let threads = 4u64;
+    let pairs = 2_000_000u64;
+    let mut events = Vec::with_capacity(2 * pairs as usize + 1);
+    events.push(Event::new(0, Source::Agent, Body::HeapTraced { from_start: true }));
+    let mut slots = vec![0u64; (threads * 64) as usize];
+    let (mut next_addr, mut ts, mut rng) = (0x5555_0000_0000u64, 1_000u64, 0x1234_5678u64);
+    for i in 0..pairs {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let t = i % threads;
+        let k = (t * 64 + (rng % 64)) as usize;
+        ts += 150;
+        let tid = t as u32 + 1;
+        if slots[k] != 0 {
+            let body = Body::Free { addr: slots[k], size: None, stack: mlv_core::heap::NO_STACK };
+            events.push(Event { ts_ns: ts, tid, src: Source::Agent, body });
+        }
+        next_addr += 256;
+        slots[k] = next_addr;
+        let body = Body::Alloc { addr: next_addr, size: 16 + rng % 200, stack: (rng % 5) as u32 + 1 };
+        events.push(Event { ts_ns: ts + 75, tid, src: Source::Agent, body });
+    }
+    let mut app = App::new(TargetSummary::default());
+    app.truecolor = true;
+    // Flashes note every change from the start, so that turning them on
+    // finds the last second's.
+    app.grid.flashes = true;
+    for batch in events.chunks(8192) {
+        app.ingest(Message::Events(batch.to_vec()));
+    }
+    let perms = Perms::parse("rw-p").unwrap();
+    let (start, end) = (0x5555_0000_0000u64, 0x5555_0000_0000u64 + (pairs << 8) + (1 << 20));
+    let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) };
+    app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::map(vma))]));
+    println!(
+        "a churned heap of {} live blocks over {} MiB, {} changes in the last second",
+        app.view().heap().len(),
+        (end - start) >> 20,
+        app.flashes.len()
+    );
+    let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
+    app.grid.fit = true;
+    for on in [false, true] {
+        app.grid.flashes = on;
+        let label = if on { "200x60, churned, flashes on" } else { "200x60, churned, flashes off" };
+        time_frames(label, &mut app, &mut term);
+    }
+}
+
+/// Frames of 4 GiB of heap holding 4 million blocks.
+fn large_heap() {
+    const BLOCKS: u64 = 4_000_000;
+    const SPAN: u64 = 4 * GIB;
+    let perms = Perms::parse("rw-p").unwrap();
+    let vma = Vma {
+        start: BASE,
+        end: BASE + SPAN,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    let present = PageFlags(PageFlags::PRESENT);
+    let runs = vec![PageRun { start: BASE, end: BASE + SPAN, flags: present }];
+    let mut events = vec![
+        Event::new(1, Source::ProcPoll, Body::map(vma)),
+        Event::new(1, Source::PageScan, Body::PageRuns { start: BASE, end: BASE + SPAN, runs }),
+        Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }),
+    ];
+    for id in 1..=48u32 {
+        let names = vec!["malloc".into(), format!("Site{}::make()", id % 20).into()];
+        events.push(Event::new(1, Source::Agent, Body::StackNames { id, names }));
+    }
+    let mut app = App::new(TargetSummary::default());
+    app.truecolor = true;
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let (mut chunk, mut ts) = (BASE, 2u64);
+    let mut crossing = 0u64;
+    for _ in 0..BLOCKS {
+        let size = match next(20) {
+            0..=11 => 16 + next(240),
+            12..=17 => 256 + next(1792),
+            _ => 2048 + next(2048),
+        };
+        let (tid, stack) = (100 + next(8) as u32, 1 + next(48) as u32);
+        // One block in four has a block before it that is freed at once.
+        if next(4) == 0 {
+            let addr = chunk + 16;
+            let alloc = Body::Alloc { addr, size, stack };
+            events.push(Event { ts_ns: ts, tid, src: Source::Agent, body: alloc });
+            let free = Body::Free { addr, size: None, stack: mlv_core::heap::NO_STACK };
+            events.push(Event { ts_ns: ts + 1, tid, src: Source::Agent, body: free });
+            ts += 2;
+            chunk += (size + 8).div_ceil(16) * 16;
+        }
+        let addr = chunk + 16;
+        crossing += (addr / PAGE_SIZE != (addr + size - 1) / PAGE_SIZE) as u64;
+        events.push(Event { ts_ns: ts, tid, src: Source::Agent, body: Body::Alloc { addr, size, stack } });
+        ts += 1;
+        chunk += (size + 8).div_ceil(16) * 16 + 16 * next(8);
+        if events.len() >= 1 << 16 {
+            app.ingest(Message::Events(std::mem::take(&mut events)));
+        }
+    }
+    app.ingest(Message::Events(events));
+    assert!(chunk <= BASE + SPAN, "the blocks fit the mapping");
+    println!(
+        "a heap of {} blocks over {} GiB, {crossing} of them crossing into the next page, its last block ending \
+         {:.2} GiB in",
+        app.view().heap().len(),
+        SPAN / GIB,
+        (chunk - BASE) as f64 / GIB as f64
+    );
+    let mut term = Terminal::new(TestBackend::new(250, 70)).unwrap();
+    app.grid.fit = true;
+    for (label, mode) in [
+        ("250x70, 4 GiB, kind mode", ColorMode::Kind),
+        ("250x70, 4 GiB, age mode", ColorMode::Age),
+        ("250x70, 4 GiB, site mode", ColorMode::Site),
+    ] {
+        app.color_mode = mode;
+        time_frames(label, &mut app, &mut term);
+    }
 }
 
 /// Memory in which every word points somewhere into `[base, base + span)`.

@@ -3,13 +3,12 @@
 //! against applying the events to a model alone. A churn of 4 threads,
 //! each keeping 64 blocks and replacing one per call, as in mlv-core's
 //! `apply_bench`. `cargo run --release -p mlv-tui --example ingest_bench`.
+//! render_bench draws the heap this churn leaves.
 
 use std::time::Instant;
 
 use mlv_core::{Body, Event, Message, Model, Source};
-use mlv_tui::{App, TargetSummary, ui};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
+use mlv_tui::{App, TargetSummary};
 
 fn churn(pairs: u64) -> Vec<Event> {
     let threads = 4u64;
@@ -77,29 +76,5 @@ fn main() {
              ({copy:.0} of which copying the batches), {flashing:.0} ns with flashes ({} ranges kept)",
             app.flashes.len()
         );
-        // Drawing the whole heap on one screen, with and without them.
-        let perms = mlv_core::Perms::parse("rw-p").unwrap();
-        let (start, end) = (0x5555_0000_0000u64, 0x5555_0000_0000u64 + (2_000_000 << 8) + (1 << 20));
-        let vma = mlv_core::Vma {
-            start,
-            end,
-            perms,
-            offset: 0,
-            dev: (0, 0),
-            inode: 0,
-            name: None,
-            kind: mlv_core::VmaKind::Anon,
-        };
-        app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::map(vma))]));
-        let mut term = Terminal::new(TestBackend::new(200, 60)).unwrap();
-        for on in [false, true] {
-            app.grid.flashes = on;
-            term.draw(|f| ui::draw(f, &mut app)).unwrap();
-            let start = Instant::now();
-            for _ in 0..10 {
-                term.draw(|f| ui::draw(f, &mut app)).unwrap();
-            }
-            println!("  a frame of the heap, flashes {}: {:?}", if on { "on" } else { "off" }, start.elapsed() / 10);
-        }
     }
 }
