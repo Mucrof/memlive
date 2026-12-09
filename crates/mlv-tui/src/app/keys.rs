@@ -33,7 +33,8 @@ impl App {
     /// moves that cell to another column, since every row starts at a
     /// multiple of its size. Without the hold, each turn would zoom at
     /// whatever cell then lay under the pointer, and the view would drift
-    /// away from the place pointed at.
+    /// away from the place pointed at. Zooming in, the cursor lands inside
+    /// the cell where `z` says, as with `+`.
     pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
         if ev.kind == MouseEventKind::Moved {
             // A pointer moved to another cell points anew.
@@ -70,11 +71,17 @@ impl App {
                 if on_map {
                     let held = self.grid.cursor.is_some_and(|c| self.wheel_at == Some((ev.column, ev.row, c)));
                     if !held {
-                        // Aimed at the cell's start, zooming out and back in
-                        // returns to this cell, not to the start of the
-                        // larger cell that holds it.
+                        // An address `g` went to in this cell stays the aim.
+                        // Zooming out, the aim is the cell's start, so that
+                        // zooming back in returns to this cell, not to where
+                        // `z` would land in the larger cell that holds it.
+                        // Zooming in, no other aim: the cursor lands where
+                        // `z` says, as with `+`.
                         let Some(addr) = cell else { return false };
-                        (self.grid.cursor, self.grid.aim) = (Some(addr), Some(addr));
+                        let end = addr.saturating_add(self.grid.bytes_per_cell);
+                        let aim = self.grid.aim.filter(|a| (addr..end).contains(a));
+                        self.grid.cursor = Some(addr);
+                        self.grid.aim = if up { aim } else { aim.or(Some(addr)) };
                     }
                     if up {
                         self.zoom_in()
@@ -261,6 +268,7 @@ impl App {
             KeyCode::Char('+') | KeyCode::Enter => self.zoom_in(),
             KeyCode::Char('-') => self.zoom_out(),
             KeyCode::Backspace => self.zoom_back(),
+            KeyCode::Char('z') => self.cycle_landing(),
             KeyCode::Char('0') => self.fit_overview(),
             KeyCode::Char('Z') if self.selection.is_some() => self.fit_selection(),
             KeyCode::Char('Z') => self.fit_vma(),

@@ -325,6 +325,15 @@ impl<'h> Holders<'h> {
         self.tied[0]
     }
 
+    /// The address of the first block of `[start, end)` that solo mode
+    /// keeps, in address order: any block without a solo. A block that
+    /// reaches into the range starts before `start`. It visits the blocks
+    /// up to that one.
+    pub fn first_kept(&mut self, start: u64, end: u64) -> Option<u64> {
+        let heap = self.heap;
+        heap.overlapping(start, end).find(|(_, al)| self.keeps(al)).map(|(a, _)| a)
+    }
+
     /// The block counted with the most bytes in `[start, end)`, the first of
     /// equals: of all its blocks, or in solo mode of the chosen ones. It
     /// visits every block there.

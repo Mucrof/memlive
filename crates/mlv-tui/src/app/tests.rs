@@ -308,6 +308,117 @@ fn zooming_in_after_goto_closes_in_on_the_address() {
     assert_eq!(app.grid.cursor, Some(0x124000));
 }
 
+/// A cell of 128 KiB whose mapping starts 96 KiB in: zooming in puts the
+/// cursor on the mapping's first cell of 32 KiB, not on the empty one at
+/// the cell's start, and says so. Backspace lands there too. `z` goes
+/// through the other ways: the first mapped byte, which is the same here,
+/// and the cell's start, as zooming in did before.
+#[test]
+fn zooming_in_lands_on_the_first_data_of_the_cell() {
+    let heap = 0x62cd_8939_8000;
+    let mut app = app_with(&[(heap, heap + 0x40000, "")]);
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 128 * 1024;
+    app.prepare_grid(16, 10);
+    let cell = 0x62cd_8938_0000;
+    app.grid.cursor = Some(cell);
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!((app.grid.bytes_per_cell, app.grid.cursor), (32 * 1024, Some(heap)));
+    assert_eq!(
+        app.status(),
+        Some(
+            "cursor on the cell's first mapped memory, 96 KiB in, at 0x62cd89398000 (z changes where zooming in lands)"
+        )
+    );
+    app.handle_key(key(KeyCode::Char('-')));
+    assert_eq!(app.grid.cursor, Some(cell));
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!((app.grid.bytes_per_cell, app.grid.cursor), (32 * 1024, Some(heap)), "Backspace lands alike");
+    let zoom_from_the_cell = |app: &mut App| {
+        app.handle_key(key(KeyCode::Char('-')));
+        app.clear_status();
+        app.handle_key(key(KeyCode::Char('+')));
+        app.grid.cursor
+    };
+    app.handle_key(key(KeyCode::Char('z')));
+    assert_eq!(app.grid.landing, Landing::Mapped);
+    assert_eq!(
+        app.status(),
+        Some("zooming in lands on the cell's first mapped byte, whatever the mapping holds (z changes it)")
+    );
+    assert_eq!(zoom_from_the_cell(&mut app), Some(heap));
+    app.handle_key(key(KeyCode::Char('z')));
+    assert_eq!(app.grid.landing, Landing::Address);
+    assert_eq!(zoom_from_the_cell(&mut app), Some(cell), "at the cell's start, whatever it holds");
+    assert_eq!(app.status(), None, "nothing to say where the cursor kept its address");
+    app.handle_key(key(KeyCode::Char('z')));
+    assert_eq!(app.grid.landing, Landing::Data, "z goes round");
+    assert_eq!(zoom_from_the_cell(&mut app), Some(heap));
+}
+
+/// Memory without access holds no data: zooming in on the first data goes
+/// past a guard page to the memory after it, while the first mapped byte
+/// is the guard's. A cell holding nothing but a reservation lands on it,
+/// rather than on the unmapped memory before it.
+#[test]
+fn the_first_data_is_past_memory_without_access() {
+    let mut app = app_with(&[(0x108000, 0x120000, "")]);
+    for (start, end) in [(0x104000, 0x108000), (0x134000, 0x140000)] {
+        let perms = Perms::parse("---p").unwrap();
+        let kind = classify(perms, 0, None);
+        let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind, name: None };
+        app.apply_live(Event::new(0, Source::ProcPoll, Body::map(vma)));
+    }
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 64 * 1024;
+    app.prepare_grid(16, 10);
+    let zoom_at = |app: &mut App, cell: u64| {
+        app.grid.bytes_per_cell = 64 * 1024;
+        app.grid.cursor = Some(cell);
+        app.handle_key(key(KeyCode::Char('+')));
+        app.grid.cursor
+    };
+    assert_eq!(zoom_at(&mut app, 0x100000), Some(0x108000), "past the guard");
+    assert_eq!(zoom_at(&mut app, 0x130000), Some(0x134000), "on the reservation");
+    app.grid.landing = Landing::Mapped;
+    assert_eq!(zoom_at(&mut app, 0x100000), Some(0x104000), "the first mapped byte is the guard's");
+}
+
+/// In the allocator's memory, mapped from its start, the first data is
+/// the first live block: zooming in goes past the free memory before it.
+/// In solo mode it is the first block the solo keeps. The first mapped
+/// byte is the cell's start.
+#[test]
+fn in_the_heap_zooming_in_lands_on_the_first_live_block() {
+    use crate::heapview::Solo;
+    let mut app = app_with(&[(0x400000, 0x480000, "[heap]")]);
+    let agent = |body| Event::new(1, Source::Agent, body);
+    app.apply_live(agent(Body::HeapTraced { from_start: true }));
+    for (id, name) in [(1, "Small::make()"), (2, "Big::make()")] {
+        app.apply_live(agent(Body::StackNames { id, names: vec![name.into()] }));
+    }
+    for (addr, size, stack) in [(0x428010, 64, 1), (0x438010, 4000, 2)] {
+        app.apply_live(agent(Body::Alloc { addr, size, stack }));
+    }
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 128 * 1024;
+    app.prepare_grid(16, 10);
+    let zoom_at = |app: &mut App| {
+        app.grid.bytes_per_cell = 128 * 1024;
+        app.grid.cursor = Some(0x420000);
+        app.handle_key(key(KeyCode::Char('+')));
+        app.grid.cursor
+    };
+    assert_eq!(zoom_at(&mut app), Some(0x428000), "past 32 KiB of free memory");
+    assert!(app.status().unwrap().starts_with("cursor on the cell's first live block, 32.0 KiB in"));
+    app.color_mode = ColorMode::Site;
+    app.solo = Some(Solo::Site("Big::make()".into()));
+    assert_eq!(zoom_at(&mut app), Some(0x438000), "the soloed site's block");
+    assert!(app.status().unwrap().starts_with("cursor on the cell's first soloed block, 96.0 KiB in"));
+    app.grid.landing = Landing::Mapped;
+    assert_eq!(zoom_at(&mut app), Some(0x420000), "the heap is mapped from the cell's start");
+}
+
 #[test]
 fn z_fits_the_first_mapping_of_a_cell_that_starts_before_it() {
     let mut app = app_with(&[(0x101000, 0x102000, "/usr/bin/x")]);
@@ -625,12 +736,12 @@ fn keys_that_do_nothing_say_so() {
     for tab in Tab::ALL {
         app.tab = tab;
         app.clear_status();
-        app.handle_key(key(KeyCode::Char('z')));
-        assert_eq!(app.status(), Some("z does nothing here (? lists the keys)"), "{tab:?}");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status(), Some("y does nothing here (? lists the keys)"), "{tab:?}");
         app.clear_status();
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.status(), None, "{tab:?}: Down moves");
-        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT));
-        assert_eq!(app.status(), None, "{tab:?}: Alt+z may be the terminal's");
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+        assert_eq!(app.status(), None, "{tab:?}: Alt+y may be the terminal's");
     }
 }

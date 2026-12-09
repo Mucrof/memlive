@@ -51,10 +51,12 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     // recording is closed.
     let state =
         if app.stopping { Span::styled("◌ stopping… ", Style::new().fg(Color::Yellow).bold()) } else { state };
-    // The cell's size, with the name of the stop it is ("page") and whether
-    // the overview chose it.
+    // The cell's size, with the name of the stop it is ("page"), whether
+    // the overview chose it, and where zooming in lands unless on the
+    // cell's first data (`z`).
     let b = app.grid.bytes_per_cell;
-    let notes: Vec<&str> = stop_name(b).into_iter().chain(app.grid.fit.then_some("fit")).collect();
+    let notes: Vec<&str> =
+        stop_name(b).into_iter().chain(app.grid.fit.then_some("fit")).chain(app.grid.landing.note()).collect();
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
     let zoom = format!("cell {}{notes} ", format_size(b));
     let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);

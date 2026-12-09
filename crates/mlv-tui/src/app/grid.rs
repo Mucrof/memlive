@@ -48,6 +48,73 @@ pub fn zoomed_out(b: u64) -> u64 {
     ZOOM_STOPS.iter().rev().map(|s| s.0).find(|&s| b < s && s < next).unwrap_or(next)
 }
 
+/// Where zooming in puts the cursor inside the cell it zooms into (`z`
+/// goes through them). An address the cursor was sent to (`g`, a jump)
+/// wins in each, as long as the cursor stays on its cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Landing {
+    /// On the cell's first data ([`App::first_data`]): a live block in the
+    /// allocator's memory, mapped memory elsewhere.
+    #[default]
+    Data,
+    /// On the cell's first mapped byte, whatever the mapping holds.
+    Mapped,
+    /// On the cursor's address: the cell's start, whatever it holds.
+    Address,
+}
+
+impl Landing {
+    /// The way after this one, in the order `z` goes through them.
+    pub fn next(self) -> Landing {
+        match self {
+            Landing::Data => Landing::Mapped,
+            Landing::Mapped => Landing::Address,
+            Landing::Address => Landing::Data,
+        }
+    }
+
+    /// What the header says of this way: nothing for the default.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Landing::Data => None,
+            Landing::Mapped => Some("zoom in to first mapped"),
+            Landing::Address => Some("zoom in keeps address"),
+        }
+    }
+
+    /// What zooming in does this way, for the status line.
+    fn describe(self) -> &'static str {
+        match self {
+            Landing::Data => {
+                "zooming in lands on the cell's first data: a live block in the heap, mapped memory elsewhere"
+            }
+            Landing::Mapped => "zooming in lands on the cell's first mapped byte, whatever the mapping holds",
+            Landing::Address => "zooming in keeps the cursor's address, whatever its new cell holds",
+        }
+    }
+}
+
+/// What zooming in found first in the cell, for the status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandedOn {
+    /// The first byte of a mapping.
+    Mapped,
+    /// A live block in the allocator's memory.
+    Block,
+    /// A block that solo mode keeps.
+    Soloed,
+}
+
+impl LandedOn {
+    fn phrase(self) -> &'static str {
+        match self {
+            LandedOn::Mapped => "mapped memory",
+            LandedOn::Block => "live block",
+            LandedOn::Soloed => "soloed block",
+        }
+    }
+}
+
 /// Tile side of the Hilbert layout: 8 × 8 cells per tile.
 pub const HILBERT_SIDE: u64 = 8;
 
@@ -79,6 +146,8 @@ pub struct GridState {
     pub top_addr: Option<u64>,
     /// Granularities to return to with Backspace.
     pub history: Vec<u64>,
+    /// Where zooming in puts the cursor inside its cell (`z`).
+    pub landing: Landing,
     /// Cells per screen line, set by the renderer from the space available.
     pub columns: u64,
     /// Terminal rows available to the grid, set by the renderer.
@@ -115,6 +184,7 @@ impl Default for GridState {
             top_line: 0,
             top_addr: None,
             history: Vec::new(),
+            landing: Landing::Data,
             columns: 64,
             term_rows: 20,
             rows_visible: 20,
@@ -473,7 +543,11 @@ impl App {
     }
 
     /// Changes the granularity, keeping the cursor on the same screen row.
-    fn set_bytes_per_cell(&mut self, bytes: u64, remember: bool) {
+    /// Zooming in, the cursor goes where `landing` says inside its cell;
+    /// zooming out, the larger cell holds its address. Where the cursor
+    /// leaves the cell holding its address, the status line says where it
+    /// went and why.
+    fn set_bytes_per_cell(&mut self, bytes: u64, remember: bool, landing: Landing) {
         let bytes = bytes.clamp(MIN_BYTES_PER_CELL, MAX_BYTES_PER_CELL);
         if bytes == self.grid.bytes_per_cell && !self.grid.fit {
             return;
@@ -485,17 +559,31 @@ impl App {
         let before = self.grid.bytes_per_cell;
         self.grid.fit = false;
         self.grid.bytes_per_cell = bytes;
+        let mut moved = None;
         if let Some(c) = self.grid.cursor {
-            let at = self.grid.aim.filter(|a| (c..c.saturating_add(before)).contains(a)).unwrap_or(c);
-            self.grid.cursor = Some(self.geometry().cell_base(at));
+            let end = c.saturating_add(before);
+            let aim = self.grid.aim.filter(|a| (c..end).contains(a));
+            let found = if aim.is_none() && bytes < before { self.landing_in(c, end, landing) } else { None };
+            let at = aim.or(found.map(|(a, _)| a)).unwrap_or(c);
+            let geom = self.geometry();
+            self.grid.cursor = Some(geom.cell_base(at));
+            moved = found.filter(|&(a, _)| geom.cell_base(a) != geom.cell_base(c)).map(|(a, what)| (a - c, a, what));
         }
         let layout = self.layout();
         if let (Some(row), Some(line)) = (screen_row, self.cursor_line(&layout)) {
             self.place_top(&layout, line.saturating_sub(row));
         }
         self.scroll_to_cursor(&layout);
+        if let Some((into, addr, what)) = moved {
+            self.set_status(format!(
+                "cursor on the cell's first {}, {} in, at {addr:#x} (z changes where zooming in lands)",
+                what.phrase(),
+                format_size(into)
+            ));
+        }
     }
 
+    /// `+`, Enter and the wheel: zooms in, the cursor going where `z` says.
     pub(super) fn zoom_in(&mut self) {
         if self.grid.bytes_per_cell <= FINEST_ZOOM {
             self.set_status(format!(
@@ -504,7 +592,7 @@ impl App {
             ));
             return;
         }
-        self.set_bytes_per_cell(zoomed_in(self.grid.bytes_per_cell), true);
+        self.set_bytes_per_cell(zoomed_in(self.grid.bytes_per_cell), true, self.grid.landing);
     }
 
     pub(super) fn zoom_out(&mut self) {
@@ -512,14 +600,76 @@ impl App {
             self.set_status("already at the coarsest granularity");
             return;
         }
-        self.set_bytes_per_cell(zoomed_out(self.grid.bytes_per_cell), true);
+        self.set_bytes_per_cell(zoomed_out(self.grid.bytes_per_cell), true, self.grid.landing);
     }
 
     pub(super) fn zoom_back(&mut self) {
         match self.grid.history.pop() {
-            Some(b) => self.set_bytes_per_cell(b, false),
+            Some(b) => self.set_bytes_per_cell(b, false, self.grid.landing),
             None => self.set_status("no earlier zoom level"),
         }
+    }
+
+    /// `z`: the next way for zooming in to place the cursor.
+    pub(super) fn cycle_landing(&mut self) {
+        self.grid.landing = self.grid.landing.next();
+        self.set_status(format!("{} (z changes it)", self.grid.landing.describe()));
+    }
+
+    /// Where zooming in into `[start, end)` puts the cursor, the way
+    /// `landing` says, with what is there; `None` keeps the cursor's
+    /// address.
+    fn landing_in(&self, start: u64, end: u64, landing: Landing) -> Option<(u64, LandedOn)> {
+        match landing {
+            Landing::Data => self.first_data(start, end),
+            Landing::Mapped => {
+                self.view().overlapping(start, end).next().map(|v| (v.start.max(start), LandedOn::Mapped))
+            }
+            Landing::Address => None,
+        }
+    }
+
+    /// The first data of `[start, end)` and what it is. Data is what a
+    /// cell's bar counts:
+    ///
+    /// - in solo mode, where the color mode shows it, the blocks the solo
+    ///   keeps;
+    /// - while allocations are traced, the live blocks, in memory that
+    ///   holds them or belongs to the allocator;
+    /// - elsewhere, mappings the program can use.
+    ///
+    /// The allocator's memory without a live block (free, or from before
+    /// tracing) and memory without access (a guard page, the reserved rest
+    /// of an arena) hold none. A cell without any data still lands on its
+    /// first mapped byte: the map draws something there, and nothing
+    /// where no mapping is. A block reaching into the range counts from
+    /// `start`.
+    pub fn first_data(&self, start: u64, end: u64) -> Option<(u64, LandedOn)> {
+        let view = self.view();
+        let heap = view.heap();
+        let solo_shown = self.color_mode.is_heap() && self.color_mode != ColorMode::Diff;
+        if let Some(solo) = self.solo.as_ref().filter(|_| solo_shown) {
+            let by = if self.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
+            if let Some(a) = Holders::new(heap, by, Some(solo)).first_kept(start, end) {
+                return Some((a.max(start), LandedOn::Soloed));
+            }
+        }
+        let traced = heap.since_ns.is_some();
+        for v in view.overlapping(start, end) {
+            let (s, e) = (v.start.max(start), v.end.min(end));
+            if traced {
+                if let Some((a, _)) = heap.overlapping(s, e).next() {
+                    return Some((a.max(s), LandedOn::Block));
+                }
+                if view.arena_of(v).is_some() {
+                    continue;
+                }
+            }
+            if !v.perms.is_none() {
+                return Some((s, LandedOn::Mapped));
+            }
+        }
+        self.landing_in(start, end, Landing::Mapped)
     }
 
     pub(super) fn fit_overview(&mut self) {
@@ -558,7 +708,7 @@ impl App {
             parts.push((start, end));
         }
         let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL);
-        self.set_bytes_per_cell(b, true);
+        self.set_bytes_per_cell(b, true, Landing::Address);
         // The selection keeps its ends: the anchor at its start, the
         // cursor at its last cell.
         let geom = self.geometry();
@@ -583,7 +733,7 @@ impl App {
         };
         let b = self.fit_granularity(&[(vma.start, vma.end)], MIN_BYTES_PER_CELL);
         self.grid.cursor = Some(vma.start);
-        self.set_bytes_per_cell(b, true);
+        self.set_bytes_per_cell(b, true, Landing::Address);
         let layout = self.layout();
         if let Some(line) = self.cursor_line(&layout) {
             self.place_top(&layout, line);
@@ -729,6 +879,7 @@ impl App {
     pub(super) fn set_granularity(&mut self, input: &str) {
         match parse_size(input) {
             Some(b) if b.is_power_of_two() => {
+                self.set_bytes_per_cell(b, true, self.grid.landing);
                 if !(MIN_BYTES_PER_CELL..=MAX_BYTES_PER_CELL).contains(&b) {
                     self.set_status(format!(
                         "granularity must be between {} and {}",
@@ -736,7 +887,6 @@ impl App {
                         format_size(MAX_BYTES_PER_CELL)
                     ));
                 }
-                self.set_bytes_per_cell(b, true);
             }
             Some(b) => self.set_status(format!(
                 "{} is not a power of two; try {}",

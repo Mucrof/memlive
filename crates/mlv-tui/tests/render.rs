@@ -1053,6 +1053,38 @@ fn the_wheel_keeps_zooming_at_its_cell_while_the_pointer_stays() {
     assert_eq!(app.grid.cursor, Some(cell(under)), "zoomed out at the cell under the pointer");
 }
 
+/// The wheel zooms in as `+` does: on the first data of the cell under the
+/// pointer, here the program's first page, 16 KiB into a cell of 64 KiB;
+/// turned back, it returns to that cell, and in again to the same data.
+/// Where `z` keeps the address, the wheel zooms in at the cell's start.
+#[test]
+fn the_wheel_zooms_in_onto_the_first_data_of_the_cell_pointed_at() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
+    let mut app = sample_app();
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 64 * 1024;
+    render(&mut app, 120, 30);
+    let (cell, program) = (0x5555_5555_0000, 0x5555_5555_4000);
+    let h = app.grid_hits.clone().unwrap();
+    let (x, y) = (0..h.rows.len() as u16)
+        .flat_map(|row| (h.x..h.right).step_by(h.cell_w as usize).map(move |x| (x, h.y + row)))
+        .find(|&(x, y)| app.cell_at(x, y) == Some(cell))
+        .expect("the cell is drawn");
+    let turn = |app: &mut App, kind| {
+        assert!(app.handle_mouse(mouse(kind, x, y)));
+        render(app, 120, 30);
+        (app.grid.bytes_per_cell, app.grid.cursor)
+    };
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollUp), (16 * 1024, Some(program)));
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollDown), (64 * 1024, Some(cell)));
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollUp), (16 * 1024, Some(program)));
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollDown), (64 * 1024, Some(cell)));
+    for _ in 0..2 {
+        app.handle_key(KeyEvent::from(KeyCode::Char('z')));
+    }
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollUp), (16 * 1024, Some(cell)));
+}
+
 /// Pools the program names (include/memlive.h) have a color of their own
 /// in the site mode, and the legend names them; the block from malloc that
 /// holds them keeps its site where no pool block is.

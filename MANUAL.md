@@ -204,6 +204,7 @@ key.
 | PgUp, PgDn, Home, End | a page, the first row, the last row |
 | `+` or Enter, `-` | zoom in four times around the cursor, zoom out; both stop on their way at 2M (a huge page), 4K (a page) and 16 bytes (malloc's granule), and `+` goes no finer than 16 bytes |
 | Backspace | back to the previous zoom |
+| `z` | where zooming in puts the cursor in its cell, one after the other: on its first data (a live block in the allocator's memory, a soloed one in solo mode, mapped memory elsewhere), on its first mapped byte, or on its start, whatever it holds; the header names the last two. An address `g` went to comes first in each |
 | `0`, `Z` | fit the whole address space (at 4K a cell or more), or the mapping under the cursor (at any size of cell) |
 | `=` | set the size of a cell: a power of two from 1 (a byte) to 64G |
 | `[` `]` | previous, next mapping |
@@ -303,6 +304,7 @@ A click moves the cursor, a drag selects, and the wheel zooms the map and
 scrolls lists. The wheel zooms at the cell under the pointer. A zoom moves
 that cell to another column, so while the pointer stays still the wheel
 keeps zooming at that same cell, as Enter and `-` do at the cursor.
+Zooming in, the cursor lands inside the cell where `z` says, as with `+`.
 
 `MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal. In tmux, mouse
 events reach memlive only with `set -g mouse on`.

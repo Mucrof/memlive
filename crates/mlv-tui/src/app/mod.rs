@@ -42,7 +42,9 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
-pub use grid::{GridHits, GridState, HILBERT_SIDE, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name};
+pub use grid::{
+    GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,
+};
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
