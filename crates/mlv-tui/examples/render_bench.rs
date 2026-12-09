@@ -25,9 +25,10 @@
 //! without flashes, then with flashes at 64 KiB a cell.
 //!
 //! A fourth holds 4 GiB of heap with 4 million live blocks of 16 bytes to 4
-//! KiB, a freed block before one in four of them, and nearly a fifth of
-//! them crossing into the next page: whole frames of 250 × 70 with the heap
-//! fitted on screen, in the kind, age and site modes.
+//! KiB, of 48 call stacks and 8 threads taken at random, a freed block
+//! before one in four of them, and nearly a fifth of them crossing into the
+//! next page: whole frames of 250 × 70 with the heap fitted on screen, in
+//! the kind, age, site and thread modes.
 //!
 //! With a recording, such as a minute of the busy testbed
 //! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
@@ -372,6 +373,7 @@ fn large_heap() {
         ("250x70, 4 GiB, kind mode", ColorMode::Kind),
         ("250x70, 4 GiB, age mode", ColorMode::Age),
         ("250x70, 4 GiB, site mode", ColorMode::Site),
+        ("250x70, 4 GiB, thread mode", ColorMode::Thread),
     ] {
         app.color_mode = mode;
         time_frames(label, &mut app, &mut term);
