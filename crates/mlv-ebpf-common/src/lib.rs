@@ -39,8 +39,10 @@ pub mod kind {
     pub const TASK_RENAME: u32 = 11;
     /// A task executed a new program (`sched:sched_process_exec`): args are
     /// the tid, 1 if the task was a process sharing the target's memory
-    /// (it now has its own: a child process), and the name of the program
-    /// in args 2 and 3 (16 bytes).
+    /// (it now has its own: a child process), the name of the program in
+    /// args 2 and 3 (16 bytes), and who the program is: the address of its
+    /// vDSO in arg 4 and its executable's inode in arg 5, each 0 when not
+    /// known (see [`super::Config::task_mm`]).
     pub const EXEC: u32 = 12;
     /// A thread was switched off its CPU: arg 0 is its user stack pointer.
     pub const STACK_POINTER: u32 = 13;
@@ -406,7 +408,21 @@ pub struct Config {
     pub follow_forks: u32,
     /// Offset of the victim's pid in `oom:mark_victim`.
     pub oom_victim_pid: u32,
-    pub _pad: u32,
+    /// Offset of `mm` in `struct task_struct`, the task's address space.
+    /// With the four offsets after it, it leads from the task that executed
+    /// a program to who the program is, which an exec record carries.
+    /// These are offsets in the kernel's structures, which change with its
+    /// version and configuration: the loader reads them from the types the
+    /// kernel describes (BTF).
+    pub task_mm: u32,
+    /// Offset of `exe_file` in `struct mm_struct`, its executable.
+    pub mm_exe_file: u32,
+    /// Offset of `context.vdso` in `struct mm_struct`, where the vDSO is.
+    pub mm_vdso: u32,
+    /// Offset of `f_inode` in `struct file`.
+    pub file_inode: u32,
+    /// Offset of `i_ino` in `struct inode`, the inode's number.
+    pub inode_ino: u32,
 }
 
 impl Default for Config {
@@ -429,7 +445,11 @@ impl Default for Config {
             alloc_state_mode: 0,
             follow_forks: 0,
             oom_victim_pid: u32::MAX,
-            _pad: 0,
+            task_mm: u32::MAX,
+            mm_exe_file: u32::MAX,
+            mm_vdso: u32::MAX,
+            file_inode: u32::MAX,
+            inode_ino: u32::MAX,
         }
     }
 }

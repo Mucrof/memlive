@@ -47,8 +47,8 @@
 
 use aya_ebpf::EbpfContext;
 use aya_ebpf::helpers::generated::{
-    bpf_get_current_task_btf, bpf_get_stack, bpf_probe_read_user as gen_read_user, bpf_probe_write_user,
-    bpf_task_pt_regs,
+    bpf_get_current_task, bpf_get_current_task_btf, bpf_get_stack, bpf_probe_read_user as gen_read_user,
+    bpf_probe_write_user, bpf_task_pt_regs,
 };
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
@@ -246,6 +246,36 @@ fn emit(r: &Record, slot: u32) {
 #[inline(always)]
 fn emit_thread(r: &Record) {
     emit(r, lost::thread_ring(r.kind));
+}
+
+/// Who the program the current task runs is, as an exec record says it:
+/// the address of its vDSO and its executable's inode, 0 for a part not
+/// known. They are read from the task's address space (`task->mm`), which
+/// an exec has just made for the new program, at the offsets the loader
+/// found in the kernel's description of its types (`u32::MAX` where it
+/// found none).
+#[inline(always)]
+fn program_identity() -> [u64; 2] {
+    let Some(cfg) = config() else { return [0, 0] };
+    // SAFETY: the helper has no preconditions. Its result is used only as
+    // an address for reads through `bpf_probe_read_kernel`.
+    let task = unsafe { bpf_get_current_task() };
+    let mm = kernel_word(task, cfg.task_mm);
+    let vdso = kernel_word(mm, cfg.mm_vdso);
+    let exe = kernel_word(mm, cfg.mm_exe_file);
+    let inode = kernel_word(exe, cfg.file_inode);
+    [vdso, kernel_word(inode, cfg.inode_ino)]
+}
+
+/// The 8 bytes at `offset` into the kernel object at `base`: 0 if either is
+/// unknown, or if the read fails.
+#[inline(always)]
+fn kernel_word(base: u64, offset: u32) -> u64 {
+    if base == 0 || offset == u32::MAX {
+        return 0;
+    }
+    // SAFETY: reading kernel memory through the helper, which fails safely.
+    unsafe { bpf_probe_read_kernel((base + offset as u64) as *const u64) }.unwrap_or(0)
 }
 
 #[inline(always)]
@@ -566,7 +596,11 @@ pub fn sched_process_exec(_ctx: TracePointContext) -> u32 {
     let name = bpf_get_current_comm().unwrap_or_default();
     let c0 = u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], name[5], name[6], name[7]]);
     let c1 = u64::from_le_bytes([name[8], name[9], name[10], name[11], name[12], name[13], name[14], name[15]]);
-    emit_thread(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, 0, 0]));
+    // Who the program is: the user side reads the program's mappings to
+    // name its call stacks, and the identity tells those mappings from the
+    // next program's, should this one execute another first.
+    let [vdso, inode] = program_identity();
+    emit_thread(&simple(kind::EXEC, tid, tgid, [tid as u64, shared as u64, c0, c1, vdso, inode]));
     0
 }
 

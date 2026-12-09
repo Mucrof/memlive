@@ -26,8 +26,8 @@
 //! - The mappings are read at once when a program starts, unless the start
 //!   of a later program has come too: the process runs that one by then. A
 //!   reading is kept only if it shows the program last started: its
-//!   [`Identity`] (the vDSO's address and the executable) as the preload
-//!   agent reported it, or else as the program's first reading showed it.
+//!   [`Identity`] (the vDSO's address and the executable) as its start
+//!   said it, or else as the program's first reading showed it.
 //! - A reading that shows another program means that the process has
 //!   executed one, whose start the translator has not passed on yet. The
 //!   stacks of the program before are still to come: they are named from its
@@ -35,13 +35,15 @@
 //!   stand as addresses.
 //!
 //! A program that executes another before its mappings could be read, just
-//! after its start, keeps its stacks unnamed. eBPF does not say who a
-//! program is: its first reading, made when the reader passes its start on
-//! (it collects every 10 ms), is taken for it. A program that executes
-//! another after that collection, and before the reading, can then have its
-//! stacks named from the next program's mappings: its frames lie outside
-//! them while addresses are randomized, and can fall in the next program's
-//! code where they are not.
+//! after its start, keeps its stacks unnamed. Both collectors say who a
+//! program is at its start: the preload agent in its start record, the eBPF
+//! programs in their exec record, read from the kernel's own record of the
+//! new address space. On a kernel that does not describe its types (BTF),
+//! eBPF's record cannot say it, and the program's first reading is taken
+//! for it. A program that executes another after its start was passed on,
+//! and before that reading, can then have its stacks named from the next
+//! program's mappings: its frames lie outside them while addresses are
+//! randomized, and can fall in the next program's code where they are not.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -66,7 +68,7 @@ pub enum Ask {
     /// Name this stack, used by the program started last.
     Stack(StackId, Vec<u64>),
     /// The process started a program: the first one traced, or one it
-    /// executed. Its identity, when the preload agent reported it.
+    /// executed. Its identity, when its start said it.
     Program(Option<Identity>),
 }
 
@@ -183,8 +185,8 @@ const MAX_OUTSIDE: usize = 4096;
 /// was read of it.
 #[derive(Default)]
 struct Program {
-    /// Who it is: as the agent reported it, with the parts it did not know
-    /// taken from the first reading of the program.
+    /// Who it is: as its start said it, with the parts the start did not
+    /// know taken from the first reading of the program.
     id: Identity,
     /// Its mappings, as last read while it ran; none before.
     maps: Vec<Mapping>,

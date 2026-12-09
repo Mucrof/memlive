@@ -170,6 +170,13 @@ pub(crate) fn comm_name(words: [u64; 2]) -> Arc<str> {
     name(words)
 }
 
+/// Who the program an exec record (`kind::EXEC`) started is, as its args 4
+/// and 5 say; None when the kernel side knew neither part.
+pub(crate) fn exec_identity(args: &[u64; 6]) -> Option<Identity> {
+    let id = Identity { vdso: args[4], exe_inode: args[5] };
+    (id != Identity::default()).then_some(id)
+}
+
 fn name(words: [u64; 2]) -> Arc<str> {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&words[0].to_le_bytes());
@@ -216,7 +223,8 @@ impl Translator {
     }
 
     /// The process started a program at `exec_ns`, of identity `id` when
-    /// the preload agent reported it: its first, or one it executed, whose
+    /// its start record said it (the preload agent's, or the eBPF
+    /// programs' record of an exec): its first, or one it executed, whose
     /// addresses hold other code. The stacks first seen before it must not
     /// be reused. Their ids are not reused either, since the model still
     /// knows them. The symbolizer is told, in order with the stacks.
@@ -276,8 +284,8 @@ impl Translator {
     /// of those announced shortly before it may reach the parent's model only
     /// after the fork, so the child's symbolizer is asked for them again. New
     /// stacks take new ids in each process, which never meet in one model.
-    /// The child runs its parent's program, of identity `id` when the preload
-    /// agent reported it, until it executes another.
+    /// The child runs its parent's program, of identity `id` when known,
+    /// until it executes another.
     pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<Ask>>, id: Option<Identity>) -> Translator {
         type Stacks = HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>;
         let before = |stacks: &Stacks| -> Stacks {
@@ -684,6 +692,19 @@ mod tests {
         c.send_names(None);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Ask::Program(Some(id)), Ask::Stack(again, vec![0x403000])]);
         assert_eq!(c.brk, Some(0x55_0000_9000));
+    }
+
+    /// An exec record says who the program is in args 4 and 5, a part the
+    /// kernel side could not read being 0; one that knows neither part says
+    /// nothing.
+    #[test]
+    fn an_exec_record_says_who_the_program_is() {
+        let args = |vdso, exe_inode| [21, 0, 0, 0, vdso, exe_inode];
+        let id = |vdso, exe_inode| Some(Identity { vdso, exe_inode });
+        assert_eq!(exec_identity(&args(0x7fff_f7fb_e000, 42)), id(0x7fff_f7fb_e000, 42));
+        assert_eq!(exec_identity(&args(0, 42)), id(0, 42));
+        assert_eq!(exec_identity(&args(0x7fff_f7fb_e000, 0)), id(0x7fff_f7fb_e000, 0));
+        assert_eq!(exec_identity(&args(0, 0)), None);
     }
 
     /// The new program's first records can be read before the exec's own

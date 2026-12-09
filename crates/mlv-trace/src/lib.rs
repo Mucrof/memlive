@@ -12,6 +12,7 @@
 
 pub mod agent;
 pub mod bpf_stack;
+pub mod btf;
 pub mod calibrate;
 pub mod cfi;
 mod exits;
@@ -1112,9 +1113,11 @@ const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
     ),
 ];
 
-/// The tracepoint layouts this kernel uses.
+/// The tracepoint layouts this kernel uses, and the offsets in its
+/// structures that lead from a task to who its program is.
 fn layout() -> Config {
     let get = |cat: &str, name: &str, field: &str| tracefs::offset(cat, name, field).unwrap_or(u32::MAX);
+    let program = btf::IdentityOffsets::kernel();
     Config {
         newtask_pid: get("task", "task_newtask", "pid"),
         newtask_comm: get("task", "task_newtask", "comm"),
@@ -1138,6 +1141,11 @@ fn layout() -> Config {
             _ if cfg!(target_arch = "aarch64") => 29 * 8,
             _ => u32::MAX,
         },
+        task_mm: program.task_mm,
+        mm_exe_file: program.mm_exe_file,
+        mm_vdso: program.mm_vdso,
+        file_inode: program.file_inode,
+        inode_ino: program.inode_ino,
         ..Config::default()
     }
 }
@@ -1567,6 +1575,7 @@ impl Followed {
                 self.owners.remove(&r.tgid);
                 self.follow(owner, r.tgid, r.ts_ns, false);
                 if let Some(p) = self.procs.get_mut(&r.tgid) {
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
                     let name = translate::comm_name([a[2], a[3]]);
                     p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::Exec { name }));
                 }
@@ -1577,7 +1586,7 @@ impl Followed {
                 // addresses hold other code.
                 let traced = self.heap_traced;
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, None);
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
                     if traced {
                         p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
                     }
@@ -1588,7 +1597,7 @@ impl Followed {
                 // code too. Its new epoch is marked once the records read
                 // with this one are translated (`after_exec`).
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, None);
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
                 }
             }
             kind::TASK_EXIT => {
