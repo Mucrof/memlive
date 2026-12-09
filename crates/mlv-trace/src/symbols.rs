@@ -13,8 +13,38 @@
 //! program's arrive after its end nearly all). Once a pinned process has
 //! ended, its pid may name another process: nothing is read by the pid any
 //! more, and its stacks are named from the mappings read before the end.
+//!
+//! # Programs
+//!
+//! A process that executes a program keeps its pid, and its addresses then
+//! hold other code. A stack is named from the mappings of the program that
+//! used it, never from another's:
+//!
+//! - The translator tells the symbolizer of each program the process starts
+//!   ([`Ask::Program`]) in order with the stacks: a program's stacks come
+//!   after its start and before the next program's.
+//! - The mappings are read at once when a program starts, unless the start
+//!   of a later program has come too: the process runs that one by then. A
+//!   reading is kept only if it shows the program last started: its
+//!   [`Identity`] (the vDSO's address and the executable) as the preload
+//!   agent reported it, or else as the program's first reading showed it.
+//! - A reading that shows another program means that the process has
+//!   executed one, whose start the translator has not passed on yet. The
+//!   stacks of the program before are still to come: they are named from its
+//!   own mappings, read while it ran; their frames that lie outside them
+//!   stand as addresses.
+//!
+//! A program that executes another before its mappings could be read, just
+//! after its start, keeps its stacks unnamed. eBPF does not say who a
+//! program is: its first reading, made when the reader passes its start on
+//! (it collects every 10 ms), is taken for it. A program that executes
+//! another after that collection, and before the reading, can then have its
+//! stacks named from the next program's mappings: its frames lie outside
+//! them while addresses are randomized, and can fall in the next program's
+//! code where they are not.
 
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -30,8 +60,48 @@ use mlv_core::{Body, Collector, Event, Layer, Layers, Message, Source as EventSo
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
+/// What the symbolizer is told, in the order the process did it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// Name this stack, used by the program started last.
+    Stack(StackId, Vec<u64>),
+    /// The process started a program: the first one traced, or one it
+    /// executed. Its identity, when the preload agent reported it.
+    Program(Option<Identity>),
+}
+
+/// What tells one program a process runs from the next one it executes:
+/// the address of its vDSO, which the kernel places anew at each exec while
+/// it randomizes addresses, and the inode of its executable, which tells
+/// two programs apart where it does not. 0 is a part not known.
+///
+/// When addresses are not randomized, two runs of the same executable look
+/// the same. They map the same files at the same addresses, except for
+/// libraries loaded later, so taking one for the other gives the same
+/// names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub vdso: u64,
+    pub exe_inode: u64,
+}
+
+impl Identity {
+    /// Whether `other` is surely another program: a part known in both
+    /// differs. A part either does not know tells nothing.
+    fn differs(&self, other: &Identity) -> bool {
+        let apart = |a: u64, b: u64| a != 0 && b != 0 && a != b;
+        apart(self.vdso, other.vdso) || apart(self.exe_inode, other.exe_inode)
+    }
+
+    /// This identity, with the parts it does not know taken from `other`.
+    fn or(self, other: Identity) -> Identity {
+        let pick = |a: u64, b: u64| if a != 0 { a } else { b };
+        Identity { vdso: pick(self.vdso, other.vdso), exe_inode: pick(self.exe_inode, other.exe_inode) }
+    }
+}
+
 pub struct Symbols {
-    tx: Option<Sender<(StackId, Vec<u64>)>>,
+    tx: Option<Sender<Ask>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -64,7 +134,7 @@ impl Symbols {
         Symbols { tx: Some(tx), thread: Some(thread) }
     }
 
-    pub fn sender(&self) -> Sender<(StackId, Vec<u64>)> {
+    pub fn sender(&self) -> Sender<Ask> {
         self.tx.clone().expect("present until dropped")
     }
 }
@@ -108,6 +178,56 @@ fn read_again(since: Option<Duration>, took: Duration, unknown: bool) -> bool {
 /// The most addresses kept as lying in no mapping; past it, all are
 /// forgotten.
 const MAX_OUTSIDE: usize = 4096;
+
+/// The program the process runs, as the symbolizer was last told, and what
+/// was read of it.
+#[derive(Default)]
+struct Program {
+    /// Who it is: as the agent reported it, with the parts it did not know
+    /// taken from the first reading of the program.
+    id: Identity,
+    /// Its mappings, as last read while it ran; none before.
+    maps: Vec<Mapping>,
+    /// A reading showed another program: the process has executed one
+    /// since. Nothing more is read for this one.
+    replaced: bool,
+    /// Frames that lay in no mapping just after a reading of it: return
+    /// addresses a walk of the stack took from something else than a frame.
+    /// They ask for no reading again: one per stack would cost what reading
+    /// every batch did.
+    outside: HashSet<u64>,
+}
+
+impl Program {
+    fn new(id: Option<Identity>) -> Program {
+        Program { id: id.unwrap_or_default(), ..Program::default() }
+    }
+
+    /// Keeps `maps`, read from a program of identity `id`, if that is this
+    /// one; false if it is another, which replaced this one.
+    fn take(&mut self, maps: Vec<Mapping>, id: Identity) -> bool {
+        if self.id.differs(&id) {
+            self.replaced = true;
+            return false;
+        }
+        self.id = self.id.or(id);
+        self.maps = maps;
+        true
+    }
+}
+
+/// The mappings of process `pid`, and the identity of the program they
+/// belong to: the address of its vDSO, and its executable's inode if the
+/// mappings hold that file. The executable is looked up apart from the
+/// mappings, so an exec in between gives a file the mappings do not hold,
+/// whose inode is then left out.
+fn read_identified(pid: u32) -> Option<(Vec<Mapping>, Identity)> {
+    let maps = mapped::read(pid).ok().filter(|m| !m.is_empty())?;
+    let vdso = maps.iter().find(|m| m.path == b"[vdso]").map_or(0, |m| m.start);
+    let exe = std::fs::metadata(format!("/proc/{pid}/exe")).map_or(0, |m| m.ino());
+    let exe_inode = if exe != 0 && maps.iter().any(|m| m.inode == exe) { exe } else { 0 };
+    Some((maps, Identity { vdso, exe_inode }))
+}
 
 /// Names for `frames`, which are return addresses: the call instruction is
 /// just before each one, so the byte before is what gets looked up (the
@@ -268,7 +388,7 @@ fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>
 fn run(
     pid: u32,
     pin: Option<&Pin>,
-    rx: Receiver<(StackId, Vec<u64>)>,
+    rx: Receiver<Ask>,
     out: SyncSender<Message>,
     clock: fn() -> u64,
     source: EventSource,
@@ -284,29 +404,28 @@ fn run(
     // SAFETY: geteuid has no preconditions.
     process.perf_map = unsafe { libc::geteuid() } != 0;
     let src = Source::Process(process);
-    // The target's mappings as last seen, read again while it runs (see
-    // `read_again`), and the files opened to name frames in them. What is
-    // read by the pid is the pinned process's only if it had not ended when
-    // reading was over: until then no other process can have its pid. Once
-    // it has (`over`), nothing is read by the pid any more.
+    // The program the process runs, its mappings as last seen, read again
+    // while it runs (see `read_again`), and the files opened to name frames
+    // in them. What is read by the pid is the pinned process's only if it
+    // had not ended when reading was over: until then no other process can
+    // have its pid. Once it has (`over`), nothing is read by the pid any
+    // more.
     let ended = || pin.is_none_or(Pin::ended);
     let mut over = false;
-    let mut maps: Vec<Mapping> = Vec::new();
+    let mut program = Program::default();
     let mut files = Files::default();
     // When they were read last, and what that took.
     let (mut read_at, mut took): (Option<Instant>, Duration) = (None, Duration::ZERO);
-    // Frames that lay in no mapping just after a reading: return addresses a
-    // walk of the stack took from something else than a frame. They ask for
-    // no reading again: one per stack would cost what reading every batch
-    // did.
-    let mut outside: HashSet<u64> = HashSet::new();
-    let mut read = |maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool, unknown: bool| {
-        if !read_again(read_at.map(|t| t.elapsed()), took, unknown) {
-            return;
+    // Reads the mappings again when due, or at once (`now`), and keeps them
+    // if they are the program's: true if they were read and are.
+    let mut read = |program: &mut Program, files: &mut Files, over: &mut bool, now: bool| {
+        if program.replaced || !read_again(read_at.map(|t| t.elapsed()), took, now) {
+            return false;
         }
         let start = Instant::now();
-        refresh(pid, pin, maps, files, over);
-        if !*over {
+        let fresh = refresh(pid, pin, over).is_some_and(|(maps, id)| program.take(maps, id));
+        if fresh {
+            files.keep(&program.maps);
             // blazesym's own reading of the process, for the frames in no
             // file, keeps them too, instead of reading them for each stack.
             let mut vmas = cache::Process::new(Pid::from(pid));
@@ -314,77 +433,98 @@ fn run(
             let _ = symbolizer.cache(&Cache::Process(vmas));
         }
         (read_at, took) = (Some(start), start.elapsed());
+        fresh
     };
     loop {
         let first = match rx.recv_timeout(READ_EVERY) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                read(&mut maps, &mut files, &mut over, false);
+                read(&mut program, &mut files, &mut over, false);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Resolve everything that is waiting in one go: from the files the
-        // process maps, each opened as the very file mapped, and through
-        // blazesym's reading of the process by its pid, while it runs.
-        let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
-        let addrs = || batch.iter().flat_map(|(_, frames)| frames).map(|a| a.saturating_sub(1));
-        let unknown = addrs().any(|a| !outside.contains(&a) && mapping_at(&maps, a).is_none());
-        read(&mut maps, &mut files, &mut over, unknown);
-        if unknown {
-            for a in addrs().filter(|&a| mapping_at(&maps, a).is_none()) {
-                if outside.len() >= MAX_OUTSIDE {
-                    outside.clear();
+        // Everything waiting, in one go: the stacks of each program from the
+        // files that program maps, each opened as the very file mapped, and
+        // through blazesym's reading of the process by its pid while it runs
+        // that program.
+        let asks: Vec<Ask> = std::iter::once(first).chain(rx.try_iter()).collect();
+        let mut later = asks.iter().filter(|a| matches!(a, Ask::Program(_))).count();
+        let mut asks = asks.into_iter().peekable();
+        let mut events = Vec::new();
+        loop {
+            let stacks: Vec<(StackId, Vec<u64>)> =
+                std::iter::from_fn(|| match asks.next_if(|a| matches!(a, Ask::Stack(..)))? {
+                    Ask::Stack(id, frames) => Some((id, frames)),
+                    Ask::Program(_) => None,
+                })
+                .collect();
+            if !stacks.is_empty() {
+                let addrs = || stacks.iter().flat_map(|(_, frames)| frames).map(|a| a.saturating_sub(1));
+                let unknown = addrs().any(|a| !program.outside.contains(&a) && mapping_at(&program.maps, a).is_none());
+                if read(&mut program, &mut files, &mut over, unknown) && unknown {
+                    for a in addrs().filter(|&a| mapping_at(&program.maps, a).is_none()) {
+                        if program.outside.len() >= MAX_OUTSIDE {
+                            program.outside.clear();
+                        }
+                        program.outside.insert(a);
+                    }
                 }
-                outside.insert(a);
+                let now = clock();
+                let mut name = |frames: &[u64], by_pid: bool| {
+                    let mut n: Vec<Option<Arc<str>>> = vec![None; frames.len()];
+                    names_from_files(&symbolizer, by_pid.then_some(pid), &program.maps, &mut files, frames, &mut n);
+                    // blazesym reads the process as it is now, which is this
+                    // program's no longer once it has been replaced.
+                    if by_pid && !program.replaced {
+                        names_elsewhere(&symbolizer, &src, &program.maps, frames, &mut n);
+                    }
+                    n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| address(a))).collect::<Vec<_>>()
+                };
+                let by_pid = !over;
+                let mut named: Vec<Vec<Arc<str>>> = stacks.iter().map(|(_, frames)| name(frames, by_pid)).collect();
+                if by_pid && ended() {
+                    over = true;
+                    named = stacks.iter().map(|(_, frames)| name(frames, false)).collect();
+                }
+                let names = stacks.into_iter().zip(named);
+                events.extend(names.map(|((id, _), names)| Event::new(now, source, Body::StackNames { id, names })));
+            }
+            // The next program, whose mappings are read at once: its
+            // stacks may reach the symbolizer only after it has executed
+            // another program in turn. Unless a program it started is known
+            // already: the process runs that one, or a later one, by now.
+            match asks.next() {
+                Some(Ask::Program(id)) => {
+                    later -= 1;
+                    program = Program::new(id);
+                    program.replaced = later > 0;
+                    read(&mut program, &mut files, &mut over, true);
+                }
+                Some(Ask::Stack(..)) => unreachable!("stacks are taken above"),
+                None => break,
             }
         }
-        let now = clock();
-        let mut name = |frames: &[u64], by_pid: bool| {
-            let mut n: Vec<Option<Arc<str>>> = vec![None; frames.len()];
-            names_from_files(&symbolizer, by_pid.then_some(pid), &maps, &mut files, frames, &mut n);
-            if by_pid {
-                names_elsewhere(&symbolizer, &src, &maps, frames, &mut n);
-            }
-            n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| address(a))).collect::<Vec<_>>()
-        };
-        let by_pid = !over;
-        let mut named: Vec<Vec<Arc<str>>> = batch.iter().map(|(_, frames)| name(frames, by_pid)).collect();
-        if by_pid && ended() {
-            over = true;
-            named = batch.iter().map(|(_, frames)| name(frames, false)).collect();
-        }
-        let events: Vec<Event> = batch
-            .into_iter()
-            .zip(named)
-            .map(|((id, _), names)| Event::new(now, source, Body::StackNames { id, names }))
-            .collect();
-        if out.send(Message::Events(events)).is_err() {
+        if !events.is_empty() && out.send(Message::Events(events)).is_err() {
             return;
         }
     }
 }
 
-/// Reads the mappings of `pid` again into `maps`, keeping the files they
-/// name, while the pinned process runs: what is read by the pid is its own
-/// only if it had not ended once the reading was over, since until then no
-/// other process can have its pid. Once it has (`over`), or with no pin
+/// Reads the mappings of `pid` again, with the identity of the program they
+/// belong to, while the pinned process runs: what is read by the pid is its
+/// own only if it had not ended once the reading was over, since until then
+/// no other process can have its pid. Once it has (`over`), or with no pin
 /// (it was gone already), nothing more is read by the pid.
-fn refresh(pid: u32, pin: Option<&Pin>, maps: &mut Vec<Mapping>, files: &mut Files, over: &mut bool) {
+fn refresh(pid: u32, pin: Option<&Pin>, over: &mut bool) -> Option<(Vec<Mapping>, Identity)> {
     let ended = || pin.is_none_or(Pin::ended);
     *over = *over || ended();
     if *over {
-        return;
+        return None;
     }
-    if let Ok(fresh) = mapped::read(pid)
-        && !fresh.is_empty()
-    {
-        *over = ended();
-        if !*over {
-            *maps = fresh;
-            files.keep(maps);
-        }
-    }
+    let fresh = read_identified(pid)?;
+    *over = ended();
+    (!*over).then_some(fresh)
 }
 
 #[cfg(test)]
@@ -457,13 +597,74 @@ mod tests {
         let pin = Pin::new(ended.id()).unwrap();
         ended.wait().unwrap();
         let alive = Pin::new(std::process::id()).unwrap();
-        let (mut maps, mut files) = (Vec::new(), Files::default());
-        refresh(std::process::id(), Some(&pin), &mut maps, &mut files, &mut false);
-        assert!(maps.is_empty(), "read by the pid of a process that ended");
-        refresh(std::process::id(), None, &mut maps, &mut files, &mut false);
-        assert!(maps.is_empty(), "read by the pid of a process gone at the start");
-        refresh(std::process::id(), Some(&alive), &mut maps, &mut files, &mut false);
-        assert!(!maps.is_empty(), "the mappings of a process that runs");
+        assert!(
+            refresh(std::process::id(), Some(&pin), &mut false).is_none(),
+            "read by the pid of a process that ended"
+        );
+        assert!(
+            refresh(std::process::id(), None, &mut false).is_none(),
+            "read by the pid of a process gone at the start"
+        );
+        assert!(refresh(std::process::id(), Some(&alive), &mut false).is_some(), "the mappings of a process that runs");
+    }
+
+    /// A reading of this process names the program it runs as the kernel
+    /// told it at its start: the vDSO the auxiliary vector gives, and the
+    /// executable.
+    #[test]
+    fn a_reading_names_the_program_it_shows() {
+        let (maps, id) = read_identified(std::process::id()).expect("reading this process");
+        // SAFETY: getauxval has no preconditions.
+        let vdso = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
+        let exe = std::fs::metadata("/proc/self/exe").unwrap().ino();
+        assert_eq!(id, Identity { vdso, exe_inode: exe });
+        assert!(maps.iter().any(|m| m.inode == exe));
+    }
+
+    /// Readings of the program last started are kept; one of another
+    /// program, which the process executed since, is not, and nothing more
+    /// is read for the first one. A program the agent did not name takes
+    /// the identity of its first reading, and the parts it did not know.
+    #[test]
+    fn a_program_keeps_only_readings_of_itself() {
+        let one = mapped::read(std::process::id()).unwrap();
+        let id = |vdso, exe_inode| Identity { vdso, exe_inode };
+        let mut p = Program::new(Some(id(0x7000, 42)));
+        assert!(p.take(one.clone(), id(0x7000, 42)));
+        assert_eq!(p.maps, one);
+        // Not the executable known, or no executable in the mappings read:
+        // the vDSO's address tells.
+        assert!(p.take(one.clone(), id(0x7000, 0)));
+        assert!(!p.replaced);
+        // Another vDSO: another program, whose mappings are not kept.
+        assert!(!p.take(Vec::new(), id(0x9000, 42)));
+        assert!(p.replaced);
+        assert_eq!(p.maps, one, "the program's own mappings are kept");
+        // Without randomized addresses, the same vDSO: the executable tells.
+        let mut p = Program::new(Some(id(0x7000, 42)));
+        assert!(!p.take(Vec::new(), id(0x7000, 43)));
+        // A program the agent did not name: its first reading names it.
+        let mut p = Program::new(None);
+        assert!(p.take(one.clone(), id(0x7000, 42)));
+        assert!(!p.take(Vec::new(), id(0x9000, 42)));
+        // What the agent did not know is learnt.
+        let mut p = Program::new(Some(id(0x7000, 0)));
+        assert!(p.take(one, id(0x7000, 42)));
+        assert_eq!(p.id, id(0x7000, 42));
+        assert!(!p.take(Vec::new(), id(0x7000, 43)));
+    }
+
+    /// Two identities differ only where both know a part.
+    #[test]
+    fn identities_differ_only_by_parts_both_know() {
+        let id = |vdso, exe_inode| Identity { vdso, exe_inode };
+        assert!(!id(1, 2).differs(&id(1, 2)));
+        assert!(id(1, 2).differs(&id(3, 2)));
+        assert!(id(1, 2).differs(&id(1, 3)));
+        assert!(!id(1, 0).differs(&id(1, 3)));
+        assert!(!id(0, 0).differs(&id(1, 3)));
+        assert!(!id(1, 2).differs(&id(0, 0)));
+        assert_eq!(id(1, 0).or(id(5, 6)), id(1, 6));
     }
 
     /// The mappings are read again at once for a frame in none of them, and

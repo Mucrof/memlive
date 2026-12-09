@@ -15,6 +15,8 @@ use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Loss, Perms, Source, Vma, VmaKind};
 use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
+use crate::symbols::{Ask, Identity};
+
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -93,7 +95,11 @@ pub struct Translator {
     cap: usize,
     next_stack: StackId,
     /// Where new stacks go to be named.
-    symbolize: Option<Sender<(StackId, Vec<u64>)>>,
+    symbolize: Option<Sender<Ask>>,
+    /// What waits to go to the symbolizer, with when the process did it:
+    /// new stacks, at their first use, and the programs it started. It goes
+    /// in that order (see [`Translator::send_names`]).
+    to_name: Vec<(u64, Ask)>,
     /// Who the events come from.
     source: Source,
     /// Per thread, the address it freed last, the size the call gave (0 if
@@ -184,6 +190,7 @@ impl Translator {
             cap: mlv_ebpf_common::ALLOC_FRAMES,
             next_stack: 1,
             symbolize: None,
+            to_name: Vec::new(),
             source: Source::Ebpf,
             last_free: Default::default(),
             freed_by: Default::default(),
@@ -208,19 +215,43 @@ impl Translator {
         self
     }
 
-    /// The process executed a new program at `exec_ns`: the same addresses
-    /// now hold other code, so the stacks first seen before it must not be
-    /// reused. Their ids are not reused either, since the model still knows
-    /// them.
+    /// The process started a program at `exec_ns`, of identity `id` when
+    /// the preload agent reported it: its first, or one it executed, whose
+    /// addresses hold other code. The stacks first seen before it must not
+    /// be reused. Their ids are not reused either, since the model still
+    /// knows them. The symbolizer is told, in order with the stacks.
     ///
     /// Stacks first seen at `exec_ns` or later are the new program's, and
     /// are kept. The agent's reader reads one ring at a time, so the new
     /// program's first records in other rings can be read before the
     /// exec's own record. Forgotten, their stacks would be announced again
     /// under new ids, and named twice.
-    pub fn forget_stacks_before(&mut self, exec_ns: u64) {
+    pub fn program_started(&mut self, exec_ns: u64, id: Option<Identity>) {
         self.stacks.retain(|_, &mut (_, first)| first >= exec_ns);
         self.cut_stacks.retain(|_, &mut (_, first)| first >= exec_ns);
+        if self.symbolize.is_some() {
+            self.to_name.push((exec_ns, Ask::Program(id)));
+        }
+    }
+
+    /// Sends the symbolizer what the process did before `until`, everything
+    /// when None, in the order it did it: each program's start after the
+    /// stacks of the program it replaced and before its own, which are named
+    /// from its mappings. The agent's reader reads one ring at a time, so a
+    /// new program's first stacks can be read before its start: what is not
+    /// before `until`, the oldest record still unread, waits.
+    pub fn send_names(&mut self, until: Option<u64>) {
+        let Some(tx) = &self.symbolize else { return };
+        if self.to_name.is_empty() {
+            return;
+        }
+        // A start before stacks of its time: the agent stamps the program's
+        // calls only after its start.
+        self.to_name.sort_by_key(|(ts, ask)| (*ts, matches!(ask, Ask::Stack(..))));
+        let ready = until.map_or(self.to_name.len(), |h| self.to_name.partition_point(|&(ts, _)| ts < h));
+        for (_, ask) in self.to_name.drain(..ready) {
+            let _ = tx.send(ask);
+        }
     }
 
     /// The process has ended, and its pid may name another process by now: no
@@ -230,8 +261,8 @@ impl Translator {
         self.resolve_fd = |_, _| None;
     }
 
-    /// Sends each new stack to the symbolizer.
-    pub fn with_symbolizer(mut self, tx: Sender<(StackId, Vec<u64>)>) -> Translator {
+    /// Sends each new stack to the symbolizer (see [`Translator::send_names`]).
+    pub fn with_symbolizer(mut self, tx: Sender<Ask>) -> Translator {
         self.symbolize = Some(tx);
         self
     }
@@ -245,16 +276,21 @@ impl Translator {
     /// of those announced shortly before it may reach the parent's model only
     /// after the fork, so the child's symbolizer is asked for them again. New
     /// stacks take new ids in each process, which never meet in one model.
-    pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<(StackId, Vec<u64>)>>) -> Translator {
+    /// The child runs its parent's program, of identity `id` when the preload
+    /// agent reported it, until it executes another.
+    pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<Ask>>, id: Option<Identity>) -> Translator {
         type Stacks = HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>;
         let before = |stacks: &Stacks| -> Stacks {
             stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect()
         };
         let (stacks, cut_stacks) = (before(&self.stacks), before(&self.cut_stacks));
-        if let Some(tx) = &symbolize {
-            for (frames, (id, ts)) in stacks.iter().chain(&cut_stacks) {
+        let mut to_name = Vec::new();
+        if symbolize.is_some() {
+            // The program first: the stacks asked for again are its.
+            to_name.push((0, Ask::Program(id)));
+            for (frames, &(stack, ts)) in stacks.iter().chain(&cut_stacks) {
                 if fork_ns - ts < NAMES_LATE_NS {
-                    let _ = tx.send((*id, frames.clone()));
+                    to_name.push((ts, Ask::Stack(stack, frames.clone())));
                 }
             }
         }
@@ -266,6 +302,7 @@ impl Translator {
             cap: self.cap,
             next_stack: self.next_stack,
             symbolize,
+            to_name,
             source: self.source,
             last_free: Default::default(),
             freed_by: Default::default(),
@@ -298,8 +335,8 @@ impl Translator {
         self.next_stack += 2;
         stacks.insert(frames.to_vec(), (id, ts));
         out.push(Event::new(ts, self.source, Body::Stack { id, frames: frames.to_vec(), cut }));
-        if let Some(tx) = &self.symbolize {
-            let _ = tx.send((id, frames.to_vec()));
+        if self.symbolize.is_some() {
+            self.to_name.push((ts, Ask::Stack(id, frames.to_vec())));
         }
         id
     }
@@ -633,7 +670,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         // Forked between the two: the second stack is not in the child's
         // model (it comes after the fork in the parent's stream).
-        let mut c = t.fork(3_000_000_000, Some(tx));
+        let id = Identity { vdso: 0x7000, exe_inode: 42 };
+        let mut c = t.fork(3_000_000_000, Some(tx), Some(id));
         out.clear();
         assert_eq!(c.intern(&[0x401000, 0x402000], 3_000_000_100, &mut out), old, "the same id, announced already");
         assert!(out.is_empty());
@@ -642,7 +680,9 @@ mod tests {
         assert!(matches!(out[0].body, Body::Stack { id, .. } if id == again));
         // The first stack was announced long before the fork: its names
         // reached the parent's model in time and are not asked for again.
-        assert_eq!(rx.try_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![again]);
+        // The child's symbolizer is told of the program first.
+        c.send_names(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Ask::Program(Some(id)), Ask::Stack(again, vec![0x403000])]);
         assert_eq!(c.brk, Some(0x55_0000_9000));
     }
 
@@ -657,7 +697,7 @@ mod tests {
             (t.intern(&[0x401000], 10, &mut out), t.intern_capped(&[0x401000, 0x402000], 1, 20, &mut out));
         let (new, new_cut) =
             (t.intern(&[0x403000], 50, &mut out), t.intern_capped(&[0x403000, 0x404000], 1, 60, &mut out));
-        t.forget_stacks_before(50);
+        t.program_started(50, None);
         out.clear();
         assert_eq!(t.intern(&[0x403000], 70, &mut out), new);
         assert_eq!(t.intern_capped(&[0x403000, 0x404000], 1, 70, &mut out), new_cut);
@@ -673,6 +713,34 @@ mod tests {
                 Body::Stack { id: again_cut, frames: vec![0x401000], cut: true },
             ]
         );
+    }
+
+    /// The symbolizer hears of a program's start before the stacks the
+    /// program used, and after those of the program it replaced, whatever
+    /// the order they were read in; what is not before the oldest record
+    /// still unread waits for it.
+    #[test]
+    fn names_are_asked_for_in_the_order_the_process_did_things() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent).with_symbolizer(tx);
+        let mut out = Vec::new();
+        let id = Identity { vdso: 0x7000, exe_inode: 42 };
+        // The new program's first stack is read before its start, and the
+        // replaced program's last one after it.
+        let early = t.intern(&[0x403000], 60, &mut out);
+        let start = 50;
+        let late = t.intern(&[0x401000], 40, &mut out);
+        t.program_started(start, Some(id));
+        let later = t.intern(&[0x405000], 80, &mut out);
+        // A record of time 70 is still unread.
+        t.send_names(Some(70));
+        let asked: Vec<Ask> = rx.try_iter().collect();
+        assert_eq!(
+            asked,
+            vec![Ask::Stack(late, vec![0x401000]), Ask::Program(Some(id)), Ask::Stack(early, vec![0x403000])]
+        );
+        t.send_names(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Ask::Stack(later, vec![0x405000])]);
     }
 
     #[test]

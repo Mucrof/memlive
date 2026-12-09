@@ -35,7 +35,7 @@ use mlv_ebpf_common::agent::{
 };
 use mlv_ebpf_common::{Record, kind};
 
-use crate::symbols::Symbols;
+use crate::symbols::{Identity, Symbols};
 use crate::translate::{Translator, glibc_usable_size};
 
 /// The most frames of a call stack the agent keeps (see
@@ -1151,6 +1151,9 @@ struct Proc {
     /// Program images it started the agent in; the target's first is its
     /// start, any later one a program it executed.
     images: u32,
+    /// The program it runs, as the agent reported it at its start: what a
+    /// child it forks runs too.
+    id: Option<Identity>,
     /// When it started (field 22 of its stat file), to tell it from a later
     /// process with its pid.
     started: Option<u64>,
@@ -1169,6 +1172,7 @@ impl Proc {
             damaged: 0,
             broken: 0,
             images: 0,
+            id: None,
             started,
             symbols,
         }
@@ -1447,6 +1451,7 @@ impl Reader {
         for pid in pids {
             let horizon = if all { None } else { self.horizon(pid) };
             let p = self.procs.get_mut(&pid).expect("listed");
+            p.translator.send_names(horizon);
             // Usually everything held is before the horizon: then it all
             // goes, and the list keeps room for the next round's events
             // (new lists every round cost page faults at this rate).
@@ -1850,9 +1855,12 @@ impl Reader {
             return;
         };
         let symbols = Symbols::spawn(child, None, tx.clone(), self.clock, Source::Agent);
-        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()));
+        let id = self.procs[&parent].id;
+        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id);
         let started = process_state(child).map(|(t, _)| t);
-        self.procs.insert(child, Proc::new(tx, translator, Some(symbols), started));
+        let mut p = Proc::new(tx, translator, Some(symbols), started);
+        p.id = id;
+        self.procs.insert(child, p);
     }
 
     /// A process started a program with the agent loaded: the target's
@@ -1862,6 +1870,9 @@ impl Reader {
     /// followed as a new process.
     fn image(&mut self, ring: u32, h: &RecordHeader, name: &str) {
         let (pid, parent) = (h.args[0] as u32, h.args[1] as u32);
+        // Who the program is: its vDSO's address and its executable's inode.
+        let id = Identity { vdso: h.args[2], exe_inode: h.ret };
+        let id = (id != Identity::default()).then_some(id);
         if self.procs.contains_key(&pid) {
             // What the process wrote before this program started comes
             // first: the records of the program it replaced, and the record
@@ -1872,10 +1883,11 @@ impl Reader {
             self.drain_rings_of(pid, ring, h.ts_ns);
             let Some(p) = self.procs.get_mut(&pid) else { return };
             p.images += 1;
+            p.id = id;
+            p.translator.program_started(h.ts_ns, id);
             if pid == self.pid && p.images == 1 {
                 return;
             }
-            p.translator.forget_stacks_before(h.ts_ns);
             p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
             return;
         }
@@ -1900,13 +1912,15 @@ impl Reader {
             return;
         };
         let symbols = Symbols::spawn(pid, None, tx.clone(), self.clock, Source::Agent);
-        let translator = Translator::new(None, crate::resolve_fd)
+        let mut translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
             .with_symbolizer(symbols.sender());
+        translator.program_started(h.ts_ns, id);
         let started = process_state(pid).map(|(t, _)| t);
         let mut p = Proc::new(tx, translator, Some(symbols), started);
         p.images = 1;
+        p.id = id;
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
         self.procs.insert(pid, p);
     }

@@ -415,17 +415,34 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     }
     // Say that this process starts a program: the target's start, a
     // followed process that executed another program, or a child that
-    // started one of its own.
+    // started one of its own. The record says who the program is, which
+    // tells memlive's readings of its mappings from readings of a program
+    // it executes later. memlive is woken to read them at once: a program
+    // that executes another soon after its start would otherwise leave no
+    // reading of its own.
     let _ = THREAD.try_with(|t| {
         know_thread(t);
         let ts = now();
         let parent = libc::getppid() as u64;
-        let mut rec = new_record(kind::IMAGE, 0, [pid as u64, parent, 0]);
+        let vdso = libc::getauxval(libc::AT_SYSINFO_EHDR);
+        let mut rec = new_record(kind::IMAGE, 0, [pid as u64, parent, vdso]);
         (rec.h.entry_ns, rec.h.ts_ns) = (ts, ts);
+        rec.h.ret = exe_inode();
         with_name(&mut rec, 0);
         write_now(t, &mut rec);
     });
+    wake_reader();
     true
+}
+
+/// The inode of the program's executable, 0 if it cannot be known (no
+/// /proc in the program's view). Asked of the kernel with a system call
+/// and a buffer on the stack: nothing allocates.
+unsafe fn exe_inode() -> u64 {
+    let mut st: libc::stat = core::mem::zeroed();
+    // newfstatat: aarch64 has no stat.
+    let r = libc::syscall(libc::SYS_newfstatat, libc::AT_FDCWD, c"/proc/self/exe".as_ptr(), &mut st, 0);
+    if r == 0 { st.st_ino } else { 0 }
 }
 
 /// Puts the calling thread's name after `frames` frames of `rec`, and sets

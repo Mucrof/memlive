@@ -1522,6 +1522,11 @@ impl Followed {
     /// is gone (its session was closed, or never opened) is no longer
     /// followed.
     fn send(&mut self) -> bool {
+        // The kernel side's records come in the order they were made: the
+        // stacks of each collection go to be named in that order.
+        for p in self.procs.values_mut() {
+            p.translator.send_names(None);
+        }
         let target = self.target();
         if !target.batch.is_empty() && target.tx.send(Message::Events(std::mem::take(&mut target.batch))).is_err() {
             return false;
@@ -1572,7 +1577,7 @@ impl Followed {
                 // addresses hold other code.
                 let traced = self.heap_traced;
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.forget_stacks_before(r.ts_ns);
+                    p.translator.program_started(r.ts_ns, None);
                     if traced {
                         p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
                     }
@@ -1583,7 +1588,7 @@ impl Followed {
                 // code too. Its new epoch is marked once the records read
                 // with this one are translated (`after_exec`).
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.forget_stacks_before(r.ts_ns);
+                    p.translator.program_started(r.ts_ns, None);
                 }
             }
             kind::TASK_EXIT => {
@@ -1610,7 +1615,7 @@ impl Followed {
         };
         let symbols = Symbols::spawn(child, None, tx.clone(), mlv_core_clock, Source::Ebpf);
         let translator = match self.procs.get(&parent) {
-            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender())),
+            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None),
             _ => Translator::new(None, resolve_fd).with_symbolizer(symbols.sender()),
         };
         let mut batch = Vec::new();
@@ -1626,6 +1631,7 @@ impl Followed {
     /// the child's stream).
     fn unfollow(&mut self, pid: u32, exited: bool) {
         let Some(mut p) = self.procs.remove(&pid) else { return };
+        p.translator.send_names(None);
         if !p.batch.is_empty() {
             let _ = p.tx.send(Message::Events(std::mem::take(&mut p.batch)));
         }

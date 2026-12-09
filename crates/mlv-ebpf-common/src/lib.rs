@@ -65,9 +65,11 @@ pub mod kind {
     /// record, stamped when the parent was about to fork.
     pub const FORK: u32 = 25;
     /// A process started a program with the agent loaded (preload agent
-    /// only): args are its pid and its parent's; the name follows. The
-    /// target's first is its start; another means that a followed process
-    /// executed a program, or that a child started one of its own.
+    /// only): args are its pid, its parent's and the address of the
+    /// program's vDSO (`AT_SYSINFO_EHDR`), and `ret` is the inode of its
+    /// executable, 0 when unknown; the name follows. The target's first is
+    /// its start; another means that a followed process executed a program,
+    /// or that a child started one of its own.
     pub const IMAGE: u32 = 26;
     /// An allocation function returned without the state of its entry
     /// (eBPF only): the call is counted lost, and this record tells the
@@ -473,20 +475,25 @@ pub mod agent {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"mlvagent");
     /// Changes whenever the layout below changes: an agent of another
     /// memlive build stays inactive rather than misreading the memory.
-    /// Version 2 adds the calls that change the address space; version 3
-    /// the process of each ring and record, for children followed from
-    /// their fork; version 5 the window of the stack after the frames of
-    /// an allocation or a free; version 6 the header's `detached` word;
-    /// version 7 takes the windows out again, the agent walking stacks with
-    /// the call frame information itself ([`FLAG_UNWIND`]); version 8 adds
-    /// the state of a ring two writers wrote ([`RING_BROKEN`]); version 9
-    /// has the agent stop by itself when memlive is silent ([`SILENT`]),
-    /// with the header's summary of what was lost then, and counts the
-    /// slots it could not redirect past a seal ([`Header::skipped_slots`]);
-    /// version 10 has the magic word of the program's new name, `mlvagent`;
-    /// version 11 holds 73 words of frames and text a record (32 before),
-    /// for up to 64 frames kept and the frame more that tells a cut stack.
-    pub const VERSION: u32 = 11;
+    ///
+    /// - 2: the calls that change the address space.
+    /// - 3: the process of each ring and record, for children followed from
+    ///   their fork.
+    /// - 5: the window of the stack after the frames of an allocation or a
+    ///   free.
+    /// - 6: the header's `detached` word.
+    /// - 7: the windows taken out again, the agent walking stacks with the
+    ///   call frame information itself ([`FLAG_UNWIND`]).
+    /// - 8: the state of a ring two writers wrote ([`RING_BROKEN`]).
+    /// - 9: the agent stops by itself when memlive is silent ([`SILENT`]),
+    ///   with the header's summary of what was lost then, and counts the
+    ///   slots it could not redirect past a seal ([`Header::skipped_slots`]).
+    /// - 10: the magic word of the program's new name, `mlvagent`.
+    /// - 11: 73 words of frames and text a record (32 before), for up to 64
+    ///   frames kept and the frame more that tells a cut stack.
+    /// - 12: the record of a program's start says who the program is: its
+    ///   vDSO's address and its executable's inode ([`super::kind::IMAGE`]).
+    pub const VERSION: u32 = 12;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";

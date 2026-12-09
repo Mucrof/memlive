@@ -5,8 +5,9 @@
 //!
 //! A program that executes another is read in order too: one with more
 //! threads than the agent has rings is read exactly, the blocks of one that
-//! started another go with it, and a program started through `env` has each
-//! of its call stacks announced once.
+//! started another go with it, the stacks of one that executed another
+//! keep its names, and a program started through `env` has each of its call
+//! stacks announced once.
 //!
 //! Needs gcc (the programs are built by this crate's build script) and an
 //! memlive built with the agent; otherwise the tests say they skip and pass.
@@ -246,6 +247,70 @@ fn the_blocks_of_a_program_that_started_another_go_with_it() {
     assert_eq!(p.model.lost_events(), 0, "records were lost");
     assert_eq!(p.model.heap().frees_of_unknown, 0, "a free named a block whose allocation was not seen");
     assert_eq!(kept, 0, "blocks of execs live after it executed heap-workers");
+}
+
+/// A program that executed another has its stacks named from its own
+/// mappings, also those that reach the symbolizer after the exec, when the
+/// process's mappings are the new program's. `execs` waits at its start,
+/// while memlive reads its mappings, then keeps 100 blocks and executes the
+/// busy program at once: the reader, asleep meanwhile, reads the blocks'
+/// records after the exec in most runs. Three runs, since whether a run
+/// reads them so depends on when the reader looks. Named from the new
+/// program's mappings, where nothing of `execs` lies with addresses
+/// randomized, the stack of the blocks stands as addresses.
+#[test]
+fn the_stacks_of_a_program_that_executed_another_keep_its_names() {
+    let (Some(execs), Some(heap_workers)) = (built!("MLV_EXECS"), built!("MLV_HEAP_WORKERS")) else { return };
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    for run in 1..=3 {
+        let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+        let mut cmd = Command::new(execs);
+        cmd.arg(heap_workers).env("MLV_HEAP_LOOP", "1").env("MLV_EXECS_PAUSE_MS", "100");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        for (k, v) in agent.env() {
+            cmd.env(k, v);
+        }
+        let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking execs");
+        let pid = held.pid();
+        agent.set_target(pid);
+        let (tx, rx) = mlv_core::pipeline();
+        let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+        let mut child = held.release().expect("starting execs");
+        // When each program started (the reader's start, then heap-workers'),
+        // the stacks of the blocks of execs, and the names given.
+        let (mut starts, mut blocks, mut names) = (Vec::new(), HashMap::new(), HashMap::new());
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) {
+                for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                    match e.body {
+                        Body::HeapTraced { from_start: true } => starts.push(e.ts_ns),
+                        Body::Alloc { size: 4243, stack, .. } => *blocks.entry(stack).or_insert(0) += 1,
+                        Body::StackNames { id, names: n } => {
+                            names.insert(id, (e.ts_ns, n));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // The pipeline first: a reader waiting for room in it would never stop.
+        drop(rx);
+        drop(reader);
+        assert_eq!(starts.len(), 2, "run {run}: the reader's start, and heap-workers': {starts:?}");
+        assert_eq!(blocks.values().sum::<u32>(), 100, "run {run}: execs' blocks were read: {blocks:?}");
+        for stack in blocks.keys() {
+            let (at, n) = names.get(stack).unwrap_or_else(|| panic!("run {run}: stack {stack} was not named"));
+            let after = if *at > starts[1] { "after" } else { "before" };
+            eprintln!("run {run}: the stack of execs' blocks, named {after} the exec: {n:?}");
+            assert!(n.iter().any(|f| &**f == "main"), "run {run}: execs' main is not named: {n:?}");
+            assert!(n.iter().any(|f| f.starts_with("__libc_start")), "run {run}: the C library is not named: {n:?}");
+        }
+    }
 }
 
 /// The busy C++ program started through `env`, with the agent: each of its
