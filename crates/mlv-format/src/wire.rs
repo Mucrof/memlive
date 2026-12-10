@@ -112,11 +112,13 @@ pub struct Process {
 /// blocks it found that it could not check against frees newer than it; version
 /// 16, how a program ended beyond its status, a core dump and the out-of-memory
 /// killer; version 17, whether a call stack was cut at the frames kept;
-/// version 18, the model's call stacks with each name of their frames once.
+/// version 18, the model's call stacks with each name of their frames once;
+/// version 19, events sent as recordings store them, each name of a stack
+/// frame once a batch.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,8 +132,11 @@ pub enum ToViewer {
         pid: u32,
         why: String,
     },
+    /// Events of process `pid`, in the form a recording's chunks store them
+    /// (see [`crate::codec`]): each name of a stack frame once a batch.
     Events {
         pid: u32,
+        #[serde(with = "crate::codec::batch")]
         events: Vec<Event>,
     },
     Warning {
@@ -327,7 +332,13 @@ mod tests {
     #[test]
     fn frames_round_trip_through_a_socket() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let events = vec![Event::new(5, Source::Agent, Body::Alloc { addr: 0x1000, size: 32, stack: 3 })];
+        // A batch keeps its times, a late event's too, and its stacks' names.
+        let names = |names: &[&str]| names.iter().map(|&n| n.into()).collect();
+        let events = vec![
+            Event::new(5, Source::Agent, Body::Alloc { addr: 0x1000, size: 32, stack: 3 }),
+            Event::new(9, Source::Agent, Body::StackNames { id: 3, names: names(&["malloc", "load", "main"]) }),
+            Event::new(7, Source::Agent, Body::StackNames { id: 5, names: names(&["load", "main"]) }),
+        ];
         write_frame(&mut a, &ToViewer::Events { pid: 4, events: events.clone() }).unwrap();
         let read = ToServer::For { pid: 4, request: Request::Read { id: 7, addr: 0x2000, len: 64 } };
         write_frame(&mut a, &read).unwrap();

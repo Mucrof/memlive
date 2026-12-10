@@ -12,13 +12,22 @@
 //! - residency scans are stored as gaps and lengths in pages instead of
 //!   absolute addresses. A scan of a large process can hold a hundred
 //!   thousand runs, and an absolute 47-bit address costs seven bytes, while
-//!   "skip one page, then one page" costs two.
+//!   "skip one page, then one page" costs two;
+//! - the names of call stacks' frames are stored once a chunk, before its
+//!   events, which name them by their place among those names. A program's
+//!   stacks share most of their names: a compiler's recording held 201 MB
+//!   of names in its events, of 12 220 functions (226 KB).
 //!
 //! The payload is then compressed with zstd, which removes most of what
 //! remains, because consecutive scans and polls are very similar.
+//!
+//! The wire sends its batches of events in the same form ([`batch`]).
+
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mlv_core::contents::Capture;
+use mlv_core::heap::{FastMap, StackId};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::{Body, Event, Model, Source};
 use serde::{Deserialize, Serialize};
@@ -28,7 +37,10 @@ use serde::{Deserialize, Serialize};
 /// larger in three quarters of the time (82 against 111 ns per event).
 const ZSTD_LEVEL: i32 = 2;
 
-#[derive(Serialize, Deserialize)]
+/// An event's body as stored. It is written from the event, borrowed
+/// ([`StoredBodyOut`]), and read into this: the two must keep the same
+/// variants, in the same order, with the same fields.
+#[derive(Deserialize)]
 enum StoredBody {
     Plain(Body),
     /// A residency scan of `[start, end)`. Each run is `(gap, length,
@@ -39,9 +51,22 @@ enum StoredBody {
         end: u64,
         runs: Vec<(u64, u64, u8)>,
     },
+    /// The names of a call stack's frames, as places among the names of
+    /// the chunk.
+    StackNames {
+        id: StackId,
+        names: Vec<u32>,
+    },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+enum StoredBodyOut<'a> {
+    Plain(&'a Body),
+    Runs { start: u64, end: u64, runs: Vec<(u64, u64, u8)> },
+    StackNames { id: StackId, names: Vec<u32> },
+}
+
+#[derive(Deserialize)]
 struct StoredEvent {
     /// Nanoseconds since the previous event (negative for a late event).
     /// postcard stores signed numbers in zigzag form, so small negative
@@ -50,6 +75,86 @@ struct StoredEvent {
     tid: u32,
     src: Source,
     body: StoredBody,
+}
+
+#[derive(Serialize)]
+struct StoredEventOut<'a> {
+    dt: i64,
+    tid: u32,
+    src: Source,
+    body: StoredBodyOut<'a>,
+}
+
+/// A chunk's events as stored: the names of stack frames its events carry,
+/// each once, then the events.
+#[derive(Deserialize)]
+struct StoredEvents {
+    names: Vec<Arc<str>>,
+    events: Vec<StoredEvent>,
+}
+
+#[derive(Serialize)]
+struct StoredEventsOut<'a> {
+    names: Vec<&'a str>,
+    events: Vec<StoredEventOut<'a>>,
+}
+
+/// `events` (in order) in their stored form, their times relative to
+/// `t_first`, the timestamp of the first one.
+fn store(events: &[Event], t_first: u64) -> StoredEventsOut<'_> {
+    let mut names = Vec::new();
+    let mut places: FastMap<&str, u32> = FastMap::default();
+    let mut prev = t_first;
+    let events = events
+        .iter()
+        .map(|e| {
+            let dt = e.ts_ns.wrapping_sub(prev) as i64;
+            prev = e.ts_ns;
+            let body = match &e.body {
+                Body::PageRuns { start, end, runs } => {
+                    StoredBodyOut::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
+                }
+                Body::StackNames { id, names: frames } => {
+                    let places = frames.iter().map(|name| {
+                        *places.entry(&**name).or_insert_with(|| {
+                            names.push(&**name);
+                            names.len() as u32 - 1
+                        })
+                    });
+                    StoredBodyOut::StackNames { id: *id, names: places.collect() }
+                }
+                other => StoredBodyOut::Plain(other),
+            };
+            StoredEventOut { dt, tid: e.tid, src: e.src, body }
+        })
+        .collect();
+    StoredEventsOut { names, events }
+}
+
+/// The events stored as `stored`, the first at `t_first`. A stack frame
+/// named by a place outside the chunk's names makes it an error: the chunk
+/// was damaged or made by hand.
+fn restore(stored: StoredEvents, t_first: u64) -> Result<Vec<Event>, String> {
+    let StoredEvents { names, events } = stored;
+    let mut ts = t_first;
+    events
+        .into_iter()
+        .map(|s| {
+            ts = ts.wrapping_add_signed(s.dt);
+            let body = match s.body {
+                StoredBody::Plain(b) => b,
+                StoredBody::Runs { start, end, runs } => Body::PageRuns { start, end, runs: unpack_runs(start, &runs) },
+                StoredBody::StackNames { id, names: places } => {
+                    let named = places.iter().map(|&place| names.get(place as usize).cloned());
+                    let frames: Option<Vec<Arc<str>>> = named.collect();
+                    let frames =
+                        frames.ok_or_else(|| format!("call stack {id} names a frame outside the chunk's names"))?;
+                    Body::StackNames { id, names: frames }
+                }
+            };
+            Ok(Event { ts_ns: ts, tid: s.tid, src: s.src, body })
+        })
+        .collect()
 }
 
 fn pack_runs(start: u64, runs: &[PageRun]) -> Vec<(u64, u64, u8)> {
@@ -78,38 +183,31 @@ fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Vec<PageRun> {
 /// Encodes events (in order) relative to `t_first`, the timestamp of the
 /// first one, and returns the uncompressed payload.
 pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
-    let mut prev = t_first;
-    let stored: Vec<StoredEvent> = events
-        .iter()
-        .map(|e| {
-            let dt = e.ts_ns.wrapping_sub(prev) as i64;
-            prev = e.ts_ns;
-            let body = match &e.body {
-                Body::PageRuns { start, end, runs } => {
-                    StoredBody::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
-                }
-                other => StoredBody::Plain(other.clone()),
-            };
-            StoredEvent { dt, tid: e.tid, src: e.src, body }
-        })
-        .collect();
-    postcard::to_stdvec(&stored).context("encoding events")
+    postcard::to_stdvec(&store(events, t_first)).context("encoding events")
 }
 
 pub fn decode_events(raw: &[u8], t_first: u64) -> Result<Vec<Event>> {
-    let stored: Vec<StoredEvent> = postcard::from_bytes(raw).context("decoding events")?;
-    let mut ts = t_first;
-    Ok(stored
-        .into_iter()
-        .map(|s| {
-            ts = ts.wrapping_add_signed(s.dt);
-            let body = match s.body {
-                StoredBody::Plain(b) => b,
-                StoredBody::Runs { start, end, runs } => Body::PageRuns { start, end, runs: unpack_runs(start, &runs) },
-            };
-            Event { ts_ns: ts, tid: s.tid, src: s.src, body }
-        })
-        .collect())
+    let stored: StoredEvents = postcard::from_bytes(raw).context("decoding events")?;
+    restore(stored, t_first).map_err(anyhow::Error::msg).context("decoding events")
+}
+
+/// A batch of events in a frame of the wire, in the form chunks store
+/// them, after the first event's time: for `#[serde(with = "...")]`.
+pub mod batch {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Event, StoredEvents, restore, store};
+
+    pub fn serialize<S: Serializer>(events: &[Event], serializer: S) -> Result<S::Ok, S::Error> {
+        let t_first = events.first().map_or(0, |e| e.ts_ns);
+        (t_first, store(events, t_first)).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Event>, D::Error> {
+        let (t_first, stored) = <(u64, StoredEvents)>::deserialize(deserializer)?;
+        restore(stored, t_first).map_err(D::Error::custom)
+    }
 }
 
 pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
@@ -139,8 +237,6 @@ pub fn decompress(compressed: &[u8], raw_len: usize) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use mlv_core::site::SiteRule;
 
     use super::*;
@@ -159,6 +255,52 @@ mod tests {
         let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
         let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
         assert_eq!(decode_events(&raw, 5).unwrap(), vec![ev]);
+    }
+
+    /// A chunk holds each name of a stack frame once, whatever the number
+    /// of frames that have it; read back, its events share one string a
+    /// name.
+    #[test]
+    fn a_chunk_holds_each_name_of_a_frame_once() {
+        let long =
+            label("void std::vector<Block, std::allocator<Block> >::_M_realloc_append<Block const&>(Block const&)");
+        let evs: Vec<Event> = (1..=100)
+            .map(|id| {
+                let names = vec![label("malloc"), long.clone(), label(&format!("load_{id}(int)")), label("main")];
+                Event::new(u64::from(id), Source::Agent, Body::StackNames { id, names })
+            })
+            .collect();
+        let raw = encode_events(&evs, 1).unwrap();
+        let held = |text: &str| raw.windows(text.len()).filter(|w| *w == text.as_bytes()).count();
+        assert_eq!((held(&long), held("main"), held("load_7(int)")), (1, 1, 1));
+        let back = decode_events(&raw, 1).unwrap();
+        assert_eq!(back, evs);
+        let name = |e: &Event, i: usize| match &e.body {
+            Body::StackNames { names, .. } => names[i].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(Arc::ptr_eq(&name(&back[0], 1), &name(&back[99], 1)));
+    }
+
+    /// A chunk whose stack names a place outside the chunk's names, damaged
+    /// or made by hand, is refused rather than read with frames unnamed.
+    #[test]
+    fn a_chunk_naming_a_place_outside_its_names_is_refused() {
+        let stored = |place| StoredEventsOut {
+            names: vec!["malloc", "main"],
+            events: vec![StoredEventOut {
+                dt: 0,
+                tid: 1,
+                src: Source::Agent,
+                body: StoredBodyOut::StackNames { id: 3, names: vec![0, place] },
+            }],
+        };
+        let raw = |place| postcard::to_stdvec(&stored(place)).unwrap();
+        let read = decode_events(&raw(1), 5).unwrap();
+        let names = vec![label("malloc"), label("main")];
+        assert_eq!(read, [Event { ts_ns: 5, tid: 1, src: Source::Agent, body: Body::StackNames { id: 3, names } }]);
+        let refused = decode_events(&raw(2), 5).unwrap_err();
+        assert!(format!("{refused:#}").contains("outside the chunk's names"), "{refused:#}");
     }
 
     #[test]

@@ -121,10 +121,10 @@ fn is_commit(commit: &str) -> bool {
 
 /// The recording of this build's version opens whole, and replays to its
 /// end what the program did: `pools` (crates/mlv-testbed/cpp/pools.c)
-/// marks "start", takes 64 KiB from malloc, cuts blocks of 100, 200 and
-/// 300 bytes from it for its pool "bump", frees the second, marks "pool
-/// ready", and ends with status 1 when its input, empty under `record`,
-/// gives it no line.
+/// marks "start", takes 64 KiB from malloc in `main`, cuts blocks of 100,
+/// 200 and 300 bytes from it for its pool "bump", frees the second, marks
+/// "pool ready", and ends with status 1 when its input, empty under
+/// `record`, gives it no line.
 #[test]
 fn the_golden_recording_of_this_version_replays_what_the_program_did() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/v{VERSION}.mlvr"));
@@ -170,7 +170,9 @@ fn the_golden_recording_of_this_version_replays_what_the_program_did() {
     assert_eq!(m.exited(), Some(ExitInfo::from_wait_status(1 << 8)));
     let bump = m.heap().pools().get("bump").expect("the pool");
     assert_eq!((bump.allocs, bump.frees, bump.live_count, bump.live_bytes), (3, 1, 2, 400));
-    let (arena, _) = m.heap().allocations().find(|(_, a)| a.size == 1 << 16).expect("the block of the pool");
+    let (arena, block) = m.heap().allocations().find(|(_, a)| a.size == 1 << 16).expect("the block of the pool");
+    // Its call stack, named as the recording's events say: from main.
+    assert_eq!(m.heap().stack(block.stack).and_then(|s| s.site()), Some("main"));
     let blocks: Vec<(u64, u64)> =
         m.heap().pool_blocks_in(arena, arena + (1 << 16)).map(|(a, b)| (a - arena, b.size)).collect();
     // The freed block started at 112 (100 bytes rounded up to 16) and took
