@@ -5,7 +5,8 @@
 //! SIGHUP when an SSH session ends): told by SIGTERM, and by the terminal
 //! hanging up, when its descriptors go dead, which the interface's input
 //! library would otherwise read in a loop without end, also when the hangup
-//! cuts an escape sequence short.
+//! cuts an escape sequence short, and when SIGHUP is ignored, as `nohup`
+//! leaves it.
 #![cfg(feature = "collect")]
 
 use std::fs::File;
@@ -73,6 +74,12 @@ fn drain(terminal: &mut File, seen: &mut Vec<u8>) {
 /// `memlive run -- sleep 600` in a terminal of its own, once its interface
 /// is up and the program runs.
 fn start() -> Session {
+    start_with(false)
+}
+
+/// [`start`], with SIGHUP ignored when `nohup` is set, as the `nohup`
+/// command starts a program.
+fn start_with(nohup: bool) -> Session {
     let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     let (mut master, mut slave) = (0, 0);
     let size = libc::winsize { ws_row: 30, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
@@ -100,9 +107,12 @@ fn start() -> Session {
     // SAFETY: only system calls between fork and exec.
     unsafe {
         use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             // Its own session, the terminal its controlling one.
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if nohup && libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -174,6 +184,18 @@ fn a_terminal_that_hangs_up_leaves_as_quitting_does() {
     assert!(terminal.as_raw_fd() >= 0);
     drop(terminal);
     ended(session, "the terminal hung up");
+}
+
+/// Under `nohup`, SIGHUP stays ignored, so memlive learns of the hangup
+/// from its terminal alone: it leaves as quitting does all the same. What
+/// it prints after, restoring the terminal first, must then not reach the
+/// dead terminal: a failed print panics, and a second panic in the panic
+/// hook would abort memlive with its program still running.
+#[test]
+fn a_terminal_that_hangs_up_under_nohup_leaves_as_quitting_does() {
+    let mut session = start_with(true);
+    drop(session.terminal.take().unwrap());
+    ended(session, "the terminal hung up under nohup");
 }
 
 /// A terminal that hangs up while the input library waits for the rest of

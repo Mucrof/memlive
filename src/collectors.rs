@@ -999,7 +999,7 @@ pub(super) fn watch(
     if let Some(why) = signals::stopped_by(hung_up) {
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
     }
-    signals::quiet_if_hung_up();
+    mlv_tui::quiet_if_hung_up();
     // No new child from here on, and no reader waits for one nobody reads.
     if let Some(f) = &family {
         f.close_all();

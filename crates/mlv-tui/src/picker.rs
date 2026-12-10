@@ -273,7 +273,14 @@ fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
     // before the session asks the terminal what it can draw.
     let mut input = TermInput::start()?;
     loop {
-        terminal.draw(|f| p.draw(f))?;
+        if let Err(e) = terminal.draw(|f| p.draw(f)) {
+            // A terminal that hung up takes nothing, and no one is left to
+            // choose.
+            if input.hung_up() {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
         let wait = REFRESH.saturating_sub(last.elapsed());
         match input.next(wait)? {
             // No one is left to choose.

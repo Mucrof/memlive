@@ -50,7 +50,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
         let errno = *libc::__errno_location();
         RECEIVED.store(signal, Ordering::Relaxed);
         if signal == libc::SIGHUP {
-            quiet_if_hung_up();
+            mlv_tui::quiet_if_hung_up();
         }
         if let Some(flag) = FLAG.load(Ordering::Acquire).as_ref() {
             flag.store(true, Ordering::Relaxed);
@@ -69,27 +69,5 @@ pub fn stopped_by(hung_up: bool) -> Option<&'static str> {
         libc::SIGTERM => Some("memlive stopped: told to by SIGTERM"),
         _ if hung_up => Some("memlive stopped: its terminal hung up"),
         _ => None,
-    }
-}
-
-/// Points standard output and error at /dev/null when they are a terminal
-/// that hung up: what memlive prints after, the report of a recording or of
-/// the messages at exit, would fail, and Rust's printing macros panic when a
-/// write fails, which ended memlive with a panic after its terminal closed.
-/// Async-signal-safe: SIGHUP's handler calls it too.
-pub fn quiet_if_hung_up() {
-    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        let mut p = libc::pollfd { fd, events: 0, revents: 0 };
-        // SAFETY: poll, open, dup2 and close on descriptors and a path that
-        // are valid; all four are async-signal-safe.
-        unsafe {
-            if libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLHUP != 0 {
-                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if null >= 0 {
-                    libc::dup2(null, fd);
-                    libc::close(null);
-                }
-            }
-        }
     }
 }

@@ -17,6 +17,13 @@
 //! polls the terminal itself for a hangup, which a poll reports without
 //! reading. A reader thread caught in crossterm's loop then spins only
 //! until memlive exits, which it does once the interface has left.
+//!
+//! A hangup found here also points standard output and error at
+//! `/dev/null` ([`quiet_if_hung_up`]), as SIGHUP's handler does. Where
+//! SIGHUP is ignored (`nohup`), nothing else would: restoring the terminal
+//! would then print its failure with Rust's printing macros, which panic
+//! when a write fails, and a second panic in the panic hook would abort
+//! memlive, its program left running and its recording unfinished.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
@@ -85,8 +92,7 @@ impl TermInput {
     /// hangup, which comes first: once it has hung up, what it sent last
     /// no longer matters.
     pub(crate) fn next(&mut self, timeout: Duration) -> Result<Next> {
-        if self.fd.hung_up() {
-            self.hung_up = true;
+        if self.hung_up() {
             return Ok(Next::HungUp);
         }
         let got = if timeout.is_zero() {
@@ -104,6 +110,38 @@ impl TermInput {
             // The reader ends only after sending its error, or when this
             // stopped it.
             Err(RecvTimeoutError::Disconnected) => Ok(Next::Idle),
+        }
+    }
+
+    /// Whether the terminal has hung up. Once it has, standard output and
+    /// error no longer reach it (see [`quiet_if_hung_up`]).
+    pub(crate) fn hung_up(&mut self) -> bool {
+        if !self.hung_up && self.fd.hung_up() {
+            self.hung_up = true;
+            quiet_if_hung_up();
+        }
+        self.hung_up
+    }
+}
+
+/// Points standard output and error at `/dev/null` when they are a
+/// terminal that hung up: what memlive prints after, the report of a
+/// recording or of the messages at exit, would fail, and Rust's printing
+/// macros panic when a write fails. Async-signal-safe: SIGHUP's handler
+/// calls it too.
+pub fn quiet_if_hung_up() {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+        // SAFETY: poll, open, dup2 and close on descriptors and a path that
+        // are valid; all four are async-signal-safe.
+        unsafe {
+            if libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLHUP != 0 {
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if null >= 0 {
+                    libc::dup2(null, fd);
+                    libc::close(null);
+                }
+            }
         }
     }
 }

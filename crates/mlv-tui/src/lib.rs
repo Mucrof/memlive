@@ -34,6 +34,7 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 
 pub use app::{App, TargetSummary};
+pub use input::quiet_if_hung_up;
 pub use sessions::{Follow, Processes};
 
 use crate::input::{Next, TermInput};
@@ -216,8 +217,13 @@ fn event_loop(
         if dirty || (drawn != Some(shown) && since >= FRAME) || since >= IDLE_REDRAW {
             if let Err(e) = terminal.draw(|f| procs.draw(f)) {
                 // A terminal that hung up takes nothing, and its SIGHUP
-                // asked to leave (see LEAVE).
+                // asked to leave (see LEAVE). Where SIGHUP is ignored
+                // (`nohup`), the terminal itself says it hung up.
                 if LEAVE.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if input.hung_up() {
+                    HUNG_UP.store(true, Ordering::Relaxed);
                     return Ok(());
                 }
                 return Err(e.into());
