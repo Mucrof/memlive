@@ -409,7 +409,7 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
 /// What follows the first `shown` frames of a stack: how many more it has,
 /// and whether it was cut, its outer callers missing (it went deeper than
 /// the frames kept).
-fn stack_end(st: &mlv_core::heap::Stack, shown: usize) -> Option<String> {
+fn stack_end(st: &mlv_core::stacks::Stack, shown: usize) -> Option<String> {
     let more = st.frames.len().saturating_sub(shown);
     let n = st.frames.len();
     match (more, st.cut) {

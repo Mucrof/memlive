@@ -13,8 +13,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use mlv_core::heap::{FastMap, Stack};
+use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
+use mlv_core::stacks::Stack;
 use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
