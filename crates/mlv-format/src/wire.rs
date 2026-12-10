@@ -111,11 +111,12 @@ pub struct Process {
 /// the model; version 15, in the model's account of the latest heap walk, the
 /// blocks it found that it could not check against frees newer than it; version
 /// 16, how a program ended beyond its status, a core dump and the out-of-memory
-/// killer; version 17, whether a call stack was cut at the frames kept. New
-/// fields go into [`Process`], which comes after the version is
+/// killer; version 17, whether a call stack was cut at the frames kept;
+/// version 18, the model's call stacks with each name of their frames once.
+/// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

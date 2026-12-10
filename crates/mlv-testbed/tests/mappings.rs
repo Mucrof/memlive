@@ -109,7 +109,7 @@ fn every_change_of_the_address_space_is_seen_with_its_stack() {
     for e in &seen {
         let stack = e.body.call_stack().unwrap_or_else(|| panic!("no stack: {e:x?}"));
         let st = p.model.heap().stack(stack).expect("each stack is announced");
-        let caller = st.names.first().unwrap_or_else(|| panic!("stack {stack} was never named"));
+        let caller = st.name(0).unwrap_or_else(|| panic!("stack {stack} was never named"));
         if caller.starts_with("mlv_testbed::") {
             *got.entry(kind(e).unwrap()).or_default() += 1;
         } else {

@@ -589,7 +589,7 @@ impl Model {
                 false
             }
             Body::StackNames { id, names } => {
-                self.heap.name_stack(*id, names.clone());
+                self.heap.name_stack(*id, names);
                 false
             }
             Body::HeapWalk(walk) => {
@@ -1099,11 +1099,11 @@ impl Model {
     /// mapping the program's libraries as it starts.
     pub fn call_site(&self, stack: StackId) -> Option<usize> {
         let st = self.heap.stack(stack)?;
-        if st.names.is_empty() {
+        if !st.is_named() {
             return None;
         }
         let rule = self.heap.site_rule();
-        st.frames.iter().zip(&st.names).position(|(&pc, name)| {
+        st.frames.iter().zip(st.names()).position(|(&pc, name)| {
             let system = self
                 .vma_at(pc.saturating_sub(1))
                 .and_then(|v| v.name.as_deref())

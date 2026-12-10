@@ -27,7 +27,7 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
         None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
         None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
         Some(st) if st.site().is_some() => st.site().unwrap_or_default().to_string(),
-        Some(st) if !st.frames.is_empty() && st.names.is_empty() => format!("(stack #{stack}, naming…)"),
+        Some(st) if !st.frames.is_empty() && !st.is_named() => format!("(stack #{stack}, naming…)"),
         _ => format!("(stack #{stack})"),
     }
 }
@@ -365,7 +365,7 @@ pub fn call_site_name(model: &Model, stack: StackId) -> String {
     match model.heap().stack(stack) {
         None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
         None => format!("(stack #{stack})"),
-        Some(st) if st.names.is_empty() => format!("(stack #{stack}, naming…)"),
+        Some(st) if !st.is_named() => format!("(stack #{stack}, naming…)"),
         Some(_) => match call_site_key(model, stack) {
             Some(name) => short_name(&name).to_string(),
             None => "ld.so or libc".into(),
@@ -380,7 +380,7 @@ pub fn call_site_name(model: &Model, stack: StackId) -> String {
 pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
     let st = model.heap().stack(stack)?;
     let i = model.call_site(stack)?;
-    let name = &st.names[i];
+    let name = st.name(i)?;
     if !name.starts_with("0x") {
         return Some(name.to_string());
     }
@@ -454,10 +454,10 @@ pub fn error_summary(e: &HeapError) -> String {
 pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
     match heap.stack(stack) {
         None => "(stack not captured)".to_string(),
-        Some(st) if st.names.is_empty() => {
+        Some(st) if !st.is_named() => {
             st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
         }
-        Some(st) => st.names.iter().take(n).map(|s| short_name(s)).collect::<Vec<_>>().join(" ← "),
+        Some(st) => st.names().take(n).map(|s| short_name(s)).collect::<Vec<_>>().join(" ← "),
     }
 }
 
@@ -812,7 +812,7 @@ pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
     let from = st.site_frame.map_or(st.frames.len(), |i| i + 1);
     let mut callers: Vec<String> = (from..st.frames.len())
-        .map(|i| st.names.get(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
+        .map(|i| st.name(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
         .collect();
     if st.cut {
         callers.push("…".into());

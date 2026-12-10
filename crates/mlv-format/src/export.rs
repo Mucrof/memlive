@@ -115,7 +115,7 @@ fn profile(
             for (i, &addr) in st.frames.iter().enumerate() {
                 let next = (locations.len() + cuts.len()) as u64 + 1;
                 let loc = *locations.entry(addr).or_insert_with(|| {
-                    let name = st.names.get(i).map(|n| n.to_string()).unwrap_or_else(|| format!("{addr:#x}"));
+                    let name = st.name(i).map(|n| n.to_string()).unwrap_or_else(|| format!("{addr:#x}"));
                     let next_fn = functions.len() as u64 + 1;
                     let f = *functions.entry(name).or_insert(next_fn);
                     loc_function.push((next, addr, f));
@@ -444,18 +444,18 @@ pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> R
     player.seek_time(from)?;
     let mut n = 0u64;
     let mut lines = JsonLines::default();
-    let mut stacks: Vec<_> = player.model().heap().stacks().iter().map(|(id, st)| (*id, st.clone())).collect();
-    stacks.sort_by_key(|(id, _)| *id);
-    for (id, st) in stacks {
-        let at = Event {
-            ts_ns: from,
-            tid: 0,
-            src: mlv_core::Source::Launcher,
-            body: Body::Stack { id, frames: st.frames, cut: st.cut },
-        };
+    let mut stacks: Vec<_> = player
+        .model()
+        .heap()
+        .stacks()
+        .map(|(id, st)| (id, st.frames.clone(), st.cut, st.names().cloned().collect::<Vec<_>>()))
+        .collect();
+    stacks.sort_by_key(|&(id, ..)| id);
+    for (id, frames, cut, names) in stacks {
+        let at = Event { ts_ns: from, tid: 0, src: mlv_core::Source::Launcher, body: Body::Stack { id, frames, cut } };
         lines.write(out, &at, first)?;
-        if !st.names.is_empty() {
-            let names = Event { body: Body::StackNames { id, names: st.names }, ..at };
+        if !names.is_empty() {
+            let names = Event { body: Body::StackNames { id, names }, ..at };
             lines.write(out, &names, first)?;
         }
     }

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pages::{PAGE_SIZE, RangeSet};
 use crate::site::SiteRule;
-use crate::stacks::{Stack, StackTable};
+use crate::stacks::{Names, StackRef, StackTable};
 use crate::walk::{ChunkState, HeapWalk, MallocReport, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
@@ -1622,17 +1622,23 @@ impl Heap {
         &self.total
     }
 
-    pub fn stack(&self, id: StackId) -> Option<&Stack> {
-        self.stacks.by_id.get(&id)
+    pub fn stack(&self, id: StackId) -> Option<StackRef<'_>> {
+        self.stacks.get(id)
     }
 
-    pub fn stacks(&self) -> &FastMap<StackId, Stack> {
-        &self.stacks.by_id
+    /// Every call stack, by id, in no particular order.
+    pub fn stacks(&self) -> impl ExactSizeIterator<Item = (StackId, StackRef<'_>)> {
+        self.stacks.iter()
+    }
+
+    /// The names of the call stacks' frames, each held once.
+    pub fn stack_names(&self) -> &Names {
+        self.stacks.names()
     }
 
     /// How many frames the call stacks hold in all.
     pub fn stack_frames(&self) -> u64 {
-        self.stacks.frames
+        self.stacks.frames()
     }
 
     /// Whether every free is checked (see [`HeapError`]).
@@ -1669,30 +1675,23 @@ impl Heap {
     }
 
     pub fn add_stack(&mut self, id: StackId, frames: Vec<u64>, cut: bool) {
-        let StackTable { by_id, frames: count, .. } = &mut self.stacks;
-        let st = by_id.entry(id).or_default();
-        *count = *count - st.frames.len() as u64 + frames.len() as u64;
-        st.frames = frames;
-        st.cut = cut;
+        self.stacks.add(id, frames, cut);
     }
 
-    pub fn name_stack(&mut self, id: StackId, names: Vec<Arc<str>>) {
-        let StackTable { by_id, rule, .. } = &mut self.stacks;
-        let st = by_id.entry(id).or_default();
-        st.site_frame = rule.site_frame(&names);
-        st.names = names;
+    /// Names the frames of stack `id`, innermost first.
+    pub fn name_stack(&mut self, id: StackId, names: &[Arc<str>]) {
+        self.stacks.name(id, names);
     }
 
     /// The rule that tells each stack's site.
     pub fn site_rule(&self) -> &SiteRule {
-        &self.stacks.rule
+        self.stacks.rule()
     }
 
     /// Tells each stack's site by `rule`, from now on and again for the
     /// stacks named already.
     pub fn set_site_rule(&mut self, rule: SiteRule) {
-        self.stacks.rule = rule;
-        self.stacks.find_sites();
+        self.stacks.set_rule(rule);
     }
 
     /// The live block starting at `addr`.
@@ -3482,11 +3481,11 @@ mod tests {
         assert_eq!(h.stack_frames(), 5);
         // Names come later and add no frame; a stack announced again with
         // other frames counts those.
-        h.name_stack(3, vec!["a".into(), "b".into(), "c".into()]);
+        h.name_stack(3, &["a".into(), "b".into(), "c".into()]);
         h.add_stack(5, vec![6], false);
         assert_eq!(h.stack_frames(), 4);
         // Names that come before the frames make the stack, still without frames.
-        h.name_stack(7, vec!["d".into()]);
+        h.name_stack(7, &["d".into()]);
         assert_eq!(h.stack_frames(), 4);
         h.add_stack(7, vec![8, 9], false);
         assert_eq!(h.stack_frames(), 6);
@@ -3499,7 +3498,7 @@ mod tests {
     fn sites_skip_allocator_frames() {
         let mut h = Heap::default();
         h.add_stack(3, vec![1, 2, 3], false);
-        h.name_stack(3, vec!["operator new(unsigned long)".into(), "Cache::grow()".into(), "main".into()]);
+        h.name_stack(3, &["operator new(unsigned long)".into(), "Cache::grow()".into(), "main".into()]);
         assert_eq!(h.stack(3).and_then(|s| s.site()), Some("Cache::grow()"));
     }
 
@@ -3507,14 +3506,14 @@ mod tests {
     fn a_new_site_rule_names_the_stacks_named_already_again() {
         let mut h = Heap::default();
         h.add_stack(1, vec![1, 2, 3], false);
-        h.name_stack(1, vec!["xmalloc".into(), "parse_config(char const*)".into(), "main".into()]);
+        h.name_stack(1, &["xmalloc".into(), "parse_config(char const*)".into(), "main".into()]);
         assert_eq!(h.stack(1).and_then(|s| s.site()), Some("xmalloc"));
         h.set_site_rule(SiteRule::skipping(["xmalloc"]));
         assert_eq!(h.stack(1).and_then(|s| s.site()), Some("parse_config(char const*)"));
         // Stacks named from then on follow it, and a program that starts
         // again keeps it, with its stacks.
         h.restart(10);
-        h.name_stack(2, vec!["xmalloc".into(), "load_table(int)".into()]);
+        h.name_stack(2, &["xmalloc".into(), "load_table(int)".into()]);
         assert_eq!(h.stack(2).and_then(|s| s.site()), Some("load_table(int)"));
     }
 

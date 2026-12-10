@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 
 use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
-use mlv_core::stacks::Stack;
+use mlv_core::stacks::NameId;
 use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
@@ -220,11 +220,10 @@ impl Sample {
             .collect();
         // A program can have hundreds of thousands of stacks, and a sample
         // comes every 250 ms. So stacks with nothing live are passed over,
-        // and the rest add up by the address of their site's name: the
-        // symbolizer makes one string for each return address, which the
-        // stacks through it share. Only the strings left are compared as
-        // text, as two can hold the same name.
-        let mut by_string: FastMap<*const u8, (&str, u64)> = FastMap::default();
+        // and the rest add up by their site's place in the heap's table of
+        // names, which the stacks through a site share and no other name
+        // has: each site's name is copied once a sample.
+        let mut by_site: FastMap<NameId, u64> = FastMap::default();
         let mut sites: HashMap<String, u64> = HashMap::new();
         for (&stack, t) in heap.sites() {
             if t.live_bytes == 0 {
@@ -232,16 +231,19 @@ impl Sample {
             }
             let st = heap.stack(stack);
             // A placeholder name would leave a series of its own behind.
-            if st.is_some_and(|st| !st.frames.is_empty() && st.names.is_empty()) {
+            if st.is_some_and(|st| !st.frames.is_empty() && !st.is_named()) {
                 continue;
             }
-            match st.and_then(Stack::site) {
-                Some(site) => by_string.entry(site.as_ptr()).or_insert((site, 0)).1 += t.live_bytes,
+            match st.and_then(|st| st.site_id()) {
+                Some(site) => *by_site.entry(site).or_default() += t.live_bytes,
                 None => *sites.entry(crate::heapview::site_name(heap, stack)).or_default() += t.live_bytes,
             }
         }
-        for (site, live) in by_string.into_values() {
-            *sites.entry(site.to_owned()).or_default() += live;
+        let names = heap.stack_names();
+        for (site, live) in by_site {
+            if let Some(name) = names.get(site) {
+                *sites.entry(name.to_string()).or_default() += live;
+            }
         }
         for (pool, t) in heap.pools() {
             sites.insert(format!("pool: {pool}"), t.live_bytes);

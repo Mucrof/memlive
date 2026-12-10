@@ -390,7 +390,7 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
     let which = if of > 1 { format!("{:#x}{cut} (i: next)", b.addr) } else { format!("{:#x}{cut}", b.addr) };
     let mut lines = vec![kv("stack", which)];
     for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
-        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
         let style = match st.site_frame {
             Some(site) if i == site => Style::new().bold(),
             Some(site) if i < site => dim(),
@@ -398,9 +398,9 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
         };
         lines.push(Line::styled(clip(&format!("  {name}"), width), style));
     }
-    if let Some(end) = stack_end(st, INSPECTOR_FRAMES) {
+    if let Some(end) = stack_end(&st, INSPECTOR_FRAMES) {
         lines.push(Line::styled(clip(&end, width), dim()));
-    } else if st.names.is_empty() {
+    } else if !st.is_named() {
         lines.push(Line::styled("  (naming the frames…)", dim()));
     }
     lines
@@ -449,7 +449,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
     }
     let site = view.call_site(o.stack);
     for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
-        let name = st.names.get(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+        let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
         let style = match site {
             Some(s) if i == s => Style::new().bold(),
             Some(s) if i < s => dim(),
@@ -458,7 +458,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
         };
         lines.push(Line::styled(clip(&format!("  {name}"), width), style));
     }
-    if let Some(end) = stack_end(st, ORIGIN_FRAMES) {
+    if let Some(end) = stack_end(&st, ORIGIN_FRAMES) {
         lines.push(Line::styled(clip(&end, width), dim()));
     }
     lines

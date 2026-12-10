@@ -94,12 +94,14 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   recognize their files at all.
 /// - 28: whether a call stack was cut, having gone deeper than the frames
 ///   kept, in its event and in the model.
+/// - 29: keyframes that hold each name of the call stacks' frames once, the
+///   stacks naming their frames by places among those names.
 ///
 /// Files of an older version cannot be read: neither their keyframes nor
 /// their events decode with the newer model. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 28;
+pub const VERSION: u32 = 29;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

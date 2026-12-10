@@ -57,7 +57,7 @@ fn run(mode: &str) -> Option<(Model, u64, u64)> {
 
 /// The names of `stack`'s frames.
 fn names(model: &Model, stack: StackId) -> Vec<String> {
-    model.heap().stack(stack).map(|s| s.names.iter().map(|n| n.to_string()).collect()).unwrap_or_default()
+    model.heap().stack(stack).map(|s| s.names().map(|n| n.to_string()).collect()).unwrap_or_default()
 }
 
 fn calls(model: &Model, stack: StackId, function: &str) -> bool {

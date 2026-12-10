@@ -10,4 +10,5 @@ foldhash = "0.2"
 serde.workspace = true
 
 [dev-dependencies]
+postcard = { version = "1", features = ["use-std"] }
 proptest = "1"

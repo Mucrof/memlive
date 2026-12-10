@@ -209,7 +209,9 @@ fn live_heap_matches_the_programs_own_accounting() {
             for (_, al) in p.model.heap().allocations() {
                 if site_of(&p.model, al.stack).is_none() {
                     let st = p.model.heap().stack(al.stack);
-                    let names = st.map(|s| s.names.join(" <- ")).unwrap_or_else(|| "(no stack)".into());
+                    let names = st
+                        .map(|s| s.names().map(|n| &**n).collect::<Vec<_>>().join(" <- "))
+                        .unwrap_or_else(|| "(no stack)".into());
                     *other.entry(names).or_default() += al.size as i64;
                 }
             }

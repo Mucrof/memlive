@@ -104,8 +104,15 @@ impl SiteRule {
     /// The site of a stack whose frames are named `names`, innermost
     /// first: the first frame not skipped, or the outermost when every
     /// frame is; `None` without names.
-    pub fn site_frame(&self, names: &[Arc<str>]) -> Option<usize> {
-        names.iter().position(|n| !self.skips(n)).or(names.len().checked_sub(1))
+    pub fn site_frame<S: AsRef<str>>(&self, names: impl IntoIterator<Item = S>) -> Option<usize> {
+        let mut last = None;
+        for (i, name) in names.into_iter().enumerate() {
+            if !self.skips(name.as_ref()) {
+                return Some(i);
+            }
+            last = Some(i);
+        }
+        last
     }
 }
 
@@ -137,10 +144,10 @@ mod tests {
         let stack = names(&["<alloc::vec::Vec<u8> as core::clone::Clone>::clone", "app::load"]);
         assert_eq!(rule.site_frame(&stack), Some(1));
         // A function returning a standard type is the program's own.
-        assert_eq!(rule.site_frame(&names(&["malloc", "std::vector<int> make<int>(int)"])), Some(1));
+        assert_eq!(rule.site_frame(names(&["malloc", "std::vector<int> make<int>(int)"])), Some(1));
         // Every frame skipped: the outermost; no names: no site.
-        assert_eq!(rule.site_frame(&names(&["malloc", "operator new(unsigned long)"])), Some(1));
-        assert_eq!(rule.site_frame(&[]), None);
+        assert_eq!(rule.site_frame(names(&["malloc", "operator new(unsigned long)"])), Some(1));
+        assert_eq!(rule.site_frame(names(&[])), None);
     }
 
     #[test]
