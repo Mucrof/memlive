@@ -171,7 +171,7 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
         }
         img
     };
-    let stale = app.minimap_image.with(g, image_area, view.generation(), make, |protocol| {
+    let stale = app.minimap_image.with(g, image_area, (view.generation(), view.last_ts_ns()), make, |protocol| {
         f.render_widget(ratatui_image::Image::new(protocol), image_area)
     });
     if let Some(at) = stale {

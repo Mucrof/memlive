@@ -237,7 +237,8 @@ pub struct MinimapImage(RefCell<Option<Made>>);
 struct Made {
     area: Rect,
     cell: (u16, u16),
-    generation: u64,
+    /// The state of the model it shows (see [`MinimapImage::with`]).
+    state: (u64, u64),
     at: Instant,
     protocol: Protocol,
 }
@@ -259,22 +260,24 @@ pub fn image_size(g: Graphics, area: Rect) -> ((u16, u16), u32, u32) {
 impl MinimapImage {
     /// The image for `area`, made again by `make` (given its size in
     /// pixels) when the area or the cell's size changed, or when the
-    /// model's `generation` changed and the last one is older than
-    /// [`REFRESH`]; then `draw` gets it. Returns when an image drawn behind
+    /// model's `state` changed and the last one is older than [`REFRESH`];
+    /// then `draw` gets it. The state is the model's count of events and the
+    /// moment of its last: a count alone can be the same in two models, the
+    /// present and a moment of the past. Returns when an image drawn behind
     /// its model is to be made again, for the frame then.
     pub fn with(
         &self,
         g: Graphics,
         area: Rect,
-        generation: u64,
+        state: (u64, u64),
         make: impl FnOnce(u32, u32) -> RgbImage,
         draw: impl FnOnce(&Protocol),
     ) -> Option<Instant> {
         let (cell, w, h) = image_size(g, area);
         let mut slot = self.0.borrow_mut();
-        let stale = slot.as_ref().is_none_or(|m| {
-            m.area != area || m.cell != cell || (m.generation != generation && m.at.elapsed() >= REFRESH)
-        });
+        let stale = slot
+            .as_ref()
+            .is_none_or(|m| m.area != area || m.cell != cell || (m.state != state && m.at.elapsed() >= REFRESH));
         if stale {
             *slot = None;
             if w == 0 || h == 0 {
@@ -286,12 +289,12 @@ impl MinimapImage {
                 Images::Sixel => Sixel::new(image, size, false).map(Protocol::Sixel),
                 Images::Kitty { compress } => Kitty::new(image, size, kitty_id(), false, compress).map(Protocol::Kitty),
             };
-            *slot = protocol.ok().map(|protocol| Made { area, cell, generation, at: Instant::now(), protocol });
+            *slot = protocol.ok().map(|protocol| Made { area, cell, state, at: Instant::now(), protocol });
         }
         if let Some(m) = slot.as_ref() {
             draw(&m.protocol);
         }
-        slot.as_ref().filter(|m| m.generation != generation).map(|m| m.at + REFRESH)
+        slot.as_ref().filter(|m| m.state != state).map(|m| m.at + REFRESH)
     }
 }
 
@@ -360,15 +363,18 @@ mod tests {
             };
             let t = Instant::now();
             let mut drawn = 0;
-            image.with(g, area, 1, make, |_| drawn += 1);
+            assert_eq!(image.with(g, area, (1, 10), make, |_| drawn += 1), None);
             let first = t.elapsed();
             // The same model: the image already made.
-            image.with(g, area, 1, make, |_| drawn += 1);
-            // A changed model, within REFRESH of the last image: kept too.
-            image.with(g, area, 2, make, |_| drawn += 1);
+            image.with(g, area, (1, 10), make, |_| drawn += 1);
+            // A changed model, within REFRESH of the last image: kept too,
+            // until the frame it asks for.
+            assert!(image.with(g, area, (2, 20), make, |_| drawn += 1).is_some(), "{images:?}");
             assert_eq!((made.get(), drawn), (1, 3), "{images:?}");
+            // As many events at another moment are another model.
+            assert!(image.with(g, area, (1, 30), make, |_| drawn += 1).is_some(), "{images:?}");
             // Another area: made again at once.
-            image.with(g, Rect::new(0, 0, 40, 9), 2, make, |_| drawn += 1);
+            image.with(g, Rect::new(0, 0, 40, 9), (2, 20), make, |_| drawn += 1);
             assert_eq!(made.get(), 2, "{images:?}");
             println!("{images:?}: made and encoded in {first:.2?}");
         }
