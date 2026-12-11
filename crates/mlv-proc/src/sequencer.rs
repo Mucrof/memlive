@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mlv_core::reconcile::Reconciler;
 use mlv_core::sequencer::Sequencer;
-use mlv_core::{Collector, Layer, Layers, MAX_BATCH, Message};
+use mlv_core::{Body, Collector, Event, Layer, Layers, MAX_BATCH, Message};
 
 use crate::clock::monotonic_ns;
 
@@ -89,7 +89,6 @@ fn run(
 ) {
     let mut seq = Sequencer::new(window_ns);
     let mut released = Vec::new();
-    let mut out = Vec::new();
     loop {
         if seq.held() >= MAX_HELD {
             // The window is full: wait for its first event to be due, and
@@ -121,28 +120,64 @@ fn run(
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => true,
         };
-        if done {
-            seq.flush(&mut released);
-        } else {
-            seq.release(monotonic_ns(), &mut released);
-        }
         stats.stragglers.store(seq.stragglers(), Ordering::Relaxed);
-        // What a window releases at once can be hundreds of thousands of
-        // events; the stages after this one hold a few messages each, and
-        // count on messages of at most MAX_BATCH events to stay small.
-        for e in released.drain(..) {
-            reconciler.pass(e, &mut out);
-            if out.len() >= MAX_BATCH && output.send(Message::Events(std::mem::take(&mut out))).is_err() {
-                return;
-            }
-        }
-        if !out.is_empty() && output.send(Message::Events(std::mem::take(&mut out))).is_err() {
-            return;
-        }
-        if done {
+        let now = if done { u64::MAX } else { monotonic_ns() };
+        if !pass_on(&mut seq, &mut released, now, &mut reconciler, &output) || done {
             return;
         }
     }
+}
+
+/// Sends the stragglers in `late`, then what `seq` releases by `now_ns`,
+/// with the /proc snapshots among them replaced by their corrections;
+/// false once the output is gone.
+///
+/// What a window releases at once can be hundreds of thousands of events;
+/// the stages after this one hold a few messages each, and count on
+/// messages of at most MAX_BATCH events to stay small. Each message is the
+/// vector the sequencer releases into, made with room for as many, and
+/// goes on as it is unless it holds a snapshot: an event is moved once on
+/// its way out, and no message grows by doubling.
+fn pass_on(
+    seq: &mut Sequencer,
+    late: &mut Vec<Event>,
+    now_ns: u64,
+    reconciler: &mut Reconciler,
+    output: &SyncSender<Message>,
+) -> bool {
+    if !reconciled(late.drain(..), reconciler, output) {
+        return false;
+    }
+    while seq.next_due().is_some_and(|due| due <= now_ns) {
+        let mut batch = Vec::with_capacity(seq.held().min(MAX_BATCH));
+        seq.release_at_most(now_ns, &mut batch, MAX_BATCH);
+        if batch.iter().any(|e| matches!(e.body, Body::VmaSync { .. })) {
+            if !reconciled(batch.into_iter(), reconciler, output) {
+                return false;
+            }
+            continue;
+        }
+        for e in &batch {
+            reconciler.observe(e);
+        }
+        if output.send(Message::Events(batch)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sends `events` through `reconciler`, in messages of at most MAX_BATCH
+/// events; false once the output is gone.
+fn reconciled(events: impl Iterator<Item = Event>, reconciler: &mut Reconciler, output: &SyncSender<Message>) -> bool {
+    let mut out = Vec::new();
+    for e in events {
+        reconciler.pass(e, &mut out);
+        if out.len() >= MAX_BATCH && output.send(Message::Events(std::mem::take(&mut out))).is_err() {
+            return false;
+        }
+    }
+    out.is_empty() || output.send(Message::Events(out)).is_ok()
 }
 
 #[cfg(test)]

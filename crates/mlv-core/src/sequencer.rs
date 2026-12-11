@@ -168,7 +168,14 @@ impl Sequencer {
     /// Releases, in order, every event that has been held for its window by
     /// `now_ns`, up to the first that has not.
     pub fn release(&mut self, now_ns: u64, out: &mut Vec<Event>) {
-        while let Some(&Reverse((_, r))) = self.heads.peek() {
+        self.release_at_most(now_ns, out, usize::MAX);
+    }
+
+    /// As [`Sequencer::release`], until `out` holds `max` events.
+    pub fn release_at_most(&mut self, now_ns: u64, out: &mut Vec<Event>, max: usize) {
+        while out.len() < max
+            && let Some(&Reverse((_, r))) = self.heads.peek()
+        {
             if self.runs[r].front().is_none_or(|h| h.due_ns > now_ns) {
                 return;
             }
@@ -315,6 +322,25 @@ mod tests {
         s.flush(&mut out);
         assert_eq!(s.held(), 0);
         assert_eq!(out.last().unwrap().ts_ns, 200);
+    }
+
+    /// A release stops once `out` holds the count asked, and the next goes
+    /// on from there, in order.
+    #[test]
+    fn a_release_stops_at_the_count_asked() {
+        let mut s = Sequencer::new(10);
+        for t in [5, 3, 9, 1, 7, 2, 8, 0, 6, 4] {
+            assert!(s.push(mark(t), t).is_none());
+        }
+        let mut out = Vec::new();
+        s.release_at_most(1_000, &mut out, 3);
+        assert_eq!(times(&out), vec![0, 1, 2]);
+        s.release_at_most(1_000, &mut out, 3);
+        assert_eq!(out.len(), 3, "nothing more once `out` holds the count");
+        s.release_at_most(1_000, &mut out, 7);
+        s.release(1_000, &mut out);
+        assert_eq!(times(&out), (0..10).collect::<Vec<_>>());
+        assert_eq!(s.held(), 0);
     }
 
     /// The consumer fell behind: events arrive long after their time. One

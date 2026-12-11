@@ -329,36 +329,45 @@ impl Reconciler {
                 self.shadow.apply(done.clone());
                 out.push(done);
             }
-            ref body => {
-                if body.changes_vmas() {
-                    for (s, e) in body.ranges() {
-                        self.recent.push_back((event.ts_ns, s, e));
-                    }
-                    let horizon = event.ts_ns.saturating_sub(RECENT_NS);
-                    while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
-                        self.recent.pop_front();
-                    }
-                }
-                // The shadow only needs the address space and whether it is
-                // traced; residency and counters would only cost time.
-                let needed = !matches!(
-                    body,
-                    Body::PageRuns { .. }
-                        | Body::Usage(_)
-                        | Body::Counters(_)
-                        | Body::Rss { .. }
-                        | Body::StackPointer { .. }
-                        | Body::Alloc { .. }
-                        | Body::Free { .. }
-                        | Body::Realloc { .. }
-                        | Body::Stack { .. }
-                        | Body::StackNames { .. }
-                );
-                if needed {
-                    self.shadow.apply(event.clone());
-                }
+            _ => {
+                self.observe(&event);
                 out.push(event);
             }
+        }
+    }
+
+    /// Takes note of an event that is no snapshot, as [`Reconciler::pass`]
+    /// does, for a caller that passes the event on itself: it goes on
+    /// unchanged. A snapshot ([`Body::VmaSync`]) must go through `pass`.
+    pub fn observe(&mut self, event: &Event) {
+        debug_assert!(!matches!(event.body, Body::VmaSync { .. }), "a snapshot observed, not passed");
+        let body = &event.body;
+        if body.changes_vmas() {
+            for (s, e) in body.ranges() {
+                self.recent.push_back((event.ts_ns, s, e));
+            }
+            let horizon = event.ts_ns.saturating_sub(RECENT_NS);
+            while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
+                self.recent.pop_front();
+            }
+        }
+        // The shadow only needs the address space and whether it is
+        // traced; residency and counters would only cost time.
+        let needed = !matches!(
+            body,
+            Body::PageRuns { .. }
+                | Body::Usage(_)
+                | Body::Counters(_)
+                | Body::Rss { .. }
+                | Body::StackPointer { .. }
+                | Body::Alloc { .. }
+                | Body::Free { .. }
+                | Body::Realloc { .. }
+                | Body::Stack { .. }
+                | Body::StackNames { .. }
+        );
+        if needed {
+            self.shadow.apply_ref(event);
         }
     }
 }
