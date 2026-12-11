@@ -40,11 +40,11 @@
  *
  * `images` says, N times over in every ring it can take and in the
  * fallback ring, that it started a program: it finds its ring as above,
- * takes every free ring as its own, writes N records into each that say
- * it started a program (IMAGE, naming itself), and only then moves their
- * heads past them, all at once. It prints "images RINGS N" (RINGS counts
- * the fallback ring), allocates and frees the ten blocks of 12345 bytes,
- * prints "done", and waits for its input to close.
+ * takes free rings as its own, every one up to 255, writes N records into
+ * each that say it started a program (IMAGE, naming itself), and only then
+ * moves their heads past them, all at once. It prints "images RINGS N"
+ * (RINGS counts the fallback ring), allocates and frees the ten blocks of
+ * 12345 bytes, prints "done", and waits for its input to close.
  *
  * `forks` names a new process as its child in each of N records: it finds
  * its ring as above, then writes into the fallback ring, as fast as the
@@ -114,9 +114,10 @@ struct header {
     uint64_t heartbeat_ns;
     uint64_t stopped_ns, unread, ring_lost;
     uint32_t skipped_slots, foreign_slots;
+    uint32_t large_rings, small_ring_bytes, free_hint;
 };
 _Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
-_Static_assert(sizeof(struct header) == 112, "the agent's header");
+_Static_assert(sizeof(struct header) == 128, "the agent's header");
 /* mlv_ebpf_common::agent::SILENT, in `detached`: the agent stopped by itself. */
 #define SILENT 2
 struct ring {
@@ -150,9 +151,31 @@ _Static_assert(sizeof(struct record) == 64, "the agent's record header");
 /* Above any pid_max Linux allows. */
 #define NO_PID 4194311
 #define FORGED_PIDS 5000000
+/* Most rings `images` takes, the fallback ring among them: each record
+ * there has the reader look at every ring taken, so that their number
+ * squared bounds the reading. */
+#define TAKEN 256
 
-static struct ring *ring_at(char *base, uint32_t i, uint32_t ring_bytes) {
-    return (struct ring *)(base + HEADER_BYTES + (size_t)i * (sizeof(struct ring) + ring_bytes));
+/* The sizes of the rings, as memlive set them out. */
+struct layout {
+    uint32_t slots, large_rings, ring_bytes, small_ring_bytes, fallback_bytes;
+};
+
+static struct layout layout_of(const struct header *h) {
+    return (struct layout){h->slots, h->large_rings, h->ring_bytes, h->small_ring_bytes, h->fallback_bytes};
+}
+
+/* Where ring `i` starts: the large rings first, then the small ones; ring
+ * `slots` is the fallback ring. */
+static struct ring *ring_at(char *base, struct layout l, uint32_t i) {
+    uint64_t large = i < l.large_rings ? i : l.large_rings;
+    return (struct ring *)(base + HEADER_BYTES + large * (sizeof(struct ring) + l.ring_bytes) +
+                           (i - large) * (sizeof(struct ring) + l.small_ring_bytes));
+}
+
+/* What ring `i` holds. */
+static uint32_t size_of_ring(struct layout l, uint32_t i) {
+    return i == l.slots ? l.fallback_bytes : i < l.large_rings ? l.ring_bytes : l.small_ring_bytes;
 }
 
 /* Writes `n` bytes that are no record into ring `r` of `size` bytes at its
@@ -198,12 +221,13 @@ static int rings_fd(void) {
     return found;
 }
 
-/* The agent's rings, mapped, and the ring of this thread. */
+/* The agent's rings, mapped, and the ring of this thread, and its index. */
 struct rings {
     int fd;
     char *base;
     size_t size;
     struct ring *mine;
+    uint32_t mine_at;
 };
 
 /* Allocates and frees blocks until the agent has given this thread a ring,
@@ -214,6 +238,7 @@ static struct rings find_rings(void) {
     char *base = NULL;
     size_t size = 0;
     struct ring *mine = NULL;
+    uint32_t mine_at = 0;
     pid_t tid = gettid();
     for (int tries = 0; !mine; tries++) {
         if (tries == 3000) {
@@ -238,13 +263,33 @@ static struct rings find_rings(void) {
         if (!base)
             continue;
         struct header *h = (struct header *)base;
-        for (uint32_t i = 0; i < h->slots; i++) {
-            struct ring *r = ring_at(base, i, h->ring_bytes);
-            if (r->state == RING_OWNED && r->tid == (uint32_t)tid)
+        for (uint32_t i = 0; i < h->slots && i < h->slots_used; i++) {
+            struct ring *r = ring_at(base, layout_of(h), i);
+            if (r->state == RING_OWNED && r->tid == (uint32_t)tid) {
                 mine = r;
+                mine_at = i;
+            }
         }
     }
-    return (struct rings){fd, base, size, mine};
+    return (struct rings){fd, base, size, mine, mine_at};
+}
+
+/* A ring of this process's own, taken from the free ones, and its size in
+ * `size`; prints "no free ring" and ends if there is none. */
+static struct ring *take_ring(struct rings found, uint32_t *size) {
+    struct header *h = (struct header *)found.base;
+    struct layout l = layout_of(h);
+    uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
+    if (i >= l.slots) {
+        puts("no free ring");
+        exit(1);
+    }
+    struct ring *r = ring_at(found.base, l, i);
+    r->pid = getpid();
+    r->tid = gettid();
+    __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
+    *size = size_of_ring(l, i);
+    return r;
 }
 
 static void rings(void) {
@@ -256,23 +301,25 @@ static void rings(void) {
     size_t size = found.size;
     struct ring *mine = found.mine;
     struct header *h = (struct header *)base;
-    uint32_t slots = h->slots, ring_bytes = h->ring_bytes, fallback_bytes = h->fallback_bytes;
+    struct layout l = layout_of(h);
     /* The header: bad sizes and garbage. */
     h->magic = 0x0123456789abcdefULL;
     h->version = 0xffffffff;
     h->slots = 0xffffffff;
     h->ring_bytes = 7;
+    h->small_ring_bytes = 3;
+    h->large_rings = 0xffffffff;
     h->fallback_bytes = 0;
     h->slots_used = 0xffffffff;
     h->max_frames = 0xffff;
     h->sample_every = 0;
     /* Bytes that are no record, in this thread's ring and in the fallback
      * ring. */
-    scribble(mine, ring_bytes, 256);
-    scribble(ring_at(base, slots, ring_bytes), fallback_bytes, 128);
+    scribble(mine, size_of_ring(l, found.mine_at), 256);
+    scribble(ring_at(base, l, l.slots), l.fallback_bytes, 128);
     /* A free ring said given back, with more unread than a ring holds. */
-    for (uint32_t i = 0; i < slots; i++) {
-        struct ring *r = ring_at(base, i, ring_bytes);
+    for (uint32_t i = 0; i < l.slots; i++) {
+        struct ring *r = ring_at(base, l, i);
         if (r->state == 0) {
             r->pid = 1;
             r->tail = 0;
@@ -350,25 +397,25 @@ static void images(int n) {
     fflush(stdout);
     struct rings found = find_rings();
     struct header *h = (struct header *)found.base;
-    uint32_t slots = h->slots, ring_bytes = h->ring_bytes, fallback_bytes = h->fallback_bytes;
+    struct layout l = layout_of(h);
     pid_t me = getpid();
-    static struct ring *taken[1 << 12];
-    static uint32_t sizes[1 << 12];
+    static struct ring *taken[TAKEN];
+    static uint32_t sizes[TAKEN];
     int count = 0;
-    while (count < (1 << 12) - 1) {
+    while (count < TAKEN - 1) {
         uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
-        if (i >= slots)
+        if (i >= l.slots)
             break;
-        struct ring *r = ring_at(found.base, i, ring_bytes);
+        struct ring *r = ring_at(found.base, l, i);
         r->pid = me;
         r->tid = gettid();
         __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
-        sizes[count] = ring_bytes;
+        sizes[count] = size_of_ring(l, i);
         taken[count++] = r;
     }
-    sizes[count] = fallback_bytes;
-    taken[count++] = ring_at(found.base, slots, ring_bytes);
-    static uint64_t ends[1 << 12];
+    sizes[count] = l.fallback_bytes;
+    taken[count++] = ring_at(found.base, l, l.slots);
+    static uint64_t ends[TAKEN];
     for (int k = 0; k < count; k++) {
         uint64_t at = taken[k]->head;
         for (int j = 0; j < n && at + 128 - taken[k]->tail <= sizes[k]; j++)
@@ -387,7 +434,7 @@ static void forks(uint64_t count) {
     fflush(stdout);
     struct rings found = find_rings();
     struct header *h = (struct header *)found.base;
-    struct ring *fallback = ring_at(found.base, h->slots, h->ring_bytes);
+    struct ring *fallback = ring_at(found.base, layout_of(h), h->slots);
     uint32_t size = h->fallback_bytes;
     pid_t me = getpid();
     uint64_t n = 0;
@@ -442,26 +489,17 @@ static void forge(pid_t sibling) {
     fflush(stdout);
     struct rings found = find_rings();
     pid_t second = quiet_child();
-    struct header *h = (struct header *)found.base;
-    uint32_t slots = h->slots, ring_bytes = h->ring_bytes;
-    uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
-    if (i >= slots) {
-        puts("no free ring");
-        exit(1);
-    }
-    struct ring *r = ring_at(found.base, i, ring_bytes);
+    uint32_t size;
+    struct ring *r = take_ring(found, &size);
     pid_t me = getpid();
-    r->pid = me;
-    r->tid = gettid();
-    __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
-    forge_record(r, ring_bytes, KIND_FORK, 1, me, 1);
-    forge_record(r, ring_bytes, KIND_FORK, sibling, me, sibling);
-    forge_record(r, ring_bytes, KIND_FORK, getppid(), me, getppid());
-    forge_record(r, ring_bytes, KIND_IMAGE, NO_PID, me, NO_PID);
-    forge_record(r, ring_bytes, KIND_FORK, second, me, me);
-    forge_record(r, ring_bytes, KIND_ALLOC, 64, 0, 1);
-    forge_record(r, ring_bytes, KIND_FORK, second, me, second);
-    forge_record(r, ring_bytes, KIND_FORK, first, me, first);
+    forge_record(r, size, KIND_FORK, 1, me, 1);
+    forge_record(r, size, KIND_FORK, sibling, me, sibling);
+    forge_record(r, size, KIND_FORK, getppid(), me, getppid());
+    forge_record(r, size, KIND_IMAGE, NO_PID, me, NO_PID);
+    forge_record(r, size, KIND_FORK, second, me, me);
+    forge_record(r, size, KIND_ALLOC, 64, 0, 1);
+    forge_record(r, size, KIND_FORK, second, me, second);
+    forge_record(r, size, KIND_FORK, first, me, first);
     printf("children %d %d\n", first, second);
     for (int k = 0; k < 10; k++)
         churn(12345);
@@ -477,21 +515,6 @@ static void forge(pid_t sibling) {
     exit(0);
 }
 
-/* A ring of this process's own, taken from the free ones; prints "no free
- * ring" and ends if there is none. */
-static struct ring *take_ring(struct rings found) {
-    struct header *h = (struct header *)found.base;
-    uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
-    if (i >= h->slots) {
-        puts("no free ring");
-        exit(1);
-    }
-    struct ring *r = ring_at(found.base, i, h->ring_bytes);
-    r->pid = getpid();
-    r->tid = gettid();
-    __atomic_store_n(&r->state, RING_OWNED, __ATOMIC_RELEASE);
-    return r;
-}
 
 /* See the comment at the top. */
 static void orphan(void) {
@@ -514,8 +537,9 @@ static void orphan(void) {
         puts("no orders");
         exit(1);
     }
-    struct header *h = (struct header *)found.base;
-    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, named, parent, named);
+    uint32_t size;
+    struct ring *r = take_ring(found, &size);
+    forge_record(r, size, KIND_FORK, named, parent, named);
     finish();
 }
 
@@ -545,8 +569,9 @@ static void setuid_child(const char *program) {
         }
         nanosleep(&pause, NULL);
     }
-    struct header *h = (struct header *)found.base;
-    forge_record(take_ring(found), h->ring_bytes, KIND_FORK, child, getpid(), child);
+    uint32_t size;
+    struct ring *r = take_ring(found, &size);
+    forge_record(r, size, KIND_FORK, child, getpid(), child);
     printf("child %d\n", child);
     for (int k = 0; k < 10; k++)
         churn(12345);

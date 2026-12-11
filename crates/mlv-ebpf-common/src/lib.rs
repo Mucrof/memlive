@@ -478,7 +478,9 @@ mod user {
 /// program, which inherits it. The file holds a [`Header`](agent::Header),
 /// then [`Header::slots`](agent::Header::slots) per-thread rings, then one
 /// shared fallback ring. Each ring is a [`RingHeader`](agent::RingHeader)
-/// followed by its bytes.
+/// followed by its bytes. The first rings are large and the others small
+/// ([`Layout`](agent::Layout)): a program's first threads get room for bursts,
+/// and thousands of threads still fit in a few hundred MiB.
 ///
 /// A thread claims a ring of its own on its first allocator call and gives
 /// it back when it exits. Only that thread writes into the ring and only
@@ -519,7 +521,9 @@ pub mod agent {
     ///   vDSO's address and its executable's inode ([`super::kind::IMAGE`]).
     /// - 13: a writer that waits for room sleeps on its ring's
     ///   [`RingHeader::waiting`], which the reader wakes.
-    pub const VERSION: u32 = 13;
+    /// - 14: rings of two sizes, the large ones first ([`Layout`]), and where
+    ///   a thread looks for a free one ([`Header::free_hint`]).
+    pub const VERSION: u32 = 14;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -595,7 +599,8 @@ pub mod agent {
         pub version: u32,
         /// Number of per-thread rings.
         pub slots: u32,
-        /// Bytes of data per per-thread ring (a power of two).
+        /// Bytes of data in each of the first [`Header::large_rings`]
+        /// per-thread rings (a power of two).
         pub ring_bytes: u32,
         /// Bytes of data in the fallback ring (a power of two).
         pub fallback_bytes: u32,
@@ -671,6 +676,24 @@ pub mod agent {
         /// where the header had padding, so that an agent or a memlive
         /// from before it leaves it 0 or reads nothing.
         pub foreign_slots: AtomicU32,
+
+        // Written by memlive before the program starts.
+        /// How many per-thread rings, the first ones, hold
+        /// [`Header::ring_bytes`]; the others hold
+        /// [`Header::small_ring_bytes`] (see [`Layout`]).
+        pub large_rings: u32,
+        /// Bytes of data in each per-thread ring after the large ones (a
+        /// power of two).
+        pub small_ring_bytes: u32,
+
+        // Written by the agent and by memlive.
+        /// Where a thread starts looking for a free ring: no ring before it
+        /// was free when it was last moved. A thread that claims the ring
+        /// there moves it past; memlive moves it back when it frees a ring
+        /// below. Only a hint, which keeps a claim from reading every ring
+        /// taken before it: a thread that finds no free ring from there
+        /// looks from the first.
+        pub free_hint: AtomicU32,
     }
 
     /// The control block of a ring, followed by its data. Fields written by
@@ -744,14 +767,45 @@ pub mod agent {
 
     pub const RECORD_HEADER_BYTES: usize = core::mem::size_of::<RecordHeader>();
 
-    /// Where ring `i` starts (the fallback ring is `i == slots`).
-    pub const fn ring_offset(i: u32, ring_bytes: u32) -> usize {
-        HEADER_BYTES + i as usize * (RING_HEADER_BYTES + ring_bytes as usize)
+    /// Where the rings lie in the memory file, and what each holds: the
+    /// header's sizes, as memlive set them. Ring `slots` is the fallback ring,
+    /// after the others.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Layout {
+        /// Per-thread rings.
+        pub slots: u32,
+        /// How many of them, the first ones, hold `ring_bytes`.
+        pub large_rings: u32,
+        pub ring_bytes: u32,
+        /// What each per-thread ring after the large ones holds.
+        pub small_ring_bytes: u32,
+        pub fallback_bytes: u32,
     }
 
-    /// Size of the whole memory file.
-    pub const fn total_bytes(slots: u32, ring_bytes: u32, fallback_bytes: u32) -> usize {
-        ring_offset(slots, ring_bytes) + RING_HEADER_BYTES + fallback_bytes as usize
+    impl Layout {
+        /// Where ring `i` starts: its [`RingHeader`], then its data.
+        pub const fn offset(&self, i: u32) -> usize {
+            let large = if i < self.large_rings { i } else { self.large_rings };
+            HEADER_BYTES
+                + large as usize * (RING_HEADER_BYTES + self.ring_bytes as usize)
+                + (i - large) as usize * (RING_HEADER_BYTES + self.small_ring_bytes as usize)
+        }
+
+        /// Bytes of data in ring `i`.
+        pub const fn size(&self, i: u32) -> u32 {
+            if i == self.slots {
+                self.fallback_bytes
+            } else if i < self.large_rings {
+                self.ring_bytes
+            } else {
+                self.small_ring_bytes
+            }
+        }
+
+        /// Size of the whole memory file.
+        pub const fn total_bytes(&self) -> usize {
+            self.offset(self.slots) + RING_HEADER_BYTES + self.fallback_bytes as usize
+        }
     }
 
     const _: () = assert!(core::mem::size_of::<Header>() <= HEADER_BYTES);

@@ -30,8 +30,16 @@
 /* The layout of mlv_ebpf_common::agent, as far as it is read here. */
 struct header {
     uint64_t magic;
-    uint32_t version, slots, ring_bytes;
+    uint32_t version, slots, ring_bytes, fallback_bytes, target_pid, flags, max_frames, sample_every;
+    uint32_t detached, images;
+    uint64_t clock_ns;
+    uint32_t slots_used, fallback_lock, wake;
+    uint64_t heartbeat_ns;
+    uint64_t stopped_ns, unread, ring_lost;
+    uint32_t skipped_slots, foreign_slots;
+    uint32_t large_rings, small_ring_bytes, free_hint;
 };
+_Static_assert(sizeof(struct header) == 128, "the agent's header");
 struct ring {
     uint64_t head;
     uint32_t state, tid;
@@ -44,8 +52,11 @@ _Static_assert(sizeof(struct ring) == 128, "the agent's ring header");
 #define HEADER_BYTES 128
 #define RING_OWNED 1
 
-static struct ring *ring_at(char *base, uint32_t i, uint32_t ring_bytes) {
-    return (struct ring *)(base + HEADER_BYTES + (size_t)i * (sizeof(struct ring) + ring_bytes));
+/* Where ring `i` starts: the large rings first, then the small ones. */
+static struct ring *ring_at(char *base, const struct header *h, uint32_t i) {
+    uint64_t large = i < h->large_rings ? i : h->large_rings;
+    return (struct ring *)(base + HEADER_BYTES + large * (sizeof(struct ring) + h->ring_bytes) +
+                           (i - large) * (sizeof(struct ring) + h->small_ring_bytes));
 }
 
 /* "own" if a ring of the agent is this process's and owned, "fallback" if
@@ -61,7 +72,7 @@ static const char *where(void) {
     struct header *h = (struct header *)base;
     const char *found = "fallback";
     for (uint32_t i = 0; i < h->slots; i++) {
-        struct ring *r = ring_at(base, i, h->ring_bytes);
+        struct ring *r = ring_at(base, h, i);
         if (__atomic_load_n(&r->pid, __ATOMIC_RELAXED) == (uint32_t)getpid() &&
             __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == RING_OWNED)
             found = "own";

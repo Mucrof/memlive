@@ -213,6 +213,8 @@ fn main() {
         c("MLV_THREADS", "threads", &["-O2", "-pthread", "-fno-omit-frame-pointer"], "cpp/threads.c"),
         // More threads than the agent has rings, then an exec.
         c("MLV_CROWDED", "crowded", &["-O2", "-pthread"], "cpp/crowded.c"),
+        // More threads than the agent has large rings.
+        c("MLV_MANY_THREADS", "many-threads", &["-O2", "-pthread"], "cpp/many_threads.c"),
         // Blocks kept, then another program executed, as env starts one.
         // With frame pointers: its call stacks are walked by them as root.
         c("MLV_EXECS", "execs", &["-O2", "-fno-omit-frame-pointer"], "cpp/execs.c"),

@@ -3,11 +3,12 @@
 //! `pthread_exit` or was started by another thread, without root and without
 //! polling /proc. Each thread of the test program lives about 5 ms.
 //!
-//! A program that executes another is read in order too: one with more
-//! threads than the agent has rings is read exactly, the blocks of one that
-//! started another go with it, the stacks of one that executed another
-//! keep its names, and a program started through `env` has each of its call
-//! stacks announced once.
+//! A program with more threads than the agent has large rings has a ring of
+//! its own for each, read exactly. A program that executes another is read
+//! in order too: one with more threads than the agent has rings is read
+//! exactly, the blocks of one that started another go with it, the stacks of
+//! one that executed another keep its names, and a program started through
+//! `env` has each of its call stacks announced once.
 //!
 //! Needs gcc (the programs are built by this crate's build script) and an
 //! memlive built with the agent; otherwise the tests say they skip and pass.
@@ -89,6 +90,82 @@ fn every_thread_is_reported_when_it_starts_and_when_it_exits() {
     eprintln!("{} threads, each reported starting and exiting", truth.len());
 }
 
+/// A program with more threads than the agent has large rings: every thread
+/// holds a ring of its own, those after the large ones a small one, and none
+/// writes into the fallback ring, where they would wait for each other at
+/// its lock. Each thread's records take several times the room of a small
+/// ring, and every block is read, none lost.
+#[test]
+fn a_program_of_many_threads_has_a_ring_for_each() {
+    let Some(program) = built!("MLV_MANY_THREADS") else { return };
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let (threads, blocks) = (300u64, 1000u64);
+    let cfg = AgentConfig::default();
+    assert!(threads > cfg.large_rings as u64 && threads < cfg.slots as u64, "more threads than large rings");
+    let agent = Agent::create(&cfg).expect("creating the agent");
+    let mut cmd = Command::new(program);
+    cmd.args([threads.to_string(), blocks.to_string()]).stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let (tx, rx) = mlv_core::pipeline();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut child = held.release().expect("starting the program");
+    let stdout = child.stdout.take().unwrap();
+    let (line_tx, lines) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
+        }
+    });
+    let (mut rings, mut done, mut allocated, mut lost) = (None, false, 0u64, 0u64);
+    let take = |rx: &mpsc::Receiver<Message>, allocated: &mut u64, lost: &mut u64| {
+        if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) {
+            for e in events.into_iter().filter(|e| e.src == Source::Agent) {
+                match e.body {
+                    Body::Alloc { size: 4244, .. } => *allocated += 1,
+                    Body::Lost { count, .. } => *lost += count,
+                    _ => {}
+                }
+            }
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(done && allocated >= threads * blocks) {
+        assert!(Instant::now() < deadline, "done {done}: {allocated} blocks read, {rings:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+            if let Some(counts) = line.strip_prefix("own ") {
+                rings = Some(counts.to_string());
+            }
+        }
+        take(&rx, &mut allocated, &mut lost);
+    }
+    // The losses, which the reader reports once a second.
+    let settle = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < settle {
+        take(&rx, &mut allocated, &mut lost);
+    }
+    // The pipeline first: a reader waiting for room in it would never stop.
+    drop(rx);
+    drop(reader);
+    drop(child.stdin.take());
+    let _ = child.wait();
+    let rings = rings.expect("the program said where its records went");
+    eprintln!("{threads} threads, {blocks} blocks each: own {rings}; {allocated} blocks read, {lost} records lost");
+    let counts: Vec<u64> = rings.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    let [own, small, fallback] = counts[..] else { panic!("own {rings}") };
+    assert_eq!((own, fallback), (threads, 0), "threads with a ring of their own, and without");
+    assert!(small > 0 && small < threads, "threads with a small ring: {small}");
+    assert_eq!((allocated, lost), (threads * blocks, 0), "blocks read, records lost");
+}
+
 /// A program with more threads than the agent has rings (`crowded`), which
 /// then executes itself, ten times over: the agent's record that the new
 /// program started goes to the shared fallback ring, and so do the new
@@ -107,8 +184,9 @@ fn a_program_that_executes_while_every_ring_is_taken_is_read_once() {
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
+    // More threads than the 128 rings.
     let (threads, rounds) = (140, 10);
-    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let agent = Agent::create(&AgentConfig { slots: 128, ..AgentConfig::default() }).expect("creating the agent");
     let mut cmd = Command::new(program);
     cmd.args([threads.to_string(), rounds.to_string(), "5000".into()]).stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {

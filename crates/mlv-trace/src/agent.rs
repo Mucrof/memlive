@@ -30,8 +30,8 @@ use mlv_core::heap::FastMap;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
     DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND,
-    HEADER_BYTES, Header, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES,
-    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
+    HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES,
+    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
 
@@ -55,8 +55,13 @@ pub struct AgentConfig {
     /// Threads that can have a ring of their own at the same time; the
     /// others share the fallback ring.
     pub slots: u32,
-    /// Bytes per thread ring (a power of two).
+    /// How many of those rings, the first ones a program's threads claim,
+    /// hold `ring_bytes`; the others hold `small_ring_bytes`.
+    pub large_rings: u32,
+    /// Bytes per large thread ring (a power of two).
     pub ring_bytes: u32,
+    /// Bytes per thread ring after the large ones (a power of two).
+    pub small_ring_bytes: u32,
     /// Bytes of the shared fallback ring (a power of two).
     pub fallback_bytes: u32,
     /// Frames of each call stack kept, at most [`MOST_FRAMES`]. The agent
@@ -79,8 +84,13 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         AgentConfig {
-            slots: 128,
+            // A ring for each of thousands of threads, none of which then
+            // waits for another, as the fallback ring's lock makes them do.
+            // The memory file's pages are made only as threads write them.
+            slots: 4096,
+            large_rings: 128,
             ring_bytes: 1 << 20,
+            small_ring_bytes: 64 << 10,
             fallback_bytes: 4 << 20,
             max_frames: 16,
             sample_every: 64,
@@ -99,9 +109,7 @@ impl Default for AgentConfig {
 struct Shared {
     ptr: *mut u8,
     len: usize,
-    slots: u32,
-    ring_bytes: u32,
-    fallback_bytes: u32,
+    layout: Layout,
     /// Frames of each call stack kept (see [`AgentConfig::max_frames`]).
     cap: u32,
     /// When the memory was made, in clock ticks since boot: a process the
@@ -127,15 +135,21 @@ impl Shared {
         unsafe { &*(self.ptr as *const Header) }
     }
 
+    /// Per-thread rings; the fallback ring is ring `slots`.
+    fn slots(&self) -> u32 {
+        self.layout.slots
+    }
+
     /// Ring `i`; the fallback ring is `i == slots`.
     fn ring(&self, i: u32) -> &RingHeader {
+        assert!(i <= self.slots(), "a ring of the memory file");
         // SAFETY: i <= slots, so the ring header lies inside the mapping.
-        unsafe { &*(self.ptr.add(ring_offset(i, self.ring_bytes)) as *const RingHeader) }
+        unsafe { &*(self.ptr.add(self.layout.offset(i)) as *const RingHeader) }
     }
 
     /// The size of ring `i`'s data (the fallback ring is `i == slots`).
     fn size(&self, i: u32) -> u64 {
-        if i == self.slots { self.fallback_bytes as u64 } else { self.ring_bytes as u64 }
+        self.layout.size(i) as u64
     }
 
     /// Copies `out.len()` bytes from ring `i` at position `pos`, wrapping
@@ -144,12 +158,12 @@ impl Shared {
         let size = self.size(i);
         let at = (pos & (size - 1)) as usize;
         let first = out.len().min(size as usize - at);
-        assert!(i <= self.slots && out.len() <= size as usize, "a read inside a ring");
+        assert!(i <= self.slots() && out.len() <= size as usize, "a read inside a ring");
         // SAFETY: both pieces lie inside ring i's data (its size is a power
         // of two of at least MIN_RING_BYTES, more than a record); the writer
         // does not touch bytes between tail and head.
         unsafe {
-            let data = self.ptr.add(ring_offset(i, self.ring_bytes) + RING_HEADER_BYTES);
+            let data = self.ptr.add(self.layout.offset(i) + RING_HEADER_BYTES);
             std::ptr::copy_nonoverlapping(data.add(at), out.as_mut_ptr(), first);
             std::ptr::copy_nonoverlapping(data, out.as_mut_ptr().add(first), out.len() - first);
         }
@@ -247,14 +261,22 @@ impl Agent {
         if !built_in() {
             bail!("this memlive was built without the preload agent");
         }
-        if [cfg.ring_bytes, cfg.fallback_bytes].iter().any(|&b| !b.is_power_of_two() || b < MIN_RING_BYTES) {
+        let sizes = [cfg.ring_bytes, cfg.small_ring_bytes, cfg.fallback_bytes];
+        if sizes.iter().any(|&b| !b.is_power_of_two() || b < MIN_RING_BYTES) {
             bail!("ring sizes must be powers of two of {MIN_RING_BYTES} bytes or more");
         }
+        let layout = Layout {
+            slots: cfg.slots,
+            large_rings: cfg.large_rings,
+            ring_bytes: cfg.ring_bytes,
+            small_ring_bytes: cfg.small_ring_bytes,
+            fallback_bytes: cfg.fallback_bytes,
+        };
         check_empty_memfd(&rings, "the memory file for the agent's rings")?;
         check_empty_memfd(&library, "the memory file for the agent's library")?;
         std::fs::File::from(library.try_clone()?).write_all(LIBRARY).context("writing the agent library")?;
         seal(&library, LIBRARY.len() as u64, "the agent's library")?;
-        let len = total_bytes(cfg.slots, cfg.ring_bytes, cfg.fallback_bytes);
+        let len = layout.total_bytes();
         // SAFETY: plain calls on our own descriptor; results are checked.
         if unsafe { libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) } != 0 {
             return Err(std::io::Error::last_os_error()).context("sizing the agent's rings");
@@ -279,24 +301,19 @@ impl Agent {
         // makes each one it reads.
         // SAFETY: advice on the mapping just made; it changes no contents.
         unsafe { libc::madvise(ptr, len, libc::MADV_DONTDUMP) };
-        let shared = Shared {
-            ptr: ptr.cast(),
-            len,
-            slots: cfg.slots,
-            ring_bytes: cfg.ring_bytes,
-            fallback_bytes: cfg.fallback_bytes,
-            cap: cfg.max_frames.min(MOST_FRAMES as u32),
-            made: boot_ticks(),
-        };
+        let shared =
+            Shared { ptr: ptr.cast(), len, layout, cap: cfg.max_frames.min(MOST_FRAMES as u32), made: boot_ticks() };
         // SAFETY: the file is new, zero-filled and at least a header long;
         // nobody else maps it yet.
         unsafe {
             let h = &mut *(shared.ptr as *mut Header);
             h.magic = MAGIC;
             h.version = VERSION;
-            h.slots = cfg.slots;
-            h.ring_bytes = cfg.ring_bytes;
-            h.fallback_bytes = cfg.fallback_bytes;
+            h.slots = layout.slots;
+            h.large_rings = layout.large_rings;
+            h.ring_bytes = layout.ring_bytes;
+            h.small_ring_bytes = layout.small_ring_bytes;
+            h.fallback_bytes = layout.fallback_bytes;
             h.flags = if cfg.drop_when_full { FLAG_DROP_WHEN_FULL } else { 0 }
                 | if cfg.unwind { FLAG_UNWIND } else { 0 }
                 | if cfg.free_stacks { FLAG_FREE_STACKS } else { 0 };
@@ -1102,7 +1119,7 @@ fn wake_writer(r: &RingHeader) {
 /// Whether ring `i` (not the fallback ring) was stopped by the agent for
 /// having two writers (see [`RING_BROKEN`]).
 fn broken(shared: &Shared, i: u32) -> bool {
-    i < shared.slots && shared.ring(i).state.load(Ordering::Acquire) == RING_BROKEN
+    i < shared.slots() && shared.ring(i).state.load(Ordering::Acquire) == RING_BROKEN
 }
 
 /// The length of the record whose header is `h`, if it is one an agent
@@ -1503,7 +1520,7 @@ impl Reader {
     }
 
     fn used(&self) -> u32 {
-        self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots)
+        self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots())
     }
 
     /// Reads the rings, the oldest records first; returns the number of
@@ -1523,7 +1540,7 @@ impl Reader {
     /// at once.
     fn drain(&mut self) -> usize {
         let used = self.used();
-        let slots = self.shared.slots;
+        let slots = self.shared.slots();
         let now = (self.clock)();
         let first = if used == 0 { 0 } else { self.next_ring % used };
         let order = std::iter::once(slots).chain(first..used).chain(0..first);
@@ -1575,7 +1592,7 @@ impl Reader {
     /// process's events newer than its oldest unread record wait here until
     /// that ring has been read up to them.
     fn horizon(&self, pid: u32) -> Option<u64> {
-        let slots = self.shared.slots;
+        let slots = self.shared.slots();
         let own = (0..self.used()).filter(|&i| self.shared.ring(i).pid.load(Ordering::Relaxed) == pid);
         own.chain(std::iter::once(slots)).filter_map(|i| self.next_record(i)).filter_map(|(h, _)| stamp(&h)).min()
     }
@@ -1610,6 +1627,9 @@ impl Reader {
         r.tid.store(0, Ordering::Relaxed);
         r.pid.store(0, Ordering::Relaxed);
         r.state.store(RING_FREE, Ordering::Release);
+        // The next thread to start looks for a free ring from here: the
+        // rings in use stay at the start of the file, where the reader reads.
+        shared.header().free_hint.fetch_min(i, Ordering::Relaxed);
     }
 
     /// Reads ring `i` until the round holds `quota` records, or the ring is
@@ -1740,7 +1760,7 @@ impl Reader {
     /// which read one inside another without end until memlive's stack
     /// overflowed.
     fn drain_rings_of(&mut self, pid: u32, skip: u32, before: u64) {
-        let slots = self.shared.slots;
+        let slots = self.shared.slots();
         for i in (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip) {
             if i == slots || self.shared.ring(i).pid.load(Ordering::Relaxed) == pid {
                 self.drain_ring_before(i, usize::MAX, before);
@@ -1754,7 +1774,7 @@ impl Reader {
     /// this round. Reads that one now, unless its ring is being read
     /// already; true if the process is followed.
     fn adopt(&mut self, pid: u32, skip: u32) -> bool {
-        let slots = self.shared.slots;
+        let slots = self.shared.slots();
         let rings =
             (0..self.used()).chain(std::iter::once(slots)).filter(|&i| i != skip && !self.draining.contains(&i));
         let first = rings.into_iter().find(|&i| {
@@ -2105,14 +2125,16 @@ impl Reader {
     /// for the target, the fallback ring's.
     fn totals(&self, pid: u32) -> Totals {
         let mut t = self.procs.get(&pid).map(|p| p.retired).unwrap_or_default();
-        for i in 0..self.shared.slots {
+        // No ring past the highest ever claimed has counted anything, nor been
+        // touched: read, each would make a page of the memory file.
+        for i in 0..self.used() {
             let r = self.shared.ring(i);
             if r.pid.load(Ordering::Relaxed) == pid && r.state.load(Ordering::Acquire) != RING_FREE {
                 t.add_ring(r);
             }
         }
         if pid == self.pid {
-            t.add_ring(self.shared.ring(self.shared.slots));
+            t.add_ring(self.shared.ring(self.shared.slots()));
         }
         t
     }

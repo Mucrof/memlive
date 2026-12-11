@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use mlv_ebpf_common::agent::{
     FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
-    MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
-    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
+    Layout, MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
+    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
@@ -124,7 +124,9 @@ unsafe fn from_loader(fp: usize) -> bool {
     (LOADER_START.load(Ordering::Relaxed)..end).contains(&ret)
 }
 static SLOTS: AtomicU32 = AtomicU32::new(0);
+static LARGE_RINGS: AtomicU32 = AtomicU32::new(0);
 static RING_BYTES: AtomicU32 = AtomicU32::new(0);
+static SMALL_RING_BYTES: AtomicU32 = AtomicU32::new(0);
 static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
 static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
@@ -313,8 +315,14 @@ unsafe fn setup_fd(fd: c_int) -> bool {
         return false;
     }
     let h = &*(peek as *const Header);
-    let (magic, version, slots, ring_bytes, fallback_bytes, target) =
-        (h.magic, h.version, h.slots, h.ring_bytes, h.fallback_bytes, h.target_pid);
+    let (magic, version, target) = (h.magic, h.version, h.target_pid);
+    let layout = Layout {
+        slots: h.slots,
+        large_rings: h.large_rings,
+        ring_bytes: h.ring_bytes,
+        small_ring_bytes: h.small_ring_bytes,
+        fallback_bytes: h.fallback_bytes,
+    };
     let (flags, frames, sample_every) = (h.flags, h.max_frames, h.sample_every);
     let (left, beat) = (h.detached.load(Ordering::Relaxed), h.heartbeat_ns.load(Ordering::Relaxed));
     sys_munmap(peek, HEADER_BYTES);
@@ -334,10 +342,10 @@ unsafe fn setup_fd(fd: c_int) -> bool {
         libc::close(fd);
         return false;
     }
-    if !ring_bytes.is_power_of_two() || !fallback_bytes.is_power_of_two() {
+    if ![layout.ring_bytes, layout.small_ring_bytes, layout.fallback_bytes].iter().all(|b| b.is_power_of_two()) {
         return false;
     }
-    let len = total_bytes(slots, ring_bytes, fallback_bytes);
+    let len = layout.total_bytes();
     let base = sys_mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
     if base == libc::MAP_FAILED {
         return false;
@@ -348,9 +356,11 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     // run out mid-dump.
     sys(libc::SYS_madvise, [base as u64, len as u64, libc::MADV_DONTDUMP as u64, 0, 0, 0]);
     BASE.store(base as usize, Ordering::Relaxed);
-    SLOTS.store(slots, Ordering::Relaxed);
-    RING_BYTES.store(ring_bytes, Ordering::Relaxed);
-    FALLBACK_BYTES.store(fallback_bytes, Ordering::Relaxed);
+    SLOTS.store(layout.slots, Ordering::Relaxed);
+    LARGE_RINGS.store(layout.large_rings, Ordering::Relaxed);
+    RING_BYTES.store(layout.ring_bytes, Ordering::Relaxed);
+    SMALL_RING_BYTES.store(layout.small_ring_bytes, Ordering::Relaxed);
+    FALLBACK_BYTES.store(layout.fallback_bytes, Ordering::Relaxed);
     MAX_FRAMES_NOW.store(frames.min(MAX_FRAMES as u32), Ordering::Relaxed);
     SAMPLE_EVERY.store(sample_every.max(1), Ordering::Relaxed);
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
@@ -408,7 +418,9 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     // If this process recorded before it executed this program, its rings
     // hold what the previous program wrote, and the threads that owned
     // them are gone: they go back to memlive, which frees them once read.
-    for i in 0..slots {
+    // The rings past the highest ever claimed were never this process's:
+    // they are not read, so that their pages stay unmade.
+    for i in 0..h.slots_used.load(Ordering::Acquire).min(layout.slots) {
         let r = ring_header(i);
         if r.pid.load(Ordering::Relaxed) == pid && r.state.load(Ordering::Acquire) == RING_OWNED {
             r.state.store(RING_RETIRED, Ordering::Release);
@@ -620,25 +632,43 @@ extern "C" fn thread_exit(value: *mut c_void) {
 
 // ----- rings -----------------------------------------------------------------
 
+/// Where the rings lie, as memlive set them out.
+#[inline(always)]
+fn layout() -> Layout {
+    Layout {
+        slots: SLOTS.load(Ordering::Relaxed),
+        large_rings: LARGE_RINGS.load(Ordering::Relaxed),
+        ring_bytes: RING_BYTES.load(Ordering::Relaxed),
+        small_ring_bytes: SMALL_RING_BYTES.load(Ordering::Relaxed),
+        fallback_bytes: FALLBACK_BYTES.load(Ordering::Relaxed),
+    }
+}
+
 /// Ring `index`; the fallback ring is `index == SLOTS`, right after the others.
 unsafe fn ring_header(index: u32) -> &'static RingHeader {
-    let off = ring_offset(index, RING_BYTES.load(Ordering::Relaxed));
-    &*((BASE.load(Ordering::Relaxed) + off) as *const RingHeader)
+    &*((BASE.load(Ordering::Relaxed) + layout().offset(index)) as *const RingHeader)
 }
 
 unsafe fn ring_data(index: u32) -> *mut u8 {
-    let off = ring_offset(index, RING_BYTES.load(Ordering::Relaxed)) + RING_HEADER_BYTES;
-    (BASE.load(Ordering::Relaxed) + off) as *mut u8
+    (BASE.load(Ordering::Relaxed) + layout().offset(index) + RING_HEADER_BYTES) as *mut u8
 }
 
-/// Claims a free ring for the calling thread.
+/// Claims a free ring for the calling thread: the first free one from the
+/// header's hint. Each ring looked at costs a read of its header, on a page of
+/// its own, so that a thread that starts while thousands of others hold rings
+/// would read thousands of pages looking from the first ring.
 unsafe fn claim(tid: u32) -> u32 {
     let slots = SLOTS.load(Ordering::Relaxed);
-    for i in 0..slots {
+    let hint = &header().free_hint;
+    let from = hint.load(Ordering::Relaxed).min(slots);
+    for i in (from..slots).chain(0..from) {
         let r = ring_header(i);
         if r.state.load(Ordering::Relaxed) == RING_FREE
             && r.state.compare_exchange(RING_FREE, RING_OWNED, Ordering::Acquire, Ordering::Relaxed).is_ok()
         {
+            // Past this ring, unless memlive freed one below meanwhile, or
+            // another thread moved it.
+            let _ = hint.compare_exchange(from, i + 1, Ordering::Relaxed, Ordering::Relaxed);
             r.tid.store(tid, Ordering::Relaxed);
             r.pid.store(PID.load(Ordering::Relaxed), Ordering::Relaxed);
             header().slots_used.fetch_max(i + 1, Ordering::Relaxed);
@@ -1031,7 +1061,7 @@ impl Call<'_> {
         let waited = if ring == FALLBACK {
             write_fallback(rec, true)
         } else {
-            write(index, RING_BYTES.load(Ordering::Relaxed), rec, Some(&t.tail_seen))
+            write(index, layout().size(index), rec, Some(&t.tail_seen))
         };
         let r = ring_header(index);
         if ring == FALLBACK {
@@ -1911,8 +1941,7 @@ unsafe fn summarize() {
 /// never wraps: records are multiples of 8 bytes, in rings whose size is a
 /// power of two.
 unsafe fn unread_records(i: u32, r: &RingHeader) -> u64 {
-    let size = if i == SLOTS.load(Ordering::Relaxed) { &FALLBACK_BYTES } else { &RING_BYTES };
-    let size = size.load(Ordering::Relaxed) as u64;
+    let size = layout().size(i) as u64;
     let head = r.head.load(Ordering::Acquire);
     let mut at = r.tail.load(Ordering::Acquire);
     if head < at || head - at > size {
@@ -1941,11 +1970,7 @@ unsafe fn unread_records(i: u32, r: &RingHeader) -> u64 {
 unsafe fn release() {
     let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
     let base = BASE.load(Ordering::Relaxed);
-    let len = total_bytes(
-        SLOTS.load(Ordering::Relaxed),
-        RING_BYTES.load(Ordering::Relaxed),
-        FALLBACK_BYTES.load(Ordering::Relaxed),
-    );
+    let len = layout().total_bytes();
     // The system calls themselves: the C library's madvise is the agent's.
     if len > page {
         sys(libc::SYS_madvise, [(base + page) as u64, (len - page) as u64, libc::MADV_REMOVE as u64, 0, 0, 0]);
