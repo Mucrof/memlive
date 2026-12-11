@@ -51,9 +51,9 @@ pub fn is_cxx_library(path: &str) -> bool {
 /// before it calls anything (the stack is aligned to 16 bytes at every
 /// call), so it only jumps on, as Ubuntu's `operator new[]` does to
 /// `operator new`, or calls nothing, and hides no frame from the walk. Only
-/// x86-64 is known; elsewhere the table is empty.
+/// x86-64 is known; on aarch64 the table is empty.
 pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
-    if !cfg!(target_arch = "x86_64") {
+    if cfg!(target_arch = "aarch64") {
         return Ok(Vec::new());
     }
     let file = object::File::parse(data).context("not an ELF file")?;

@@ -119,7 +119,8 @@ builds memlive without its collectors. It has only `view`, `replay` and
 compiles for macOS (checked by compiling, not by running it on a Mac). Its
 `g` finds addresses and mappings but not functions: memlive reads function
 names from the program's files, which exist only on the machine that traced
-it.
+it. It is also the only build for a machine other than x86-64 and arm64:
+there the full build stops at once with a message that says so.
 
 ## Commands
 

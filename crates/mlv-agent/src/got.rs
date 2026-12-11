@@ -866,14 +866,8 @@ struct Rela {
 }
 
 // The relocations that fill GOT slots.
-#[cfg(target_arch = "x86_64")]
-const GLOB_DAT: u32 = 6;
-#[cfg(target_arch = "x86_64")]
-const JUMP_SLOT: u32 = 7;
-#[cfg(target_arch = "aarch64")]
-const GLOB_DAT: u32 = 1025;
-#[cfg(target_arch = "aarch64")]
-const JUMP_SLOT: u32 = 1026;
+const GLOB_DAT: u32 = mlv_ebpf_common::arch::native::R_GLOB_DAT;
+const JUMP_SLOT: u32 = mlv_ebpf_common::arch::native::R_JUMP_SLOT;
 // ELF's dynamic tags (the libc crate's DT_ names are directory entries').
 const DT_NULL: i64 = 0;
 const DT_PLTRELSZ: i64 = 2;

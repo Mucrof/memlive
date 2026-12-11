@@ -1215,6 +1215,7 @@ name = "mlv-core"
 version = "0.1.0"
 dependencies = [
  "foldhash",
+ "mlv-ebpf-common",
  "postcard",
  "proptest",
  "serde",
@@ -1249,6 +1250,7 @@ dependencies = [
  "anyhow",
  "libc",
  "mlv-core",
+ "mlv-ebpf-common",
  "mlv-testkit",
  "proptest",
 ]

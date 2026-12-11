@@ -656,7 +656,8 @@ pub fn signs_return_addresses() -> bool {
     unsafe { libc::getauxval(libc::AT_HWCAP) & HWCAP_PACA != 0 }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// Whether this processor signs return addresses: x86-64 never does.
+#[cfg(target_arch = "x86_64")]
 pub fn signs_return_addresses() -> bool {
     false
 }
@@ -1128,19 +1129,8 @@ fn layout() -> Config {
         rss_curr: get("kmem", "rss_stat", "curr"),
         rss_member: get("kmem", "rss_stat", "member"),
         rss_size: get("kmem", "rss_stat", "size"),
-        // `struct pt_regs`: on x86-64, sp is the 20th 8-byte register slot
-        // and bp the 5th; on aarch64 x0 to x30 come first, then sp, and the
-        // frame pointer is x29.
-        pt_regs_sp: match () {
-            _ if cfg!(target_arch = "x86_64") => 19 * 8,
-            _ if cfg!(target_arch = "aarch64") => 31 * 8,
-            _ => u32::MAX,
-        },
-        pt_regs_bp: match () {
-            _ if cfg!(target_arch = "x86_64") => 4 * 8,
-            _ if cfg!(target_arch = "aarch64") => 29 * 8,
-            _ => u32::MAX,
-        },
+        pt_regs_sp: mlv_ebpf_common::arch::native::PT_REGS_STACK_POINTER,
+        pt_regs_bp: mlv_ebpf_common::arch::native::PT_REGS_FRAME_POINTER,
         task_mm: program.task_mm,
         mm_exe_file: program.mm_exe_file,
         mm_vdso: program.mm_vdso,

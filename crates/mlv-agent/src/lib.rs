@@ -43,6 +43,7 @@ use mlv_ebpf_common::agent::{
     MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
     RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION, ring_offset, total_bytes,
 };
+use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
 
 mod cxx;
@@ -899,26 +900,6 @@ unsafe fn stack_top(tid: u32) -> usize {
     let tcb = thread_pointer();
     let sp = stack_pointer();
     if tcb > sp && tcb - sp < 1 << 30 { tcb } else { 0 }
-}
-
-/// A return address as a frame record holds it, without the signature that
-/// pointer authentication puts in its top bits on aarch64 (code built with
-/// `-mbranch-protection`, as Ubuntu's is, signs its return address before
-/// saving it). `xpaclri` strips it from the link register, and does nothing on
-/// a processor without the feature.
-#[inline(always)]
-fn strip_signature(ret: u64) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    let ret = {
-        let stripped: u64;
-        // SAFETY: moves a value through x30, which is declared clobbered.
-        unsafe {
-            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) ret, s = out(reg) stripped,
-                out("x30") _, options(nomem, nostack, preserves_flags))
-        };
-        stripped
-    };
-    ret
 }
 
 /// Return addresses, innermost first, from the frame at `fp` (the hook's

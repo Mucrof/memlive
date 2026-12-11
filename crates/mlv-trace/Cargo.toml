@@ -10,7 +10,7 @@ mlv-core.workspace = true
 # Calls made by a thread of a running program, for loading the agent into
 # it (src/agent.rs).
 mlv-proc.workspace = true
-mlv-ebpf-common = { path = "../mlv-ebpf-common", features = ["user"] }
+mlv-ebpf-common = { path = "../mlv-ebpf-common", features = ["user", "native"] }
 anyhow.workspace = true
 libc.workspace = true
 aya = "0.16"

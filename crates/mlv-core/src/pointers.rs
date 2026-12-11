@@ -4,41 +4,26 @@
 //! read its memory and its threads' registers), so `mlv-proc` implements them
 //! and the interface asks through [`PointerScanner`].
 
+use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
-
-/// The general registers of the machine memlive runs on, the stack
-/// pointer among them, in the order threads' registers are given in: those
-/// of x86-64, or of aarch64.
-#[cfg(not(target_arch = "aarch64"))]
-pub const REGISTER_NAMES: [&str; 16] =
-    ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
-#[cfg(target_arch = "aarch64")]
-pub const REGISTER_NAMES: [&str; 32] = [
-    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
-    "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30", "sp",
-];
-
-/// Where the stack pointer is in [`REGISTER_NAMES`].
-#[cfg(not(target_arch = "aarch64"))]
-pub const STACK_POINTER: usize = 7;
-#[cfg(target_arch = "aarch64")]
-pub const STACK_POINTER: usize = 31;
 
 /// Where a pointer was found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Holder {
     /// In memory, at this address.
     Memory(u64),
-    /// In a register of a stopped thread, by its index in
-    /// [`REGISTER_NAMES`].
+    /// In a register of a stopped thread, by its index among the general
+    /// registers of the program's machine ([`arch::register_names`]).
     Register { tid: u32, reg: u8 },
 }
 
 impl Holder {
-    /// The register's name, for a register.
-    pub fn register(&self) -> Option<&'static str> {
+    /// The register's name, for a register of a thread on the machine
+    /// named `arch` ("x86_64", "aarch64"), which a recording or `serve`
+    /// reports: a viewer on another machine names it as the program's.
+    pub fn register(&self, arch: &str) -> Option<&'static str> {
         match self {
-            Holder::Register { reg, .. } => REGISTER_NAMES.get(*reg as usize).copied(),
+            Holder::Register { reg, .. } => arch::register_names(arch).get(*reg as usize).copied(),
             Holder::Memory(_) => None,
         }
     }

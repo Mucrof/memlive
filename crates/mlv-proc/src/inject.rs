@@ -793,7 +793,7 @@ impl Thread {
             if cfa <= sp || cfa > end {
                 return false;
             }
-            let ret = regs::strip(ret);
+            let ret = mlv_ebpf_common::arch::native::strip_signature(ret);
             // A zero return address ends the stack, as a thread's start
             // leaves it.
             if ret == 0 {
@@ -1169,10 +1169,6 @@ mod regs {
         None
     }
 
-    pub fn strip(a: u64) -> u64 {
-        a
-    }
-
     /// `r` set for a call of `func` with `args`, the stack at `sp`, which holds
     /// the return address (`_ret`, pushed by the caller); not in a system call
     /// any more, and with the direction flag clear, as the calling convention
@@ -1423,18 +1419,6 @@ mod regs {
 
     pub fn lr(r: &Regs) -> Option<u64> {
         Some(r.x[30])
-    }
-
-    /// A return address without the signature pointer authentication puts
-    /// in its top bits (as `mlv_trace::cfi::strip_signature`).
-    pub fn strip(a: u64) -> u64 {
-        let stripped: u64;
-        // SAFETY: moves a value through x30, which is declared clobbered.
-        unsafe {
-            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) a, s = out(reg) stripped,
-                out("x30") _, options(nomem, nostack, preserves_flags))
-        };
-        stripped
     }
 
     /// `r` set for a call of `func` with `args`, the stack at `sp`, and the

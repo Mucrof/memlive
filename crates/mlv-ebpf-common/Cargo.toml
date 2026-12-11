@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 [features]
 # The loader side: lets aya copy these types into and out of BPF maps.
 user = ["dep:aya"]
+# The facts of the machine the build is for (`arch::native`), which the
+# crates that collect need. A build for a machine memlive cannot collect on
+# fails with one message.
+native = []
 
 [dependencies]
 aya = { version = "0.16", optional = true }

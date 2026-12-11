@@ -13,6 +13,7 @@ use std::sync::mpsc::Sender;
 use mlv_core::heap::StackId;
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Loss, Perms, Source, Vma, VmaKind};
+use mlv_ebpf_common::arch::native;
 use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
 use crate::symbols::{Ask, Identity};
@@ -138,10 +139,10 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
 /// without signatures: on aarch64 those it read from frame records may
 /// carry one, as may the link register. Borrowed as they are where none does.
 pub fn unsigned(frames: &[u64]) -> std::borrow::Cow<'_, [u64]> {
-    if frames.iter().all(|&f| crate::cfi::strip_signature(f) == f) {
+    if frames.iter().all(|&f| native::strip_signature(f) == f) {
         return std::borrow::Cow::Borrowed(frames);
     }
-    std::borrow::Cow::Owned(frames.iter().map(|&f| crate::cfi::strip_signature(f)).collect())
+    std::borrow::Cow::Owned(frames.iter().map(|&f| native::strip_signature(f)).collect())
 }
 
 /// `frames` with `caller` put after the first frame: the kernel side read
@@ -150,7 +151,7 @@ pub fn unsigned(frames: &[u64]) -> std::borrow::Cow<'_, [u64]> {
 /// is nothing to add: no caller, or the walk has it already.
 pub fn with_caller(frames: &[u64], caller: u64) -> Option<Vec<u64>> {
     // Read from the program's stack: on aarch64 it may carry a signature.
-    let caller = crate::cfi::strip_signature(caller);
+    let caller = native::strip_signature(caller);
     if caller == 0 || frames.is_empty() || frames.get(1) == Some(&caller) {
         return None;
     }
@@ -435,7 +436,7 @@ impl Translator {
     /// [`MapRecord::leaf_ret`]).
     pub fn translate_map(&mut self, m: &MapRecord, out: &mut Vec<Event>) {
         let frames = unsigned(&m.frames[..(m.nframes as usize).min(m.frames.len())]);
-        let leaf_ret = crate::cfi::strip_signature(m.leaf_ret);
+        let leaf_ret = native::strip_signature(m.leaf_ret);
         if leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&leaf_ret) {
             let mut fixed = Vec::with_capacity(frames.len() + 1);
             fixed.push(frames[0]);

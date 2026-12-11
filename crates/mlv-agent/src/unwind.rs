@@ -67,15 +67,12 @@ use gimli::{
     UnwindContext, UnwindContextStorage, UnwindSection, UnwindTableRow,
 };
 use mlv_ebpf_common::agent::MAX_FRAMES;
+use mlv_ebpf_common::arch::native;
 
-#[cfg(target_arch = "x86_64")]
-const SP: Register = gimli::X86_64::RSP;
-#[cfg(target_arch = "x86_64")]
-const FP: Register = gimli::X86_64::RBP;
-#[cfg(target_arch = "aarch64")]
-const SP: Register = gimli::AArch64::SP;
-#[cfg(target_arch = "aarch64")]
-const FP: Register = gimli::AArch64::X29;
+/// The stack pointer and the frame pointer in the machine's call frame
+/// information.
+const SP: Register = Register(native::DWARF_STACK_POINTER);
+const FP: Register = Register(native::DWARF_FRAME_POINTER);
 
 /// How a function keeps its frame at one of its instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,7 +419,7 @@ const AGENT_FRAMES: usize = 8;
 
 /// This function's program counter, stack pointer and frame pointer, at
 /// one instruction of its body.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline(always)]
 fn registers() -> (u64, u64, u64) {
     let (pc, sp, fp): (u64, u64, u64);
@@ -470,10 +467,10 @@ pub(crate) unsafe fn walk(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], ma
         out[0] = ret;
         1 + frames(table, (ret, fp + 16, caller_fp), true, (low, top as u64), 0, &mut out[1..], max - 1)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: the wrapper's own frame record, on this thread's stack.
-        let first = crate::strip_signature(unsafe { *((fp + 8) as *const u64) });
+        let first = native::strip_signature(unsafe { *((fp + 8) as *const u64) });
         walk_here(first, top, out, max)
     }
 }
@@ -481,7 +478,7 @@ pub(crate) unsafe fn walk(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], ma
 /// As [`walk`], from this function itself: the frames above it are walked
 /// until the return address `first` comes up (with `first` 0, from this
 /// function's caller on), and recorded from there.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(test, target_arch = "aarch64"))]
 #[inline(never)]
 pub(crate) unsafe fn walk_here(first: u64, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> usize {
     let Some(table) = entries() else { return 0 };
@@ -550,7 +547,7 @@ unsafe fn frames(
         if cfa <= sp {
             break;
         }
-        (pc, sp, fp, returned) = (crate::strip_signature(ra), cfa, caller_fp, true);
+        (pc, sp, fp, returned) = (native::strip_signature(ra), cfa, caller_fp, true);
         if pc == 0 {
             break;
         }

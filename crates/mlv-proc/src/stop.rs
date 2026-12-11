@@ -118,11 +118,11 @@ pub struct StoppedThread {
 }
 
 /// Names of [`StoppedThread::regs`].
-pub use mlv_core::pointers::REGISTER_NAMES;
+pub use mlv_ebpf_common::arch::native::REGISTER_NAMES;
 
 impl StoppedThread {
     pub fn sp(&self) -> u64 {
-        self.regs[mlv_core::pointers::STACK_POINTER]
+        self.regs[mlv_ebpf_common::arch::native::STACK_POINTER]
     }
 }
 

@@ -1,11 +1,15 @@
 //! What memlive's tracers (its eBPF programs and its preload agent) and
-//! the collector exchange.
+//! the collector exchange, and the facts of each machine they run on
+//! ([`arch`]).
 //!
-//! This crate is compiled twice: for the BPF target, as part of the
-//! programs that run in the kernel (`mlv-ebpf`), and for the host, as part of
-//! the loader (`mlv-trace`, with the `user` feature). Everything here is
-//! plain `#[repr(C)]` data, so both sides agree on the layout byte for byte.
+//! This crate is compiled for the BPF target, as part of the programs that
+//! run in the kernel (`mlv-ebpf`), and for the host: in the loader
+//! (`mlv-trace`, with the `user` feature), the agent, the collectors and the
+//! model. The records are plain `#[repr(C)]` data, so both sides agree on
+//! the layout byte for byte.
 #![no_std]
+
+pub mod arch;
 
 /// Kinds of [`Record`].
 pub mod kind {

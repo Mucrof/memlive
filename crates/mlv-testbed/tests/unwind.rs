@@ -461,7 +461,10 @@ fn stacks_through_a_library_closed_and_replaced_are_whole() {
     std::fs::write(&src, OPENS_PLUGIN).unwrap();
     // Frames that keep the stack aligned at the call: 16 bytes and 8 for
     // the return address on x86-64, 16 on aarch64.
-    let frames: [u32; 2] = if cfg!(target_arch = "x86_64") { [24, 40] } else { [32, 48] };
+    #[cfg(target_arch = "x86_64")]
+    let frames: [u32; 2] = [24, 40];
+    #[cfg(target_arch = "aarch64")]
+    let frames: [u32; 2] = [32, 48];
     let lib = |frame: u32| dir.join(format!("plugin-{frame}.so"));
     let built = frames.iter().all(|&frame| {
         Command::new("gcc")

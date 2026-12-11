@@ -39,6 +39,14 @@
 //! records in place in the ring buffer and fill map values in place rather
 //! than build them on the stack, and a test in mlv-trace (`bpf_stack`) checks
 //! the compiled programs.
+//!
+//! # Machines
+//!
+//! The programs read the registers the kernel saved for a thread, whose
+//! layout is the machine's. `bpf_target_arch`, which mlv-trace's build sets
+//! to the machine memlive is built for, picks the code for x86-64 or for
+//! aarch64, and the facts from `mlv_ebpf_common::arch`. A build for any
+//! other machine fails here.
 #![no_std]
 #![no_main]
 // The 64-bit atomic add of the loss counters (see `count_lost`).
@@ -64,6 +72,9 @@ use mlv_ebpf_common::{
 };
 
 mod exits;
+
+#[cfg(not(any(bpf_target_arch = "x86_64", bpf_target_arch = "aarch64")))]
+compile_error!("memlive's eBPF programs read the saved registers of x86-64 and aarch64 only");
 
 /// Thread group ids being watched, with their [`role`].
 #[map]
@@ -378,7 +389,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
 /// pointer still holds the caller's frame then, so the stack walk goes from
 /// that function to its caller's caller, and the caller's return address is
 /// only at the stack pointer. 0 for anything else.
-#[cfg(not(bpf_target_arch = "aarch64"))]
+#[cfg(bpf_target_arch = "x86_64")]
 #[inline(always)]
 fn leaf_return(ip: u64) -> u64 {
     let Some(cfg) = config() else { return 0 };
@@ -412,11 +423,10 @@ fn leaf_return(ip: u64) -> u64 {
     unsafe { bpf_probe_read_user(sp as *const u64) }.unwrap_or(0)
 }
 
-/// Offset of the link register x30 in aarch64's `struct pt_regs` (after
-/// x0 to x29), which holds a function's return address from its entry
-/// until it saves it.
+/// Where aarch64's `struct pt_regs` holds the link register x30, which
+/// holds a function's return address from its entry until it saves it.
 #[cfg(bpf_target_arch = "aarch64")]
-const PT_REGS_LR: usize = 30 * 8;
+const PT_REGS_LR: usize = mlv_ebpf_common::arch::aarch64::PT_REGS_LINK_REGISTER as usize;
 
 /// As on x86-64: glibc's `munmap`, `mprotect`, `madvise` and `brk` are `mov x8,
 /// #N; svc #0` and keep no frame, so the caller's return address is still in
@@ -833,7 +843,7 @@ fn stack_pointer(regs: *const u8) -> u64 {
 }
 
 /// At a function's entry: where its return address is, and the address.
-#[cfg(not(bpf_target_arch = "aarch64"))]
+#[cfg(bpf_target_arch = "x86_64")]
 #[inline(always)]
 fn return_slot(regs: *const u8) -> (u64, u64) {
     let sp = stack_pointer(regs);
@@ -923,7 +933,7 @@ pub fn exception_raised(ctx: ProbeContext) -> u32 {
 /// Where the stack holds the kernel's trampoline address, which lies in
 /// `[start, end)`, for a probed operator whose return address was at
 /// `slot` at its entry: on x86-64, that slot.
-#[cfg(not(bpf_target_arch = "aarch64"))]
+#[cfg(bpf_target_arch = "x86_64")]
 #[inline(always)]
 fn trampoline_slot(slot: u64, _sp: u64, start: u64, end: u64) -> Option<u64> {
     // SAFETY: reading user memory through the helper, which fails safely.

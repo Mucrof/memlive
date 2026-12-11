@@ -211,7 +211,7 @@ pub(super) fn read_cache(
 /// Whether the static thread-local blocks lie below the thread pointer, as
 /// on x86-64 (the ELF standard's variant II), or above it, after a header
 /// of 16 bytes, as on aarch64 (variant I).
-pub(super) const TLS_BELOW: bool = cfg!(not(target_arch = "aarch64"));
+pub(super) const TLS_BELOW: bool = mlv_ebpf_common::arch::native::TLS_BELOW_THREAD_POINTER;
 
 /// The bytes next to a thread pointer `tp` where the static thread-local
 /// blocks are (see [`TLS_BELOW`]), at most [`TLS_WINDOW`] of them, cut

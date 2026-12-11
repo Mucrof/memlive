@@ -1,0 +1,190 @@
+//! What differs between the machines memlive collects on: x86-64 and 64-bit
+//! ARM (aarch64). Each has a module of facts here, the numbers and names
+//! the collectors, the eBPF programs and the agent read: where a thread's
+//! stack pointer is, which registers the call frame information names, the
+//! layout of the kernel's saved registers, where thread-local storage
+//! lies. [`native`] is the module of the machine the build is for.
+//!
+//! # Facts and code
+//!
+//! Code that only one machine can run (its assembly: reading a register,
+//! the instructions injected into a program, the agent's trampolines)
+//! stays next to its callers. It names each machine in its `cfg`, never
+//! "any machine but the other one", so that code for a third machine is
+//! missing rather than wrong.
+//!
+//! # Other machines
+//!
+//! [`native`] exists with the `native` feature, which the crates that
+//! collect turn on. A build for any other machine then fails here, with
+//! one message, rather than compiling one machine's facts for another.
+//! Without the feature both modules are still there: the interface names
+//! a thread's registers after the machine that collected them, which a
+//! recording or `serve` reports, so replay builds for any machine.
+
+/// x86-64.
+pub mod x86_64 {
+    /// The machine's name as Rust gives it (`std::env::consts::ARCH`), and
+    /// as recordings and `serve` report it.
+    pub const NAME: &str = "x86_64";
+
+    /// The general registers, in the order memlive reads a stopped thread's
+    /// registers into, the stack pointer among them.
+    pub const REGISTER_NAMES: [&str; 16] =
+        ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
+    /// Where the stack pointer is in [`REGISTER_NAMES`].
+    pub const STACK_POINTER: usize = 7;
+
+    /// The stack pointer's number in the call frame information (rsp).
+    pub const DWARF_STACK_POINTER: u16 = 7;
+
+    /// The frame pointer's number in the call frame information (rbp).
+    pub const DWARF_FRAME_POINTER: u16 = 6;
+
+    /// Where the kernel's `struct pt_regs` holds the stack pointer, in
+    /// bytes: its 20th register slot.
+    pub const PT_REGS_STACK_POINTER: u32 = 19 * 8;
+
+    /// Where `struct pt_regs` holds the frame pointer: its 5th slot.
+    pub const PT_REGS_FRAME_POINTER: u32 = 4 * 8;
+
+    /// Whether a thread's static thread-local blocks lie below its thread
+    /// pointer: they do here, in the ELF standard's variant II.
+    pub const TLS_BELOW_THREAD_POINTER: bool = true;
+
+    /// The relocation that fills a global offset table's slot for data,
+    /// `R_X86_64_GLOB_DAT`.
+    pub const R_GLOB_DAT: u32 = 6;
+
+    /// The relocation that fills a slot the program's calls jump through,
+    /// `R_X86_64_JUMP_SLOT`.
+    pub const R_JUMP_SLOT: u32 = 7;
+
+    /// A return address read from a stack, as it is: this machine does not
+    /// sign them.
+    #[inline(always)]
+    pub fn strip_signature(ret: u64) -> u64 {
+        ret
+    }
+}
+
+/// 64-bit ARM.
+pub mod aarch64 {
+    /// The machine's name as Rust gives it (`std::env::consts::ARCH`), and
+    /// as recordings and `serve` report it.
+    pub const NAME: &str = "aarch64";
+
+    /// The general registers, in the order memlive reads a stopped thread's
+    /// registers into (the kernel's `user_pt_regs`), the stack pointer
+    /// among them.
+    pub const REGISTER_NAMES: [&str; 32] = [
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
+        "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30", "sp",
+    ];
+
+    /// Where the stack pointer is in [`REGISTER_NAMES`].
+    pub const STACK_POINTER: usize = 31;
+
+    /// The stack pointer's number in the call frame information (sp).
+    pub const DWARF_STACK_POINTER: u16 = 31;
+
+    /// The frame pointer's number in the call frame information (x29).
+    pub const DWARF_FRAME_POINTER: u16 = 29;
+
+    /// Where the kernel's `struct pt_regs` holds the stack pointer, in
+    /// bytes: after x0 to x30.
+    pub const PT_REGS_STACK_POINTER: u32 = 31 * 8;
+
+    /// Where `struct pt_regs` holds the frame pointer, x29.
+    pub const PT_REGS_FRAME_POINTER: u32 = 29 * 8;
+
+    /// Where `struct pt_regs` holds the link register x30, which holds a
+    /// function's return address from its entry until it saves it.
+    pub const PT_REGS_LINK_REGISTER: u32 = 30 * 8;
+
+    /// Whether a thread's static thread-local blocks lie below its thread
+    /// pointer: here they lie above it, after a header of 16 bytes, in the
+    /// ELF standard's variant I.
+    pub const TLS_BELOW_THREAD_POINTER: bool = false;
+
+    /// The relocation that fills a global offset table's slot for data,
+    /// `R_AARCH64_GLOB_DAT`.
+    pub const R_GLOB_DAT: u32 = 1025;
+
+    /// The relocation that fills a slot the program's calls jump through,
+    /// `R_AARCH64_JUMP_SLOT`.
+    pub const R_JUMP_SLOT: u32 = 1026;
+
+    /// A return address read from a stack, without the signature that
+    /// pointer authentication puts in its top bits. Code built with
+    /// `-mbranch-protection`, as Ubuntu's is, signs its return address
+    /// before saving it. `xpaclri` strips it as the machine's settings say,
+    /// and does nothing on a processor without the feature. Only this
+    /// machine can run it.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    pub fn strip_signature(ret: u64) -> u64 {
+        let stripped: u64;
+        // SAFETY: moves a value through x30, which is declared clobbered.
+        unsafe {
+            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) ret, s = out(reg) stripped,
+                out("x30") _, options(nomem, nostack, preserves_flags))
+        };
+        stripped
+    }
+}
+
+#[cfg(all(feature = "native", target_arch = "x86_64"))]
+pub use self::x86_64 as native;
+
+#[cfg(all(feature = "native", target_arch = "aarch64"))]
+pub use self::aarch64 as native;
+
+#[cfg(all(feature = "native", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+compile_error!(
+    "memlive collects on x86-64 and aarch64 only. For another machine, build the binary without its collectors \
+     (`cargo build --release -p memlive --no-default-features`): it replays recordings, views what `serve` sends \
+     and exports."
+);
+
+/// The names of the general registers of the machine named `arch`, as
+/// Rust names it ("x86_64", "aarch64"), in the order memlive reads them;
+/// none for a machine memlive does not know.
+pub fn register_names(arch: &str) -> &'static [&'static str] {
+    match arch {
+        x86_64::NAME => &x86_64::REGISTER_NAMES,
+        aarch64::NAME => &aarch64::REGISTER_NAMES,
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    /// The build's own machine is the one [`native`] describes.
+    #[cfg(feature = "native")]
+    #[test]
+    fn the_native_facts_match_the_machine() {
+        assert_eq!(native::NAME, std::env::consts::ARCH);
+        let sp = match native::NAME {
+            x86_64::NAME => "rsp",
+            aarch64::NAME => "sp",
+            _ => unreachable!(),
+        };
+        assert_eq!(native::REGISTER_NAMES[native::STACK_POINTER], sp);
+        assert_eq!(register_names(native::NAME), &native::REGISTER_NAMES[..]);
+    }
+
+    /// Register names follow the machine named, not the one the viewer runs
+    /// on: an aarch64 frame pointer is x29 on any viewer.
+    #[test]
+    fn registers_are_named_by_the_machine_given() {
+        assert_eq!(register_names("aarch64")[29], "x29");
+        assert_eq!(register_names("x86_64")[6], "rbp");
+        assert!(register_names("riscv64").is_empty());
+    }
+}

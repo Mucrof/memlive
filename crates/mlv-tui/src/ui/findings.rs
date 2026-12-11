@@ -55,7 +55,10 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     }
                     mlv_core::pointers::Holder::Register { tid, .. } => Line::from(vec![
                         Span::styled(
-                            format!("{:>aw$} ", format!("register {}", h.holder.register().unwrap_or("?"))),
+                            format!(
+                                "{:>aw$} ",
+                                format!("register {}", h.holder.register(&app.target.arch).unwrap_or("?"))
+                            ),
                             Style::new().fg(Color::White),
                         ),
                         Span::raw(format!("holds {:#x}  ", h.value)),
@@ -221,4 +224,37 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line
         Span::styled(tag, Style::new().fg(color)),
         Span::raw(format!(" {text}")),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use mlv_core::pointers::{Holder, PointerHit};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app::{FindingsView, TargetSummary};
+
+    /// A register holding a pointer is named after the machine that ran
+    /// the program, which `serve` or the recording reports, not after the
+    /// machine of the viewer: index 29 is x29, aarch64's frame pointer, on
+    /// a viewer built for x86-64 too, and index 6 is x86-64's rbp on any.
+    #[test]
+    fn a_register_is_named_after_the_machine_of_the_program() {
+        for (arch, reg, name) in [("aarch64", 29, "register x29"), ("x86_64", 6, "register rbp")] {
+            let mut app = App::new(TargetSummary { arch: arch.into(), ..TargetSummary::default() });
+            app.findings = Some(FindingsView {
+                what: FindingsKind::WhoPoints { start: 0x1000, end: 0x1040 },
+                state: FindingsState::Done(Found::Pointers(vec![PointerHit {
+                    holder: Holder::Register { tid: 7, reg },
+                    value: 0x1008,
+                }])),
+                selected: 0,
+            });
+            let mut term = Terminal::new(TestBackend::new(80, 5)).unwrap();
+            term.draw(|f| draw_findings(f, f.area(), &app)).unwrap();
+            let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            assert!(text.contains(&format!("{name} holds 0x1008")), "{arch}: {text}");
+        }
+    }
 }

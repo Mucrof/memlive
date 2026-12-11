@@ -17,6 +17,14 @@ fn main() {
     build_ebpf();
 }
 
+/// Whether memlive collects on the machine this build is for. For any
+/// other machine, mlv-ebpf-common refuses the build with its own message,
+/// and the nested builds are not run: they would fail with that message
+/// again, printed as warnings.
+fn collects_here() -> bool {
+    matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"))
+}
+
 /// Removes what cargo set for this build script from a nested cargo
 /// command: those settings name this build's compiler flags and target
 /// directory.
@@ -64,6 +72,9 @@ fn build_agent() {
     println!("cargo::rustc-check-cfg=cfg(mlv_agent)");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let library = out_dir.join("libmlv_agent.so");
+    if !collects_here() {
+        return fs::write(&library, b"").expect("writing the empty agent library");
+    }
     let skip = |why: &str| {
         println!("cargo::warning=building without the preload agent: {why}");
         fs::write(&library, b"").expect("writing the empty agent library");
@@ -119,6 +130,9 @@ fn build_ebpf() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let object = out_dir.join("mlv-ebpf.o");
 
+    if !collects_here() {
+        return fs::write(&object, b"").expect("writing the empty eBPF object");
+    }
     let skip = |why: &str| {
         println!("cargo::warning=building without eBPF support: {why}");
         fs::write(&object, b"").expect("writing the empty eBPF object");

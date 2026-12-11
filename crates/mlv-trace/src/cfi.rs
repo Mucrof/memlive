@@ -22,37 +22,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gimli::{BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection};
+use mlv_ebpf_common::arch::native;
 use mlv_proc::mapped::{self, Mapping};
 use object::{Object, ObjectSection, ObjectSegment};
 
 /// The stack pointer and the frame pointer in the machine's call frame
 /// information.
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) const STACK_POINTER: gimli::Register = gimli::X86_64::RSP;
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) const FRAME_POINTER: gimli::Register = gimli::X86_64::RBP;
-#[cfg(target_arch = "aarch64")]
-pub(crate) const STACK_POINTER: gimli::Register = gimli::AArch64::SP;
-#[cfg(target_arch = "aarch64")]
-pub(crate) const FRAME_POINTER: gimli::Register = gimli::AArch64::X29;
-
-/// A return address read from a program's stack, without the signature
-/// that pointer authentication puts in its top bits on aarch64: `xpaclri`
-/// strips it as the machine's settings say, and does nothing on a processor
-/// without the feature. Other machines' return addresses come as they are.
-pub fn strip_signature(ret: u64) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    let ret = {
-        let stripped: u64;
-        // SAFETY: moves a value through x30, which is declared clobbered.
-        unsafe {
-            core::arch::asm!("mov x30, {r}", "xpaclri", "mov {s}, x30", r = in(reg) ret, s = out(reg) stripped,
-                out("x30") _, options(nomem, nostack, preserves_flags))
-        };
-        stripped
-    };
-    ret
-}
+pub(crate) const STACK_POINTER: gimli::Register = gimli::Register(native::DWARF_STACK_POINTER);
+pub(crate) const FRAME_POINTER: gimli::Register = gimli::Register(native::DWARF_FRAME_POINTER);
 
 /// How a function keeps its frame at one of its instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +86,8 @@ pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -
                     fp = v;
                 }
                 // Beyond the window, the walk stops there.
-                let Some(ret) = cfa.checked_add(ra).and_then(word).map(strip_signature).filter(|&r| r != 0) else {
+                let Some(ret) = cfa.checked_add(ra).and_then(word).map(native::strip_signature).filter(|&r| r != 0)
+                else {
                     break;
                 };
                 out.push(ret);
