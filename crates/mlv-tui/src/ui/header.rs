@@ -66,15 +66,22 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 
-    f.render_widget(Paragraph::new(second_line(app, line2.width)), line2);
+    let (left, right) = second_line(app, line2.width);
+    let right_width = (right.width() as u16).min(line2.width);
+    let [left_area, right_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line2);
+    f.render_widget(Paragraph::new(left), left_area);
+    f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 }
 
 /// The header's second line, in order of importance: what is wrong (the
 /// messages not read, the layers a loss or a failure marked), the heap, the
-/// cost of tracing and the drift, then the process's memory. Parts are left
-/// out, least useful first, until the line fits `width`. How memlive
-/// collects, which does not change from frame to frame, is in Help.
-fn second_line(app: &App, width: u16) -> Line<'static> {
+/// cost of tracing and the drift, then the process's memory, and on the
+/// right memlive's own footprint. Parts are left out, least useful first,
+/// until the line fits `width`. How memlive collects, which does not change
+/// from frame to frame, is in Help. Returns the line's left part and its
+/// right one.
+fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     let c = app.view().counters();
     let sz = |b: u64| format_size_short(b);
     // (rank, spans): rank 0 is never left out, and a higher rank goes
@@ -128,14 +135,23 @@ fn second_line(app: &App, width: u16) -> Line<'static> {
         part(13, vec![Span::styled(format!("  children started {}", app.view().children().len()), dim())]);
     }
     part(14, vec![Span::styled(format!("  color: {}", app.color_mode.label()), dim())]);
+    // memlive's own footprint goes on the right, after the process's RSS in
+    // importance: what watching costs the machine.
+    let own = footprint(app);
+    if !own.is_empty() {
+        part(OWN_RANK, own);
+    }
     let wide = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
     let mut total: usize = parts.iter().map(|(_, s)| wide(s)).sum();
-    while total > width as usize {
+    // At least two spaces between the left part and the right one.
+    let gap = |parts: &[(u8, Vec<Span>)]| if parts.iter().any(|(r, _)| *r == OWN_RANK) { 2 } else { 0 };
+    while total + gap(&parts) > width as usize {
         // The least useful part left, the last of its rank.
         let Some(i) = (0..parts.len()).filter(|&i| parts[i].0 > 0).max_by_key(|&i| (parts[i].0, i)) else { break };
         total -= wide(&parts[i].1);
         parts.remove(i);
     }
+    let right = parts.iter().position(|(r, _)| *r == OWN_RANK).map(|i| parts.remove(i).1).unwrap_or_default();
     let mut spans: Vec<Span<'static>> = parts.into_iter().flat_map(|(_, s)| s).collect();
     // One space before the first part, where the others have two.
     if let Some(first) = spans.first_mut()
@@ -143,7 +159,27 @@ fn second_line(app: &App, width: u16) -> Line<'static> {
     {
         first.content = format!(" {rest}").into();
     }
-    Line::from(spans)
+    (Line::from(spans), Line::from(right))
+}
+
+/// The rank of memlive's own footprint on the second line (see
+/// [`second_line`]): after the process's RSS, before its rate of calls.
+const OWN_RANK: u8 = 5;
+
+/// "memlive CPU 1.2% · RSS 52.1M": the CPU all of memlive's threads take,
+/// as a share of one core, and its resident memory; the viewer's when the
+/// collectors run in `memlive serve`. Nothing until measured.
+fn footprint(app: &App) -> Vec<Span<'static>> {
+    let f = &app.footprint;
+    let (Some(cpu), Some(rss)) = (f.cpu_text(), f.rss_text()) else { return Vec::new() };
+    let who = if app.served { "viewer" } else { "memlive" };
+    vec![
+        Span::styled(format!("{who} CPU "), dim()),
+        Span::raw(cpu),
+        Span::styled(" · RSS ", dim()),
+        Span::raw(rss),
+        Span::raw(" "),
+    ]
 }
 
 /// "⚠ N": the session's messages not read yet, which opening Help reads.

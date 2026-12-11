@@ -275,7 +275,13 @@ fn recording_size(app: &App) -> String {
             // part: say how far back it goes.
             let from = r.stats.kept_from_ns.load(std::sync::atomic::Ordering::Relaxed);
             let back = if from == 0 { String::new() } else { format!(" from +{:.1}s", tl.rel(from)) };
-            format!(" · {what} {}{back}", format_size_short(bytes))
+            // Where the buffer takes room: memory, as memlive does, or disk.
+            let place = match (r.kept, r.in_ram) {
+                (true, _) => "",
+                (false, true) => " in RAM",
+                (false, false) => " on disk",
+            };
+            format!(" · {what} {}{place}{back}", format_size_short(bytes))
         }
         None if app.replay => {
             app.player.as_ref().map(|p| format!(" · event {}/{}", p.position(), p.total_events())).unwrap_or_default()

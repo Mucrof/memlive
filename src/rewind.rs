@@ -116,6 +116,30 @@ pub(super) fn rewind_limit(path: &Path, owner: u32, size: RewindSize) -> u64 {
     size.asked.unwrap_or(1 << 30).min(room.saturating_sub(size.reserved) / 2)
 }
 
+/// Whether the file system that holds `dir` keeps its files in RAM: a
+/// tmpfs, as the runtime directory and often the temporary one are, or a
+/// ramfs. A rewind buffer there takes memory, as memlive itself does.
+#[cfg(target_os = "linux")]
+pub(super) fn in_ram(dir: &Path) -> bool {
+    const TMPFS: u32 = 0x0102_1994;
+    const RAMFS: u32 = 0x8584_58f6;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { return false };
+    // SAFETY: statfs is plain data, which the call fills.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid path and an out-parameter of the right type.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    // The magic numbers are 32 bits wide, whatever the field's type.
+    matches!(st.f_type as u32, TMPFS | RAMFS)
+}
+
+/// Told by statfs on Linux only.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn in_ram(_dir: &Path) -> bool {
+    false
+}
+
 /// Bytes `uid` may still write on the file system that holds `dir`, if a
 /// quota limits that user there (as on a tmpfs mounted with `usrquota`).
 #[cfg(target_os = "linux")]

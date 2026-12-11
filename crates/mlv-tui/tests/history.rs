@@ -113,7 +113,7 @@ fn live_sessions_pause_rewind_and_return() {
     let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
     let mut writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
     let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
-    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false };
+    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: None, in_ram: false };
     let (tx, _rx) = mpsc::sync_channel(16);
     let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
     // The recorder writes each event and the viewer receives it.
@@ -182,7 +182,7 @@ fn live_app_named(name: &str) -> (App, Writer, std::path::PathBuf) {
     let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
     let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
     let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
-    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false };
+    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: None, in_ram: false };
     let (tx, _rx) = mpsc::sync_channel(16);
     let app = App::new(TargetSummary::default()).with_recording(player, info, tx);
     (app, writer, path)

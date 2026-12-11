@@ -365,6 +365,12 @@ pub struct App {
     /// The map tab's body as the frame that kept it drew it, with where,
     /// and what it drew, for the legend and the inspector beside it.
     pub(crate) kept_body: std::cell::RefCell<Option<(ratatui::buffer::Buffer, crate::paint::Seen)>>,
+    /// memlive's own CPU and memory, as last measured (see
+    /// [`crate::footprint`]); nothing outside the interface's loop.
+    pub footprint: crate::footprint::Footprint,
+    /// The session is shown through `memlive serve`, whose process runs the
+    /// collectors: memlive's footprint shown here is the viewer's.
+    pub served: bool,
     pub mappings: MappingsTab,
     pub threads: ThreadsTab,
     pub sites: SitesTab,
@@ -465,6 +471,8 @@ impl App {
             chrome_at: std::cell::Cell::new(None),
             body_plan: Default::default(),
             kept_body: Default::default(),
+            footprint: Default::default(),
+            served: false,
             mappings: MappingsTab { selected: 0, sort: SortKey::Address },
             threads: ThreadsTab { selected: 0, arenas: Default::default() },
             sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },

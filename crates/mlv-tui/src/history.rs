@@ -43,7 +43,7 @@ pub enum Moment {
     At(u64),
 }
 
-/// The recording being written, for the timeline title.
+/// The recording being written, for the timeline title and the Stats tab.
 #[derive(Clone, Debug)]
 pub struct RecordingInfo {
     pub path: PathBuf,
@@ -51,6 +51,12 @@ pub struct RecordingInfo {
     /// False for the temporary recording behind live rewind, which is
     /// deleted when memlive exits.
     pub kept: bool,
+    /// The most the rewind buffer may hold: once full, it keeps its latest
+    /// part. None for a recording that is kept.
+    pub limit: Option<u64>,
+    /// The file system it is written to keeps its files in RAM (tmpfs),
+    /// where it takes memory as memlive does.
+    pub in_ram: bool,
 }
 
 /// What the timeline draws: RSS, the live heap and the rate of events

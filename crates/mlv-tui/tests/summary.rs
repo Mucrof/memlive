@@ -117,7 +117,7 @@ fn a_kept_recording_goes_on_from_the_interfaces_model_after_it_leaves() {
     let recorder = Recorder::spawn_live(&path, &header, cfg, in_rx, to_ui, None, outside).unwrap();
     let stats = recorder.stats();
     let player = Player::new(Reader::open_live(&path, recorder.index()).unwrap());
-    let info = RecordingInfo { path: path.clone(), stats: stats.clone(), kept: true };
+    let info = RecordingInfo { path: path.clone(), stats: stats.clone(), kept: true, limit: None, in_ram: false };
     let (marks, _marks) = std::sync::mpsc::sync_channel(16);
     let mut app = App::new(target()).with_recording(player, info, marks).with_keyframes(keyframes);
     let cut = 12_001;

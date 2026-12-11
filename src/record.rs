@@ -15,7 +15,7 @@ use crate::cli::{PollArgs, SessionArgs};
 #[cfg(feature = "collect")]
 use crate::collectors::{Collectors, Launch};
 use crate::monotonic_ns;
-use crate::rewind::{RewindSize, invoking_user, rewind_limit, rewind_path};
+use crate::rewind::{RewindSize, in_ram, invoking_user, rewind_limit, rewind_path};
 #[cfg(feature = "collect")]
 use crate::signals;
 
@@ -531,7 +531,8 @@ pub(super) fn start_recording(
     }
     .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
-    let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept };
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept, limit, in_ram: in_ram(dir) };
     let mut started = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
     if outside {
         started = started.with_keyframes(keyframes);

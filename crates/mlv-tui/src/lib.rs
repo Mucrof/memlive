@@ -22,14 +22,16 @@
 //!
 //! Most of a frame's work is the map tab's body: the map, or the hex view in
 //! its place. A frame for what lies around it alone, a clock's next second,
-//! a message, a sample the header or the inspector shows, copies the body
-//! from the frame before instead ([`app::BodyPlan`]).
+//! a message, a sample the header or the inspector shows, memlive's
+//! footprint, copies the body from the frame before instead
+//! ([`app::BodyPlan`]).
 
 pub mod app;
 mod bell;
 pub mod chunks;
 pub mod eventfilter;
 pub mod flashes;
+pub mod footprint;
 pub mod graphics;
 pub mod heapview;
 pub mod history;
@@ -268,13 +270,14 @@ fn event_loop(
         let news = News::since(&drawn, procs);
         let body_due = procs.redraw_at().is_some_and(|t| t <= now);
         let due = body_due
+            || news.chrome
             || procs.chrome_at().is_some_and(|t| t <= now)
             || (news.changed && since.is_none_or(|s| s >= FRAME))
             || (news.unseen && since.is_none_or(|s| s >= SOON));
         if dirty || due {
-            // A frame for time or samples alone draws the map tab's body
-            // only when it said it would go stale by then, and keeps what it
-            // draws for the next such frame.
+            // A frame for time, samples or the footprint alone draws the map
+            // tab's body only when it said it would go stale by then, and
+            // keeps what it draws for the next such frame.
             procs.plan_body(match (dirty || news.changed, body_due) {
                 (true, _) => BodyPlan::Draw,
                 (false, true) => BodyPlan::DrawAndKeep,
@@ -323,11 +326,13 @@ struct Drawn {
     shown: ShownKey,
     /// Everything the collectors sent.
     live: u64,
+    /// memlive's footprint in the header.
+    chrome: u64,
 }
 
 impl Drawn {
     fn of(procs: &Processes) -> Drawn {
-        Drawn { shown: procs.shown_key(), live: procs.live_generation() }
+        Drawn { shown: procs.shown_key(), live: procs.live_generation(), chrome: procs.chrome_key() }
     }
 }
 
@@ -337,13 +342,19 @@ struct News {
     changed: bool,
     /// Something the collectors sent: a frame within a second.
     unseen: bool,
+    /// memlive's footprint: a frame now.
+    chrome: bool,
 }
 
 impl News {
     fn since(drawn: &Option<Drawn>, procs: &Processes) -> News {
         match drawn {
-            Some(d) => News { changed: d.shown != procs.shown_key(), unseen: d.live != procs.live_generation() },
-            None => News { changed: true, unseen: true },
+            Some(d) => News {
+                changed: d.shown != procs.shown_key(),
+                unseen: d.live != procs.live_generation(),
+                chrome: d.chrome != procs.chrome_key(),
+            },
+            None => News { changed: true, unseen: true, chrome: true },
         }
     }
 }

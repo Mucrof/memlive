@@ -217,6 +217,9 @@ impl ViewContext {
         #[cfg(feature = "collect")]
         let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
         let mut app = app;
+        // memlive's own footprint shown is the viewer's: the collectors run
+        // in serve.
+        app.served = true;
         // A viewer that connects after collection began, and a child
         // followed from its fork, start from the collector's model.
         if let Some(m) = &model {

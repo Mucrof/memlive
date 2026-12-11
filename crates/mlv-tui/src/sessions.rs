@@ -129,6 +129,11 @@ pub struct Processes {
     /// The streams reach the interface through relays that ring its bell,
     /// those of children that start later too (see [`Processes::relay`]).
     relayed: bool,
+    /// Measures memlive's own footprint for the sessions to show.
+    footprint: crate::footprint::Sampler,
+    /// Counts the measures of the footprint that changed what the header
+    /// shows of it: a frame then redraws the header alone.
+    footprint_shown: u64,
 }
 
 /// What the screen shows, in short, as [`Processes::shown_key`] gives it.
@@ -171,6 +176,8 @@ impl Processes {
             keep_ended: KEEP_ENDED,
             shared_clock: true,
             relayed: false,
+            footprint: Default::default(),
+            footprint_shown: 0,
         };
         p.sync_focus();
         p
@@ -405,8 +412,9 @@ impl Processes {
         }
     }
 
-    /// Advances every session's clock; true when the one shown needs a
-    /// redraw.
+    /// Advances every session's clock, and measures memlive's footprint
+    /// when due (see [`Processes::chrome_key`]); true when the session
+    /// shown needs a redraw.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
         let mut dirty = false;
         for (i, p) in self.list.iter_mut().enumerate() {
@@ -415,7 +423,19 @@ impl Processes {
         if self.shared_clock && self.list.len() > 1 {
             dirty |= self.share_clock();
         }
+        if self.relayed && self.footprint.sample(Instant::now()) {
+            for p in &mut self.list {
+                p.app.footprint = self.footprint.now;
+            }
+            self.footprint_shown += 1;
+        }
         dirty
+    }
+
+    /// Changes when what lies around the map tab's body changed without a
+    /// key or an event: memlive's footprint in the header.
+    pub fn chrome_key(&self) -> u64 {
+        self.footprint_shown
     }
 
     /// What the next frame does with the map tab's body of the session
@@ -461,12 +481,13 @@ impl Processes {
     }
 
     /// When the loop must come back though nothing may wake it: for a
-    /// session's tick (see [`App::tick_at`]), and for children whose
-    /// sessions are starting.
+    /// session's tick (see [`App::tick_at`]), for children whose sessions
+    /// are starting, and to measure memlive's footprint.
     pub fn tick_at(&self, now: Instant) -> Option<Instant> {
         let sessions = self.list.iter().filter_map(|p| p.app.tick_at(now));
         let pending = (!self.pending.is_empty()).then_some(now + crate::app::BUSY_POLL);
-        sessions.chain(pending).min()
+        let footprint = self.relayed.then(|| self.footprint.due());
+        sessions.chain(pending).chain(footprint).min()
     }
 
     /// Gives every process the span of time they share, and brings those

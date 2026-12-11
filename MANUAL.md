@@ -176,10 +176,13 @@ From top to bottom:
   Then the process's resident memory (RSS) with its anonymous, file and
   shared parts, its peak, swap and virtual size, its numbers of mappings and
   threads, the color mode, how memlive collects, and what tracing costs the
-  program per call.
+  program per call. At the right end, when there is room: what memlive
+  itself takes, the CPU of all its threads as a share of one core and its
+  resident memory, measured each second (under `view`, the viewer's own).
 - **The tabs**, `1` to `8`: the map; Mappings; Sites, the code that
-  allocates; Threads; Events, the log of changes; Stats, per arena; Malloc,
-  glibc's own records; and Help.
+  allocates; Threads; Events, the log of changes; Stats, per arena, under
+  what watching costs (memlive's CPU and memory, and its rewind buffer with
+  its limit and where it is kept); Malloc, glibc's own records; and Help.
 - **The map.** Each row starts with its address, and each cell's address is
   that address plus its column times the size of a cell. The ruler above
   the rows gives the offset of every few columns: as a size from a page a
@@ -531,6 +534,9 @@ goes on meanwhile.
   when memlive ends.
 - It takes at most half the free space there, and at most 1 GiB
   (`--rewind-limit`). Once full, it keeps the latest part of the session.
+- The timeline's title gives its size and says whether it is in RAM, where
+  it takes memory as memlive does, or on disk; the Stats tab gives its limit
+  and directory too.
 - `--no-dvr` keeps no buffer.
 
 ### Recording

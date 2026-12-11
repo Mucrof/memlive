@@ -20,8 +20,17 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     // What collection lost, at the moment shown.
     let losses = loss_lines(app);
     let losses_height = (losses.len() as u16 + 2).min(area.height / 3).max(3);
-    let [table_area, losses_area, notes] =
-        Layout::vertical([Constraint::Min(5), Constraint::Length(losses_height), Constraint::Length(9)]).areas(area);
+    // What watching costs, on top: on two lines where one is too narrow.
+    let own = own_line(app);
+    let own_height = if own.width() > area.width as usize { 2 } else { 1 };
+    let [own_area, table_area, losses_area, notes] = Layout::vertical([
+        Constraint::Length(own_height),
+        Constraint::Min(5),
+        Constraint::Length(losses_height),
+        Constraint::Length(9),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(own).wrap(Wrap { trim: false }), own_area);
     f.render_widget(
         Paragraph::new(losses)
             .wrap(Wrap { trim: false })
@@ -127,6 +136,41 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Line::styled("   until they are freed, so live is too low and free too high there", dim()),
     ];
     f.render_widget(Paragraph::new(text), notes);
+}
+
+/// What watching costs the machine: memlive's own CPU and memory, and its
+/// rewind buffer or recording, with the most it may take and where. Under
+/// `memlive view`, the viewer's: the collectors' run in `memlive serve`.
+fn own_line(app: &App) -> Line<'static> {
+    let f = &app.footprint;
+    let mut spans = vec![Span::styled(
+        if app.served { " memlive view itself:" } else { " memlive itself:" },
+        Style::new().fg(Color::White),
+    )];
+    match (f.cpu_text(), f.rss_text()) {
+        (Some(cpu), Some(rss)) => {
+            spans.push(Span::raw(format!(" CPU {cpu} of a core · RSS {rss}")));
+        }
+        _ => spans.push(Span::styled(" CPU and memory measured once a second", dim())),
+    }
+    let size = |b: u64| format_size_short(b);
+    match &app.recording {
+        Some(r) => {
+            let bytes = size(r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed));
+            let place = if r.in_ram { "in RAM" } else { "on disk" };
+            let dir = r.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+            spans.push(Span::raw(match r.limit {
+                Some(limit) => format!(" · rewind buffer {bytes} of at most {}, {place} ({dir})", size(limit)),
+                None => format!(" · recording {bytes}, {place} ({})", r.path.display()),
+            }));
+        }
+        None if app.replay => {}
+        None => spans.push(Span::styled(" · no rewind buffer (--no-dvr)", dim())),
+    }
+    if app.served {
+        spans.push(Span::styled(" · the collectors run in memlive serve, whose cost this does not count", dim()));
+    }
+    Line::from(spans)
 }
 
 /// The losses of the model shown, kind by kind, then the state of each layer
