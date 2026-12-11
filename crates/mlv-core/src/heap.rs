@@ -2643,11 +2643,15 @@ impl Heap {
     fn count_free(&mut self, addr: u64, al: Allocation, tid: u32, ts: u64) {
         self.total.remove(al.size);
         self.sites.entry(al.stack).or_default().remove(al.size);
-        self.threads.entry(al.tid).or_default().tally.remove(al.size);
-        if al.tid != tid {
-            self.threads.entry(al.tid).or_default().freed_by_others += 1;
+        // Usually the thread frees its own block: one lookup serves both.
+        let owner = self.threads.entry(al.tid).or_default();
+        owner.tally.remove(al.size);
+        if al.tid == tid {
+            owner.frees_done += 1;
+        } else {
+            owner.freed_by_others += 1;
+            self.threads.entry(tid).or_default().frees_done += 1;
         }
-        self.threads.entry(tid).or_default().frees_done += 1;
         // Its thread's last allocation, freed by that thread before it
         // allocated again.
         let temporary = self.last_blocks.get(&tid) == Some(&addr);
