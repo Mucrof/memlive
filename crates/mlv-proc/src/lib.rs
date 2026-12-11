@@ -18,6 +18,7 @@ pub mod mapped;
 pub mod memory;
 pub mod pagemap;
 pub mod parse;
+pub mod pause;
 pub mod pointers;
 pub mod poller;
 pub mod residency;

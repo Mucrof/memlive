@@ -19,7 +19,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -32,6 +31,7 @@ use mlv_core::{Body, Event, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
 use crate::pagemap::{Method, PageScanner};
+use crate::pause::Pause;
 use crate::target::Pin;
 
 /// The scannable mappings, published by the poller after each snapshot.
@@ -92,7 +92,7 @@ const BACKGROUND_MAX_PAGES: u64 = 1 << 16;
 const HEAT_PERIOD: Duration = Duration::from_secs(1);
 
 pub struct ResidencyWatcher {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Pause>,
     thread: Option<JoinHandle<()>>,
     method: Method,
 }
@@ -113,7 +113,7 @@ impl ResidencyWatcher {
     ) -> Result<ResidencyWatcher> {
         let scanner = PageScanner::open(pid)?;
         let method = scanner.method();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Pause::new());
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mlv-residency".into())
@@ -135,7 +135,7 @@ impl ResidencyWatcher {
 
 impl Drop for ResidencyWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -229,11 +229,11 @@ fn run(
     maps: &SharedMaps,
     focus: &Focus,
     tx: &SyncSender<Message>,
-    stop: &AtomicBool,
+    stop: &Pause,
 ) {
     let mut st = State { last_focus: None, background_pos: 0, background_sent: HashMap::new() };
     let mut heat = Heat { path: format!("/proc/{pid}/clear_refs"), file: None, last_clear: None, failed: false };
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.stopped() {
         // Once the program has ended, its pid may name another process: the
         // watcher stops.
         if pin.is_some_and(Pin::ended) {
@@ -256,10 +256,8 @@ fn run(
         }
         let busy = started.elapsed();
         let pause = cfg.period.saturating_sub(busy).max(busy.mul_f64(1.0 / cfg.max_duty - 1.0));
-        let deadline = Instant::now() + pause;
-        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
-        }
+        // Woken early by the program's end, which the loop then sees.
+        stop.sleep(pause, pin.and_then(Pin::fd));
     }
 }
 

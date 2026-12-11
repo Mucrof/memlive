@@ -268,6 +268,27 @@ fn a_thread_renamed_among_hundreds_is_seen_in_its_turn() {
     assert!(renamed, "the thread's new name was not reported");
 }
 
+/// A program memlive launched wakes the poller as it ends, through a pidfd
+/// of its own: beside eBPF ticks are seconds apart, and a session that ends
+/// with the program would otherwise go on that long.
+#[test]
+fn a_launched_program_s_end_is_told_between_ticks() {
+    let child = launch::launch(&OsString::from("sleep"), &[OsString::from("0.5")], None).expect("starting sleep");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_secs(10), ..Default::default() };
+    let poller = Poller::spawn(child.id(), cfg, Some(child), tx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let told = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Message::Events(evs)) if evs.iter().any(|e| matches!(e.body, Body::Exit(_))) => break true,
+            Ok(_) => {}
+            Err(_) => break false,
+        }
+    };
+    drop(poller);
+    assert!(told, "the end was not told within 5 s, half a tick");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

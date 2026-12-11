@@ -24,6 +24,7 @@ use mlv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Messag
 use crate::clock::monotonic_ns;
 use crate::exit::ExitWatch;
 use crate::launch::terminate;
+use crate::pause::Pause;
 use crate::residency::SharedMaps;
 use crate::target::{self, MapsRead, Pin};
 
@@ -92,7 +93,7 @@ impl Default for PollConfig {
 /// Owns the polling thread. Dropping it stops the thread and, in launch
 /// mode, terminates the child.
 pub struct Poller {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Pause>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -105,7 +106,7 @@ impl Poller {
         } else if cfg.pin.is_none() {
             cfg.pin = Pin::new(pid).ok().map(Arc::new);
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Pause::new());
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mlv-poller".into())
@@ -117,7 +118,7 @@ impl Poller {
 
 impl Drop for Poller {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -219,7 +220,7 @@ fn end_events(exit: Event, warning: Option<String>) -> Vec<Event> {
     events
 }
 
-fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &AtomicBool) {
+fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Message>, stop: &Pause) {
     // Its fault stops the address space and the threads only when nothing
     // traces them: not while eBPF does, whose snapshots it backs up, but once
     // eBPF failed and it took over, which only the moment of the fault tells.
@@ -239,14 +240,18 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     let pin = pin.as_deref();
     let exit = cfg.exit.clone();
     let exit = exit.as_deref();
+    // What ends a pause as the program ends: its pin, or a pidfd of the
+    // program memlive launched, whose exit status a tick then collects.
+    let launched = child.as_ref().and_then(|c| Pin::new(c.id()).ok());
+    let end = pin.or(launched.as_ref());
     let finished = mlv_core::fault::guard(Collector::Poller, Layers::NONE, monotonic_ns, report, || {
-        poll(pid, cfg, &mut child, &tx, stop)
+        poll(pid, cfg, &mut child, &tx, stop, end)
     });
     // After a fault, or with nobody to tell any more (the sequencer
     // failed), the program's end is still watched for, so that a session
     // that ends with the program does; a launched program goes on until
     // then, or until the session ends, as it would have with the poller.
-    let finished = finished == Some(true) || watch_for_end(pid, pin, exit, &mut child, &tx, stop);
+    let finished = finished == Some(true) || watch_for_end(pid, pin, exit, &mut child, &tx, stop, end);
     // A program that ended after the last tick, as the session stopped
     // (ticks are a second apart when eBPF traces the program), still has
     // its end told, and recorded.
@@ -261,21 +266,26 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
 }
 
 /// Watches for the program's end alone, without snapshots, until the
-/// session stops; true when it came, told to whoever still listens.
+/// session stops; true when it came, told to whoever still listens. `end`
+/// wakes it as the program ends (see [`sleep_unless_stopped`]).
 fn watch_for_end(
     pid: u32,
     pin: Option<&Pin>,
     exit: Option<&ExitWatch>,
     child: &mut Option<Child>,
     tx: &SyncSender<Message>,
-    stop: &AtomicBool,
+    stop: &Pause,
+    end: Option<&Pin>,
 ) -> bool {
-    while !stop.load(Ordering::Relaxed) {
-        if let Some(end) = ended(pid, pin, exit, child) {
-            let _ = tx.send(Message::Events(end));
+    let mut end = end;
+    while !stop.stopped() {
+        if let Some(events) = ended(pid, pin, exit, child) {
+            let _ = tx.send(Message::Events(events));
             return true;
         }
-        sleep_unless_stopped(Duration::from_millis(100), stop, pin);
+        if sleep_unless_stopped(Duration::from_millis(100), stop, end) {
+            end = None;
+        }
     }
     false
 }
@@ -313,11 +323,19 @@ fn gone(pid: u32, pin: Option<&Pin>) -> bool {
     }
 }
 
-/// Polls until stopped, or until the process exits (true).
-fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSender<Message>, stop: &AtomicBool) -> bool {
+/// Polls until stopped, or until the process exits (true). `end` cuts a
+/// pause short as the program ends (see [`sleep_unless_stopped`]).
+fn poll(
+    pid: u32,
+    mut cfg: PollConfig,
+    child: &mut Option<Child>,
+    tx: &SyncSender<Message>,
+    stop: &Pause,
+    mut end: Option<&Pin>,
+) -> bool {
     let mut st = State::default();
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.stopped() {
             break false;
         }
         if let Some(f) = cfg.fallback.take_if(|f| f.failed.load(Ordering::Acquire)) {
@@ -365,7 +383,12 @@ fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSende
                 break false;
             }
         }
-        sleep_unless_stopped(pause, stop, cfg.pin.as_deref().filter(|_| child.is_none()));
+        // The tick after the program's end tells it. Should it not (a child
+        // another reaped, its end unknown), the pauses after leave out the
+        // pidfd, readable for good.
+        if sleep_unless_stopped(pause, stop, end) {
+            end = None;
+        }
     }
 }
 
@@ -377,23 +400,26 @@ fn next_pause(interval: Duration, busy: Duration) -> (Duration, bool) {
     if minimum > wanted { (minimum, true) } else { (wanted, false) }
 }
 
-/// Sleeps `total`, or until stopped, or until the pinned process ends,
-/// which its pin tells at once.
-fn sleep_unless_stopped(total: Duration, stop: &AtomicBool, pin: Option<&Pin>) {
-    let step = Duration::from_millis(10);
+/// Sleeps `total`, or until stopped, or until the program ends, which
+/// `end` tells at once: a pidfd, the program's pin or one of the program
+/// memlive launched, is readable then. A pin by start time, on a kernel
+/// before 5.3, has none: it is asked every 10 ms. True if the program's
+/// end cut the pause short.
+fn sleep_unless_stopped(total: Duration, stop: &Pause, end: Option<&Pin>) -> bool {
+    let Some(pin) = end.filter(|pin| pin.fd().is_none()) else {
+        return stop.sleep(total, end.and_then(Pin::fd));
+    };
     let deadline = Instant::now() + total;
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
+    while !stop.stopped() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
         }
-        let nap = step.min(deadline - now);
-        match pin {
-            Some(pin) if pin.wait(nap) => return,
-            Some(_) => {}
-            None => thread::sleep(nap),
+        if pin.wait(left.min(Duration::from_millis(10))) {
+            return true;
         }
     }
+    false
 }
 
 /// How many threads besides the new ones and the main thread have their
