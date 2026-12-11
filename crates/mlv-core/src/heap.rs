@@ -585,10 +585,40 @@ impl Holdings {
 /// [`PageMap::edit`] and its kin, which keep the sums and drop a record left
 /// empty; their blocks only through [`Page::insert_block`] and
 /// [`Page::remove_block`], which keep the holdings the edit hands them.
-#[derive(Clone, Debug, Default)]
+///
+/// The groups are in a list, found by number through an ordered map of
+/// their positions in it, and the four groups the latest changes found are
+/// remembered with their positions. A change usually falls in one of them
+/// (the threads of a program take turns, each in an arena of its own) and
+/// finds it without a search of the map, which in a heap of thousands of
+/// groups costs a fifth of an allocation's or a free's own time.
+#[derive(Clone, Debug)]
 struct PageMap {
-    groups: BTreeMap<u64, PageGroup>,
+    /// Where each group is in `groups`, by group number.
+    positions: BTreeMap<u64, u32>,
+    /// The groups, and empty ones where a group was dropped, whose
+    /// positions `unused` keeps for the next groups made.
+    groups: Vec<PageGroup>,
+    unused: Vec<u32>,
+    /// The groups the latest changes found, by number, with their
+    /// positions; `u64::MAX` is no group's number. `oldest` is replaced
+    /// next.
+    recent: [(u64, u32); 4],
+    oldest: usize,
     len: usize,
+}
+
+impl Default for PageMap {
+    fn default() -> PageMap {
+        PageMap {
+            positions: BTreeMap::new(),
+            groups: Vec::new(),
+            unused: Vec::new(),
+            recent: [(u64::MAX, 0); 4],
+            oldest: 0,
+            len: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -749,9 +779,57 @@ impl PageMap {
     }
 
     fn get(&self, p: &u64) -> Option<&Page> {
-        let g = self.groups.get(&(p / GROUP_PAGES))?;
+        let g = &self.groups[*self.positions.get(&(p / GROUP_PAGES))? as usize];
         let slot = p % GROUP_PAGES;
         g.has(slot).then(|| &g.pages[g.index(slot)])
+    }
+
+    /// The groups whose numbers are in `numbers`, in order, with them.
+    fn groups_in(
+        &self,
+        numbers: impl std::ops::RangeBounds<u64>,
+    ) -> impl DoubleEndedIterator<Item = (u64, &PageGroup)> {
+        self.positions.range(numbers).map(|(&n, &at)| (n, &self.groups[at as usize]))
+    }
+
+    /// The position of group `n`, if it holds a record.
+    #[inline]
+    fn find(&mut self, n: u64) -> Option<u32> {
+        if let Some(&(_, at)) = self.recent.iter().find(|(m, _)| *m == n) {
+            return Some(at);
+        }
+        let at = *self.positions.get(&n)?;
+        self.remember(n, at);
+        Some(at)
+    }
+
+    /// Remembers that group `n` is at `at`, in place of the oldest.
+    fn remember(&mut self, n: u64, at: u32) {
+        self.recent[self.oldest] = (n, at);
+        self.oldest = (self.oldest + 1) % self.recent.len();
+    }
+
+    /// The position of a new, empty group `n`.
+    fn make(&mut self, n: u64) -> u32 {
+        let at = self.unused.pop().unwrap_or_else(|| {
+            self.groups.push(PageGroup::default());
+            (self.groups.len() - 1) as u32
+        });
+        self.positions.insert(n, at);
+        self.remember(n, at);
+        at
+    }
+
+    /// Drops group `n`, at `at`, left without records.
+    fn drop_group(&mut self, n: u64, at: u32) {
+        self.positions.remove(&n);
+        self.groups[at as usize] = PageGroup::default();
+        self.unused.push(at);
+        for r in &mut self.recent {
+            if r.0 == n {
+                *r = (u64::MAX, 0);
+            }
+        }
     }
 
     /// Changes the record of page `p` with `f`, if it has one: the group's
@@ -759,7 +837,8 @@ impl PageMap {
     /// group's holdings, for the blocks it inserts or removes.
     fn edit<R>(&mut self, p: u64, f: impl FnOnce(&mut Page, &mut Holdings) -> R) -> Option<R> {
         let key = p / GROUP_PAGES;
-        let g = self.groups.get_mut(&key)?;
+        let at = self.find(key)?;
+        let g = &mut self.groups[at as usize];
         let slot = p % GROUP_PAGES;
         if !g.has(slot) {
             return None;
@@ -768,7 +847,7 @@ impl PageMap {
         let gone = g.mask == 0;
         self.len -= dropped as usize;
         if gone {
-            self.groups.remove(&key);
+            self.drop_group(key, at);
         }
         Some(r)
     }
@@ -782,7 +861,11 @@ impl PageMap {
         f: impl FnOnce(&mut Page, &mut Holdings) -> R,
     ) -> R {
         let key = p / GROUP_PAGES;
-        let g = self.groups.entry(key).or_default();
+        let at = match self.find(key) {
+            Some(at) => at,
+            None => self.make(key),
+        };
+        let g = &mut self.groups[at as usize];
         let slot = p % GROUP_PAGES;
         let i = g.index(slot);
         if !g.has(slot) {
@@ -801,7 +884,7 @@ impl PageMap {
         let gone = g.mask == 0;
         self.len -= dropped as usize;
         if gone {
-            self.groups.remove(&key);
+            self.drop_group(key, at);
         }
         r
     }
@@ -811,7 +894,8 @@ impl PageMap {
     fn edit_range(&mut self, range: impl std::ops::RangeBounds<u64>, mut f: impl FnMut(u64, &mut Page)) {
         let Some((lo, hi)) = page_bounds(range) else { return };
         let mut emptied = Vec::new();
-        for (&key, g) in self.groups.range_mut(lo / GROUP_PAGES..=hi / GROUP_PAGES) {
+        for (&key, &at) in self.positions.range(lo / GROUP_PAGES..=hi / GROUP_PAGES) {
+            let g = &mut self.groups[at as usize];
             let first = if key == lo / GROUP_PAGES { lo % GROUP_PAGES } else { 0 };
             let last = if key == hi / GROUP_PAGES { hi % GROUP_PAGES } else { GROUP_PAGES - 1 };
             let std::ops::Range { start: mut i, mut end } = g.span(first, last);
@@ -825,11 +909,11 @@ impl PageMap {
                 }
             }
             if g.mask == 0 {
-                emptied.push(key);
+                emptied.push((key, at));
             }
         }
-        for key in emptied {
-            self.groups.remove(&key);
+        for (key, at) in emptied {
+            self.drop_group(key, at);
         }
     }
 
@@ -855,9 +939,9 @@ impl PageMap {
     ) -> impl DoubleEndedIterator<Item = (u64, &Page)> {
         let bounds = page_bounds(range);
         let (lo, hi) = bounds.unwrap_or((1, 0));
-        let groups = bounds.map(|_| self.groups.range(lo / GROUP_PAGES..=hi / GROUP_PAGES));
+        let groups = bounds.map(|_| self.groups_in(lo / GROUP_PAGES..=hi / GROUP_PAGES));
         groups.into_iter().flatten().filter(move |(_, g)| !blocks_only || g.sums.blocks > 0).flat_map(
-            move |(&g, group)| {
+            move |(g, group)| {
                 let (first, last) = (
                     if g == lo / GROUP_PAGES { lo % GROUP_PAGES } else { 0 },
                     if g == hi / GROUP_PAGES { hi % GROUP_PAGES } else { GROUP_PAGES - 1 },
@@ -885,7 +969,7 @@ impl PageMap {
             return acc;
         }
         let (lo, hi) = (start / PAGE_SIZE, (end - 1) / PAGE_SIZE);
-        for (&key, g) in self.groups.range(lo / GROUP_PAGES..=hi / GROUP_PAGES) {
+        for (key, g) in self.groups_in(lo / GROUP_PAGES..=hi / GROUP_PAGES) {
             let base = key * GROUP_BYTES;
             if start <= base && base.saturating_add(GROUP_BYTES) <= end {
                 acc = group(acc, key, g);
@@ -902,7 +986,7 @@ impl PageMap {
 
     /// The records of the groups that hold a block of their own.
     fn values_of_blocks(&self) -> impl Iterator<Item = &Page> {
-        self.groups.values().filter(|g| g.sums.blocks > 0).flat_map(|g| g.pages.iter())
+        self.groups_in(..).map(|(_, g)| g).filter(|g| g.sums.blocks > 0).flat_map(|g| g.pages.iter())
     }
 }
 
@@ -1892,7 +1976,7 @@ impl Heap {
         self.for_each_part(start, from, |_, al, bytes| f(key(al), bytes));
         // The page records' blocks, then the blocks across pages shorter
         // than a group by their parts in each.
-        let pages = self.pages.groups.range(first..last).map(|(_, g)| &g.held);
+        let pages = self.pages.groups_in(first..last).map(|(_, g)| &g.held);
         let large = self.large.groups.range(first..last).map(|(_, s)| &s.held);
         for held in pages.chain(large) {
             for (&k, &bytes) in held.by(by) {
@@ -2040,8 +2124,17 @@ impl Heap {
     /// those kept.
     #[doc(hidden)]
     pub fn check_sums(&self) -> Result<(), String> {
+        let pages = &self.pages;
+        let misplaced = pages.recent.iter().find(|&&(n, at)| n != u64::MAX && pages.positions.get(&n) != Some(&at));
+        if let Some((n, at)) = misplaced {
+            return Err(format!("group {n:#x} is remembered at {at}, not where the map has it"));
+        }
+        if pages.positions.len() + pages.unused.len() != pages.groups.len() {
+            let (used, unused) = (pages.positions.len(), pages.unused.len());
+            return Err(format!("{used} groups and {unused} positions unused, of {}", pages.groups.len()));
+        }
         let mut records = 0;
-        for (&key, g) in &self.pages.groups {
+        for (key, g) in self.pages.groups_in(..) {
             if g.pages.len() != g.mask.count_ones() as usize || g.pages.is_empty() {
                 return Err(format!("group {key:#x}: {} records for the mask {:#x}", g.pages.len(), g.mask));
             }
