@@ -29,3 +29,5 @@ crate with `rustup run` and the pinned toolchain, and embeds the object in
 the memlive binary, which is built with stable Rust as usual. Without the
 pinned nightly, its `rust-src` or bpf-linker the build warns, says what is
 missing, and memlive works without eBPF, polling `/proc` instead.
+`MEMLIVE_REQUIRE_EBPF=1` turns that warning into an error, for a build that
+must carry the programs and the preload agent, such as a release.

@@ -11,8 +11,9 @@ The programs memlive runs in the kernel as root are built with the nightly
 toolchain pinned in `crates/mlv-ebpf/rust-toolchain.toml` and `bpf-linker`;
 [crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md) says how to install
 them and what the programs trace. The rest of memlive builds with stable
-Rust. Without those tools the build warns and leaves the programs out, and
-`MEMLIVE_NO_EBPF=1` leaves them out on purpose.
+Rust. Without those tools the build warns and leaves the programs out;
+`MEMLIVE_NO_EBPF=1` leaves them out on purpose, and `MEMLIVE_REQUIRE_EBPF=1`
+makes a build fail rather than leave out the programs or the preload agent.
 
 ## Tests that need no root
 

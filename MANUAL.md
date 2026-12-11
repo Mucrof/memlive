@@ -71,7 +71,8 @@ also tries to load the eBPF programs.
   `bpf-linker` ([crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md) says
   how to install them). Without them the build warns, and memlive polls
   `/proc` instead, as root too. `MEMLIVE_NO_EBPF=1` leaves them out on
-  purpose.
+  purpose; `MEMLIVE_REQUIRE_EBPF=1` makes the build fail instead of
+  leaving them, or the preload agent, out.
 - To build for ARM on an x86-64 machine: `gcc-aarch64-linux-gnu` and Rust's
   `aarch64-unknown-linux-gnu` target (below).
 
@@ -707,6 +708,7 @@ These apply to `run`, `record` and `serve`:
 | `MEMLIVE_REORDER_MS` | how long events are held to put the threads' events in order (60 ms). A machine that stalls threads for longer, an emulated one for example, delivers some late, and the model then counts frees of blocks it never saw allocated. `MEMLIVE_REORDER_MS=200` holds them longer, at the cost of showing them later. |
 | `COLORTERM=truecolor` (or `24bit`) | 24-bit color; otherwise the nearest of 256 colors |
 | `MEMLIVE_NO_EBPF=1` | when building: leave the eBPF programs out |
+| `MEMLIVE_REQUIRE_EBPF=1` | when building: fail, saying why, rather than leave the eBPF programs or the preload agent out |
 
 ## Annotating your program
 

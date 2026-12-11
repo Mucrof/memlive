@@ -1,14 +1,21 @@
 //! Compiles the eBPF programs (crate `mlv-ebpf`) and the preload agent
 //! (crate `mlv-agent`), both of which memlive embeds.
 //!
+//! # What the eBPF build needs
+//!
 //! BPF programs need the nightly toolchain that
 //! `crates/mlv-ebpf/rust-toolchain.toml` names, the one place it is
 //! pinned, with `rust-src`, and `bpf-linker` built for that nightly's LLVM
 //! (see the README of `mlv-ebpf`). Without them memlive still builds: the
 //! embedded object is empty, the build warns and says what was missing,
 //! and at run time eBPF reports itself as unavailable, so memlive falls
-//! back to polling /proc. Set MEMLIVE_NO_EBPF=1 to skip the eBPF build on
-//! purpose.
+//! back to polling /proc.
+//!
+//! # Settings
+//!
+//! - `MEMLIVE_NO_EBPF=1` leaves the eBPF programs out on purpose.
+//! - `MEMLIVE_REQUIRE_EBPF=1` fails the build, with the reason, where it
+//!   would leave the eBPF programs or the agent out, as a release must.
 
 use std::env;
 use std::fs;
@@ -16,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn main() {
+    println!("cargo::rerun-if-env-changed=MEMLIVE_REQUIRE_EBPF");
     build_agent();
     build_ebpf();
 }
@@ -26,6 +34,21 @@ fn main() {
 /// again, printed as warnings.
 fn collects_here() -> bool {
     matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64" | "aarch64"))
+}
+
+/// Whether a nested build that cannot be made fails the build rather than
+/// leave its part out (`MEMLIVE_REQUIRE_EBPF`).
+fn required() -> bool {
+    env::var_os("MEMLIVE_REQUIRE_EBPF").is_some_and(|v| v != "0")
+}
+
+/// Says why a part is left out: a warning, or the build's error when it is
+/// required.
+fn left_out(part: &str, why: &str) {
+    match required() {
+        true => println!("cargo::error={part} cannot be built, and MEMLIVE_REQUIRE_EBPF is set: {why}"),
+        false => println!("cargo::warning=building without {part}: {why}"),
+    }
 }
 
 /// Removes what cargo set for this build script from a nested cargo
@@ -84,13 +107,11 @@ fn build_agent() {
     println!("cargo::rustc-check-cfg=cfg(mlv_agent)");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let library = out_dir.join("libmlv_agent.so");
+    fs::write(&library, b"").expect("writing the empty agent library");
     if !collects_here() {
-        return fs::write(&library, b"").expect("writing the empty agent library");
+        return;
     }
-    let skip = |why: &str| {
-        println!("cargo::warning=building without the preload agent: {why}");
-        fs::write(&library, b"").expect("writing the empty agent library");
-    };
+    let skip = |why: &str| left_out("the preload agent", why);
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target_dir = out_dir.join("agent-target");
     let mut cmd = Command::new(cargo);
@@ -177,14 +198,11 @@ fn build_ebpf() {
     println!("cargo::rustc-check-cfg=cfg(mlv_ebpf)");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let object = out_dir.join("mlv-ebpf.o");
-
+    fs::write(&object, b"").expect("writing the empty eBPF object");
     if !collects_here() {
-        return fs::write(&object, b"").expect("writing the empty eBPF object");
+        return;
     }
-    let skip = |why: &str| {
-        println!("cargo::warning=building without eBPF support: {why}");
-        fs::write(&object, b"").expect("writing the empty eBPF object");
-    };
+    let skip = |why: &str| left_out("eBPF support", why);
     if env::var_os("MEMLIVE_NO_EBPF").is_some_and(|v| v != "0") {
         return skip("MEMLIVE_NO_EBPF is set");
     }
