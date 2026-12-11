@@ -704,6 +704,7 @@ impl PollArgs {
         Ok(PollConfig {
             interval: Duration::from_millis(1000 / self.hz as u64),
             smaps_interval: (!self.no_smaps).then(|| Duration::from_secs_f64(self.smaps_every)),
+            whole_at_rest: Some(mlv_proc::rest::WHOLE_EVERY),
             publish_maps: None,
             always_sync: false,
             fallback: None,

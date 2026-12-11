@@ -1,5 +1,6 @@
 //! A program at rest: while nothing that changes its pages moves, the reads
-//! that only look for such changes rest too (residency's rounds).
+//! that only look for such changes rest too (residency's rounds, the
+//! poller's smaps).
 //!
 //! A program's pages change as it runs, which moves its processor time; as
 //! the kernel reclaims or swaps them, which the resident and swapped lines of
@@ -12,8 +13,9 @@
 //! once. What another process does to a program that does not run may show
 //! up to [`WHOLE_EVERY`] late, when a program at rest is still read whole:
 //! reading memory the program never touched maps zero pages there, which no
-//! count shows. So may what the kernel changes without counting it, such as
-//! pages merged by KSM.
+//! count shows; and the proportional sizes of the pages it shares, in smaps,
+//! change as other processes map and unmap them. So may what the kernel
+//! changes without counting it, such as pages merged by KSM.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -55,7 +57,7 @@ pub struct Signs {
 
 impl Signs {
     /// The signs of a program whose processor time `cpu` and status
-    /// `status` were read already. With `cpu`
+    /// `status` were read already, as the poller reads them. With `cpu`
     /// moved since `last`, the others are not read: they would not change
     /// what the signs say.
     pub fn with(cpu: Option<u64>, status: Option<&crate::parse::Status>, last: Option<&Signs>) -> Signs {

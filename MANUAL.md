@@ -350,6 +350,17 @@ mapping, and the site color mode colors mapped memory by that code too.
   included; memlive asks the terminal when it starts), and in braille
   everywhere else. `MEMLIVE_GRAPHICS=off` keeps braille.
 
+A program that does not run is read less. While its processor time, its
+resident and swapped memory, the system's huge page changes and memlive's
+own reads of its memory (the hex view, pointer scans, captures) all stand
+still, memlive stops scanning its pages and reading its smaps, and reads it
+whole every 10 seconds instead. What the program does itself, and memory the
+kernel reclaims, still show at once. What another process does to a program
+that does not run may show up to 10 seconds late: another process reading
+its untouched memory makes those pages present (the kernel maps its zero
+page there), and the proportional sizes (PSS) of the pages it shares change
+as other processes map and unmap them.
+
 ### Allocations
 
 Every malloc, free and realloc, with its call stack and thread.

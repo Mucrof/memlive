@@ -28,6 +28,7 @@ use crate::exit::ExitWatch;
 use crate::launch::terminate;
 use crate::pause::Pause;
 use crate::residency::SharedMaps;
+use crate::rest::Signs;
 use crate::target::{self, MapsRead, Pin};
 
 /// Largest fraction of one CPU core the poller may keep busy. After a tick
@@ -48,6 +49,9 @@ pub struct PollConfig {
     pub interval: Duration,
     /// How often smaps is sampled; `None` disables it.
     pub smaps_interval: Option<Duration>,
+    /// While the program is at rest (see `rest`), smaps is not read, but
+    /// this often; `None`, it is read at every interval.
+    pub whole_at_rest: Option<Duration>,
     /// Where to publish each new mapping list for the residency scanner.
     pub publish_maps: Option<Arc<SharedMaps>>,
     /// Send every snapshot, also when it did not change. While eBPF traces
@@ -83,6 +87,7 @@ impl Default for PollConfig {
         PollConfig {
             interval: Duration::from_millis(100),
             smaps_interval: Some(Duration::from_secs(2)),
+            whole_at_rest: Some(crate::rest::WHOLE_EVERY),
             publish_maps: None,
             always_sync: false,
             fallback: None,
@@ -161,6 +166,8 @@ struct State {
     image: Option<Image>,
     counters: Counters,
     last_smaps: Option<Instant>,
+    /// The signs before smaps was last read, and when (see `rest`).
+    smaps_read: Option<(Signs, Instant)>,
     warned: bool,
     warned_throttle: bool,
     /// Consecutive ticks on which the duty-cycle limit applied.
@@ -669,7 +676,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         read_children(pid, &read, st, &mut events, ev);
     }
 
-    if let Ok(status) = target::read_status(pid)
+    let status = target::read_status(pid).ok();
+    if let Some(status) = &status
         && status.counters != st.counters
     {
         st.counters = status.counters;
@@ -680,10 +688,21 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         && st.last_smaps.is_none_or(|t| t.elapsed() >= every)
     {
         st.last_smaps = Some(Instant::now());
-        if let Ok(usage) = target::read_smaps(pid)
-            && st.usage_due(&usage, cpu, remapped)
-        {
-            events.push(ev(Body::Usage(usage)));
+        // At rest, a read would find what the last found, but for what
+        // others did meanwhile; and the model keeps that whole unless the
+        // mappings changed (see `State::usage_due`).
+        let signs = Signs::with(cpu, status.as_ref(), st.smaps_read.as_ref().map(|(signs, _)| signs));
+        let rests = cfg.whole_at_rest.is_some_and(|whole| {
+            !st.remapped
+                && st.smaps_read.as_ref().is_some_and(|(last, at)| signs.still_since(last) && at.elapsed() < whole)
+        });
+        if !rests {
+            st.smaps_read = Some((signs, Instant::now()));
+            if let Ok(usage) = target::read_smaps(pid)
+                && st.usage_due(&usage, cpu, remapped)
+            {
+                events.push(ev(Body::Usage(usage)));
+            }
         }
     }
     // What was read is the pinned process's only if it had not ended when

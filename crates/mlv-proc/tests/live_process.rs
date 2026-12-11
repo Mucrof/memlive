@@ -481,33 +481,61 @@ for line in sys.stdin:
     assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
 }
 
-/// Maps the file named, reads its 64 pages, says "mapped", then waits for
-/// its input to end. Built static, it maps no library that other processes
-/// map too, whose proportional shares would move as they come and go.
+/// Maps the file named, reads its 64 pages, writes 64 pages of its own,
+/// says "mapped" and where its own lie, then waits for its input to end,
+/// forking a child that sleeps at each line that begins with "f". Built
+/// static, it maps no library that other processes map too, whose
+/// proportional shares would move as they come and go.
 const MAPS_A_FILE: &str = r#"
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     int fd = open(argv[1], O_RDONLY);
     volatile char *m = mmap(0, 64 * 4096, PROT_READ, MAP_SHARED, fd, 0);
     long total = 0;
     for (int i = 0; i < 64; i++) total += m[i * 4096];
-    printf("mapped %ld\n", total);
+    char *own = mmap(0, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(own, 1, 64 * 4096);
+    printf("mapped %ld %lx\n", total, (unsigned long)own);
     fflush(stdout);
     char buf[64];
-    while (read(0, buf, sizeof buf) > 0) {}
+    while (read(0, buf, sizeof buf) > 0) {
+        if (buf[0] == 'f' && fork() == 0) {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            pause();
+        }
+    }
     return 0;
 }
 "#;
+
+/// Builds [`MAPS_A_FILE`] into `dir`, statically where the C library allows:
+/// without a static C library, the libraries' shares make most samples
+/// differ, which the tests then check less.
+fn maps_a_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let (source, exe) = (dir.join("maps.c"), dir.join("maps"));
+    std::fs::write(&source, MAPS_A_FILE).unwrap();
+    let cc = |flags: &[&str]| {
+        let built = std::process::Command::new("cc").args(flags).arg("-o").arg(&exe).arg(&source).status();
+        built.is_ok_and(|s| s.success())
+    };
+    assert!(cc(&["-O2", "-static"]) || cc(&["-O2"]), "building the program with cc");
+    exe
+}
 
 /// A program asleep reads no file, but others change what the poller reads
 /// of it: another process mapping the pages of a file it maps shares them,
 /// which halves its proportional share; a file renamed renames its mapping,
 /// which the model replaces, dropping its usage. A usage sample like the last
 /// one is not sent again while the model keeps it whole: each change reaches
-/// the model all the same, the last with a sample like the one before.
+/// the model all the same, the last with a sample like the one before. Of a
+/// program at rest, smaps is read only as a whole read comes due, here every
+/// half second: the shares change then.
 #[test]
 fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
     use mlv_core::pages::PAGE_SIZE;
@@ -515,23 +543,15 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pages");
     std::fs::write(&path, vec![7u8; 64 * PAGE_SIZE as usize]).unwrap();
-    let (source, exe) = (dir.join("maps.c"), dir.join("maps"));
-    std::fs::write(&source, MAPS_A_FILE).unwrap();
-    let cc = |flags: &[&str]| {
-        let built = std::process::Command::new("cc").args(flags).arg("-o").arg(&exe).arg(&source).status();
-        built.is_ok_and(|s| s.success())
-    };
-    // Without a static C library, the libraries' shares make most samples
-    // differ, which the test then checks less.
-    assert!(cc(&["-O2", "-static"]) || cc(&["-O2"]), "building the program with cc");
-    let mut command = std::process::Command::new(&exe);
+    let mut command = std::process::Command::new(maps_a_file(&dir));
     command.arg(&path);
     let mut program = Sleeper::run(command);
     program.said("mapped");
     let pid = program.child.id();
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let every = Duration::from_millis(50);
-    let cfg = PollConfig { interval: every, smaps_interval: Some(every), ..Default::default() };
+    let whole_at_rest = Some(Duration::from_millis(500));
+    let cfg = PollConfig { interval: every, smaps_interval: Some(every), whole_at_rest, ..Default::default() };
     let poller = Poller::spawn(pid, cfg, None, tx);
     let mut model = Model::default();
     // The usage of the file's mapping in the model, once `want` takes it,
@@ -593,6 +613,68 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
     assert!(shared, "the pages shared with another process were not told");
     assert!(renamed, "the renamed mapping had no usage");
     assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
+}
+
+/// Of a program at rest, smaps is read again within a tick once its
+/// resident memory changes, or once it runs, though a whole read is far
+/// off: another process shrinks a file it maps, which takes the pages beyond
+/// the end out of it; it forks, which shares its own pages with the child
+/// and halves their proportional share, but changes no count.
+#[test]
+fn the_usage_of_a_program_at_rest_follows_as_its_memory_changes_or_it_runs() {
+    use mlv_core::pages::PAGE_SIZE;
+    let dir = std::env::temp_dir().join(format!("mlv-usage-at-rest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pages");
+    std::fs::write(&path, vec![7u8; 64 * PAGE_SIZE as usize]).unwrap();
+    let mut command = std::process::Command::new(maps_a_file(&dir));
+    command.arg(&path);
+    let mut program = Sleeper::run(command);
+    let own = u64::from_str_radix(&program.said("mapped")[1], 16).unwrap();
+    let pid = program.child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let every = Duration::from_millis(50);
+    let whole_at_rest = Some(Duration::from_secs(60));
+    let cfg = PollConfig { interval: every, smaps_interval: Some(every), whole_at_rest, ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut model = Model::default();
+    // Whether the usage of the file's mapping and of the program's own
+    // pages come to be what `want` takes within `within`.
+    let mut usage_until = |within: Duration, want: &dyn Fn(&mlv_core::VmaUsage, &mlv_core::VmaUsage) -> bool| {
+        let deadline = Instant::now() + within;
+        loop {
+            let file = model.vmas().find(|v| v.name.as_deref().is_some_and(|n| n.ends_with("/pages")));
+            let file = file.and_then(|v| model.usage(v));
+            if let (Some(f), Some(o)) = (file, model.vma_at(own).and_then(|v| model.usage(v)))
+                && want(f, o)
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Ok(Message::Events(mut evs)) = rx.recv_timeout(Duration::from_millis(100)) {
+                evs.sort_by_key(|e| e.ts_ns);
+                evs.into_iter().for_each(|e| model.apply(e));
+            }
+        }
+    };
+    let pages = 64 * PAGE_SIZE;
+    let first = usage_until(Duration::from_secs(3), &|f, o| f.rss == pages && o.rss == pages && o.pss == pages);
+    asleep(pid, Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(300));
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(pages / 2).unwrap();
+    let shrunk = usage_until(Duration::from_secs(1), &|f, _| f.rss == pages / 2);
+    asleep(pid, Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(300));
+    program.tell("f");
+    let forked = usage_until(Duration::from_secs(1), &|_, o| o.rss == pages && o.pss == pages / 2);
+    drop(poller);
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(first, "the program's usage was not told");
+    assert!(shrunk, "the file's pages taken out of the program were not told");
+    assert!(forked, "the pages shared with the child were not told");
 }
 
 /// A shell that executes another program: the poller reports the exec
