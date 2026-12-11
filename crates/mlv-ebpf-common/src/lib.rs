@@ -305,10 +305,14 @@ pub mod lost {
     pub const STATE_MAPS: u32 = 3;
     /// A clone lost its state between its entry and its exit.
     pub const STATE_THREADS: u32 = 4;
-    /// An allocation call had no state at its return: the table of calls
-    /// in progress (`ALLOC_STATE`) was full at its entry; or it returned at
-    /// depth 0, its state given up when an exception unwound through it
-    /// (`exception_raised`), or made again by a later call since.
+    /// An allocation call of the program had no state at its return: the
+    /// table of calls in progress (`ALLOC_STATE`) was full at its entry; or
+    /// it returned at depth 0, its state given up when an exception unwound
+    /// through it (`exception_raised`), or made again by a later call since.
+    /// A call the allocator makes inside one without a state counts with it,
+    /// once, at the outer one's return; and nothing counts when a call it
+    /// tail-called kept its state and reported the block (see
+    /// [`super::entered::STATELESS_SHIFT`]).
     pub const STATE_HEAP: u32 = 5;
     /// A system call of the address space in flight when tracing started:
     /// its exit came from a thread not yet seen entering one (`ENTERED`).
@@ -350,12 +354,36 @@ pub mod lost {
 
 /// Bits of the `ENTERED` map's value: what a thread was seen entering since
 /// tracing started, to tell a call in flight then from a call whose state
-/// was lost (see [`lost`]).
+/// was lost (see [`lost`]); and the thread's allocation calls in progress
+/// without a state.
 pub mod entered {
     /// A system call the programs trace.
     pub const SYSCALL: u32 = 1;
     /// An allocation function.
     pub const ALLOC: u32 = 2;
+    /// While the thread is in allocation calls without a state: the
+    /// outermost tail-called one that keeps a state, whose return reports the
+    /// block they return.
+    pub const REPORTED: u32 = 4;
+    /// While the thread is in allocation calls without a state: where the
+    /// stack pointer at the outermost one's entry starts, shifted right by 3
+    /// (stack pointers are 8-byte aligned). A call it tail-called enters at
+    /// the same. 48 bits, for addresses below 2^51.
+    pub const STATELESS_SP_SHIFT: u32 = 16;
+    /// Where the count of the thread's allocation calls in progress without a
+    /// state starts, at most [`STATELESS_MAX`]. The allocator calls itself
+    /// (glibc's reallocarray calls realloc, whose realloc of nothing calls
+    /// malloc), and each probed call keeps a state of its own: when the
+    /// table is full, one call of the program would count as lost once for
+    /// each. With the count, only the return that closes the outermost one
+    /// counts (`lost::STATE_HEAP`).
+    pub const STATELESS_SHIFT: u32 = 8;
+    /// The most calls without a state counted in depth. glibc nests at most
+    /// three probed calls, and the kernel's repeat of a probe's entry can
+    /// double each. Deeper calls are not counted in depth, so their returns
+    /// close the outermost early: the later ones count as well, as each did
+    /// without the count. That over-counts and never hides a loss.
+    pub const STATELESS_MAX: u32 = 15;
 }
 
 /// Roles in the `TARGETS` map.

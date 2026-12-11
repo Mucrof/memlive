@@ -11,10 +11,11 @@
 //! mremap N madvise N`), then `quiet`, on stdout, and sleeps until it is
 //! killed, leaving its mappings in place for comparison with `/proc/<pid>/maps`.
 //!
-//! `mlv-testbed alloc-threads THREADS ROUNDS` runs THREADS threads that each
-//! allocate a 64-byte block with malloc and free it at once, ROUNDS times,
-//! all at the same time, to test how memlive counts the allocation calls it
-//! loses. Each block is freed by the thread that allocated it, before its next
+//! `mlv-testbed alloc-threads THREADS ROUNDS [realloc]` runs THREADS threads
+//! that each allocate a 64-byte block with malloc and free it at once, ROUNDS
+//! times, all at the same time, to test how memlive counts the allocation calls
+//! it loses. With `realloc` they allocate with realloc of a null pointer, which
+//! glibc's realloc passes on to malloc. Each block is freed by the thread that allocated it, before its next
 //! one. The threads are started one at a time, and start allocating together.
 //! Then the program prints `allocs N` (the calls made) and `done`, waits for a
 //! line on its input, and ends without its threads ending first, so that glibc
@@ -190,7 +191,7 @@ fn mmap_storm(threads: usize, seconds: f64) {
 }
 
 /// See the crate's documentation.
-fn alloc_threads(threads: usize, rounds: u64) {
+fn alloc_threads(threads: usize, rounds: u64, realloc: bool) {
     let finished = Arc::new(AtomicU64::new(0));
     let ready = Arc::new(AtomicU64::new(0));
     let start = Arc::new(std::sync::Barrier::new(threads));
@@ -202,8 +203,14 @@ fn alloc_threads(threads: usize, rounds: u64) {
             for _ in 0..rounds {
                 // SAFETY: a block of 64 bytes, freed once, by this thread.
                 unsafe {
-                    let p = std::hint::black_box(libc::malloc(64));
-                    libc::free(p);
+                    let p = if realloc {
+                        // The null pointer through `black_box`: the compiler
+                        // would make a realloc of a known null pointer a malloc.
+                        libc::realloc(std::hint::black_box(std::ptr::null_mut()), 64)
+                    } else {
+                        libc::malloc(64)
+                    };
+                    libc::free(std::hint::black_box(p));
                 }
             }
             finished.fetch_add(1, Ordering::AcqRel);
@@ -247,10 +254,10 @@ fn main() {
         Some("alloc-threads") => {
             let threads = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(16);
             let rounds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10_000);
-            alloc_threads(threads, rounds);
+            alloc_threads(threads, rounds, args.get(3).is_some_and(|a| a == "realloc"));
         }
         _ => {
-            eprintln!("usage: mlv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS]");
+            eprintln!("usage: mlv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS] [realloc]");
             std::process::exit(2);
         }
     }

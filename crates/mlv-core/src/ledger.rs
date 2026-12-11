@@ -212,9 +212,14 @@ impl Collector {
 pub enum Loss {
     /// The eBPF ring buffer was full: records of this layer did not fit.
     EbpfRing(Layer),
-    /// An eBPF program lost a call's state between its entry and its return
-    /// (its map was full or the entry was evicted), or had no room to watch
-    /// a process that shares the target's memory.
+    /// An eBPF program lost a call's state between its entry and its return,
+    /// or had no room to watch a process that shares the target's memory. A
+    /// state is lost when its map is full at the call's entry; for the heap
+    /// also when an exception raised inside an allocation call gave its state
+    /// up, and the call returned all the same. Heap calls count once per call
+    /// of the program: the calls the allocator makes inside one count with
+    /// it, and none counts when a call it tail-called kept its state and
+    /// reported the block.
     EbpfState(Layer),
     /// A call in flight when tracing started on the running program: its
     /// return came without the state of its entry. The snapshot or heap

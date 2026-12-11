@@ -283,11 +283,7 @@ fn launch_command_traced(
 /// the session's recording. That holds for calls that make a block, not for
 /// every kind. A realloc that lost its state leaves the model its old block: a
 /// block resized in place is then freed as that one, and a block moved leaves
-/// it behind. A realloc to size 0 frees through free, which is then seen. And a
-/// call that another makes (glibc's realloc of nothing calls malloc, its
-/// reallocarray calls realloc) keeps a state of its own: when both lose theirs,
-/// one block counts for two calls, and when only the outer one does, the inner
-/// one reports the block.
+/// it behind. A realloc to size 0 frees through free, which is then seen.
 /// No free is missed and no allocation hidden, so no block is left for a later
 /// allocation at its address to evict, and the only frees dropped are the
 /// kernel's second reports of the 17 threads' first frees. What the program
@@ -296,16 +292,33 @@ fn launch_command_traced(
 /// would show as no free at all).
 #[test]
 fn allocation_calls_that_lost_their_state_are_counted() {
+    count_lost_states("malloc");
+}
+
+/// As [`allocation_calls_that_lost_their_state_are_counted`], with the blocks
+/// allocated by realloc of a null pointer, which glibc's realloc passes on to
+/// malloc as a tail call. Each probed call keeps a state of its own, and the
+/// two are one call of the program: it counts once when both lost theirs, and
+/// not at all when malloc kept its state and reported the block. So the calls
+/// lost still equal the frees of blocks never seen.
+#[test]
+fn a_realloc_of_nothing_that_lost_its_state_counts_once() {
+    count_lost_states("realloc");
+}
+
+/// Runs alloc-threads, its threads allocating with `call` (malloc or
+/// realloc), and compares the calls lost with the frees of blocks never seen.
+fn count_lost_states(call: &str) {
     use mlv_core::{Layer, Loss};
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    let (mut child, tracer, rx) =
-        launch_traced(env!("CARGO_BIN_EXE_mlv-testbed"), &["alloc-threads", "16", "20000"], |cfg| TraceConfig {
-            alloc_state_entries: Some(4),
-            ring_bytes: 64 << 20,
-            ..cfg
-        });
+    let program = env!("CARGO_BIN_EXE_mlv-testbed");
+    let (mut child, tracer, rx) = launch_traced(program, &["alloc-threads", "16", "20000", call], |cfg| TraceConfig {
+        alloc_state_entries: Some(4),
+        ring_bytes: 64 << 20,
+        ..cfg
+    });
     let mut stdin = child.stdin.take().unwrap();
     let (line_tx, lines) = mpsc::channel::<String>();
     let stdout = child.stdout.take().unwrap();
@@ -315,7 +328,7 @@ fn allocation_calls_that_lost_their_state_are_counted() {
         }
     });
     let mut p = Pipeline::new();
-    p.record("lost-states");
+    p.record(&format!("lost-states-{call}"));
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut allocs = 0u64;
     loop {

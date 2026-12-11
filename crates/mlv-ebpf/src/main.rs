@@ -98,12 +98,12 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(2 * lost::SLOTS, 0);
 
 /// What each thread of the watched processes was seen entering since
-/// tracing started (`mlv_ebpf_common::entered`): a return without its
-/// call's state from a thread not marked so was in flight when tracing
-/// started, rather than lost. Not preallocated (flag 1); a thread's entry
-/// goes when it exits.
+/// tracing started, and its allocation calls without a state
+/// (`mlv_ebpf_common::entered`): a return without its call's state from a
+/// thread not marked so was in flight when tracing started, rather than
+/// lost. Not preallocated (flag 1); a thread's entry goes when it exits.
 #[map]
-static ENTERED: HashMap<u32, u32> = HashMap::with_max_entries(1 << 16, 1);
+static ENTERED: HashMap<u32, u64> = HashMap::with_max_entries(1 << 16, 1);
 
 /// The target's memory counters, latest values (see `mlv_ebpf_common::rss`).
 /// They change on almost every page fault, far too often to send each
@@ -179,9 +179,11 @@ fn count_lost(slot: u32) {
     }
 }
 
-/// Marks the current thread as seen entering `what` (see `ENTERED`).
+/// Marks the current thread as seen entering `what` (see `ENTERED`), and
+/// gives its entry, if there was room for one.
 #[inline(always)]
-fn mark_entered(tid: u32, what: u32) {
+fn mark_entered(tid: u32, what: u32) -> Option<*mut u64> {
+    let what = what as u64;
     match ENTERED.get_ptr_mut(&tid) {
         Some(v) => {
             // SAFETY: this thread's own entry; only the thread itself writes
@@ -191,12 +193,97 @@ fn mark_entered(tid: u32, what: u32) {
                     *v |= what;
                 }
             }
+            Some(v)
         }
         None => {
             if ENTERED.insert(&tid, &what, 0).is_err() {
                 count_lost(lost::UNMARKED);
+                return None;
             }
+            ENTERED.get_ptr_mut(&tid)
         }
+    }
+}
+
+/// The bits of `ENTERED` that count a thread's allocation calls in progress
+/// without a state (see `entered::STATELESS_SHIFT`).
+const STATELESS: u64 = (entered::STATELESS_MAX as u64) << entered::STATELESS_SHIFT;
+
+/// The bits of `ENTERED` below the stack pointer it keeps
+/// (`entered::STATELESS_SP_SHIFT`).
+const BELOW_SP: u64 = (1 << entered::STATELESS_SP_SHIFT) - 1;
+
+/// The stack pointer `sp` as `ENTERED` keeps it: 8-byte aligned, from bit
+/// `entered::STATELESS_SP_SHIFT`.
+#[inline(always)]
+fn sp_bits(sp: u64) -> u64 {
+    (sp >> 3) << entered::STATELESS_SP_SHIFT
+}
+
+/// An allocation call of thread `tid` enters without a state, with the
+/// saved registers `regs`: one deeper in the thread's calls without one
+/// (see `stateless_return`). The outermost keeps its stack pointer, at which
+/// a call it tail-called enters too (see `entered_inside`). Not inlined, as
+/// `returned_stateless`.
+#[inline(never)]
+fn entered_stateless(tid: u32, regs: *const u8) {
+    let Some(v) = ENTERED.get_ptr_mut(&tid) else { return };
+    // SAFETY: this thread's own entry; only the thread itself writes it, and
+    // its exit removes it.
+    unsafe {
+        let depth = (*v & STATELESS) >> entered::STATELESS_SHIFT;
+        if depth == 0 {
+            let sp = sp_bits(stack_pointer(regs));
+            *v = (*v & BELOW_SP & !(entered::REPORTED as u64)) | (1 << entered::STATELESS_SHIFT) | sp;
+        } else if depth < entered::STATELESS_MAX as u64 {
+            *v = (*v & !STATELESS) | ((depth + 1) << entered::STATELESS_SHIFT);
+        }
+    }
+}
+
+/// The outermost allocation call of thread `tid` that keeps a state enters
+/// inside calls without one, with the saved registers `regs`. A call they
+/// tail-called reports the block they return, at its own return (or counts
+/// the record lost): none of them is then lost. A tail call enters at the
+/// stack pointer of its caller's entry, and any other call below it: that
+/// one reports only its own part (glibc's realloc calls malloc when its arena
+/// has no room, and frees the old block itself). Not inlined, as
+/// `returned_stateless`.
+#[inline(never)]
+fn entered_inside(tid: u32, regs: *const u8) {
+    let Some(v) = ENTERED.get_ptr_mut(&tid) else { return };
+    let sp = stack_pointer(regs);
+    // SAFETY: this thread's own entry.
+    unsafe {
+        if sp != 0 && *v & STATELESS != 0 && *v & !BELOW_SP == sp_bits(sp) {
+            *v |= entered::REPORTED as u64;
+        }
+    }
+}
+
+/// The return of an allocation call that has no state, of thread `tid`: the
+/// slot that counts it lost, or `None` when it is not the outermost of the
+/// thread's calls without one, or when a call it tail-called reported its
+/// block.
+#[inline(always)]
+fn stateless_return(tid: u32) -> Option<u32> {
+    let Some(v) = ENTERED.get_ptr_mut(&tid) else { return Some(lost::FLIGHT_HEAP) };
+    // SAFETY: this thread's own entry; only the thread itself writes it, and
+    // its exit removes it.
+    unsafe {
+        let depth = (*v & STATELESS) >> entered::STATELESS_SHIFT;
+        if depth == 0 {
+            // A call in flight when tracing started, one past the depth
+            // counted, or one an exception unwound past (`exception_raised`).
+            return Some(if *v & entered::ALLOC as u64 == 0 { lost::FLIGHT_HEAP } else { lost::STATE_HEAP });
+        }
+        *v = (*v & !STATELESS) | ((depth - 1) << entered::STATELESS_SHIFT);
+        if depth > 1 {
+            return None;
+        }
+        let reported = *v & entered::REPORTED as u64 != 0;
+        *v &= BELOW_SP & !(entered::REPORTED as u64);
+        if reported { None } else { Some(lost::STATE_HEAP) }
     }
 }
 
@@ -205,7 +292,7 @@ fn mark_entered(tid: u32, what: u32) {
 #[inline(always)]
 fn has_entered(tid: u32, what: u32) -> bool {
     // SAFETY: reading a map of plain integers.
-    unsafe { ENTERED.get(&tid) }.is_some_and(|v| *v & what != 0)
+    unsafe { ENTERED.get(&tid) }.is_some_and(|v| *v & what as u64 != 0)
 }
 
 /// The slot that counts a lost system call of `kind`: of threads for a
@@ -787,7 +874,7 @@ fn alloc_enter(ctx: &ProbeContext, f: u32, nargs: usize) {
 #[inline(always)]
 fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
     let Some((tid, _, _)) = tracked() else { return };
-    mark_entered(tid, entered::ALLOC);
+    let marks = mark_entered(tid, entered::ALLOC);
     let st = match ALLOC_STATE.get_ptr_mut(&tid) {
         Some(st) => {
             // SAFETY: this thread's own entry; nothing else writes it.
@@ -809,12 +896,17 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
             // finds none: each lost call is counted once.
             let Some(zero) = ZERO_STATE.get(0) else { return };
             if ALLOC_STATE.insert(&tid, zero, 0).is_err() {
+                entered_stateless(tid, ctx.as_ptr() as *const u8);
                 return;
             }
             let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return };
             st
         }
     };
+    // SAFETY: this thread's own `ENTERED` entry.
+    if marks.is_some_and(|v| unsafe { *v } & STATELESS != 0) {
+        entered_inside(tid, ctx.as_ptr() as *const u8);
+    }
     let arg = |i: usize| if i < nargs { ctx.arg::<u64>(i).unwrap_or(0) } else { 0 };
     let (ret_slot, ret_addr) = if slot { return_slot(ctx.as_ptr() as *const u8) } else { (0, 0) };
     // SAFETY: as above.
@@ -901,6 +993,13 @@ static XOL: HashMap<u32, [u64; 2]> = HashMap::with_max_entries(1024, 0);
 #[uprobe]
 pub fn exception_raised(ctx: ProbeContext) -> u32 {
     let Some((tid, tgid, _)) = tracked() else { return 0 };
+    if let Some(v) = ENTERED.get_ptr_mut(&tid) {
+        // The calls without a state it unwinds through never return: none
+        // is open any more. One it does not leave returns at depth 0, and
+        // counts then, as each did without the depth.
+        // SAFETY: this thread's own entry.
+        unsafe { *v &= (entered::SYSCALL | entered::ALLOC) as u64 };
+    }
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
     // SAFETY: this thread's own entry; nothing else writes it.
     let (slot, ret) = unsafe {
@@ -1005,6 +1104,19 @@ fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
     }
 }
 
+/// The return of thread `tid`'s allocation call that has no state, which
+/// returned `ret`: counted lost once per call of the program (see
+/// `stateless_return`), and told to the translator. Not inlined: the kernel
+/// sizes a subprogram's stack apart from its caller's, and `alloc_return`'s
+/// own is at the size from which it would move to a private stack.
+#[inline(never)]
+fn returned_stateless(tid: u32, tgid: u32, ret: u64) {
+    if let Some(slot) = stateless_return(tid) {
+        count_lost(slot);
+    }
+    allocation_lost(tid, tgid, ret);
+}
+
 /// Attached to the return of every allocation function.
 #[uretprobe]
 pub fn alloc_return(ctx: RetProbeContext) -> u32 {
@@ -1013,8 +1125,7 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         // The call has no state: the table was full at its entry, or the
         // call was in flight when tracing started, which a thread never
         // seen entering one shows.
-        count_lost(if has_entered(tid, entered::ALLOC) { lost::STATE_HEAP } else { lost::FLIGHT_HEAP });
-        allocation_lost(tid, tgid, ctx.ret());
+        returned_stateless(tid, tgid, ctx.ret());
         return 0;
     };
     // SAFETY: this thread's own entry; nothing else writes it.
