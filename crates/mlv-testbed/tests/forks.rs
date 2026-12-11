@@ -298,18 +298,26 @@ fn a_program_whose_leader_exited_is_told_killed_by_the_out_of_memory_killer() {
 /// Runs the python3 `script`, which says "ready", waits for a line and
 /// then writes memory until the out-of-memory killer kills it, in a scope
 /// held to 64 MiB, attached as `memlive record -p PID` attaches; checks
-/// that its end is told as the killer's.
+/// that its end is told as the killer's. Skips on a machine without
+/// systemd-run, which makes the scope.
 fn told_killed_for_memory(script: &str) {
     // `systemd-run --scope` puts itself in the new scope, then becomes
     // python3: the pid stays the test's child.
     let scope = ["--scope", "--collect", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "--"];
-    let mut victim = Command::new("systemd-run")
+    let started = Command::new("systemd-run")
         .args(scope)
         .args(["python3", "-c", script])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
-        .expect("starting python3 in a scope of its own");
+        .spawn();
+    let mut victim = match started {
+        Ok(victim) => victim,
+        // A machine started without systemd, as an emulated one may be.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return skip(Need::System, "systemd-run is not here, to hold python3 to 64 MiB in a scope of its own");
+        }
+        Err(e) => panic!("starting python3 in a scope of its own: {e}"),
+    };
     let pid = victim.id();
     let mut ready = String::new();
     BufReader::new(victim.stdout.take().unwrap()).read_line(&mut ready).unwrap();
