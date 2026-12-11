@@ -80,6 +80,7 @@ fn main() -> std::process::ExitCode {
     // session; others are told as Rust tells them, or, while the interface owns
     // the terminal, kept for after it.
     mlv_core::fault::install_hook();
+    fail_writes_past_the_file_size_limit();
     let result = run_command();
     for kept in mlv_core::fault::kept() {
         say!("memlive: {}", mlv_core::text::printable_lines(&kept));
@@ -90,6 +91,29 @@ fn main() -> std::process::ExitCode {
             say!("Error: {}", mlv_core::text::printable_lines(&format!("{e:?}")));
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+/// Makes a write past the file size limit (`RLIMIT_FSIZE`, as `ulimit -f`
+/// sets it) fail with EFBIG, as other write errors do, instead of ending
+/// memlive with SIGXFSZ. The agent's rings, files in memory larger than a
+/// small limit, are then refused with a message, and a recording ends
+/// properly. A handler that does nothing rather than SIG_IGN, which the
+/// programs memlive starts would inherit: exec gives them the default back.
+/// A SIGXFSZ ignored when memlive started stays ignored.
+fn fail_writes_past_the_file_size_limit() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    // SAFETY: sigaction with valid structures; the handler does nothing.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGXFSZ, std::ptr::null(), &mut old) != 0 || old.sa_sigaction == libc::SIG_IGN {
+            return;
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = nothing as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGXFSZ, &action, std::ptr::null_mut());
     }
 }
 

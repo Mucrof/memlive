@@ -752,6 +752,40 @@ fn a_recording_that_reaches_the_file_size_limit_ends_properly() {
     assert!(len <= limit && len > limit - (128 << 10), "{len} bytes under a limit of {limit}");
 }
 
+/// A file size limit (`RLIMIT_FSIZE`) below the agent's rings, files in
+/// memory that memlive sizes as it starts a program: the write past it
+/// fails, and memlive says why and exits, rather than end with SIGXFSZ and
+/// a core dump.
+#[test]
+fn a_file_size_limit_below_the_agents_rings_is_an_error_not_a_crash() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = Dir::new("fsize-start");
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.arg("record")
+        .arg("-o")
+        .arg(dir.join("r.mlvr"))
+        .args(["--alloc-via", "agent", "--duration", "2s", "--", "sleep", "5"])
+        .stdin(Stdio::null());
+    // SAFETY: only system calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            limit.rlim_cur = 1 << 20;
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    let text = printed(&out);
+    assert_eq!(out.status.signal(), None, "memlive ended by a signal: {text}");
+    assert!(!out.status.success() && text.contains("File too large"), "{text}");
+}
+
 /// The program killed while the agent is loaded into it (as root, with
 /// `record -p`): memlive says the program ended, and its recording opens.
 #[test]
