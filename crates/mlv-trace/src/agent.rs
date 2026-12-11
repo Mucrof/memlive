@@ -501,7 +501,9 @@ impl Agent {
             warned_exec: false,
             skipped_seen: 0,
             foreign_seen: 0,
-            first_ring: 0,
+            next_ring: 1,
+            window: MAX_WINDOW,
+            behind: false,
             round: 0,
             unknown: 0,
             draining: Vec::new(),
@@ -1304,8 +1306,15 @@ struct Reader {
     skipped_seen: u32,
     /// The header's `foreign_slots` when last warned of.
     foreign_seen: u32,
-    /// The ring read first in the current round.
-    first_ring: u32,
+    /// The ring the next round reads first, after the fallback ring: the
+    /// one where the last round filled up, or the ring after the one it began
+    /// with. The first round begins at the second ring.
+    next_ring: u32,
+    /// How far past the oldest unread record a round reads, in nanoseconds
+    /// (see [`Reader::drain`]).
+    window: u64,
+    /// The last round stopped short of the present: the next goes on at once.
+    behind: bool,
     /// Records read in the current round, against `MAX_BATCH`.
     round: usize,
     /// Records of a process the reader did not know, which went nowhere.
@@ -1357,6 +1366,11 @@ fn send_waiting(
 const SLEEP: Duration = Duration::from_millis(2);
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
+/// Bounds of the window of time a round reads (see [`Reader::drain`]). The
+/// first round reads the widest.
+const MIN_WINDOW: u64 = 1_000;
+const MAX_WINDOW: u64 = 1_000_000_000;
+
 impl Reader {
     fn run(mut self) {
         let mut last_report = Instant::now();
@@ -1371,8 +1385,7 @@ impl Reader {
             self.shared.header().heartbeat_ns.store((self.clock)(), Ordering::Relaxed);
             self.round = 0;
             let records = self.drain();
-            // The round filled up before the rings were empty: go on at once.
-            let more = self.round >= mlv_core::MAX_BATCH;
+            let more = self.behind;
             if stopping || last_report.elapsed() >= Duration::from_secs(1) {
                 last_report = Instant::now();
                 self.report();
@@ -1493,29 +1506,61 @@ impl Reader {
         self.shared.header().slots_used.load(Ordering::Acquire).min(self.shared.slots)
     }
 
-    /// Reads every ring; returns the number of records read.
+    /// Reads the rings, the oldest records first; returns the number of
+    /// records read.
     ///
-    /// When the pipeline cannot take everything at once (a round reads at
-    /// most `MAX_BATCH` records), every ring gets its share, and the ring
-    /// read first changes from round to round: otherwise the first rings
-    /// would fill every round, and the threads writing the others would
-    /// wait for ever.
+    /// A round reads every ring up to the same time: the time of the oldest
+    /// unread record, and [`Reader::window`] past it. So a ring is read as far
+    /// as the others whatever its size and however full, and the events held
+    /// back for their order (see [`Reader::horizon`]) are about one round's.
+    /// The fallback ring comes first, then the threads' rings from
+    /// [`Reader::next_ring`].
+    ///
+    /// A round reads `MAX_BATCH` records at most. One that fills up before
+    /// its window's end halves the window, and the next round begins where it
+    /// stopped. One that reads little doubles it. A round whose window ends
+    /// before the round began leaves records behind, and the next one comes
+    /// at once.
     fn drain(&mut self) -> usize {
         let used = self.used();
+        let slots = self.shared.slots;
+        let now = (self.clock)();
+        let first = if used == 0 { 0 } else { self.next_ring % used };
+        let order = std::iter::once(slots).chain(first..used).chain(0..first);
+        let oldest = order.clone().filter_map(|i| self.next_record(i)).filter_map(|(h, _)| stamp(&h)).min();
+        let end = oldest.map_or(u64::MAX, |t| t.saturating_add(self.window));
         let mut records = 0;
-        let share = (mlv_core::MAX_BATCH / (used as usize + 1)).max(256);
-        self.first_ring = if used == 0 { 0 } else { (self.first_ring + 1) % used };
-        for i in (self.first_ring..used).chain(0..self.first_ring) {
-            let quota = (self.round + share).min(mlv_core::MAX_BATCH);
-            records += self.drain_ring(i, quota);
-            let r = self.shared.ring(i);
-            if r.state.load(Ordering::Acquire) == RING_RETIRED
-                && r.tail.load(Ordering::Relaxed) == r.head.load(Ordering::Acquire)
-            {
-                self.recycle(i);
+        let mut filled = None;
+        for i in order {
+            records += self.drain_ring_before(i, mlv_core::MAX_BATCH, end);
+            if i < slots {
+                let r = self.shared.ring(i);
+                // The state first: once its thread retired the ring, the head
+                // it reads is the last.
+                let retired = r.state.load(Ordering::Acquire) == RING_RETIRED;
+                if retired && r.tail.load(Ordering::Relaxed) == r.head.load(Ordering::Acquire) {
+                    self.recycle(i);
+                }
+            }
+            if self.round >= mlv_core::MAX_BATCH {
+                filled = Some(i);
+                break;
             }
         }
-        records + self.drain_ring(self.shared.slots, mlv_core::MAX_BATCH)
+        match filled {
+            Some(i) => {
+                self.next_ring = if i == slots { first } else { i };
+                self.window = (self.window / 2).max(MIN_WINDOW);
+            }
+            None => {
+                self.next_ring = if used == 0 { 0 } else { (first + 1) % used };
+                if records < mlv_core::MAX_BATCH / 4 && end < now {
+                    self.window = (self.window * 2).min(MAX_WINDOW);
+                }
+            }
+        }
+        self.behind = filled.is_some() || end < now;
+        records
     }
 
     /// The time of the oldest record of process `pid` that is still unread
@@ -1523,13 +1568,12 @@ impl Reader {
     /// those were read to their end.
     ///
     /// Each ring holds one thread's calls in their order, but the rings are
-    /// read in turns, a share of each per round, when there is more than
-    /// one round can take. A thread whose ring filled up while the pipeline
-    /// was slow is then read behind the others, by as much as its ring
-    /// holds, which can be far longer than the sequencer's window: a block
-    /// another thread freed would be freed before its allocation arrived.
-    /// So a process's events newer than its oldest unread record wait here
-    /// until that ring has been read up to them.
+    /// read one after another. A round that fills up stops before the last
+    /// rings, whose records can be older than those read: by as much as a
+    /// ring holds, far longer than the sequencer's window. A block another
+    /// thread freed would then be freed before its allocation arrived. So a
+    /// process's events newer than its oldest unread record wait here until
+    /// that ring has been read up to them.
     fn horizon(&self, pid: u32) -> Option<u64> {
         let slots = self.shared.slots;
         let own = (0..self.used()).filter(|&i| self.shared.ring(i).pid.load(Ordering::Relaxed) == pid);
