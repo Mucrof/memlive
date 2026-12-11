@@ -17,7 +17,7 @@ styles, 256 colors:
 03| memlive itself: CPU and memory measured once a second · no rewind buffer (--no-dvr)
   24  63dd×16 7a69×68 d245×36
   256 63dd×16 7a69×68 d245×36
-04|┌ stats · 71.1K live in 45 blocks · 49 allocations, 4 frees · 0 frees of blocks from before tracing · 0 inferred frees ┐
+04|┌ stats · 71.1K live in 45 blocks · 49 allocations, 4 frees · 0 frees of blocks untraced or lost · 0 inferred frees ───┐
   24  50a4×120
   256 50a4×120
 05|│arena                       usable    in RAM    live      blocks   free      bloat     trim      largest free  frag   │

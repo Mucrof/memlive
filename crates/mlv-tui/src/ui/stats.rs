@@ -81,14 +81,16 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     ];
     let t = heap.total();
     // Traced from the start, a free of an unknown block is a wrong one;
-    // attached, one of a block from before tracing.
+    // attached, one of a block from before tracing, or of one whose
+    // allocation was lost (as root, eBPF can lose what it kept of a block,
+    // which the ledger counts as a loss).
     let unknown = if heap.checks_frees() || heap.error_count() > 0 {
         match settled_error_count(heap, app.errors_now()) {
             1 => "1 wrong free (E)".to_string(),
             n => format!("{n} wrong frees (E)"),
         }
     } else {
-        format!("{} frees of blocks from before tracing", heap.frees_of_unknown)
+        format!("{} frees of blocks untraced or lost", heap.frees_of_unknown)
     };
     let title = format!(
         " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
