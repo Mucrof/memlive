@@ -1458,7 +1458,8 @@ impl Page {
         let r = self.rich();
         let free = &mut r.free;
         let first = free.partition_point(|&(_, e)| e <= lo);
-        let last = first + free[first..].partition_point(|&(s, _)| s < hi);
+        // The pieces it takes follow the first: one, usually.
+        let last = first + free[first..].iter().take_while(|&&(s, _)| s < hi).count();
         if first == last {
             return;
         }
