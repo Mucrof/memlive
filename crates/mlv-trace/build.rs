@@ -16,16 +16,43 @@
 //! - `MEMLIVE_NO_EBPF=1` leaves the eBPF programs out on purpose.
 //! - `MEMLIVE_REQUIRE_EBPF=1` fails the build, with the reason, where it
 //!   would leave the eBPF programs or the agent out, as a release must.
+//!
+//! # Nested builds
+//!
+//! Each of the two is a cargo of its own, run from here:
+//!
+//! - in one directory per profile and machine of the outer build (for a
+//!   release build here, `target/release/nested`), which every build
+//!   directory of the outer build shares: `cargo build`, `cargo test` and
+//!   `cargo clippy` each have build directories of their own, and would
+//!   otherwise each build the agent and the programs again;
+//! - under a lock on that directory, so that an outer build never copies
+//!   what another one is writing;
+//! - within the outer build's limit of parallel jobs (its jobserver,
+//!   `CARGO_MAKEFLAGS`), and with the lock files as they are (`--locked`).
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn main() {
     println!("cargo::rerun-if-env-changed=MEMLIVE_REQUIRE_EBPF");
-    build_agent();
-    build_ebpf();
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
+    let nested = nested_dir(&out_dir);
+    // Held until both nested builds are copied: another outer build waits.
+    let _lock = lock(&nested);
+    build_agent(&out_dir, &nested);
+    build_ebpf(&out_dir, &nested);
+}
+
+/// Takes the lock of the nested builds' directory, made if need be. None
+/// if the directory cannot be made, and then neither can the builds.
+fn lock(nested: &Path) -> Option<File> {
+    fs::create_dir_all(nested).ok()?;
+    let file = File::create(nested.join("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// Whether memlive collects on the machine this build is for. For any
@@ -51,13 +78,31 @@ fn left_out(part: &str, why: &str) {
     }
 }
 
+/// The directory of the nested builds: `nested` beside the `build`
+/// directory that holds `out_dir`, in the directory of the outer build's
+/// profile and machine (`target/release`, or
+/// `target/aarch64-unknown-linux-gnu/release` for a build for another
+/// machine). In `out_dir` itself if it lies elsewhere.
+fn nested_dir(out_dir: &Path) -> PathBuf {
+    out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent)
+        .unwrap_or(out_dir)
+        .join("nested")
+}
+
 /// Removes what cargo set for this build script from a nested cargo
 /// command: those settings name this build's compiler flags and target
-/// directory.
+/// directory. Kept: cargo's home, the jobserver of the outer build, so
+/// that a nested build runs within its limit of jobs (`-j`), and how
+/// crates are fetched (`CARGO_NET_OFFLINE` among them).
 fn clean_env(cmd: &mut Command) {
     for (key, _) in env::vars_os() {
         let k = key.to_string_lossy();
-        let inherited = (k.starts_with("CARGO_") && k != "CARGO_HOME")
+        let kept = matches!(&*k, "CARGO_HOME" | "CARGO_MAKEFLAGS")
+            || ["CARGO_NET_", "CARGO_HTTP_", "CARGO_REGISTRIES_", "CARGO_REGISTRY_"].iter().any(|p| k.starts_with(p));
+        let inherited = (k.starts_with("CARGO_") && !kept)
             || matches!(
                 &*k,
                 "CARGO"
@@ -97,7 +142,7 @@ fn tell_tail(output: &Output) {
 ///
 /// If that build fails, memlive still builds, with an empty library, and
 /// launch mode falls back to polling (or to uprobes as root).
-fn build_agent() {
+fn build_agent(out_dir: &Path, nested: &Path) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let agent = manifest.join("../mlv-agent");
     let common = manifest.join("../mlv-ebpf-common");
@@ -105,7 +150,6 @@ fn build_agent() {
         println!("cargo::rerun-if-changed={}", p.display());
     }
     println!("cargo::rustc-check-cfg=cfg(mlv_agent)");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let library = out_dir.join("libmlv_agent.so");
     fs::write(&library, b"").expect("writing the empty agent library");
     if !collects_here() {
@@ -113,9 +157,9 @@ fn build_agent() {
     }
     let skip = |why: &str| left_out("the preload agent", why);
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = out_dir.join("agent-target");
+    let target_dir = nested.join("agent");
     let mut cmd = Command::new(cargo);
-    cmd.args(["build", "--release", "--package", "mlv-agent", "--manifest-path"])
+    cmd.args(["build", "--release", "--locked", "--package", "mlv-agent", "--manifest-path"])
         .arg(manifest.join("../../Cargo.toml"));
     // Built for another machine, memlive embeds an agent built for that
     // machine too.
@@ -187,7 +231,7 @@ fn ebpf_tools(channel: &str) -> Result<String, String> {
     Ok(version.lines().find_map(|l| l.strip_prefix("LLVM version: ")).unwrap_or("of unknown version").to_string())
 }
 
-fn build_ebpf() {
+fn build_ebpf(out_dir: &Path, nested: &Path) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("set by cargo"));
     let ebpf = manifest.join("../mlv-ebpf");
     let common = manifest.join("../mlv-ebpf-common");
@@ -196,7 +240,6 @@ fn build_ebpf() {
     }
     println!("cargo::rerun-if-env-changed=MEMLIVE_NO_EBPF");
     println!("cargo::rustc-check-cfg=cfg(mlv_ebpf)");
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     let object = out_dir.join("mlv-ebpf.o");
     fs::write(&object, b"").expect("writing the empty eBPF object");
     if !collects_here() {
@@ -217,13 +260,14 @@ fn build_ebpf() {
     // The nested build must not inherit the settings cargo gave this build
     // script: they name the stable compiler, its flags and its target
     // directory. `rustup run` names the toolchain itself.
-    let target_dir = out_dir.join("ebpf-target");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("set by cargo");
+    let target_dir = nested.join("ebpf");
     let mut cmd = Command::new("rustup");
-    cmd.args(["run", &channel, "cargo", "build", "--release"]).current_dir(&ebpf);
+    cmd.args(["run", &channel, "cargo", "build", "--release", "--locked"]).current_dir(&ebpf);
     clean_env(&mut cmd);
     // The programs read saved registers, whose layout is the machine's that
     // memlive is built for (aya's `bpf_target_arch`).
-    cmd.env("AYA_BPF_TARGET_ARCH", env::var("CARGO_CFG_TARGET_ARCH").expect("set by cargo"));
+    cmd.env("AYA_BPF_TARGET_ARCH", &arch);
     cmd.env("CARGO_TARGET_DIR", &target_dir);
     let output = match cmd.output() {
         Ok(o) => o,
