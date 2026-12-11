@@ -579,7 +579,30 @@ pub(super) fn finish_recording(recorder: Option<Recorder>, record: Option<(PathB
             path.display(),
             path.display()
         ),
-        Err(e) => format!("the recording at {} is incomplete: {e:#}", path.display()),
+        Err(e) => {
+            // What the file holds when writing it failed.
+            let holds = match e.chain().find_map(|c| c.downcast_ref::<mlv_format::Stopped>()) {
+                Some(s) if s.ended => match s.after {
+                    0 => format!(
+                        "; it holds every event recorded and ends properly; replay with: memlive replay {}",
+                        path.display()
+                    ),
+                    n => format!(
+                        "; it ends properly after its first {} events, without the {n} recorded after them; replay \
+                         with: memlive replay {}",
+                        s.events,
+                        path.display()
+                    ),
+                },
+                Some(s) => format!(
+                    "; it holds its first {} events, without the {} recorded after them, and has no index: opening it \
+                     recovers what it holds",
+                    s.events, s.after
+                ),
+                None => String::new(),
+            };
+            format!("the recording at {} is incomplete: {e:#}{holds}", path.display())
+        }
     };
     // What the recorder said once nobody watched any more.
     for note in stats.take_notes() {

@@ -642,10 +642,29 @@ fn entries_of_proc_that_vanish_end_in_the_programs_end() {
     assert!(!notes.iter().any(|n| wrong(n.kind)), "{notes:?}");
 }
 
+/// What a recording that stopped early because writing failed holds: it
+/// ends properly all the same, so it opens by its index, its chunks follow
+/// one another with nothing torn between them, and its last event is the
+/// recorder's warning saying `why`. Returns the file's size.
+fn ended_properly_after_a_failure(path: &Path, why: &str) -> u64 {
+    let reader = mlv_format::Reader::open(path).expect("the recording opens");
+    assert!(!reader.was_recovered(), "it ends properly, with its index");
+    let chunks = reader.chunks();
+    for pair in chunks.windows(2) {
+        assert_eq!(pair[0].end(), pair[1].offset, "chunks one after the other: {pair:?}");
+    }
+    let model = replayed(path);
+    assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
+    let last = model.ledger().notes().last().expect("a note");
+    assert!(last.kind == NoteKind::Warning(Collector::Recorder) && last.text.contains(why), "{last:?}");
+    std::fs::metadata(path).unwrap().len()
+}
+
 /// A recording on a disk that fills up (as root: a tmpfs of 1 MiB):
 /// `record` warns as the recorder stops, in what it prints and in its log,
-/// goes on until the program ends, and the recording opens with what it
-/// holds.
+/// goes on until the program ends, says the recording is incomplete and
+/// exits 1. The recording ends properly in room it kept for its end, after
+/// every chunk written whole, which fill the disk.
 #[test]
 fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     if !is_root() {
@@ -679,13 +698,58 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     let text = printed(&out);
     const WHY: &str = "recording stopped: writing the recording failed: No space left on device";
     assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
-    assert!(text.contains("is incomplete"), "{text}");
-    assert!(!out.status.success(), "an incomplete recording is a failure: {text}");
+    assert!(text.contains("is incomplete") && text.contains("ends properly after its first"), "{text}");
+    assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
-    let reader = mlv_format::Reader::open(&path).expect("the recording opens");
-    assert!(reader.was_recovered(), "without its index, read chunk by chunk");
-    let model = replayed(&path);
-    assert!(model.events_applied() > 1000, "it holds what was written: {}", model.events_applied());
+    let len = ended_properly_after_a_failure(&path, WHY);
+    assert!(len > 3 << 18, "the chunks fill the disk: {len} bytes of 1 MiB");
+}
+
+/// A recording that reaches the file size limit (`RLIMIT_FSIZE`) ends as
+/// on a full disk, and needs no root. The limit is lowered once `record`
+/// runs: the agent's rings are files in memory, sized past a small limit
+/// when the program starts.
+#[test]
+fn a_recording_that_reaches_the_file_size_limit_ends_properly() {
+    let dir = Dir::new("fsize");
+    let Some(program) = dir.program("churn", CHURN) else { return };
+    let (path, log) = (dir.join("r.mlvr"), dir.join("messages.log"));
+    let child = Command::new(MEMLIVE)
+        .arg("record")
+        .arg("-o")
+        .arg(&path)
+        .arg("--log")
+        .arg(&log)
+        .args(["--duration", "8s", "--"])
+        .arg(&program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while std::fs::metadata(&path).map_or(0, |m| m.len()) == 0 {
+        assert!(Instant::now() < deadline, "no recording after 20 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let limit = std::fs::metadata(&path).unwrap().len() + (256 << 10);
+    let pid = child.id() as libc::pid_t;
+    let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: prlimit with valid rlimits, on a process of this test's user.
+    unsafe {
+        assert_eq!(libc::prlimit(pid, libc::RLIMIT_FSIZE, std::ptr::null(), &mut old), 0);
+        let new = libc::rlimit { rlim_cur: limit, rlim_max: old.rlim_max };
+        assert_eq!(libc::prlimit(pid, libc::RLIMIT_FSIZE, &new, std::ptr::null_mut()), 0);
+    }
+    let out = child.wait_with_output().unwrap();
+    let text = printed(&out);
+    const WHY: &str = "recording stopped: writing the recording failed: the file would pass";
+    assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
+    assert!(text.contains("is incomplete") && text.contains("ends properly after its first"), "{text}");
+    assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
+    logged(&log, &format!("warning: the recorder: {WHY}"));
+    let len = ended_properly_after_a_failure(&path, WHY);
+    assert!(len <= limit && len > limit - (128 << 10), "{len} bytes under a limit of {limit}");
 }
 
 /// The program killed while the agent is loaded into it (as root, with

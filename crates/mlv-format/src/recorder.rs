@@ -4,8 +4,10 @@
 //! the interface. The recorder writes every event to the file and then
 //! forwards the message unchanged, so recording is exactly what the viewer
 //! saw ("recording is a tee of the stream"). If writing fails, for example
-//! because the disk is full, the recorder tells the user once and keeps
-//! forwarding, so a broken recording never breaks the live view.
+//! because the disk is full, the writer ends the file after its last chunk
+//! written whole, and the recorder tells the user once and keeps
+//! forwarding, so a broken recording never breaks the live view. It counts
+//! the events it receives from then on, which the recording does not hold.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -46,7 +48,7 @@ pub enum FromViewer {
     Model(Box<Model>, Box<dyn Summarizer>),
 }
 
-use crate::file::{Header, SharedIndex, Summarizer, Writer, WriterConfig};
+use crate::file::{Header, SharedIndex, Stopped, Summarizer, Writer, WriterConfig};
 use crate::flight::{Flight, FlightConfig, Save};
 
 /// Size counters the interface can show while recording.
@@ -225,7 +227,10 @@ impl Recorder {
     }
 
     /// Waits for the recorder to finish the file (after all senders are
-    /// dropped) and reports whether writing succeeded.
+    /// dropped) and reports whether writing succeeded. A recording that
+    /// stopped early because writing failed holds a [`Stopped`] in its
+    /// error, which says what the file holds and how many events after
+    /// those it does not.
     pub fn finish(mut self) -> Result<()> {
         match self.thread.take() {
             Some(t) => t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recorder thread panicked"))),
@@ -247,8 +252,11 @@ fn run(
     last_ts: &Cell<u64>,
 ) -> Result<()> {
     // The error that stopped the recording, which `finish` reports: the
-    // file has neither its last events nor its index.
+    // file holds none of the events received after it, and ends without
+    // them.
     let mut failed: Option<anyhow::Error> = None;
+    // Every event received, those after the failure included.
+    let mut seen = 0u64;
     let mut full = false;
     let mut said_rolling = false;
     // When the flight recorder last gave back what is older than its window.
@@ -263,6 +271,7 @@ fn run(
             // The time of the latest event, for the recorder's own
             // warnings and its fault.
             last_ts.set(events.iter().fold(last_ts.get(), |t, e| t.max(e.ts_ns)));
+            seen += events.len() as u64;
         }
         let mut result = Ok(());
         // What the interface sent: the keyframes it made, before the events
@@ -449,9 +458,16 @@ fn run(
             stats.note("flight recorder: nothing saved, no trigger fired".into());
         }
     }
+    // After a failure the writer ended the file already, and finishing
+    // waits for that; after any other error, it ends it with what it has.
+    let finished = writer.finish();
     match failed {
-        Some(e) => Err(e.context("recording stopped")),
-        None => writer.finish(),
+        Some(e) => Err(match e.downcast::<Stopped>() {
+            Ok(s) => anyhow::Error::new(Stopped { after: seen.saturating_sub(s.events), ..s }),
+            Err(e) => e,
+        }
+        .context("recording stopped")),
+        None => finished,
     }
 }
 

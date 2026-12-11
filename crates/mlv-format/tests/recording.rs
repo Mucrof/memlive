@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use mlv_core::ledger::NoteKind;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::vma::classify;
-use mlv_core::{Body, Counters, Event, Message, Model, Perms, Source, Vma};
-use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Recorder, Stop, Writer, WriterConfig};
+use mlv_core::{Body, Collector, Counters, Event, Message, Model, Perms, Source, Vma};
+use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Recorder, Stop, Stopped, Writer, WriterConfig};
 
 /// A small deterministic pseudo-random generator (no dependencies needed).
 struct Rng(u64);
@@ -524,6 +525,160 @@ fn a_damaged_chunk_is_counted_with_everything_after_it() {
     assert!(n < events.len() as u64);
     player.seek_index(n).unwrap();
     assert_eq!(fingerprint(player.model()), reference(&events, n as usize));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// For the child process of the tests below: the file to write, the
+/// level of the recording ("events" or "snapshots"), and when the file size
+/// limit comes ("start", or "lowered" below what is written once 20 000
+/// events were).
+const UNDER_LIMIT: &str = "MLV_TEST_WRITE_UNDER_LIMIT";
+
+/// The file size limit of the recordings below.
+const LIMIT: u64 = 256 << 10;
+
+/// The events the child process records.
+fn limited_session() -> Vec<Event> {
+    session(200_000, 31)
+}
+
+/// Writes a recording under a file size limit (`RLIMIT_FSIZE`), for the
+/// tests below, in a process of its own: the limit holds for every thread of
+/// a process. Prints what the writer says the file holds. Does nothing in a
+/// test run of its own.
+#[test]
+fn write_under_a_file_size_limit() {
+    let Ok(what) = std::env::var(UNDER_LIMIT) else { return };
+    let what: Vec<&str> = what.split(',').collect();
+    let (path, level, when) = (Path::new(what[0]), what[1], what[2]);
+    let limit = |bytes: u64| {
+        let limit = libc::rlimit { rlim_cur: bytes, rlim_max: libc::RLIM_INFINITY };
+        // SAFETY: setrlimit reads a valid rlimit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &limit) }, 0);
+    };
+    let cfg = match level {
+        "snapshots" => WriterConfig { snapshots_every: Some(Duration::from_millis(50)), ..Default::default() },
+        _ => keyframed(),
+    };
+    if when == "start" {
+        limit(LIMIT);
+    }
+    let mut w = Writer::create(path, &header(), cfg).unwrap();
+    for (i, e) in limited_session().into_iter().enumerate() {
+        if when == "lowered" && i == 20_000 {
+            w.sync().unwrap();
+            // A write past the limit fails then, and does not end the
+            // process with SIGXFSZ.
+            // SAFETY: ignoring a signal.
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            limit(w.bytes_written() / 2);
+        }
+        if w.push(e).is_err() {
+            break;
+        }
+    }
+    let stopped = w.finish().expect_err("the recording passes its limit").downcast::<Stopped>().expect("why");
+    println!("stopped {} {} {}", stopped.events, stopped.ended, stopped.why);
+}
+
+/// Runs [`write_under_a_file_size_limit`] in a process of its own, and
+/// returns the file it wrote, the position its events end at, whether it
+/// ended properly and why it stopped.
+fn written_under_limit(name: &str, level: &str, when: &str) -> (PathBuf, u64, bool, String) {
+    let path = temp_path(name);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "write_under_a_file_size_limit", "--nocapture", "--test-threads=1"])
+        .env(UNDER_LIMIT, format!("{},{level},{when}", path.display()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    // libtest prints the test's name without a newline before its output.
+    let said = text.split("stopped ").nth(1).expect("the writer says what the file holds");
+    let words: Vec<&str> = said.lines().next().unwrap().splitn(3, ' ').collect();
+    (path, words[0].parse().unwrap(), words[1] == "true", words[2].to_string())
+}
+
+/// A recording whose writing fails, here at the file size limit, ends
+/// properly after the last chunk written whole: it opens without recovery,
+/// with its index, holds every event of those chunks, and ends with a
+/// warning of the recorder saying why, at the time the recording stopped.
+/// The same holds of a full disk, whose test needs root (the program's
+/// tests fill a small tmpfs).
+#[test]
+fn a_recording_stopped_by_the_file_size_limit_ends_properly() {
+    let events = limited_session();
+    let (path, kept, ended, why) = written_under_limit("limit", "events", "start");
+    assert!(ended, "{why}");
+    assert!(why.starts_with("the file would pass 256 KiB"), "{why}");
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert!(len <= LIMIT && len > LIMIT / 2, "a file of {len} bytes under a limit of {LIMIT}");
+    let mut reader = Reader::open(&path).unwrap();
+    assert!(!reader.was_recovered(), "it opens by its index");
+    let chunks = reader.chunks();
+    for pair in chunks.windows(2) {
+        assert_eq!(pair[0].end(), pair[1].offset, "chunks one after the other: {pair:?}");
+    }
+    let mut at = 0;
+    for c in chunks.iter().filter(|c| c.kind == ChunkKind::Events) {
+        assert_eq!(c.first_index, at, "events without a gap");
+        at += u64::from(c.count);
+    }
+    let last = chunks.iter().rfind(|c| c.kind == ChunkKind::Events).unwrap();
+    assert_eq!((last.first_index, last.count), (kept, 1), "the warning comes last");
+    let warning = reader.read_events(last).unwrap();
+    let text = format!("recording stopped: writing the recording failed: {why}");
+    assert!(
+        matches!(&warning[0].body, Body::Warning { from: Collector::Recorder, text: t } if **t == *text),
+        "{warning:?}"
+    );
+    assert!(warning[0].ts_ns >= events[kept as usize - 1].ts_ns, "at the time it stopped, or after");
+    assert!(kept > 1_000 && kept < events.len() as u64, "it holds what fits: {kept} events");
+    let mut player = Player::new(reader);
+    assert_eq!(player.total_events(), kept + 1);
+    player.seek_index(kept).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, kept as usize));
+    player.seek_index(kept + 1).unwrap();
+    let notes = player.model().ledger().notes();
+    assert!(notes.iter().any(|n| n.kind == NoteKind::Warning(Collector::Recorder) && *n.text == *text), "{notes:?}");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// At the snapshots level the recording ends properly too, without the
+/// warning, which would make it one of events.
+#[test]
+fn a_recording_of_snapshots_stopped_by_the_file_size_limit_ends_properly() {
+    let events = limited_session();
+    let (path, kept, ended, why) = written_under_limit("limit-snapshots", "snapshots", "start");
+    assert!(ended, "{why}");
+    assert!(std::fs::metadata(&path).unwrap().len() <= LIMIT);
+    let reader = Reader::open(&path).unwrap();
+    assert!(!reader.was_recovered(), "it opens by its index");
+    let mut player = Player::new(reader);
+    assert!(player.snapshots_only());
+    assert_eq!(player.total_events(), kept);
+    assert!(kept > 0 && kept < events.len() as u64, "{kept}");
+    player.seek_index(kept).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, kept as usize));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Where the end cannot be written either (the limit came below what was
+/// written), the file is cut after its last whole chunk, and recovery reads
+/// every one of them.
+#[test]
+fn a_recording_whose_end_cannot_be_written_keeps_its_whole_chunks() {
+    let events = limited_session();
+    let (path, kept, ended, why) = written_under_limit("lowered", "events", "lowered");
+    assert!(!ended, "{why}");
+    let reader = Reader::open(&path).unwrap();
+    assert!(reader.was_recovered(), "it has no index");
+    assert_eq!(reader.unread_bytes(), 0, "cut after its last whole chunk");
+    let mut player = Player::new(reader);
+    assert_eq!(player.total_events(), kept);
+    assert!(kept > 0 && kept <= 20_000, "{kept}");
+    player.seek_index(kept).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, kept as usize));
     std::fs::remove_file(&path).unwrap();
 }
 

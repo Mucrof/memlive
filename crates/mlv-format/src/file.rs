@@ -16,12 +16,18 @@
 //! that is incomplete or damaged. Everything written before that point is
 //! recovered.
 //!
+//! A writer whose write fails, on a full disk or at the file size limit,
+//! ends the file itself: after the last chunk written whole come a warning
+//! of the recorder saying why it stopped, the index and the footer, in
+//! disk space kept for them from the start (see `Room`).
+//!
 //! The prefix says who wrote the file ([`Origin`]) in a form that never
 //! changes, so that every build reads it whatever the version; the header after
 //! it is read only by builds of the same version.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
@@ -31,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::contents::Capture;
-use mlv_core::{Body, Event, Model};
+use mlv_core::{Body, Collector, Event, Model};
 use serde::{Deserialize, Serialize};
 
 use crate::biography::Touches;
@@ -363,9 +369,10 @@ struct SinkState {
     /// Compressed size of the last keyframe, and of the events since.
     last_keyframe_bytes: AtomicU64,
     event_bytes_since_keyframe: AtomicU64,
-    /// Writing failed; the error is in `error`.
+    /// Writing failed, and the file was ended: how is in `stopped`, set
+    /// before this.
     failed: AtomicBool,
-    error: Mutex<Option<String>>,
+    stopped: Mutex<Option<Stopped>>,
 }
 
 impl SinkState {
@@ -373,10 +380,41 @@ impl SinkState {
         if !self.failed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let error = self.error.lock().ok().and_then(|e| e.clone()).unwrap_or_default();
-        bail!("writing the recording failed: {error}")
+        let stopped = self.stopped.lock().ok().and_then(|s| s.clone()).unwrap_or_default();
+        Err(stopped.into())
     }
 }
+
+/// A recording that stopped early because writing it failed: what failed,
+/// and what the file holds. The writer ends the file after the last chunk
+/// it wrote whole, with a warning of the recorder saying why, so that it
+/// opens as any finished recording does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stopped {
+    /// What failed, as the system said it.
+    pub why: String,
+    /// The position the file's events end at: it holds the first so many
+    /// (at the snapshots level, those its last snapshot applied).
+    pub events: u64,
+    /// The events recorded after those, which it does not hold: the
+    /// recorder counts them until the session ends ([`Recorder`]); the
+    /// writer leaves 0.
+    ///
+    /// [`Recorder`]: crate::Recorder
+    pub after: u64,
+    /// Whether the file ends properly, with its index. If writing the end
+    /// failed too, the file ends after its last whole chunk, and opening it
+    /// recovers what it holds.
+    pub ended: bool,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "writing the recording failed: {}", self.why)
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// Work for the writing thread, done in order.
 enum Job {
@@ -418,9 +456,12 @@ enum Job {
 
 /// The writing thread's side: the file and where it stands.
 struct Out {
-    out: BufWriter<File>,
+    /// Written at given offsets: after a failed write, the end goes where
+    /// the last whole chunk ends, over what that write left.
+    file: File,
     /// Where the first chunk starts: the file's header ends there.
     header_len: u64,
+    /// Where the last chunk written whole ends.
     pos: u64,
     index: SharedIndex,
     /// Where the chunks still kept start, after [`Writer::forget_oldest`]
@@ -429,17 +470,34 @@ struct Out {
     forgotten: u64,
     bytes_raw: u64,
     state: Arc<SinkState>,
+    room: Room,
+    /// Whether the recording holds events, not only snapshots: one that
+    /// stops early then ends with a warning saying why.
+    events: bool,
+    /// The position the events written end at, and the latest time
+    /// written: where and when such a warning goes.
+    events_end: u64,
+    latest_ns: u64,
 }
 
 impl Out {
     fn run(mut self, jobs: Receiver<Job>) {
         for job in jobs {
             let failed = self.state.failed.load(Ordering::Acquire);
+            // The time of the first event a failed job loses, if it holds
+            // events or the bytes their description stands for.
+            let mut lost_from = None;
             let result = match job {
                 Job::Events { .. } | Job::Keyframe { .. } | Job::Contents { .. } if failed => Ok(()),
-                Job::Events { events, first_index } => self.write_events(&events, first_index),
+                Job::Events { events, first_index } => {
+                    lost_from = events.first().map(|e| e.ts_ns);
+                    self.write_events(&events, first_index)
+                }
                 Job::Keyframe { raw, applied, ts } => self.write_keyframe(&raw, applied, ts),
-                Job::Contents { capture, ts, first_index } => self.write_contents(&capture, ts, first_index),
+                Job::Contents { capture, ts, first_index } => {
+                    lost_from = Some(ts);
+                    self.write_contents(&capture, ts, first_index)
+                }
                 Job::Summary(_) if failed => Ok(()),
                 Job::Summary(raw) => self.write_summary(&raw),
                 Job::Sync(reply) => {
@@ -468,16 +526,36 @@ impl Out {
                     return;
                 }
             };
-            if let Err(e) = result
-                && !self.state.failed.swap(true, Ordering::AcqRel)
-                && let Ok(mut error) = self.state.error.lock()
-            {
-                *error = Some(format!("{e:#}"));
+            if let Err(e) = result {
+                self.stop(&e, lost_from);
             }
         }
     }
 
-    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8]) -> Result<()> {
+    /// Writing failed with `error`: ends the file after its last whole
+    /// chunk, with a warning of the recorder at `lost_from` or the latest
+    /// time written, whichever is later, and tells the writer.
+    fn stop(&mut self, error: &anyhow::Error, lost_from: Option<u64>) {
+        let mut why = format!("{error:#}");
+        if why.len() > WHY_MAX {
+            let mut cut = WHY_MAX;
+            while !why.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            why.truncate(cut);
+        }
+        let mut stopped = Stopped { why, events: self.events_end, after: 0, ended: false };
+        // The words of the warning the recorder shows the live session.
+        let warning = format!("recording stopped: {stopped}");
+        let ts = lost_from.unwrap_or(0).max(self.latest_ns);
+        stopped.ended = self.end(Some((ts, warning))).is_ok();
+        if let Ok(mut s) = self.state.stopped.lock() {
+            *s = Some(stopped);
+        }
+        self.state.failed.store(true, Ordering::Release);
+    }
+
+    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8], touched: u64) -> Result<()> {
         // A reader refuses a larger chunk as damaged: fail here, loudly,
         // rather than write a recording that cannot be read past it.
         if raw.len() > MAX_CHUNK_BYTES as usize {
@@ -488,16 +566,24 @@ impl Out {
         meta.raw_len = raw.len() as u32;
         meta.comp_len = compressed.len() as u32;
         meta.crc = crc32fast::hash(&compressed);
-        self.out.write_all(&meta.encode_header())?;
-        self.out.write_all(&compressed)?;
-        self.out.flush()?;
+        // The chunk is written only where it and the end after it fit.
+        let entry = serialized_len(&meta);
+        self.room.take(&self.file, meta.end() + self.room.end_len(entry, touched))?;
+        self.file.write_all_at(&meta.encode_header(), self.pos)?;
+        self.file.write_all_at(&compressed, self.pos + CHUNK_HEADER_LEN)?;
+        self.room.index += entry;
+        self.room.touches += touched;
         self.pos = meta.end();
         self.bytes_raw += raw.len() as u64;
         self.state.pos.store(self.pos, Ordering::Release);
         self.state.bytes_raw.store(self.bytes_raw, Ordering::Relaxed);
-        if meta.kind != ChunkKind::Index
-            && let Ok(mut idx) = self.index.lock()
-        {
+        match meta.kind {
+            ChunkKind::Events => self.events_end = self.events_end.max(meta.first_index + u64::from(meta.count)),
+            ChunkKind::Keyframe => self.events_end = self.events_end.max(meta.first_index),
+            _ => {}
+        }
+        self.latest_ns = self.latest_ns.max(meta.t_last);
+        if let Ok(mut idx) = self.index.lock() {
             idx.chunks.push(meta);
         }
         Ok(())
@@ -520,12 +606,18 @@ impl Out {
         };
         let before = self.pos;
         // What the chunk touched, for biographies: known to readers as soon
-        // as the chunk is.
+        // as the chunk is, and its entry at the end kept room for.
         let touches = Arc::new(Touches::of(events));
+        let touched = serialized_len(&(before, &*touches));
         if let Ok(mut idx) = self.index.lock() {
             idx.touches.insert(before, touches);
         }
-        self.write_chunk(meta, &raw)?;
+        if let Err(e) = self.write_chunk(meta, &raw, touched) {
+            if let Ok(mut idx) = self.index.lock() {
+                idx.touches.remove(&before);
+            }
+            return Err(e);
+        }
         self.state.event_bytes_since_keyframe.fetch_add(self.pos - before, Ordering::Relaxed);
         Ok(())
     }
@@ -542,7 +634,7 @@ impl Out {
             comp_len: 0,
             crc: 0,
         };
-        self.write_chunk(meta, raw)
+        self.write_chunk(meta, raw, 0)
     }
 
     fn write_keyframe(&mut self, raw: &[u8], applied: u64, ts: u64) -> Result<()> {
@@ -558,7 +650,7 @@ impl Out {
             crc: 0,
         };
         let before = self.pos;
-        self.write_chunk(meta, raw)?;
+        self.write_chunk(meta, raw, 0)?;
         self.state.last_keyframe_bytes.store(self.pos - before, Ordering::Relaxed);
         self.state.event_bytes_since_keyframe.store(0, Ordering::Relaxed);
         Ok(())
@@ -579,7 +671,7 @@ impl Out {
             comp_len: 0,
             crc: 0,
         };
-        self.write_chunk(meta, &raw)
+        self.write_chunk(meta, &raw, 0)
     }
 
     /// See [`Writer::forget_oldest`].
@@ -624,7 +716,7 @@ impl Out {
             (taken, touches)
         };
         let len = cut.offset - self.kept_from;
-        if let Err(e) = punch_hole(self.out.get_ref(), self.kept_from, len) {
+        if let Err(e) = punch_hole(&self.file, self.kept_from, len) {
             // Their bytes are still there: readers may go back to them.
             if let Ok(mut index) = self.index.lock() {
                 let (chunks, touches) = taken;
@@ -633,6 +725,11 @@ impl Out {
             }
             return Err(e).context("giving back the oldest part of the recording");
         }
+        // Their entries leave the end, and the room it needs.
+        let (chunks, touches) = taken;
+        self.room.index = self.room.index.saturating_sub(chunks.iter().map(serialized_len).sum());
+        self.room.touches =
+            self.room.touches.saturating_sub(touches.iter().map(|(o, t)| serialized_len(&(*o, &**t))).sum());
         self.forgotten += len;
         self.state.forgotten.store(self.forgotten, Ordering::Release);
         self.kept_from = cut.offset;
@@ -644,7 +741,6 @@ impl Out {
     /// what they touched and the index with their offsets moved back by
     /// what was given back, and the footer.
     fn save_copy(&mut self, path: &Path, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
-        self.out.flush()?;
         let (chunks, touches) = {
             let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
             let chunks: Vec<ChunkMeta> = index.chunks.iter().filter(|c| c.offset >= self.kept_from).copied().collect();
@@ -657,7 +753,7 @@ impl Out {
         // replaced, if it is a file of theirs.
         let file = output::open(path, Existing::Replace, owner)?;
         let mut dst = BufWriter::new(file);
-        let src = self.out.get_ref();
+        let src = &self.file;
         copy_range(src, 0, self.header_len, &mut dst)?;
         copy_range(src, self.kept_from, self.pos, &mut dst)?;
         let shift = self.kept_from - self.header_len;
@@ -674,53 +770,250 @@ impl Out {
         })
     }
 
-    /// Writes the index and the footer.
+    /// Ends the recording as it should: what each event chunk touched, the
+    /// index and the footer. If that fails, the recording stops there.
     fn finish(&mut self) -> Result<()> {
-        // What each event chunk touched, in one chunk before the index.
-        let touches: Vec<(u64, Touches)> = self
+        if let Err(e) = self.end(None) {
+            let stopped = Stopped { why: format!("{e:#}"), events: self.events_end, after: 0, ended: false };
+            if let Ok(mut s) = self.state.stopped.lock() {
+                *s = Some(stopped);
+            }
+            self.state.failed.store(true, Ordering::Release);
+            return self.state.check();
+        }
+        Ok(())
+    }
+
+    /// Writes the end of the recording where its last whole chunk ends:
+    /// with `stopped`, the time and words of a warning of the recorder
+    /// saying why it stopped early, in a chunk of events; then what each
+    /// event chunk touched, the index and the footer. The file is then cut
+    /// where the end ends, which drops what a failed write left after the
+    /// last whole chunk and gives back the room kept beyond. If the end
+    /// cannot be written, the file is cut after its last whole chunk, and
+    /// opening it recovers them all.
+    fn end(&mut self, stopped: Option<(u64, String)>) -> Result<()> {
+        let result = self.write_end(stopped);
+        if result.is_err() {
+            let _ = self.file.set_len(self.pos);
+        }
+        result
+    }
+
+    fn write_end(&mut self, stopped: Option<(u64, String)>) -> Result<()> {
+        let (mut chunks, touches) = self
             .index
             .lock()
             .map(|i| {
                 let mut t: Vec<(u64, Touches)> = i.touches.iter().map(|(&o, t)| (o, (**t).clone())).collect();
                 t.sort_unstable_by_key(|(o, _)| *o);
-                t
+                (i.chunks.clone(), t)
             })
             .unwrap_or_default();
-        if !touches.is_empty() {
-            let raw = postcard::to_stdvec(&touches).context("encoding what the chunks touched")?;
+        let mut bytes = Vec::new();
+        let mut at = self.pos;
+        // At the snapshots level, a chunk of events would make the replay
+        // take the recording for one of events.
+        if let Some((ts, text)) = stopped
+            && self.events
+        {
+            let raw = codec::encode_events(&[Event::warning(ts, Collector::Recorder, text)], ts)?;
+            let compressed = codec::compress(&raw)?;
             let meta = ChunkMeta {
-                offset: 0,
-                kind: ChunkKind::Touches,
-                first_index: 0,
-                count: touches.len() as u32,
-                t_first: 0,
-                t_last: 0,
-                raw_len: 0,
-                comp_len: 0,
-                crc: 0,
+                offset: at,
+                kind: ChunkKind::Events,
+                first_index: self.events_end,
+                count: 1,
+                t_first: ts,
+                t_last: ts,
+                raw_len: raw.len() as u32,
+                comp_len: compressed.len() as u32,
+                crc: crc32fast::hash(&compressed),
             };
-            self.write_chunk(meta, &raw)?;
+            bytes.extend_from_slice(&meta.encode_header());
+            bytes.extend_from_slice(&compressed);
+            chunks.push(meta);
+            at = meta.end();
         }
-        let chunks = self.index.lock().map(|i| i.chunks.clone()).unwrap_or_default();
-        let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
-        let index_offset = self.pos;
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Index,
-            first_index: 0,
-            count: chunks.len() as u32,
-            t_first: 0,
-            t_last: 0,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
-        self.write_chunk(meta, &raw)?;
-        self.out.write_all(&index_offset.to_le_bytes())?;
-        self.out.write_all(FOOTER_MAGIC)?;
-        self.out.flush()?;
+        let end = write_tail(&mut bytes, at, chunks, &touches)?;
+        self.file.write_all_at(&bytes, self.pos)?;
+        self.file.set_len(end)?;
         Ok(())
     }
+}
+
+/// The most bytes of what failed that a recording that stopped early keeps
+/// in its warning: the room for that warning is kept from the start.
+const WHY_MAX: usize = 512;
+
+/// How far beyond what the next chunk needs room is taken at once: one
+/// `fallocate` per MiB written rather than one per chunk, which costs 15 µs
+/// a chunk on ext4 on the development machine. A recording killed before
+/// its end keeps up to that much more on the disk than its size says, with
+/// the room for its end.
+const AHEAD: u64 = 1 << 20;
+
+/// Room on the disk kept for the end of a recording, so that a full disk
+/// still leaves it room to end.
+///
+/// # How
+///
+/// The end (a warning when writing failed, what each event chunk touched,
+/// the index and the footer) is written only at the close, when a full disk
+/// would leave it no room. So before each chunk is written, the disk space
+/// of that chunk and of the end after it is taken with
+/// `fallocate(FALLOC_FL_KEEP_SIZE)`, which allocates past the file's end
+/// without changing its size. A chunk that does not fit is not written:
+/// the end goes where it would have gone, over space already taken. Once
+/// the end is written, the file is cut where it ends (`ftruncate` to its own
+/// size), which gives back the rest.
+///
+/// # Where
+///
+/// - tmpfs, ext4, XFS, btrfs and vfat keep such room, across closing and
+///   opening the file again, and a full disk lets it be written; ext2 and
+///   exfat refuse it (EOPNOTSUPP). There no room is kept, and the end is
+///   written only if the disk still has room for it.
+/// - btrfs stores a file of a few hundred bytes, a recording before its
+///   first chunks, in its metadata, and writing past that needs new space:
+///   a disk already full then leaves such a recording without its end.
+/// - The file size limit (`RLIMIT_FSIZE`, `ulimit -f`) is checked here,
+///   before each chunk: a write past it fails, and asking tmpfs to keep room
+///   past it raises SIGXFSZ, which ends the process.
+struct Room {
+    /// The file's disk space is taken up to here: what was written, and the
+    /// room kept beyond.
+    taken: u64,
+    /// Whether the file system keeps room past a file's end: false once it
+    /// refused.
+    keeps: bool,
+    /// The raw bytes of the index's entries, and of the entries saying what
+    /// each event chunk touched, for the chunks written.
+    index: u64,
+    touches: u64,
+    /// The most a chunk of the warning that ends a recording stopped early
+    /// takes, at the snapshots level none.
+    stopped: u64,
+}
+
+impl Room {
+    fn new(taken: u64, events: bool) -> Room {
+        let stopped = if events {
+            let why = Stopped { why: "x".repeat(WHY_MAX), ..Stopped::default() };
+            let warning = Event::warning(u64::MAX, Collector::Recorder, format!("recording stopped: {why}"));
+            let raw = codec::encode_events(&[warning], u64::MAX).map_or(4096, |r| r.len() as u64);
+            CHUNK_HEADER_LEN + compressed_len_max(raw)
+        } else {
+            0
+        };
+        Room { taken, keeps: true, index: 0, touches: 0, stopped }
+    }
+
+    /// The most bytes the end takes, with entries of `index` and `touches`
+    /// bytes more.
+    fn end_len(&self, index: u64, touches: u64) -> u64 {
+        // A list's length takes at most 10 bytes. The index lists the
+        // chunks of the end too: the warning and the touches.
+        let chunk = |raw: u64| CHUNK_HEADER_LEN + compressed_len_max(raw);
+        let index = 10 + self.index + index + 2 * serialized_len(&CHUNK_META_MAX);
+        self.stopped + chunk(10 + self.touches + touches) + chunk(index) + FOOTER_LEN
+    }
+
+    /// Makes the file's disk space reach `to`, or says why it cannot: the
+    /// disk is full, or the file would pass its size limit.
+    fn take(&mut self, file: &File, to: u64) -> std::io::Result<()> {
+        let limit = file_size_limit();
+        if let Some(limit) = limit
+            && to > limit
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!(
+                    "the file would pass {}, the largest this process may write (RLIMIT_FSIZE, set with ulimit -f)",
+                    mlv_core::units::format_size(limit)
+                ),
+            ));
+        }
+        if !self.keeps || to <= self.taken {
+            return Ok(());
+        }
+        // Ahead when the disk has room, else just what is needed.
+        for want in [to.saturating_add(AHEAD).min(limit.unwrap_or(u64::MAX)), to] {
+            loop {
+                match keep_room(file, self.taken, want - self.taken) {
+                    Ok(()) => {
+                        self.taken = want;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if is_full(&e) && want == to => return Err(e),
+                    Err(e) if is_full(&e) => break,
+                    // Not kept on this file system: written as if it were.
+                    Err(_) => {
+                        self.keeps = false;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The largest index entry: every number at its longest.
+const CHUNK_META_MAX: ChunkMeta = ChunkMeta {
+    offset: u64::MAX,
+    kind: ChunkKind::Touches,
+    first_index: u64::MAX,
+    count: u32::MAX,
+    t_first: u64::MAX,
+    t_last: u64::MAX,
+    raw_len: u32::MAX,
+    comp_len: u32::MAX,
+    crc: u32::MAX,
+};
+
+const FOOTER_LEN: u64 = 16;
+
+/// The bytes `value` takes encoded (postcard).
+fn serialized_len<T: Serialize + ?Sized>(value: &T) -> u64 {
+    postcard::serialize_with_flavor::<T, postcard::ser_flavors::Size, usize>(value, Default::default())
+        .map_or(0, |n| n as u64)
+}
+
+/// The most bytes `raw` bytes take compressed.
+fn compressed_len_max(raw: u64) -> u64 {
+    zstd::zstd_safe::compress_bound(raw as usize) as u64
+}
+
+/// Whether `e` says that the file cannot grow: the disk or the quota is
+/// full, or the file would pass the largest the system allows.
+fn is_full(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG))
+}
+
+/// The largest file this process may write (`RLIMIT_FSIZE`), if it has a
+/// limit.
+fn file_size_limit() -> Option<u64> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into `limit`, which is valid and writable.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) } == 0;
+    (read && limit.rlim_cur != libc::RLIM_INFINITY).then_some(limit.rlim_cur)
+}
+
+/// Allocates the disk space of `[offset, offset + len)` of `file`, past
+/// its end, without changing its size.
+#[cfg(target_os = "linux")]
+fn keep_room(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+    // SAFETY: fallocate on our own open file; it only allocates.
+    let status = unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, offset as libc::off_t, len as libc::off_t) };
+    if status == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn keep_room(_file: &File, _offset: u64, _len: u64) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 /// Chunks handed to the writing thread and not written yet, at most: the
@@ -735,16 +1028,24 @@ impl Writer {
     /// file that exists is replaced only if it is a regular file of the
     /// owner's with one name, unless `cfg.exclusive` refuses it (see
     /// [`output::open`]). Readable too, for a copy of what it keeps
-    /// (`save_copy`).
+    /// (`save_copy`). Room for the end of the recording is kept on the disk
+    /// from the start, so that a write that fails later still leaves the
+    /// file ending properly (see `Room`).
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
         let existing = if cfg.exclusive { Existing::Refuse } else { Existing::Replace };
-        let file = output::open(path, existing, cfg.owner)?;
-        let mut out = BufWriter::new(file);
-        let pos = write_header(&mut out, header)?;
+        let mut file = output::open(path, existing, cfg.owner)?;
+        let mut start = Vec::new();
+        let pos = write_header(&mut start, header)?;
+        file.write_all(&start)?;
         let index: SharedIndex = Arc::new(Mutex::new(Index::default()));
         let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
+        let events = cfg.snapshots_every.is_none();
+        let mut room = Room::new(pos, events);
+        // A disk without room for the end of an empty recording takes no
+        // recording.
+        room.take(&file, pos + room.end_len(0, 0))?;
         let out = Out {
-            out,
+            file,
             header_len: pos,
             pos,
             index: index.clone(),
@@ -752,6 +1053,10 @@ impl Writer {
             forgotten: 0,
             bytes_raw: 0,
             state: state.clone(),
+            room,
+            events,
+            events_end: 0,
+            latest_ns: 0,
         };
         let (jobs, rx) = sync_channel(SINK_DEPTH);
         let thread = std::thread::Builder::new()
@@ -1083,8 +1388,26 @@ impl Writer {
     }
 
     /// Writes the remaining events (at the snapshots level, the last
-    /// state), the index and the footer.
+    /// state), the index and the footer, and waits for the writing thread
+    /// to end. After writing failed, the file was ended already; this
+    /// returns the [`Stopped`] that says how.
     pub fn finish(mut self) -> Result<()> {
+        // The end is asked for even if this fails, so that the file ends
+        // properly with what was written.
+        let handed = self.hand_over_the_rest();
+        let sink = self.sink.take().expect("present until finished");
+        let (tx, rx) = channel();
+        let sent = sink.jobs.send(Job::Finish(tx));
+        drop(sink.jobs);
+        let result = match sent {
+            Ok(()) => rx.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("the thread writing the recording stopped"))),
+            Err(_) => sink.state.check().and(Err(anyhow::anyhow!("the thread writing the recording stopped"))),
+        };
+        let _ = sink.thread.join();
+        result.and(handed)
+    }
+
+    fn hand_over_the_rest(&mut self) -> Result<()> {
         self.flush_events()?;
         if self.cfg.snapshots_every.is_some() && self.last_keyframe.is_none_or(|(_, n)| n < self.model.events_applied())
         {
@@ -1096,16 +1419,7 @@ impl Writer {
                 self.send(Job::Summary(raw))?;
             }
         }
-        let sink = self.sink.take().expect("present until finished");
-        let (tx, rx) = channel();
-        let sent = sink.jobs.send(Job::Finish(tx));
-        drop(sink.jobs);
-        let result = match sent {
-            Ok(()) => rx.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("the thread writing the recording stopped"))),
-            Err(_) => sink.state.check().and(Err(anyhow::anyhow!("the thread writing the recording stopped"))),
-        };
-        let _ = sink.thread.join();
-        result
+        Ok(())
     }
 }
 
