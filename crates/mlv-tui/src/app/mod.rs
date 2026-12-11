@@ -257,6 +257,9 @@ pub struct App {
     pub selection: Option<u64>,
     /// Where the map drew its cells, for the mouse.
     pub grid_hits: Option<GridHits>,
+    /// The map's layout and the overview's granularity, kept while what
+    /// they come from stays the same.
+    layouts: std::cell::RefCell<grid::LayoutMemo>,
     /// The cell a press of the left button went to, while it is held: a
     /// drag from there selects.
     drag_from: Option<u64>,
@@ -385,6 +388,7 @@ impl App {
             search: None,
             selection: None,
             grid_hits: None,
+            layouts: Default::default(),
             drag_from: None,
             wheel_at: None,
             shown: std::cell::Cell::new(None),

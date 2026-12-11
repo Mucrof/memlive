@@ -2,6 +2,8 @@
 //! granularity, the rows on screen), selections, jumps and search, and
 //! what it singles out (the picked block, solo and the diff's baseline).
 
+use std::rc::Rc;
+
 use mlv_core::Vma;
 use mlv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
 use mlv_core::symbols::MappedFile;
@@ -117,6 +119,46 @@ impl LandedOn {
 
 /// Tile side of the Hilbert layout: 8 × 8 cells per tile.
 pub const HILBERT_SIDE: u64 = 8;
+
+/// The map's layout and the overview's granularity, kept from one frame to
+/// the next. Finding the overview's granularity builds a layout at each
+/// power of two until one fits, and each build goes through every mapping:
+/// with thousands of mappings that is milliseconds a frame. Both are made
+/// again only when what they come from changes: the mappings' ranges (their
+/// names and permissions do not count), the granularity, the space on
+/// screen, the arrangement or the scale.
+#[derive(Debug, Default)]
+pub(super) struct LayoutMemo {
+    /// The ranges of the mappings, `[start, end)` in address order, that
+    /// both were made from.
+    ranges: Vec<(u64, u64)>,
+    /// The overview's granularity, with the space and arrangement it fits.
+    fit: Option<(FitKey, u64)>,
+    /// The layout last built, with its geometry and whether it folds gaps.
+    layout: Option<(Geometry, bool, Rc<Layout>)>,
+}
+
+/// What the overview's granularity depends on besides the mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FitKey {
+    /// The arrangement, at the overview's finest granularity.
+    template: Geometry,
+    term_rows: u64,
+    dense: bool,
+    fold: bool,
+}
+
+impl LayoutMemo {
+    /// Forgets what was made from mappings other than `view`'s.
+    fn sync(&mut self, view: &mlv_core::Model) {
+        if !view.vmas().map(|v| (v.start, v.end)).eq(self.ranges.iter().copied()) {
+            self.ranges.clear();
+            self.ranges.extend(view.vmas().map(|v| (v.start, v.end)));
+            self.fit = None;
+            self.layout = None;
+        }
+    }
+}
 
 /// The file name of a path, for messages.
 fn short_path(path: &str) -> &str {
@@ -368,8 +410,43 @@ impl App {
         }
     }
 
-    pub fn layout(&self) -> Layout {
-        Layout::build_at_scale(self.view().vmas().map(|v| (v.start, v.end)), self.geometry(), !self.grid.true_scale)
+    /// The map's layout for the model shown, at the current granularity:
+    /// the one built last while nothing it depends on changed (see
+    /// `LayoutMemo`).
+    pub fn layout(&self) -> Rc<Layout> {
+        let (geom, fold) = (self.geometry(), !self.grid.true_scale);
+        let mut memo = self.layouts.borrow_mut();
+        memo.sync(self.view());
+        if let Some((g, f, layout)) = &memo.layout
+            && (*g, *f) == (geom, fold)
+        {
+            return layout.clone();
+        }
+        let layout = Rc::new(Layout::build_at_scale(memo.ranges.iter().copied(), geom, fold));
+        memo.layout = Some((geom, fold, layout.clone()));
+        layout
+    }
+
+    /// The overview's granularity: the finest from [`FIT_MIN_BYTES_PER_CELL`]
+    /// at which every mapping fits on screen, found again only when the
+    /// mappings, the space or the arrangement changed.
+    fn overview_granularity(&self) -> u64 {
+        let key = FitKey {
+            template: self.geometry().with_bytes_per_cell(FIT_MIN_BYTES_PER_CELL),
+            term_rows: self.grid.term_rows,
+            dense: self.grid.dense,
+            fold: !self.grid.true_scale,
+        };
+        let mut memo = self.layouts.borrow_mut();
+        memo.sync(self.view());
+        if let Some((k, bytes)) = memo.fit
+            && k == key
+        {
+            return bytes;
+        }
+        let bytes = self.fit_granularity(&memo.ranges, FIT_MIN_BYTES_PER_CELL);
+        memo.fit = Some((key, bytes));
+        bytes
     }
 
     /// Whether the whole layout fits on screen.
@@ -396,12 +473,11 @@ impl App {
     /// Re-fits the overview if needed, places the cursor once data exists,
     /// scrolls so that the cursor stays visible and tells the residency
     /// scanner what is on screen. Returns the layout to draw.
-    pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Layout {
+    pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Rc<Layout> {
         self.grid.columns = columns.max(1);
         self.grid.term_rows = term_rows.max(1);
         if self.grid.fit {
-            let ranges: Vec<(u64, u64)> = self.view().vmas().map(|v| (v.start, v.end)).collect();
-            self.grid.bytes_per_cell = self.fit_granularity(&ranges, FIT_MIN_BYTES_PER_CELL);
+            self.grid.bytes_per_cell = self.overview_granularity();
         }
         if self.grid.cursor.is_none() {
             self.grid.cursor = self.view().first_vma().map(|v| v.start);

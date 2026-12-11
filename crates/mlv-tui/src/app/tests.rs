@@ -2,6 +2,7 @@
 //! search, what it tells the residency scanner, the hex view, pausing,
 //! heap walks, and what is refused once the program has ended.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -484,6 +485,54 @@ fn dense_mode_pairs_rows_but_not_gaps() {
     assert_eq!(rows[1], ScreenRow { first: 2, second: None }, "the gap stands alone");
     assert_eq!(rows[2], ScreenRow { first: 3, second: Some(4) });
     assert_eq!(rows[3], ScreenRow { first: 5, second: None });
+}
+
+/// The overview's granularity and the layout are kept from one frame to the
+/// next, and made again once what they come from changes: the mappings, the
+/// space on screen, the arrangement or the scale. After each change they
+/// are what a session that never kept them finds.
+#[test]
+fn the_kept_layout_follows_each_change_it_depends_on() {
+    // What a new session with the same mappings and display settings finds.
+    fn fresh(app: &App, columns: u64, rows: u64) -> (u64, u64) {
+        let mut other = App::new(TargetSummary::default());
+        for v in app.live().vmas() {
+            other.apply_live(Event::new(0, Source::ProcPoll, Body::map(v.clone())));
+        }
+        let g = &app.grid;
+        (other.grid.dense, other.grid.hilbert, other.grid.true_scale) = (g.dense, g.hilbert, g.true_scale);
+        let layout = other.prepare_grid(columns, rows);
+        (other.grid.bytes_per_cell, layout.total_lines())
+    }
+    fn map(app: &mut App, start: u64, end: u64) {
+        let perms = Perms::parse("rw-p").unwrap();
+        let vma =
+            Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind: classify(perms, 0, None), name: None };
+        app.apply_live(Event::new(1, Source::ProcPoll, Body::map(vma)));
+    }
+    let mut app = app_with(&[(0x10000, 0x30000, ""), (0x7f00_0000_0000, 0x7f00_0003_0000, "")]);
+    let check = |app: &mut App, columns: u64, rows: u64, what: &str| {
+        let layout = app.prepare_grid(columns, rows);
+        assert_eq!((app.grid.bytes_per_cell, layout.total_lines()), fresh(app, columns, rows), "after {what}");
+    };
+    check(&mut app, 16, 10, "the first frame");
+    let kept = app.layout();
+    assert!(Rc::ptr_eq(&kept, &app.prepare_grid(16, 10)), "nothing changed, yet the layout was built again");
+    map(&mut app, 0x5555_0000_0000, 0x5555_0100_0000);
+    check(&mut app, 16, 10, "a new mapping");
+    map(&mut app, 0x10000, 0x90000);
+    check(&mut app, 16, 10, "a mapping that grew");
+    app.apply_live(Event::new(2, Source::ProcPoll, Body::unmap(0x5555_0000_0000, 0x100_0000)));
+    check(&mut app, 16, 10, "an unmapped one");
+    check(&mut app, 16, 3, "fewer rows");
+    check(&mut app, 64, 3, "more columns");
+    app.grid.dense = true;
+    check(&mut app, 64, 3, "dense mode");
+    app.grid.hilbert = true;
+    check(&mut app, 64, 3, "the Hilbert layout");
+    app.grid.true_scale = true;
+    check(&mut app, 64, 3, "true scale");
+    assert!(!Rc::ptr_eq(&kept, &app.layout()), "the first layout outlived the changes");
 }
 
 struct FakeMemory(std::collections::HashMap<u64, u64>);
