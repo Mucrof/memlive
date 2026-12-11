@@ -44,8 +44,9 @@ fn page_size() -> u64 {
 /// While eBPF reports every change, /proc snapshots only fill in what
 /// events cannot know (file names of mappings whose descriptor was already
 /// closed, mappings made by the kernel itself at exec, stack growth) and
-/// correct anything missed. Once per second is enough for that.
-const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+/// correct anything missed. Every 2 s is enough for that: reading the maps
+/// of a program with 20 000 mappings takes 20 ms.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Said when the agent traces the allocations and `--min-alloc` was given:
 /// only uprobes leave the small ones out.
@@ -799,8 +800,8 @@ impl Collectors {
             }
         });
         target.events = match (&tracer, why_not.is_empty()) {
-            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 1s", sources.join(" + ")),
-            (Some(_), _) => format!("{} + /proc each 1s", sources.join(" + ")),
+            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 2s", sources.join(" + ")),
+            (Some(_), _) => format!("{} + /proc each 2s", sources.join(" + ")),
             (None, true) => {
                 format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
             }

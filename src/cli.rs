@@ -312,8 +312,8 @@ pub(super) enum Via {
     /// eBPF when running as root and the kernel allows it, else polling.
     Auto,
     /// eBPF tracepoints: every mmap, munmap, mprotect, brk and thread, with
-    /// its thread and exact time. Needs root. /proc is still read once per
-    /// second to name files and to correct anything eBPF could not see.
+    /// its thread and exact time. Needs root. /proc is still read every 2
+    /// seconds to name files and to correct anything eBPF could not see.
     Ebpf,
     /// Polling /proc only (works without root; misses short-lived changes).
     Poll,

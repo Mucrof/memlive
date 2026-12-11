@@ -267,7 +267,7 @@ fn run(pid: u32, cfg: PollConfig, mut child: Option<Child>, tx: SyncSender<Messa
     // then, or until the session ends, as it would have with the poller.
     let finished = finished == Some(true) || watch_for_end(pid, pin, exit, &mut child, &tx, stop, end);
     // A program that ended after the last tick, as the session stopped
-    // (ticks are a second apart when eBPF traces the program), still has
+    // (ticks are two seconds apart when eBPF traces the program), still has
     // its end told, and recorded.
     let finished = finished
         || ended(pid, pin, exit, &mut child).is_some_and(|end| {

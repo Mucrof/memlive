@@ -486,8 +486,8 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
 }
 
 /// A program that ends as its session stops, after the poller last looked
-/// at it (a second before, at most, as root, where eBPF traces), still has
-/// its end in the recording.
+/// at it (two seconds before, at most, as root, where eBPF traces), still
+/// has its end in the recording.
 #[test]
 fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
     let dir = Dir::new("end");
