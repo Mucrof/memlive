@@ -177,6 +177,15 @@ fn read_again(since: Option<Duration>, took: Duration, unknown: bool) -> bool {
     unknown || since.is_none_or(|since| since >= READ_EVERY.max(took * 1000))
 }
 
+/// Whether the program may have mapped or unmapped files since the last
+/// reading of its mappings, its processor time `now` and `then` (as that
+/// reading began; see `mlv_proc::target::cpu_time`): only its own calls do
+/// that, and it did not run while its time stood still. A file renamed
+/// meanwhile names the same frames: files are opened as the very file mapped.
+fn ran_since(now: Option<u64>, then: Option<u64>) -> bool {
+    now.is_none() || now != then
+}
+
 /// The most addresses kept as lying in no mapping; past it, all are
 /// forgotten.
 const MAX_OUTSIDE: usize = 4096;
@@ -416,8 +425,10 @@ fn run(
     let mut over = false;
     let mut program = Program::default();
     let mut files = Files::default();
-    // When they were read last, and what that took.
+    // When they were read last, and what that took; and the process's
+    // processor time as that reading began (see `mlv_proc::target::cpu_time`).
     let (mut read_at, mut took): (Option<Instant>, Duration) = (None, Duration::ZERO);
+    let read_cpu = std::cell::Cell::new(None);
     // Reads the mappings again when due, or at once (`now`), and keeps them
     // if they are the program's: true if they were read and are.
     let mut read = |program: &mut Program, files: &mut Files, over: &mut bool, now: bool| {
@@ -425,6 +436,7 @@ fn run(
             return false;
         }
         let start = Instant::now();
+        read_cpu.set(mlv_proc::target::cpu_time(pid));
         let fresh = refresh(pid, pin, over).is_some_and(|(maps, id)| program.take(maps, id));
         if fresh {
             files.keep(&program.maps);
@@ -441,7 +453,9 @@ fn run(
         let first = match rx.recv_timeout(READ_EVERY) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
-                read(&mut program, &mut files, &mut over, false);
+                if ran_since(mlv_proc::target::cpu_time(pid), read_cpu.get()) {
+                    read(&mut program, &mut files, &mut over, false);
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
@@ -686,6 +700,17 @@ mod tests {
         assert!(read_again(Some(ms(0)), slow, true));
         assert!(!read_again(Some(ms(49_999)), slow, false));
         assert!(read_again(Some(ms(50_000)), slow, false));
+    }
+
+    /// The timed reading waits for the program to have run since the last
+    /// reading began; a time unknown (it ended) counts as run.
+    #[test]
+    fn the_mappings_of_a_program_that_has_not_run_are_not_read_again() {
+        assert!(!ran_since(Some(5), Some(5)));
+        assert!(ran_since(Some(6), Some(5)));
+        assert!(ran_since(None, Some(5)));
+        assert!(ran_since(Some(5), None));
+        assert!(ran_since(None, None));
     }
 
     /// Among 20 000 mappings with gaps between them, each address is found
