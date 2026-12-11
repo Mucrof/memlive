@@ -3,8 +3,30 @@
 //! The interface consumes the same [`Message`] stream whatever produced it,
 //! so the live poller today and recorded sessions later drive it in exactly
 //! the same way.
+//!
+//! # When it draws
+//!
+//! The interface draws a frame when something shown changes, and sleeps in
+//! between (the module `bell` says what wakes it):
+//!
+//! - a key, a click or a resize draws at once;
+//! - an event from the collectors draws within a frame's time (33 ms), but
+//!   the samples they send every second or two whatever happens, and what
+//!   the present gives while the view is paused, within a second;
+//! - what changes with time alone has the frame redrawn when it does
+//!   ([`App::redraw_by`], [`App::chrome_by`]): a clock's next second, a
+//!   message that expires, a flash that fades, a color mode's age that a
+//!   cell outgrows;
+//! - work done beside the interface, and playback, have it come back every
+//!   frame's time while under way ([`App::tick_at`]).
+//!
+//! Most of a frame's work is the map tab's body: the map, or the hex view in
+//! its place. A frame for what lies around it alone, a clock's next second,
+//! a message, a sample the header or the inspector shows, copies the body
+//! from the frame before instead ([`app::BodyPlan`]).
 
 pub mod app;
+mod bell;
 pub mod chunks;
 pub mod eventfilter;
 pub mod flashes;
@@ -28,20 +50,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mlv_core::Message;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
 
 pub use app::{App, TargetSummary};
+pub use bell::wake;
 pub use input::quiet_if_hung_up;
-pub use sessions::{Follow, Processes};
+pub use sessions::{Follow, Processes, ShownKey};
 
+use crate::app::BodyPlan;
 use crate::input::{Next, TermInput};
 
-/// Longest wait for input before checking for new data again. This also
-/// bounds the frame rate at roughly 30 frames per second.
-const INPUT_POLL: Duration = Duration::from_millis(33);
 /// Longest time spent applying events between two frames.
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
 /// Set, from a signal's handler, to have the interface leave as if the user
@@ -52,11 +73,14 @@ pub static LEAVE: AtomicBool = AtomicBool::new(false);
 /// keep that in the recording and the log, which are all that remain to read.
 pub static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
-/// Redraw at least this often, so that transient messages expire on time.
-const IDLE_REDRAW: Duration = Duration::from_millis(250);
 /// Shortest time between two frames drawn for new data alone (input
 /// redraws at once): about 30 frames per second.
 const FRAME: Duration = Duration::from_millis(33);
+/// Longest a change from the collectors waits to be drawn when it is not
+/// drawn at once: the samples they send every second or two, and what the
+/// present gives while the view is paused (the timeline's new data, the
+/// messages not read).
+const SOON: Duration = Duration::from_secs(1);
 
 /// Runs the interface, configured by the caller, until the user quits. The terminal is restored even
 /// when drawing fails, and when the interface panics (see [`take_terminal`]).
@@ -191,56 +215,24 @@ fn event_loop(
     procs: &mut Processes,
     mut follow: Option<&mut dyn Follow>,
 ) -> Result<()> {
-    let mut drawn = None;
-    let mut last_draw = Instant::now();
+    let bell = bell::Bell::get().context("making the interface's wake-up")?;
+    procs.relay().context("passing the collectors' streams on to the interface")?;
+    let mut drawn: Option<Drawn> = None;
+    let mut last_draw: Option<Instant> = None;
     let mut dirty = true;
     let mut last_tick = Instant::now();
     // Read on a thread of its own, so that a terminal that hangs up never
     // holds this one (see `input`).
     let mut input = TermInput::start()?;
     loop {
-        // Apply what arrived since the last frame, but no longer than a
-        // frame's time: under a flood of events the picture still updates
-        // and keys still work, and the stages before wait (the channel is
-        // bounded) rather than pile up events.
-        let flowing = procs.ingest(Instant::now() + APPLY_BUDGET);
-        let before = procs.list.len();
-        procs.follow_children(follow.as_deref_mut());
-        dirty |= procs.list.len() != before;
-        let now = Instant::now();
-        if procs.tick(now - last_tick) {
-            dirty = true;
-        }
-        last_tick = now;
-        let shown = (procs.active, procs.shown().view().generation());
-        let since = last_draw.elapsed();
-        if dirty || (drawn != Some(shown) && since >= FRAME) || since >= IDLE_REDRAW {
-            if let Err(e) = terminal.draw(|f| procs.draw(f)) {
-                // A terminal that hung up takes nothing, and its SIGHUP
-                // asked to leave (see LEAVE). Where SIGHUP is ignored
-                // (`nohup`), the terminal itself says it hung up.
-                if LEAVE.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if input.hung_up() {
-                    HUNG_UP.store(true, Ordering::Relaxed);
-                    return Ok(());
-                }
-                return Err(e.into());
-            }
-            drawn = Some((procs.active, procs.shown().view().generation()));
-            last_draw = Instant::now();
-            dirty = false;
-        }
-        // While events flow, input is only looked at, not waited for: the
-        // stages before wait on this one (the channels are bounded), and a
-        // wait here would hold up the program being watched. Every event
-        // queued is handled before the next frame, so that held-down keys
-        // do not lag behind. A terminal that hung up has memlive leave as
+        // A ring from here on wakes the wait at the end of the loop.
+        bell.arm();
+        // Every event queued is handled before the next frame, so that
+        // held-down keys do not lag behind, and a key that woke the loop is
+        // drawn in this turn. A terminal that hung up has memlive leave as
         // its SIGHUP (which also sets LEAVE) asks.
-        let mut wait = if flowing { Duration::ZERO } else { INPUT_POLL };
         while !procs.quit() && !LEAVE.load(Ordering::Relaxed) {
-            match input.next(wait)? {
+            match input.next(Duration::ZERO)? {
                 Next::HungUp => {
                     HUNG_UP.store(true, Ordering::Relaxed);
                     return Ok(());
@@ -255,10 +247,103 @@ fn event_loop(
                 Next::Event(TermEvent::Mouse(m)) => dirty |= procs.handle_mouse(m),
                 Next::Event(_) => dirty = true,
             }
-            wait = Duration::ZERO;
         }
         if procs.quit() || LEAVE.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        // Apply what arrived since the last frame, but no longer than a
+        // frame's time: under a flood of events the picture still updates
+        // and keys still work, and the stages before wait (the channel is
+        // bounded) rather than pile up events.
+        let flowing = procs.ingest(Instant::now() + APPLY_BUDGET);
+        let before = procs.list.len();
+        procs.follow_children(follow.as_deref_mut());
+        dirty |= procs.list.len() != before;
+        let now = Instant::now();
+        if procs.tick(now - last_tick) {
+            dirty = true;
+        }
+        last_tick = now;
+        let since = last_draw.map(|t| now.duration_since(t));
+        let news = News::since(&drawn, procs);
+        let body_due = procs.redraw_at().is_some_and(|t| t <= now);
+        let due = body_due
+            || procs.chrome_at().is_some_and(|t| t <= now)
+            || (news.changed && since.is_none_or(|s| s >= FRAME))
+            || (news.unseen && since.is_none_or(|s| s >= SOON));
+        if dirty || due {
+            // A frame for time or samples alone draws the map tab's body
+            // only when it said it would go stale by then, and keeps what it
+            // draws for the next such frame.
+            procs.plan_body(match (dirty || news.changed, body_due) {
+                (true, _) => BodyPlan::Draw,
+                (false, true) => BodyPlan::DrawAndKeep,
+                (false, false) => BodyPlan::Reuse,
+            });
+            if let Err(e) = terminal.draw(|f| procs.draw(f)) {
+                // A terminal that hung up takes nothing, and its SIGHUP
+                // asked to leave (see LEAVE). Where SIGHUP is ignored
+                // (`nohup`), the terminal itself says it hung up.
+                if LEAVE.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if input.hung_up() {
+                    HUNG_UP.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
+            drawn = Some(Drawn::of(procs));
+            last_draw = Some(Instant::now());
+            dirty = false;
+        }
+        // While events flow, the loop goes straight back to them: the
+        // stages before wait on this one (the channels are bounded), and a
+        // wait here would hold up the program being watched.
+        if flowing {
+            continue;
+        }
+        // Otherwise it sleeps until the bell rings (a key, data, a signal),
+        // the terminal hangs up, or the next moment something shown changes
+        // with time, or a change held back is due.
+        let now = Instant::now();
+        let mut wake = [procs.redraw_at(), procs.chrome_at(), procs.tick_at(now)].into_iter().flatten().min();
+        if let Some(last) = last_draw {
+            let news = News::since(&drawn, procs);
+            let held = [news.changed.then_some(last + FRAME), news.unseen.then_some(last + SOON)];
+            wake = wake.into_iter().chain(held.into_iter().flatten()).min();
+        }
+        bell.wait(wake.map(|t| t.saturating_duration_since(now)), input.fd());
+    }
+}
+
+/// What a frame showed, to tell what changed since.
+struct Drawn {
+    /// What is drawn at once when it changes.
+    shown: ShownKey,
+    /// Everything the collectors sent.
+    live: u64,
+}
+
+impl Drawn {
+    fn of(procs: &Processes) -> Drawn {
+        Drawn { shown: procs.shown_key(), live: procs.live_generation() }
+    }
+}
+
+/// What changed since a frame.
+struct News {
+    /// Something drawn at once: a frame within a frame's time.
+    changed: bool,
+    /// Something the collectors sent: a frame within a second.
+    unseen: bool,
+}
+
+impl News {
+    fn since(drawn: &Option<Drawn>, procs: &Processes) -> News {
+        match drawn {
+            Some(d) => News { changed: d.shown != procs.shown_key(), unseen: d.live != procs.live_generation() },
+            None => News { changed: true, unseen: true },
         }
     }
 }

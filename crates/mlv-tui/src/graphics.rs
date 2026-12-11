@@ -260,7 +260,8 @@ impl MinimapImage {
     /// The image for `area`, made again by `make` (given its size in
     /// pixels) when the area or the cell's size changed, or when the
     /// model's `generation` changed and the last one is older than
-    /// [`REFRESH`]; then `draw` gets it.
+    /// [`REFRESH`]; then `draw` gets it. Returns when an image drawn behind
+    /// its model is to be made again, for the frame then.
     pub fn with(
         &self,
         g: Graphics,
@@ -268,7 +269,7 @@ impl MinimapImage {
         generation: u64,
         make: impl FnOnce(u32, u32) -> RgbImage,
         draw: impl FnOnce(&Protocol),
-    ) {
+    ) -> Option<Instant> {
         let (cell, w, h) = image_size(g, area);
         let mut slot = self.0.borrow_mut();
         let stale = slot.as_ref().is_none_or(|m| {
@@ -277,7 +278,7 @@ impl MinimapImage {
         if stale {
             *slot = None;
             if w == 0 || h == 0 {
-                return;
+                return None;
             }
             let image = DynamicImage::ImageRgb8(make(w, h));
             let size = Size::new(area.width, area.height);
@@ -290,6 +291,7 @@ impl MinimapImage {
         if let Some(m) = slot.as_ref() {
             draw(&m.protocol);
         }
+        slot.as_ref().filter(|m| m.generation != generation).map(|m| m.at + REFRESH)
     }
 }
 

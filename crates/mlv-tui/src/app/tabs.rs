@@ -47,12 +47,16 @@ pub struct MappingsTab {
     pub sort: SortKey,
 }
 
+/// The arenas per thread, when they were found, and in which state of the
+/// model shown: its count of events and the moment of its last.
+pub type FoundArenas = (Instant, heapview::ThreadArenas, (u64, u64));
+
 /// The Threads tab's state.
 pub struct ThreadsTab {
     pub selected: usize,
-    /// The arenas per thread, and when they were found: they are found
-    /// again at most twice a second.
-    pub arenas: RefCell<Option<(Instant, heapview::ThreadArenas)>>,
+    /// The arenas last found: they are found again at most twice a second,
+    /// once the model shown changed.
+    pub arenas: RefCell<Option<FoundArenas>>,
 }
 
 /// The Sites tab's state.

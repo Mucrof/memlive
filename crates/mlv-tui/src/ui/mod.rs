@@ -24,7 +24,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Tabs};
 
-use crate::app::{App, PromptKind, Tab};
+use crate::app::{App, BodyPlan, PromptKind, Tab};
 use crate::history::Mode;
 use crate::paint::Seen;
 use crate::palette::to_color;
@@ -112,10 +112,18 @@ pub fn scrub(buf: &mut Buffer) {
 /// Draws `app` into `area` of the frame (all of it but the process bar,
 /// when several processes are shown).
 pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
+    // What goes stale with time is found again as this frame draws it: what
+    // lies around the body always, the body when it is drawn.
+    app.forget_chrome();
     // The session drawn is the one shown: a collector of heat starts once
     // its mode has been shown long enough, which the frames tell.
     app.sync_focus(true);
+    // What the frame does with the map tab's body, as the loop planned it:
+    // drawn unless planned otherwise.
+    let plan = app.body_plan.replace(BodyPlan::Draw);
     if app.time_view.is_some() {
+        app.forget_redraw();
+        app.kept_body.borrow_mut().take();
         // The full-screen timeline takes the place of the tab and the
         // panel.
         let [header, tabs, body, status] =
@@ -143,18 +151,12 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     .areas(area);
     // The body goes first: drawing the grid re-fits the granularity, which
     // the header then reports.
+    if app.tab != Tab::Map {
+        app.kept_body.borrow_mut().take();
+        app.forget_redraw();
+    }
     match app.tab {
-        Tab::Map => {
-            if body.width >= MIN_WIDTH_FOR_INSPECTOR {
-                let side_width = inspector_width(app, body.width);
-                let [grid, side] =
-                    Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
-                let seen = draw_map_body(f, grid, app);
-                draw_inspector(f, side, app, &seen);
-            } else {
-                draw_map_body(f, body, app);
-            }
-        }
+        Tab::Map => draw_map_tab(f, body, app, plan),
         Tab::Mappings => draw_mappings(f, body, app),
         Tab::Sites => draw_sites(f, body, app),
         Tab::Stats => draw_stats(f, body, app),
@@ -168,6 +170,65 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     draw_tabs(f, tabs, app);
     timeview::draw_panel(f, timeline, app);
     draw_status(f, status, app);
+}
+
+/// The map tab: the map, or the hex view in its place, and the inspector
+/// beside it when there is room. The map is copied from the frame that kept
+/// it when the loop planned so and the room for it is the same; the
+/// inspector is drawn anew, with what that map showed.
+fn draw_map_tab(f: &mut Frame, body: Rect, app: &mut App, plan: BodyPlan) {
+    let (map, side) = if body.width >= MIN_WIDTH_FOR_INSPECTOR {
+        let side_width = inspector_width(app, body.width);
+        let [map, side] = Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
+        (map, Some(side))
+    } else {
+        (body, None)
+    };
+    let kept = app.kept_body.take().filter(|(kept, _)| plan == BodyPlan::Reuse && kept.area == map);
+    let (kept, seen) = match kept {
+        // A map reused still goes stale when it said it would.
+        Some((kept, seen)) => {
+            paste(f.buffer_mut(), &kept);
+            (Some(kept), seen)
+        }
+        None => {
+            app.forget_redraw();
+            let seen = draw_map_body(f, map, app);
+            // Kept for frames that change nothing in it; any other frame
+            // that draws it leaves none kept, so that none older is used.
+            ((plan != BodyPlan::Draw).then(|| copy_area(f.buffer_mut(), map)), seen)
+        }
+    };
+    if let Some(side) = side {
+        draw_inspector(f, side, app, &seen);
+    }
+    *app.kept_body.borrow_mut() = kept.map(|kept| (kept, seen));
+}
+
+/// The cells of `area` of `buf`, copied a row at a time.
+fn copy_area(buf: &Buffer, area: Rect) -> Buffer {
+    let mut kept = Buffer::empty(area);
+    if !area.is_empty() {
+        let width = area.width as usize;
+        for y in area.top()..area.bottom() {
+            let (from, to) = (buf.index_of(area.x, y), kept.index_of(area.x, y));
+            kept.content[to..to + width].clone_from_slice(&buf.content[from..from + width]);
+        }
+    }
+    kept
+}
+
+/// Puts the cells `kept` holds back where they were copied from.
+fn paste(buf: &mut Buffer, kept: &Buffer) {
+    let area = kept.area;
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width as usize;
+    for y in area.top()..area.bottom() {
+        let (from, to) = (kept.index_of(area.x, y), buf.index_of(area.x, y));
+        buf.content[to..to + width].clone_from_slice(&kept.content[from..from + width]);
+    }
 }
 
 /// What the map draws, for the legend.
@@ -248,18 +309,34 @@ fn signed_size(v: i64) -> String {
     }
 }
 
+/// The time from `from` to `to`, as a clock shows it: while `to` moves with
+/// the present (`moving`), in whole seconds, and the screen is drawn again
+/// as the next one begins; otherwise in tenths.
+pub(crate) fn clock(app: &App, from: u64, to: u64, moving: bool) -> String {
+    const S: u64 = 1_000_000_000;
+    let ns = to.saturating_sub(from);
+    if moving {
+        app.chrome_by_ns(from.saturating_add((ns / S + 1) * S));
+        format!("{}s", ns / S)
+    } else {
+        format!("{:.1}s", ns as f64 / 1e9)
+    }
+}
+
 /// "▶ ×2 +12.3s" and friends: where the view stands in time.
 pub(crate) fn time_state(app: &App) -> String {
-    let at = app.timeline.rel(app.playhead());
-    // How far the view is behind the present. The present keeps moving while
-    // the view is paused, so this keeps growing, as it should.
-    let behind = (app.timeline.rel(app.shared_present()) - at).max(0.0);
+    let playhead = app.playhead();
+    let at = app.timeline.rel(playhead);
+    let moving = app.time_moves();
     // Held (`T`): nothing that counts on while the clock runs.
     if app.timeline_held() {
         let what = if matches!(app.mode, Mode::Frozen(_)) { "PAUSED" } else { "PAST" };
         let icon = if matches!(app.mode, Mode::History { playing: true, .. }) { "▶" } else { "❚❚" };
         return format!("{icon} {what} +{at:.1}s, timeline held (T)");
     }
+    // How far the view is behind the present. The present keeps moving while
+    // the view is paused, so this keeps growing, as it should.
+    let behind = || clock(app, playhead, app.shared_present(), moving);
     match &app.mode {
         Mode::History { playing, speed } => {
             let icon = if *playing { "▶" } else { "❚❚" };
@@ -267,11 +344,11 @@ pub(crate) fn time_state(app: &App) -> String {
             if app.replay {
                 format!("{icon} REPLAY{speed} +{at:.1}s")
             } else {
-                format!("{icon} PAST{speed} −{behind:.1}s behind live")
+                format!("{icon} PAST{speed} −{} behind live", behind())
             }
         }
-        Mode::Frozen(_) => format!("❚❚ PAUSED −{behind:.1}s behind live"),
-        Mode::Live => format!("● LIVE +{at:.1}s"),
+        Mode::Frozen(_) => format!("❚❚ PAUSED −{} behind live", behind()),
+        Mode::Live => format!("● LIVE +{}", clock(app, app.timeline.first().unwrap_or(playhead), playhead, moving)),
     }
 }
 

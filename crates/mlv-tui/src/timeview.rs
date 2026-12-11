@@ -16,7 +16,7 @@ use ratatui::widgets::Block;
 use crate::app::App;
 use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
-use crate::ui::{CURSOR_RGB, clip, dim, faint, format_count, put, time_state};
+use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, put, time_state};
 
 /// The narrowest window the full-screen timeline zooms in to.
 pub const MIN_SPAN_NS: u64 = 100_000_000;
@@ -29,6 +29,10 @@ const NAME_W: u16 = 5;
 
 /// The longest name of a mark drawn.
 const LABEL_MAX: usize = 24;
+
+/// How often at most the full-screen timeline is drawn again while its
+/// window follows the present: a frame's time.
+const FOLLOW_MIN: std::time::Duration = std::time::Duration::from_millis(33);
 
 const LEVELS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
@@ -304,12 +308,13 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
     let watch =
         app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
-    let mut title = format!(
-        " timeline · {} · session {:.1}s{}{watch} ",
-        time_state(app),
-        tl.rel(app.timeline_end()),
-        recording_note(app)
-    );
+    // The session's length follows the present unless the timeline holds
+    // still.
+    let session = match tl.first() {
+        Some(first) => clock(app, first, app.timeline_end(), app.time_moves() && !app.timeline_held()),
+        None => "0.0s".to_string(),
+    };
+    let mut title = format!(" timeline · {} · session {session}{}{watch} ", time_state(app), recording_note(app));
     // The keys that move in time, named, as many as fit on the border.
     for (keys, what) in TIME_KEYS {
         let more = format!("· {keys} {what} ");
@@ -547,12 +552,21 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     } else {
         format!(" · {} a column", length(cols.span / cols.n as u64))
     };
+    // Following the present, the window moves with it: drawn again once it
+    // has moved by a column, at most a frame's time apart and at least a
+    // second; the session's length then as a clock shows it.
+    let moving = app.time_moves() && !app.timeline_held();
+    let following = moving && view.end.is_none();
+    if following {
+        let column = (cols.span / cols.n.max(1) as u64).clamp(FOLLOW_MIN.as_nanos() as u64, 1_000_000_000);
+        app.redraw_by(std::time::Instant::now() + std::time::Duration::from_nanos(column));
+    }
+    let of = if moving { clock(app, start, present, true) } else { length(present - start) };
     let title = format!(
-        " timeline · {} · {} to {} of {}{detail}{} ",
+        " timeline · {} · {} to {} of {of}{detail}{} ",
         time_state(app),
         at(from.saturating_sub(start), step / 10),
         at(to.saturating_sub(start), step / 10),
-        length(present - start),
         if view.fitted { " · scale fitted to the view (a)" } else { "" },
     );
     let block = Block::bordered().title(title).border_style(faint());

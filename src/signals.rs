@@ -5,9 +5,11 @@
 //! started is stopped, and recordings are finished. Without the handler,
 //! either signal would end memlive at once and leave those behind.
 //!
-//! The handler only sets a flag. The modes poll it where they already watch
-//! for the user quitting: the interface's event loop (through
-//! `mlv_tui::LEAVE`), and `record` and `serve` through their own loops.
+//! The handler only sets a flag, and wakes the interface's loop, which may
+//! be asleep until something changes (`mlv_tui::wake`). The modes look at
+//! the flag where they already watch for the user quitting: the interface's
+//! event loop (through `mlv_tui::LEAVE`), and `record` and `serve` through
+//! their own loops.
 //!
 //! A terminal that hangs up also leaves its descriptors dead. The interface
 //! notices that directly, since it polls its terminal for the hang-up, and
@@ -29,7 +31,7 @@ pub fn leave_on(flag: &'static AtomicBool, signals: &[libc::c_int]) {
     FLAG.store(flag as *const AtomicBool as *mut AtomicBool, Ordering::Release);
     for &signal in signals {
         // SAFETY: sigaction with valid structures; the handler only stores
-        // into an atomic and reads this thread's errno.
+        // into atomics, sends a byte and reads this thread's errno.
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 || old.sa_sigaction == libc::SIG_IGN {
@@ -55,6 +57,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
         if let Some(flag) = FLAG.load(Ordering::Acquire).as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
+        mlv_tui::wake();
         *libc::__errno_location() = errno;
     }
 }

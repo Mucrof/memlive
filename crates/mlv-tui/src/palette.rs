@@ -151,6 +151,12 @@ impl ColorMode {
         cycle[if forward { after } else { before } % n]
     }
 
+    /// Whether a collector works only while the mode is shown: write heat,
+    /// access heat and the copy-on-write scan.
+    pub fn collected(self) -> bool {
+        matches!(self, ColorMode::Writes | ColorMode::Accesses | ColorMode::Sharing)
+    }
+
     /// Whether the mode colors heap blocks rather than mappings.
     pub fn is_heap(self) -> bool {
         matches!(
@@ -371,13 +377,31 @@ pub enum HeatAge {
 }
 
 impl HeatAge {
+    /// The newest step of the heat modes: a cell written or used up to this
+    /// long ago. Heat is collected in rounds, so it reaches a little over a
+    /// second.
+    pub const HEAT_RECENT_NS: u64 = 1_500_000_000;
+    /// The newest step of the age mode: a block allocated up to a second ago.
+    pub const AGE_RECENT_NS: u64 = 1_000_000_000;
+    /// Where the two older steps end, for both.
+    const OLDER_NS: [u64; 2] = [10_000_000_000, 60_000_000_000];
+
     pub fn of(written: Option<u64>, now: u64) -> HeatAge {
         match written.map(|t| now.saturating_sub(t)) {
-            Some(ns) if ns <= 1_500_000_000 => HeatAge::Second,
-            Some(ns) if ns <= 10_000_000_000 => HeatAge::TenSeconds,
-            Some(ns) if ns <= 60_000_000_000 => HeatAge::Minute,
+            Some(ns) if ns <= Self::HEAT_RECENT_NS => HeatAge::Second,
+            Some(ns) if ns <= Self::OLDER_NS[0] => HeatAge::TenSeconds,
+            Some(ns) if ns <= Self::OLDER_NS[1] => HeatAge::Minute,
             _ => HeatAge::Older,
         }
+    }
+
+    /// When something of time `t`, whose newest step lasts `recent`, moves
+    /// on to an older step after `now`; never once it is in the oldest.
+    pub fn next_step(t: u64, now: u64, recent: u64) -> Option<u64> {
+        [recent, Self::OLDER_NS[0], Self::OLDER_NS[1]]
+            .into_iter()
+            .map(|end| t.saturating_add(end).saturating_add(1))
+            .find(|&at| at > now)
     }
 
     pub fn rgb(self) -> (u8, u8, u8) {
@@ -393,9 +417,9 @@ impl HeatAge {
     /// second, 10 seconds, minute, or longer ago.
     pub fn since(born: u64, now: u64) -> HeatAge {
         match now.saturating_sub(born) {
-            ns if ns <= 1_000_000_000 => HeatAge::Second,
-            ns if ns <= 10_000_000_000 => HeatAge::TenSeconds,
-            ns if ns <= 60_000_000_000 => HeatAge::Minute,
+            ns if ns <= Self::AGE_RECENT_NS => HeatAge::Second,
+            ns if ns <= Self::OLDER_NS[0] => HeatAge::TenSeconds,
+            ns if ns <= Self::OLDER_NS[1] => HeatAge::Minute,
             _ => HeatAge::Older,
         }
     }
@@ -997,6 +1021,29 @@ mod tests {
         assert_eq!(ColorMode::Age.next(true, false), ColorMode::Size);
         assert_eq!(ColorMode::Size.next(true, false), ColorMode::Kind);
         assert!(ColorMode::Age.is_heap() && ColorMode::Size.is_heap());
+    }
+
+    /// Each step ends at a moment of its own: the first moment of the next
+    /// step is when a frame is due, and once in the oldest none is.
+    #[test]
+    fn heat_and_age_know_when_they_step_down() {
+        let s = 1_000_000_000u64;
+        let t = 10 * s;
+        assert_eq!(HeatAge::next_step(t, t, HeatAge::HEAT_RECENT_NS), Some(t + 1_500_000_001));
+        assert_eq!(HeatAge::next_step(t, 12 * s, HeatAge::HEAT_RECENT_NS), Some(20 * s + 1));
+        assert_eq!(HeatAge::next_step(t, 30 * s, HeatAge::AGE_RECENT_NS), Some(70 * s + 1));
+        assert_eq!(HeatAge::next_step(t, 71 * s, HeatAge::AGE_RECENT_NS), None);
+        let mut now = t;
+        while let Some(at) = HeatAge::next_step(t, now, HeatAge::AGE_RECENT_NS) {
+            assert_ne!(HeatAge::since(t, at - 1), HeatAge::since(t, at), "no step at {at}");
+            now = at;
+        }
+        let mut now = t;
+        while let Some(at) = HeatAge::next_step(t, now, HeatAge::HEAT_RECENT_NS) {
+            assert_ne!(HeatAge::of(Some(t), at - 1), HeatAge::of(Some(t), at), "no step at {at}");
+            now = at;
+        }
+        assert_eq!(HeatAge::of(Some(t), now), HeatAge::Older);
     }
 
     #[test]

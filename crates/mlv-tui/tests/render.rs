@@ -1176,3 +1176,64 @@ fn text_from_the_program_cannot_drive_the_terminal() {
     }
     assert!(shown > 0, "the text is shown, without what was taken out");
 }
+
+/// How long from now until the first frame `app` asked for, for its map or
+/// for what lies around it, if any.
+fn redraw_in(app: &App) -> Option<std::time::Duration> {
+    let at = [app.redraw_at(), app.chrome_at()].into_iter().flatten().min();
+    at.map(|t| t.saturating_duration_since(std::time::Instant::now()))
+}
+
+/// What changes on the map with time alone has the frame drawn again when
+/// it does, while the moment shown follows a present that moves: a flash
+/// fades a frame at a time, and in the age mode a block's cell steps to
+/// "10 s" a second after the block was born, before the clock's next
+/// second. Paused, neither moves.
+#[test]
+fn the_map_asks_for_frames_as_flashes_fade_and_blocks_age() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    const MS: u64 = 1_000_000;
+    let now = Rc::new(Cell::new(2400 * MS));
+    let clock = now.clone();
+    let mut app = sample_app().with_clock(move || clock.get());
+    let arena = 0x7f00_0000_0000u64;
+    let traced = |ts: u64, body| Event { ts_ns: ts, tid: 4242, src: Source::Agent, body };
+    app.ingest(Message::Events(vec![
+        traced(1000 * MS, Body::HeapTraced { from_start: true }),
+        traced(1500 * MS, Body::Alloc { addr: arena + 0x10, size: 4000, stack: 0 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(arena);
+    app.color_mode = mlv_tui::palette::ColorMode::Age;
+    render(&mut app, 140, 40);
+    // Born at 1.5 s, the block's cell steps at 2.5 s, before the clock's
+    // next second at 3 s.
+    let step = redraw_in(&app).expect("the age step asks for a frame");
+    assert!(step <= Duration::from_millis(101) && step > Duration::from_millis(50), "{step:?}");
+    // A flash fades a frame at a time.
+    app.color_mode = mlv_tui::palette::ColorMode::Kind;
+    app.grid.flashes = true;
+    app.ingest(Message::Events(vec![traced(2350 * MS, Body::Alloc { addr: arena + 0x2000, size: 64, stack: 0 })]));
+    render(&mut app, 140, 40);
+    let fade = redraw_in(&app).expect("a fading flash asks for a frame");
+    assert!(fade <= Duration::from_millis(40), "{fade:?}");
+    // Once faded, the clock's next second is all that is asked for.
+    now.set(3600 * MS);
+    render(&mut app, 140, 40);
+    let next = redraw_in(&app).expect("the clock asks for its next second");
+    assert!(next > Duration::from_millis(300), "{next:?}");
+    // Paused with the timeline held still, the moment shown stands still: a
+    // block born just under a second before it does not step.
+    app.color_mode = mlv_tui::palette::ColorMode::Age;
+    app.ingest(Message::Events(vec![traced(3550 * MS, Body::Alloc { addr: arena + 0x3000, size: 64, stack: 0 })]));
+    now.set(4500 * MS);
+    let key = |c| ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char(c));
+    app.handle_key(key(' '));
+    app.handle_key(key('T'));
+    render(&mut app, 140, 40);
+    let paused = redraw_in(&app);
+    assert!(paused.is_none_or(|d| d > Duration::from_millis(500)), "{paused:?}");
+}

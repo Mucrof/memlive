@@ -72,28 +72,44 @@ impl ViewKey {
 #[derive(Debug, Default)]
 pub struct LegendMemory {
     view: Option<ViewKey>,
-    /// Every hue listed, with when it was last drawn.
+    /// Every hue listed, with when it was last on screen.
     recent: HashMap<Hue, Instant>,
     /// The hues listed in the last frame, when there was no room for all:
     /// they keep their place unless another covers much more of the screen.
     shown: HashSet<Hue>,
+    /// The hues the last frame drew. A frame is drawn only when something
+    /// changes, so they stayed on screen until the next one.
+    drawn: HashSet<Hue>,
 }
 
 impl LegendMemory {
     /// The hues to list, with the number of cells drawn in each this frame:
-    /// those drawn, and while the view stays where it is, those drawn
+    /// those drawn, and while the view stays where it is, those on screen
     /// in the last [`LINGER`].
     fn listed(&mut self, view: ViewKey, seen: &Seen, now: Instant) -> Vec<(Hue, u64)> {
         if self.view.as_ref() != Some(&view) {
             self.view = Some(view);
             self.recent.clear();
             self.shown.clear();
+            self.drawn.clear();
+        }
+        for hue in self.drawn.drain() {
+            self.recent.insert(hue, now);
         }
         for hue in seen.hues.keys() {
             self.recent.insert(hue.clone(), now);
+            self.drawn.insert(hue.clone());
         }
         self.recent.retain(|_, drawn| now.saturating_duration_since(*drawn) <= LINGER);
         self.recent.keys().map(|h| (h.clone(), seen.hues.get(h).copied().unwrap_or(0))).collect()
+    }
+
+    /// When the first hue listed though no longer drawn stops being listed:
+    /// the frame then lists one fewer.
+    fn expires(&self) -> Option<Instant> {
+        let lingering = self.recent.iter().filter(|(h, _)| !self.drawn.contains(*h));
+        // Just past the moment: one exactly [`LINGER`] old is still listed.
+        lingering.map(|(_, at)| *at + LINGER + std::time::Duration::from_millis(1)).min()
     }
 }
 
@@ -175,6 +191,9 @@ pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) 
 
     let mut memory = app.legend.borrow_mut();
     let mut listed = memory.listed(ViewKey::of(app), seen, now);
+    if let Some(at) = memory.expires() {
+        app.chrome_by(at);
+    }
     listed.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)));
     let hues: Vec<&Hue> = listed.iter().map(|(h, _)| h).collect();
 
@@ -388,9 +407,18 @@ mod tests {
         let (buffer, vector) = (site("make_buffer", 0), site("make_vector", 1));
         let now = Instant::now();
         lines(&app, &seen(&[(buffer.clone(), 10), (vector.clone(), 10)]), 40, 20, now);
-        let later = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, now + Duration::from_secs(1));
+        assert_eq!(app.legend.borrow().expires(), None, "nothing lingers while everything is drawn");
+        // A frame comes only when something changes: what the frame before
+        // drew stayed on screen until this one, and lingers from here.
+        let then = now + Duration::from_secs(5);
+        let later = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, then);
         assert!(text(&later).iter().any(|l| l.ends_with("make_buffer")), "still listed: {:?}", text(&later));
-        let gone = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, now + LINGER + Duration::from_secs(1));
+        let goes = then + LINGER + Duration::from_millis(1);
+        assert_eq!(app.legend.borrow().expires(), Some(goes));
+        assert_eq!(app.chrome_at(), Some(goes), "the frame that drops it is not asked for");
+        let kept = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, then + LINGER);
+        assert!(text(&kept).iter().any(|l| l.ends_with("make_buffer")), "dropped early: {:?}", text(&kept));
+        let gone = lines(&app, &seen(&[(vector.clone(), 10)]), 40, 20, goes);
         assert!(!text(&gone).iter().any(|l| l.ends_with("make_buffer")), "expired: {:?}", text(&gone));
         // Moving the view lists what is on screen at once.
         lines(&app, &seen(&[(buffer.clone(), 10), (vector.clone(), 10)]), 40, 20, now);

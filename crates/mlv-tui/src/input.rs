@@ -13,10 +13,23 @@
 //! A thread caught there never leaves: the interface would keep the core
 //! busy, never act on SIGHUP, and leave the program it started running.
 //! So crossterm is only ever called on a thread of its own, which sends
-//! what it reads over a channel. The interface waits on that channel, and
-//! polls the terminal itself for a hangup, which a poll reports without
-//! reading. A reader thread caught in crossterm's loop then spins only
-//! until memlive exits, which it does once the interface has left.
+//! what it reads over a channel and rings the interface's bell
+//! ([`crate::bell`]). The interface polls the terminal itself for a
+//! hangup, which a poll reports without reading. A reader thread caught in
+//! crossterm's loop then spins only until memlive exits, which it does once
+//! the interface has left.
+//!
+//! The reader sleeps in an epoll of its own until the terminal sends
+//! something, rather than in crossterm's poll with a timeout, which would
+//! wake it every few milliseconds to see whether to stop. It watches the
+//! terminal edge-triggered, as crossterm's own epoll does: crossterm may
+//! leave bytes unread until more come, and a level-triggered wait would
+//! wake for them again and again. Beside the terminal it watches a socket
+//! that a resize's SIGWINCH sends on, since crossterm learns of resizes
+//! from that signal and not from the terminal, and on which it is told to
+//! stop. It then takes everything crossterm can give without waiting. A
+//! terminal that reports a hangup is not read at all: crossterm would read
+//! its end for ever.
 //!
 //! A hangup found here also points standard output and error at
 //! `/dev/null` ([`quiet_if_hung_up`]), as SIGHUP's handler does. Where
@@ -25,19 +38,17 @@
 //! when a write fails, and a second panic in the panic hook would abort
 //! memlive, its program left running and its recording unfinished.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event};
-
-/// How long the reader waits for input before it looks whether it should
-/// stop: the longest a [`TermInput`] dropped waits for its thread.
-const READER_POLL: Duration = Duration::from_millis(50);
 
 /// Events read but not yet taken: a reader that gets ahead of the interface
 /// waits once this many are queued.
@@ -55,13 +66,16 @@ pub(crate) enum Next {
 }
 
 /// The terminal's input, read by a thread of its own (see the module's
-/// header). Dropping it stops the thread, within [`READER_POLL`], unless
-/// the terminal hung up and the thread is caught in crossterm.
+/// header). Dropping it stops the thread at once, unless the terminal hung
+/// up and the thread is caught in crossterm.
 pub(crate) struct TermInput {
     events: Receiver<std::io::Result<Event>>,
-    /// The descriptor crossterm reads, polled here for a hangup.
-    fd: InputFd,
+    /// The descriptor crossterm reads, polled here for a hangup, and by
+    /// the reader for input.
+    fd: Arc<InputFd>,
     stop: Arc<AtomicBool>,
+    /// The socket that wakes the reader to stop.
+    nudge: UnixStream,
     reader: Option<JoinHandle<()>>,
     hung_up: bool,
 }
@@ -71,21 +85,23 @@ impl TermInput {
     pub(crate) fn start() -> Result<TermInput> {
         let (tx, events) = sync_channel(QUEUED);
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let reader = std::thread::Builder::new().name("mlv-input".into()).spawn(move || {
-            while !stopped.load(Ordering::Relaxed) {
-                let read = match event::poll(READER_POLL) {
-                    Ok(false) => continue,
-                    Ok(true) => event::read(),
-                    Err(e) => Err(e),
-                };
-                let failed = read.is_err();
-                if tx.send(read).is_err() || failed {
-                    return;
-                }
-            }
-        })?;
-        Ok(TermInput { events, fd: InputFd::new(), stop, reader: Some(reader), hung_up: false })
+        let fd = Arc::new(InputFd::new());
+        let (nudge, nudged) = UnixStream::pair()?;
+        // Neither end ever blocks: a full socket already wakes the reader.
+        nudge.set_nonblocking(true)?;
+        nudged.set_nonblocking(true)?;
+        let resized = nudge.try_clone()?;
+        let (stopped, tty) = (stop.clone(), fd.clone());
+        let reader = std::thread::Builder::new()
+            .name("mlv-input".into())
+            .spawn(move || read_terminal(&tx, &stopped, &tty, &nudged, resized))?;
+        Ok(TermInput { events, fd, stop, nudge, reader: Some(reader), hung_up: false })
+    }
+
+    /// The descriptor the terminal's input comes from, which reports a
+    /// hangup to a poll.
+    pub(crate) fn fd(&self) -> RawFd {
+        self.fd.raw()
     }
 
     /// The next event, waiting up to `timeout` for one, or the terminal's
@@ -146,13 +162,119 @@ pub fn quiet_if_hung_up() {
     }
 }
 
+/// The reader's thread: sends what the terminal gives to `tx` until `stop`
+/// or a hangup.
+fn read_terminal(
+    tx: &SyncSender<std::io::Result<Event>>,
+    stop: &AtomicBool,
+    tty: &InputFd,
+    nudged: &UnixStream,
+    resized: UnixStream,
+) {
+    // What crossterm has already. Its first poll sets up its own handler of
+    // SIGWINCH.
+    if !take(tx, stop) {
+        return;
+    }
+    // A resize reaches crossterm as SIGWINCH, on a socket of its own that
+    // this reader does not watch. The signal sends on the reader's socket
+    // too, after crossterm's, which was registered first: once the reader
+    // wakes, the resize is there for crossterm to give.
+    let resize = signal_hook::low_level::pipe::register_raw(libc::SIGWINCH, resized.as_raw_fd()).ok();
+    if let Err(e) = wait_and_take(tx, stop, tty, nudged) {
+        let _ = tx.send(Err(e));
+        crate::bell::wake();
+    }
+    if let Some(resize) = resize {
+        signal_hook::low_level::unregister(resize);
+    }
+    // `resized` closes only now that no signal sends on it.
+    drop(resized);
+}
+
+/// Sends `tx` everything crossterm has or can read without waiting,
+/// ringing the interface's bell after each. False once the reader is to
+/// stop: told to, or its interface gone or the terminal failing.
+fn take(tx: &SyncSender<std::io::Result<Event>>, stop: &AtomicBool) -> bool {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let read = match event::poll(Duration::ZERO) {
+            Ok(false) => return true,
+            Ok(true) => event::read(),
+            Err(e) => Err(e),
+        };
+        let failed = read.is_err();
+        let sent = tx.send(read).is_ok();
+        crate::bell::wake();
+        if !sent || failed {
+            return false;
+        }
+    }
+}
+
+/// Sleeps until the terminal sends something new or hangs up, a resize, or
+/// a nudge, then takes what crossterm gives; until the reader is to stop.
+fn wait_and_take(
+    tx: &SyncSender<std::io::Result<Event>>,
+    stop: &AtomicBool,
+    tty: &InputFd,
+    nudged: &UnixStream,
+) -> std::io::Result<()> {
+    const TERMINAL: u64 = 0;
+    const NUDGE: u64 = 1;
+    // SAFETY: epoll_create1 with a valid flag.
+    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor was just made, and nothing else owns it.
+    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
+    let watched = [(tty.raw(), libc::EPOLLIN | libc::EPOLLET, TERMINAL), (nudged.as_raw_fd(), libc::EPOLLIN, NUDGE)];
+    for (fd, events, token) in watched {
+        let mut ev = libc::epoll_event { events: events as u32, u64: token };
+        // SAFETY: adds an open descriptor to the epoll set, with a valid
+        // event.
+        if unsafe { libc::epoll_ctl(ep.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 2];
+    loop {
+        // SAFETY: waits for at most as many events as `ready` holds. A
+        // signal that interrupts it brings the loop round again.
+        let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), ready.as_mut_ptr(), ready.len() as i32, -1) };
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // A terminal that hung up is readable for ever, and crossterm would
+        // read it for ever: the interface finds the hangup on its own.
+        let hung_up = ready[..n.max(0) as usize].iter().any(|ev| {
+            let (events, token) = (ev.events, ev.u64);
+            token == TERMINAL && events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0
+        });
+        if hung_up {
+            crate::bell::wake();
+            return Ok(());
+        }
+        let mut buf = [0u8; 64];
+        // SAFETY: recv into a buffer of its length, without waiting.
+        while unsafe { libc::recv(nudged.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+        if !take(tx, stop) {
+            return Ok(());
+        }
+    }
+}
+
 impl Drop for TermInput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = (&self.nudge).write(&[1]);
         // A reader that may be caught in crossterm's loop is left to
-        // memlive's exit; one that is not stops within READER_POLL, before
-        // anything else reads the terminal (the interface after the picker
-        // asks the terminal what it can draw, reading its answers itself).
+        // memlive's exit; one that is not stops at once, before anything
+        // else reads the terminal (the interface after the picker asks the
+        // terminal what it can draw, reading its answers itself).
         if let Some(reader) = self.reader.take()
             && !self.hung_up
             && !self.fd.hung_up()
@@ -177,11 +299,14 @@ impl InputFd {
         }
     }
 
+    fn raw(&self) -> RawFd {
+        self.0.as_ref().map_or(libc::STDIN_FILENO, |f| f.as_raw_fd())
+    }
+
     /// Whether the terminal's other end has closed. A poll for no events
     /// reports only that (or an error), and reads nothing.
     fn hung_up(&self) -> bool {
-        let fd = self.0.as_ref().map_or(libc::STDIN_FILENO, |f| f.as_raw_fd());
-        let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+        let mut p = libc::pollfd { fd: self.raw(), events: 0, revents: 0 };
         // SAFETY: polls one descriptor; `p` is a valid buffer.
         let n = unsafe { libc::poll(&mut p, 1, 0) };
         n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0

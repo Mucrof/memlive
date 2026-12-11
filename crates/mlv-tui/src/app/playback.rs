@@ -99,6 +99,19 @@ impl App {
         }
     }
 
+    /// Whether the present moves on its own, with the clock: in a live
+    /// session while the process runs, as [`App::present`] follows it.
+    pub fn present_moves(&self) -> bool {
+        self.clock.is_some() && self.live.exited().is_none() && self.timeline.start.is_some()
+    }
+
+    /// Whether what this session shows of the present moves with time: its
+    /// own present, or that of another process sharing its clock (see
+    /// [`App::shared_moves`]).
+    pub fn time_moves(&self) -> bool {
+        self.present_moves() || self.shared_moves
+    }
+
     /// The present of every process sharing this one's clock: the latest
     /// of their presents (see [`App::shared_end`]), this one's alone
     /// otherwise.

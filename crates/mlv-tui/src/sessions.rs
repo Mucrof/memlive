@@ -10,8 +10,13 @@
 //! them, every timeline spans them all, and the moment the process shown shows
 //! (the present, a pause, a moment of the past) is the one every process shows,
 //! so that `P` shows the next process at the same moment.
+//!
+//! While the interface runs, each stream reaches it through a relay, a thread
+//! that passes each message on and rings the interface's bell (the module
+//! `bell`): the interface sleeps until something comes, rather than look at
+//! every stream many times a second.
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Message, Model};
@@ -121,6 +126,37 @@ pub struct Processes {
     /// Recordings made on different boots of a machine cannot: their
     /// clocks have nothing in common.
     pub shared_clock: bool,
+    /// The streams reach the interface through relays that ring its bell,
+    /// those of children that start later too (see [`Processes::relay`]).
+    relayed: bool,
+}
+
+/// What the screen shows, in short, as [`Processes::shown_key`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownKey {
+    active: usize,
+    /// Each session's [`App::shown_key`], and when several are shown, the
+    /// state their entries in the bar show.
+    sessions: Vec<((u64, u64), u8)>,
+}
+
+/// Passes `rx`'s messages on through a thread that rings the interface's
+/// bell after each, and once the stream has ended. The relay holds at most
+/// one message more than the stream: the stages before still wait for the
+/// interface when it falls behind.
+fn relay(rx: Receiver<Message>) -> std::io::Result<Receiver<Message>> {
+    let (tx, relayed) = sync_channel(1);
+    std::thread::Builder::new().name("mlv-relay".into()).stack_size(64 << 10).spawn(move || {
+        for msg in rx {
+            if tx.send(msg).is_err() {
+                return;
+            }
+            crate::bell::wake();
+        }
+        drop(tx);
+        crate::bell::wake();
+    })?;
+    Ok(relayed)
 }
 
 impl Processes {
@@ -134,9 +170,22 @@ impl Processes {
             told_follow: false,
             keep_ended: KEEP_ENDED,
             shared_clock: true,
+            relayed: false,
         };
         p.sync_focus();
         p
+    }
+
+    /// Has every stream, and those of children that start later, reach the
+    /// interface through a relay that rings its bell (see the module's
+    /// documentation). The interface's loop does so as it starts.
+    pub(crate) fn relay(&mut self) -> std::io::Result<()> {
+        for p in &mut self.list {
+            let (_, idle) = std::sync::mpsc::channel();
+            p.rx = relay(std::mem::replace(&mut p.rx, idle))?;
+        }
+        self.relayed = true;
+        Ok(())
     }
 
     /// The session shown.
@@ -166,7 +215,7 @@ impl Processes {
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => {
                         p.ended = true;
-                        p.app.stream_ended = true;
+                        p.app.end_stream();
                     }
                 }
                 if Instant::now() >= deadline {
@@ -186,6 +235,19 @@ impl Processes {
     pub fn follow_children(&mut self, mut follow: Option<&mut (dyn Follow + '_)>) {
         if let Some(f) = follow.as_deref_mut() {
             for (pid, result) in f.started() {
+                let result = match result {
+                    Ok((app, rx)) if self.relayed => match relay(rx) {
+                        Ok(rx) => Ok((app, rx)),
+                        Err(e) => {
+                            // Its interface goes first: it holds senders its
+                            // collectors wait for when they stop.
+                            drop(app);
+                            f.unfollow(pid);
+                            Err(format!("no thread to pass its stream on: {e}"))
+                        }
+                    },
+                    other => other,
+                };
                 self.take_session(pid, result);
             }
             // Children that exited need no collectors any more.
@@ -356,16 +418,69 @@ impl Processes {
         dirty
     }
 
+    /// What the next frame does with the map tab's body of the session
+    /// shown (see [`crate::app::BodyPlan`]).
+    pub fn plan_body(&self, plan: crate::app::BodyPlan) {
+        self.list[self.active].app.body_plan.set(plan);
+    }
+
+    /// When what lies around the map tab's body goes stale by itself (see
+    /// [`App::chrome_by`]).
+    pub fn chrome_at(&self) -> Option<Instant> {
+        self.list[self.active].app.chrome_at()
+    }
+
+    /// What the screen shows, in short: when it differs from what it was at
+    /// the last frame, a frame is due at once.
+    pub fn shown_key(&self) -> ShownKey {
+        let moment = self.moment();
+        let several = self.list.len() > 1;
+        let sessions = self
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let state = if several { entry_state(p, i == self.active, moment) } else { 0 };
+                (p.app.shown_key(), state)
+            })
+            .collect();
+        ShownKey { active: self.active, sessions }
+    }
+
+    /// Changes with anything any collector sends: the frame after one
+    /// shows what changed and was not drawn at once (see
+    /// [`App::shown_key`]).
+    pub fn live_generation(&self) -> u64 {
+        self.list.iter().map(|p| p.app.live_generation()).sum()
+    }
+
+    /// When the frame drawn last goes stale by itself (see
+    /// [`App::redraw_by`]).
+    pub fn redraw_at(&self) -> Option<Instant> {
+        self.list[self.active].app.redraw_at()
+    }
+
+    /// When the loop must come back though nothing may wake it: for a
+    /// session's tick (see [`App::tick_at`]), and for children whose
+    /// sessions are starting.
+    pub fn tick_at(&self, now: Instant) -> Option<Instant> {
+        let sessions = self.list.iter().filter_map(|p| p.app.tick_at(now));
+        let pending = (!self.pending.is_empty()).then_some(now + crate::app::BUSY_POLL);
+        sessions.chain(pending).min()
+    }
+
     /// Gives every process the span of time they share, and brings those
     /// not shown to the moment the one shown shows. True when one moved.
     fn share_clock(&mut self) -> bool {
         let origin = self.list.iter().filter_map(|p| p.app.timeline.start).min();
         let end = self.list.iter().map(|p| p.app.present()).max().unwrap_or(0);
+        let moves = self.list.iter().any(|p| p.app.present_moves());
         let moment = self.list[self.active].app.moment();
         let mut moved = false;
         for (i, p) in self.list.iter_mut().enumerate() {
             p.app.timeline.origin = origin;
             p.app.shared_end = end;
+            p.app.shared_moves = moves;
             if i != self.active && p.synced != Some(moment) {
                 p.app.follow_moment(moment);
                 moved = true;
@@ -509,27 +624,46 @@ impl Processes {
     }
 }
 
+/// The state a process's entry in the bar shows, as a number, for
+/// [`Processes::shown_key`]: its place in [`STATES`], and whether it is the
+/// one shown.
+fn entry_state(p: &Process, shown: bool, moment: Option<Moment>) -> u8 {
+    state(p, moment) as u8 * 2 + u8::from(shown)
+}
+
+/// The states of a process in the bar.
+const STATES: [(&str, Color); 5] =
+    [("○", Color::DarkGray), ("■", Color::Red), ("■", Color::DarkGray), ("●", Color::Green), ("❚❚", Color::Yellow)];
+
+/// A process's state in the bar, as its place in [`STATES`]: not started
+/// yet at the moment shown, exited, its stream ended, following the
+/// present, or paused.
+fn state(p: &Process, moment: Option<Moment>) -> usize {
+    let app = &p.app;
+    let model = if app.following() { app.live() } else { app.view() };
+    let not_yet = matches!(moment, Some(Moment::At(t)) if app.timeline.start.is_some_and(|s| t < s));
+    if not_yet {
+        0
+    } else if model.exited().is_some() {
+        1
+    } else if p.ended && !app.replay {
+        // Nothing more will come (a replay has no stream to end).
+        2
+    } else {
+        match app.mode {
+            Mode::Live => 3,
+            Mode::Frozen(_) | Mode::History { .. } => 4,
+        }
+    }
+}
+
 /// A process's entry in the bar: its state, pid and name. A session that
 /// follows the present says whether the process runs now; one that shows
 /// a moment of the past, whether it ran then, or had not started yet
 /// (`moment`, when the clock is shared).
 fn entry(p: &Process, shown: bool, moment: Option<Moment>) -> Vec<Span<'static>> {
     let app = &p.app;
-    let model = if app.following() { app.live() } else { app.view() };
-    let not_yet = matches!(moment, Some(Moment::At(t)) if app.timeline.start.is_some_and(|s| t < s));
-    let (glyph, color) = if not_yet {
-        ("○", Color::DarkGray)
-    } else if model.exited().is_some() {
-        ("■", Color::Red)
-    } else if p.ended && !app.replay {
-        // Nothing more will come (a replay has no stream to end).
-        ("■", Color::DarkGray)
-    } else {
-        match app.mode {
-            Mode::Live => ("●", Color::Green),
-            Mode::Frozen(_) | Mode::History { .. } => ("❚❚", Color::Yellow),
-        }
-    };
+    let (glyph, color) = STATES[state(p, moment)];
     let t = &app.target;
     let name = ui::clip(&t.name, 20);
     let style =
@@ -539,4 +673,43 @@ fn entry(p: &Process, shown: bool, moment: Option<Moment>) -> Vec<Span<'static>>
         Span::styled(glyph, Style::new().fg(color)),
         Span::styled(format!(" {} {name} ", t.pid), style),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use mlv_core::{Counters, Event, Source};
+
+    use super::*;
+    use crate::TargetSummary;
+    use crate::bell::{Bell, tests_lock};
+
+    /// Through its relay, a message reaches the interface and rings its
+    /// bell, and so does the stream's end, which the session then shows.
+    #[test]
+    fn a_relayed_stream_rings_the_bell_and_ends() {
+        let _lock = tests_lock();
+        let bell = Bell::get().unwrap();
+        let (quiet, _other) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut procs = Processes::new(vec![(App::new(TargetSummary::default()), rx)]);
+        procs.relay().unwrap();
+        bell.arm();
+        let rss = Counters { rss: 1 << 20, ..Default::default() };
+        tx.send(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::Counters(rss))])).unwrap();
+        let t = Instant::now();
+        bell.wait(Some(Duration::from_secs(10)), quiet.as_raw_fd());
+        assert!(t.elapsed() < Duration::from_secs(5), "the message did not ring the bell");
+        assert!(procs.ingest(Instant::now() + Duration::from_secs(1)), "the message was not passed on");
+        assert_eq!(procs.list[0].app.live().counters().rss, 1 << 20);
+        bell.arm();
+        drop(tx);
+        let t = Instant::now();
+        bell.wait(Some(Duration::from_secs(10)), quiet.as_raw_fd());
+        assert!(t.elapsed() < Duration::from_secs(5), "the stream's end did not ring the bell");
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        assert!(procs.list[0].app.stream_ended, "the stream's end was not seen");
+    }
 }

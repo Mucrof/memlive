@@ -16,6 +16,9 @@ postcard = { version = "1", features = ["use-std"] }
 # The pixel minimap, where the terminal says it can show images.
 ratatui-image = { version = "11.1", default-features = false, features = ["crossterm"] }
 libc.workspace = true
+# What tells the terminal's reader of a resize (crossterm hears of it
+# through SIGWINCH too).
+signal-hook = "0.3"
 image = { version = "0.25", default-features = false }
 
 [dev-dependencies]

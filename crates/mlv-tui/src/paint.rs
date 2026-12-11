@@ -216,6 +216,12 @@ pub struct Painter<'a> {
     arenas: HashMap<u64, ArenaId>,
     /// The moment shown, against which write heat is measured.
     now: u64,
+    /// The moment shown follows the present, which moves with time: the
+    /// heat and age steps then change without an event.
+    moving: bool,
+    /// The earliest moment after `now` at which a cell drawn moves on to an
+    /// older step of heat or age, while `moving`.
+    next_step: std::cell::Cell<Option<u64>>,
     pub seen: Seen,
 }
 
@@ -244,7 +250,25 @@ impl<'a> Painter<'a> {
             pool_names: HashMap::new(),
             arenas: HashMap::new(),
             now: app.playhead(),
+            moving: app.following() && app.time_moves(),
+            next_step: std::cell::Cell::new(None),
             seen: Seen::default(),
+        }
+    }
+
+    /// The earliest moment a cell drawn so far changes its step of heat or
+    /// age, if one will as time passes (see [`HeatAge::next_step`]).
+    pub fn next_step(&self) -> Option<u64> {
+        self.next_step.get()
+    }
+
+    /// Notes when a cell of time `t`, whose newest step lasts `recent`,
+    /// moves on to an older step of heat or age.
+    fn note_step(&self, t: Option<u64>, recent: u64) {
+        if let Some(t) = t.filter(|_| self.moving)
+            && let Some(at) = HeatAge::next_step(t, self.now, recent)
+        {
+            self.next_step.set(Some(self.next_step.get().map_or(at, |n| n.min(at))));
         }
     }
 
@@ -281,13 +305,19 @@ impl<'a> Painter<'a> {
                 None => Hue::Anonymous,
             },
             ColorMode::Pages => Hue::Page(PageState::dominant(&cell.pages, mapped_pages)),
-            ColorMode::Writes => Hue::Written(HeatAge::of(cell.written, self.now)),
+            ColorMode::Writes => {
+                self.note_step(cell.written, HeatAge::HEAT_RECENT_NS);
+                Hue::Written(HeatAge::of(cell.written, self.now))
+            }
             // A cell seen used lately says so even if it is not watched any
             // more; one never seen used is cold only if it was watched.
-            ColorMode::Accesses => match HeatAge::of(cell.accessed, self.now) {
-                HeatAge::Older if !cell.access_tracked => Hue::NotTracked,
-                age => Hue::Accessed(age),
-            },
+            ColorMode::Accesses => {
+                self.note_step(cell.accessed, HeatAge::HEAT_RECENT_NS);
+                match HeatAge::of(cell.accessed, self.now) {
+                    HeatAge::Older if !cell.access_tracked => Hue::NotTracked,
+                    age => Hue::Accessed(age),
+                }
+            }
             ColorMode::Sharing => Sharing::dominant(&cell.sharing).map_or(Hue::NotTracked, Hue::Shared),
             ColorMode::Site
             | ColorMode::Thread
@@ -390,6 +420,7 @@ impl<'a> Painter<'a> {
                     // (its size is known).
                     Some((_, al)) if app.color_mode == ColorMode::Age && untraced(al.stack) => Hue::Untraced,
                     Some((_, al)) if app.color_mode == ColorMode::Age => {
+                        self.note_step(Some(al.born_ns), HeatAge::AGE_RECENT_NS);
                         Hue::Born(HeatAge::since(al.born_ns, self.now))
                     }
                     Some((_, al)) => Hue::Sized(SizeClass::of(al.size)),

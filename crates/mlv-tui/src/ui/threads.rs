@@ -42,13 +42,21 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
     let spark_peak = spark.values().flatten().copied().fold(0.0, f64::max).max(1e-9);
     // Which arena holds each thread's live bytes: a walk over every block,
-    // so done at most twice a second.
+    // so done at most twice a second, and once more when the model shown
+    // changed since: its count of events, or the moment of its last.
     let arenas = {
         let mut cache = app.threads.arenas.borrow_mut();
-        if cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= std::time::Duration::from_millis(500)) {
-            *cache = Some((std::time::Instant::now(), crate::heapview::thread_arenas(view)));
+        let every = std::time::Duration::from_millis(500);
+        let state = (view.generation(), view.last_ts_ns());
+        if cache.as_ref().is_none_or(|(at, _, of)| *of != state && at.elapsed() >= every) {
+            *cache = Some((std::time::Instant::now(), crate::heapview::thread_arenas(view), state));
         }
-        cache.as_ref().map(|(_, a)| a.clone()).unwrap_or_default()
+        if let Some((at, _, of)) = cache.as_ref()
+            && *of != state
+        {
+            app.redraw_by(*at + every);
+        }
+        cache.as_ref().map(|(_, a, _)| a.clone()).unwrap_or_default()
     };
     const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let rows: Vec<Row> = view

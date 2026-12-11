@@ -36,6 +36,10 @@ const BEHIND: f64 = 0.45;
 /// address, sixteen bytes and their text.
 pub(super) const HEX_VIEW_WIDTH: u16 = 89;
 
+/// How often the bytes of the program are read again while the hex view
+/// shows them: four times a second.
+const REREAD: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let mut seen = Seen { hex: true, ..Seen::default() };
     // The block's size does not depend on its title.
@@ -46,6 +50,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     // In the past, the contents kept at a mark, named where they cannot be
     // missed.
     let source = app.hex_source();
+    let present = matches!(source, HexSource::Present);
     let title_style = match source {
         HexSource::Present => faint(),
         _ => Style::new().fg(Color::Yellow),
@@ -68,6 +73,11 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     };
     let block = Block::bordered().title(Span::styled(title, title_style)).border_style(faint());
     f.render_widget(block, area);
+    // The program's bytes change without an event saying so: while they are
+    // read from the program, they are read again a few times a second.
+    if present && app.memory.is_some() && app.live().exited().is_none() {
+        app.redraw_by(std::time::Instant::now() + REREAD);
+    }
     // One read per page per frame: of pages in RAM in the present, of the
     // capture shown in the past. The pages of the lines shown, those of
     // the size words of chunks reaching into them, and the page after the

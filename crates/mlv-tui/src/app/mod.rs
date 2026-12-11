@@ -52,6 +52,27 @@ pub use tabs::{EventsTab, HelpTab, MallocTab, MappingsTab, SitesTab, SortKey, Th
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
+/// What a frame does with the map tab's body: the map, or the hex view in
+/// its place. Drawing it is most of a frame's work; a frame for what lies
+/// around it alone (a clock's next second, a message's expiry, a sample the
+/// header or the inspector shows) need not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyPlan {
+    /// Draw it.
+    #[default]
+    Draw,
+    /// Draw it, and keep it for a frame that changes nothing in it.
+    DrawAndKeep,
+    /// Copy it from the frame that kept it last, if the space is the same:
+    /// nothing it shows changed since.
+    Reuse,
+}
+
+/// How often the loop comes back to work done beside the interface while it
+/// is under way (a pointer scan, a biography, the samples of a replay, a
+/// child's session starting), and to playback: a frame's time.
+pub const BUSY_POLL: Duration = Duration::from_millis(33);
+
 /// How long a mode of heat or sharing must be shown before its collector
 /// starts. Pressing `c` on the way to another mode passes through them, and
 /// the collector of recent writes costs the program a page fault for each
@@ -296,6 +317,9 @@ pub struct App {
     /// where every one's timeline ends; zero otherwise. A child that exited, or
     /// whose recording ends earlier, still draws the span of the others.
     pub shared_end: u64,
+    /// When several processes share one clock: the present of one of them
+    /// moves with time, and so `shared_end`.
+    pub shared_moves: bool,
     /// Samples of a replayed recording's model, for its curves, read in a
     /// thread of their own (see [`crate::history::sample_recording`]).
     samples: Option<Receiver<Sample>>,
@@ -321,6 +345,26 @@ pub struct App {
     log: Option<crate::messages::MessageLog>,
     /// The user quit: the collectors are stopping.
     pub stopping: bool,
+    /// Counts changes to what is shown that come neither from the model
+    /// shown nor from a key: a message on the status line, the stream's end.
+    changes: u64,
+    /// Counts the events applied to the present that are drawn at once: all
+    /// but the samples collectors send every second or two (see
+    /// [`drawn_soon`]), which the next frame shows.
+    prompt_events: u64,
+    /// When the frame drawn last goes stale by itself, as time passes: a
+    /// flash that fades, a cell's next step of heat or age. Drawing sets it
+    /// (see [`App::redraw_by`]).
+    redraw_at: std::cell::Cell<Option<Instant>>,
+    /// The same for what lies around the map tab's body: a clock's next
+    /// second, a message that expires, a color the legend lets go (see
+    /// [`App::chrome_by`]).
+    chrome_at: std::cell::Cell<Option<Instant>>,
+    /// What the next frame does with the map tab's body; the loop decides.
+    pub body_plan: std::cell::Cell<BodyPlan>,
+    /// The map tab's body as the frame that kept it drew it, with where,
+    /// and what it drew, for the legend and the inspector beside it.
+    pub(crate) kept_body: std::cell::RefCell<Option<(ratatui::buffer::Buffer, crate::paint::Seen)>>,
     pub mappings: MappingsTab,
     pub threads: ThreadsTab,
     pub sites: SitesTab,
@@ -402,6 +446,7 @@ impl App {
             mode_seen: std::cell::Cell::new(None),
             held_at: None,
             shared_end: 0,
+            shared_moves: false,
             samples: None,
             watch: None,
             flashes: Flashes::default(),
@@ -414,6 +459,12 @@ impl App {
             exit_ledger: None,
             log: None,
             stopping: false,
+            changes: 0,
+            prompt_events: 0,
+            redraw_at: std::cell::Cell::new(None),
+            chrome_at: std::cell::Cell::new(None),
+            body_plan: Default::default(),
+            kept_body: Default::default(),
             mappings: MappingsTab { selected: 0, sort: SortKey::Address },
             threads: ThreadsTab { selected: 0, arenas: Default::default() },
             sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },
@@ -622,6 +673,9 @@ impl App {
                         self.flashes.observe(&self.live, &e);
                     }
                     let said = self.message_of(&e);
+                    if !drawn_soon(&e.body) {
+                        self.prompt_events += 1;
+                    }
                     self.live.apply_ref(&e);
                     // What the model draws from a heap walk, the parts it
                     // left out, is said as the warnings that come as
@@ -741,7 +795,10 @@ impl App {
         }
     }
 
-    /// Updates [`App::heap_rate`] about once per second.
+    /// Updates [`App::heap_rate`] about once per second. Drawing calls it:
+    /// while the rate shown may change, the frame a second after the last
+    /// measure measures it again, so that a program that stopped calling
+    /// is seen to.
     pub fn update_rates(&mut self) {
         let t = self.live.heap().total();
         let calls = t.allocs + t.frees + self.live.heap().frees_of_unknown;
@@ -752,6 +809,11 @@ impl App {
             }
             None => self.rate_sample = Some((Instant::now(), calls)),
             _ => {}
+        }
+        if let Some((at, before)) = self.rate_sample
+            && (self.heap_rate > 0.0 || calls != before)
+        {
+            self.chrome_by(at + Duration::from_secs(1));
         }
     }
 
@@ -799,15 +861,124 @@ impl App {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+        self.changes += 1;
     }
 
+    /// The message on the status line, until it expires. Asked while
+    /// drawing, it has the next frame drawn when it expires.
     pub fn status(&self) -> Option<&str> {
-        self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL).map(|(s, _)| s.as_str())
+        let (text, at) = self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL)?;
+        self.chrome_by(*at + STATUS_TTL);
+        Some(text.as_str())
     }
 
     /// Clears the status line, as Esc does, so that it shows the hints.
     pub fn clear_status(&mut self) {
         self.status = None;
+        self.changes += 1;
+    }
+
+    /// The collectors are gone: nothing more will arrive (see
+    /// [`App::stream_ended`]).
+    pub fn end_stream(&mut self) {
+        self.stream_ended = true;
+        self.changes += 1;
+    }
+
+    /// What the frame shows, in short: a frame is due when this differs from
+    /// what it was when the last one was drawn. Following the present, the
+    /// samples collectors send every second or two do not count: a frame
+    /// within a second shows them (see [`App::live_generation`]).
+    pub fn shown_key(&self) -> (u64, u64) {
+        let data = if self.following() { self.prompt_events } else { self.view().generation() };
+        (data, self.changes)
+    }
+
+    /// The present's count of events applied, which changes with anything
+    /// the collectors send: a frame within a second shows what changed
+    /// unseen (see [`App::shown_key`]), and what the present gives while the
+    /// view is paused, such as the timeline's new data.
+    pub fn live_generation(&self) -> u64 {
+        self.live.generation()
+    }
+
+    /// Has the frame drawn last redrawn by `at`, when something in the tab
+    /// drawn changes by then without an event or a key: drawing calls this
+    /// for each such thing, and the loop sleeps until the earliest. What
+    /// lies around the tab says so with [`App::chrome_by`].
+    pub fn redraw_by(&self, at: Instant) {
+        self.redraw_at.set(Some(self.redraw_at.get().map_or(at, |t| t.min(at))));
+    }
+
+    /// [`App::redraw_by`] for a moment on the events' clock, which only
+    /// moves on its own in a live session.
+    pub(crate) fn redraw_by_ns(&self, t: u64) {
+        if let Some(at) = self.instant_of(t) {
+            self.redraw_by(at);
+        }
+    }
+
+    /// [`App::redraw_by`] for what lies around the map tab's body: the
+    /// header, the tabs, the inspector, the timeline and the status line. A
+    /// frame due for that alone keeps the body as it was (see
+    /// [`BodyPlan`]).
+    pub fn chrome_by(&self, at: Instant) {
+        self.chrome_at.set(Some(self.chrome_at.get().map_or(at, |t| t.min(at))));
+    }
+
+    /// [`App::chrome_by`] for a moment on the events' clock.
+    pub(crate) fn chrome_by_ns(&self, t: u64) {
+        if let Some(at) = self.instant_of(t) {
+            self.chrome_by(at);
+        }
+    }
+
+    /// When the events' clock reaches `t`, in a live session.
+    fn instant_of(&self, t: u64) -> Option<Instant> {
+        let clock = self.clock.as_ref()?;
+        Some(Instant::now() + Duration::from_nanos(t.saturating_sub(clock())))
+    }
+
+    /// When what lies around the map tab's body goes stale (see
+    /// [`App::chrome_by`]).
+    pub fn chrome_at(&self) -> Option<Instant> {
+        self.chrome_at.get()
+    }
+
+    /// When the frame drawn last goes stale (see [`App::redraw_by`]).
+    pub fn redraw_at(&self) -> Option<Instant> {
+        self.redraw_at.get()
+    }
+
+    /// A frame draws the map tab's body, or another tab: what the body
+    /// drawn before found to go stale goes with it.
+    pub(crate) fn forget_redraw(&self) {
+        self.redraw_at.set(None);
+    }
+
+    /// The same for what lies around the map tab's body (see
+    /// [`App::chrome_by`]).
+    pub(crate) fn forget_chrome(&self) {
+        self.chrome_at.set(None);
+    }
+
+    /// When the loop must come back for this session's tick, though nothing
+    /// may wake it: while playing, while work done beside the interface is
+    /// under way, while something waits to be sent, and when the next wrong
+    /// free settles (see [`heapview::ERROR_SETTLE_NS`]).
+    pub fn tick_at(&self, now: Instant) -> Option<Instant> {
+        let playing = matches!(self.mode, Mode::History { playing: true, .. });
+        let reading = matches!(&self.findings, Some(f) if matches!(f.state, FindingsState::Working(_)))
+            || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
+            || self.samples.is_some();
+        if playing || reading || !self.outbox.is_empty() {
+            return Some(now + BUSY_POLL);
+        }
+        let clock = self.clock.as_ref()?;
+        let present = clock();
+        let settles = self.live.heap().errors().iter().map(|e| e.ts_ns.saturating_add(heapview::ERROR_SETTLE_NS));
+        let next = settles.filter(|&t| t > present).min()?;
+        Some(now + Duration::from_nanos(next - present))
     }
 
     /// Says on the status line the wrong frees that settled since the last
@@ -842,6 +1013,9 @@ impl App {
             }
         };
         let settled = shown && now.duration_since(since) >= HEAT_SETTLE;
+        if shown && !settled && self.color_mode.collected() {
+            self.chrome_by(since + HEAT_SETTLE);
+        }
         if let Some(focus) = &self.focus {
             focus.set_heat(settled && self.color_mode == ColorMode::Writes);
             focus.set_access_heat(settled && self.color_mode == ColorMode::Accesses);
@@ -879,4 +1053,12 @@ impl App {
         self.grid = other.grid.clone();
         self.keyed = std::cell::RefCell::new(other.keyed.borrow().clone());
     }
+}
+
+/// Whether an event is one of the samples collectors send every second or
+/// two whatever happens, which the next frame may show: what tracing costs,
+/// a sample of each mapping's memory (smaps), a comparison with /proc. Every
+/// other event is drawn at once.
+fn drawn_soon(body: &Body) -> bool {
+    matches!(body, Body::TracerCost { .. } | Body::Usage(_) | Body::Synced { .. })
 }

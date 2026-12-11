@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mlv_core::focus::Focus;
 use mlv_core::memory::MemoryReader;
@@ -535,6 +535,175 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
     assert!(!Rc::ptr_eq(&kept, &app.layout()), "the first layout outlived the changes");
 }
 
+/// The samples collectors send every second or two whatever happens (what
+/// tracing costs, smaps) leave what is drawn at once as it was: the next
+/// frame shows them. Any other event, and a message, change it; and the
+/// present's count of events tells the loop that something came.
+#[test]
+fn periodic_samples_wait_for_the_next_frame() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    let (shown, live) = (app.shown_key(), app.live_generation());
+    let cost = Body::TracerCost { calls: 10, sampled: 1, sampled_ns: 300, blocked_ns: 0 };
+    app.ingest(Message::Events(vec![
+        Event::new(5, Source::Agent, cost),
+        Event::new(6, Source::ProcPoll, Body::Usage(Vec::new())),
+    ]));
+    assert_eq!(app.shown_key(), shown, "a periodic sample asked for a frame at once");
+    assert_ne!(app.live_generation(), live, "the present's events did not count the sample");
+    let rss = mlv_core::Counters { rss: 1 << 20, ..Default::default() };
+    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(rss))]));
+    assert_ne!(app.shown_key(), shown, "new counters wait for the next frame");
+    let shown = app.shown_key();
+    app.set_status("something to say");
+    assert_ne!(app.shown_key(), shown, "a message waits for the next frame");
+    let shown = app.shown_key();
+    app.end_stream();
+    assert_ne!(app.shown_key(), shown, "the stream's end waits for the next frame");
+}
+
+/// While playing, the loop comes back every frame's time for the next
+/// step, and paused it has no reason to.
+#[test]
+fn playback_asks_the_loop_back_each_frame() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    let now = Instant::now();
+    assert_eq!(app.tick_at(now), None, "an idle session asked the loop back");
+    app.mode = Mode::History { playing: true, speed: 1.0 };
+    assert_eq!(app.tick_at(now), Some(now + BUSY_POLL));
+    app.mode = Mode::History { playing: false, speed: 1.0 };
+    assert_eq!(app.tick_at(now), None);
+}
+
+/// Paused, what the present gives changes nothing drawn at once: the
+/// frame within a second shows the timeline it grows.
+#[test]
+fn paused_the_present_waits_for_the_next_frame() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    app.handle_key(key(KeyCode::Char(' ')));
+    let (shown, live) = (app.shown_key(), app.live_generation());
+    let rss = mlv_core::Counters { rss: 1 << 20, ..Default::default() };
+    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(rss))]));
+    assert_eq!(app.shown_key(), shown, "the paused view changed");
+    assert_ne!(app.live_generation(), live, "the present's change went unnoticed");
+}
+
+/// The calls a second in the header are measured again a second after the
+/// last measure while there are any, so that a program that stops calling
+/// is seen to; once none came in a second, no frame is asked for.
+#[test]
+fn the_rate_of_calls_asks_for_the_frame_that_measures_it_again() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    app.update_rates();
+    assert_eq!(app.chrome_at(), None, "no call, nothing to measure");
+    let traced = |ts, body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
+    app.apply_live(traced(1, Body::HeapTraced { from_start: true }));
+    app.apply_live(traced(2, Body::Alloc { addr: 0x10010, size: 64, stack: 0 }));
+    app.update_rates();
+    let at = app.chrome_at().expect("a call asks for the next measure");
+    assert!(at <= Instant::now() + Duration::from_secs(1));
+    // A second later: a call a second, and the next measure asked for.
+    let a_second_on = |app: &mut App| {
+        app.forget_chrome();
+        let (_, before) = app.rate_sample.unwrap();
+        app.rate_sample = Some((Instant::now() - Duration::from_secs(1), before));
+        app.update_rates();
+    };
+    a_second_on(&mut app);
+    assert!(app.heap_rate > 0.0);
+    assert!(app.chrome_at().is_some(), "a rate of calls did not ask for the next measure");
+    // Another second without calls: the rate is nothing, and stays so.
+    a_second_on(&mut app);
+    assert_eq!(app.heap_rate, 0.0);
+    assert_eq!(app.chrome_at(), None, "a rate of nothing asked for frames");
+}
+
+/// A wrong free settles a second after it, which the status line then
+/// says: the loop is asked back for it, though no event may come.
+#[test]
+fn a_wrong_free_asks_the_loop_back_when_it_settles() {
+    let now = Rc::new(std::cell::Cell::new(5_000_000_000u64));
+    let clock = now.clone();
+    let mut app = app_with(&[(0x10000, 0x30000, "")]).with_clock(move || clock.get());
+    let traced = |ts, body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
+    app.apply_live(traced(1_000_000_000, Body::HeapTraced { from_start: true }));
+    app.apply_live(traced(4_800_000_000, Body::Free { addr: 0x10010, size: None, stack: 0 }));
+    assert_eq!(app.view().heap().errors().len(), 1, "a free of no block is a wrong one");
+    let t = Instant::now();
+    assert_eq!(app.tick_at(t), Some(t + Duration::from_millis(800)));
+    now.set(6_000_000_000);
+    assert_eq!(app.tick_at(t), None, "a settled free asks for nothing more");
+}
+
+/// Draws `app` on a terminal of 140 × 40.
+fn draw(app: &mut App) {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| crate::ui::draw(f, app)).unwrap();
+}
+
+/// The Threads tab finds each thread's arenas at most twice a second: a
+/// change to the model within that time asks for the frame that finds them
+/// again, and none does while the model stays as it is.
+#[test]
+fn the_threads_tab_finds_the_arenas_again_after_a_change() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    app.tab = Tab::Threads;
+    draw(&mut app);
+    assert_eq!(app.redraw_at(), None);
+    let traced = |ts, body| Event { ts_ns: ts, tid: 1, src: Source::Agent, body };
+    app.apply_live(traced(1, Body::HeapTraced { from_start: true }));
+    draw(&mut app);
+    let at = app.redraw_at().expect("the arenas found before the change ask to be found again");
+    assert!(at <= Instant::now() + Duration::from_millis(500));
+}
+
+/// A frame planned to reuse the map tab's body copies the map from the
+/// frame that kept it, and draws what lies around it anew, the inspector
+/// with the latest smaps; a frame that draws the map without keeping it
+/// leaves nothing older to reuse.
+#[test]
+fn a_frame_for_what_lies_around_the_map_alone_keeps_the_map() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+    let mut frame = |app: &mut App, plan| {
+        app.body_plan.set(plan);
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+    };
+    let first = frame(&mut app, BodyPlan::DrawAndKeep);
+    // The rows of the map's cells, as far as they reach.
+    let right = app.grid_hits.as_ref().expect("no map drawn").right as usize;
+    let map = |rows: &[String]| rows[3..30].iter().map(|l| l.chars().take(right).collect()).collect::<Vec<String>>();
+    // The cursor moves, and a message and smaps come. The loop plans to
+    // reuse the body only when nothing in it changed; here something did,
+    // to tell a map reused from one drawn.
+    app.handle_key(key(KeyCode::Char('l')));
+    app.set_status("a message");
+    let usage = mlv_core::VmaUsage { start: 0x10000, end: 0x30000, rss: 3 << 20, ..Default::default() };
+    app.ingest(Message::Events(vec![Event::new(5, Source::ProcPoll, Body::Usage(vec![usage]))]));
+    let reused = frame(&mut app, BodyPlan::Reuse);
+    assert_eq!(map(&first), map(&reused), "the map was drawn again");
+    let cursor = format!("cursor  {:#x}", app.grid.cursor.unwrap());
+    assert!(reused.iter().any(|l| l.contains(&cursor)), "the inspector was not drawn anew");
+    let rss = format!("{}  PSS", mlv_core::units::format_size_short(3 << 20));
+    assert!(reused.iter().any(|l| l.contains(&rss)), "the inspector did not show the smaps");
+    assert!(reused.iter().any(|l| l.contains("a message")), "the status line was not drawn anew");
+    let drawn = frame(&mut app, BodyPlan::Draw);
+    assert_ne!(map(&first), map(&drawn), "the cursor did not move");
+    let again = frame(&mut app, BodyPlan::Reuse);
+    assert_eq!(map(&drawn), map(&again), "an older map was reused");
+    // A map reused still goes stale when it said it would, as a frame that
+    // draws it finds again.
+    let soon = Instant::now() + Duration::from_secs(3);
+    app.redraw_by(soon);
+    frame(&mut app, BodyPlan::Reuse);
+    assert_eq!(app.redraw_at(), Some(soon), "the reused map's moment was forgotten");
+    frame(&mut app, BodyPlan::Draw);
+    assert_ne!(app.redraw_at(), Some(soon), "a map drawn kept the moment of the one before");
+}
+
 struct FakeMemory(std::collections::HashMap<u64, u64>);
 
 impl MemoryReader for FakeMemory {
@@ -571,6 +740,24 @@ fn hex_view_follows_pointers_only_on_resident_pages() {
 /// The hex cursor moves by a byte, and with Shift by a word; `f` follows
 /// the pointer in the word under the cursor from any of its bytes, to the
 /// very byte it names, which need not start a word.
+/// Bytes read from the program change without an event: the hex view in
+/// the present asks to be drawn again four times a second, and not once
+/// closed.
+#[test]
+fn the_hex_view_reads_the_present_again() {
+    let mut app = app_with(&[(0x10000, 0x12000, "")]);
+    app.memory = Some(Box::new(FakeMemory([(0x10008, 7)].into())));
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Char('x')));
+    draw(&mut app);
+    let at = app.redraw_at().expect("the hex view asks to read again");
+    assert!(at <= Instant::now() + Duration::from_millis(250));
+    app.handle_key(key(KeyCode::Esc));
+    app.clear_status();
+    draw(&mut app);
+    assert!(app.redraw_at().is_none_or(|t| t > Instant::now() + Duration::from_millis(250)));
+}
+
 #[test]
 fn the_hex_cursor_moves_by_bytes_and_lands_on_the_byte_a_pointer_names() {
     use mlv_core::pages::PageRun;
@@ -738,6 +925,10 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
     let status = app.status().unwrap_or_default().to_string();
     assert!(status.starts_with("color by recent writes (5 of 7): "), "{status}");
     assert!(!focus.heat(), "not as soon as the mode is passed");
+    // The frame that starts the collector is asked for.
+    app.forget_chrome();
+    app.sync_focus(true);
+    assert!(app.chrome_at().is_some_and(|t| t <= Instant::now() + HEAT_SETTLE), "{:?}", app.chrome_at());
     std::thread::sleep(HEAT_SETTLE);
     app.sync_focus(true);
     assert!(focus.heat(), "once shown for half a second");

@@ -57,6 +57,10 @@ const GHOST_GRAY: (u8, u8, u8) = (140, 140, 140);
 /// far that a cell changing all the time loses its color.
 const FLASH_LIGHT: f64 = 0.5;
 
+/// How often a fading flash is drawn again while nothing else changes: a
+/// frame's time.
+const FADE_STEP: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// A cell's color as it flashes, `strength` (1 to 0) after a change.
 pub fn flash_rgb(rgb: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
     mix(rgb, WHITE, FLASH_LIGHT * strength)
@@ -257,6 +261,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let selection = app.selected_range();
     let hilbert = app.grid.hilbert;
     let now = app.playhead();
+    // Flashes fade with time only while the moment shown follows the present.
+    let fades = app.following() && app.time_moves();
+    let mut fading = false;
     let mut flash_cache = FlashCache::default();
     // The watched cell flashes for a second when it changes live.
     let watch_flash = match &app.watch {
@@ -307,6 +314,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     continue;
                 }
                 let recent = first_flashes.get(col).copied().flatten().filter(|r| r.strength(now) > 0.0);
+                fading |= recent.is_some();
                 let Some(look) = look else {
                     match recent {
                         Some(r) if r.change == Change::Freed => {
@@ -385,7 +393,10 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 let look = look?;
                 // No room for a ghost here: freed memory only flashes.
                 match flashes.get(col).copied().flatten().map(|r| r.strength(now)) {
-                    Some(k) if k > 0.0 => Some(to_color(flash_rgb(look.rgb, k), truecolor)),
+                    Some(k) if k > 0.0 => {
+                        fading = true;
+                        Some(to_color(flash_rgb(look.rgb, k), truecolor))
+                    }
                     _ => Some(look.color),
                 }
             };
@@ -437,6 +448,15 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 }
             }
         }
+    }
+    // What changes on the map with time alone: a flash that fades, the
+    // watched cell's included, and a cell that moves on to an older step of
+    // heat or age.
+    if fades && (fading || watch_flash > 0.0) {
+        app.redraw_by(std::time::Instant::now() + FADE_STEP);
+    }
+    if let Some(t) = painter.next_step() {
+        app.redraw_by_ns(t);
     }
     painter.seen
 }

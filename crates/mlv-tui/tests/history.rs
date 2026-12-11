@@ -292,8 +292,16 @@ fn the_playhead_is_visible_while_following_the_present() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// How long from now until `at`, for the moment a frame asks to be redrawn.
+fn until(at: Option<std::time::Instant>) -> Option<Duration> {
+    at.map(|t| t.saturating_duration_since(std::time::Instant::now()))
+}
+
 /// Session time follows the clock, not only the events: a quiet target sends
-/// no events for a while, and the time shown must not stop meanwhile.
+/// no events for a while, and the time shown must not stop meanwhile. While
+/// it moves it is shown in whole seconds, and each frame asks for the next
+/// one as the next second begins; once the target has exited it stops, in
+/// tenths, and asks for none.
 #[test]
 fn session_time_keeps_running_while_no_events_arrive() {
     use std::cell::Cell;
@@ -304,16 +312,90 @@ fn session_time_keeps_running_while_no_events_arrive() {
     now.set(SEC);
     app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
     let (panel, _) = split_screen(&screen(&mut app));
-    assert!(panel.contains("LIVE +0.0s") && panel.contains("session 0.0s"), "{panel}");
+    assert!(panel.contains("LIVE +0s") && panel.contains("session 0s"), "{panel}");
+    let next = until(app.chrome_at()).expect("a running clock asks for its next second");
+    assert!(next > Duration::from_millis(900) && next <= Duration::from_secs(1), "{next:?}");
     now.set(8 * SEC + SEC / 2);
     let (panel, _) = split_screen(&screen(&mut app));
-    assert!(panel.contains("LIVE +7.5s") && panel.contains("session 7.5s"), "{panel}");
+    assert!(panel.contains("LIVE +7s") && panel.contains("session 7s"), "{panel}");
+    let next = until(app.chrome_at()).expect("a running clock asks for its next second");
+    assert!(next > Duration::from_millis(400) && next <= Duration::from_millis(500), "{next:?}");
     // Once the target has exited, the session ends with its last event.
     let exit = mlv_core::ExitInfo::from_wait_status(0);
     app.ingest(Message::Events(vec![Event::new(9 * SEC, Source::ProcPoll, Body::Exit(exit))]));
     now.set(30 * SEC);
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("session 8.0s"), "{panel}");
+    assert_eq!(app.chrome_at(), None, "a clock that stopped asks for frames");
+}
+
+/// Paused live, the header says how many seconds behind live the view is,
+/// in whole seconds that go on with the clock while no event arrives, and
+/// each frame asks for the next as it begins.
+#[test]
+fn the_paused_header_counts_the_seconds_behind_live() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (app, mut writer, path) = live_app_named("behind");
+    let now = Rc::new(Cell::new(SEC));
+    let clock = now.clone();
+    let mut app = app.with_clock(move || clock.get());
+    for e in session() {
+        feed(&mut app, &mut writer, e);
+    }
+    now.set(10 * SEC + SEC / 4);
+    app.handle_key(key(' '));
+    let screen_at = |app: &mut App| screen(app).lines().next().unwrap_or_default().to_string();
+    let header = screen_at(&mut app);
+    assert!(header.contains("PAST −0s behind live"), "{header}");
+    now.set(13 * SEC + SEC / 2);
+    let header = screen_at(&mut app);
+    assert!(header.contains("PAST −3s behind live"), "{header}");
+    let next = until(app.chrome_at()).expect("the seconds behind live ask for the next one");
+    assert!(next <= Duration::from_millis(750), "{next:?}");
+    writer.finish().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The full-screen timeline follows the present a column at a time: each
+/// frame asks for the next once the present has moved by a column, and
+/// once the process has exited, for none.
+#[test]
+fn the_full_timeline_follows_the_present_a_column_at_a_time() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let now = Rc::new(Cell::new(SEC));
+    let clock = now.clone();
+    let mut app = App::new(TargetSummary::default()).with_clock(move || clock.get());
+    app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
+    now.set(21 * SEC);
+    app.handle_key(key('t'));
+    let shown = screen(&mut app);
+    assert!(shown.contains("of 20s"), "{shown}");
+    // 20 s over about 120 columns: some 170 ms a column.
+    let next = until(app.redraw_at()).expect("following the present asks for frames");
+    assert!(next >= Duration::from_millis(100) && next <= Duration::from_millis(250), "{next:?}");
+    let exit = mlv_core::ExitInfo::from_wait_status(0);
+    app.ingest(Message::Events(vec![Event::new(21 * SEC, Source::ProcPoll, Body::Exit(exit))]));
+    screen(&mut app);
+    app.clear_status();
+    screen(&mut app);
+    assert_eq!((app.redraw_at(), app.chrome_at()), (None, None), "the timeline of an ended process asked for frames");
+}
+
+/// A message on the status line asks for the frame that takes it away, four
+/// seconds after it came.
+#[test]
+fn a_message_asks_for_the_frame_that_takes_it_away() {
+    let mut app = App::new(TargetSummary::default());
+    app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
+    screen(&mut app);
+    assert_eq!((app.redraw_at(), app.chrome_at()), (None, None), "nothing on screen changes with time");
+    app.set_status("a message");
+    let shown = screen(&mut app);
+    assert!(shown.contains("a message"), "{shown}");
+    let expiry = until(app.chrome_at()).expect("the message asks for the frame that takes it away");
+    assert!(expiry > Duration::from_millis(3900) && expiry <= Duration::from_secs(4), "{expiry:?}");
 }
 
 /// The biography of a cell lists every event that changed it, read from the
