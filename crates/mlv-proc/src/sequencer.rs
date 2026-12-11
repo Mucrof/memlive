@@ -15,8 +15,17 @@ use mlv_core::{Collector, Layer, Layers, MAX_BATCH, Message};
 
 use crate::clock::monotonic_ns;
 
-/// How often held events are checked for release when nothing arrives.
+/// How long the sequencer waits at most while its window is full.
 const TICK: Duration = Duration::from_millis(10);
+
+/// How long to wait for input before the first event held is due, at
+/// `now_ns`: until then, or for ever with nothing held. Each wake costs the
+/// thread tens of microseconds on a virtual machine (see `crate::pause`):
+/// waking every 10 ms to look would cost 0.3% of a core while the program
+/// sleeps.
+fn wait_for(next_due: Option<u64>, now_ns: u64) -> Option<Duration> {
+    next_due.map(|due| Duration::from_nanos(due.saturating_sub(now_ns)))
+}
 
 /// Most events the reorder window holds. Each waits its window (60 ms)
 /// after it arrives, so the window holds what arrives in that time: 300 000
@@ -88,7 +97,14 @@ fn run(
             let wait = seq.next_due().map_or(0, |due| due.saturating_sub(monotonic_ns()));
             thread::sleep(Duration::from_nanos(wait).min(TICK));
         }
-        let received = if seq.held() >= MAX_HELD { Err(RecvTimeoutError::Timeout) } else { input.recv_timeout(TICK) };
+        let received = if seq.held() >= MAX_HELD {
+            Err(RecvTimeoutError::Timeout)
+        } else {
+            match wait_for(seq.next_due(), monotonic_ns()) {
+                Some(wait) => input.recv_timeout(wait),
+                None => input.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
+        };
         let done = match received {
             Ok(Message::Events(events)) => {
                 // Stragglers go out right away, before anything held, in
@@ -133,6 +149,26 @@ fn run(
 mod tests {
     use super::*;
     use mlv_core::{Body, Event, Source};
+
+    /// An event alone leaves once its window is over, with nothing more
+    /// arriving to wake the sequencer: it waits for that time, not for
+    /// input alone.
+    #[test]
+    fn an_event_alone_leaves_when_its_window_is_over() {
+        let (tx, rx) = mlv_core::pipeline();
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+        let window = Duration::from_millis(100);
+        let (handle, _) = spawn(rx, out_tx, window.as_nanos() as u64);
+        let sent = std::time::Instant::now();
+        tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::Agent, Body::Mark { label: "x".into() })]))
+            .unwrap();
+        let got = out_rx.recv_timeout(Duration::from_secs(5));
+        let took = sent.elapsed();
+        assert!(matches!(got, Ok(Message::Events(ref e)) if e.len() == 1), "{got:?}");
+        assert!(took >= window && took < Duration::from_secs(2), "released after {took:?}");
+        drop(tx);
+        handle.join().unwrap();
+    }
 
     /// Far more than a window's worth arriving at once leaves in order, in
     /// messages no larger than the pipeline's batches: the stages after the
