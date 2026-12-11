@@ -274,9 +274,20 @@ fn launch_command_traced(
 /// With the eBPF programs' table of allocation calls in progress
 /// (`ALLOC_STATE`) shrunk to 4 entries, 16 threads allocating at once find no
 /// room for some of their calls, and each call without a state is counted lost
-/// at its return. The program is traced from its start and frees every block it
-/// allocates, so each allocation lost shows as a free of a block never seen:
-/// the two counts are equal, live and in a replay of the session's recording.
+/// at its return. Only malloc calls lose their state here: a free keeps none
+/// (it only reads its thread's, to tell a free made inside an allocation call),
+/// and the program's other calls come before its threads allocate at once.
+/// Each malloc lost returns the block its thread freed last, which the thread
+/// frees next and the model does not hold: each call lost shows as one free of
+/// a block never seen, and the two counts are equal, live and in a replay of
+/// the session's recording. That holds for calls that make a block, not for
+/// every kind. A realloc that lost its state leaves the model its old block: a
+/// block resized in place is then freed as that one, and a block moved leaves
+/// it behind. A realloc to size 0 frees through free, which is then seen. And a
+/// call that another makes (glibc's realloc of nothing calls malloc, its
+/// reallocarray calls realloc) keeps a state of its own: when both lose theirs,
+/// one block counts for two calls, and when only the outer one does, the inner
+/// one reports the block.
 /// No free is missed and no allocation hidden, so no block is left for a later
 /// allocation at its address to evict, and the only frees dropped are the
 /// kernel's second reports of the 17 threads' first frees. What the program
@@ -316,8 +327,28 @@ fn allocation_calls_that_lost_their_state_are_counted() {
             _ => {}
         }
     }
-    // The reader reads the loss counters every 50 ms.
-    p.settle(&rx, Duration::from_millis(1000));
+    // The two counts come by two paths: the losses from the kernel side's
+    // counters, which the reader reads every 50 ms, and the frees from the
+    // ring, record by record. Either leads while records are in flight: the
+    // losses while the reader is behind on the ring, the frees while a batch
+    // read since the last reading of the counters is ahead of it. On an
+    // emulated processor the reader and this thread are tens of thousands of
+    // records behind when the program ends. The counts are compared once
+    // nothing changes for a second: no record read, nothing more counted.
+    let stats = tracer.stats();
+    let counts = |p: &Pipeline| {
+        let (heap, ledger) = (p.model.heap(), p.model.ledger());
+        let read = stats.records.load(std::sync::atomic::Ordering::Relaxed);
+        let lost = ledger.count(Loss::EbpfState(Layer::Heap));
+        (read, heap.total().allocs, heap.total().frees, heap.frees_of_unknown, lost)
+    };
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut last = None;
+    while last != Some(counts(&p)) {
+        assert!(Instant::now() < deadline, "the records never stopped coming");
+        last = Some(counts(&p));
+        p.settle(&rx, Duration::from_millis(1000));
+    }
     let ledger = p.model.ledger().clone();
     let lost = ledger.count(Loss::EbpfState(Layer::Heap));
     let heap = p.model.heap();
