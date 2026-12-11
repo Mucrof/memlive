@@ -962,7 +962,8 @@ pub(super) fn watch(
     if let Some(f) = family.clone() {
         app = app.with_fork_snapshots(move |child| f.copies(child));
     }
-    let size = RewindSize { asked: session.rewind_limit, reserved: 0 };
+    // Followed children's buffers share the session's room with this one.
+    let size = RewindSize { asked: session.rewind_limit, shared: family.is_some(), ..RewindSize::default() };
     let (rx, recorder, limit) =
         start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {

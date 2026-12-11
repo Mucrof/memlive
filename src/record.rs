@@ -522,12 +522,13 @@ pub(super) fn start_recording(
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
+    let bytes = limit.map(|l| l.bytes);
     let (keyframes, outside_keyframes) = mpsc::channel();
     let header = recording_header(target);
     let recorder = if outside {
-        Recorder::spawn_live(path, &header, cfg, collected, to_ui, limit, outside_keyframes)
+        Recorder::spawn_live(path, &header, cfg, collected, to_ui, bytes, outside_keyframes)
     } else {
-        Recorder::spawn(path, &header, cfg, collected, to_ui, limit, initial)
+        Recorder::spawn(path, &header, cfg, collected, to_ui, bytes, initial)
     }
     .with_context(|| format!("starting the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
@@ -538,7 +539,7 @@ pub(super) fn start_recording(
         started = started.with_keyframes(keyframes);
     }
     *app = started;
-    Ok((rx, Some(recorder), limit))
+    Ok((rx, Some(recorder), bytes))
 }
 
 /// A recording that is kept, and what to tell the user about it once the

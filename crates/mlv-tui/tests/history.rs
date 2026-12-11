@@ -7,7 +7,7 @@ use std::time::Duration;
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_format::{Header, Player, Reader, Writer, WriterConfig};
-use mlv_tui::history::{Mode, RecordingInfo};
+use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
 use mlv_tui::{App, TargetSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -186,6 +186,35 @@ fn live_app_named(name: &str) -> (App, Writer, std::path::PathBuf) {
     let (tx, _rx) = mpsc::sync_channel(16);
     let app = App::new(TargetSummary::default()).with_recording(player, info, tx);
     (app, writer, path)
+}
+
+/// The Stats tab says how large the rewind buffer may grow, and what set
+/// that: here its share, with the buffers of other processes, of an eighth
+/// of the memory available.
+#[test]
+fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
+    let path = temp(&format!("bounded-{:?}", std::thread::current().id()));
+    let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
+    let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
+    let limit = BufferLimit { bytes: 96 << 20, by: LimitBy::Memory { shared: true } };
+    let info =
+        RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: Some(limit), in_ram: true };
+    let (tx, _rx) = mpsc::sync_channel(16);
+    let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
+    app.handle_key(key('6'));
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(250, 40)).unwrap();
+    term.draw(|f| mlv_tui::ui::draw(f, &mut app)).unwrap();
+    let buf = term.backend().buffer();
+    let rows: Vec<String> =
+        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+    let said = format!(
+        "of at most {} (its share of an eighth of the memory available), in RAM",
+        mlv_core::units::format_size_short(96 << 20)
+    );
+    assert!(rows.iter().any(|r| r.contains("rewind buffer") && r.contains(&said)), "{rows:#?}");
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
 }
 
 fn feed(app: &mut App, writer: &mut Writer, e: Event) {

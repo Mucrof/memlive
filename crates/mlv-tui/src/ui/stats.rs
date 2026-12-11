@@ -20,9 +20,9 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     // What collection lost, at the moment shown.
     let losses = loss_lines(app);
     let losses_height = (losses.len() as u16 + 2).min(area.height / 3).max(3);
-    // What watching costs, on top: on two lines where one is too narrow.
+    // What watching costs, on top: on as many lines as it takes, up to three.
     let own = own_line(app);
-    let own_height = if own.width() > area.width as usize { 2 } else { 1 };
+    let own_height = wrapped_rows(&own, area.width).min(3);
     let [own_area, table_area, losses_area, notes] = Layout::vertical([
         Constraint::Length(own_height),
         Constraint::Min(5),
@@ -160,7 +160,11 @@ fn own_line(app: &App) -> Line<'static> {
             let place = if r.in_ram { "in RAM" } else { "on disk" };
             let dir = r.path.parent().map(|d| d.display().to_string()).unwrap_or_default();
             spans.push(Span::raw(match r.limit {
-                Some(limit) => format!(" · rewind buffer {bytes} of at most {}, {place} ({dir})", size(limit)),
+                Some(limit) => format!(
+                    " · rewind buffer {bytes} of at most {} ({}), {place} ({dir})",
+                    size(limit.bytes),
+                    limit.by.describe()
+                ),
                 None => format!(" · recording {bytes}, {place} ({})", r.path.display()),
             }));
         }
@@ -171,6 +175,26 @@ fn own_line(app: &App) -> Line<'static> {
         spans.push(Span::styled(" · the collectors run in memlive serve, whose cost this does not count", dim()));
     }
     Line::from(spans)
+}
+
+/// The rows `line` takes in `width` columns, wrapped at its spaces as the
+/// paragraph that draws it wraps it.
+fn wrapped_rows(line: &Line, width: u16) -> u16 {
+    let width = width.max(1) as usize;
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let (mut rows, mut used) = (1, 0);
+    for (i, word) in text.split(' ').enumerate() {
+        let w = Span::raw(word).width();
+        let need = if i == 0 { w } else { used + 1 + w };
+        if need <= width {
+            used = need;
+        } else {
+            // On a row of its own, a word longer than the row is broken.
+            rows += w.max(1).div_ceil(width);
+            used = (w.max(1) - 1) % width + 1;
+        }
+    }
+    rows.max(line.width().div_ceil(width)) as u16
 }
 
 /// The losses of the model shown, kind by kind, then the state of each layer

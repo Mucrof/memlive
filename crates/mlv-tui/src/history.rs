@@ -51,12 +51,49 @@ pub struct RecordingInfo {
     /// False for the temporary recording behind live rewind, which is
     /// deleted when memlive exits.
     pub kept: bool,
-    /// The most the rewind buffer may hold: once full, it keeps its latest
-    /// part. None for a recording that is kept.
-    pub limit: Option<u64>,
+    /// The most the rewind buffer may hold, and what set it: once full, it
+    /// keeps its latest part. None for a recording that is kept.
+    pub limit: Option<BufferLimit>,
     /// The file system it is written to keeps its files in RAM (tmpfs),
     /// where it takes memory as memlive does.
     pub in_ram: bool,
+}
+
+/// The most a rewind buffer may hold, and what set it, for the Stats tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferLimit {
+    pub bytes: u64,
+    pub by: LimitBy,
+}
+
+/// What set a rewind buffer's limit: the bound it met first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitBy {
+    /// `--rewind-limit`.
+    Asked,
+    /// The most a buffer takes by default.
+    Default,
+    /// Half the free space where it is kept. `shared`: the buffers of the
+    /// session's other processes share that half with it (with `-f`, and
+    /// under `view`), and it took its share.
+    Room { shared: bool },
+    /// An eighth of the memory available when it started, where it is kept
+    /// in RAM; `shared` as for `Room`.
+    Memory { shared: bool },
+}
+
+impl LimitBy {
+    /// Why the limit is what it is, in a few words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            LimitBy::Asked => "set by --rewind-limit",
+            LimitBy::Default => "the most by default",
+            LimitBy::Room { shared: false } => "half the free space there",
+            LimitBy::Room { shared: true } => "its share of half the free space there",
+            LimitBy::Memory { shared: false } => "an eighth of the memory available",
+            LimitBy::Memory { shared: true } => "its share of an eighth of the memory available",
+        }
+    }
 }
 
 /// What the timeline draws: RSS, the live heap and the rate of events

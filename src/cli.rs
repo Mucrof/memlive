@@ -516,9 +516,11 @@ pub(super) struct SessionArgs {
     /// a live session.
     #[arg(long, conflicts_with = "record")]
     pub(super) no_dvr: bool,
-    /// How large the rewind buffer may grow, e.g. 256M or 4G: by default
-    /// half the free space where it is kept, at most 1 GiB, and never more
-    /// than that half. Once full, it keeps the latest part of the session.
+    /// How large the rewind buffer may grow, e.g. 256M or 4G: by default at
+    /// most 1 GiB, and never more than half the free space where it is kept
+    /// nor, where that is RAM, an eighth of the memory available, bounds the
+    /// buffers of the processes followed with -f share. Once full, it keeps
+    /// the latest part of the session.
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
     pub(super) rewind_limit: Option<u64>,
     /// Follow child processes: each process the program forks or spawns gets a

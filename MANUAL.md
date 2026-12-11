@@ -532,11 +532,15 @@ goes on meanwhile.
 - The buffer is a temporary file in your runtime directory (`/run/user/UID`,
   in RAM on most systems), else in the temporary directory. It is removed
   when memlive ends.
-- It takes at most half the free space there, and at most 1 GiB
-  (`--rewind-limit`). Once full, it keeps the latest part of the session.
+- It takes at most half the free space there; where that is RAM, at most
+  an eighth of the memory available when it starts, which leaves the rest
+  to the program watched; and at most 1 GiB (`--rewind-limit`). With `-f`,
+  and under `view`, the buffers of all the processes share those bounds:
+  each new one takes half of what the others left. Once full, a buffer
+  keeps the latest part of the session.
 - The timeline's title gives its size and says whether it is in RAM, where
-  it takes memory as memlive does, or on disk; the Stats tab gives its limit
-  and directory too.
+  it takes memory as memlive does, or on disk; the Stats tab gives its
+  limit, which bound set it, and its directory too.
 - `--no-dvr` keeps no buffer.
 
 ### Recording

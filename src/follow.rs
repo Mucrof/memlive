@@ -30,7 +30,8 @@ pub(super) struct Follower {
     /// The streams of children followed from their fork.
     family: Arc<Family>,
     /// The limits of the session's rewind buffers and how much each holds:
-    /// a new buffer leaves room for what the others may still grow by.
+    /// a new buffer takes its share of what they leave (see
+    /// [`RewindSize::sharing`]).
     buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
     /// Collectors started in threads of their own come back here.
     started_tx: mpsc::Sender<Started>,
@@ -109,11 +110,6 @@ impl Follower {
         }
     }
 
-    fn reserved(&self) -> u64 {
-        let held = |s: &mlv_format::recorder::RecordingStats| s.bytes.load(std::sync::atomic::Ordering::Relaxed);
-        self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
-    }
-
     /// Gives a child's started collectors an interface and a recording,
     /// both starting from `inherited` for a child followed from its fork.
     fn open(
@@ -141,7 +137,7 @@ impl Follower {
         if let Some(model) = &inherited {
             app = app.with_model(model.clone());
         }
-        let size = RewindSize { asked: self.session.rewind_limit, reserved: self.reserved() };
+        let size = RewindSize::sharing(self.session.rewind_limit, &self.buffers);
         let (rx, recorder, limit) =
             match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender(), inherited) {
                 Ok(r) => r,

@@ -167,7 +167,8 @@ struct ViewContext {
     no_dvr: bool,
     rewind_limit: Option<u64>,
     /// The limits of the sessions' rewind buffers and how much each holds:
-    /// a new buffer leaves room for what the others may still grow by.
+    /// a new buffer takes its share of what they leave (see
+    /// [`RewindSize::sharing`]).
     buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
     /// Each session's recording, by pid, finished when the viewer quits or
     /// when the session is dropped.
@@ -177,11 +178,6 @@ struct ViewContext {
 }
 
 impl ViewContext {
-    fn reserved(&self) -> u64 {
-        let held = |s: &mlv_format::recorder::RecordingStats| s.bytes.load(Ordering::Relaxed);
-        self.buffers.iter().map(|(limit, stats)| limit.saturating_sub(held(stats))).sum()
-    }
-
     /// A session for a process the collector serves, from the model it
     /// sent, with the requests it can answer.
     fn open(&mut self, p: wire::Process, collected: mpsc::Receiver<Message>) -> Result<mlv_tui::sessions::Session> {
@@ -241,7 +237,7 @@ impl ViewContext {
             }
         });
         let record = record_path_for(self.record.as_ref(), self.no_dvr, pid, p.parent);
-        let size = RewindSize { asked: self.rewind_limit, reserved: self.reserved() };
+        let size = RewindSize::sharing(self.rewind_limit, &self.buffers);
         let (rx, recorder, limit) =
             start_recording(&target, record.as_ref(), size, collected, &mut app, marks_tx, model)?;
         if let (Some(limit), Some(r)) = (limit, &recorder) {
