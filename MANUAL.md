@@ -66,7 +66,8 @@ also tries to load the eBPF programs.
 - A C compiler, gcc or clang. Rust links with it, and it builds the zstd
   and xz libraries memlive includes. xz is linked from the system instead
   where pkg-config finds it.
-- For the eBPF programs: a nightly toolchain with `rust-src`, and
+- For the eBPF programs: the nightly toolchain that
+  `crates/mlv-ebpf/rust-toolchain.toml` pins, with `rust-src`, and
   `bpf-linker` ([crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md) says
   how to install them). Without them the build warns, and memlive polls
   `/proc` instead, as root too. `MEMLIVE_NO_EBPF=1` leaves them out on

@@ -1,7 +1,9 @@
 # BPF programs need the core library rebuilt for the BPF target
 # (`-Z build-std=core`), which only a nightly toolchain allows. Only this
-# crate uses nightly; memlive itself builds with stable Rust.
+# crate uses nightly; memlive itself builds with stable Rust. This is the
+# one place that names the nightly: mlv-trace's build script reads it, and
+# bpf-linker must be built for its LLVM (23).
 [toolchain]
-channel = "nightly"
+channel = "nightly-2026-11-26"
 components = ["rust-src"]
 profile = "minimal"

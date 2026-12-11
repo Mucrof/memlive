@@ -15,14 +15,17 @@ return probe, and on the probes of `include/memlive.h`.
 They are written in Rust with [Aya](https://aya-rs.dev) and compiled for the
 BPF target. Rust ships no precompiled core library for that target, so it is
 rebuilt from source (`-Z build-std=core`), which only a nightly toolchain
-allows. The linker for BPF objects is `bpf-linker`. To build them:
+allows. The linker for BPF objects is `bpf-linker`, which must be built for
+the LLVM of that nightly. The nightly is pinned in `rust-toolchain.toml`
+here, the one place that names it. To build them:
 
-    rustup toolchain install nightly --component rust-src
-    # bpf-linker: a prebuilt binary from
+    cd crates/mlv-ebpf
+    rustup toolchain install    # the pinned nightly, with rust-src
+    # bpf-linker 0.13, built for LLVM 23: a prebuilt binary from
     # https://github.com/aya-rs/bpf-linker/releases, or `cargo binstall bpf-linker`
 
 Nothing else needs nightly: the build script of `mlv-trace` compiles this
-crate with `rustup run nightly` and embeds the object in the memlive binary,
-which is built with stable Rust as usual. Without nightly or bpf-linker the
-build prints a warning and memlive works without eBPF, polling `/proc`
-instead.
+crate with `rustup run` and the pinned toolchain, and embeds the object in
+the memlive binary, which is built with stable Rust as usual. Without the
+pinned nightly, its `rust-src` or bpf-linker the build warns, says what is
+missing, and memlive works without eBPF, polling `/proc` instead.

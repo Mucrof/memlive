@@ -1,16 +1,19 @@
 //! Compiles the eBPF programs (crate `mlv-ebpf`) and the preload agent
 //! (crate `mlv-agent`), both of which memlive embeds.
 //!
-//! BPF programs need a nightly toolchain and `bpf-linker` (see the README
-//! of `mlv-ebpf`). Without them memlive still builds: the embedded object is
-//! empty, the build prints a warning, and at run time eBPF reports itself as
-//! unavailable, so memlive falls back to polling /proc. Set MEMLIVE_NO_EBPF=1
-//! to skip the eBPF build on purpose.
+//! BPF programs need the nightly toolchain that
+//! `crates/mlv-ebpf/rust-toolchain.toml` names, the one place it is
+//! pinned, with `rust-src`, and `bpf-linker` built for that nightly's LLVM
+//! (see the README of `mlv-ebpf`). Without them memlive still builds: the
+//! embedded object is empty, the build warns and says what was missing,
+//! and at run time eBPF reports itself as unavailable, so memlive falls
+//! back to polling /proc. Set MEMLIVE_NO_EBPF=1 to skip the eBPF build on
+//! purpose.
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 fn main() {
     build_agent();
@@ -45,6 +48,15 @@ fn clean_env(cmd: &mut Command) {
         if inherited {
             cmd.env_remove(&key);
         }
+    }
+}
+
+/// The last lines a failed command wrote, as warnings: they say why.
+fn tell_tail(output: &Output) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+    for line in tail.into_iter().rev() {
+        println!("cargo::warning=  {line}");
     }
 }
 
@@ -102,10 +114,7 @@ fn build_agent() {
         Err(e) => return skip(&format!("could not run cargo ({e})")),
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        for line in stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-            println!("cargo::warning=  {line}");
-        }
+        tell_tail(&output);
         return skip("the agent build failed");
     }
     let built = match cross {
@@ -116,6 +125,45 @@ fn build_agent() {
         return skip(&format!("copying {}: {e}", built.display()));
     }
     println!("cargo::rustc-cfg=mlv_agent");
+}
+
+/// The nightly toolchain `rust-toolchain.toml` in `ebpf` pins (its
+/// `channel`).
+fn pinned_nightly(ebpf: &Path) -> Result<String, String> {
+    let path = ebpf.join("rust-toolchain.toml");
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("channel")?.trim().strip_prefix('='))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .next()
+        .ok_or_else(|| format!("{} names no channel", path.display()))
+}
+
+/// What the eBPF build needs and lacks, said as what to install: the
+/// pinned toolchain, its `rust-src`, and bpf-linker. Otherwise the version
+/// of the pinned nightly's LLVM, which bpf-linker must be built for.
+fn ebpf_tools(channel: &str) -> Result<String, String> {
+    let install = format!("`rustup toolchain install {channel} --component rust-src`");
+    let rustc = |arg: &str| {
+        Command::new("rustup")
+            .args(["run", channel, "rustc", arg])
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let Some(version) = rustc("-vV") else {
+        return Err(format!("the pinned nightly, {channel}, is not installed: {install}"));
+    };
+    let sysroot = rustc("--print=sysroot").unwrap_or_default();
+    if !Path::new(&sysroot).join("lib/rustlib/src/rust/library/core").is_dir() {
+        return Err(format!("{channel} lacks rust-src: {install}"));
+    }
+    if Command::new("bpf-linker").arg("--version").output().is_err() {
+        return Err("bpf-linker is not installed (see crates/mlv-ebpf/README.md)".into());
+    }
+    Ok(version.lines().find_map(|l| l.strip_prefix("LLVM version: ")).unwrap_or("of unknown version").to_string())
 }
 
 fn build_ebpf() {
@@ -140,13 +188,20 @@ fn build_ebpf() {
     if env::var_os("MEMLIVE_NO_EBPF").is_some_and(|v| v != "0") {
         return skip("MEMLIVE_NO_EBPF is set");
     }
-
+    let channel = match pinned_nightly(&ebpf) {
+        Ok(c) => c,
+        Err(e) => return skip(&e),
+    };
+    let llvm = match ebpf_tools(&channel) {
+        Ok(v) => v,
+        Err(e) => return skip(&e),
+    };
     // The nested build must not inherit the settings cargo gave this build
     // script: they name the stable compiler, its flags and its target
-    // directory. `rustup run nightly` selects the toolchain explicitly.
+    // directory. `rustup run` names the toolchain itself.
     let target_dir = out_dir.join("ebpf-target");
     let mut cmd = Command::new("rustup");
-    cmd.args(["run", "nightly", "cargo", "build", "--release"]).current_dir(&ebpf);
+    cmd.args(["run", &channel, "cargo", "build", "--release"]).current_dir(&ebpf);
     clean_env(&mut cmd);
     // The programs read saved registers, whose layout is the machine's that
     // memlive is built for (aya's `bpf_target_arch`).
@@ -157,15 +212,17 @@ fn build_ebpf() {
         Err(e) => return skip(&format!("could not run rustup ({e})")),
     };
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
-        for line in tail.into_iter().rev() {
-            println!("cargo::warning=  {line}");
-        }
-        return skip(
-            "the eBPF build failed; it needs `rustup toolchain install nightly --component rust-src` \
-             and bpf-linker (see crates/mlv-ebpf/README.md)",
-        );
+        tell_tail(&output);
+        // rustc's words when the linker fails, as bpf-linker does on code
+        // of an LLVM other than its own.
+        let why = match String::from_utf8_lossy(&output.stderr).contains("linking with `bpf-linker` failed") {
+            true => format!(
+                "bpf-linker failed; it must be built for the LLVM of {channel}, LLVM {llvm} \
+                 (see crates/mlv-ebpf/README.md)"
+            ),
+            false => format!("the eBPF build failed with {channel} (above)"),
+        };
+        return skip(&why);
     }
     let built = target_dir.join("bpfel-unknown-none/release/mlv-ebpf");
     if let Err(e) = fs::copy(&built, &object) {
