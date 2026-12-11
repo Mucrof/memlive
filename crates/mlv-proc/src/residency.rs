@@ -37,8 +37,26 @@ use crate::target::Pin;
 /// The scannable mappings, published by the poller after each snapshot.
 #[derive(Debug, Default)]
 pub struct SharedMaps {
-    ranges: Mutex<Arc<Vec<(u64, u64)>>>,
+    published: Mutex<Published>,
 }
+
+#[derive(Clone, Debug, Default)]
+struct Published {
+    /// Each mapping a scan may cover, by address.
+    mappings: Arc<Vec<(u64, u64)>>,
+    /// What one `PAGEMAP_SCAN` call covers: up to [`MAPPINGS_A_CALL`]
+    /// consecutive mappings of `mappings`, and the holes between them, with
+    /// no mapping left out in between.
+    calls: Arc<Vec<(u64, u64)>>,
+}
+
+/// Mappings one `PAGEMAP_SCAN` call covers at most. The kernel walks the
+/// holes between them at no cost, and a call costs about 1.3 µs besides its
+/// walk: in calls of a mapping each, a pass takes 160 µs on a program with 53
+/// mappings and 32 ms on one with 20 053, against 94 µs and 5.4 ms in one
+/// call. The bound keeps a call over many small mappings from holding the
+/// target's memory-map lock much longer than a call over one.
+const MAPPINGS_A_CALL: usize = 64;
 
 impl SharedMaps {
     /// Publishes a new mapping list. Mappings the kernel cannot report on
@@ -46,19 +64,47 @@ impl SharedMaps {
     /// `[vsyscall]` lies above the top of user space, where PAGEMAP_SCAN
     /// fails with EFAULT.
     pub fn publish(&self, vmas: &[Vma]) {
-        let ranges: Vec<(u64, u64)> = vmas
-            .iter()
-            .filter(|v| !matches!(v.name.as_deref(), Some("[vvar]" | "[vvar_vclock]" | "[vsyscall]")))
-            .filter(|v| v.start < 1 << 63)
-            .map(|v| (v.start, v.end))
-            .collect();
-        if let Ok(mut r) = self.ranges.lock() {
-            *r = Arc::new(ranges);
+        let (mut mappings, mut calls) = (Vec::new(), Vec::<(u64, u64)>::new());
+        // Mappings in the last call, 0 once one is left out after it.
+        let mut in_call = 0;
+        for v in vmas {
+            if matches!(v.name.as_deref(), Some("[vvar]" | "[vvar_vclock]" | "[vsyscall]")) || v.start >= 1 << 63 {
+                in_call = 0;
+                continue;
+            }
+            mappings.push((v.start, v.end));
+            // A mapping listed again, grown since (see `parse_maps`), stays
+            // in the call that holds it.
+            match calls.last_mut() {
+                Some(last) if (in_call > 0 && in_call < MAPPINGS_A_CALL) || v.start < last.1 => {
+                    last.1 = last.1.max(v.end);
+                    in_call += 1;
+                }
+                _ => {
+                    calls.push((v.start, v.end));
+                    in_call = 1;
+                }
+            }
+        }
+        if let Ok(mut p) = self.published.lock() {
+            *p = Published { mappings: Arc::new(mappings), calls: Arc::new(calls) };
         }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {
-        self.ranges.lock().map(|r| r.clone()).unwrap_or_default()
+        self.published.lock().map(|p| p.mappings.clone()).unwrap_or_default()
+    }
+
+    /// The ranges a scan by `method` reads in a call each: several mappings
+    /// in one for `PAGEMAP_SCAN`, which skips the holes between them, but a
+    /// mapping at a time for reading pagemap, which costs 8 bytes for every
+    /// page of a hole too.
+    fn pieces(&self, method: Method) -> Arc<Vec<(u64, u64)>> {
+        let p = self.published.lock().map(|p| p.clone()).unwrap_or_default();
+        match method {
+            Method::Scan => p.calls,
+            Method::Read => p.mappings,
+        }
     }
 }
 
@@ -82,9 +128,9 @@ impl Default for ResidencyConfig {
     }
 }
 
-/// Pages reported per background ioctl call. This bounds how long a single
-/// call holds the target's memory-map lock (about a millisecond).
-const BACKGROUND_MAX_PAGES: u64 = 1 << 16;
+/// Pages reported per ioctl call at most. This bounds how long a single call
+/// holds the target's memory-map lock (about a millisecond).
+const MAX_PAGES_A_CALL: u64 = 1 << 16;
 
 /// While write heat is collected, the target's soft-dirty bits are cleared
 /// this often, which makes it the resolution of the heat: a page is seen
@@ -245,12 +291,14 @@ fn run(
             return;
         }
         scanner.set_soft_dirty(on && !heat.failed);
-        let targets = maps.snapshot();
+        let targets = maps.pieces(scanner.method());
         if !targets.is_empty() {
-            if let Outcome::Stop = scan_focus(&mut scanner, &targets, focus, tx, &mut st, pin) {
+            let view = focus.get();
+            if let Outcome::Stop = scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
                 return;
             }
-            if let Outcome::Stop = scan_background(&mut scanner, &targets, cfg.background_budget, tx, &mut st, pin) {
+            let budget = cfg.background_budget;
+            if let Outcome::Stop = scan_background(&mut scanner, &targets, view, budget, tx, &mut st, pin) {
                 return;
             }
         }
@@ -261,7 +309,8 @@ fn run(
     }
 }
 
-/// Scans `[start, end)` piece by piece, one mapping at a time.
+/// Scans `[start, end)` piece by piece (see [`SharedMaps::pieces`]), in
+/// calls of [`MAX_PAGES_A_CALL`] pages at most.
 fn scan_pieces(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
@@ -274,11 +323,15 @@ fn scan_pieces(
         if s >= end {
             break;
         }
-        match scanner.scan(s.max(start), e.min(end), 0, out) {
-            Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
-            // The mapping may have disappeared since the poller saw it.
-            Err(_) => {}
+        let (mut pos, end) = (s.max(start), e.min(end));
+        while pos < end {
+            match scanner.scan(pos, end, MAX_PAGES_A_CALL, out) {
+                Ok(walked) if walked > pos => pos = walked,
+                Ok(_) => break,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
+                // The mapping may have disappeared since the poller saw it.
+                Err(_) => break,
+            }
         }
     }
     Outcome::Continue
@@ -295,15 +348,16 @@ fn send(tx: &SyncSender<Message>, pin: Option<&Pin>, ts: u64, start: u64, end: u
     if tx.send(Message::Events(vec![ev])).is_err() { Outcome::Stop } else { Outcome::Continue }
 }
 
+/// Scans the range in view, `view`, whole.
 fn scan_focus(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
-    focus: &Focus,
+    view: Option<(u64, u64)>,
     tx: &SyncSender<Message>,
     st: &mut State,
     pin: Option<&Pin>,
 ) -> Outcome {
-    let Some((start, end)) = focus.get() else { return Outcome::Continue };
+    let Some((start, end)) = view else { return Outcome::Continue };
     let ts = monotonic_ns();
     let mut runs = Vec::new();
     if let Outcome::Stop = scan_pieces(scanner, targets, start, end, &mut runs) {
@@ -314,12 +368,21 @@ fn scan_focus(
         return Outcome::Continue;
     }
     st.last_focus = Some(key);
+    // The model holds this scan of the range now: what the background sent
+    // of it before tells nothing of the model any more, and a page back as
+    // it was then must be sent again once the view has moved on.
+    st.background_sent.retain(|&(s, e), _| e <= start || s >= end);
     send(tx, pin, ts, start, end, runs)
 }
 
+/// Scans the rest of the address space, from where the last round stopped,
+/// for `budget`. Not the range in view, `view`: [`scan_focus`] has just
+/// scanned it whole, and does so at every round.
+#[allow(clippy::too_many_arguments, reason = "a round's state, passed once")]
 fn scan_background(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
+    view: Option<(u64, u64)>,
     budget: Duration,
     tx: &SyncSender<Message>,
     st: &mut State,
@@ -328,9 +391,9 @@ fn scan_background(
     let deadline = Instant::now() + budget;
     let mut wrapped = false;
     while Instant::now() < deadline {
-        // The mapping containing the current position, or the next one.
+        // The piece containing the current position, or the next one.
         let idx = targets.partition_point(|&(_, e)| e <= st.background_pos);
-        let Some(&(s, e)) = targets.get(idx) else {
+        let Some(&(s, mut e)) = targets.get(idx) else {
             if wrapped {
                 break; // went all the way round within one budget
             }
@@ -339,9 +402,18 @@ fn scan_background(
             continue;
         };
         let from = st.background_pos.max(s);
+        if let Some((view_start, view_end)) = view {
+            if (view_start..view_end).contains(&from) {
+                st.background_pos = view_end;
+                continue;
+            }
+            if from < view_start {
+                e = e.min(view_start);
+            }
+        }
         let ts = monotonic_ns();
         let mut runs = Vec::new();
-        let walk_end = match scanner.scan(from, e, BACKGROUND_MAX_PAGES, &mut runs) {
+        let walk_end = match scanner.scan(from, e, MAX_PAGES_A_CALL, &mut runs) {
             Ok(w) => w.max(from + mlv_core::pages::PAGE_SIZE).min(e),
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
             Err(_) => e, // mapping vanished: skip it
@@ -353,11 +425,49 @@ fn scan_background(
             st.background_sent.clear();
         }
         let hash = hash_runs(&runs);
-        if st.background_sent.insert((from, walk_end), hash) != Some(hash)
-            && let Outcome::Stop = send(tx, pin, ts, from, walk_end, runs)
-        {
+        if st.background_sent.insert((from, walk_end), hash) == Some(hash) {
+            continue;
+        }
+        // The model holds this scan of the range now, not what the view sent
+        // last of it, which a view back on it then sends again: without a
+        // view the background scans the range the view left.
+        if st.last_focus.is_some_and(|((start, end), _)| start < walk_end && from < end) {
+            st.last_focus = None;
+        }
+        if let Outcome::Stop = send(tx, pin, ts, from, walk_end, runs) {
             return Outcome::Stop;
         }
     }
     Outcome::Continue
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlv_core::VmaKind;
+
+    fn vma(start: u64, name: Option<&str>) -> Vma {
+        let (perms, offset, dev, inode, kind) = (Default::default(), 0, (0, 0), 0, VmaKind::Anon);
+        Vma { start, end: start + 0x1000, perms, offset, dev, inode, name: name.map(Into::into), kind }
+    }
+
+    /// A call covers up to `MAPPINGS_A_CALL` mappings in a row, never one
+    /// left out (`[vvar]`), nor the mappings on both sides of it.
+    #[test]
+    fn calls_cover_mappings_in_a_row_and_stop_at_those_left_out() {
+        let mut vmas: Vec<Vma> = (0..100).map(|i| vma(0x10000 + i * 0x2000, None)).collect();
+        vmas.push(vma(0x400000, Some("[vvar]")));
+        vmas.push(vma(0x500000, None));
+        vmas.push(vma(0x500000, None));
+        vmas.last_mut().unwrap().end = 0x502000;
+        vmas.push(vma(0xffffffffff600000, Some("[vsyscall]")));
+        let maps = SharedMaps::default();
+        maps.publish(&vmas);
+        assert_eq!(maps.snapshot().len(), 102, "every mapping but those left out");
+        let calls = maps.pieces(Method::Scan);
+        let last = 0x10000 + 99 * 0x2000 + 0x1000;
+        let middle = 0x10000 + 63 * 0x2000 + 0x1000;
+        assert_eq!(*calls, vec![(0x10000, middle), (middle + 0x1000, last), (0x500000, 0x502000)]);
+        assert_eq!(maps.pieces(Method::Read).len(), 102, "reading pagemap goes a mapping at a time");
+    }
 }

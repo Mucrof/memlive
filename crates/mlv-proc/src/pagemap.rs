@@ -218,8 +218,11 @@ impl PageScanner {
         self.soft_dirty = on;
     }
 
-    /// Scans `[start, end)` (page-aligned, inside one mapping, below the top
-    /// of user space), appending runs to `out`. Stops early once
+    /// Scans `[start, end)` (page-aligned, below the top of user space),
+    /// appending runs to `out`. `PAGEMAP_SCAN` takes several mappings and
+    /// the holes between them in one call; reading pagemap costs 8 bytes a
+    /// page of a hole too, so a range for it lies inside one mapping (see
+    /// [`PageScanner::method`]). Stops early once
     /// `max_pages` pages with some state have been reported (0 means no
     /// limit) and returns the address where the scan stopped, which is `end`
     /// when the whole range was covered. Bounding the work this way bounds
