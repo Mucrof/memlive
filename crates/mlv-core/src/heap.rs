@@ -1334,6 +1334,7 @@ impl Page {
 
     /// The page as a rich record, to change its list of blocks or of free
     /// ranges; [`Page::tidy`] makes it small again if it can be.
+    #[inline]
     fn rich(&mut self) -> &mut RichPage {
         if !matches!(self, Page::Rich(..)) {
             let meta = *self.meta();
@@ -2462,11 +2463,16 @@ impl Heap {
             self.insert_block(addr, al);
             self.remove_free(addr, end);
         }
-        self.forget_walked_free(addr, end);
+        // Empty unless a heap walk found free chunks: no call for every
+        // allocation.
+        if !self.walked_free.is_empty() {
+            self.forget_walked_free(addr, end);
+        }
         self.total.add(size);
         self.sites.entry(stack).or_default().add(size);
         self.threads.entry(tid).or_default().tally.add(size);
-        self.last_blocks.insert(tid, addr);
+        // Through the entry, which is inlined, where `insert` is a call.
+        *self.last_blocks.entry(tid).or_default() = addr;
     }
 
     /// The usual allocation: a block within one page, where nothing lives.
