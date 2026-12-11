@@ -481,7 +481,12 @@ impl Translator {
             match self.last_free.insert(r.tid, (a[0], a[2], first)) {
                 Some((addr, given, was_first)) if addr == a[0] => {
                     self.repeated_frees += 1;
-                    if !(given != 0 && a[2] == 0) {
+                    if given != 0 && a[2] == 0 {
+                        // The sized free's inner call. The kernel's second
+                        // report of the thread's first free can still follow
+                        // it: glibc's free_sized calls free.
+                        self.last_free.insert(r.tid, (addr, 0, was_first));
+                    } else {
                         let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
                         let body = Body::Lost { loss, count: 1 };
                         out.push(Event { ts_ns: r.ts_ns, tid: r.tid, src: self.source, body });
@@ -969,6 +974,33 @@ mod tests {
             bodies(run(&mut t, rec_free(0x7000, 0x41))),
             [Body::Free { addr: 0x7000, size: Some(0x38), stack: mlv_core::heap::NO_STACK }]
         );
+    }
+
+    /// glibc's free_sized calls free, which is probed too: a sized free comes as
+    /// two records, the second without the size, and is one call. When it is
+    /// the thread's first free, the kernel's second report of it comes after
+    /// both, and is counted as that, not as a repeated free, which would tell
+    /// of a double free the program never made.
+    #[test]
+    fn a_first_sized_free_reported_again_is_the_kernels_second_report() {
+        let mut t = Translator::new(None, |_, _| None);
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let sized = rec(kind::FREE, 9, 9, [0x7000, 0x41, 48, 0, 0, 0], 0);
+        assert_eq!(
+            bodies(run(&mut t, sized)),
+            [Body::Free { addr: 0x7000, size: Some(48), stack: mlv_core::heap::NO_STACK }]
+        );
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty(), "the inner call is the same free");
+        let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [twice]);
+        // Freed again in a row after that: a repeat.
+        assert_eq!(bodies(run(&mut t, sized)), [Body::Lost { loss: Loss::RepeatedFree, count: 1 }]);
+        // A later sized free, its inner call, then another free of the block
+        // in a row: the last is a repeat.
+        run(&mut t, rec(kind::ALLOC_LOST, 0, 9, [0; 6], 0x7000));
+        assert_eq!(run(&mut t, sized).len(), 1);
+        assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x41))), [Body::Lost { loss: Loss::RepeatedFree, count: 1 }]);
     }
 
     /// A block one thread frees and another is given at the same address,
