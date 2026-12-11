@@ -722,6 +722,19 @@ fn probe_exceptions(
     warning
 }
 
+/// Whether the maps of process `pid`, whose processor time is `cpu`, are to
+/// be read again for its trampoline page, `read` holding each process's
+/// processor time as they were last read for it. The kernel makes the page
+/// as a probe is first hit in the process, which runs it: until the process
+/// has run since, a reading finds nothing new, and costs 19 ms with 20 000
+/// mappings, the reader looking every 10 ms. A time unknown counts as run.
+fn trampoline_due(read: &mut StdHashMap<u32, u64>, pid: u32, cpu: Option<u64>) -> bool {
+    match cpu {
+        Some(cpu) => read.insert(pid, cpu) != Some(cpu),
+        None => true,
+    }
+}
+
 /// The page holding the kernel's return trampoline for uprobes in `pid`
 /// (`[uprobes]` in its maps), once the kernel made it (at the first hit).
 fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
@@ -1421,6 +1434,7 @@ impl Tracer {
             frameless_files,
             unwinder_files,
             trampolines: Vec::new(),
+            trampoline_reads: StdHashMap::new(),
             unwinders: StdHashMap::new(),
             program_probed: true,
             verify_until,
@@ -1688,6 +1702,9 @@ struct Reader {
     unwinder_files: Vec<FileId>,
     /// The processes whose trampoline page is in the kernel side's `XOL`.
     trampolines: Vec<u32>,
+    /// Of the others, each one's processor time as its maps were last read
+    /// for the page (see [`trampoline_due`]).
+    trampoline_reads: StdHashMap<u32, u64>,
     /// Per process, the call frame information that unwinds allocation
     /// stacks sent with a window (see `cfi`).
     unwinders: StdHashMap<u32, cfi::Unwinder>,
@@ -1962,8 +1979,10 @@ impl Reader {
             .filter(|&p| Some(p) != ended)
             .collect();
         let Some(Ok(mut xol)) = self.ebpf.map_mut("XOL").map(HashMap::<_, u32, [u64; 2]>::try_from) else { return };
+        self.trampoline_reads.retain(|p, _| pids.contains(p));
         for pid in pids {
             if !self.trampolines.contains(&pid)
+                && trampoline_due(&mut self.trampoline_reads, pid, mlv_proc::target::cpu_time(pid))
                 && let Some(page) = trampoline_page(pid)
                 && xol.insert(&pid, &page, 0).is_ok()
             {
@@ -2251,6 +2270,19 @@ fn mlv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process's maps are read for its trampoline page, then again only
+    /// once it has run; each process on its own.
+    #[test]
+    fn a_process_s_maps_are_read_for_its_trampoline_again_once_it_has_run() {
+        let mut read = StdHashMap::new();
+        assert!(trampoline_due(&mut read, 7, Some(100)), "at first");
+        assert!(!trampoline_due(&mut read, 7, Some(100)), "it has not run since");
+        assert!(trampoline_due(&mut read, 8, Some(100)), "another process");
+        assert!(trampoline_due(&mut read, 7, Some(101)), "it ran");
+        assert!(!trampoline_due(&mut read, 7, Some(101)));
+        assert!(trampoline_due(&mut read, 7, None), "its time unknown");
+    }
 
     /// The messages that mark an allocator are found wherever they lie in
     /// the file, across the end of a piece read too.
