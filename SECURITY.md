@@ -67,11 +67,18 @@ them as the program's data:
 
 ### Recordings made by others
 
-Each chunk's sizes are bounded (1 GiB), and its CRC-32 is checked before
-it is decompressed. A damaged chunk is refused, and in a recording
-recovered without its index, what follows the first damaged chunk is
-counted as unread. Their text is shown as a program's is. Otherwise, a
-crafted file is read as a genuine one.
+What reading a recording may take is bounded by its size: 1 024 times
+its length, and at least 32 MiB (a capture of memory contents may take
+144 MiB). A chunk's sizes are held to that before anything is made for
+it, its CRC-32 is checked before it is decompressed, it must decompress
+to exactly what it claims, and what it decodes into is held to the same
+bound. What a chunk holds must agree with its header, and a keyframe's
+model must hold together as one made by applying events does. A damaged
+chunk is refused, and in a recording recovered without its index, what
+follows the first damaged chunk is counted as unread. Their text is
+shown as a program's is. Otherwise, a crafted file is read as a genuine
+one: what its events claim, as the pages a scan found in RAM, can still
+make the replayed model large.
 
 ## What memlive writes as root
 

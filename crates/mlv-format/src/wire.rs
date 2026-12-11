@@ -224,10 +224,10 @@ pub fn encode_model(model: &Model) -> io::Result<Vec<u8>> {
 pub fn decode_model(bytes: &[u8]) -> io::Result<Model> {
     // The size limit only bounds what a corrupt frame could make it
     // allocate: a frame is at most [`MAX_FRAME`], and a model compresses
-    // well over ten times.
+    // well over ten times. What it decodes into is held to the same.
     let mut raw = Vec::new();
     zstd::stream::read::Decoder::new(bytes)?.take(16 * MAX_FRAME as u64).read_to_end(&mut raw)?;
-    crate::codec::decode_model(&raw).map_err(invalid)
+    crate::codec::decode_model(&raw, 16 * MAX_FRAME as u64).map_err(|e| invalid(format_args!("{e:#}")))
 }
 
 fn invalid(e: impl std::fmt::Display) -> io::Error {

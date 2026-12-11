@@ -23,14 +23,17 @@
 //!
 //! The wire sends its batches of events in the same form ([`batch`]).
 
+use std::io::Read;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use mlv_core::contents::Capture;
 use mlv_core::heap::{FastMap, StackId};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::{Body, Event, Model, Source};
 use serde::{Deserialize, Serialize};
+
+use crate::budget;
 
 /// zstd level 2: on a keyframe of a million heap blocks, as small as level
 /// 3 in half the time (67 against 123 ms for 14.4 MiB); on events, 3.7%
@@ -132,18 +135,26 @@ fn store(events: &[Event], t_first: u64) -> StoredEventsOut<'_> {
 }
 
 /// The events stored as `stored`, the first at `t_first`. A stack frame
-/// named by a place outside the chunk's names makes it an error: the chunk
-/// was damaged or made by hand.
+/// named by a place outside the chunk's names, or a scan whose runs pass
+/// the end of the address space, makes it an error: the chunk was damaged
+/// or made by hand.
 fn restore(stored: StoredEvents, t_first: u64) -> Result<Vec<Event>, String> {
     let StoredEvents { names, events } = stored;
     let mut ts = t_first;
     events
         .into_iter()
         .map(|s| {
+            // Wrapping, as the writer took the difference: every time comes
+            // back as it was. A damaged difference makes a time like any
+            // other, which the chunk's first and last times then check.
             ts = ts.wrapping_add_signed(s.dt);
             let body = match s.body {
                 StoredBody::Plain(b) => b,
-                StoredBody::Runs { start, end, runs } => Body::PageRuns { start, end, runs: unpack_runs(start, &runs) },
+                StoredBody::Runs { start, end, runs } => {
+                    let runs = unpack_runs(start, &runs)
+                        .ok_or_else(|| format!("the scan of {start:#x}-{end:#x} holds runs past the address space"))?;
+                    Body::PageRuns { start, end, runs }
+                }
                 StoredBody::StackNames { id, names: places } => {
                     let named = places.iter().map(|&place| names.get(place as usize).cloned());
                     let frames: Option<Vec<Arc<str>>> = named.collect();
@@ -168,14 +179,16 @@ fn pack_runs(start: u64, runs: &[PageRun]) -> Vec<(u64, u64, u8)> {
         .collect()
 }
 
-fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Vec<PageRun> {
+/// The runs `packed` holds, from `start`; `None` if one passes the end of
+/// the address space, which no scan reaches.
+fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Option<Vec<PageRun>> {
     let mut pos = start;
     packed
         .iter()
         .map(|&(gap, len, flags)| {
-            let s = pos + gap * PAGE_SIZE;
-            pos = s + len * PAGE_SIZE;
-            PageRun { start: s, end: pos, flags: PageFlags(flags) }
+            let s = gap.checked_mul(PAGE_SIZE).and_then(|gap| pos.checked_add(gap))?;
+            pos = len.checked_mul(PAGE_SIZE).and_then(|len| s.checked_add(len))?;
+            Some(PageRun { start: s, end: pos, flags: PageFlags(flags) })
         })
         .collect()
 }
@@ -186,9 +199,31 @@ pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
     postcard::to_stdvec(&store(events, t_first)).context("encoding events")
 }
 
-pub fn decode_events(raw: &[u8], t_first: u64) -> Result<Vec<Event>> {
-    let stored: StoredEvents = postcard::from_bytes(raw).context("decoding events")?;
+/// The events `raw` holds, the first at `t_first`, decoded in at most
+/// `budget` bytes of memory (see `crate::budget`), the events made from
+/// what is decoded included.
+pub fn decode_events(raw: &[u8], t_first: u64, budget: u64) -> Result<Vec<Event>> {
+    let (stored, left): (StoredEvents, u64) =
+        budget::decode_leaving(raw, budget).map_err(anyhow::Error::msg).context("decoding events")?;
+    // The events are made while what they are made from is still held.
+    if restored_size(&stored) > left {
+        return Err(anyhow::anyhow!("it decodes into more than the {budget} bytes it may take"))
+            .context("decoding events");
+    }
     restore(stored, t_first).map_err(anyhow::Error::msg).context("decoding events")
+}
+
+/// What making events of `stored` takes beyond what decoding it took: the
+/// events, the runs of each scan unpacked, and the names of each stack.
+fn restored_size(stored: &StoredEvents) -> u64 {
+    let room = |n: usize, size: usize| (n as u64).saturating_mul(size as u64);
+    stored.events.iter().fold(room(stored.events.len(), size_of::<Event>()), |sum, s| {
+        sum.saturating_add(match &s.body {
+            StoredBody::Plain(_) => 0,
+            StoredBody::Runs { runs, .. } => room(runs.len(), size_of::<PageRun>()),
+            StoredBody::StackNames { names, .. } => room(names.len(), size_of::<Arc<str>>()),
+        })
+    })
 }
 
 /// A batch of events in a frame of the wire, in the form chunks store
@@ -214,8 +249,13 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
     postcard::to_stdvec(model).context("encoding a keyframe")
 }
 
-pub fn decode_model(raw: &[u8]) -> Result<Model> {
-    postcard::from_bytes(raw).context("decoding a keyframe")
+/// The model a keyframe holds, decoded in at most `budget` bytes of memory
+/// (see `crate::budget`), if it holds together (`Model::check`): a damaged
+/// or crafted one would replay what no program did, or panic.
+pub fn decode_model(raw: &[u8], budget: u64) -> Result<Model> {
+    let model: Model = budget::decode(raw, budget).map_err(anyhow::Error::msg).context("decoding a keyframe")?;
+    model.check().map_err(anyhow::Error::msg).context("decoding a keyframe")?;
+    Ok(model)
 }
 
 /// A capture of memory contents, with its bytes, for a chunk of its own.
@@ -223,16 +263,74 @@ pub fn encode_capture(capture: &Capture) -> Result<Vec<u8>> {
     postcard::to_stdvec(capture).context("encoding a capture of memory contents")
 }
 
-pub fn decode_capture(raw: &[u8]) -> Result<Capture> {
-    postcard::from_bytes(raw).context("decoding a capture of memory contents")
+/// The capture a chunk holds, decoded in at most `budget` bytes of memory,
+/// if it holds together (`Capture::check`).
+pub fn decode_capture(raw: &[u8], budget: u64) -> Result<Capture> {
+    let what = "decoding a capture of memory contents";
+    let capture: Capture = budget::decode(raw, budget).map_err(anyhow::Error::msg).context(what)?;
+    capture.check().map_err(anyhow::Error::msg).context(what)?;
+    Ok(capture)
+}
+
+/// The `T` that is the whole of `raw`, decoded in at most `budget` bytes of
+/// memory (see `crate::budget`): for a payload the reader hands over
+/// undecoded, as a recording's summary (see [`Reader::budget`]).
+///
+/// [`Reader::budget`]: crate::Reader::budget
+pub fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<T> {
+    budget::decode(raw, budget).map_err(anyhow::Error::msg)
 }
 
 pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     zstd::bulk::compress(raw, ZSTD_LEVEL).context("compressing a chunk")
 }
 
+/// The bytes of a chunk whose header says they decompress to `raw_len`,
+/// which must be exactly what they hold: the writer said what it wrote.
+///
+/// zstd makes up to 32 768 bytes of each byte, so what a chunk claims is
+/// held to its file's budget before this is called, and its frame must say
+/// the same (see [`frame_fits`]). The decoder streams into room for that
+/// much, made at once, and cannot write past it. Given room for a whole
+/// frame that says its size, zstd decodes it in one pass, about as fast as
+/// the one-call decompression and without a window of its own, which a
+/// crafted frame could ask to be 128 MiB. A payload that decompresses to
+/// less or more than it claims is refused.
 pub fn decompress(compressed: &[u8], raw_len: usize) -> Result<Vec<u8>> {
-    zstd::bulk::decompress(compressed, raw_len).context("decompressing a chunk")
+    frame_fits(compressed, raw_len as u64).map_err(anyhow::Error::msg)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed).context("decompressing a chunk")?;
+    let mut raw = vec![0u8; raw_len];
+    match decoder.read_exact(&mut raw) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            bail!("it decompresses to less than the {raw_len} bytes it claims")
+        }
+        Err(e) => bail!("it does not decompress ({e})"),
+    }
+    match decoder.read(&mut [0u8]) {
+        Ok(0) => Ok(raw),
+        Ok(_) => bail!("it decompresses to more than the {raw_len} bytes it claims"),
+        Err(e) => bail!("it does not decompress ({e})"),
+    }
+}
+
+/// Whether `compressed` is one whole zstd frame, as long as it is, whose
+/// header says it holds `raw_len` bytes, as the writer's frames do: read
+/// from its header and the headers of its blocks, without decompressing
+/// anything.
+pub fn frame_fits(compressed: &[u8], raw_len: u64) -> Result<(), String> {
+    use zstd::zstd_safe;
+    match zstd_safe::get_frame_content_size(compressed) {
+        Ok(Some(n)) if n == raw_len => {}
+        Ok(Some(n)) => return Err(format!("its frame holds {n} bytes, not the {raw_len} it claims")),
+        Ok(None) => return Err("its frame does not say how many bytes it holds".into()),
+        Err(_) => return Err("it is no zstd frame".into()),
+    }
+    match zstd_safe::find_frame_compressed_size(compressed) {
+        Ok(n) if n == compressed.len() => Ok(()),
+        Ok(n) => Err(format!("its frame takes {n} of its {} bytes", compressed.len())),
+        Err(_) => Err("its frame is cut short or damaged".into()),
+    }
 }
 
 #[cfg(test)]
@@ -254,7 +352,7 @@ mod tests {
         ];
         let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
         let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
-        assert_eq!(decode_events(&raw, 5).unwrap(), vec![ev]);
+        assert_eq!(decode_events(&raw, 5, u64::MAX).unwrap(), vec![ev]);
     }
 
     /// A chunk holds each name of a stack frame once, whatever the number
@@ -273,7 +371,7 @@ mod tests {
         let raw = encode_events(&evs, 1).unwrap();
         let held = |text: &str| raw.windows(text.len()).filter(|w| *w == text.as_bytes()).count();
         assert_eq!((held(&long), held("main"), held("load_7(int)")), (1, 1, 1));
-        let back = decode_events(&raw, 1).unwrap();
+        let back = decode_events(&raw, 1, u64::MAX).unwrap();
         assert_eq!(back, evs);
         let name = |e: &Event, i: usize| match &e.body {
             Body::StackNames { names, .. } => names[i].clone(),
@@ -296,10 +394,10 @@ mod tests {
             }],
         };
         let raw = |place| postcard::to_stdvec(&stored(place)).unwrap();
-        let read = decode_events(&raw(1), 5).unwrap();
+        let read = decode_events(&raw(1), 5, u64::MAX).unwrap();
         let names = vec![label("malloc"), label("main")];
         assert_eq!(read, [Event { ts_ns: 5, tid: 1, src: Source::Agent, body: Body::StackNames { id: 3, names } }]);
-        let refused = decode_events(&raw(2), 5).unwrap_err();
+        let refused = decode_events(&raw(2), 5, u64::MAX).unwrap_err();
         assert!(format!("{refused:#}").contains("outside the chunk's names"), "{refused:#}");
     }
 
@@ -311,7 +409,7 @@ mod tests {
             .map(|&t| Event::new(t, Source::ProcPoll, Body::Mark { label: label("x") }))
             .collect();
         let raw = encode_events(&evs, 100).unwrap();
-        assert_eq!(decode_events(&raw, 100).unwrap(), evs);
+        assert_eq!(decode_events(&raw, 100, u64::MAX).unwrap(), evs);
     }
 
     /// The count of the stack table's frames, which spaces keyframes, is
@@ -324,7 +422,7 @@ mod tests {
         }
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![label("f"), label("main")] }));
         assert_eq!(model.heap().stack_frames(), 4);
-        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
         assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
     }
 
@@ -351,7 +449,7 @@ mod tests {
         {
             model.apply(Event::new(2 + i as u64, Source::Agent, body));
         }
-        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
         back.heap().check_sums().unwrap();
         for (start, len) in [(base, 1 << 18), (base, 1 << 21), (base + 0x4_0000, 1 << 18)] {
             assert_eq!(back.heap().summary(start, start + len), model.heap().summary(start, start + len));
@@ -372,7 +470,7 @@ mod tests {
         let names = vec![label("xmalloc"), label("parse_config(char const*)")];
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 1, names }));
         assert_eq!(model.heap().stack(1).and_then(|s| s.site()), Some("parse_config(char const*)"));
-        let back = decode_model(&encode_model(&model).unwrap()).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
         assert_eq!(back.site_rule(), &SiteRule::builtin());
         assert_eq!(back.heap().stack(1).and_then(|s| s.site()), Some("xmalloc"));
     }
@@ -391,5 +489,24 @@ mod tests {
         let packed = compress(&raw).unwrap();
         assert!(raw.len() < 131_072 * 4, "about three bytes per run before compression: {}", raw.len());
         assert!(packed.len() < 4096, "a regular pattern compresses to almost nothing: {}", packed.len());
+    }
+
+    /// The meter charges the events that say least, and empty names, no
+    /// more than `budget::MOST_PER_BYTE` times their bytes, with the events
+    /// made of them: postcard alone may decode what is that many times
+    /// smaller than its budget.
+    #[test]
+    fn what_says_least_is_charged_within_the_most_per_byte() {
+        let charged = |raw: &[u8]| {
+            let (stored, left) = budget::metered::<StoredEvents>(raw, u64::MAX).unwrap();
+            (u64::MAX - left + restored_size(&stored)) as f64 / raw.len() as f64
+        };
+        let events: Vec<Event> =
+            (0..1000).map(|_| Event::new(0, Source::Agent, Body::HeapTraced { from_start: false })).collect();
+        let events = charged(&postcard::to_stdvec(&store(&events, 0)).unwrap());
+        let names = charged(&postcard::to_stdvec(&(vec![""; 1000], Vec::<u8>::new())).unwrap());
+        assert!(events <= budget::MOST_PER_BYTE as f64, "an event that says least: {events:.1} per byte");
+        assert!(names <= budget::MOST_PER_BYTE as f64, "an empty name: {names:.1} per byte");
+        assert!(events > 20.0 && names > 20.0, "{events:.1} and {names:.1} per byte");
     }
 }

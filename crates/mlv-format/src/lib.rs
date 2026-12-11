@@ -14,6 +14,7 @@
 //! on Linux can be replayed anywhere (on Unix systems: macOS too).
 
 pub mod biography;
+mod budget;
 pub mod codec;
 pub mod export;
 pub mod file;

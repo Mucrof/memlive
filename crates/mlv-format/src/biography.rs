@@ -154,6 +154,14 @@ impl Touches {
         }
     }
 
+    /// Whether these touches are of the shape [`Touches::of`] gives them,
+    /// as those read from a recording must be: a filter of its full length,
+    /// which [`Touches::may_touch`] indexes, and no more wide ranges than
+    /// are kept.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.bits.len() == TOUCH_WORDS && self.wide.len() <= MAX_WIDE
+    }
+
     /// Whether the chunk can hold an event that changed `[start, end)`.
     pub fn may_touch(&self, start: u64, end: u64) -> bool {
         if start >= end || self.wide.iter().any(|&(s, e)| s < end && e > start) {
