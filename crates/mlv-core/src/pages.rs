@@ -266,6 +266,29 @@ impl RangeSet {
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
+
+    /// The ranges, `(start, end)`, in address order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges.iter().map(|(&s, &e)| (s, e))
+    }
+
+    /// Whether the set holds what [`RangeSet::insert`] and
+    /// [`RangeSet::remove`] keep: ranges that are not empty, in address
+    /// order, each apart from the next (neither overlapping nor touching).
+    /// For a set read from outside, as a keyframe holds it.
+    pub fn check(&self) -> Result<(), String> {
+        let mut before: Option<u64> = None;
+        for (start, end) in self.iter() {
+            if start >= end {
+                return Err(format!("an empty range at {start:#x}"));
+            }
+            if before.is_some_and(|b| b >= start) {
+                return Err(format!("the range at {start:#x} overlaps or touches the one before"));
+            }
+            before = Some(end);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,13 +306,18 @@ impl Chunk {
     }
 
     fn recount(&mut self) {
+        self.counts = self.counted();
+    }
+
+    /// The counts its flags make.
+    fn counted(&self) -> PageCounts {
         let mut c = PageCounts::default();
         for &f in self.flags.iter() {
             if f != 0 {
                 c.add_page(f);
             }
         }
-        self.counts = c;
+        c
     }
 
     fn is_empty(&self) -> bool {
@@ -641,6 +669,58 @@ impl Residency {
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }
+
+    /// Whether the store holds together as its methods keep it, for one
+    /// read from outside (a keyframe): ranges as [`RangeSet::check`] wants
+    /// them; a flag byte, a stamp and a sharing code for each page of each
+    /// 2 MiB chunk, which lookups index without a check; counts that agree
+    /// with the flags; and flags only on pages scanned, so that a page
+    /// counted as present is never one said not to be scanned yet.
+    pub fn check(&self) -> Result<(), String> {
+        self.known.check().map_err(|e| format!("the ranges scanned: {e}"))?;
+        self.access_tracked.check().map_err(|e| format!("the ranges tracked for access: {e}"))?;
+        // A chunk past the end of the address space would make its start
+        // wrap around.
+        let base = |k: u64| {
+            k.checked_mul(CHUNK_BYTES)
+                .ok_or_else(|| format!("a chunk of pages past the end of the address space ({k:#x})"))
+        };
+        for (&k, chunk) in &self.chunks {
+            let base = base(k)?;
+            if chunk.flags.len() != CHUNK_PAGES {
+                return Err(format!("the chunk at {base:#x} holds {} flags, not {CHUNK_PAGES}", chunk.flags.len()));
+            }
+            if chunk.counted() != chunk.counts {
+                return Err(format!("the chunk at {base:#x} counts other pages than its flags hold"));
+            }
+            // Usually scanned whole: one look at the ranges, not one a page.
+            let end = chunk_end(k, u64::MAX);
+            if self.known.covered(base, end) == end - base {
+                continue;
+            }
+            for (i, &f) in chunk.flags.iter().enumerate() {
+                let page = base + i as u64 * PAGE_SIZE;
+                if f != 0 && !self.known.contains(page) {
+                    return Err(format!("the page at {page:#x} has flags, but was never scanned"));
+                }
+            }
+        }
+        for (what, heat) in [("written", &self.written), ("accessed", &self.accessed)] {
+            for (&k, stamps) in &heat.0 {
+                let base = base(k)?;
+                if stamps.at.len() != CHUNK_PAGES {
+                    return Err(format!("the chunk at {base:#x} holds {} times found {what}", stamps.at.len()));
+                }
+            }
+        }
+        for (&k, codes) in &self.sharing {
+            let base = base(k)?;
+            if codes.len() != CHUNK_PAGES {
+                return Err(format!("the chunk at {base:#x} holds {} sharing codes", codes.len()));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -800,5 +880,44 @@ mod tests {
                 last_end = Some(e);
             }
         }
+    }
+
+    /// A store read from outside must hold together: a chunk of pages
+    /// shorter than its lookups expect, or past the end of the address
+    /// space, counts that are not its flags', flags on pages never scanned,
+    /// and ranges that are empty are refused. What applying scans made, read
+    /// back, holds together.
+    #[test]
+    fn a_store_read_from_outside_must_hold_together() {
+        let mut r = Residency::default();
+        let base = 0x7f00_0000_0000;
+        let present = PageFlags(PageFlags::PRESENT);
+        r.apply_scan(base, base + 4 * CHUNK_BYTES, &[PageRun { start: base + P, end: base + 3 * P, flags: present }]);
+        r.mark_written(base, base + P, 7);
+        r.apply_sharing(base, base + CHUNK_BYTES, &[(base + P, base + 2 * P, 1)]);
+        r.check().unwrap();
+        let back: Residency = postcard::from_bytes(&postcard::to_stdvec(&r).unwrap()).unwrap();
+        back.check().unwrap();
+        let k = chunk_of(base);
+        let broken = |change: &dyn Fn(&mut Residency)| {
+            let mut b = r.clone();
+            change(&mut b);
+            b.check().unwrap_err()
+        };
+        let short = |n: usize| vec![1u8; n].into_boxed_slice();
+        assert!(broken(&|b| b.chunks.get_mut(&k).unwrap().flags = short(10)).contains("holds 10 flags, not 512"));
+        assert!(broken(&|b| b.chunks.get_mut(&k).unwrap().counts.present += 1).contains("counts other pages"));
+        assert!(broken(&|b| b.known.remove(base, base + 2 * P)).contains("has flags, but was never scanned"));
+        assert!(broken(&|b| b.written.0.get_mut(&k).unwrap().at = vec![7; 3].into()).contains("3 times found written"));
+        assert!(broken(&|b| *b.sharing.get_mut(&k).unwrap() = short(3)).contains("holds 3 sharing codes"));
+        assert!(broken(&|b| drop(b.chunks.insert(u64::MAX, Chunk::new()))).contains("past the end of the address"));
+        let empty = |b: &mut Residency| {
+            b.known.ranges.insert(base + 8 * CHUNK_BYTES, base + 8 * CHUNK_BYTES);
+        };
+        assert!(broken(&empty).contains("the ranges scanned: an empty range"));
+        let touching = |b: &mut Residency| {
+            b.known.ranges.insert(base + 4 * CHUNK_BYTES, base + 5 * CHUNK_BYTES);
+        };
+        assert!(broken(&touching).contains("overlaps or touches the one before"));
     }
 }

@@ -680,6 +680,25 @@ impl Ledger {
         self.notes.push(Note { kind, text, first_ns: ts_ns, last_ns: ts_ns, count: 1 });
     }
 
+    /// Whether a ledger read from outside (a keyframe) holds what its
+    /// methods keep: each kind of loss and each layer once, and at most
+    /// [`MAX_NOTES`] messages. Each loss, warning and failure looks through
+    /// those lists.
+    pub fn check(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        if let Some((loss, _)) = self.losses.iter().find(|(loss, _)| !seen.insert(*loss)) {
+            return Err(format!("the ledger counts the loss {loss:?} twice"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some((layer, _)) = self.layers.iter().find(|(layer, _)| !seen.insert(*layer)) {
+            return Err(format!("the ledger holds the layer {layer:?} twice"));
+        }
+        if self.notes.len() > MAX_NOTES {
+            return Err(format!("the ledger keeps {} messages, more than {MAX_NOTES}", self.notes.len()));
+        }
+        Ok(())
+    }
+
     /// Each kind of loss seen, in the order of its first loss.
     pub fn losses(&self) -> &[(Loss, Tally)] {
         &self.losses
@@ -942,5 +961,26 @@ mod tests {
             assert_eq!(Collector::named(c.name()), Some(c));
         }
         assert_eq!(Collector::named("nothing"), None);
+    }
+
+    /// A ledger read from outside must hold together: each kind of loss
+    /// and each layer once, and no more messages than it keeps.
+    #[test]
+    fn a_ledger_read_from_outside_must_hold_together() {
+        let mut l = Ledger::default();
+        l.lost(10, Loss::EbpfRing(Layer::Heap), 3);
+        l.lost(20, Loss::RepeatedFree, 1);
+        l.warning(30, Collector::Poller, "a warning".into());
+        l.check().unwrap();
+        let mut twice = l.clone();
+        twice.losses.push(twice.losses[0]);
+        assert!(twice.check().unwrap_err().contains("counts the loss"));
+        let mut layers = l.clone();
+        layers.layers.push(layers.layers[0]);
+        assert!(layers.check().unwrap_err().contains("holds the layer"));
+        let mut notes = l.clone();
+        let note = notes.notes[0].clone();
+        notes.notes.resize(MAX_NOTES + 1, note);
+        assert!(notes.check().unwrap_err().contains("messages, more than"));
     }
 }

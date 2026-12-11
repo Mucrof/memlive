@@ -587,7 +587,10 @@ fn check_invariants(m: &Model) -> Result<(), String> {
     if sites != (bytes, count) || threads != (bytes, count) {
         return Err(format!("live per site {sites:?} and per thread {threads:?}, but {bytes} B in {count} blocks"));
     }
-    heap.check_sums()
+    heap.check_sums()?;
+    // What a model read from a recording must hold, as every model that
+    // applying events makes does.
+    m.check()
 }
 
 fn apply_in_order(history: &[Event]) -> Result<Model, String> {

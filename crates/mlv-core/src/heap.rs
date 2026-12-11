@@ -439,6 +439,7 @@ impl<'de> Deserialize<'de> for Page {
             BlocksRead::One(b) => vec![b],
             BlocksRead::Many(list) => list,
         };
+        check_record(&blocks, &r.free, r.whole_free).map_err(serde::de::Error::custom)?;
         Ok(match (blocks.as_slice(), r.free.is_empty()) {
             ([], true) => Page::Bare(meta),
             ([b], true) => Page::One(meta, *b),
@@ -450,11 +451,61 @@ impl<'de> Deserialize<'de> for Page {
                 if rich.blocks.len() < 2 {
                     rich.bytes = rich.blocks.iter().map(|(_, al)| page_bytes(al)).sum();
                     rich.find_top();
+                } else {
+                    check_summary(&rich).map_err(serde::de::Error::custom)?;
                 }
                 Page::Rich(meta, Box::new(rich))
             }
         })
     }
+}
+
+/// Whether a page record read from outside holds what the heap's methods
+/// keep in one: blocks that lie wholly in one page, in address order and
+/// apart; free ranges within the page, in order and apart (neither
+/// overlapping nor touching); and none of those when the whole page is
+/// free. Its group's sums are made from it, and lookups trust that order.
+fn check_record(blocks: &[(u64, Allocation)], free: &[(u16, u16)], whole_free: bool) -> Result<(), String> {
+    let mut end: Option<u64> = None;
+    for &(a, al) in blocks {
+        if al.size.max(1) > PAGE_SIZE - a % PAGE_SIZE || a / PAGE_SIZE != blocks[0].0 / PAGE_SIZE {
+            return Err(format!("the block at {a:#x} of {} bytes is kept in a page it does not lie in", al.size));
+        }
+        if end.is_some_and(|e| e > a) {
+            return Err(format!("the block at {a:#x} comes before the one listed before it, or overlaps it"));
+        }
+        end = Some(a + al.size.max(1));
+    }
+    let mut hi_before: Option<u16> = None;
+    for &(lo, hi) in free {
+        if lo >= hi || u64::from(hi) > PAGE_SIZE {
+            return Err(format!("a page holds the free range {lo}-{hi}, which is empty or not in a page"));
+        }
+        if hi_before.is_some_and(|h| h >= lo) {
+            return Err(format!("a page's free range {lo}-{hi} overlaps or touches the one before"));
+        }
+        hi_before = Some(hi);
+    }
+    if whole_free && !free.is_empty() {
+        return Err("a page known to be free from end to end lists free ranges of its own".into());
+    }
+    Ok(())
+}
+
+/// Whether the summary a page of several blocks stored is theirs: their
+/// bytes, and a block with the most of them, as [`Page::insert_block`]
+/// and [`Page::remove_block`] keep it. Of equal blocks, the one it names
+/// depends on the order they came in: it is checked against the blocks,
+/// not made again, so that a replay shows what was shown live.
+fn check_summary(page: &RichPage) -> Result<(), String> {
+    let bytes: u32 = page.blocks.iter().map(|(_, al)| page_bytes(al)).sum();
+    let most = page.blocks.iter().map(|(_, al)| page_bytes(al)).max().unwrap_or(0);
+    let named = page.blocks.iter().any(|(_, al)| (al.stack, al.tid, page_bytes(al)) == page.top);
+    if bytes != page.bytes || page.top.2 != most || !named {
+        let first = page.blocks.first().map_or(0, |b| b.0);
+        return Err(format!("the summary of the page of the block at {first:#x} is not that of its blocks"));
+    }
+    Ok(())
 }
 
 /// Pages in a group of [`PageMap`].
@@ -877,8 +928,17 @@ impl<'de> Deserialize<'de> for PageMap {
                 f.write_str("page records by page number")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<PageMap, A::Error> {
+                use serde::de::Error as _;
                 let mut map = PageMap::default();
                 while let Some((p, page)) = access.next_entry::<u64, Page>()? {
+                    // A record read from outside: its page must be one an
+                    // address names, its blocks must be in it, and there
+                    // is one record a page.
+                    let first = page.blocks().first().map(|b| b.0);
+                    if p > u64::MAX / PAGE_SIZE || first.is_some_and(|a| a / PAGE_SIZE != p) || map.get(&p).is_some() {
+                        let p = p.wrapping_mul(PAGE_SIZE);
+                        return Err(A::Error::custom(format!("the record of the page at {p:#x} is not that page's")));
+                    }
                     map.edit_or_make(p, || page, |_, _| ());
                 }
                 Ok(map)
@@ -944,10 +1004,27 @@ impl<'de> Deserialize<'de> for LargeBlocks {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<LargeBlocks, D::Error> {
         let mut large = LargeBlocks::default();
         for (addr, al) in BTreeMap::<u64, Allocation>::deserialize(d)? {
+            // The sums are made from the block's end: one read from outside
+            // must cross a page as these do, and end within the address
+            // space.
+            if across_pages(addr, &al).is_none() {
+                return Err(serde::de::Error::custom(format!(
+                    "the block at {addr:#x} of {} bytes is kept as one across pages, which it is not",
+                    al.size
+                )));
+            }
             large.insert(addr, al);
         }
         Ok(large)
     }
+}
+
+/// Where the block `al` at `addr` ends, if it crosses from one page into
+/// another, as the blocks [`LargeBlocks`] keeps do, and ends within the
+/// address space.
+fn across_pages(addr: u64, al: &Allocation) -> Option<u64> {
+    let end = addr.checked_add(al.size).filter(|_| al.size >= 2)?;
+    ((end - 1) / PAGE_SIZE > addr / PAGE_SIZE).then_some(end)
 }
 
 impl LargeBlocks {
@@ -2007,6 +2084,65 @@ impl Heap {
         if large.groups != self.large.groups || large.giants != self.large.giants {
             let differ = large.groups.iter().find(|(g, s)| self.large.groups.get(g) != Some(s));
             return Err(format!("the sums of blocks across pages differ, first at {differ:?}"));
+        }
+        Ok(())
+    }
+
+    /// Whether a heap read from outside (a keyframe) holds together as its
+    /// methods keep it, past what reading its page records and its blocks
+    /// across pages checks already (see `check_record`): each record
+    /// knows how many blocks across pages reach into its page and whether
+    /// the whole page is free; no two blocks overlap; the count of blocks
+    /// is theirs; and the whole free pages are whole pages. The sums per
+    /// group of pages are made again when it is read.
+    pub fn check(&self) -> Result<(), String> {
+        self.free_pages.check().map_err(|e| format!("the heap's free pages: {e}"))?;
+        if let Some((s, e)) = self.free_pages.iter().find(|(s, e)| s % PAGE_SIZE != 0 || e % PAGE_SIZE != 0) {
+            return Err(format!("the heap's free pages hold {s:#x}-{e:#x}, which are not whole pages"));
+        }
+        self.fresh.check().map_err(|e| format!("the memory mapped while the heap was traced: {e}"))?;
+        // The blocks across pages and their ends, which reading them found
+        // within the address space.
+        let large: Vec<(u64, u64)> = self.large.iter().map(|(&a, al)| (a, a + al.size)).collect();
+        if let Some(w) = large.windows(2).find(|w| w[0].1 > w[1].0) {
+            return Err(format!("the blocks across pages at {:#x} and {:#x} overlap", w[0].0, w[1].0));
+        }
+        let mut blocks = large.len();
+        // The first block across pages that ends after the start of the
+        // page looked at: the records come in address order.
+        let mut next = 0;
+        for (p, page) in self.pages.range(..) {
+            // Reading the record found its page within the address space.
+            let base = p * PAGE_SIZE;
+            while large.get(next).is_some_and(|&(_, end)| end <= base) {
+                next += 1;
+            }
+            let last = base + (PAGE_SIZE - 1);
+            let reaching = large[next..].iter().take_while(|&&(a, _)| a <= last).count();
+            let meta = page.meta();
+            if usize::from(meta.large) != reaching {
+                return Err(format!(
+                    "the record of the page at {base:#x} counts {} blocks across pages in it, not {reaching}",
+                    meta.large
+                ));
+            }
+            if meta.whole_free != (!self.free_pages.is_empty() && self.free_pages.contains(base)) {
+                return Err(format!("the record of the page at {base:#x} says otherwise than the whole free pages"));
+            }
+            blocks += page.blocks().len();
+        }
+        if blocks != self.count {
+            return Err(format!("the heap counts {} blocks, but holds {blocks}", self.count));
+        }
+        // The blocks within pages against those across pages.
+        let mut before: Option<(u64, u64)> = None;
+        for (a, al) in self.allocations() {
+            if let Some((at, end)) = before
+                && end > a
+            {
+                return Err(format!("the blocks at {at:#x} and {a:#x} overlap"));
+            }
+            before = Some((a, a + al.size.max(1)));
         }
         Ok(())
     }
@@ -3540,5 +3676,86 @@ mod tests {
         h.free(p, None, 2, 55);
         assert_eq!((h.inferred_frees, h.frees_of_unknown), (0, 0));
         assert_eq!(h.total().live_bytes, 232);
+    }
+
+    /// A heap read from outside must hold together. What allocations and
+    /// frees made does, read back: blocks within pages, a block across
+    /// pages, free ranges and whole free pages. A page record whose blocks
+    /// are out of order or not in its page, or whose summary is not theirs,
+    /// is refused as it is read, and so is a block across pages that lies
+    /// within one or past the address space; a record that miscounts the
+    /// blocks across pages in it, a count of blocks that is not theirs, and
+    /// blocks that overlap are refused by the check of the whole heap.
+    #[test]
+    fn a_heap_read_from_outside_must_hold_together() {
+        let mut h = Heap::default();
+        h.restart(1);
+        let base = 0x7f00_0000_0000u64;
+        let blocks = [(0x10, 100), (0x200, 300), (0xf00, 0x300), (0x4000, 1 << 20), (0x20_0000, 0x10)];
+        for (i, &(at, size)) in blocks.iter().enumerate() {
+            h.alloc(base + at, size, 1, 1, 2 + i as u64);
+        }
+        h.free(base + 0x10, None, 1, 10);
+        h.free(base + 0x4000, None, 1, 11);
+        h.check().unwrap();
+        let back: Heap = postcard::from_bytes(&postcard::to_stdvec(&h).unwrap()).unwrap();
+        back.check().unwrap();
+        back.check_sums().unwrap();
+        // Records and blocks as they are read.
+        let al = |size| Allocation { size, born_ns: 1, tid: 1, stack: 1 };
+        let record =
+            |blocks: &[(u64, Allocation)], free: &[(u16, u16)], whole_free| check_record(blocks, free, whole_free);
+        assert!(
+            record(&[(base + 0x100, al(16)), (base + 0x10, al(16))], &[], false).unwrap_err().contains("comes before")
+        );
+        assert!(
+            record(&[(base + 0x100, al(16)), (base + 0x108, al(16))], &[], false).unwrap_err().contains("overlaps")
+        );
+        assert!(record(&[(base + 0xff0, al(32))], &[], false).unwrap_err().contains("does not lie in"));
+        assert!(
+            record(&[(base, al(8)), (base + PAGE_SIZE, al(8))], &[], false).unwrap_err().contains("does not lie in")
+        );
+        assert!(record(&[], &[(10, 10)], false).unwrap_err().contains("empty or not in a page"));
+        assert!(record(&[], &[(10, 20), (20, 30)], false).unwrap_err().contains("touches the one before"));
+        assert!(record(&[], &[(10, 20)], true).unwrap_err().contains("lists free ranges of its own"));
+        record(&[(base, al(8)), (base + 8, al(0))], &[(100, 200), (4000, 4096)], false).unwrap();
+        let summary = |bytes, top| {
+            let rich =
+                RichPage { blocks: vec![(base, al(8)), (base + 8, al(24))], bytes, top, free: vec![], free_bytes: 0 };
+            check_summary(&rich)
+        };
+        summary(32, (1, 1, 24)).unwrap();
+        assert!(
+            summary(31, (1, 1, 24)).is_err() && summary(32, (1, 1, 8)).is_err() && summary(32, (2, 1, 24)).is_err()
+        );
+        assert_eq!(across_pages(base + 0xff0, &al(0x20)), Some(base + 0x1010));
+        assert_eq!((across_pages(base, &al(PAGE_SIZE)), across_pages(u64::MAX - 0x10, &al(0x20))), (None, None));
+        let large = |addr: u64, size| {
+            let raw = postcard::to_stdvec(&BTreeMap::from([(addr, al(size))])).unwrap();
+            postcard::from_bytes::<LargeBlocks>(&raw).map(|_| ())
+        };
+        assert!(large(base + 0xff0, 0x20).is_ok() && large(base + 0x10, 0x20).is_err());
+        // The whole heap.
+        let broken = |change: &dyn Fn(&mut Heap)| {
+            let mut b = back.clone();
+            change(&mut b);
+            b.check().unwrap_err()
+        };
+        assert!(broken(&|b| b.count += 1).contains("counts 4 blocks, but holds 3"));
+        let p = (base + 0xf00) / PAGE_SIZE;
+        let miscount = |b: &mut Heap| {
+            b.pages.edit(p, |page, _| page.meta_mut().large = 0);
+        };
+        assert!(broken(&miscount).contains("counts 0 blocks across pages in it, not 1"));
+        let free = |b: &mut Heap| {
+            b.pages.edit(p, |page, _| page.meta_mut().whole_free = true);
+        };
+        assert!(broken(&free).contains("says otherwise than the whole free pages"));
+        let overlap = |b: &mut Heap| {
+            let al = b.large.get(&(base + 0xf00)).copied().unwrap();
+            b.large.remove(base + 0xf00);
+            b.large.insert(base + 0x250, Allocation { size: 0xfb0, ..al });
+        };
+        assert!(broken(&overlap).contains("overlap"));
     }
 }

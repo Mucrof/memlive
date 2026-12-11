@@ -1298,6 +1298,57 @@ impl Model {
         &self.log
     }
 
+    /// Whether a model read from outside (a keyframe of a recording, or the
+    /// model a collector sends a viewer) holds together as applying events
+    /// keeps it: the mappings by their start, not empty, apart, and summed
+    /// as [`Model::mapped_bytes`]; the thread stacks and the calls that
+    /// made memory by their start, not empty, the latter apart; the threads
+    /// by their id; no removal newer than the newest one noted; and the
+    /// heap, the pages' residency, the ledger and the captures each as
+    /// their own checks want them. Its derived parts are made again when it
+    /// is read. A model that fails is damaged or made by hand: replaying
+    /// from it would show what no program did, or panic on a part shorter
+    /// than its lookups expect.
+    pub fn check(&self) -> Result<(), String> {
+        let mut end_before: Option<u64> = None;
+        let mut mapped = 0u64;
+        for (&k, v) in &self.vmas {
+            if k != v.start || v.start >= v.end || end_before.is_some_and(|e| e > v.start) {
+                return Err(format!("the mapping {:#x}-{:#x} is empty, misplaced or overlaps another", v.start, v.end));
+            }
+            end_before = Some(v.end);
+            mapped = mapped.saturating_add(v.len());
+        }
+        if mapped != self.mapped_bytes {
+            return Err(format!("the mappings hold {mapped} bytes, but {} are counted", self.mapped_bytes));
+        }
+        if let Some((_, st)) = self.stacks.iter().find(|&(&k, st)| k != st.start || st.start >= st.end) {
+            return Err(format!("the thread stack {:#x}-{:#x} is empty or misplaced", st.start, st.end));
+        }
+        let mut end_before: Option<u64> = None;
+        for (&k, o) in &self.origins {
+            if k != o.start || o.start >= o.end || end_before.is_some_and(|e| e > o.start) {
+                return Err(format!("the call that made {:#x}-{:#x} is misplaced or overlaps another", o.start, o.end));
+            }
+            end_before = Some(o.end);
+        }
+        if let Some((&k, t)) = self.threads.iter().find(|&(&k, t)| k != t.tid) {
+            return Err(format!("thread {} is kept as thread {k}", t.tid));
+        }
+        // Removals newer than the newest noted would be passed over (see
+        // `Model::free_for_creation`).
+        if let Some(t) = self.tombstones.iter().find(|t| t.ts_ns > self.newest_removal_ns) {
+            return Err(format!("a removal at {} is newer than the newest noted, {}", t.ts_ns, self.newest_removal_ns));
+        }
+        self.heap.check()?;
+        self.residency.check()?;
+        self.ledger.check()?;
+        for (_, capture) in &self.captures {
+            capture.check()?;
+        }
+        Ok(())
+    }
+
     pub fn last_ts_ns(&self) -> u64 {
         self.last_ts_ns
     }
@@ -2084,5 +2135,37 @@ mod tests {
         assert_eq!(m.call_site(6), Some(1));
         m.set_site_rule(crate::site::SiteRule::skipping(["xmap"]));
         assert_eq!(m.call_site(6), Some(2));
+    }
+
+    /// A model read from outside must hold together: what applying events
+    /// made does; mappings that overlap, mapped bytes that are not theirs,
+    /// a thread kept under another id, or a removal newer than the newest
+    /// noted, do not.
+    #[test]
+    fn a_model_read_from_outside_must_hold_together() {
+        let mut m = Model::default();
+        m.apply(at(1, Body::map(anon(0x1000, 0x5000, "rw-p"))));
+        m.apply(at(2, Body::map(anon(0x8000, 0x9000, "r--p"))));
+        m.apply(at(3, Body::unmap(0x2000, 0x1000)));
+        m.apply(at(4, Body::ThreadStart { tid: 7, name: "worker".into() }));
+        m.check().unwrap();
+        let broken = |change: &dyn Fn(&mut Model)| {
+            let mut b = m.clone();
+            change(&mut b);
+            b.check().unwrap_err()
+        };
+        assert!(broken(&|b| b.mapped_bytes += 1).contains("are counted"));
+        let overlap = |b: &mut Model| {
+            let v = anon(0x4000, 0x8800, "rw-p");
+            b.mapped_bytes += v.len();
+            b.vmas.insert(v.start, v);
+        };
+        assert!(broken(&overlap).contains("overlaps another"));
+        let moved = |b: &mut Model| {
+            let t = b.threads.remove(&7).unwrap();
+            b.threads.insert(8, t);
+        };
+        assert!(broken(&moved).contains("thread 7 is kept as thread 8"));
+        assert!(broken(&|b| b.newest_removal_ns = 0).contains("newer than the newest noted"));
     }
 }

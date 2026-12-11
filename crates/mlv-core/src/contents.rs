@@ -167,6 +167,46 @@ impl Capture {
         }
     }
 
+    /// Whether a capture read from outside (a recording) holds what
+    /// [`Capture::push_copied`] and [`Capture::push_missing`] make: runs in
+    /// address order within the range, none empty and none overlapping
+    /// another; the bytes of the copied ones one after the other, in their
+    /// order; and, unless it is a description, as many bytes as they
+    /// copied. The hex view reads the bytes at those places.
+    pub fn check(&self) -> Result<(), String> {
+        if self.start > self.end {
+            return Err(format!("a capture of {:#x}-{:#x}, which ends before it starts", self.start, self.end));
+        }
+        let (mut pos, mut offset) = (self.start, 0u64);
+        for r in &self.runs {
+            if r.start < pos || r.start >= r.end || r.end > self.end {
+                return Err(format!(
+                    "the capture of {:#x}-{:#x} holds a run {:#x}-{:#x} out of place",
+                    self.start, self.end, r.start, r.end
+                ));
+            }
+            if r.state == PageCopy::Copied {
+                if r.offset != offset {
+                    return Err(format!(
+                        "the capture of {:#x}-{:#x} keeps the bytes of {:#x} out of place",
+                        self.start, self.end, r.start
+                    ));
+                }
+                offset += r.end - r.start;
+            }
+            pos = r.end;
+        }
+        if !self.bytes.is_empty() && self.bytes.len() as u64 != offset {
+            return Err(format!(
+                "the capture of {:#x}-{:#x} holds {} bytes for {offset} copied",
+                self.start,
+                self.end,
+                self.bytes.len()
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether it holds its bytes (a description does not).
     pub fn holds_bytes(&self) -> bool {
         !self.bytes.is_empty() || self.copied() == 0
@@ -326,5 +366,28 @@ mod tests {
         let mut c = sample();
         c.bytes.truncate(100);
         assert_eq!(c.read(0x11 * P, 8), Err(Missing::Page(PageCopy::Unreadable)));
+    }
+
+    /// A capture read from outside must hold together: its runs in order
+    /// within its range, their bytes where the runs say, as many as they
+    /// copied. What was copied does, and so does its description.
+    #[test]
+    fn a_capture_read_from_outside_must_hold_together() {
+        let c = sample();
+        c.check().unwrap();
+        c.description().check().unwrap();
+        let broken = |change: &dyn Fn(&mut Capture)| {
+            let mut b = c.clone();
+            change(&mut b);
+            b.check().unwrap_err()
+        };
+        assert!(broken(&|b| b.runs.swap(0, 1)).contains("holds a run"));
+        assert!(broken(&|b| b.runs[0].end = 0x17 * P).contains("holds a run"));
+        assert!(broken(&|b| b.runs[2].offset += 1).contains("keeps the bytes of"));
+        let short = |b: &mut Capture| {
+            b.bytes.pop();
+        };
+        assert!(broken(&short).contains("bytes for 12288 copied"));
+        assert!(broken(&|b| b.end = b.start - 1).contains("ends before it starts"));
     }
 }
