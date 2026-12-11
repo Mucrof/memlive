@@ -165,7 +165,10 @@ impl Shared {
         unsafe {
             let data = self.ptr.add(self.layout.offset(i) + RING_HEADER_BYTES);
             std::ptr::copy_nonoverlapping(data.add(at), out.as_mut_ptr(), first);
-            std::ptr::copy_nonoverlapping(data, out.as_mut_ptr().add(first), out.len() - first);
+            // Most reads do not wrap: no call for an empty piece.
+            if first < out.len() {
+                std::ptr::copy_nonoverlapping(data, out.as_mut_ptr().add(first), out.len() - first);
+            }
         }
     }
 }
@@ -1660,13 +1663,21 @@ impl Reader {
         self.draining.push(i);
         let (mut records, mut read) = (0, 0u64);
         let mut raw = [0u8; RECORD_HEADER_BYTES + MAX_FRAMES * 8];
+        // One array holds each record's frames in turn: only a record's own
+        // are read back, so it needs no zeroing between records.
+        let mut stack = [0u64; MAX_FRAMES];
+        // The writer moves the head with each record, from another core: a
+        // load of it can wait for that cache line. It is loaded again only
+        // once the records it showed are read, and what the writer added
+        // since is still read in this round, a ring's size at most.
+        let mut head = r.head.load(Ordering::Acquire);
         while self.round < quota && read < size {
-            // The head as it is now, for each record: what the writer added
-            // since is read in this round too, a ring's size at most.
-            let head = r.head.load(Ordering::Acquire);
             let tail = r.tail.load(Ordering::Relaxed);
             if tail == head {
-                break;
+                head = r.head.load(Ordering::Acquire);
+                if tail == head {
+                    break;
+                }
             }
             shared.read(i, tail, &mut raw[..RECORD_HEADER_BYTES]);
             // SAFETY: RecordHeader is plain integers; any bytes are valid.
@@ -1692,7 +1703,6 @@ impl Reader {
             // The record is consumed before it is translated: translating
             // may read other rings (see `adopt` and `image`).
             r.tail.store(tail + len as u64, Ordering::Release);
-            let mut stack = [0u64; MAX_FRAMES];
             for (k, f) in stack[..frames].iter_mut().enumerate() {
                 let at = RECORD_HEADER_BYTES + k * 8;
                 *f = u64::from_ne_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
