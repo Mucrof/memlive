@@ -439,6 +439,15 @@ impl Timeline {
         self.heap.iter().any(|e| !e.is_empty())
     }
 
+    /// Whether a timeline read from a recording's summary holds together
+    /// as one built from events does: buckets of at least
+    /// [`FIRST_BUCKET_NS`], which the curves divide time by, and as many in
+    /// each series, at most [`MAX_BUCKETS`].
+    fn holds_together(&self) -> bool {
+        let n = self.events.len();
+        self.bucket_ns >= FIRST_BUCKET_NS && n <= MAX_BUCKETS && self.rss.len() == n && self.heap.len() == n
+    }
+
     /// Takes in a sample of the model.
     pub fn add(&mut self, sample: Sample) {
         let ts = sample.ts_ns;
@@ -687,21 +696,26 @@ pub fn summarizer_from(timeline: Timeline, rule: SiteRule) -> Box<dyn mlv_format
     Box::new(TimelineSummary { timeline, rule: Some(rule) })
 }
 
-/// The timeline a recording's summary holds, if it is of this version and
-/// its site series were named by `rule`'s prefixes, in any order. A replay
-/// given other prefixes than the recording reads every event, as without a
+/// The timeline a recording's summary holds, if it is of this version, its
+/// site series were named by `rule`'s prefixes, in any order, and it holds
+/// together (see `Timeline::holds_together`). Reading it may take
+/// `budget` bytes, its own included (see `Reader::budget`). A replay given
+/// other prefixes than the recording reads every event, as without a
 /// summary: the series it would show are named by its own rule.
-pub fn timeline_from_summary(raw: &[u8], rule: &SiteRule) -> Option<Timeline> {
+pub fn timeline_from_summary(raw: &[u8], budget: u64, rule: &SiteRule) -> Option<Timeline> {
     let (version, rest) = raw.split_first_chunk::<4>()?;
     if u32::from_le_bytes(*version) != SUMMARY_VERSION {
         return None;
     }
-    let stored: StoredOwned = postcard::from_bytes(rest).ok()?;
+    let stored: StoredOwned = mlv_format::codec::decode(rest, budget.saturating_sub(raw.len() as u64)).ok()?;
     let mut stored_skip: Vec<&str> = stored.site_skip.iter().map(String::as_str).collect();
     let mut skip: Vec<&str> = rule.added().iter().map(|p| &**p).collect();
     stored_skip.sort_unstable();
     skip.sort_unstable();
-    (stored_skip == skip).then_some(stored.timeline)
+    let mut timeline = stored.timeline;
+    // The bucket of the latest event is found again, not taken from the file.
+    timeline.bucket = (0, 0, 0);
+    (stored_skip == skip && timeline.holds_together()).then_some(timeline)
 }
 
 /// A cell whose changes stop playback ("a data breakpoint in time") or are
@@ -887,14 +901,38 @@ mod tests {
         };
         let skipping = SiteRule::skipping(["xmalloc", "g_malloc"]);
         let raw = summary_under(skipping.clone());
-        let timeline = timeline_from_summary(&raw, &SiteRule::skipping(["g_malloc", "xmalloc"])).expect("the summary");
+        let timeline =
+            timeline_from_summary(&raw, u64::MAX, &SiteRule::skipping(["g_malloc", "xmalloc"])).expect("the summary");
         assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["load"]);
-        assert!(timeline_from_summary(&raw, &SiteRule::builtin()).is_none());
-        assert!(timeline_from_summary(&raw, &SiteRule::skipping(["xmalloc"])).is_none());
+        assert!(timeline_from_summary(&raw, u64::MAX, &SiteRule::builtin()).is_none());
+        assert!(timeline_from_summary(&raw, u64::MAX, &SiteRule::skipping(["xmalloc"])).is_none());
         let raw = summary_under(SiteRule::builtin());
-        assert!(timeline_from_summary(&raw, &skipping).is_none());
-        let timeline = timeline_from_summary(&raw, &SiteRule::builtin()).expect("the summary");
+        assert!(timeline_from_summary(&raw, u64::MAX, &skipping).is_none());
+        let timeline = timeline_from_summary(&raw, u64::MAX, &SiteRule::builtin()).expect("the summary");
         assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["xmalloc"]);
+    }
+
+    /// A summary is used only if it decodes within what reading it may
+    /// take and holds together: a replay otherwise reads every event, as
+    /// without one.
+    #[test]
+    fn a_summary_is_used_only_if_it_holds_together() {
+        let stored = |timeline: &Timeline| {
+            let mut raw = SUMMARY_VERSION.to_le_bytes().to_vec();
+            raw.extend(postcard::to_stdvec(&Stored { site_skip: &[], timeline }).unwrap());
+            raw
+        };
+        let mut tl = Timeline::default();
+        tl.observe(&Event::new(MS, Source::Launcher, Body::Mark { label: "m".into() }));
+        let (rule, raw) = (SiteRule::builtin(), stored(&tl));
+        let read = timeline_from_summary(&raw, u64::MAX, &rule).expect("the summary");
+        assert_eq!((read.events, read.bucket), (vec![1], (0, 0, 0)));
+        assert!(timeline_from_summary(&raw, raw.len() as u64 + 16, &rule).is_none(), "over its budget");
+        tl.bucket_ns = 0;
+        assert!(timeline_from_summary(&stored(&tl), u64::MAX, &rule).is_none());
+        tl.bucket_ns = FIRST_BUCKET_NS;
+        tl.rss.clear();
+        assert!(timeline_from_summary(&stored(&tl), u64::MAX, &rule).is_none());
     }
 
     /// A sample counts a site's live bytes over all its stacks, under its

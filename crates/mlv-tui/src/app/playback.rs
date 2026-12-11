@@ -18,12 +18,13 @@ impl App {
     /// final state. The timeline is the summary the recorder kept, or else
     /// built from all of the recording's events.
     pub fn replaying(mut self, mut player: Player) -> App {
+        let rule = player.model().site_rule();
         let summary = player
             .reader()
             .reopen()
             .ok()
-            .and_then(|mut r| r.summary())
-            .and_then(|raw| crate::history::timeline_from_summary(&raw, player.model().site_rule()));
+            .and_then(|mut r| Some((r.summary()?, r.budget())))
+            .and_then(|(raw, budget)| crate::history::timeline_from_summary(&raw, budget, rule));
         let summarized = summary.is_some();
         let mut timeline = summary.unwrap_or_default();
         if !summarized && let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
