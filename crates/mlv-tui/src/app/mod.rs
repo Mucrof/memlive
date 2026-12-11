@@ -570,6 +570,9 @@ impl App {
         }
         let Some(tx) = self.keyframes.take() else { return };
         let mut timeline = std::mem::take(&mut self.timeline);
+        // The session's start stays: the report at exit counts the times of
+        // its messages from it (see `App::end`).
+        self.timeline.start = timeline.start;
         // Not the recording's: marks kept for this session only, which are
         // no events, and the origin of a clock shared with other processes,
         // which a replay sets for itself.

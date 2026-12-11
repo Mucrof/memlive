@@ -100,7 +100,8 @@ fn same_timeline(r: &Timeline, l: &Timeline) {
 /// which records the events that come after (until the collectors stop) from
 /// them. The replay's timeline is the one an interface that saw every event
 /// shows, without the mark kept for the session only, and the recording replays
-/// to its last event.
+/// to its last event. The session keeps its start, from which the report at
+/// exit counts the times of its messages.
 #[test]
 fn a_kept_recording_goes_on_from_the_interfaces_model_after_it_leaves() {
     let events = events();
@@ -130,8 +131,10 @@ fn a_kept_recording_goes_on_from_the_interfaces_model_after_it_leaves() {
     }
     let t = app.live().last_ts_ns();
     app.timeline.marks.push(Mark { t, label: "for this session only".into(), own: true, session: true });
+    let start = app.timeline.start.expect("the session has started");
     assert!(app.leave());
     app.hand_over(&rx);
+    assert_eq!(app.end().start_ns, start, "the report at exit counts its times from the session's start");
     for batch in events[cut..].chunks(500) {
         in_tx.send(Message::Events(batch.to_vec())).unwrap();
     }
