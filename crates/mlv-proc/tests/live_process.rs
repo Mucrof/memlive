@@ -205,6 +205,69 @@ fn an_attached_program_s_end_is_told_between_ticks() {
     assert!(told, "the end was not told within a second of it");
 }
 
+/// A program of more threads than the poller reads the names of at each
+/// tick: a thread renamed is seen within a few ticks all the same, its name
+/// read again in its turn. Here the program is this test's own process, its
+/// 300 threads blocked until the end: threads that woke to look would take
+/// the processors from the poller, and from the tests run beside this one,
+/// on a slow machine.
+#[test]
+fn a_thread_renamed_among_hundreds_is_seen_in_its_turn() {
+    use std::sync::{Arc, Condvar, Mutex};
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let wait = |stop: Arc<(Mutex<bool>, Condvar)>| {
+        let (stopped, told) = &*stop;
+        let mut stopped = stopped.lock().unwrap();
+        while !*stopped {
+            stopped = told.wait(stopped).unwrap();
+        }
+    };
+    let (rename_tx, rename_rx) = mpsc::channel::<()>();
+    let (tid_tx, tid_rx) = mpsc::channel::<u32>();
+    let mut threads = vec![std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            // SAFETY: gettid has no preconditions.
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
+            rename_rx.recv().unwrap();
+            // SAFETY: names the calling thread from a valid C string.
+            unsafe { libc::prctl(libc::PR_SET_NAME, c"renamed-one".as_ptr()) };
+            wait(stop);
+        }
+    })];
+    threads.extend((0..299).map(|_| {
+        std::thread::spawn({
+            let stop = stop.clone();
+            move || wait(stop)
+        })
+    }));
+    let tid = tid_rx.recv().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(20), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(std::process::id(), cfg, None, tx);
+    // What the poller says of the thread: its start, then its new name.
+    let said = |want: &dyn Fn(&Body) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(100))
+                && evs.iter().any(|e| want(&e.body))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    let started = said(&|b| matches!(b, Body::ThreadStart { tid: t, .. } if *t == tid));
+    rename_tx.send(()).unwrap();
+    let renamed = said(&|b| matches!(b, Body::ThreadRename { tid: t, name } if *t == tid && &**name == "renamed-one"));
+    drop(poller);
+    *stop.0.lock().unwrap() = true;
+    stop.1.notify_all();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    assert!(started, "the thread's start was not reported");
+    assert!(renamed, "the thread's new name was not reported");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

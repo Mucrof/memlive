@@ -11,6 +11,7 @@
 //! requested when snapshots are that expensive, telling the user once.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +19,6 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mlv_core::reconcile::diff_threads;
 use mlv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
@@ -124,11 +124,24 @@ impl Drop for Poller {
     }
 }
 
+#[derive(Default)]
 struct State {
     vmas: Vec<Vma>,
     threads: BTreeMap<u32, Arc<str>>,
-    /// The child processes listed at the last tick, all reported.
-    children: BTreeSet<u32>,
+    /// Where the next tick's turn of threads begins: the first thread at or
+    /// after this id (see [`State::read_this_tick`]).
+    turn: u32,
+    /// The threads first seen at the last tick, in order, whose names this
+    /// tick reads again: a thread often names itself as it starts, after the
+    /// last tick may have read the name it started with.
+    young: Vec<u32>,
+    /// The child processes listed under each thread when its list was last
+    /// read, and every child reported that has not been seen to go. A child
+    /// is reported when it is first listed. A pid that leaves its thread's
+    /// list, or that is gone when its thread exits, belongs to a new child if
+    /// it comes back.
+    children: BTreeMap<u32, Vec<u32>>,
+    reported: BTreeSet<u32>,
     /// The program the process runs, as the last tick saw it (see `Image`).
     image: Option<Image>,
     counters: Counters,
@@ -302,19 +315,7 @@ fn gone(pid: u32, pin: Option<&Pin>) -> bool {
 
 /// Polls until stopped, or until the process exits (true).
 fn poll(pid: u32, mut cfg: PollConfig, child: &mut Option<Child>, tx: &SyncSender<Message>, stop: &AtomicBool) -> bool {
-    let mut st = State {
-        vmas: Vec::new(),
-        threads: BTreeMap::new(),
-        children: BTreeSet::new(),
-        image: None,
-        counters: Counters::default(),
-        last_smaps: None,
-        warned: false,
-        warned_throttle: false,
-        throttled_ticks: 0,
-        avg_period: 0.0,
-        avg_busy: 0.0,
-    };
+    let mut st = State::default();
     loop {
         if stop.load(Ordering::Relaxed) {
             break false;
@@ -392,6 +393,56 @@ fn sleep_unless_stopped(total: Duration, stop: &AtomicBool, pin: Option<&Pin>) {
             Some(_) => {}
             None => thread::sleep(nap),
         }
+    }
+}
+
+/// How many threads besides the new ones and the main thread have their
+/// files read at each tick, in turn: their names, for renames, and their
+/// lists of child processes. A program with more threads has each read every
+/// few ticks rather than at every one. Each file takes an open, reads and a
+/// close through `/proc`'s lookups, about 20 µs a thread for both: for
+/// thousands of threads at every tick, tens of milliseconds.
+const THREADS_A_TICK: usize = 32;
+
+impl State {
+    /// The threads of `tids` (in order) whose files this tick reads, in
+    /// order: those not known yet, those first seen at the last tick, the
+    /// main thread `pid`, and the next [`THREADS_A_TICK`] of the others from
+    /// [`State::turn`], going round. Then the threads known that `tids` no
+    /// longer lists. One pass over both lists in order: a tick does not look
+    /// each thread up.
+    fn read_this_tick(&mut self, pid: u32, tids: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let (mut read, mut exited, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        let mut known = Vec::with_capacity(self.threads.len());
+        let mut old = self.threads.keys().copied().peekable();
+        for &tid in tids {
+            while let Some(&gone) = old.peek()
+                && gone < tid
+            {
+                exited.push(gone);
+                old.next();
+            }
+            if old.next_if_eq(&tid).is_none() {
+                new.push(tid);
+            } else if tid == pid || self.young.binary_search(&tid).is_ok() {
+                read.push(tid);
+            } else {
+                known.push(tid);
+            }
+        }
+        exited.extend(old);
+        read.extend(&new);
+        self.young = new;
+        if known.len() <= THREADS_A_TICK {
+            read.extend(&known);
+        } else {
+            let from = known.partition_point(|&t| t < self.turn);
+            let turn: Vec<u32> = known.iter().cycle().skip(from).take(THREADS_A_TICK).copied().collect();
+            self.turn = turn.last().map_or(0, |&t| t.wrapping_add(1));
+            read.extend(turn);
+        }
+        read.sort_unstable();
+        (read, exited)
     }
 }
 
@@ -482,18 +533,47 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         }
     }
 
-    if let Ok(threads) = target::read_threads(pid) {
-        events.extend(diff_threads(&st.threads, &threads).into_iter().map(ev));
-        st.threads = threads;
-        // Child processes, reported when first listed. A pid that leaves the
-        // list and comes back belongs to a new child.
-        let children = target::read_children(pid, st.threads.keys().copied());
-        for (child, name) in &children {
-            if !st.children.contains(child) {
-                events.push(ev(Body::Fork { child: *child, name: name.clone() }));
+    if let Ok(mut tids) = target::read_thread_ids(pid) {
+        tids.sort_unstable();
+        let (read, exited) = st.read_this_tick(pid, &tids);
+        for tid in exited {
+            st.threads.remove(&tid);
+            events.push(ev(Body::ThreadExit { tid }));
+            // Its children are listed under another thread now, or gone.
+            for child in st.children.remove(&tid).unwrap_or_default() {
+                if !Path::new(&format!("/proc/{child}")).exists() {
+                    st.reported.remove(&child);
+                }
             }
         }
-        st.children = children.into_iter().map(|(c, _)| c).collect();
+        // A thread's name is read when it is new, and in its turn, which
+        // sees renames; the others keep the name they had. One gone since
+        // it was listed is told gone at the next tick.
+        for &tid in &read {
+            let Some(name) = target::read_thread_name(pid, tid) else { continue };
+            match st.threads.insert(tid, name.clone()) {
+                None => events.push(ev(Body::ThreadStart { tid, name })),
+                Some(old) if old != name => events.push(ev(Body::ThreadRename { tid, name })),
+                Some(_) => {}
+            }
+        }
+        // Child processes, listed under the threads read: reported when first
+        // listed (see `State::children`).
+        for &tid in &read {
+            let Some(now) = target::read_thread_children(pid, tid) else { continue };
+            let before = st.children.remove(&tid).unwrap_or_default();
+            for gone in before.iter().filter(|c| !now.contains(c)) {
+                st.reported.remove(gone);
+            }
+            for &child in &now {
+                if st.reported.insert(child) {
+                    events.push(ev(Body::Fork { child, name: target::read_name(child) }));
+                }
+            }
+            if !now.is_empty() {
+                st.children.insert(tid, now);
+            }
+        }
     }
 
     if let Ok(status) = target::read_status(pid)
@@ -533,6 +613,38 @@ mod tests {
         let (pause, throttled) = next_pause(Duration::from_millis(100), Duration::from_millis(2));
         assert_eq!(pause, Duration::from_millis(98));
         assert!(!throttled);
+    }
+
+    /// The threads whose files a tick reads: every one at first, all being
+    /// new; then the main thread and the others in turn, each within a few
+    /// ticks; and a new thread at once.
+    #[test]
+    fn the_files_of_many_threads_are_read_in_turn() {
+        let pid = 1000;
+        let tids: Vec<u32> = (pid..pid + 1 + 3 * THREADS_A_TICK as u32).collect();
+        let mut st = State::default();
+        assert_eq!(st.read_this_tick(pid, &tids), (tids.clone(), vec![]), "every thread is new");
+        st.threads = tids.iter().map(|&t| (t, Arc::from("worker"))).collect();
+        assert_eq!(st.read_this_tick(pid, &tids).0, tids, "every thread again, the tick after it was new");
+        let mut seen = BTreeSet::new();
+        for _ in 0..3 {
+            let (read, _) = st.read_this_tick(pid, &tids);
+            assert!(read.contains(&pid), "the main thread at every tick");
+            assert_eq!(read.len(), THREADS_A_TICK + 1, "the main thread and the turn: {read:?}");
+            seen.extend(read);
+        }
+        assert_eq!(seen.len(), tids.len(), "every thread within three ticks");
+        let more: Vec<u32> = tids.iter().copied().chain([pid + 1000]).collect();
+        assert!(st.read_this_tick(pid, &more).0.contains(&(pid + 1000)), "a new thread at once");
+        st.threads.insert(pid + 1000, Arc::from("worker"));
+        assert!(st.read_this_tick(pid, &more).0.contains(&(pid + 1000)), "a new thread at the next tick too");
+        // Those gone are told; a program of few threads has each read at
+        // every tick.
+        let few = &tids[..20];
+        let gone: Vec<u32> = tids[20..].iter().copied().chain([pid + 1000]).collect();
+        assert_eq!(st.read_this_tick(pid, few).1, gone, "the threads gone");
+        st.threads = few.iter().map(|&t| (t, Arc::from("worker"))).collect();
+        assert_eq!(st.read_this_tick(pid, few), (few.to_vec(), vec![]), "every thread of a few");
     }
 
     #[test]

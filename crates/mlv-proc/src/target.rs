@@ -117,46 +117,87 @@ pub fn read_smaps(pid: u32) -> Result<Vec<VmaUsage>> {
     Ok(parse_smaps(&text))
 }
 
+/// The ids of process `pid`'s threads, from `/proc/<pid>/task`, in no
+/// particular order.
+pub fn read_thread_ids(pid: u32) -> Result<Vec<u32>> {
+    let dir = fs::read_dir(proc_path(pid, "task")).map_err(|e| explain(pid, "task", e))?;
+    Ok(dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
+}
+
+/// Reads a small file of `/proc` into `buf`, as much of it as fits, and
+/// returns how many bytes that was: one open, reads until the end, one close.
+/// Unlike `fs::read`, it does not ask for the file's size, which `/proc`
+/// files do not tell (they say 0), nor allocate.
+fn read_small(path: &str, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut n = 0;
+    while n < buf.len() {
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// The name of thread `tid` of process `pid` (`/proc/<pid>/task/<tid>/comm`),
+/// or `None` if the thread has gone. The kernel writes the bytes the program
+/// named it with, which need not be UTF-8: those that are not become U+FFFD.
+pub fn read_thread_name(pid: u32, tid: u32) -> Option<Arc<str>> {
+    // A name is at most 15 bytes, and a newline.
+    let mut buf = [0u8; 64];
+    let n = read_small(&format!("/proc/{pid}/task/{tid}/comm"), &mut buf).ok()?;
+    Some(Arc::from(String::from_utf8_lossy(&buf[..n]).trim_end()))
+}
+
 /// Thread ids and names from `/proc/<pid>/task/*/comm`. Threads that exit
 /// while we are listing are skipped silently.
 pub fn read_threads(pid: u32) -> Result<BTreeMap<u32, Arc<str>>> {
-    let dir = fs::read_dir(proc_path(pid, "task")).map_err(|e| explain(pid, "task", e))?;
-    let mut threads = BTreeMap::new();
-    for entry in dir.flatten() {
-        let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-        if let Ok(comm) = read_text(entry.path().join("comm")) {
-            threads.insert(tid, Arc::from(comm.trim_end()));
-        }
-    }
-    Ok(threads)
+    let ids = read_thread_ids(pid)?;
+    Ok(ids.into_iter().filter_map(|tid| Some((tid, read_thread_name(pid, tid)?))).collect())
 }
 
-/// Most threads whose children one call of [`read_children`] reads.
-pub const MAX_CHILD_LISTS: usize = 512;
+/// The child processes listed under thread `tid` of process `pid`, in
+/// `/proc/<pid>/task/<tid>/children`: those it created that are still there
+/// (zombies included), and those of its threads that exited before them,
+/// which the kernel lists under another thread of the process. None if the
+/// thread has gone.
+pub fn read_thread_children(pid: u32, tid: u32) -> Option<Vec<u32>> {
+    let path = format!("/proc/{pid}/task/{tid}/children");
+    // Most threads have no children: then a single read finds the end.
+    let mut buf = [0u8; 4096];
+    let n = read_small(&path, &mut buf).ok()?;
+    if n < buf.len() {
+        return Some(parse_pids(&buf[..n]));
+    }
+    // More children than the buffer holds.
+    let text = fs::read(&path).ok()?;
+    Some(parse_pids(&text))
+}
+
+fn parse_pids(text: &[u8]) -> Vec<u32> {
+    text.split(|b| b.is_ascii_whitespace()).filter_map(|w| std::str::from_utf8(w).ok()?.parse().ok()).collect()
+}
+
+/// The name of process `pid` (`/proc/<pid>/comm`), empty if it has gone.
+pub fn read_name(pid: u32) -> Arc<str> {
+    let mut buf = [0u8; 64];
+    let n = read_small(&format!("/proc/{pid}/comm"), &mut buf).unwrap_or(0);
+    Arc::from(String::from_utf8_lossy(&buf[..n]).trim_end())
+}
 
 /// The child processes of `pid` that are still there (zombies included),
-/// with their names. The kernel lists a child under the thread that
-/// created it, in `/proc/<pid>/task/<tid>/children`, so the lists of all
-/// `threads` are read: a few microseconds each, and at most
-/// [`MAX_CHILD_LISTS`] of them, the main thread's first. A child whose
-/// creating thread exited is listed under another thread of the process.
+/// with their names, from the lists of all `threads` (see
+/// [`read_thread_children`]).
 pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u32, Arc<str>)> {
-    let mut tids: Vec<u32> = threads.into_iter().filter(|&t| t != pid).take(MAX_CHILD_LISTS - 1).collect();
-    tids.insert(0, pid);
-    let mut children: Vec<u32> = Vec::new();
-    for tid in tids {
-        let Ok(text) = read_text(format!("/proc/{pid}/task/{tid}/children")) else { continue };
-        children.extend(text.split_ascii_whitespace().filter_map(|s| s.parse::<u32>().ok()));
-    }
+    let mut children: Vec<u32> =
+        threads.into_iter().filter_map(|tid| read_thread_children(pid, tid)).flatten().collect();
     children.sort_unstable();
     children.dedup();
-    children
-        .into_iter()
-        .map(|c| {
-            let comm = read_text(proc_path(c, "comm")).unwrap_or_default();
-            (c, Arc::from(comm.trim_end()))
-        })
-        .collect()
+    children.into_iter().map(|c| (c, read_name(c))).collect()
 }
 
 /// Whether the process still exists as something other than a zombie.
