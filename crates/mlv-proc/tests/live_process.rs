@@ -481,6 +481,120 @@ for line in sys.stdin:
     assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
 }
 
+/// Maps the file named, reads its 64 pages, says "mapped", then waits for
+/// its input to end. Built static, it maps no library that other processes
+/// map too, whose proportional shares would move as they come and go.
+const MAPS_A_FILE: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int fd = open(argv[1], O_RDONLY);
+    volatile char *m = mmap(0, 64 * 4096, PROT_READ, MAP_SHARED, fd, 0);
+    long total = 0;
+    for (int i = 0; i < 64; i++) total += m[i * 4096];
+    printf("mapped %ld\n", total);
+    fflush(stdout);
+    char buf[64];
+    while (read(0, buf, sizeof buf) > 0) {}
+    return 0;
+}
+"#;
+
+/// A program asleep reads no file, but others change what the poller reads
+/// of it: another process mapping the pages of a file it maps shares them,
+/// which halves its proportional share; a file renamed renames its mapping,
+/// which the model replaces, dropping its usage. A usage sample like the last
+/// one is not sent again while the model keeps it whole: each change reaches
+/// the model all the same, the last with a sample like the one before.
+#[test]
+fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
+    use mlv_core::pages::PAGE_SIZE;
+    let dir = std::env::temp_dir().join(format!("mlv-usage-asleep-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pages");
+    std::fs::write(&path, vec![7u8; 64 * PAGE_SIZE as usize]).unwrap();
+    let (source, exe) = (dir.join("maps.c"), dir.join("maps"));
+    std::fs::write(&source, MAPS_A_FILE).unwrap();
+    let cc = |flags: &[&str]| {
+        let built = std::process::Command::new("cc").args(flags).arg("-o").arg(&exe).arg(&source).status();
+        built.is_ok_and(|s| s.success())
+    };
+    // Without a static C library, the libraries' shares make most samples
+    // differ, which the test then checks less.
+    assert!(cc(&["-O2", "-static"]) || cc(&["-O2"]), "building the program with cc");
+    let mut command = std::process::Command::new(&exe);
+    command.arg(&path);
+    let mut program = Sleeper::run(command);
+    program.said("mapped");
+    let pid = program.child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let every = Duration::from_millis(50);
+    let cfg = PollConfig { interval: every, smaps_interval: Some(every), ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut model = Model::default();
+    // The usage of the file's mapping in the model, once `want` takes it,
+    // within 3 s; the events are applied in time order, as the sequencer
+    // gives them.
+    let mut usage_until = |want: &dyn Fn(&mlv_core::Vma, Option<&mlv_core::VmaUsage>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let file =
+                |n: &str| n.starts_with(dir.to_str().unwrap()) && (n.ends_with("/pages") || n.ends_with("/renamed"));
+            let found = model.vmas().find(|v| v.name.as_deref().is_some_and(file));
+            if let Some(v) = found
+                && want(v, model.usage(v))
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Ok(Message::Events(mut evs)) = rx.recv_timeout(Duration::from_millis(100)) {
+                evs.sort_by_key(|e| e.ts_ns);
+                evs.into_iter().for_each(|e| model.apply(e));
+            }
+        }
+    };
+    let pages = 64 * PAGE_SIZE;
+    let alone = usage_until(&|_, u| u.is_some_and(|u| u.rss == pages && u.pss == pages));
+    asleep(pid, Duration::from_millis(300));
+    let cpu = target::cpu_time(pid);
+    // Another process maps the pages too: this one.
+    let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: a shared read-only mapping of the file, unmapped below.
+    let ours = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            pages as usize,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            0,
+        )
+    };
+    assert_ne!(ours, libc::MAP_FAILED);
+    for page in 0..64 {
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::read_volatile(ours.cast::<u8>().add(page * PAGE_SIZE as usize)) };
+    }
+    let shared = usage_until(&|_, u| u.is_some_and(|u| u.rss == pages && u.pss == pages / 2));
+    // The file renamed: the program's mapping is named anew.
+    let renamed_path = dir.join("renamed");
+    std::fs::rename(&path, &renamed_path).unwrap();
+    let renamed = usage_until(&|v, u| v.name.as_deref().is_some_and(|n| n.ends_with("/renamed")) && u.is_some());
+    let still = target::cpu_time(pid) == cpu;
+    drop(poller);
+    // SAFETY: the mapping made above.
+    unsafe { libc::munmap(ours, pages as usize) };
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(alone, "the program's usage of the file was not told");
+    assert!(shared, "the pages shared with another process were not told");
+    assert!(renamed, "the renamed mapping had no usage");
+    assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

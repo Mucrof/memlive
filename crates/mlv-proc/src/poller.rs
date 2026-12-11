@@ -21,7 +21,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mlv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma};
+use mlv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma, VmaUsage};
 
 use crate::clock::monotonic_ns;
 use crate::exit::ExitWatch;
@@ -152,6 +152,11 @@ struct State {
     /// since `cpu` was taken: those of the turn, [`THREADS_A_TICK`] a tick.
     /// None are read once it is 0, until the processor time moves.
     turns_left: usize,
+    /// The last usage sample sent, and the program's processor time as the
+    /// tick that sent it began (see [`State::usage_due`]).
+    usage: Option<(Vec<VmaUsage>, Option<u64>)>,
+    /// The mappings read changed since that tick began.
+    remapped: bool,
     /// The program the process runs, as the last tick saw it (see `Image`).
     image: Option<Image>,
     counters: Counters,
@@ -452,6 +457,24 @@ impl State {
         self.turns_left > 0
     }
 
+    /// Whether to send `sample`, read at a tick that began when the
+    /// program's processor time was `cpu`, whose mappings read changed if
+    /// `remapped`. A sample like the last one sent is not sent again while
+    /// the model keeps it whole: it drops a mapping's usage as the mapping
+    /// changes, which only the program's own calls do, or what the mappings
+    /// read show (a file mapped renamed or deleted, a correction of what
+    /// eBPF missed). The model takes the sample before the corrections of
+    /// the same tick, which are stamped later.
+    fn usage_due(&mut self, sample: &[VmaUsage], cpu: Option<u64>, remapped: bool) -> bool {
+        let same = self.usage.as_ref().is_some_and(|(last, at)| last == sample && cpu.is_some() && *at == cpu);
+        if same && !self.remapped {
+            return false;
+        }
+        self.usage = Some((sample.to_vec(), cpu));
+        self.remapped = remapped;
+        true
+    }
+
     /// Counts a tick that read `threads` threads: in turn, each read within
     /// the ticks it takes to go round those besides the main thread.
     fn threads_read(&mut self, threads: usize) {
@@ -556,6 +579,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     // The program's processor time, before anything is read: a change made
     // while the files are read moves it after (see `State::threads_due`).
     let cpu = target::cpu_time(pid);
+    let mut remapped = false;
     // The executable before the maps are read: if it differs after, the
     // program executed another meanwhile, and the snapshot mixes the two
     // (the old program's memory, the new one's executable). Such a
@@ -581,7 +605,9 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 }
                 st.image = Some(now);
             }
-            if cfg.always_sync || vmas != st.vmas {
+            remapped = vmas != st.vmas;
+            st.remapped |= remapped;
+            if cfg.always_sync || remapped {
                 synced = true;
                 let read = monotonic_ns();
                 events.push(Event::new(read, Source::ProcPoll, Body::VmaSync { vmas: vmas.clone(), started_ns: ts }));
@@ -654,7 +680,9 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         && st.last_smaps.is_none_or(|t| t.elapsed() >= every)
     {
         st.last_smaps = Some(Instant::now());
-        if let Ok(usage) = target::read_smaps(pid) {
+        if let Ok(usage) = target::read_smaps(pid)
+            && st.usage_due(&usage, cpu, remapped)
+        {
             events.push(ev(Body::Usage(usage)));
         }
     }
@@ -745,6 +773,31 @@ mod tests {
             st.threads_read(100);
         }
         assert!(!st.threads_due(Some(9)));
+    }
+
+    /// A usage sample like the last one is sent again only once the model
+    /// may have dropped part of it: the program ran, or the mappings read
+    /// changed, also at the tick that sent the last one.
+    #[test]
+    fn a_usage_sample_like_the_last_is_sent_once_the_model_may_have_dropped_it() {
+        let sample = |rss| vec![VmaUsage { start: 0x1000, end: 0x2000, rss, ..Default::default() }];
+        let mut st = State::default();
+        assert!(st.usage_due(&sample(4096), Some(5), false), "the first");
+        assert!(!st.usage_due(&sample(4096), Some(5), false), "nothing changed");
+        assert!(st.usage_due(&sample(8192), Some(5), false), "another sample");
+        assert!(st.usage_due(&sample(8192), Some(6), false), "the program ran");
+        assert!(!st.usage_due(&sample(8192), Some(6), false));
+        // The mappings changed between two samples.
+        st.remapped = true;
+        assert!(st.usage_due(&sample(8192), Some(6), false));
+        assert!(!st.usage_due(&sample(8192), Some(6), false));
+        // In the tick of a sample sent: the corrections come after it.
+        st.remapped = true;
+        assert!(st.usage_due(&sample(8192), Some(6), true));
+        assert!(st.usage_due(&sample(8192), Some(6), false), "the tick after");
+        assert!(!st.usage_due(&sample(8192), Some(6), false));
+        assert!(st.usage_due(&sample(8192), None, false), "its time unknown");
+        assert!(st.usage_due(&sample(8192), None, false));
     }
 
     #[test]
