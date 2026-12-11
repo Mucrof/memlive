@@ -43,6 +43,7 @@ impl MemoryReader for ProcessMemory {
         // its length; `remote` is only interpreted by the kernel in the
         // target's address space.
         let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        crate::rest::touched();
         if n >= 0 {
             return Ok(n as usize);
         }

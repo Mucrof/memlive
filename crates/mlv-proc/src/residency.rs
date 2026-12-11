@@ -32,6 +32,7 @@ use mlv_core::{Body, Event, Message, Source, Vma};
 use crate::clock::monotonic_ns;
 use crate::pagemap::{Method, PageScanner};
 use crate::pause::Pause;
+use crate::rest::Signs;
 use crate::target::Pin;
 
 /// The scannable mappings, published by the poller after each snapshot.
@@ -116,6 +117,10 @@ pub struct ResidencyConfig {
     pub background_budget: Duration,
     /// Largest fraction of one CPU core the scanner may keep busy.
     pub max_duty: f64,
+    /// While the program is at rest (see `rest`), rounds rest too, but for
+    /// a whole pass of the address space begun this often; `None`, they
+    /// never rest.
+    pub whole_at_rest: Option<Duration>,
 }
 
 impl Default for ResidencyConfig {
@@ -124,6 +129,7 @@ impl Default for ResidencyConfig {
             period: Duration::from_millis(50),
             background_budget: Duration::from_millis(5),
             max_duty: 0.2,
+            whole_at_rest: Some(crate::rest::WHOLE_EVERY),
         }
     }
 }
@@ -217,6 +223,89 @@ struct State {
     /// How long a call of the background is expected to take: the longest
     /// of late, forgotten an eighth at a time.
     call_time: Duration,
+    rest: Rest,
+}
+
+/// What the rounds know of the program at rest (see `rest`). Once a whole
+/// pass of the background has seen the address space with nothing moved
+/// since it began, rounds rest until something moves, or until the pass
+/// began [`ResidencyConfig::whole_at_rest`] ago: then another pass.
+#[derive(Default)]
+struct Rest {
+    /// As the last round began: the signs, whether scans report the
+    /// soft-dirty bits, and the clears of write heat that may have changed
+    /// what they report.
+    last: Option<(Signs, bool, u64)>,
+    /// The mappings published as the last round began. The poller
+    /// publishes those it reads, which may come after a pass begun once the
+    /// program stopped: a new list goes for a sign.
+    mappings: Option<Arc<Vec<(u64, u64)>>>,
+    clears: u64,
+    /// The program's processor time before the last clear, if one was made.
+    cleared_at: Option<Option<u64>>,
+    /// The pass under way since the round that last saw nothing move: when
+    /// it began, where, and whether it went past the end since.
+    pass: Option<(Instant, u64, bool)>,
+    /// When the last pass with nothing moved meanwhile began.
+    settled: Option<Instant>,
+}
+
+impl Rest {
+    /// Write heat was cleared, the program's processor time being `cpu`
+    /// just before. A clear changes what scans see only of pages written
+    /// since the last one: by the program only if it ran since.
+    fn cleared(&mut self, cpu: Option<u64>) {
+        if cpu.is_none() || self.cleared_at != Some(cpu) {
+            self.clears += 1;
+        }
+        self.cleared_at = Some(cpu);
+    }
+
+    /// Whether this round rests, the program being `pid`, the mappings
+    /// published `mappings`, scans reporting the soft-dirty bits if
+    /// `soft_dirty`, and a whole pass being due `every`.
+    fn rests(&mut self, pid: u32, mappings: &Arc<Vec<(u64, u64)>>, soft_dirty: bool, every: Duration) -> bool {
+        let signs = Signs::read(pid, self.last.as_ref().map(|(signs, _, _)| signs));
+        let now = (signs, soft_dirty, self.clears);
+        let same_maps = self.mappings.as_ref().is_some_and(|m| Arc::ptr_eq(m, mappings) || m == mappings);
+        let still = same_maps
+            && self.last.as_ref().is_some_and(|(signs, d, c)| now.0.still_since(signs) && (now.1, now.2) == (*d, *c));
+        (self.last, self.mappings) = (Some(now), Some(mappings.clone()));
+        if !still {
+            (self.pass, self.settled) = (None, None);
+            return false;
+        }
+        let rests = self.settled.is_some_and(|began| began.elapsed() < every);
+        if rests {
+            // The next pass begins once rounds go on.
+            self.pass = None;
+        }
+        rests
+    }
+}
+
+impl State {
+    /// The background goes on from `pos`. A pass back where it began has
+    /// ended.
+    fn move_to(&mut self, pos: u64) {
+        self.background_pos = pos;
+        if let Some((began, from, true)) = self.rest.pass
+            && pos >= from
+        {
+            (self.rest.settled, self.rest.pass) = (Some(began), None);
+        }
+    }
+
+    /// The background went past the end, on to the start. A pass that had
+    /// already has ended: the mappings it began in are gone.
+    fn wrap(&mut self) {
+        match self.rest.pass {
+            Some((began, _, true)) => (self.rest.settled, self.rest.pass) = (Some(began), None),
+            Some((began, from, false)) => self.rest.pass = Some((began, from, true)),
+            None => {}
+        }
+        self.move_to(0);
+    }
 }
 
 enum Outcome {
@@ -238,6 +327,8 @@ struct Heat {
     file: Option<File>,
     last_clear: Option<Instant>,
     failed: bool,
+    /// Clears made so far.
+    clears: u64,
 }
 
 impl Heat {
@@ -266,7 +357,10 @@ impl Heat {
         }
         // "4" clears the soft-dirty bits of every page of the process.
         match self.file.as_ref().map(|mut file| file.write_all(b"4")) {
-            Some(Ok(())) => self.last_clear = Some(Instant::now()),
+            Some(Ok(())) => {
+                self.last_clear = Some(Instant::now());
+                self.clears += 1;
+            }
             // The process has ended, and its parent has reaped it.
             Some(Err(e)) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
             Some(Err(e)) => self.fail(&e, tx),
@@ -294,7 +388,8 @@ fn run(
     stop: &Pause,
 ) {
     let mut st = State::default();
-    let mut heat = Heat { path: format!("/proc/{pid}/clear_refs"), file: None, last_clear: None, failed: false };
+    let mut heat =
+        Heat { path: format!("/proc/{pid}/clear_refs"), file: None, last_clear: None, failed: false, clears: 0 };
     while !stop.stopped() {
         // Once the program has ended, its pid may name another process: the
         // watcher stops.
@@ -303,17 +398,24 @@ fn run(
         }
         let started = Instant::now();
         let on = focus.heat();
+        let before_clear = (on && cfg.whole_at_rest.is_some()).then(|| crate::target::cpu_time(pid));
+        let clears = heat.clears;
         if let Outcome::Stop = heat.tick(on, tx, pin) {
             return;
         }
-        scanner.set_soft_dirty(on && !heat.failed);
-        let targets = maps.pieces(scanner.method());
-        if !targets.is_empty() {
+        if heat.clears != clears {
+            st.rest.cleared(before_clear.flatten());
+        }
+        let soft_dirty = on && !heat.failed;
+        scanner.set_soft_dirty(soft_dirty);
+        let (targets, mappings) = (maps.pieces(scanner.method()), maps.snapshot());
+        let rests = cfg.whole_at_rest.is_some_and(|every| st.rest.rests(pid, &mappings, soft_dirty, every));
+        if !rests && !targets.is_empty() {
             let view = focus.get();
             if let Outcome::Stop = scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
                 return;
             }
-            let (budget, mappings) = (cfg.background_budget, maps.snapshot());
+            let budget = cfg.background_budget;
             if let Outcome::Stop = scan_background(&mut scanner, &targets, &mappings, view, budget, tx, &mut st, pin) {
                 return;
             }
@@ -419,6 +521,9 @@ fn scan_background(
         if left.is_zero() || (called && left < st.call_time) {
             break;
         }
+        if st.rest.pass.is_none() {
+            st.rest.pass = Some((Instant::now(), st.background_pos, false));
+        }
         // The piece containing the current position, or the next one.
         let idx = targets.partition_point(|&(_, e)| e <= st.background_pos);
         let Some(&(s, mut e)) = targets.get(idx) else {
@@ -426,7 +531,7 @@ fn scan_background(
                 break; // went all the way round within one budget
             }
             wrapped = true;
-            st.background_pos = 0;
+            st.wrap();
             continue;
         };
         let mut from = st.background_pos.max(s);
@@ -437,12 +542,12 @@ fn scan_background(
             from = start;
         }
         if from >= e {
-            st.background_pos = e;
+            st.move_to(e);
             continue;
         }
         if let Some((view_start, view_end)) = view {
             if (view_start..view_end).contains(&from) {
-                st.background_pos = view_end;
+                st.move_to(view_end);
                 continue;
             }
             if from < view_start {
@@ -460,7 +565,7 @@ fn scan_background(
         };
         called = true;
         st.call_time = began.elapsed().max(st.call_time * 7 / 8);
-        st.background_pos = walk_end;
+        st.move_to(walk_end);
         // Slice boundaries move when the memory changes; forget old ones
         // instead of letting the map grow without bound.
         if st.background_sent.len() > 65536 {

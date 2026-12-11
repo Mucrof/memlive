@@ -114,6 +114,8 @@ pub struct Status {
     /// lies outside the pid namespace /proc belongs to.
     pub ppid: u32,
     pub counters: Counters,
+    /// Bytes of hugetlbfs pages mapped.
+    pub hugetlb: u64,
 }
 
 pub fn parse_status(text: &str) -> Status {
@@ -134,6 +136,7 @@ pub fn parse_status(text: &str) -> Status {
             "RssShmem" => st.counters.rss_shmem = kb(),
             "VmSwap" => st.counters.swap = kb(),
             "Threads" => st.counters.threads = value.parse().unwrap_or(0),
+            "HugetlbPages" => st.hugetlb = kb(),
             _ => {}
         }
     }

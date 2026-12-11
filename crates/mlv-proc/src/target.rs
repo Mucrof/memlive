@@ -517,6 +517,7 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
     // SAFETY: both iovecs describe valid memory of length 1; the remote one
     // is only interpreted by the kernel in the target's address space.
     let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    crate::rest::touched();
     if n == 1 { Ok(()) } else { Err(io::Error::last_os_error().into()) }
 }
 

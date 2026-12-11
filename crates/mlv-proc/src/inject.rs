@@ -850,6 +850,7 @@ impl Thread {
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: 16 };
         // SAFETY: reads 16 bytes of the other process into `out`.
         let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        crate::rest::touched();
         (n == 16).then_some(out)
     }
 
@@ -860,6 +861,7 @@ impl Thread {
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: max };
         // SAFETY: reads up to `max` bytes of the other process into `out`.
         let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        crate::rest::touched();
         out.truncate(n.max(0) as usize);
         let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
         String::from_utf8_lossy(&out[..end]).into_owned()
@@ -870,6 +872,7 @@ impl Thread {
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: data.len() };
         // SAFETY: writes `data` into the other process, below its stack.
         let n = unsafe { libc::process_vm_writev(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        crate::rest::touched();
         if n != data.len() as isize {
             bail!("cannot write into process {}: {}", self.pid, std::io::Error::last_os_error());
         }
@@ -897,6 +900,7 @@ impl Thread {
                     word as *mut libc::c_void,
                 )
             };
+            crate::rest::touched();
             if r != 0 {
                 bail!("cannot write into process {}: {}", self.pid, std::io::Error::last_os_error());
             }
@@ -1645,6 +1649,7 @@ pub fn signal_return(pid: u32) -> Option<u64> {
             let remote = libc::iovec { iov_base: lo as *mut libc::c_void, iov_len: code.len() };
             // SAFETY: reads the other process's code into `code`.
             let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+            crate::rest::touched();
             code.truncate(n.max(0) as usize);
             if let Some(i) = code.windows(SIGNAL_RETURN.len()).position(|w| w == SIGNAL_RETURN) {
                 return Some(lo + i as u64);

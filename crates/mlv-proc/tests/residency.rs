@@ -379,3 +379,248 @@ fn access_and_sharing_heat_open_nothing_once_the_program_has_ended() {
     let said: Vec<String> = rx.try_iter().map(|m| format!("{m:?}")).collect();
     assert!(said.is_empty(), "{said:#?}");
 }
+
+/// A program at rest: 64 pages of anonymous memory, the first 32 read (the
+/// zero page), the rest untouched; 16 pages of the file `argv[1]`, shared,
+/// read; with `argv[2]`, 2 MiB of anonymous memory written in small pages,
+/// on a boundary of 2 MiB, which khugepaged leaves alone unless the system
+/// has huge pages always on. It says where each lies, then reads a page of
+/// the first as it is told ("read N"), and sleeps in between.
+const AT_REST: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    volatile char *anon = mmap(0, 64 * 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (int i = 0; i < 32; i++) (void)anon[i * 4096];
+    int fd = open(argv[1], O_RDONLY);
+    volatile char *file = mmap(0, 16 * 4096, PROT_READ, MAP_SHARED, fd, 0);
+    for (int i = 0; i < 16; i++) (void)file[i * 4096];
+    char *huge = 0;
+    if (argc > 2) {
+        char *span = mmap(0, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        huge = (char *)(((unsigned long)span + (2 << 20) - 1) & ~((2UL << 20) - 1));
+        prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+        memset(huge, 1, 2 << 20);
+        prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
+    }
+    printf("ready %lx %lx %lx\n", (unsigned long)anon, (unsigned long)file, (unsigned long)huge);
+    fflush(stdout);
+    char line[64];
+    int n;
+    while (fgets(line, sizeof line, stdin)) {
+        if (sscanf(line, "read %d", &n) == 1) {
+            (void)anon[n * 4096];
+            printf("read %d\n", n);
+            fflush(stdout);
+        }
+    }
+    return 0;
+}
+"#;
+
+struct AtRest {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+    dir: std::path::PathBuf,
+    anon: u64,
+    file: u64,
+    huge: u64,
+}
+
+impl AtRest {
+    /// Starts the program, `huge` with its 2 MiB, and waits until it sleeps.
+    fn start(name: &str, huge: bool) -> AtRest {
+        use std::io::BufRead;
+        let dir = std::env::temp_dir().join(format!("mlv-at-rest-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, exe, file) = (dir.join("at-rest.c"), dir.join("at-rest"), dir.join("pages"));
+        std::fs::write(&source, AT_REST).unwrap();
+        std::fs::write(&file, vec![7u8; 16 * PAGE_SIZE as usize]).unwrap();
+        let built = std::process::Command::new("cc").arg("-O2").arg("-o").arg(&exe).arg(&source).status();
+        assert!(built.is_ok_and(|s| s.success()), "building the program with cc");
+        let mut child = std::process::Command::new(&exe)
+            .arg(&file)
+            .args(huge.then_some("huge"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let at: Vec<u64> = line.split_whitespace().skip(1).map(|a| u64::from_str_radix(a, 16).unwrap()).collect();
+        let mut program = AtRest { child, out, dir, anon: at[0], file: at[1], huge: at[2] };
+        // Once through a read of a page it read already: the first pass
+        // through that path may touch memory the program had not (its stack,
+        // the links to its library's functions), which its status counts.
+        program.read(0);
+        program.asleep();
+        program
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Waits until the program's processor time stands still for 300 ms.
+    fn asleep(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cpu = target::cpu_time(self.pid());
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = target::cpu_time(self.pid());
+            if now == cpu {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the program never slept");
+            cpu = now;
+        }
+    }
+
+    /// Has the program read page `n` of its anonymous memory.
+    fn read(&mut self, n: u64) {
+        use std::io::{BufRead, Write};
+        writeln!(self.child.stdin.as_mut().unwrap(), "read {n}").unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), format!("read {n}"));
+    }
+
+    /// A residency watcher of the program, rounds every 20 ms, a whole pass
+    /// at rest every `whole`; once its first passes are in, and it sends
+    /// nothing more.
+    fn watch(&self, whole: Duration) -> (ResidencyWatcher, mpsc::Receiver<Message>) {
+        let maps = Arc::new(SharedMaps::default());
+        let MapsRead::Live(vmas) = target::read_maps(self.pid()).unwrap() else { panic!("the program is gone") };
+        maps.publish(&vmas);
+        let cfg =
+            ResidencyConfig { period: Duration::from_millis(20), whole_at_rest: Some(whole), ..Default::default() };
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let watcher = ResidencyWatcher::spawn(self.pid(), None, cfg, maps, Arc::new(Focus::default()), tx).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
+            assert!(Instant::now() < deadline, "the watcher never fell quiet");
+        }
+        (watcher, rx)
+    }
+}
+
+impl Drop for AtRest {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// Whether a scan of `rx` within `within` finds page `page` with flags that
+/// `want` takes (none, where the page is not present).
+fn scanned(
+    rx: &mpsc::Receiver<Message>,
+    within: Duration,
+    page: u64,
+    want: impl Fn(Option<PageFlags>) -> bool,
+) -> bool {
+    let deadline = Instant::now() + within;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(Message::Events(evs)) = rx.recv_timeout(left) else { continue };
+        for e in evs {
+            let Body::PageRuns { start, end, runs } = e.body else { continue };
+            let flags = runs.iter().find(|r| r.start <= page && page < r.end).map(|r| r.flags);
+            if start <= page && page < end && want(flags) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rounds rest while the program does not run, and go on within a round
+/// once it runs: it reads a page it never touched, which maps the zero page
+/// there and changes no count but its processor time.
+#[test]
+fn a_program_at_rest_is_scanned_again_once_it_runs() {
+    let mut program = AtRest::start("runs", false);
+    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let page = program.anon + 40 * PAGE_SIZE;
+    program.read(40);
+    assert!(scanned(&rx, Duration::from_secs(1), page, |f| f.is_some_and(|f| f.has(PageFlags::PRESENT))));
+}
+
+/// Another process shrinks a file the program maps, which takes its pages
+/// beyond the end out of the program: its resident memory changes, though it
+/// does not run.
+#[test]
+fn a_program_at_rest_is_scanned_again_as_its_resident_memory_changes() {
+    let program = AtRest::start("resident", false);
+    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let page = program.file + 12 * PAGE_SIZE;
+    let file = std::fs::OpenOptions::new().write(true).open(program.dir.join("pages")).unwrap();
+    file.set_len(8 * PAGE_SIZE).unwrap();
+    assert!(scanned(&rx, Duration::from_secs(1), page, |f| f.is_none()));
+}
+
+/// memlive reads memory of the program it never touched, which maps the
+/// zero page there.
+#[test]
+fn a_program_at_rest_is_scanned_again_as_memlive_reads_its_memory() {
+    use mlv_core::memory::MemoryReader;
+    let program = AtRest::start("read", false);
+    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let page = program.anon + 41 * PAGE_SIZE;
+    let mut byte = [0u8];
+    assert_eq!(mlv_proc::ProcessMemory::new(program.pid()).read(page, &mut byte), Ok(1));
+    assert!(scanned(&rx, Duration::from_secs(1), page, |f| f.is_some_and(|f| f.has(PageFlags::PRESENT))));
+}
+
+/// The kernel collapses 2 MiB of the program's small pages into a huge page,
+/// as khugepaged does, here asked by another process (`MADV_COLLAPSE`, as
+/// root): no count of the program changes.
+#[test]
+fn a_program_at_rest_is_scanned_again_as_its_huge_pages_change() {
+    if !mlv_testkit::is_root() {
+        return mlv_testkit::skip(mlv_testkit::Need::Root, "another process's MADV_COLLAPSE needs CAP_SYS_NICE");
+    }
+    let program = AtRest::start("huge", true);
+    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    // SAFETY: plain system calls on the program's pid and on a pidfd this
+    // test owns; the iovec names memory of the program, which only the
+    // kernel interprets.
+    let collapsed = unsafe {
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, program.pid(), 0) as libc::c_int;
+        assert!(pidfd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+        let range = libc::iovec { iov_base: program.huge as *mut libc::c_void, iov_len: 2 << 20 };
+        let done =
+            libc::syscall(libc::SYS_process_madvise, pidfd, &range as *const libc::iovec, 1, libc::MADV_COLLAPSE, 0);
+        let err = std::io::Error::last_os_error();
+        libc::close(pidfd);
+        (done == 2 << 20).then_some(()).ok_or(err)
+    };
+    if let Err(e) = collapsed {
+        return mlv_testkit::skip(mlv_testkit::Need::Kernel, format!("MADV_COLLAPSE: {e}"));
+    }
+    let page = program.huge + 3 * PAGE_SIZE;
+    assert!(scanned(&rx, Duration::from_secs(1), page, |f| f.is_some_and(|f| f.has(PageFlags::HUGE))));
+}
+
+/// What no sign shows waits for the next whole pass: another process reads
+/// memory of the program it never touched, which maps the zero page there.
+/// The test's whole passes are a second apart.
+#[test]
+fn a_program_at_rest_is_scanned_whole_every_so_often() {
+    let program = AtRest::start("whole", false);
+    let (_watcher, rx) = program.watch(Duration::from_secs(1));
+    let page = program.anon + 42 * PAGE_SIZE;
+    let mut byte = [0u8];
+    let local = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let remote = libc::iovec { iov_base: page as *mut libc::c_void, iov_len: 1 };
+    // SAFETY: `local` describes `byte`; `remote` is only interpreted by the
+    // kernel in the program's address space.
+    let n = unsafe { libc::process_vm_readv(program.pid() as libc::pid_t, &local, 1, &remote, 1, 0) };
+    assert_eq!(n, 1, "{}", std::io::Error::last_os_error());
+    assert!(scanned(&rx, Duration::from_secs(3), page, |f| f.is_some_and(|f| f.has(PageFlags::PRESENT))));
+}
