@@ -33,10 +33,16 @@ fn programs() -> Vec<(&'static str, &'static str)> {
     .collect()
 }
 
-/// Whether `program`, untraced, catches its three std::bad_alloc.
-fn catches_on_its_own(program: &str) -> bool {
-    let mut child =
-        Command::new(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+/// Whether `program`, untraced, catches its three std::bad_alloc, with
+/// `parked` threads waiting inside operator new meanwhile.
+fn catches_on_its_own(program: &str, parked: usize) -> bool {
+    let mut child = Command::new(program)
+        .arg(parked.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     child.stdin.take().unwrap().write_all(b"go\ngo\n").unwrap();
     let out = child.wait_with_output().unwrap();
     out.status.success() && String::from_utf8_lossy(&out.stdout).contains("caught 3")
@@ -48,6 +54,22 @@ fn settle(p: &mut Pipeline, rx: &Receiver<Message>, time: Duration) {
 
 #[test]
 fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
+    throws_and_catches(0, TraceConfig::default());
+}
+
+/// As above, with no room for the throwing operator's state in the table of
+/// calls in progress: eight threads wait inside operator new while it
+/// throws, and the table has room for four. The kernel probes its return
+/// all the same, and its entry keeps where the return address is apart.
+#[test]
+fn a_bad_alloc_thrown_with_the_table_of_calls_full_is_caught() {
+    throws_and_catches(8, TraceConfig { alloc_state_entries: Some(4), ..TraceConfig::default() });
+}
+
+/// Runs the throwing program built against each malloc library, traced with
+/// `config`, with `parked` threads waiting inside operator new while it
+/// throws.
+fn throws_and_catches(parked: usize, config: TraceConfig) {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
@@ -58,11 +80,12 @@ fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
     for (name, program) in programs() {
         // Without memlive first: some allocators abort rather than throw
         // (mimalloc's operator new calls abort when memory runs out).
-        if !catches_on_its_own(program) {
+        if !catches_on_its_own(program, parked) {
             skip_part(Need::Platform, format!("{name}: its operator new aborts instead of throwing std::bad_alloc"));
             continue;
         }
         let mut child = Command::new(program)
+            .arg(parked.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -74,7 +97,7 @@ fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
         out.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "ready");
         let (tx, rx) = mpsc::sync_channel(1 << 16);
-        let tracer = Tracer::start(child.id(), TraceConfig::default(), tx, None).expect("starting eBPF tracing");
+        let tracer = Tracer::start(child.id(), config.clone(), tx, None).expect("starting eBPF tracing");
         let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
         eprintln!("{name}: probed {probed}");
         let mut p = Pipeline::new();

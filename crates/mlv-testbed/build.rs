@@ -188,7 +188,7 @@ fn main() {
         "-fno-optimize-sibling-calls",
         "-I../../include",
     ];
-    const THROWING: &[&str] = &["-O2", "-g", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"];
+    const THROWING: &[&str] = &["-O2", "-g", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls", "-pthread"];
     let c = |var: &str, file: &str, flags: &'static [&'static str], source: &'static str| Program {
         var: var.into(),
         file: file.into(),

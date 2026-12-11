@@ -223,10 +223,11 @@ fn sp_bits(sp: u64) -> u64 {
 /// An allocation call of thread `tid` enters without a state, with the
 /// saved registers `regs`: one deeper in the thread's calls without one
 /// (see `stateless_return`). The outermost keeps its stack pointer, at which
-/// a call it tail-called enters too (see `entered_inside`). Not inlined, as
-/// `returned_stateless`.
+/// a call it tail-called enters too (see `entered_inside`), and if it is an
+/// operator new (`slot`), where its return address is (`NEW_SLOT`). Not
+/// inlined, as `returned_stateless`.
 #[inline(never)]
-fn entered_stateless(tid: u32, regs: *const u8) {
+fn entered_stateless(tid: u32, regs: *const u8, slot: bool) {
     let Some(v) = ENTERED.get_ptr_mut(&tid) else { return };
     // SAFETY: this thread's own entry; only the thread itself writes it, and
     // its exit removes it.
@@ -235,6 +236,12 @@ fn entered_stateless(tid: u32, regs: *const u8) {
         if depth == 0 {
             let sp = sp_bits(stack_pointer(regs));
             *v = (*v & BELOW_SP & !(entered::REPORTED as u64)) | (1 << entered::STATELESS_SHIFT) | sp;
+            if slot {
+                let pending = return_slot(regs);
+                if pending.0 != 0 {
+                    let _ = NEW_SLOT.insert(&tid, &[pending.0, pending.1], 0);
+                }
+            }
         } else if depth < entered::STATELESS_MAX as u64 {
             *v = (*v & !STATELESS) | ((depth + 1) << entered::STATELESS_SHIFT);
         }
@@ -283,6 +290,7 @@ fn stateless_return(tid: u32) -> Option<u32> {
         }
         let reported = *v & entered::REPORTED as u64 != 0;
         *v &= BELOW_SP & !(entered::REPORTED as u64);
+        let _ = NEW_SLOT.remove(&tid);
         if reported { None } else { Some(lost::STATE_HEAP) }
     }
 }
@@ -667,6 +675,7 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     let _ = ENTERED.remove(&tid);
     let _ = STASH.remove(&tid);
     let _ = ALLOC_STATE.remove(&tid);
+    let _ = NEW_SLOT.remove(&tid);
     let Some((tid, tgid, role)) = tracked() else { return 0 };
     let Some(cfg) = config() else { return 0 };
     let group_dead: u8 = field(&ctx, cfg.exit_group_dead);
@@ -896,7 +905,7 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
             // finds none: each lost call is counted once.
             let Some(zero) = ZERO_STATE.get(0) else { return };
             if ALLOC_STATE.insert(&tid, zero, 0).is_err() {
-                entered_stateless(tid, ctx.as_ptr() as *const u8);
+                entered_stateless(tid, ctx.as_ptr() as *const u8, slot);
                 return;
             }
             let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return };
@@ -981,6 +990,16 @@ pub fn operator_new_enter(ctx: ProbeContext) -> u32 {
 #[map]
 static XOL: HashMap<u32, [u64; 2]> = HashMap::with_max_entries(1024, 0);
 
+/// Each thread's outermost operator new in progress that has no state (the
+/// table of calls in progress was full at its entry): where its return
+/// address is, and the address (see `return_slot`), which the kernel's
+/// trampoline replaces all the same, and which `exception_raised` puts back.
+/// Not preallocated (flag 1): it holds only those calls, which have one
+/// thread each; its entries are as many as `ENTERED`'s, without which a call
+/// keeps none.
+#[map]
+static NEW_SLOT: HashMap<u32, [u64; 2]> = HashMap::with_max_entries(1 << 16, 1);
+
 /// On `_Unwind_RaiseException`, through which every C++ exception starts to
 /// unwind. To probe a function's return the kernel replaces its return address
 /// on the stack with a trampoline of its own, which has no unwind information:
@@ -988,8 +1007,10 @@ static XOL: HashMap<u32, [u64; 2]> = HashMap::with_max_entries(1024, 0);
 /// (std::bad_alloc) would stop there and end the program in std::terminate. The
 /// return address goes back where it was, so that the exception unwinds through
 /// the operator as it would without memlive, and the allocation is given up.
-/// It is written only while the operator's frame is still on the stack (above
-/// the stack pointer) and only over the trampoline's address, nothing else.
+/// The operator's state says where it is, or `NEW_SLOT` when the table had no
+/// room for its state. It is written only while the operator's frame is still
+/// on the stack (above the stack pointer) and only over the trampoline's
+/// address, nothing else.
 #[uprobe]
 pub fn exception_raised(ctx: ProbeContext) -> u32 {
     let Some((tid, tgid, _)) = tracked() else { return 0 };
@@ -999,6 +1020,12 @@ pub fn exception_raised(ctx: ProbeContext) -> u32 {
         // counts then, as each did without the depth.
         // SAFETY: this thread's own entry.
         unsafe { *v &= (entered::SYSCALL | entered::ALLOC) as u64 };
+    }
+    let regs = ctx.as_ptr() as *const u8;
+    // SAFETY: a lookup in a map of plain integers.
+    if let Some(&[slot, ret]) = unsafe { NEW_SLOT.get(&tid) } {
+        let _ = NEW_SLOT.remove(&tid);
+        put_back(tgid, regs, slot, ret);
     }
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
     // SAFETY: this thread's own entry; nothing else writes it.
@@ -1011,22 +1038,30 @@ pub fn exception_raised(ctx: ProbeContext) -> u32 {
         (*st).ret_slot = 0;
         pending
     };
+    put_back(tgid, regs, slot, ret);
+    0
+}
+
+/// Puts the return address `ret` of a call back where it was, at `slot` (see
+/// `return_slot`), in place of the kernel's trampoline, while the call's frame
+/// is still above the stack pointer in the saved registers `regs`, for
+/// `exception_raised`. Not inlined: it runs for each of two calls.
+#[inline(never)]
+fn put_back(tgid: u32, regs: *const u8, slot: u64, ret: u64) {
     if slot == 0 {
-        return 0;
+        return;
     }
-    let sp = stack_pointer(ctx.as_ptr() as *const u8);
+    let sp = stack_pointer(regs);
     if sp == 0 || sp >= slot {
-        return 0;
+        return;
     }
-    // SAFETY: a lookup in a map of plain integers; reading user memory
-    // through the helper, which fails safely.
-    let Some(xol) = (unsafe { XOL.get(&tgid) }) else { return 0 };
-    let Some(at) = trampoline_slot(slot, sp, xol[0], xol[1]) else { return 0 };
+    // SAFETY: a lookup in a map of plain integers.
+    let Some(xol) = (unsafe { XOL.get(&tgid) }) else { return };
+    let Some(at) = trampoline_slot(slot, sp, xol[0], xol[1]) else { return };
     // SAFETY: `at` is this thread's own stack, in a frame that is still
     // live, and holds the kernel's trampoline address, which this puts back
     // as it was: the helper fails safely.
     unsafe { bpf_probe_write_user(at as *mut _, &ret as *const u64 as *const _, 8) };
-    0
 }
 
 /// Where the stack holds the kernel's trampoline address, which lies in
