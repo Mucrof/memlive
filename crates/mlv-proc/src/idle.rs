@@ -491,6 +491,8 @@ pub const MAX_PAGES: u64 = 1 << 16;
 /// mappings in view every second, sent as an `Accesses` event.
 pub struct AccessWatcher {
     stop: Arc<AtomicBool>,
+    /// Woken as the watcher stops, which it may wait on (see `watch_accesses`).
+    focus: Arc<Focus>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -508,23 +510,25 @@ impl AccessWatcher {
     ) -> AccessWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let shown = focus.clone();
         let thread = thread::Builder::new()
             .name("mlv-access".into())
             .spawn(move || {
                 // Its fault stops access heat.
                 let stops = mlv_core::Layers::of(&[mlv_core::Layer::Access]);
                 mlv_core::fault::guard_sending(mlv_core::Collector::Access, stops, monotonic_ns, &tx, || {
-                    watch_accesses(pid, pin.as_deref(), &maps, &focus, &tx, &flag)
+                    watch_accesses(pid, pin.as_deref(), &maps, &shown, &tx, &flag)
                 });
             })
             .expect("spawning the access heat thread");
-        AccessWatcher { stop, thread: Some(thread) }
+        AccessWatcher { stop, focus, thread: Some(thread) }
     }
 }
 
 impl Drop for AccessWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.focus.wake();
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -551,16 +555,20 @@ fn watch_accesses(
         if ended() {
             return;
         }
+        let stopped = || stop.load(Ordering::Relaxed);
         if !focus.access_heat() {
             if let Some(i) = idle.as_mut() {
                 i.reset();
             }
             (last, said_capped) = (None, false);
-            thread::sleep(Duration::from_millis(50));
+            focus.wait_until(None, || focus.access_heat() || stopped());
             continue;
         }
+        // Until the next round, or until access heat is turned off; after a
+        // failure, the latter only.
         if failed || last.is_some_and(|t| t.elapsed() < PERIOD) {
-            thread::sleep(Duration::from_millis(20));
+            let left = last.filter(|_| !failed).map(|t| PERIOD.saturating_sub(t.elapsed()));
+            focus.wait_until(left, || !focus.access_heat() || stopped());
             continue;
         }
         if idle.is_none() {

@@ -165,6 +165,8 @@ fn frame_counts(file: &File, frames: &[u64]) -> io::Result<Vec<u64>> {
 /// is shown.
 pub struct SharingWatcher {
     stop: Arc<AtomicBool>,
+    /// Woken as the watcher stops, which it may wait on (see `watch_sharing`).
+    focus: Arc<Focus>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -181,23 +183,25 @@ impl SharingWatcher {
     ) -> SharingWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let shown = focus.clone();
         let thread = thread::Builder::new()
             .name("mlv-sharing".into())
             .spawn(move || {
                 // Its fault stops the sharing view.
                 let stops = mlv_core::Layers::of(&[mlv_core::Layer::Sharing]);
                 mlv_core::fault::guard_sending(mlv_core::Collector::Sharing, stops, monotonic_ns, &tx, || {
-                    watch_sharing(pid, pin.as_deref(), &maps, &focus, &tx, &flag)
+                    watch_sharing(pid, pin.as_deref(), &maps, &shown, &tx, &flag)
                 });
             })
             .expect("spawning the sharing thread");
-        SharingWatcher { stop, thread: Some(thread) }
+        SharingWatcher { stop, focus, thread: Some(thread) }
     }
 }
 
 impl Drop for SharingWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.focus.wake();
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -227,13 +231,17 @@ fn watch_sharing(
         if ended() {
             return;
         }
+        let stopped = || stop.load(Ordering::Relaxed);
         if !focus.sharing() {
             (last, said, sent) = (None, false, None);
-            thread::sleep(Duration::from_millis(50));
+            focus.wait_until(None, || focus.sharing() || stopped());
             continue;
         }
+        // Until the next scan, or until the view is turned off; after a
+        // failure, the latter only.
         if failed || last.is_some_and(|t| t.elapsed() < wait) {
-            thread::sleep(Duration::from_millis(20));
+            let left = last.filter(|_| !failed).map(|t| wait.saturating_sub(t.elapsed()));
+            focus.wait_until(left, || !focus.sharing() || stopped());
             continue;
         }
         if scanner.is_none() {
