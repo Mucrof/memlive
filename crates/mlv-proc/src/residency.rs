@@ -128,9 +128,21 @@ impl Default for ResidencyConfig {
     }
 }
 
-/// Pages reported per ioctl call at most. This bounds how long a single call
-/// holds the target's memory-map lock (about a millisecond).
+/// Pages reported per ioctl call of the view's scan at most. This bounds how
+/// long a single call holds the target's memory-map lock: 2 to 6 ms on the
+/// development machine.
 const MAX_PAGES_A_CALL: u64 = 1 << 16;
+
+/// What a call of the background covers at most: a block of address space
+/// of this size, aligned to it. On the development machine such a call took
+/// 0.4 ms at most, 0.2 ms on average where every page is present and 30 µs
+/// where one in 512 is; a call bounded by the pages it reports takes longer
+/// the sparser the memory, 19 ms over 8 GiB with a page every 2 MiB. The
+/// blocks lie where they lie whatever the program's pages, so a slice of the
+/// address space ends where it ended in the last pass and, unchanged, is not
+/// sent again; the budget is kept by the calls a round begins (see
+/// [`scan_background`]).
+const BACKGROUND_BLOCK: u64 = 16 << 20;
 
 /// While write heat is collected, the target's soft-dirty bits are cleared
 /// this often, which makes it the resolution of the heat: a page is seen
@@ -196,11 +208,15 @@ fn hash_runs(runs: &[PageRun]) -> u64 {
     h.finish()
 }
 
+#[derive(Default)]
 struct State {
     last_focus: Option<((u64, u64), u64)>,
     background_pos: u64,
     /// Hash of the last runs sent for each background slice, by slice range.
     background_sent: HashMap<(u64, u64), u64>,
+    /// How long a call of the background is expected to take: the longest
+    /// of late, forgotten an eighth at a time.
+    call_time: Duration,
 }
 
 enum Outcome {
@@ -277,7 +293,7 @@ fn run(
     tx: &SyncSender<Message>,
     stop: &Pause,
 ) {
-    let mut st = State { last_focus: None, background_pos: 0, background_sent: HashMap::new() };
+    let mut st = State::default();
     let mut heat = Heat { path: format!("/proc/{pid}/clear_refs"), file: None, last_clear: None, failed: false };
     while !stop.stopped() {
         // Once the program has ended, its pid may name another process: the
@@ -297,8 +313,8 @@ fn run(
             if let Outcome::Stop = scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
                 return;
             }
-            let budget = cfg.background_budget;
-            if let Outcome::Stop = scan_background(&mut scanner, &targets, view, budget, tx, &mut st, pin) {
+            let (budget, mappings) = (cfg.background_budget, maps.snapshot());
+            if let Outcome::Stop = scan_background(&mut scanner, &targets, &mappings, view, budget, tx, &mut st, pin) {
                 return;
             }
         }
@@ -377,11 +393,18 @@ fn scan_focus(
 
 /// Scans the rest of the address space, from where the last round stopped,
 /// for `budget`. Not the range in view, `view`: [`scan_focus`] has just
-/// scanned it whole, and does so at every round.
+/// scanned it whole, and does so at every round. A call begins only while
+/// one as long as the longest of late fits in what is left of the budget (the
+/// first of a round always does), and each covers a block at most (see
+/// [`BACKGROUND_BLOCK`]): a round ends within one call of its budget, at
+/// most about 0.4 ms past it on the development machine. A hole between two
+/// of `mappings` is passed over, which a call over a whole block of it would
+/// only find empty.
 #[allow(clippy::too_many_arguments, reason = "a round's state, passed once")]
 fn scan_background(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
+    mappings: &[(u64, u64)],
     view: Option<(u64, u64)>,
     budget: Duration,
     tx: &SyncSender<Message>,
@@ -390,7 +413,12 @@ fn scan_background(
 ) -> Outcome {
     let deadline = Instant::now() + budget;
     let mut wrapped = false;
-    while Instant::now() < deadline {
+    let mut called = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || (called && left < st.call_time) {
+            break;
+        }
         // The piece containing the current position, or the next one.
         let idx = targets.partition_point(|&(_, e)| e <= st.background_pos);
         let Some(&(s, mut e)) = targets.get(idx) else {
@@ -401,7 +429,17 @@ fn scan_background(
             st.background_pos = 0;
             continue;
         };
-        let from = st.background_pos.max(s);
+        let mut from = st.background_pos.max(s);
+        let next = mappings.partition_point(|&(_, end)| end <= from);
+        if let Some(&(start, _)) = mappings.get(next)
+            && start > from
+        {
+            from = start;
+        }
+        if from >= e {
+            st.background_pos = e;
+            continue;
+        }
         if let Some((view_start, view_end)) = view {
             if (view_start..view_end).contains(&from) {
                 st.background_pos = view_end;
@@ -413,11 +451,15 @@ fn scan_background(
         }
         let ts = monotonic_ns();
         let mut runs = Vec::new();
-        let walk_end = match scanner.scan(from, e, MAX_PAGES_A_CALL, &mut runs) {
-            Ok(w) => w.max(from + mlv_core::pages::PAGE_SIZE).min(e),
+        let till = e.min((from / BACKGROUND_BLOCK + 1) * BACKGROUND_BLOCK);
+        let began = Instant::now();
+        let walk_end = match scanner.scan(from, till, 0, &mut runs) {
+            Ok(w) => w.max(from + mlv_core::pages::PAGE_SIZE).min(till),
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
             Err(_) => e, // mapping vanished: skip it
         };
+        called = true;
+        st.call_time = began.elapsed().max(st.call_time * 7 / 8);
         st.background_pos = walk_end;
         // Slice boundaries move when the memory changes; forget old ones
         // instead of letting the map grow without bound.
@@ -469,5 +511,116 @@ mod tests {
         let middle = 0x10000 + 63 * 0x2000 + 0x1000;
         assert_eq!(*calls, vec![(0x10000, middle), (middle + 0x1000, last), (0x500000, 0x502000)]);
         assert_eq!(maps.pieces(Method::Read).len(), 102, "reading pagemap goes a mapping at a time");
+    }
+
+    /// Fresh anonymous memory, unmapped when dropped. A page read maps the
+    /// zero page there, which a scan reports present though it takes no
+    /// memory.
+    struct Anon(u64, u64);
+
+    impl Anon {
+        /// `len` bytes, each page read but those of `untouched`.
+        fn new(len: u64, untouched: &[u64]) -> Anon {
+            // SAFETY: a fresh private anonymous mapping, read only through
+            // `Anon::read`.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(p, libc::MAP_FAILED);
+            let anon = Anon(p as u64, p as u64 + len);
+            for page in (0..len / mlv_core::pages::PAGE_SIZE).filter(|p| !untouched.contains(p)) {
+                anon.read(page);
+            }
+            anon
+        }
+
+        fn read(&self, page: u64) {
+            let at = self.0 + page * mlv_core::pages::PAGE_SIZE;
+            assert!(at < self.1);
+            // SAFETY: inside the mapping, which is readable.
+            unsafe { std::ptr::read_volatile(at as *const u8) };
+        }
+    }
+
+    impl Drop for Anon {
+        fn drop(&mut self) {
+            // SAFETY: unmapping exactly what `Anon::new` mapped.
+            unsafe { libc::munmap(self.0 as *mut libc::c_void, (self.1 - self.0) as usize) };
+        }
+    }
+
+    fn thread_cpu() -> Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `t` is a valid timespec to fill.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    /// A round of the background ends within a call of its budget, on memory
+    /// a single call of `MAX_PAGES_A_CALL` pages would take sixteen calls'
+    /// time to scan. Times are this thread's processor time, which a scan of
+    /// its own process's pages is.
+    #[test]
+    fn a_background_round_keeps_its_budget() {
+        let region = Anon::new(512 << 20, &[]);
+        let mut scanner = PageScanner::open(std::process::id()).unwrap();
+        let block = region.0.next_multiple_of(BACKGROUND_BLOCK);
+        let mut one = Duration::ZERO;
+        for _ in 0..5 {
+            let before = thread_cpu();
+            scanner.scan(block, block + BACKGROUND_BLOCK, 0, &mut Vec::new()).unwrap();
+            one = one.max(thread_cpu() - before);
+        }
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1 << 16);
+        let mut st = State::default();
+        let budget = one * 4;
+        let all = [(region.0, region.1)];
+        for round in 0..10 {
+            let before = thread_cpu();
+            scan_background(&mut scanner, &all, &all, None, budget, &tx, &mut st, None);
+            let took = thread_cpu() - before;
+            assert!(took < budget + one * 2, "round {round} took {took:?}: budget {budget:?}, a call {one:?}");
+        }
+        assert!(st.background_pos > region.0, "no progress");
+    }
+
+    /// A slice of the background ends where it ended in the last pass: a
+    /// pass over memory that has not changed sends nothing, and a page that
+    /// turned present is sent again in its block's slice alone.
+    #[test]
+    fn a_change_is_sent_again_in_its_slice_alone() {
+        let region = Anon::new(64 << 20, &[1]);
+        let mut scanner = PageScanner::open(std::process::id()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1 << 16);
+        let mut st = State::default();
+        let (all, whole) = ([(region.0, region.1)], Duration::from_secs(5));
+        scan_background(&mut scanner, &all, &all, None, whole, &tx, &mut st, None);
+        assert!(rx.try_iter().count() >= 4, "a slice a block");
+        scan_background(&mut scanner, &all, &all, None, whole, &tx, &mut st, None);
+        assert_eq!(rx.try_iter().count(), 0, "the same slices, unchanged");
+        region.read(1);
+        scan_background(&mut scanner, &all, &all, None, whole, &tx, &mut st, None);
+        let page = region.0 + mlv_core::pages::PAGE_SIZE;
+        let block = page / BACKGROUND_BLOCK * BACKGROUND_BLOCK;
+        let slice = (block.max(region.0), (block + BACKGROUND_BLOCK).min(region.1));
+        let ranges: Vec<_> = rx
+            .try_iter()
+            .flat_map(|m| match m {
+                Message::Events(events) => events,
+                _ => Vec::new(),
+            })
+            .filter_map(|e| match e.body {
+                Body::PageRuns { start, end, .. } => Some((start, end)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ranges, vec![slice], "only the slice of the page");
     }
 }
