@@ -755,7 +755,10 @@ impl Thread {
                 return false;
             }
             let read = |a: Option<u64>| a.and_then(|a| self.read_words(a)).map(|[w, _]| w);
-            let (ret, cfa) = match rule(at) {
+            // The return address, the frame's canonical address (the stack
+            // pointer at the call), and whether the return address is in a
+            // register rather than on the stack.
+            let (ret, cfa, in_register) = match rule(at) {
                 FrameRule::Outermost => return true,
                 FrameRule::Unknown => return false,
                 FrameRule::Frameless { cfa, ra, fp: saved } => {
@@ -765,7 +768,7 @@ impl Thread {
                         fp = v;
                     }
                     let Some(ret) = read(cfa.checked_add_signed(ra)) else { return false };
-                    (ret, cfa)
+                    (ret, cfa, false)
                 }
                 // Only the first frame's link register is known.
                 FrameRule::LinkRegister { cfa, fp: saved } => {
@@ -776,7 +779,7 @@ impl Thread {
                         let Some(v) = read(cfa.checked_add_signed(o)) else { return false };
                         fp = v;
                     }
-                    (lr, cfa)
+                    (lr, cfa, true)
                 }
                 FrameRule::Framed { cfa } => {
                     if fp < sp || fp & 7 != 0 {
@@ -786,11 +789,14 @@ impl Thread {
                         return false;
                     };
                     fp = next;
-                    (ret, cfa)
+                    (ret, cfa, false)
                 }
             };
-            // Each frame lies above the one it called, within the stack.
-            if cfa <= sp || cfa > end {
+            // Each frame lies above the one it called, within the stack. A
+            // function that keeps its return address in the link register
+            // and has not moved the stack pointer, as aarch64's wrappers of
+            // system calls do, has its frame where the stack pointer is.
+            if cfa < sp || (cfa == sp && !in_register) || cfa > end {
                 return false;
             }
             let ret = mlv_ebpf_common::arch::native::strip_signature(ret);
