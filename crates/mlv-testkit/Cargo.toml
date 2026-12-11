@@ -3,6 +3,7 @@ name = "mlv-testkit"
 description = "What memlive's tests share: a test that cannot run here says why"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

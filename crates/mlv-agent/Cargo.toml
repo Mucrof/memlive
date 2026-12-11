@@ -3,6 +3,7 @@ name = "mlv-agent"
 description = "LD_PRELOAD agent that reports a launched program's allocations to memlive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 # A shared library for LD_PRELOAD, never a dependency: linking it into

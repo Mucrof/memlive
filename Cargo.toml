@@ -17,6 +17,8 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# The oldest Rust that builds memlive: aya 0.16 asks for it.
+rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -32,11 +34,17 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 ratatui = "0.30"
 
+# Debug builds keep line tables only, which backtraces need: full debug
+# information makes a debug build of the workspace take 8.4 GiB of disk.
+[profile.dev]
+debug = "line-tables-only"
+
 [package]
 name = "memlive"
 description = "Live, zoomable memory-layout viewer for Linux processes"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]

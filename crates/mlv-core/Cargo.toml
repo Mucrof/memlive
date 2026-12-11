@@ -3,6 +3,7 @@ name = "mlv-core"
 description = "Event schema, memory model and layout math for memlive (no OS dependencies)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

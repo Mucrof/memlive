@@ -3,6 +3,7 @@ name = "mlv-trace"
 description = "eBPF tracing of system calls and threads for memlive (loader side)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "mlv-testbed"
 description = "Target programs with known behaviour, for testing and benchmarking memlive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
