@@ -478,6 +478,9 @@ struct Out {
     /// written: where and when such a warning goes.
     events_end: u64,
     latest_ns: u64,
+    /// Encodes the events of each chunk; its room is kept from chunk to
+    /// chunk.
+    encoder: codec::EventEncoder,
 }
 
 impl Out {
@@ -590,14 +593,12 @@ impl Out {
     }
 
     fn write_events(&mut self, events: &[Event], first_index: u64) -> Result<()> {
-        let t_first = events[0].ts_ns;
-        let t_last = events.iter().map(|e| e.ts_ns).max().unwrap_or(t_first);
-        let raw = codec::encode_events(events, t_first)?;
+        let codec::EncodedEvents { raw, count, t_first, t_last, touches } = self.encoder.encode(events)?;
         let meta = ChunkMeta {
             offset: 0,
             kind: ChunkKind::Events,
             first_index,
-            count: events.len() as u32,
+            count,
             t_first,
             t_last,
             raw_len: 0,
@@ -607,7 +608,7 @@ impl Out {
         let before = self.pos;
         // What the chunk touched, for biographies: known to readers as soon
         // as the chunk is, and its entry at the end kept room for.
-        let touches = Arc::new(Touches::of(events));
+        let touches = Arc::new(touches);
         let touched = serialized_len(&(before, &*touches));
         if let Ok(mut idx) = self.index.lock() {
             idx.touches.insert(before, touches);
@@ -1057,6 +1058,7 @@ impl Writer {
             events,
             events_end: 0,
             latest_ns: 0,
+            encoder: codec::EventEncoder::default(),
         };
         let (jobs, rx) = sync_channel(SINK_DEPTH);
         let thread = std::thread::Builder::new()

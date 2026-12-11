@@ -199,6 +199,199 @@ pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
     postcard::to_stdvec(&store(events, t_first)).context("encoding events")
 }
 
+/// Encodes chunks of events into what [`encode_events`] makes of them, in
+/// one pass that also finds the chunk's times and what it touched, with
+/// room kept from chunk to chunk. The allocator's events, by far the most,
+/// are written without serde (see `push_plain`): through serde, postcard
+/// copies the bytes of each number with a call of its own.
+#[derive(Default)]
+pub struct EventEncoder {
+    /// The names of stack frames the chunk's events carry, each once, and
+    /// the place of each.
+    names: Vec<Arc<str>>,
+    places: FastMap<Arc<str>, u32>,
+    /// The events encoded so far, after their count in the payload.
+    events: Vec<u8>,
+    count: u32,
+    t_first: u64,
+    t_last: u64,
+    prev: u64,
+    touches: crate::biography::Touches,
+}
+
+/// A chunk's events encoded (see [`EventEncoder`]).
+pub struct EncodedEvents {
+    pub raw: Vec<u8>,
+    pub count: u32,
+    pub t_first: u64,
+    pub t_last: u64,
+    pub touches: crate::biography::Touches,
+}
+
+/// Appends `v` as postcard writes an unsigned number: seven bits a byte,
+/// the lowest first, the top bit set on every byte but the last.
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+impl EventEncoder {
+    /// The payload of `events` (in order), with what the chunk's header and
+    /// its entry among the touches say of them.
+    pub fn encode(&mut self, events: &[Event]) -> Result<EncodedEvents> {
+        let pushed = events.iter().try_for_each(|e| self.push(e));
+        // The encoder starts the next chunk afresh either way.
+        let chunk = self.finish();
+        pushed.and(chunk)
+    }
+
+    fn push(&mut self, e: &Event) -> Result<()> {
+        if self.count == 0 {
+            (self.t_first, self.t_last, self.prev) = (e.ts_ns, e.ts_ns, e.ts_ns);
+        }
+        let dt = e.ts_ns.wrapping_sub(self.prev) as i64;
+        self.prev = e.ts_ns;
+        self.t_last = self.t_last.max(e.ts_ns);
+        self.count += 1;
+        self.touches.observe(e);
+        if self.push_plain(dt, e) {
+            return Ok(());
+        }
+        let body = match &e.body {
+            Body::PageRuns { start, end, runs } => {
+                StoredBodyOut::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
+            }
+            Body::StackNames { id, names: frames } => {
+                let (names, places) = (&mut self.names, &mut self.places);
+                let at = frames.iter().map(|name| match places.get(&**name) {
+                    Some(&place) => place,
+                    None => {
+                        let place = names.len() as u32;
+                        names.push(name.clone());
+                        places.insert(name.clone(), place);
+                        place
+                    }
+                });
+                StoredBodyOut::StackNames { id: *id, names: at.collect() }
+            }
+            other => StoredBodyOut::Plain(other),
+        };
+        let stored = StoredEventOut { dt, tid: e.tid, src: e.src, body };
+        self.events = postcard::to_extend(&stored, std::mem::take(&mut self.events)).context("encoding events")?;
+        Ok(())
+    }
+
+    /// Writes an allocator's event as postcard writes it, and says whether
+    /// it did; any other event is left to postcard. The fields of
+    /// [`StoredEventOut`] come first, then [`StoredBodyOut::Plain`] and the
+    /// body's variant and fields, each number a varint (zigzag for the
+    /// signed difference of times). Each variant's number is its place in
+    /// its enum: the test of this encoder against [`encode_events`] holds
+    /// them to postcard's.
+    fn push_plain(&mut self, dt: i64, e: &Event) -> bool {
+        // Most bytes such an event takes, but for a stack's frames: ten a
+        // number, five a u32.
+        const MOST: usize = 72;
+        let zigzag = ((dt << 1) ^ (dt >> 63)) as u64;
+        let variant = match &e.body {
+            Body::Alloc { .. } => 23,
+            Body::Free { .. } => 24,
+            Body::Realloc { .. } => 25,
+            Body::Stack { id, frames, cut } => {
+                let out = &mut self.events;
+                put_varint(out, zigzag);
+                put_varint(out, u64::from(e.tid));
+                out.extend_from_slice(&[e.src as u8, 0, 26]);
+                put_varint(out, u64::from(*id));
+                put_varint(out, frames.len() as u64);
+                for &f in frames {
+                    put_varint(out, f);
+                }
+                out.push(u8::from(*cut));
+                return true;
+            }
+            _ => return false,
+        };
+        // Written into room made for the most, then cut to what was
+        // written: pushing byte after byte checks the room for each.
+        let at = self.events.len();
+        self.events.resize(at + MOST, 0);
+        let buf = &mut self.events[at..];
+        let mut n = 0;
+        let mut put = |mut v: u64| {
+            while v >= 0x80 {
+                buf[n] = v as u8 | 0x80;
+                n += 1;
+                v >>= 7;
+            }
+            buf[n] = v as u8;
+            n += 1;
+        };
+        put(zigzag);
+        put(u64::from(e.tid));
+        put(e.src as u64);
+        put(0);
+        put(variant);
+        match &e.body {
+            Body::Alloc { addr, size, stack } => {
+                put(*addr);
+                put(*size);
+                put(u64::from(*stack));
+            }
+            Body::Free { addr, size, stack } => {
+                put(*addr);
+                match size {
+                    None => put(0),
+                    Some(size) => {
+                        put(1);
+                        put(*size);
+                    }
+                }
+                put(u64::from(*stack));
+            }
+            Body::Realloc { old, new, size, begin_ns, stack } => {
+                for v in [*old, *new, *size, *begin_ns, u64::from(*stack)] {
+                    put(v);
+                }
+            }
+            _ => unreachable!("an allocator's event"),
+        }
+        self.events.truncate(at + n);
+        true
+    }
+
+    /// The payload of the events pushed since the last call, and what the
+    /// chunk's header and its entry among the touches say of them; the
+    /// encoder starts a new chunk.
+    fn finish(&mut self) -> Result<EncodedEvents> {
+        let names: Vec<&str> = self.names.iter().map(|n| &**n).collect();
+        let text: usize = names.iter().map(|n| n.len() + 5).sum();
+        let raw = Vec::with_capacity(text + 20 + self.events.len());
+        // The events' count after the names, as a list's length precedes
+        // its elements.
+        let head = postcard::to_extend(&names, raw).and_then(|raw| postcard::to_extend(&u64::from(self.count), raw));
+        let chunk = head.map(|mut raw| {
+            raw.extend_from_slice(&self.events);
+            EncodedEvents {
+                raw,
+                count: self.count,
+                t_first: self.t_first,
+                t_last: self.t_last,
+                touches: std::mem::take(&mut self.touches),
+            }
+        });
+        self.names.clear();
+        self.places.clear();
+        self.events.clear();
+        self.count = 0;
+        self.touches = crate::biography::Touches::default();
+        chunk.context("encoding events")
+    }
+}
+
 /// The events `raw` holds, the first at `t_first`, decoded in at most
 /// `budget` bytes of memory (see `crate::budget`), the events made from
 /// what is decoded included.
@@ -399,6 +592,72 @@ mod tests {
         assert_eq!(read, [Event { ts_ns: 5, tid: 1, src: Source::Agent, body: Body::StackNames { id: 3, names } }]);
         let refused = decode_events(&raw(2), 5, u64::MAX).unwrap_err();
         assert!(format!("{refused:#}").contains("outside the chunk's names"), "{refused:#}");
+    }
+
+    /// The encoder makes the payload postcard makes of the same events, the
+    /// allocator's with numbers of every length, and the chunk's times and
+    /// touches; nothing of one chunk is left in the next.
+    #[test]
+    fn the_encoder_makes_the_chunks_postcard_makes() {
+        use mlv_core::vma::classify;
+        let perms = mlv_core::Perms::parse("rw-p").unwrap();
+        let vma = mlv_core::Vma {
+            start: 0x7f00_0000_0000,
+            end: 0x7f00_0010_0000,
+            perms,
+            offset: 0,
+            dev: (0, 0),
+            inode: 0,
+            name: Some(label("[anon:pool]")),
+            kind: classify(perms, 0, None),
+        };
+        let p = PageFlags(PageFlags::PRESENT);
+        let names = |n: &[&str]| n.iter().map(|s| label(s)).collect::<Vec<_>>();
+        let bodies = vec![
+            Body::map(vma),
+            Body::Alloc { addr: 0x5555_0000_1000, size: 24, stack: 1 },
+            Body::Free { addr: 0x5555_0000_1000, size: Some(24), stack: 3 },
+            Body::Free { addr: 0x5555_0000_2000, size: None, stack: 0 },
+            Body::Realloc { old: 0x5555_0000_3000, new: 0x5555_0000_4000, size: 900, begin_ns: 7, stack: 1 },
+            Body::Stack { id: 5, frames: vec![0x401000, 0x7ffd_1234_5678], cut: false },
+            Body::Alloc { addr: u64::MAX, size: 1 << 40, stack: u32::MAX },
+            Body::Free { addr: 0, size: Some(u64::MAX), stack: 300 },
+            Body::Realloc { old: 0, new: 0x7f12_3456_7000, size: 0, begin_ns: u64::MAX, stack: 128 },
+            Body::Stack { id: 1 << 20, frames: Vec::new(), cut: true },
+            Body::StackNames { id: 5, names: names(&["malloc", "main"]) },
+            Body::StackNames { id: 7, names: names(&["calloc", "load(int)", "main"]) },
+            Body::PageRuns {
+                start: 0x10000,
+                end: 0x30000,
+                runs: vec![PageRun { start: 0x11000, end: 0x13000, flags: p }],
+            },
+            Body::Mark { label: label("here") },
+            Body::Lost { loss: mlv_core::Loss::AgentDamaged, count: 3 },
+        ];
+        // Late events go back in time; a stack named in both chunks is named
+        // in each.
+        let times =
+            [1_000u64, 1_050, 1_050, 900, 5_000, 70_000, 70_001, 1 << 40, 3, u64::MAX, 69_000, 1 << 41, 7, 8, 2];
+        let events: Vec<Event> = bodies
+            .into_iter()
+            .zip(times)
+            .enumerate()
+            .map(|(i, (body, ts))| {
+                let src = if i % 3 == 0 { Source::Ebpf } else { Source::Agent };
+                Event { ts_ns: ts, tid: i as u32 * 400_037, src, body }
+            })
+            .collect();
+        assert_eq!(events.len(), times.len());
+        let mut encoder = EventEncoder::default();
+        for chunk in [&events[..11], &events[9..], &events[14..]] {
+            let got = encoder.encode(chunk).unwrap();
+            let t_first = chunk[0].ts_ns;
+            assert_eq!(got.raw, encode_events(chunk, t_first).unwrap());
+            assert_eq!(got.count as usize, chunk.len());
+            assert_eq!((got.t_first, got.t_last), (t_first, chunk.iter().map(|e| e.ts_ns).max().unwrap()));
+            assert_eq!(got.touches, crate::biography::Touches::of(chunk));
+            assert_eq!(decode_events(&got.raw, t_first, u64::MAX).unwrap(), chunk);
+        }
     }
 
     #[test]

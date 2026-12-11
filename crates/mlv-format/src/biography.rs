@@ -120,9 +120,14 @@ impl Touches {
     pub fn of(events: &[Event]) -> Touches {
         let mut t = Touches::default();
         for e in events {
-            touched_ranges(e, |s, end| t.add(s, end));
+            t.observe(e);
         }
         t
+    }
+
+    /// Adds what `e` changed.
+    pub fn observe(&mut self, e: &Event) {
+        touched_ranges(e, |s, end| self.add(s, end));
     }
 
     fn slots(g: u64) -> [usize; 2] {
