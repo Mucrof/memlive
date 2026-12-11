@@ -1084,6 +1084,19 @@ impl Totals {
     }
 }
 
+/// Wakes the writer of ring `r` if it waits for room (the agent's
+/// `wait_for_room`), now that the tail has moved: the full fence orders the
+/// tail's store before the word's load, as the writer orders its store of the
+/// word before its load of the tail, so that one of the two sees the other's.
+fn wake_writer(r: &RingHeader) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if r.waiting.load(Ordering::Relaxed) != 0 && r.waiting.swap(0, Ordering::Relaxed) != 0 {
+        // SAFETY: a futex wake on a valid, aligned word of the shared
+        // mapping; waking no one is harmless.
+        unsafe { libc::syscall(libc::SYS_futex, r.waiting.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
+    }
+}
+
 /// Whether ring `i` (not the fallback ring) was stopped by the agent for
 /// having two writers (see [`RING_BROKEN`]).
 fn broken(shared: &Shared, i: u32) -> bool {
@@ -1630,6 +1643,9 @@ impl Reader {
             read += len as u64;
         }
         self.draining.pop();
+        if records > 0 {
+            wake_writer(r);
+        }
         records
     }
 

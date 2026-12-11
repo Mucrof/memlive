@@ -517,7 +517,9 @@ pub mod agent {
     ///   frames kept and the frame more that tells a cut stack.
     /// - 12: the record of a program's start says who the program is: its
     ///   vDSO's address and its executable's inode ([`super::kind::IMAGE`]).
-    pub const VERSION: u32 = 12;
+    /// - 13: a writer that waits for room sleeps on its ring's
+    ///   [`RingHeader::waiting`], which the reader wakes.
+    pub const VERSION: u32 = 13;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -694,7 +696,11 @@ pub mod agent {
         pub _writer_pad: u32,
         /// Bytes read so far (reader).
         pub tail: AtomicU64,
-        pub _reader_pad: [u64; 7],
+        /// Set to 1 by the writer when it finds the ring full, and waited on
+        /// (a futex); the reader sets it back to 0, and wakes the writer, once
+        /// it has moved the tail.
+        pub waiting: AtomicU32,
+        pub _reader_pad: [u32; 13],
     }
 
     /// Size of [`Header`], rounded up so that rings start on a cache line.

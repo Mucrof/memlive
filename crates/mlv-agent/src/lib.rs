@@ -476,14 +476,34 @@ fn wake_reader() {
     unsafe { libc::syscall(libc::SYS_futex, wake.as_ptr(), libc::FUTEX_WAKE, 1) };
 }
 
-/// Sleeps through the system call itself: glibc's nanosleep is a
-/// cancellation point, and a thread cancelled while it waits for room would
-/// die inside malloc or free, with the block leaked or recorded as freed
-/// and not freed.
-fn sleep_us(us: u64) {
-    let ts = libc::timespec { tv_sec: 0, tv_nsec: (us * 1000) as libc::c_long };
-    // SAFETY: valid timespec; an early wake-up (signal) is harmless.
-    unsafe { libc::syscall(libc::SYS_nanosleep, &ts, core::ptr::null_mut::<libc::timespec>()) };
+/// How long a thread waits for room in a full ring before it looks at
+/// memlive's heartbeat again, unless the reader wakes it first.
+const ROOM_WAIT_NS: i64 = 50_000_000;
+
+/// Waits until memlive's reader has moved ring `r`'s tail from `tail`, or
+/// for [`ROOM_WAIT_NS`]: on the ring's `waiting` word, a futex in the shared
+/// memory, which the reader clears and wakes once it has made room. A thread
+/// that napped and looked instead would wake thousands of times a second,
+/// and thousands of such threads would take the processors that memlive's
+/// reader needs to make the room.
+///
+/// The word is set before the tail is read again, and the reader reads the
+/// word after it moves the tail, each with a full fence between: the reader
+/// sees the word set, or this thread sees the tail moved. The wait is the
+/// system call itself: glibc's wrappers of waits are cancellation points, and
+/// a thread cancelled while it waits for room would die inside malloc or
+/// free, with the block leaked or recorded as freed and not freed.
+fn wait_for_room(r: &RingHeader, tail: u64) {
+    r.waiting.store(1, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if r.tail.load(Ordering::Relaxed) != tail {
+        return;
+    }
+    let ts = libc::timespec { tv_sec: 0, tv_nsec: ROOM_WAIT_NS as libc::c_long };
+    // SAFETY: a futex wait on a valid, aligned word of the shared mapping,
+    // with a valid timespec. An early return (a signal, the word changed) is
+    // harmless: the caller looks again.
+    unsafe { libc::syscall(libc::SYS_futex, r.waiting.as_ptr(), libc::FUTEX_WAIT, 1, &ts) };
 }
 
 /// Before a fork: remembers when, for the child's first record.
@@ -715,7 +735,7 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
             wake_reader();
             waited_since = t;
         }
-        sleep_us(50);
+        wait_for_room(r, tail);
     }
     let waited = if waited_since != 0 {
         let t = now();
