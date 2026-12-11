@@ -1,9 +1,11 @@
 //! The polling collector: periodic `/proc` snapshots turned into events.
 //!
-//! Every tick the poller reads the mapping list, the thread list and the
-//! status counters, diffs them against the previous tick and sends only what
-//! changed. `smaps`, which is much more expensive for the kernel to produce
-//! because it walks the target's page tables, is read on a slower schedule.
+//! Every tick the poller reads the mapping list and the status counters,
+//! and the thread list once the program has run since it was last read
+//! (see `State::cpu`), diffs them against the previous tick and sends only
+//! what changed. `smaps`, which is much more expensive for the kernel to
+//! produce because it walks the target's page tables, is read on a slower
+//! schedule.
 //!
 //! Reading `/proc` is not free: for a process with 20 000 mappings the kernel
 //! needs about 20 ms just to format `maps`. The poller therefore limits its
@@ -143,6 +145,13 @@ struct State {
     /// it comes back.
     children: BTreeMap<u32, Vec<u32>>,
     reported: BTreeSet<u32>,
+    /// The program's processor time (see [`target::cpu_time`]) when it was
+    /// last seen to have moved, taken before that tick read the threads.
+    cpu: Option<u64>,
+    /// Ticks that still read the threads before every one has been read
+    /// since `cpu` was taken: those of the turn, [`THREADS_A_TICK`] a tick.
+    /// None are read once it is 0, until the processor time moves.
+    turns_left: usize,
     /// The program the process runs, as the last tick saw it (see `Image`).
     image: Option<Image>,
     counters: Counters,
@@ -431,6 +440,25 @@ fn sleep_unless_stopped(total: Duration, stop: &Pause, end: Option<&Pin>) -> boo
 const THREADS_A_TICK: usize = 32;
 
 impl State {
+    /// Whether this tick reads the threads, the program's processor time
+    /// being `cpu` as it begins. A thread starts, exits or names itself only
+    /// as the program runs, which moves its processor time: once every thread
+    /// has been read since it last moved, they are read again only once it
+    /// moves again.
+    fn threads_due(&mut self, cpu: Option<u64>) -> bool {
+        if cpu.is_none() || cpu != self.cpu {
+            (self.cpu, self.turns_left) = (cpu, usize::MAX);
+        }
+        self.turns_left > 0
+    }
+
+    /// Counts a tick that read `threads` threads: in turn, each read within
+    /// the ticks it takes to go round those besides the main thread.
+    fn threads_read(&mut self, threads: usize) {
+        let turns = threads.saturating_sub(1).div_ceil(THREADS_A_TICK).max(1);
+        self.turns_left = self.turns_left.min(turns) - 1;
+    }
+
     /// The threads of `tids` (in order) whose files this tick reads, in
     /// order: those not known yet, those first seen at the last tick, the
     /// main thread `pid`, and the next [`THREADS_A_TICK`] of the others from
@@ -472,6 +500,26 @@ impl State {
     }
 }
 
+/// Reads the child processes listed under the threads `tids` of `pid`, and
+/// reports those listed for the first time (see `State::children`).
+fn read_children(pid: u32, tids: &[u32], st: &mut State, events: &mut Vec<Event>, ev: impl Fn(Body) -> Event) {
+    for &tid in tids {
+        let Some(now) = target::read_thread_children(pid, tid) else { continue };
+        let before = st.children.remove(&tid).unwrap_or_default();
+        for gone in before.iter().filter(|c| !now.contains(c)) {
+            st.reported.remove(gone);
+        }
+        for &child in &now {
+            if st.reported.insert(child) {
+                events.push(ev(Body::Fork { child, name: target::read_name(child) }));
+            }
+        }
+        if !now.is_empty() {
+            st.children.insert(tid, now);
+        }
+    }
+}
+
 enum Tick {
     Continue(Vec<Event>, Option<String>),
     /// The process ended: its exit, and a warning to give first.
@@ -505,6 +553,9 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     let mut events = Vec::new();
     let mut warning = None;
     let mut synced = false;
+    // The program's processor time, before anything is read: a change made
+    // while the files are read moves it after (see `State::threads_due`).
+    let cpu = target::cpu_time(pid);
     // The executable before the maps are read: if it differs after, the
     // program executed another meanwhile, and the snapshot mixes the two
     // (the old program's memory, the new one's executable). Such a
@@ -559,8 +610,14 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         }
     }
 
-    if let Ok(mut tids) = target::read_thread_ids(pid) {
+    if !st.threads_due(cpu) {
+        // A child can come while the program sleeps: an orphan given to it
+        // as a "subreaper" (`PR_SET_CHILD_SUBREAPER`), listed under its main
+        // thread.
+        read_children(pid, &[pid], st, &mut events, ev);
+    } else if let Ok(mut tids) = target::read_thread_ids(pid) {
         tids.sort_unstable();
+        st.threads_read(tids.len());
         let (read, exited) = st.read_this_tick(pid, &tids);
         for tid in exited {
             st.threads.remove(&tid);
@@ -583,23 +640,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                 Some(_) => {}
             }
         }
-        // Child processes, listed under the threads read: reported when first
-        // listed (see `State::children`).
-        for &tid in &read {
-            let Some(now) = target::read_thread_children(pid, tid) else { continue };
-            let before = st.children.remove(&tid).unwrap_or_default();
-            for gone in before.iter().filter(|c| !now.contains(c)) {
-                st.reported.remove(gone);
-            }
-            for &child in &now {
-                if st.reported.insert(child) {
-                    events.push(ev(Body::Fork { child, name: target::read_name(child) }));
-                }
-            }
-            if !now.is_empty() {
-                st.children.insert(tid, now);
-            }
-        }
+        read_children(pid, &read, st, &mut events, ev);
     }
 
     if let Ok(status) = target::read_status(pid)
@@ -671,6 +712,39 @@ mod tests {
         assert_eq!(st.read_this_tick(pid, few).1, gone, "the threads gone");
         st.threads = few.iter().map(|&t| (t, Arc::from("worker"))).collect();
         assert_eq!(st.read_this_tick(pid, few), (few.to_vec(), vec![]), "every thread of a few");
+    }
+
+    /// The threads are read until each has been read since the program's
+    /// processor time last moved, then not until it moves again.
+    #[test]
+    fn the_threads_are_read_again_only_once_the_program_has_run() {
+        let mut st = State::default();
+        assert!(st.threads_due(Some(5)), "at first");
+        st.threads_read(1);
+        assert!(!st.threads_due(Some(5)), "one thread, read since the program last ran");
+        assert!(st.threads_due(Some(6)), "it ran");
+        st.threads_read(1);
+        assert!(!st.threads_due(Some(6)));
+        assert!(st.threads_due(None), "its time unknown");
+        st.threads_read(1);
+        assert!(st.threads_due(None), "still unknown");
+        st.threads_read(1);
+        // 100 threads: the main thread at each tick, the 99 others in turn.
+        let turns = 99usize.div_ceil(THREADS_A_TICK);
+        for tick in 0..turns {
+            assert!(st.threads_due(Some(7)), "tick {tick} of the turn");
+            st.threads_read(100);
+        }
+        assert!(!st.threads_due(Some(7)), "each thread read since the program last ran");
+        // It runs in the middle of a turn: a whole turn again from then on.
+        assert!(st.threads_due(Some(8)));
+        st.threads_read(100);
+        assert!(st.threads_due(Some(9)));
+        for _ in 0..turns {
+            assert!(st.threads_due(Some(9)));
+            st.threads_read(100);
+        }
+        assert!(!st.threads_due(Some(9)));
     }
 
     #[test]

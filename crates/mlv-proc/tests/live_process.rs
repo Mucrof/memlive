@@ -289,6 +289,198 @@ fn a_launched_program_s_end_is_told_between_ticks() {
     assert!(told, "the end was not told within 5 s, half a tick");
 }
 
+/// A program for the tests of a program asleep, Python unless said
+/// otherwise, started with its input and output piped.
+struct Sleeper {
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Sleeper {
+    fn start(script: &str, args: &[&str]) -> Sleeper {
+        let mut python = std::process::Command::new("python3");
+        python.args(["-c", script]).args(args);
+        Sleeper::run(python)
+    }
+
+    fn run(mut program: std::process::Command) -> Sleeper {
+        let mut child = program
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting the program");
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Sleeper { child, out }
+    }
+
+    /// The words of the next line the program prints that begins with
+    /// `word`, after it.
+    fn said(&mut self, word: &str) -> Vec<String> {
+        use std::io::BufRead;
+        loop {
+            let mut line = String::new();
+            assert!(self.out.read_line(&mut line).unwrap() > 0, "the program said nothing more");
+            let mut words = line.split_whitespace().map(String::from);
+            if words.next().as_deref() == Some(word) {
+                return words.collect();
+            }
+        }
+    }
+
+    fn tell(&mut self, line: &str) {
+        use std::io::Write;
+        writeln!(self.child.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+/// Waits until process `pid` sleeps: its processor time stood still for
+/// `quiet`.
+fn asleep(pid: u32, quiet: Duration) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cpu = target::cpu_time(pid);
+    loop {
+        std::thread::sleep(quiet);
+        let now = target::cpu_time(pid);
+        if now == cpu {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the program never slept");
+        cpu = now;
+    }
+}
+
+/// Waits up to `within` for an event of `rx` that `want` takes, keeping
+/// every event in `seen`.
+fn told(rx: &mpsc::Receiver<Message>, seen: &mut Vec<Body>, within: Duration, want: impl Fn(&Body) -> bool) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if seen.iter().any(&want) {
+            return true;
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(Message::Events(evs)) => seen.extend(evs.into_iter().map(|e| e.body)),
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// While a program sleeps, its processor time stands still, and the poller
+/// does not read its threads again: a thread starts, exits or names itself
+/// only as the program runs. Here a program asleep is woken to have a
+/// thread rename itself, then to start another: each change is seen within
+/// a few ticks.
+#[test]
+fn threads_of_a_program_that_slept_are_read_as_soon_as_it_runs() {
+    let script = r#"
+import ctypes, sys, threading
+prctl = ctypes.CDLL(None).prctl
+go, never = threading.Event(), threading.Event()
+def second():
+    print("second", threading.get_native_id(), flush=True)
+    go.wait()
+    prctl(15, b"renamed", 0, 0, 0)
+    print("renamed", flush=True)
+    never.wait()
+def third():
+    prctl(15, b"third", 0, 0, 0)
+    print("third", threading.get_native_id(), flush=True)
+    never.wait()
+threading.Thread(target=second, daemon=True).start()
+for line in sys.stdin:
+    if line.strip() == "rename":
+        go.set()
+    elif line.strip() == "thread":
+        threading.Thread(target=third, daemon=True).start()
+"#;
+    let mut program = Sleeper::start(script, &[]);
+    let pid = program.child.id();
+    let second: u32 = program.said("second")[0].parse().unwrap();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(50), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut seen = Vec::new();
+    let started =
+        told(&rx, &mut seen, Duration::from_secs(5), |b| matches!(b, Body::ThreadStart { tid, .. } if *tid == second));
+    assert!(started, "the second thread's start was not told: {seen:?}");
+    // Asleep for ten ticks, the threads read since: they are read no more.
+    asleep(pid, Duration::from_millis(500));
+    program.tell("rename");
+    program.said("renamed");
+    let renamed = told(
+        &rx,
+        &mut seen,
+        Duration::from_secs(2),
+        |b| matches!(b, Body::ThreadRename { tid, name } if *tid == second && &**name == "renamed"),
+    );
+    asleep(pid, Duration::from_millis(500));
+    program.tell("thread");
+    let third: u32 = program.said("third")[0].parse().unwrap();
+    // Its first name, if read before it named itself, then the one it gave.
+    let named = told(&rx, &mut seen, Duration::from_secs(2), |b| match b {
+        Body::ThreadStart { tid, name } | Body::ThreadRename { tid, name } => *tid == third && &**name == "third",
+        _ => false,
+    });
+    drop(poller);
+    assert!(renamed, "the rename was not told within 2 s: {seen:?}");
+    assert!(named, "the third thread was not told within 2 s: {seen:?}");
+}
+
+/// A child can come to a program while it sleeps: an orphan, whose parent
+/// ended, is given to the nearest "subreaper" above it
+/// (`PR_SET_CHILD_SUBREAPER`) without that one running. The poller reads
+/// the main thread's children, where the kernel lists such a child, at each
+/// tick, the program's other threads only once it has run: here the child
+/// is told although the program's processor time stood still.
+#[test]
+fn an_orphan_given_to_a_program_asleep_is_told() {
+    let script = r#"
+import ctypes, os, signal, sys, time
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+if os.fork() == 0:
+    grandchild = os.fork()
+    if grandchild == 0:
+        while True:
+            signal.pause()
+    print("grandchild", grandchild, flush=True)
+    time.sleep(1)
+    os._exit(0)
+for line in sys.stdin:
+    pass
+"#;
+    let mut program = Sleeper::start(script, &[]);
+    let pid = program.child.id();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(50), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let grandchild: u32 = program.said("grandchild")[0].parse().unwrap();
+    struct Kill(u32);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            // SAFETY: a plain system call; the pid is the grandchild's, which
+            // nothing reaps but the program, alive until this test ends.
+            unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+    let _grandchild = Kill(grandchild);
+    let mut seen = Vec::new();
+    asleep(pid, Duration::from_millis(200));
+    let cpu = target::cpu_time(pid);
+    let adopted =
+        told(&rx, &mut seen, Duration::from_secs(5), |b| matches!(b, Body::Fork { child, .. } if *child == grandchild));
+    let still = target::cpu_time(pid) == cpu;
+    drop(poller);
+    assert!(adopted, "the orphan was not told: {seen:?}");
+    assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
+}
+
 /// A shell that executes another program: the poller reports the exec
 /// once, with the new program's name.
 #[test]

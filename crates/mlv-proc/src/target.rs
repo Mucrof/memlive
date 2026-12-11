@@ -200,6 +200,25 @@ pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u
     children.into_iter().map(|c| (c, read_name(c))).collect()
 }
 
+/// The processor time process `pid` has used, all its threads together,
+/// those that have exited included, in nanoseconds; `None` if it has gone.
+/// The kernel counts it to the nanosecond as each thread runs, so that it
+/// moves whenever any thread has run at all: unlike the 10 ms ticks of
+/// `/proc/<pid>/stat`. Any process may read it (`clock_getcpuclockid`).
+pub fn cpu_time(pid: u32) -> Option<u64> {
+    let mut clock: libc::clockid_t = 0;
+    // SAFETY: writes the id of the process's clock to `clock`.
+    if unsafe { libc::clock_getcpuclockid(pid as libc::pid_t, &mut clock) } != 0 {
+        return None;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writes the clock's time to `ts`.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
+        return None;
+    }
+    Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
+}
+
 /// Whether the process still exists as something other than a zombie.
 pub fn is_alive(pid: u32) -> bool {
     match read_status(pid) {
