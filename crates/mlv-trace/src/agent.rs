@@ -225,9 +225,7 @@ pub struct Agent {
     pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
-/// An agent loaded into a running program: what detaching it calls there
-/// (x86-64 and aarch64, as the loading).
-#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
+/// An agent loaded into a running program: what detaching it calls there.
 struct Injected {
     pid: u32,
     /// The address of `memlive_agent_detach` in the program.
@@ -327,14 +325,12 @@ impl Agent {
     /// stopped. The threads are stopped from a thread of memlive's own, made
     /// for the load, which lets go of every one as it ends (see
     /// `mlv_proc::inject`).
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         mlv_proc::inject::on_tracer_thread(|| Agent::load_into(pid, cfg))?
     }
 
     /// Loads the agent into running process `pid` (see [`Agent::inject`]),
     /// on the thread made for it.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn load_into(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         use mlv_proc::inject::Arg;
         if defines_malloc(pid) {
@@ -544,7 +540,6 @@ impl Agent {
 /// for one of the C library's own locks, an arena's among them, which malloc's
 /// internal functions reach with no return address into malloc (see
 /// `mlv_proc::inject::Thread::at_safe_point`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const UNSAFE_FUNCTIONS: [&str; 31] = [
     "malloc",
     "free",
@@ -581,13 +576,11 @@ const UNSAFE_FUNCTIONS: [&str; 31] = [
 
 /// A shared library as process `pid` maps it: where it is loaded, and its
 /// dynamic symbols.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct ProgramLibrary {
     bias: u64,
     symbols: std::collections::HashMap<String, (u64, u64)>,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 impl ProgramLibrary {
     /// The library of `pid` whose file name starts with `prefix` (the C
     /// library, `libc.so`, by any name `mlv_proc::mapped::is_libc` knows),
@@ -645,7 +638,6 @@ impl ProgramLibrary {
 
 /// The mappings of `maps` that load a file whose name passes `wanted`: each
 /// load of a library starts with its mapping at offset 0.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn loads(maps: &[mlv_proc::mapped::Mapping], wanted: impl Fn(&[u8]) -> bool) -> Vec<&mlv_proc::mapped::Mapping> {
     maps.iter().filter(|m| m.is_file() && m.offset == 0 && wanted(m.file_name())).collect()
 }
@@ -654,7 +646,6 @@ fn loads(maps: &[mlv_proc::mapped::Mapping], wanted: impl Fn(&[u8]) -> bool) -> 
 /// (`dlmopen` loads a library once in each namespace), the one of the
 /// program's own namespace, whose objects the dynamic loader lists (see
 /// [`objects`]).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn base_namespace<'a>(
     pid: u32,
     maps: &'a [mlv_proc::mapped::Mapping],
@@ -674,7 +665,6 @@ fn base_namespace<'a>(
 /// namespace from one load. Each entry of its list names its object's
 /// dynamic section (`l_ld`), which lies in the object's span; an entry whose
 /// dynamic section is in no file's mapping (the vDSO's) is left out.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn objects(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<&mlv_proc::mapped::Mapping>> {
     use mlv_core::memory::MemoryReader;
     let loader = match self::loads(maps, |name| name.starts_with(b"ld-linux")).as_slice() {
@@ -722,7 +712,6 @@ pub fn defines_malloc(pid: u32) -> bool {
 
 /// The program's functions that open the agent, and those that prepare a
 /// thread for calls (`Injected::park`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 struct LoadCalls {
     dlopen: u64,
     dlsym: u64,
@@ -733,7 +722,6 @@ struct LoadCalls {
 /// With `thread` stopped in process `pid`, which made the memory files
 /// `fds` (the library's, the rings'): lays the rings out, opens the
 /// library and calls its entry point.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn load(
     thread: &mut mlv_proc::inject::Thread,
     pid: u32,
@@ -770,7 +758,6 @@ fn load(
 
 /// Whether `addr` lies in a mapping of the agent's library in process
 /// `pid`: the program image it was loaded into is still there.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn agent_mapped_at(pid: u32, addr: u64) -> bool {
     let Ok(maps) = crate::read_text(format!("/proc/{pid}/maps")) else { return false };
     maps.lines().any(|l| {
@@ -786,7 +773,6 @@ fn agent_mapped_at(pid: u32, addr: u64) -> bool {
 /// [`UNSAFE_FUNCTIONS`], the dynamic loader's code, and the code of the
 /// library that provides the program's malloc when it is not the C library
 /// (see [`malloc_library_code`]).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn avoided_code(pid: u32, c: &ProgramLibrary) -> Result<Vec<(u64, u64)>> {
     let maps = mlv_proc::mapped::read(pid).context("reading the program's mappings")?;
     let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
@@ -807,7 +793,6 @@ fn avoided_code(pid: u32, c: &ProgramLibrary) -> Result<Vec<(u64, u64)>> {
 /// list (see [`objects`]). The objects after the C library, which defines
 /// malloc, are not looked at; nor is the executable, refused before this
 /// when it defines malloc (see [`defines_malloc`]).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<(u64, u64)>> {
     for load in objects(pid, maps)?.into_iter().skip(1) {
         if mlv_proc::mapped::is_libc(load.file_name()) {
@@ -823,7 +808,6 @@ fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<V
 }
 
 /// The dynamic loader's code in process `pid`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn loader_code(pid: u32) -> Option<(u64, u64)> {
     let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
     maps.lines().find_map(|l| {
@@ -845,7 +829,6 @@ fn loader_code(pid: u32) -> Option<(u64, u64)> {
 /// strace), since a thread can have only one tracer and the load needs to
 /// trace one. `None` when none of these holds; the load may still fail for a
 /// reason only trying tells.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn load_blocker(pid: u32) -> Option<String> {
     if let Some(why) = seccomp_blocker(pid) {
         return Some(why);
@@ -874,7 +857,6 @@ pub fn load_blocker(pid: u32) -> Option<String> {
 }
 
 /// Said after the reason a program's seccomp state rules the agent out.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent is asked for by name, since a \
                                seccomp filter could kill it at a system call the injection or the agent makes";
 
@@ -886,7 +868,6 @@ const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent i
 /// a name that is not UTF-8 is no reason to see none. Reading the process's
 /// status alone, as text, would miss one thread's filter, and pass the check on
 /// such a name.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn seccomp_blocker(pid: u32) -> Option<String> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
@@ -897,7 +878,6 @@ fn seccomp_blocker(pid: u32) -> Option<String> {
 
 /// Why thread `tid`'s seccomp state rules the agent out, if it does (see
 /// [`seccomp_blocker`]); a thread that has ended does not.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
     let status = match std::fs::read(format!("/proc/{pid}/task/{tid}/status")) {
         Ok(status) => status,
@@ -917,7 +897,6 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
 /// that takes longer is in a wait nothing interrupts (the parent of a
 /// `vfork`, say) and is passed over. The kernel lets go of it once the
 /// injection is over (see `mlv_proc::inject`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const STOP_LIMIT: Duration = Duration::from_millis(200);
 
 /// A thread of `pid` stopped at a safe point (see `mlv_proc::inject`), and
@@ -936,7 +915,6 @@ const STOP_LIMIT: Duration = Duration::from_millis(200);
 /// for the detach, as memlive ends, its filter could kill the program with
 /// SIGSYS as the page is mapped (with a filter that kills on an executable
 /// `mmap`, say).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Thread> {
     use crate::cfi::Rule;
     use mlv_proc::inject::{FrameRule, JobStopped, Thread};
@@ -993,7 +971,6 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
 /// a thread of memlive's own made for the detach, as for the load). The
 /// agent gives the rings' pages back then, of which the program keeps only
 /// an empty mapping (see [`release_rings`]).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     mlv_proc::inject::on_tracer_thread(|| {
         let mut t = safe_thread(i.pid, avoid)?;
@@ -1038,7 +1015,6 @@ pub struct AgentReader {
     shared: Arc<Shared>,
     rings: OwnedFd,
     _library: OwnedFd,
-    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
@@ -1062,9 +1038,7 @@ impl Drop for AgentReader {
         // slots cannot be written back. Unless they stopped by themselves
         // already, memlive having been silent: then the one loaded into the
         // program has written its slots back.
-        #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
         let stopped = self.shared.header().detached.compare_exchange(0, DETACHED, Ordering::AcqRel, Ordering::Acquire);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         // A program that has ended (a zombie included) has nothing to
         // detach, nor one that executed another since: the agent loaded is
         // gone with its image.

@@ -368,7 +368,6 @@ fn nothing_stops_the_process_given_a_guarded_pid() {
     let ended = |e: &anyhow::Error| e.to_string().contains("has ended");
     let all = mlv_proc::stop::Stopped::all(pid, Duration::from_secs(2));
     assert!(all.as_ref().err().is_some_and(ended), "every thread: {:?}", all.map(|s| s.threads().len()));
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         let one = mlv_proc::inject::on_tracer_thread(|| {
             mlv_proc::inject::Thread::stop(pid, pid, Duration::from_secs(2)).map(|t| t.tid())

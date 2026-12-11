@@ -387,10 +387,6 @@ fn able_to_load_the_agent() -> bool {
         skip(Need::Agent, "memlive was built without the preload agent");
         return false;
     }
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        skip(Need::Platform, "the agent is loaded into a running program on x86-64 and aarch64 only");
-        return false;
-    }
     true
 }
 

@@ -115,9 +115,6 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
 /// the one that called malloc, and follow whatever the program keeps in
 /// the register.
 pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        return false;
-    }
     let Ok(file) = object::File::parse(data) else { return false };
     let Some(section) = file.section_by_name(".eh_frame") else { return false };
     let Ok(bytes) = section.data() else { return false };

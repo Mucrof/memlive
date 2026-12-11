@@ -136,7 +136,6 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     let cfg = mlv_trace::agent::AgentConfig { max_frames: poll.frames, ..Default::default() };
     // A program under a seccomp filter is refused, the agent asked for by name
     // or not: the filter could kill the program.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     match mlv_trace::agent::Agent::inject(pid, &cfg) {
         Ok(agent) => {
             if poll.min_alloc.is_some() {
@@ -151,9 +150,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         }
         Err(e) => not_loaded(&format!("{e:#}")),
     }
-    let _ = cfg;
-    // Said above: what traces the allocations, or that the program ended. On
-    // any other architecture `injection_blocker` refused the agent.
+    // Said above: what traces the allocations, or that the program ended.
     (None, true)
 }
 
@@ -162,9 +159,6 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
 fn injection_blocker(pid: u32) -> Option<&'static str> {
     if !mlv_trace::agent::built_in() {
         return Some("this memlive was built without the preload agent");
-    }
-    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        return Some("it is loaded into running programs only on x86-64 and aarch64");
     }
     // Read as bytes: a path that is not UTF-8 is no reason to call the
     // program static.
@@ -215,7 +209,6 @@ pub(super) fn attach_path(pid: u32) -> AttachPath {
              never through malloc, which is all the agent sees"
         ));
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(why) = mlv_trace::agent::load_blocker(pid) {
         return instead(format!("the agent cannot be loaded, as {why}"));
     }

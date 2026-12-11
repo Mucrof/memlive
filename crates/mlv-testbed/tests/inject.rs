@@ -212,7 +212,6 @@ fn check(name: &str, program: &str) {
     assert!(status.success(), "{name}: the program ended with {status} after the agent was detached");
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_agent_loaded_into_a_running_program_matches_its_accounting() {
     let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
@@ -224,7 +223,6 @@ fn the_agent_loaded_into_a_running_program_matches_its_accounting() {
 /// On jemalloc, mimalloc and tcmalloc, whose operators new and delete do
 /// not call malloc: the agent takes theirs over too, through its
 /// trampolines.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_agent_loaded_into_programs_on_malloc_libraries_matches_them() {
     if !able() {
@@ -294,7 +292,6 @@ int main(int argc, char **argv) {
 /// the agent's exec wrappers, the testbed starts with the agent preloaded,
 /// is traced from its first instruction into the same rings, and matches
 /// its accounting with every free checked.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_executed_after_loading_is_traced_from_its_start() {
     let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
@@ -352,7 +349,6 @@ int main(void) {
 /// iconv's UTF-16 module, whose initialization allocates) binds its malloc
 /// to the agent, through the C library's symbol table: an allocation is
 /// seen whose call comes from inside it.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_library_the_c_library_opens_later_allocates_through_the_agent() {
     if !able() {
@@ -426,7 +422,6 @@ int main(void) {
 
 /// A program executed without the agent (here through execle, with an
 /// empty environment) has its allocations untraced: memlive says so.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
     if !able() {
@@ -672,7 +667,6 @@ fn runs(pid: u32) -> bool {
 /// hold no resident pages, and the program still runs. The agent loaded
 /// into a running program first, then the agent preloaded into a program
 /// memlive started.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_killed_memlive_leaves_the_program_unharmed() {
     if !able() {
@@ -808,7 +802,6 @@ int main(int argc, char **argv) {
 /// program's death) rather than inject, and the program runs on. Asked
 /// for by name (`--alloc-via agent`), the agent is refused all the same:
 /// asking by name must not force it past the refusal.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_seccomp_filtered_program_is_left_alone() {
     if !able() {
@@ -886,7 +879,6 @@ int main(void) {
 /// filtered whole is. Reading the main thread's status alone would miss the
 /// filter, and the filtered thread, chosen for the calls, would kill the
 /// program at the injected `memfd_create`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_with_one_seccomp_filtered_thread_is_left_alone() {
     if !able() {
@@ -912,7 +904,6 @@ fn a_program_with_one_seccomp_filtered_thread_is_left_alone() {
 /// the status file the check reads fail to read as text, which the check took
 /// for no filter at all, and the program was killed by the injected
 /// `memfd_create`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_seccomp_filtered_program_named_in_latin1_is_left_alone() {
     use std::os::unix::ffi::OsStrExt;
@@ -988,7 +979,6 @@ int main(void) {
 /// rather than write through a read-only page and fault. It loads through
 /// the C library's own slots, and the reader reports the sealed ones as
 /// lost, with a warning; the program runs on.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_with_sealed_relro_survives_an_injection() {
     if !able() {
@@ -1041,7 +1031,6 @@ fn a_program_with_sealed_relro_survives_an_injection() {
 /// own code with its own state, the stub's page gone, rather than stay
 /// parked for ever. A stand-in injects with `MLV_INJECT_PAUSE` set, so
 /// it hangs with a call parked; this test kills it at that moment.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn memlive_killed_mid_injection_leaves_the_program() {
     if !able() {
@@ -1106,7 +1095,6 @@ int main(void) {
 /// `CHURN`, which can be collected only once the program's other threads are
 /// gone, and by the second thread of `BUSY_MAIN`, which holds back the main
 /// thread until it is collected.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_killed_mid_injection_is_reaped_by_its_parent() {
     use std::os::unix::process::ExitStatusExt;
@@ -1258,7 +1246,6 @@ fn round(stdin: &mut std::process::ChildStdin, lines: &Receiver<String>, pid: u3
 /// take the library's blocks and abort the program; detaching would write the C
 /// library's functions into those slots for good. memlive warns of the slots
 /// left to it, whose calls are not traced.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     if !able() {
@@ -1382,7 +1369,6 @@ int main(void) {
 /// reached it: the program's allocating threads would wait, 50 µs at a time,
 /// for as long as the clocks were apart, and the check that stops the agent,
 /// made after the wait, would never come.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
     if !able() {
@@ -1662,7 +1648,6 @@ int main(int argc, char **argv) {
 /// those numbers since, and every later load would find it started and fail.
 /// Here the program then opens a library with slots of its own, and the second
 /// load traces its allocations.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
     if !able() {
@@ -1749,7 +1734,6 @@ int main(int argc, char **argv) {
 /// reach that library while the agent is loaded, not the C library's dlclose,
 /// which `RTLD_NEXT` gives a library opened late, where the interposer would
 /// count none of them.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_interposed_dlclose_keeps_its_calls_under_the_agent() {
     if !able() {
@@ -1841,7 +1825,6 @@ int main(void) {
 /// every thread take, would be waited for for ever, and so would a SIGTERM that
 /// only that thread could take. Here setuid returns and SIGTERM ends the
 /// program.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_parked_when_memlive_dies_leaves_the_program_its_signals() {
     if !able() {
@@ -1925,7 +1908,6 @@ int main(void) {
 /// stack ran out (an idle python3 died so at its first allocation after
 /// `memlive record -p`). The program is idle while the agent loads, and
 /// allocates again once it is detached, through the slots given back.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_program_with_canonical_plt_entries_survives_the_agent() {
     if !able() {
@@ -1970,7 +1952,6 @@ fn a_program_with_canonical_plt_entries_survives_the_agent() {
 /// died at its first allocation. Each line it reads makes 1000 blocks of
 /// 1000 bytes, which its own allocator takes from `malloc`. Skipped where
 /// there is no python3.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn an_idle_python3_survives_the_agent() {
     if !able() {
@@ -2087,7 +2068,6 @@ fn a_new_thread_allocates(cmd: Command, what: &str, allocs: usize) {
 /// the agent points at itself; an agent that, called inside the making of the
 /// block it needs, had the loader make it again would recurse until the stack
 /// ran out.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_started_after_the_load_survives_canonical_plt_entries() {
     if !able() {
@@ -2107,7 +2087,6 @@ fn a_thread_started_after_the_load_survives_canonical_plt_entries() {
 /// test above). Each line it reads starts a thread that makes 1000 blocks
 /// of 1000 bytes, which its own allocator takes from `malloc`. Skipped
 /// where there is no python3.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_python3_thread_started_after_the_load_survives_the_agent() {
     if !able() {
@@ -2147,7 +2126,6 @@ fn rings_left_out_of_dumps(smaps: &str) -> (bool, usize) {
 /// shared memory file for anonymous shared memory, which it dumps by
 /// default, and makes every page of it that it reads, and the rings are
 /// 132 MiB, mostly never touched.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_rings_are_left_out_of_core_dumps() {
     if !able() {
@@ -2302,7 +2280,6 @@ fn openers() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathB
 /// waits for the first, so the two waited for each other for ever, and the
 /// injected call that did not return was abandoned with the list's lock held,
 /// so that every later load in the program waited for ever too.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_agent_loads_while_threads_open_and_close_libraries() {
     if !able() {
@@ -2335,7 +2312,6 @@ fn the_agent_loads_while_threads_open_and_close_libraries() {
 /// load could (see [`the_agent_loads_while_threads_open_and_close_libraries`]).
 /// The libraries are bound lazily: a slot of a library the agent wrote before
 /// the loader relocated it would send the program nowhere.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn threads_opening_libraries_run_on_under_the_agent_and_after_it_stops() {
     if !able() {
@@ -2421,7 +2397,6 @@ int main(int argc, char **argv) {
 /// threads waiting inside a malloc library, a `dl_iterate_phdr` callback, a
 /// constructor and a signal handler. Ten loads and detaches, the thread that
 /// opens libraries going on after each.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_inside_mallocs_internals_is_not_chosen_for_the_calls() {
     if !able() {
@@ -2563,7 +2538,6 @@ fn first_of<'a>(lines: &Receiver<String>, words: &[&'a str]) -> &'a str {
 /// Here a thread of the program holds the loader's other lock for four
 /// seconds, which the injected `dlopen` waits for, and calls are left to
 /// finish after one second rather than ten.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_load_that_did_not_return_in_time_leaves_the_program_its_loader() {
     if !able() {
@@ -2686,7 +2660,6 @@ int main(void) {
 /// the parking page is mapped executable. With no other thread at a safe point, nothing is called, and
 /// the agent stops by itself at the program's next call into it, having
 /// seen the stop word.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_put_under_seccomp_after_the_load_is_passed_over_at_the_detach() {
     if !able() {
@@ -2775,7 +2748,6 @@ int main(void) {
 /// runs until it is continued, and none is traced. A thread attached to
 /// reports the stop as a stop of its own; resumed from there, it would run
 /// on, out of the stop, and the program would tick while stopped.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_stopped_program_is_refused_and_stays_stopped() {
     if !able() {
@@ -2851,7 +2823,6 @@ int main(int argc, char **argv) {
 /// thread goes on. The load goes through the other thread. Traced still, with
 /// the interrupt pending, by a thread that lives on, the main thread would
 /// stop as its wait ended, and stay stopped as long as that thread lived.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_that_cannot_be_stopped_goes_on_after_the_load() {
     if !able() {
@@ -3003,7 +2974,6 @@ int main(int argc, char **argv) {
 /// only the library's code below the wait, which no list of the C library's
 /// functions names. The agent is loaded through the other thread once the
 /// lock is let go, and the program allocates through it.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_inside_a_malloc_library_is_not_chosen_for_the_calls() {
     if !able() {
@@ -3051,7 +3021,6 @@ impl Drop for Reaped {
 /// test that attached to every thread of the program) cannot be stopped:
 /// when no thread can, the load says why, as the stop of every thread does,
 /// rather than that no thread was at a safe point.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_load_with_no_thread_that_can_be_stopped_says_why() {
     if !able() {
@@ -3202,7 +3171,6 @@ fn refused_below(cmd: Command, word: &str, what: &str) {
 /// which holds the dynamic loader's lock of its list, is not chosen for the
 /// calls: the walk of its stack meets the C library's `dl_iterate_phdr`
 /// below the program's callback.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_waiting_in_a_dl_iterate_phdr_callback_is_not_chosen() {
     if !able() {
@@ -3218,7 +3186,6 @@ fn a_thread_waiting_in_a_dl_iterate_phdr_callback_is_not_chosen() {
 /// `dlopen` runs with the dynamic loader's lock held, is not chosen for the
 /// calls: the walk of its stack meets the loader's code below the
 /// constructor.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_waiting_in_a_constructor_is_not_chosen() {
     if !able() {
@@ -3242,7 +3209,6 @@ fn a_thread_waiting_in_a_constructor_is_not_chosen() {
 /// an expression the walk does not follow, which ends it as well; the unit
 /// test `a_return_into_a_signal_handlers_return_ends_the_walk` checks the
 /// return alone.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn a_thread_waiting_in_a_signal_handler_is_not_chosen() {
     if !able() {
