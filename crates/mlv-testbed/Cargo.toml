@@ -11,6 +11,7 @@ libc.workspace = true
 
 [dev-dependencies]
 mlv-core.workspace = true
+mlv-ebpf-common = { path = "../mlv-ebpf-common" }
 mlv-format.workspace = true
 mlv-proc.workspace = true
 mlv-trace.workspace = true

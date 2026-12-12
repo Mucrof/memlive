@@ -20,6 +20,18 @@
 //! Then the program prints `allocs N` (the calls made) and `done`, waits for a
 //! line on its input, and ends without its threads ending first, so that glibc
 //! does not free their caches' blocks on the way out.
+//!
+//! `mlv-testbed pauses` makes calls after pauses, to test how soon memlive's
+//! readers wake for the first record after a while without any. It prints
+//! `ready` and waits for a line on its input. A call allocates a block of
+//! `PAUSES_BLOCK` bytes and frees it, then maps `PAUSES_PAGES` pages and
+//! unmaps them. After a second, it makes one call (`lone T`); after another,
+//! it writes to a page it mapped at its start and never touched, which
+//! changes its resident memory and nothing else (`touched T`); then it makes
+//! bursts of 1 to 64 calls, with pauses of 0 to 200 ms between them (`burst
+//! T`), each line printed after what it says, T the monotonic clock in
+//! nanoseconds just before. Then it prints `done` and waits for its input to
+//! end.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -243,6 +255,84 @@ fn alloc_threads(threads: usize, rounds: u64, realloc: bool) {
     std::process::exit(0);
 }
 
+/// The size of the blocks `pauses` allocates, and how many pages it maps at
+/// a time: sizes nothing else in the program asks for.
+const PAUSES_BLOCK: usize = 777;
+const PAUSES_PAGES: usize = 3;
+
+/// The monotonic clock, in nanoseconds, which memlive's events are stamped
+/// with.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn pauses() {
+    // Pages to touch later, one by one: each changes the resident memory.
+    // SAFETY: a fresh private anonymous mapping, never unmapped.
+    let fresh = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            64 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(fresh, libc::MAP_FAILED, "mapping the pages to touch");
+    let say = |what: &str, t: u64| {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{what} {t}");
+        let _ = out.flush();
+    };
+    let calls = |n: usize| {
+        for _ in 0..n {
+            // SAFETY: a block freed once, and a fresh mapping unmapped once.
+            unsafe {
+                libc::free(std::hint::black_box(libc::malloc(PAUSES_BLOCK)));
+                let len = PAUSES_PAGES * PAGE;
+                let m = libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if m != libc::MAP_FAILED {
+                    libc::munmap(m, len);
+                }
+            }
+        }
+    };
+    say("ready", monotonic_ns());
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    thread::sleep(Duration::from_secs(1));
+    let t = monotonic_ns();
+    calls(1);
+    say("lone", t);
+    thread::sleep(Duration::from_secs(1));
+    let t = monotonic_ns();
+    // SAFETY: the first page of the mapping above, written once.
+    unsafe { std::ptr::write_volatile(fresh.cast::<u8>(), 1) };
+    say("touched", t);
+    // Pauses around the time a reader takes to go to sleep, and longer ones.
+    let pauses_ms = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 25, 30, 40, 50, 75, 100, 150, 200];
+    for (i, ms) in pauses_ms.into_iter().enumerate() {
+        thread::sleep(Duration::from_millis(ms));
+        let t = monotonic_ns();
+        calls([1, 2, 7, 64][i % 4]);
+        say("burst", t);
+    }
+    say("done", monotonic_ns());
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -256,8 +346,11 @@ fn main() {
             let rounds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10_000);
             alloc_threads(threads, rounds, args.get(3).is_some_and(|a| a == "realloc"));
         }
+        Some("pauses") => pauses(),
         _ => {
-            eprintln!("usage: mlv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS] [realloc]");
+            eprintln!(
+                "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS] [realloc] | pauses"
+            );
             std::process::exit(2);
         }
     }

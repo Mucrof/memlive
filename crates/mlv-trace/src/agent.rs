@@ -35,6 +35,7 @@ use mlv_ebpf_common::agent::{
 };
 use mlv_ebpf_common::{Record, kind};
 
+use crate::grace::Grace;
 use crate::symbols::{Identity, Symbols};
 use crate::translate::{Translator, glibc_usable_size};
 
@@ -528,6 +529,11 @@ impl Agent {
             unknown: 0,
             draining: Vec::new(),
             pin: self.pin.clone(),
+            grace: {
+                let shared = shared.clone();
+                Grace::new("mlv-agent-grace", move || wake(&shared))
+            },
+            quiet: Quiet::Reading,
         };
         let thread = thread::Builder::new()
             .name("mlv-agent".into())
@@ -1052,6 +1058,8 @@ impl AgentReader {
 impl Drop for AgentReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // It may sleep until a record comes.
+        wake(&self.shared);
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -1345,6 +1353,37 @@ struct Reader {
     draining: Vec<u32>,
     /// The program, pinned when collection started (see [`Agent::with_pin`]).
     pin: Option<Arc<mlv_proc::target::Pin>>,
+    /// Grace periods, without which the reader never sleeps until a record
+    /// comes (see [`Header::sleeping`]).
+    grace: Option<Grace>,
+    /// How far the reader is in going to sleep until a record comes.
+    quiet: Quiet,
+}
+
+/// How far the reader is in going to sleep until a record comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quiet {
+    /// It reads every few milliseconds.
+    Reading,
+    /// A round read nothing: the reader reads every [`IDLE_SLEEP`], and no
+    /// record wakes it, as before it could sleep: a program that writes a
+    /// record every few milliseconds keeps it here.
+    Idle,
+    /// A second round in a row read nothing, or a thread cleared the word
+    /// `sleeping` for nothing: the word is set, and the reader goes on
+    /// reading every [`IDLE_SLEEP`] until this grace period, after which
+    /// every thread sees the word, has ended.
+    Settling(u64),
+    /// It sleeps until a thread wakes it, or the heartbeat is due.
+    Asleep,
+}
+
+/// Wakes the reader of `shared`'s rings, if it sleeps on the wake word.
+fn wake(shared: &Shared) {
+    let wake = &shared.header().wake;
+    wake.fetch_add(1, Ordering::Release);
+    // SAFETY: a futex wake on a valid, aligned word of the shared mapping.
+    unsafe { libc::syscall(libc::SYS_futex, wake.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
 }
 
 /// How long the reader waits for room in a full pipeline once asked to
@@ -1386,6 +1425,12 @@ fn send_waiting(
 const SLEEP: Duration = Duration::from_millis(2);
 const IDLE_SLEEP: Duration = Duration::from_millis(10);
 
+/// How long the reader sleeps at most once it sleeps until a record comes:
+/// its heartbeat must stay well under a second old, or a thread that finds
+/// its ring full drops its records rather than wait (see the agent's
+/// `write`).
+const BEAT: Duration = Duration::from_millis(500);
+
 /// Bounds of the window of time a round reads (see [`Reader::drain`]). The
 /// first round reads the widest.
 const MIN_WINDOW: u64 = 1_000;
@@ -1418,9 +1463,78 @@ impl Reader {
                 return;
             }
             if !more {
-                self.sleep(wake, if records == 0 { IDLE_SLEEP } else { SLEEP });
+                let timeout = self.settle(records);
+                self.sleep(wake, timeout);
             }
         }
+    }
+
+    /// After a round that read `records` and did not stop short: how long
+    /// to sleep at most. A round that read nothing leaves the reader at its
+    /// idle pace; a second one in a row sets the word `sleeping` and asks for
+    /// a grace period, after which every thread that writes a record sees
+    /// the word and wakes the reader. So a program that writes a record every
+    /// few milliseconds wakes no one, and the reader keeps the pace it
+    /// always had; one that rests for a whole idle round wakes it with its
+    /// next record. Until the period has ended, the reader goes on reading
+    /// at its idle pace; then it looks whether a record came that the last
+    /// round missed, and sleeps.
+    fn settle(&mut self, records: usize) -> Duration {
+        if records > 0 {
+            self.awake();
+            return SLEEP;
+        }
+        let Some(grace) = &self.grace else { return IDLE_SLEEP };
+        let sleeping = &self.shared.header().sleeping;
+        match self.quiet {
+            Quiet::Reading => {
+                self.quiet = Quiet::Idle;
+                IDLE_SLEEP
+            }
+            Quiet::Idle => {
+                sleeping.store(1, Ordering::Relaxed);
+                self.quiet = Quiet::Settling(grace.ask());
+                IDLE_SLEEP
+            }
+            // A thread cleared the word and woke the reader, yet this round
+            // read nothing: the thread was held up between a record an
+            // earlier round read and its look at the word. Set again, the
+            // word is trusted after another grace period.
+            Quiet::Settling(_) | Quiet::Asleep if sleeping.load(Ordering::Relaxed) == 0 => {
+                sleeping.store(1, Ordering::Relaxed);
+                self.quiet = Quiet::Settling(grace.ask());
+                IDLE_SLEEP
+            }
+            Quiet::Settling(n) if grace.ended(n) => {
+                if self.waiting() {
+                    return Duration::ZERO;
+                }
+                self.quiet = Quiet::Asleep;
+                BEAT
+            }
+            Quiet::Settling(_) => IDLE_SLEEP,
+            Quiet::Asleep => BEAT,
+        }
+    }
+
+    /// The reader reads every few milliseconds again: the word `sleeping`
+    /// is cleared if it was set, unless the thread that woke it cleared it
+    /// already.
+    fn awake(&mut self) {
+        if matches!(self.quiet, Quiet::Settling(_) | Quiet::Asleep) {
+            self.shared.header().sleeping.store(0, Ordering::Relaxed);
+        }
+        self.quiet = Quiet::Reading;
+    }
+
+    /// Whether a ring holds bytes not read yet, as [`Reader::drain`] reads
+    /// them: any ring but one two writers wrote.
+    fn waiting(&self) -> bool {
+        let slots = self.shared.slots();
+        std::iter::once(slots).chain(0..self.used()).any(|i| {
+            let r = self.shared.ring(i);
+            r.tail.load(Ordering::Relaxed) < r.head.load(Ordering::Acquire) && !broken(&self.shared, i)
+        })
     }
 
     /// The agent stopped by itself, memlive's heartbeat having stood still
@@ -1515,6 +1629,9 @@ impl Reader {
     /// Sleeps for `timeout`, or until a thread bumps the wake word past
     /// `seen` (at once if it already has).
     fn sleep(&self, seen: u32, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
         let wake = &self.shared.header().wake;
         let ts = libc::timespec { tv_sec: 0, tv_nsec: timeout.as_nanos() as libc::c_long };
         // SAFETY: a futex wait on a valid, aligned word of the shared

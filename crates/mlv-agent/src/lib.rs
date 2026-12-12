@@ -791,7 +791,8 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
 }
 
 /// Copies the record into the ring at `head`, where there is room for it,
-/// and then moves the head past it, which hands it to the reader.
+/// and then moves the head past it, which hands it to the reader; and wakes
+/// the reader if it sleeps until a record comes.
 #[inline(always)]
 unsafe fn publish(r: &RingHeader, index: u32, size: u64, head: u64, len: u64, rec: &Local) {
     let data = ring_data(index);
@@ -803,6 +804,22 @@ unsafe fn publish(r: &RingHeader, index: u32, size: u64, head: u64, len: u64, re
         core::ptr::copy_nonoverlapping(src.add(first), data, len as usize - first);
     }
     r.head.store(head + len, Ordering::Release);
+    wake_sleeping_reader();
+}
+
+/// Wakes memlive's reader if it sleeps until a record comes
+/// ([`Header::sleeping`]): the thread that clears the word wakes it. The
+/// word is read after the head moved but without a fence, which would cost
+/// every record: the grace period the reader waits for before it sleeps
+/// orders the two in its stead.
+#[inline(always)]
+fn wake_sleeping_reader() {
+    // The compiler keeps the program's order; the processor need not.
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    let sleeping = &header().sleeping;
+    if sleeping.load(Ordering::Relaxed) != 0 && sleeping.swap(0, Ordering::AcqRel) != 0 {
+        wake_reader();
+    }
 }
 
 /// Whether thread `tid` is gone: no such thread, or one that exited and

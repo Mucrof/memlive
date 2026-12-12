@@ -551,7 +551,9 @@ pub mod agent {
     ///   [`RingHeader::waiting`], which the reader wakes.
     /// - 14: rings of two sizes, the large ones first ([`Layout`]), and where
     ///   a thread looks for a free one ([`Header::free_hint`]).
-    pub const VERSION: u32 = 14;
+    /// - 15: the reader says it sleeps until woken ([`Header::sleeping`]),
+    ///   and the first record written since wakes it.
+    pub const VERSION: u32 = 15;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -667,6 +669,16 @@ pub mod agent {
         /// Bumped by a thread whose ring has become half full, which then
         /// wakes memlive's reader if it sleeps on this word (a futex).
         pub wake: AtomicU32,
+
+        // Written by memlive and by the agent.
+        /// Set by memlive's reader when it sleeps until a record comes: the
+        /// thread that writes the next record clears it and wakes the reader
+        /// (see [`Header::wake`]). A thread reads it after each record,
+        /// without a fence: the reader waits for a grace period of the
+        /// kernel's (`membarrier`) after setting it, and before it looks at
+        /// the rings a last time, so that it sees the record, or the thread
+        /// sees the word set.
+        pub sleeping: AtomicU32,
 
         // Written by memlive.
         /// When memlive last looked at the rings. A thread waits for room
