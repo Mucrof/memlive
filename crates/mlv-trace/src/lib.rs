@@ -1869,7 +1869,7 @@ impl Reader {
             // events read would pile up here unsent. What is left is read
             // at once in the next round (see `Reader::settle`).
             let mut read = 0;
-            let mut woken = false;
+            let mut wakes = 0;
             while read < mlv_core::MAX_BATCH {
                 let Some(item) = self.ring.next() else { break };
                 read += 1;
@@ -1879,7 +1879,7 @@ impl Reader {
                 let kind = u32::from_ne_bytes(item[..4].try_into().expect("4 bytes"));
                 // A program woke the reader for a change of the counters.
                 if kind == kind::WAKE {
-                    woken = true;
+                    wakes += 1;
                     continue;
                 }
                 // Every record starts with its kind, thread and process.
@@ -2009,7 +2009,7 @@ impl Reader {
             // Every few rounds while records come; and as the reader wakes,
             // or a program woke it, and after the grace period, once it
             // sleeps until a record comes.
-            if woken || settled || self.quiet == Quiet::Asleep || last_counters.elapsed() >= self.cfg.rss_interval {
+            if wakes > 0 || settled || self.quiet == Quiet::Asleep || last_counters.elapsed() >= self.cfg.rss_interval {
                 last_counters = Instant::now();
                 moved = self.read_counters(&mut rss_updates, &mut lost_seen);
             }
@@ -2035,7 +2035,7 @@ impl Reader {
                 self.cost.is_some().then(|| last_cost + COST_EVERY),
                 self.live.is_some().then(|| last_scan + Duration::from_secs(1)),
             ];
-            wait = self.settle(read, moved, settled, due.into_iter().flatten().min());
+            wait = self.settle(read, read == wakes, moved, settled, due.into_iter().flatten().min());
         }
         // What was lost since the last reading.
         self.read_counters(&mut rss_updates, &mut lost_seen);
@@ -2046,20 +2046,39 @@ impl Reader {
         self.followed.target()
     }
 
-    /// After a round that read `read` records, with the counters `moved`
-    /// when last read, the round of a grace period's end if `settled`: how
-    /// long the next wait lasts at most. `due` is when a task of the
-    /// reader's own is due. While records come or the counters change, or
-    /// verification watches the program's start, the reader keeps the last
-    /// record and reads every [`POLL_MS`], at once if more came meanwhile;
-    /// for a round that reads nothing too. A second one in a row gives every
-    /// record back: a record written in full before woke nobody, and is read
-    /// at once; one written after wakes the reader. The reader sleeps once
-    /// the grace period it asks for has ended.
-    fn settle(&mut self, read: usize, moved: bool, settled: bool, due: Option<Instant>) -> Option<Duration> {
+    /// After a round that read `read` records, all of them records of
+    /// nothing if `only_wakes`, with the counters `moved` when last read, the
+    /// round of a grace period's end if `settled`: how long the next wait
+    /// lasts at most. `due` is when a task of the reader's own is due. While
+    /// records come or the counters change, or verification watches the
+    /// program's start, the reader keeps the last record and reads every
+    /// [`POLL_MS`], at once if more came meanwhile; for a round that reads
+    /// nothing too. A second one in a row gives every record back: a record
+    /// written in full before woke nobody, and is read at once; one written
+    /// after wakes the reader. The reader sleeps once the grace period it
+    /// asks for has ended.
+    ///
+    /// A reader that had given every record back, and is woken by records of
+    /// nothing alone, gives them back too: the record a program writes right
+    /// after, as the mmap after the malloc whose new page woke the reader,
+    /// wakes it again. Kept, a record of nothing would leave that one to the
+    /// next look, 10 ms later. Once records come, the reader keeps the last
+    /// again, so a program that changes its counters without pause wakes it
+    /// twice at most, not at each change.
+    fn settle(
+        &mut self,
+        read: usize,
+        only_wakes: bool,
+        moved: bool,
+        settled: bool,
+        due: Option<Instant>,
+    ) -> Option<Duration> {
         let poll = Some(Duration::from_millis(POLL_MS as u64));
         if read > 0 || moved || self.verify_until.is_some() {
-            if read > 0 {
+            let gave_back = matches!(self.quiet, Quiet::Settling(_) | Quiet::Asleep);
+            if read > 0 && only_wakes && gave_back {
+                self.ring.release();
+            } else if read > 0 {
                 self.ring.keep_last();
             }
             self.quiet = Quiet::Reading;
