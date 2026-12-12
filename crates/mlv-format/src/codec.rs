@@ -204,6 +204,10 @@ pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
 /// room kept from chunk to chunk. The allocator's events, by far the most,
 /// are written without serde (see `push_plain`): through serde, postcard
 /// copies the bytes of each number with a call of its own.
+///
+/// A chunk is encoded whole ([`EventEncoder::encode`]) or an event at a
+/// time ([`EventEncoder::push`], then [`EventEncoder::finish`]): both make
+/// the same bytes.
 #[derive(Default)]
 pub struct EventEncoder {
     /// The names of stack frames the chunk's events carry, each once, and
@@ -248,7 +252,22 @@ impl EventEncoder {
         pushed.and(chunk)
     }
 
-    fn push(&mut self, e: &Event) -> Result<()> {
+    /// Events pushed since the chunk began.
+    pub fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Adds `e` to the chunk. After an error the chunk is damaged: drop it
+    /// with [`EventEncoder::finish`].
+    ///
+    /// Inlined: it runs for every event, and [`EventEncoder::encode`]'s loop
+    /// pays a call for each otherwise.
+    #[inline]
+    pub fn push(&mut self, e: &Event) -> Result<()> {
         if self.count == 0 {
             (self.t_first, self.t_last, self.prev) = (e.ts_ns, e.ts_ns, e.ts_ns);
         }
@@ -366,7 +385,7 @@ impl EventEncoder {
     /// The payload of the events pushed since the last call, and what the
     /// chunk's header and its entry among the touches say of them; the
     /// encoder starts a new chunk.
-    fn finish(&mut self) -> Result<EncodedEvents> {
+    pub fn finish(&mut self) -> Result<EncodedEvents> {
         let names: Vec<&str> = self.names.iter().map(|n| &**n).collect();
         let text: usize = names.iter().map(|n| n.len() + 5).sum();
         let raw = Vec::with_capacity(text + 20 + self.events.len());

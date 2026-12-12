@@ -323,13 +323,19 @@ impl Default for WriterConfig {
 /// decides where keyframes go. Encoding, compressing and writing the chunks
 /// happen in a thread of their own (`mlv-writer`), in the order they were
 /// handed over: at millions of events a second, they took a third of the
-/// time of the thread that records.
+/// time of the thread that records. A writer whose keyframes come from
+/// outside encodes the events it is lent ([`Writer::push_ref`]) itself, as
+/// they come, rather than copy them for that thread.
 pub struct Writer {
     sink: Option<Sink>,
     index: SharedIndex,
     cfg: WriterConfig,
     model: Model,
     pending: Vec<Event>,
+    /// Events lent while keyframes come from outside, encoded as they came
+    /// (see [`Writer::push_ref`]). Those in `pending` were recorded after
+    /// them.
+    encoded: codec::EventEncoder,
     pending_since: Option<Instant>,
     written_events: u64,
     last_keyframe: Option<(u64, u64)>,
@@ -422,6 +428,11 @@ enum Job {
         events: Vec<Event>,
         first_index: u64,
     },
+    /// Events encoded as they were recorded (see [`Writer::push_ref`]).
+    Encoded {
+        chunk: codec::EncodedEvents,
+        first_index: u64,
+    },
     Keyframe {
         raw: Vec<u8>,
         applied: u64,
@@ -491,10 +502,16 @@ impl Out {
             // events or the bytes their description stands for.
             let mut lost_from = None;
             let result = match job {
-                Job::Events { .. } | Job::Keyframe { .. } | Job::Contents { .. } if failed => Ok(()),
+                Job::Events { .. } | Job::Encoded { .. } | Job::Keyframe { .. } | Job::Contents { .. } if failed => {
+                    Ok(())
+                }
                 Job::Events { events, first_index } => {
                     lost_from = events.first().map(|e| e.ts_ns);
                     self.write_events(&events, first_index)
+                }
+                Job::Encoded { chunk, first_index } => {
+                    lost_from = Some(chunk.t_first);
+                    self.write_encoded(chunk, first_index)
                 }
                 Job::Keyframe { raw, applied, ts } => self.write_keyframe(&raw, applied, ts),
                 Job::Contents { capture, ts, first_index } => {
@@ -593,7 +610,12 @@ impl Out {
     }
 
     fn write_events(&mut self, events: &[Event], first_index: u64) -> Result<()> {
-        let codec::EncodedEvents { raw, count, t_first, t_last, touches } = self.encoder.encode(events)?;
+        let chunk = self.encoder.encode(events)?;
+        self.write_encoded(chunk, first_index)
+    }
+
+    fn write_encoded(&mut self, chunk: codec::EncodedEvents, first_index: u64) -> Result<()> {
+        let codec::EncodedEvents { raw, count, t_first, t_last, touches } = chunk;
         let meta = ChunkMeta {
             offset: 0,
             kind: ChunkKind::Events,
@@ -1071,6 +1093,7 @@ impl Writer {
             cfg,
             model: Model::default(),
             pending: Vec::new(),
+            encoded: codec::EventEncoder::default(),
             pending_since: None,
             written_events: 0,
             last_keyframe: None,
@@ -1094,7 +1117,7 @@ impl Writer {
     /// there. Call it before recording events; the model must count no event as
     /// applied (see `Model::inherit`).
     pub fn start_from(&mut self, model: Model) -> Result<()> {
-        if self.written_events > 0 || !self.pending.is_empty() || model.events_applied() > 0 {
+        if self.written_events > 0 || self.pending_len() > 0 || model.events_applied() > 0 {
             bail!("a recording starts from a model before its first event, and the model from no event");
         }
         self.model = model;
@@ -1187,7 +1210,7 @@ impl Writer {
     pub fn events_written(&self) -> u64 {
         match self.cfg.snapshots_every {
             Some(_) => self.model.events_applied(),
-            None => self.written_events + self.pending.len() as u64,
+            None => self.written_events + self.pending_len() as u64,
         }
     }
 
@@ -1224,7 +1247,7 @@ impl Writer {
     /// not, nothing is taken, the recording goes on without keyframes or a
     /// summary, and the counts are returned as an error.
     pub fn take_over(&mut self, model: Model, summary: Box<dyn Summarizer>) -> Result<()> {
-        let written = self.written_events + self.pending.len() as u64;
+        let written = self.written_events + self.pending_len() as u64;
         if !self.external || model.events_applied() != written {
             bail!(
                 "a model that applied {} events handed over to a recording of {written} events{}",
@@ -1273,17 +1296,8 @@ impl Writer {
     pub fn push(&mut self, event: Event) -> Result<()> {
         let event = match &event.body {
             Body::Contents(capture) if !capture.bytes.is_empty() => {
-                self.flush_events()?;
-                // At the snapshots level no event is written, and positions
-                // are those of the model, as its keyframes give them.
-                let first_index = match self.cfg.snapshots_every {
-                    Some(_) => self.model.events_applied(),
-                    None => self.written_events,
-                };
-                self.send(Job::Contents { capture: capture.clone(), ts: event.ts_ns, first_index })?;
-                self.captures.0 += 1;
-                self.captures.1 += capture.bytes.len() as u64;
-                Event { body: Body::Contents(Arc::new(capture.description())), ..event }
+                let body = self.set_aside(capture, event.ts_ns)?;
+                Event { body, ..event }
             }
             _ => event,
         };
@@ -1304,15 +1318,78 @@ impl Writer {
         if let Some(s) = &mut self.summary {
             s.observe(&self.model, &event);
         }
-        if self.pending.is_empty() {
+        if self.pending_len() == 0 {
             self.pending_since = Some(Instant::now());
         }
         self.pending.push(event);
         if self.pending.len() >= self.cfg.chunk_events {
             self.flush_events()?;
         }
+        self.keyframe_if_due(ts)
+    }
+
+    /// Records one event as [`Writer::push`] does, from a reference. A
+    /// writer whose keyframes come from outside keeps no model and no
+    /// summary: it needs nothing of the event but its encoding. So it
+    /// encodes the event at once, without a copy, and hands its thread
+    /// encoded chunks, byte for byte those `push` makes. Any other writer
+    /// applies the event and keeps it whole until its chunk is written: it
+    /// takes a copy.
+    pub fn push_ref(&mut self, event: &Event) -> Result<()> {
+        if !self.external {
+            return self.push(event.clone());
+        }
+        // Events kept whole were recorded before this one: they go first.
+        if !self.pending.is_empty() {
+            self.flush_events()?;
+        }
+        let described = match &event.body {
+            Body::Contents(capture) if !capture.bytes.is_empty() => Some(self.set_aside(capture, event.ts_ns)?),
+            _ => None,
+        };
+        if self.encoded.is_empty() {
+            self.pending_since = Some(Instant::now());
+        }
+        let pushed = match described {
+            Some(body) => self.encoded.push(&Event { ts_ns: event.ts_ns, tid: event.tid, src: event.src, body }),
+            None => self.encoded.push(event),
+        };
+        if let Err(e) = pushed {
+            // The chunk is damaged: dropped, not written.
+            let _ = self.encoded.finish();
+            return Err(e);
+        }
+        if self.encoded.len() >= self.cfg.chunk_events {
+            self.flush_events()?;
+        }
+        self.keyframe_if_due(event.ts_ns)
+    }
+
+    /// Hands the bytes of a capture of memory contents taken at `ts` to a
+    /// chunk of their own, after the events recorded before it, and returns
+    /// what the stream keeps in its place: its description.
+    fn set_aside(&mut self, capture: &Arc<Capture>, ts: u64) -> Result<Body> {
+        self.flush_events()?;
+        // At the snapshots level no event is written, and positions are
+        // those of the model, as its keyframes give them.
+        let first_index = match self.cfg.snapshots_every {
+            Some(_) => self.model.events_applied(),
+            None => self.written_events,
+        };
+        self.send(Job::Contents { capture: capture.clone(), ts, first_index })?;
+        self.captures.0 += 1;
+        self.captures.1 += capture.bytes.len() as u64;
+        Ok(Body::Contents(Arc::new(capture.description())))
+    }
+
+    /// After an event at `ts` was recorded: writes a keyframe if one is
+    /// due, or asks for it when keyframes come from outside. Inlined into
+    /// both callers: it runs for every event, and the compiler left it a
+    /// call of its own in [`Writer::push`] when only asked to inline it.
+    #[inline(always)]
+    fn keyframe_if_due(&mut self, ts: u64) -> Result<()> {
         let applied =
-            if self.external { self.written_events + self.pending.len() as u64 } else { self.model.events_applied() };
+            if self.external { self.written_events + self.pending_len() as u64 } else { self.model.events_applied() };
         let due = match self.last_keyframe {
             None => true,
             Some((t, n)) => {
@@ -1370,7 +1447,21 @@ impl Writer {
         Ok(())
     }
 
+    /// Events recorded and not yet handed to the writing thread.
+    fn pending_len(&self) -> usize {
+        self.pending.len() + self.encoded.len()
+    }
+
     fn flush_events(&mut self) -> Result<()> {
+        // Events encoded as they came go first: any kept whole were
+        // recorded after them.
+        if !self.encoded.is_empty() {
+            let chunk = self.encoded.finish()?;
+            self.pending_since = None;
+            let first_index = self.written_events;
+            self.written_events += u64::from(chunk.count);
+            self.send(Job::Encoded { chunk, first_index })?;
+        }
         if self.pending.is_empty() {
             return Ok(());
         }

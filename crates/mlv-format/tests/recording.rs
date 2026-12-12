@@ -277,51 +277,113 @@ fn keyframes_from_outside_replay_like_the_writers_own() {
 /// keyframes. The recording replays exactly on both sides of the hand-over, and
 /// its summary is the one handed over, having seen every event after it. A
 /// model that applied other events than were recorded is refused, and the
-/// recording goes on without one.
+/// recording goes on without one. Events handed over and events lent (as
+/// the recorder lends them, encoded at once until the hand-over) give the
+/// same recording.
 #[test]
 fn a_writer_goes_on_from_a_model_handed_over() {
     let events = session(20_000, 11);
-    let path = temp_path("take-over");
-    let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
-    w.keyframes_from_outside();
-    let mut model = Model::default();
-    let cut = 9_991;
-    for batch in events[..cut].chunks(97) {
-        for e in batch {
-            model.apply_ref(e);
-            w.push(e.clone()).unwrap();
+    for lend in [false, true] {
+        let path = temp_path(if lend { "take-over-lent" } else { "take-over" });
+        let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
+        let push = |w: &mut Writer, e: &Event| {
+            let pushed = if lend { w.push_ref(e) } else { w.push(e.clone()) };
+            pushed.unwrap();
+        };
+        w.keyframes_from_outside();
+        let mut model = Model::default();
+        let cut = 9_991;
+        for batch in events[..cut].chunks(97) {
+            for e in batch {
+                model.apply_ref(e);
+                push(&mut w, e);
+            }
+            if w.keyframe_wanted().is_some() {
+                let raw = mlv_format::codec::encode_model(&model).unwrap();
+                w.add_keyframe(
+                    raw,
+                    model.events_applied(),
+                    model.last_ts_ns(),
+                    model.heap().len() as u64,
+                    model.heap().stack_frames(),
+                )
+                .unwrap();
+            }
         }
-        if w.keyframe_wanted().is_some() {
-            let raw = mlv_format::codec::encode_model(&model).unwrap();
-            w.add_keyframe(
-                raw,
-                model.events_applied(),
-                model.last_ts_ns(),
-                model.heap().len() as u64,
-                model.heap().stack_frames(),
-            )
-            .unwrap();
+        let mut short = Model::default();
+        events[..cut - 1].iter().for_each(|e| short.apply_ref(e));
+        assert!(w.take_over(short, Box::new(Counting(0))).is_err(), "one event short");
+        assert!(w.takes_keyframes_from_outside());
+        w.take_over(model, Box::new(Counting(0))).unwrap();
+        assert!(!w.takes_keyframes_from_outside());
+        for e in &events[cut..] {
+            push(&mut w, e);
+            assert_eq!(w.keyframe_wanted(), None, "the writer makes its own keyframes now");
         }
+        w.finish().unwrap();
+        let mut reader = Reader::open(&path).unwrap();
+        assert_eq!(reader.summary(), Some(20_000u64.to_le_bytes().to_vec()), "the summary saw every event");
+        let after =
+            reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe && c.first_index > cut as u64).count();
+        assert!(after >= 2, "keyframes after the hand-over: {after}");
+        let mut player = Player::new(reader);
+        for n in [0usize, 5_000, cut - 1, cut, cut + 1, 15_000, 19_999, 20_000, 12_345] {
+            player.seek_index(n as u64).unwrap();
+            assert_eq!(fingerprint(player.model()), reference(&events, n), "lent {lend}, position {n}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
-    let mut short = Model::default();
-    events[..cut - 1].iter().for_each(|e| short.apply_ref(e));
-    assert!(w.take_over(short, Box::new(Counting(0))).is_err(), "one event short");
-    assert!(w.takes_keyframes_from_outside());
-    w.take_over(model, Box::new(Counting(0))).unwrap();
-    assert!(!w.takes_keyframes_from_outside());
-    for e in &events[cut..] {
-        w.push(e.clone()).unwrap();
-        assert_eq!(w.keyframe_wanted(), None, "the writer makes its own keyframes now");
-    }
-    w.finish().unwrap();
-    let mut reader = Reader::open(&path).unwrap();
-    assert_eq!(reader.summary(), Some(20_000u64.to_le_bytes().to_vec()), "the summary saw every event");
-    let after = reader.chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe && c.first_index > cut as u64).count();
-    assert!(after >= 2, "keyframes after the hand-over: {after}");
+}
+
+/// Under `run`, the recorder lends the writer each event it passes on, and a
+/// writer whose keyframes come from outside encodes it at once, rather than
+/// keep a copy for its thread to encode. The file is the one the events
+/// handed over make, byte for byte, with a capture of memory contents among
+/// them, whose bytes go to a chunk of their own and whose description stays
+/// in the stream.
+#[test]
+fn events_lent_to_the_writer_are_written_as_those_handed_over() {
+    use mlv_core::contents::Capture;
+    use std::sync::Arc;
+    let mut capture = Capture::new(BASE, BASE + 2 * PAGE_SIZE, "mark".into());
+    capture.push_copied(BASE, &vec![0x5a; 2 * PAGE_SIZE as usize]);
+    let mut events = session(10_000, 23);
+    let t = events[6_000].ts_ns;
+    events.insert(6_001, Event::new(t, Source::Launcher, Body::Contents(Arc::new(capture))));
+    let write = |name: &str, lend: bool| {
+        let path = temp_path(name);
+        let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+        w.keyframes_from_outside();
+        for e in &events {
+            let pushed = if lend { w.push_ref(e) } else { w.push(e.clone()) };
+            pushed.unwrap();
+        }
+        assert_eq!(w.events_written(), events.len() as u64);
+        assert_eq!(w.captures(), (1, 2 * PAGE_SIZE));
+        w.finish().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        bytes
+    };
+    let (handed, lent) = (write("handed", false), write("lent", true));
+    assert!(handed == lent, "{} bytes handed over, {} lent", handed.len(), lent.len());
+    let path = temp_path("lent-read");
+    std::fs::write(&path, &lent).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let kinds: Vec<ChunkKind> = reader.chunks().iter().map(|c| c.kind).collect();
+    assert_eq!(kinds.iter().filter(|&&k| k == ChunkKind::Contents).count(), 1, "{kinds:?}");
     let mut player = Player::new(reader);
-    for n in [0usize, 5_000, cut - 1, cut, cut + 1, 15_000, 19_999, 20_000, 12_345] {
-        player.seek_index(n as u64).unwrap();
-        assert_eq!(fingerprint(player.model()), reference(&events, n), "position {n}");
+    assert_eq!(player.total_events(), events.len() as u64);
+    let mut read = Vec::new();
+    player.for_each_event(|e| read.push(e.clone())).unwrap();
+    for (i, (r, e)) in read.iter().zip(&events).enumerate() {
+        match (&r.body, &e.body) {
+            (Body::Contents(read), Body::Contents(captured)) => {
+                assert_eq!(i, 6_001);
+                assert!(read.bytes.is_empty() && read.runs == captured.runs, "the description, without the bytes");
+            }
+            _ => assert_eq!(r, e, "event {i}"),
+        }
     }
     std::fs::remove_file(&path).unwrap();
 }

@@ -309,10 +309,11 @@ fn run(
             outside = None;
         }
         let mut msg = msg;
-        // What the caller gets of the events: all of them, a copy each,
-        // or only the program's exit and what collection says (losses,
-        // warnings, failures, the collection method; a heap walk that left
-        // parts out, which say why), the others recorded without a copy.
+        // What the caller gets of the events: all of them, lent to the
+        // writer (see `Writer::push_ref`), or only the program's exit and
+        // what collection says (losses, warnings, failures, the collection
+        // method; a heap walk that left parts out, which say why), the
+        // others recorded without a copy.
         let mut kept = None;
         if exit_only && let Some(Message::Events(events)) = &mut msg {
             let said = |b: &Body| {
@@ -350,7 +351,7 @@ fn run(
                 }
                 (None, Some(Message::Events(events))) => {
                     for e in events {
-                        result = writer.push(e.clone());
+                        result = writer.push_ref(e);
                         if result.is_err() {
                             break;
                         }
