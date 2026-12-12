@@ -25,6 +25,11 @@
 //! another process that took the same pid since. A zombie's stat file,
 //! read by pid, is taken for the process's only if the zombie started when
 //! it did.
+//!
+//! A program memlive launched is its child, whose status `wait` gives,
+//! unless another reaps it: the kernel reaps the children of a process that
+//! ignores SIGCHLD as they end, those of a memlive started so among them.
+//! Its status then comes through its pin, as an attached program's does.
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -54,6 +59,10 @@ const REAP_WAIT: Duration = Duration::from_secs(1);
 /// ended in between has its mark come after them, a few of the tracer's
 /// reads (every 10 ms) later.
 const MARK_WAIT: Duration = Duration::from_millis(50);
+
+/// Why `wait` gave memlive no status for a program it launched.
+const REAPED: &str = "another reaped it, not memlive (the kernel reaps the children of a process that ignores \
+                      SIGCHLD), before memlive could read its status";
 
 /// Why a zombie's status was not read when the kernel hid it.
 const HIDDEN: &str = "the kernel hid its status from memlive while it was a zombie, as it does from a reader that \
@@ -87,9 +96,11 @@ pub struct ExitWatch {
     /// if it started then. None for a program memlive launched, whose
     /// status `wait` gives, or when it could not be read.
     start: Option<u64>,
-    /// The process's pin, for one memlive did not launch, or why there is
-    /// none.
+    /// The process's pin, made while it ran, or why there is none.
     pin: Result<Arc<Pin>, String>,
+    /// memlive launched the process: `wait` gives its status, unless
+    /// another reaped it.
+    launched: bool,
     notes: Mutex<Notes>,
 }
 
@@ -102,19 +113,22 @@ impl ExitWatch {
         // Read by pid: the pin still holding once it is read says that the
         // pid named the pinned process then.
         let start = start_time(pid).filter(|_| pin.holds());
-        ExitWatch { pid, start, pin: Ok(pin), notes: Mutex::default() }
+        ExitWatch { pid, start, pin: Ok(pin), launched: false, notes: Mutex::default() }
     }
 
     /// For a process memlive attached to but could not pin (`why`): its
     /// status comes from eBPF alone.
     pub fn unpinned(pid: u32, why: &io::Error) -> ExitWatch {
-        ExitWatch { pid, start: None, pin: Err(explain(why)), notes: Mutex::default() }
+        ExitWatch { pid, start: None, pin: Err(explain(why)), launched: false, notes: Mutex::default() }
     }
 
     /// For a program memlive launched, whose status `wait` gives: only what
-    /// eBPF adds to it.
-    pub fn launched(pid: u32) -> ExitWatch {
-        ExitWatch { pid, start: None, pin: Err("memlive started it".into()), notes: Mutex::default() }
+    /// eBPF adds to it. Should another reap it, `wait` gives none: `pin`,
+    /// made while it ran, then has the kernel keep it for memlive (Linux
+    /// 6.15 on), as for a process memlive attached to.
+    pub fn launched(pid: u32, pin: Option<Arc<Pin>>) -> ExitWatch {
+        let pin = pin.ok_or_else(|| "memlive could not pin it".to_string());
+        ExitWatch { pid, start: None, pin, launched: true, notes: Mutex::default() }
     }
 
     pub fn pid(&self) -> u32 {
@@ -239,8 +253,13 @@ impl ExitWatch {
                 // Reaped: the pidfd tells, where the kernel keeps it.
                 Zombie::None | Zombie::Another => {}
             }
-            // A status the kernel hid comes first in why it is unknown.
-            let why = |rest: String| if hidden { format!("{HIDDEN}; {rest}") } else { rest };
+            // A status the kernel hid comes first in why it is unknown, and
+            // that memlive did not reap a program it launched.
+            let why = |rest: String| match (hidden, self.launched) {
+                (true, _) => format!("{HIDDEN}; {rest}"),
+                (false, true) => format!("{REAPED}, and {rest}"),
+                (false, false) => rest,
+            };
             let pin = self.pin.as_ref().map_err(|e| why(format!("no pidfd could name it ({e})")))?;
             let fd = pin.fd().ok_or_else(|| {
                 why(format!("no pidfd could name it ({})", explain(&io::Error::from_raw_os_error(libc::ENOSYS))))
@@ -259,16 +278,23 @@ impl ExitWatch {
                     // process yet.
                     return Err(if hidden {
                         format!("{HIDDEN}, and {keeps}")
+                    } else if self.launched {
+                        why(keeps)
                     } else {
                         format!("its parent reaped it before memlive could read its status, and {keeps}")
                     });
                 }
             }
             if Instant::now() >= deadline {
-                return Err(why(format!(
-                    "its parent had not reaped it after {} s, and its status could not be read meanwhile",
-                    REAP_WAIT.as_secs()
-                )));
+                return Err(why(if self.launched {
+                    // Reaped, and still no status.
+                    "this kernel kept it for no one else (Linux 6.15 keeps it for whoever holds a pidfd of it)".into()
+                } else {
+                    format!(
+                        "its parent had not reaped it after {} s, and its status could not be read meanwhile",
+                        REAP_WAIT.as_secs()
+                    )
+                }));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -566,7 +592,7 @@ mod tests {
     /// end waits a moment for it, and only after an end by SIGKILL.
     #[test]
     fn a_mark_that_comes_after_the_end_by_sigkill_is_waited_for() {
-        let watch = Arc::new(ExitWatch::launched(4242));
+        let watch = Arc::new(ExitWatch::launched(4242, None));
         watch.set_traced(true);
         watch.set_marks();
         watch.note_status(libc::SIGKILL, true);
@@ -578,7 +604,7 @@ mod tests {
         assert!(watch.info(None).0.oom_killed, "the mark that came 20 ms after the end");
         marker.join().unwrap();
         // An exit does not wait for a mark: none would count.
-        let exited = ExitWatch::launched(4242);
+        let exited = ExitWatch::launched(4242, None);
         exited.set_traced(true);
         exited.set_marks();
         exited.note_status(3 << 8, true);
@@ -586,7 +612,7 @@ mod tests {
         assert_eq!(exited.info(None).0.code, Some(3));
         assert!(start.elapsed() < MARK_WAIT, "{:?}", start.elapsed());
         // Nor a kill without eBPF's marks.
-        let unmarked = ExitWatch::launched(4242);
+        let unmarked = ExitWatch::launched(4242, None);
         unmarked.set_traced(true);
         unmarked.note_status(libc::SIGKILL, true);
         let start = Instant::now();
@@ -599,7 +625,7 @@ mod tests {
     /// which it then does not kill: only an end by SIGKILL is the killer's.
     #[test]
     fn only_an_end_by_sigkill_is_the_out_of_memory_killer_s() {
-        let watch = ExitWatch::launched(4242);
+        let watch = ExitWatch::launched(4242, None);
         watch.note_oom();
         let said = |status| watch.info(Some(status)).0.describe();
         assert_eq!(said(libc::SIGKILL), "killed by the out-of-memory killer (SIGKILL)");

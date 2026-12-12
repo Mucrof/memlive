@@ -177,18 +177,22 @@ impl Held {
 }
 
 /// Stops a launched child: SIGTERM first, so it can clean up, then SIGKILL
-/// if it is still running after a second. The child is always reaped.
+/// if it is still running after a second. The child is always reaped, here
+/// or by another: one that `wait` no longer knows (the kernel reaps the
+/// children of a process that ignores SIGCHLD) has ended, and its pid may
+/// be another process's already, which no signal is to reach.
 pub fn terminate(child: &mut Child) {
     // No thread of the child is held stopped while this waits (see `stop`).
     let _lock = crate::stop::wait_lock();
-    if let Ok(Some(_)) = child.try_wait() {
+    let runs = |child: &mut Child| matches!(child.try_wait(), Ok(None));
+    if !runs(child) {
         return;
     }
     // SAFETY: plain signal delivery to our own child's pid.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
+        if !runs(child) {
             return;
         }
         thread::sleep(Duration::from_millis(20));
@@ -248,7 +252,8 @@ pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
         return Vec::new();
     };
     let deadline = Instant::now() + Duration::from_secs(2);
-    while child.try_wait().ok().flatten().is_none() {
+    // Until it ends, reaped here or by another (see `terminate`).
+    while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();

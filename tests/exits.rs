@@ -1,17 +1,26 @@
-//! How a program that memlive did not start ended: the flight recorder of
+//! How a program ended that memlive did not reap: the flight recorder of
 //! `memlive record -p PID --keep-last 5s`, attached to a program that is then
 //! killed by SIGSEGV, saves its last seconds, and the file says how the program
 //! ended, although its parent, not memlive, reaped it. Without that status,
-//! the default triggers would never fire for an attached program.
+//! the default triggers would never fire for an attached program. A program
+//! memlive started and the kernel reaped, memlive ignoring SIGCHLD, is seen
+//! to end as well.
 #![cfg(feature = "collect")]
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use mlv_core::Body;
 use mlv_format::{Player, Reader};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
+
+/// Held while a test starts a process. The copy of the shell that the
+/// flight recorder's test makes is open for writing until it is made, and
+/// a child forked meanwhile keeps it open until it executes, which has the
+/// kernel refuse to execute the copy (ETXTBSY).
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// Linux keeps the status of a reaped process for the holders of a pidfd
 /// of it from 6.15 on: before, a parent that reaps at once leaves none.
@@ -35,8 +44,11 @@ fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
     // would. It is a copy of the shell, which belongs to no package: a
     // crash reporter such as Ubuntu's apport then writes no report of it.
     let shell = dir.join("victim");
-    std::fs::copy("/bin/sh", &shell).unwrap();
-    let victim = Command::new(&shell).args(["-c", "sleep 3; kill -SEGV $$"]).spawn().unwrap();
+    let victim = {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::copy("/bin/sh", &shell).unwrap();
+        Command::new(&shell).args(["-c", "sleep 3; kill -SEGV $$"]).spawn().unwrap()
+    };
     let pid = victim.id();
     let reaper = std::thread::spawn(move || {
         let mut victim = victim;
@@ -69,5 +81,62 @@ fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
     } else {
         // The crash trigger fires all the same, and says what is unknown.
         assert!(printed.contains("flight recorder: the program ended (how is unknown)"), "{printed}");
+    }
+}
+
+/// A program memlive started and another reaped: started with SIGCHLD
+/// ignored, as whatever starts it may leave it, memlive has its children
+/// reaped by the kernel as they end, and `wait` tells it nothing. `record`
+/// takes the end from the program's pidfd, with its status where the
+/// kernel keeps it, says how the program ended, and ends the recording
+/// with it.
+#[test]
+fn a_started_program_the_kernel_reaps_is_seen_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let dir = std::env::temp_dir().join(format!("memlive-reaped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    // Anyone may write in it: as root, memlive writes its files as the user
+    // who ran sudo.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let saved = dir.join("reaped.mlvr");
+    let mut cmd = Command::new(MEMLIVE);
+    // Bounded: a memlive that misses the end records until then.
+    cmd.args(["record", "--duration", "30s", "-o"])
+        .arg(&saved)
+        .args(["--", "sh", "-c", "sleep 0.2; exit 3"])
+        .stdin(Stdio::null());
+    // SAFETY: signal is async-signal-safe, as code between fork and exec
+    // must be.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let memlive = {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let out = memlive.wait_with_output().unwrap();
+    let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{printed}");
+    let mut player = Player::new(Reader::open(&saved).unwrap_or_else(|e| panic!("{e:#}: {printed}")));
+    let mut exits = Vec::new();
+    player
+        .for_each_event(|e| {
+            if let Body::Exit(info) = &e.body {
+                exits.push(*info);
+            }
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(exits.len(), 1, "the recording ends with the program's end: {printed}");
+    if kernel_keeps_status() {
+        assert_eq!(exits[0].code, Some(3), "{printed}");
+        assert!(printed.contains("the program exited with code 3"), "{printed}");
+    } else {
+        assert!(printed.contains("the program ended (how is unknown)"), "{printed}");
     }
 }

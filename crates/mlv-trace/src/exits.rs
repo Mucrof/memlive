@@ -151,7 +151,7 @@ mod tests {
     /// target's memory does not count.
     #[test]
     fn the_last_thread_s_status_is_the_process_s() {
-        let watch = Arc::new(ExitWatch::launched(100));
+        let watch = Arc::new(ExitWatch::launched(100, None));
         watch.set_traced(true);
         let mut exits = Exits::new(Some(watch.clone()));
         // A thread that called pthread_exit, then a vfork child exiting 1.
@@ -178,7 +178,7 @@ mod tests {
     /// the out-of-memory killer's, when the killer's marks are those
     /// `marks` gives and its other thread then ends as `ends` says.
     fn marked(marks: impl FnOnce(&mut Exits), ends: impl FnOnce(&mut Exits)) -> bool {
-        let watch = Arc::new(ExitWatch::launched(100));
+        let watch = Arc::new(ExitWatch::launched(100, None));
         watch.set_traced(true);
         watch.set_marks();
         let mut exits = Exits::new(Some(watch.clone()));

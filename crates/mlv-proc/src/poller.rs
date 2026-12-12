@@ -216,8 +216,28 @@ fn exit_info(status: std::process::ExitStatus, exit: Option<&ExitWatch>) -> Exit
     }
 }
 
-/// How a process memlive attached to ended, and a warning that says why it is
-/// unknown if it is.
+/// How a launched program ended, once it has, as the event that tells it,
+/// and a warning that says why how is unknown if it is: from `wait`, or,
+/// when another reaped it (the kernel reaps the children of a process that
+/// ignores SIGCHLD as they end) and `wait` has nothing to give, as of a
+/// process memlive attached to (see [`attached_end`]). Not while the heap
+/// walker holds its threads stopped (see `stop`).
+fn launched_end(c: &mut Child, exit: Option<&ExitWatch>, ts: u64) -> Option<(Event, Option<String>)> {
+    let waited = {
+        let _lock = crate::stop::wait_lock();
+        c.try_wait()
+    };
+    let (info, warning) = match waited {
+        Ok(Some(status)) => (exit_info(status, exit), None),
+        Err(e) if e.raw_os_error() == Some(libc::ECHILD) => attached_end(c.id(), exit),
+        _ => return None,
+    };
+    Some((Event::new(ts, Source::Launcher, Body::Exit(info)), warning))
+}
+
+/// How a process ended whose status `wait` does not give memlive (one it
+/// attached to, or one it launched that another reaped), and a warning
+/// that says why it is unknown if it is.
 fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>) {
     let (info, why) = match exit {
         Some(w) => w.info(None),
@@ -317,14 +337,7 @@ fn watch_for_end(
 fn ended(pid: u32, pin: Option<&Pin>, exit: Option<&ExitWatch>, child: &mut Option<Child>) -> Option<Vec<Event>> {
     let ts = monotonic_ns();
     match child.as_mut() {
-        Some(c) => {
-            let status = {
-                // Not while the heap walker holds its threads stopped (`stop`).
-                let _lock = crate::stop::wait_lock();
-                c.try_wait().ok().flatten()?
-            };
-            Some(vec![Event::new(ts, Source::Launcher, Body::Exit(exit_info(status, exit)))])
-        }
+        Some(c) => launched_end(c, exit, ts).map(|(exit, warning)| end_events(exit, warning)),
         None => gone(pid, pin).then(|| {
             let (info, warning) = attached_end(pid, exit);
             end_events(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
@@ -404,9 +417,8 @@ fn poll(
                 break false;
             }
         }
-        // The tick after the program's end tells it. Should it not (a child
-        // another reaped, its end unknown), the pauses after leave out the
-        // pidfd, readable for good.
+        // The tick after the program's end tells it. Should it not, the
+        // pauses after leave out the pidfd, readable for good.
         if sleep_unless_stopped(pause, stop, end) {
             end = None;
         }
@@ -560,18 +572,12 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     let ts = monotonic_ns();
     let ev = |body| Event::new(ts, Source::ProcPoll, body);
 
-    // In launch mode the child is ours, so its exit status is available
-    // (not while the heap walker holds its threads stopped, see `stop`).
+    // In launch mode the child is ours: `wait` tells how it ended, or its
+    // pin once another reaped it.
     if let Some(c) = child.as_mut()
-        && let Ok(Some(status)) = {
-            let _lock = crate::stop::wait_lock();
-            c.try_wait()
-        }
+        && let Some((exit, warning)) = launched_end(c, cfg.exit.as_deref(), ts)
     {
-        return Tick::Exited(
-            Event::new(ts, Source::Launcher, Body::Exit(exit_info(status, cfg.exit.as_deref()))),
-            None,
-        );
+        return Tick::Exited(exit, warning);
     }
     // A process memlive did not start that has ended: its pid may name
     // another process already, whose /proc files are not to be read as its.

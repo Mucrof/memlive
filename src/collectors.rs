@@ -640,10 +640,11 @@ impl Collectors {
         if launch.is_none() {
             cfg.pin = pin.clone();
         }
-        // How the program ends: of one memlive did not start, its pin, made
-        // while it runs, has the kernel keep the status for memlive.
+        // How the program ends: its pin, made while it runs, has the kernel
+        // keep the status for memlive, of one memlive did not start, and of
+        // one it started that another reaps, leaving `wait` nothing to give.
         let exit = Arc::new(match (&launch, &pin, &unpinned) {
-            (Some(_), _, _) => mlv_proc::exit::ExitWatch::launched(pid),
+            (Some(_), pin, _) => mlv_proc::exit::ExitWatch::launched(pid, pin.clone()),
             (None, Some(pin), _) => mlv_proc::exit::ExitWatch::attached(pin.clone()),
             (None, None, why) => mlv_proc::exit::ExitWatch::unpinned(
                 pid,
