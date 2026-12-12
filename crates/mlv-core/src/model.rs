@@ -166,6 +166,10 @@ struct Displaced {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Model {
     vmas: BTreeMap<u64, Vma>,
+    /// Increases whenever `vmas` changes (see [`Model::vmas_generation`]).
+    /// Not stored: only the reconciler reads it, live.
+    #[serde(skip)]
+    vmas_generation: u64,
     usage: HashMap<u64, VmaUsage>,
     /// When each mapping (keyed by start) first appeared. A residency scan
     /// that started earlier must not be applied to it, and a removal that
@@ -780,6 +784,7 @@ impl Model {
                 self.origins.insert(piece.start, Origin { start: piece.start, end: piece.end, ..o });
             }
             self.vmas.insert(piece.start, piece);
+            self.vmas_generation += 1;
         }
         self.label_stacks(vma.start, vma.end);
     }
@@ -826,6 +831,7 @@ impl Model {
         // stamped earlier that arrives later must leave it alone.
         self.born.insert(piece.start, ts);
         self.vmas.insert(piece.start, Vma { kind, ..piece });
+        self.vmas_generation += 1;
     }
 
     /// `[start, end)` was unmapped at `ts` (guarded).
@@ -858,6 +864,7 @@ impl Model {
             self.split_at(e);
             if let Some(slot) = self.vmas.get_mut(&s) {
                 *slot = piece;
+                self.vmas_generation += 1;
             }
             self.born.insert(s, born);
         }
@@ -876,6 +883,7 @@ impl Model {
         self.vmas.insert(low.start, low);
         self.born.insert(high.start, born);
         self.vmas.insert(high.start, high);
+        self.vmas_generation += 1;
     }
 
     /// `mremap`, entered at `begin` and returned at `ts`. The old range was
@@ -1005,6 +1013,7 @@ impl Model {
                     && v.kind == VmaKind::Anon
                 {
                     v.kind = VmaKind::Stack;
+                    self.vmas_generation += 1;
                 }
             }
         }
@@ -1043,6 +1052,7 @@ impl Model {
         let keys: Vec<u64> = self.overlapping(start, end).map(|v| v.start).collect();
         for key in keys {
             let Some(v) = self.vmas.remove(&key) else { continue };
+            self.vmas_generation += 1;
             self.usage.remove(&key);
             let born = self.born.remove(&key).unwrap_or(0);
             self.mapped_bytes -= v.len();
@@ -1359,6 +1369,14 @@ impl Model {
         self.generation
     }
 
+    /// Increases whenever the table of mappings changes, and only then: a
+    /// reconciler that compared a /proc snapshot with the table and found
+    /// nothing to correct finds nothing in the same snapshot again while
+    /// this stays put. Not kept in a recording's keyframes.
+    pub fn vmas_generation(&self) -> u64 {
+        self.vmas_generation
+    }
+
     /// Number of events applied so far. A recording's position is the number
     /// of events applied, so this is how replay knows where a model stands.
     pub fn events_applied(&self) -> u64 {
@@ -1577,6 +1595,27 @@ mod tests {
 
     fn ranges(m: &Model) -> Vec<(u64, u64, String)> {
         m.vmas().map(|v| (v.start, v.end, v.perms.to_string())).collect()
+    }
+
+    #[test]
+    fn the_mappings_generation_moves_with_the_table_alone() {
+        use crate::pages::PageFlags;
+        let mut m = Model::default();
+        let mut last = m.vmas_generation();
+        let mut moved = |m: &Model| std::mem::replace(&mut last, m.vmas_generation()) != m.vmas_generation();
+        m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
+        assert!(moved(&m), "a mapping made");
+        let runs = vec![PageRun { start: 0x1000, end: 0x3000, flags: PageFlags(PageFlags::PRESENT) }];
+        m.apply(at(11, Body::PageRuns { start: 0x1000, end: 0x9000, runs }));
+        m.apply(at(12, Body::Rss { file: 0, anon: 8192, swap: 0, shmem: 0 }));
+        m.apply(at(13, Body::Synced { drift_bytes: 0, started_ns: 12 }));
+        assert!(!moved(&m), "pages, counters and a comparison change no mapping");
+        m.apply(at(14, Body::Protect { start: 0x3000, len: 0x1000, perms: Perms::parse("r--p").unwrap(), stack: 0 }));
+        assert!(moved(&m), "permissions changed");
+        m.apply(at(15, Body::unmap(0x8000, 0x1000)));
+        assert!(moved(&m), "a mapping cut short");
+        m.apply(at(16, Body::unmap(0x20000, 0x1000)));
+        assert!(!moved(&m), "nothing was mapped there");
     }
 
     #[test]

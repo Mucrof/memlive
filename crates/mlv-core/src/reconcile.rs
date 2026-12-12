@@ -296,11 +296,17 @@ pub struct Reconciler {
     shadow: Model,
     /// Recent changes: (time, start, end).
     recent: VecDeque<(u64, u64, u64)>,
+    /// The last snapshot, if it was read while nothing changed and the
+    /// shadow needed no correction, with the shadow's table as it was then
+    /// (see [`Model::vmas_generation`]). A program at rest is snapshotted
+    /// over and over: a snapshot like this one, of a table that has not
+    /// changed since, needs no comparison.
+    clean: Option<(Vec<Vma>, u64)>,
 }
 
 impl Default for Reconciler {
     fn default() -> Self {
-        Reconciler { shadow: Model::address_space_only(), recent: VecDeque::new() }
+        Reconciler { shadow: Model::address_space_only(), recent: VecDeque::new(), clean: None }
     }
 }
 
@@ -310,7 +316,7 @@ impl Reconciler {
     /// parent's mappings, which a /proc snapshot must find gone once they
     /// are, also when the change that removed them was not traced.
     pub fn with_shadow(shadow: Model) -> Reconciler {
-        Reconciler { shadow, recent: VecDeque::new() }
+        Reconciler { shadow, recent: VecDeque::new(), clean: None }
     }
 
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
@@ -318,14 +324,23 @@ impl Reconciler {
             Body::VmaSync { vmas, started_ns } => {
                 let skip: Vec<(u64, u64)> =
                     self.recent.iter().filter(|(t, _, _)| *t >= started_ns).map(|&(_, s, e)| (s, e)).collect();
-                let r = reconcile(&self.shadow, &vmas, &skip);
                 let at = |body| Event { ts_ns: event.ts_ns, tid: 0, src: Source::Reconcile, body };
-                for body in r.bodies {
-                    let e = at(body);
-                    self.shadow.apply(e.clone());
-                    out.push(e);
-                }
-                let done = at(Body::Synced { drift_bytes: r.drift_bytes, started_ns });
+                let generation = self.shadow.vmas_generation();
+                let same = skip.is_empty() && self.clean.as_ref().is_some_and(|(v, g)| *g == generation && *v == vmas);
+                let drift_bytes = if same {
+                    0
+                } else {
+                    let r = reconcile(&self.shadow, &vmas, &skip);
+                    let clean = skip.is_empty() && r.bodies.is_empty();
+                    for body in r.bodies {
+                        let e = at(body);
+                        self.shadow.apply(e.clone());
+                        out.push(e);
+                    }
+                    self.clean = clean.then(|| (vmas, self.shadow.vmas_generation()));
+                    r.drift_bytes
+                };
+                let done = at(Body::Synced { drift_bytes, started_ns });
                 self.shadow.apply(done.clone());
                 out.push(done);
             }
@@ -466,5 +481,45 @@ mod reconcile_tests {
         out.clear();
         rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
         assert!(matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0, .. }, .. }]), "{out:?}");
+        // The same list read after the change: the page is still mapped,
+        // whatever the unmap said.
+        out.clear();
+        rec.pass(sync(30, 26, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
+        assert!(out.iter().any(|e| matches!(e.body, Body::Map { .. })), "{out:?}");
+    }
+
+    /// The bodies a snapshot passed at `ts` (read from `ts - 1`) turns into,
+    /// applied to `model` too.
+    fn synced(rec: &mut Reconciler, model: &mut Model, ts: u64, vmas: Vec<Vma>) -> Vec<Body> {
+        let mut out = Vec::new();
+        rec.pass(sync(ts, ts - 1, vmas), &mut out);
+        out.iter().for_each(|e| model.apply_ref(e));
+        out.into_iter().map(|e| e.body).collect()
+    }
+
+    #[test]
+    fn a_snapshot_like_the_last_over_the_same_mappings_is_synced_alone() {
+        let (mut rec, mut model) = (Reconciler::default(), Model::default());
+        let at_rest = vec![anon(0x1000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "r--p")];
+        let alone = |bodies: &[Body]| matches!(bodies, [Body::Synced { drift_bytes: 0, .. }]);
+        assert_eq!(synced(&mut rec, &mut model, 10, at_rest.clone()).len(), 3, "both mappings, then synced");
+        for ts in [20, 30, 40] {
+            assert!(alone(&synced(&mut rec, &mut model, ts, at_rest.clone())));
+        }
+        // A mapping the snapshots do not show, which eBPF reported wrongly.
+        let mut out = Vec::new();
+        rec.pass(traced(45, Body::map(anon(0x20000, 0x21000, "rw-p"))), &mut out);
+        out.iter().for_each(|e| model.apply_ref(e));
+        let bodies = synced(&mut rec, &mut model, 50, at_rest.clone());
+        assert!(
+            matches!(bodies.as_slice(), [Body::Unmap { .. }, Body::Synced { drift_bytes: 0x1000, .. }]),
+            "{bodies:?}"
+        );
+        assert!(alone(&synced(&mut rec, &mut model, 60, at_rest.clone())));
+        // Another list: compared.
+        let bodies = synced(&mut rec, &mut model, 70, at_rest[..1].to_vec());
+        assert!(matches!(bodies.as_slice(), [Body::Unmap { .. }, Body::Synced { .. }]), "{bodies:?}");
+        assert_eq!(ranges(&model), vec![(0x1000, 0x3000, "rw-p".into())]);
+        assert_eq!(model.syncs(), 7, "every snapshot synced");
     }
 }
