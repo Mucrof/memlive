@@ -380,48 +380,7 @@ fn access_and_sharing_heat_open_nothing_once_the_program_has_ended() {
     assert!(said.is_empty(), "{said:#?}");
 }
 
-/// A program at rest: 64 pages of anonymous memory, the first 32 read (the
-/// zero page), the rest untouched; 16 pages of the file `argv[1]`, shared,
-/// read; with `argv[2]`, 2 MiB of anonymous memory written in small pages,
-/// on a boundary of 2 MiB, which khugepaged leaves alone unless the system
-/// has huge pages always on. It says where each lies, then reads a page of
-/// the first as it is told ("read N"), and sleeps in between.
-const AT_REST: &str = r#"
-#include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    volatile char *anon = mmap(0, 64 * 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    for (int i = 0; i < 32; i++) (void)anon[i * 4096];
-    int fd = open(argv[1], O_RDONLY);
-    volatile char *file = mmap(0, 16 * 4096, PROT_READ, MAP_SHARED, fd, 0);
-    for (int i = 0; i < 16; i++) (void)file[i * 4096];
-    char *huge = 0;
-    if (argc > 2) {
-        char *span = mmap(0, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        huge = (char *)(((unsigned long)span + (2 << 20) - 1) & ~((2UL << 20) - 1));
-        prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
-        memset(huge, 1, 2 << 20);
-        prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0);
-    }
-    printf("ready %lx %lx %lx\n", (unsigned long)anon, (unsigned long)file, (unsigned long)huge);
-    fflush(stdout);
-    char line[64];
-    int n;
-    while (fgets(line, sizeof line, stdin)) {
-        if (sscanf(line, "read %d", &n) == 1) {
-            (void)anon[n * 4096];
-            printf("read %d\n", n);
-            fflush(stdout);
-        }
-    }
-    return 0;
-}
-"#;
-
+/// The program of `mlv_testkit::programs::at_rest`, running.
 struct AtRest {
     child: std::process::Child,
     out: std::io::BufReader<std::process::ChildStdout>,
@@ -432,17 +391,16 @@ struct AtRest {
 }
 
 impl AtRest {
-    /// Starts the program, `huge` with its 2 MiB, and waits until it sleeps.
-    fn start(name: &str, huge: bool) -> AtRest {
+    /// Starts the program, `huge` with its 2 MiB, and waits until it sleeps;
+    /// `None` when the build could not make it, and the test skips.
+    fn start(name: &str, huge: bool) -> Option<AtRest> {
         use std::io::BufRead;
+        let exe = mlv_testkit::programs::at_rest()?;
         let dir = std::env::temp_dir().join(format!("mlv-at-rest-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (source, exe, file) = (dir.join("at-rest.c"), dir.join("at-rest"), dir.join("pages"));
-        std::fs::write(&source, AT_REST).unwrap();
+        let file = dir.join("pages");
         std::fs::write(&file, vec![7u8; 16 * PAGE_SIZE as usize]).unwrap();
-        let built = std::process::Command::new("cc").arg("-O2").arg("-o").arg(&exe).arg(&source).status();
-        assert!(built.is_ok_and(|s| s.success()), "building the program with cc");
-        let mut child = std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(exe)
             .arg(&file)
             .args(huge.then_some("huge"))
             .stdin(std::process::Stdio::piped())
@@ -459,7 +417,7 @@ impl AtRest {
         // the links to its library's functions), which its status counts.
         program.read(0);
         program.asleep();
-        program
+        Some(program)
     }
 
     fn pid(&self) -> u32 {
@@ -544,7 +502,7 @@ fn scanned(
 /// there and changes no count but its processor time.
 #[test]
 fn a_program_at_rest_is_scanned_again_once_it_runs() {
-    let mut program = AtRest::start("runs", false);
+    let Some(mut program) = AtRest::start("runs", false) else { return };
     let (_watcher, rx) = program.watch(Duration::from_secs(60));
     let page = program.anon + 40 * PAGE_SIZE;
     program.read(40);
@@ -556,7 +514,7 @@ fn a_program_at_rest_is_scanned_again_once_it_runs() {
 /// does not run.
 #[test]
 fn a_program_at_rest_is_scanned_again_as_its_resident_memory_changes() {
-    let program = AtRest::start("resident", false);
+    let Some(program) = AtRest::start("resident", false) else { return };
     let (_watcher, rx) = program.watch(Duration::from_secs(60));
     let page = program.file + 12 * PAGE_SIZE;
     let file = std::fs::OpenOptions::new().write(true).open(program.dir.join("pages")).unwrap();
@@ -569,7 +527,7 @@ fn a_program_at_rest_is_scanned_again_as_its_resident_memory_changes() {
 #[test]
 fn a_program_at_rest_is_scanned_again_as_memlive_reads_its_memory() {
     use mlv_core::memory::MemoryReader;
-    let program = AtRest::start("read", false);
+    let Some(program) = AtRest::start("read", false) else { return };
     let (_watcher, rx) = program.watch(Duration::from_secs(60));
     let page = program.anon + 41 * PAGE_SIZE;
     let mut byte = [0u8];
@@ -585,7 +543,7 @@ fn a_program_at_rest_is_scanned_again_as_its_huge_pages_change() {
     if !mlv_testkit::is_root() {
         return mlv_testkit::skip(mlv_testkit::Need::Root, "another process's MADV_COLLAPSE needs CAP_SYS_NICE");
     }
-    let program = AtRest::start("huge", true);
+    let Some(program) = AtRest::start("huge", true) else { return };
     let (_watcher, rx) = program.watch(Duration::from_secs(60));
     // SAFETY: plain system calls on the program's pid and on a pidfd this
     // test owns; the iovec names memory of the program, which only the
@@ -612,7 +570,7 @@ fn a_program_at_rest_is_scanned_again_as_its_huge_pages_change() {
 /// The test's whole passes are a second apart.
 #[test]
 fn a_program_at_rest_is_scanned_whole_every_so_often() {
-    let program = AtRest::start("whole", false);
+    let Some(program) = AtRest::start("whole", false) else { return };
     let (_watcher, rx) = program.watch(Duration::from_secs(1));
     let page = program.anon + 42 * PAGE_SIZE;
     let mut byte = [0u8];

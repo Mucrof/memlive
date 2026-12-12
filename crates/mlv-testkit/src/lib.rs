@@ -35,6 +35,11 @@
 //! the test skips for that need. A test is never compiled out: one behind a
 //! `cfg` would vanish from the results, not even reported `ok`.
 //!
+//! mlv-proc's tests take theirs from [`programs`] instead, which this
+//! crate's build script compiles in the same way: a build script of
+//! mlv-proc would run in every build of memlive, which links it, whereas
+//! this crate, only ever a dev-dependency, is built only with tests.
+//!
 //! # Expected needs
 //!
 //! `MLV_TEST_EXPECT` lists the needs the run expects to have, by
@@ -214,6 +219,23 @@ pub fn built_from(part: bool, path: Option<&'static str>, unbuilt: Option<&str>,
     let need = Need::by_name(need).unwrap_or_else(|| panic!("{var}_UNBUILT names no need: {need:?}"));
     record(part, need, why);
     None
+}
+
+/// The programs this crate's build script compiles from its `programs`
+/// directory. Each function gives the program's path, or `None` once the
+/// calling test is skipped for what the build lacked, as [`built!`] does.
+pub mod programs {
+    /// `at_rest.c`: a program at rest, which reads a page of its memory as
+    /// it is told, for the tests of residency's rounds in mlv-proc.
+    pub fn at_rest() -> Option<&'static str> {
+        crate::built!("MLV_AT_REST")
+    }
+
+    /// `maps_a_file.c`: a program that maps a file and forks as it is told,
+    /// for the tests of the usage mlv-proc's poller reads.
+    pub fn maps_a_file() -> Option<&'static str> {
+        crate::built!("MLV_MAPS_A_FILE")
+    }
 }
 
 /// Writes the skip's line, or panics when the run expects `need`.

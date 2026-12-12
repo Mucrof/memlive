@@ -1,0 +1,71 @@
+//! Compiles the C programs, from `programs`, that tests of crates without a
+//! build script of their own run (mlv-proc's), as mlv-testbed's build script
+//! compiles its own: with gcc for this machine, or the target's cross
+//! compiler. This crate is only ever a dev-dependency, so only a build of
+//! tests runs this script, never a build of memlive itself.
+//!
+//! For each program this crate gets `MLV_X`, its path, or, when it could not
+//! be built, `MLV_X_UNBUILT`, what it lacked as `NEED: WHY` in the words of
+//! this crate's needs. Its `programs` module gives them to the tests, which
+//! then skip for that need and say so, as with `built!`.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The C compiler for the machine the tests are built for: gcc for this
+/// machine, else Debian's and Ubuntu's cross compiler for the target
+/// (aarch64-linux-gnu-gcc for aarch64-unknown-linux-gnu). MLV_TESTBED_SYSROOT
+/// names a root file system of the target to compile and link against.
+fn gcc() -> Command {
+    let target = env::var("TARGET").expect("set by cargo");
+    let cross = env::var("HOST").is_ok_and(|host| host != target);
+    let mut cmd = match target.split_once("-unknown-") {
+        Some((arch, os)) if cross => Command::new(format!("{arch}-{os}-gcc")),
+        _ => Command::new("gcc"),
+    };
+    if let Some(root) = env::var_os("MLV_TESTBED_SYSROOT") {
+        cmd.arg("--sysroot").arg(root);
+    }
+    cmd
+}
+
+/// Builds `source` into `file` of `out`, with each of `tries`' options in
+/// turn until one builds it, and tells the tests where the program is, under
+/// `var`, or why it is not; and warns then, so that the build says it too.
+fn build(var: &str, file: &str, source: &str, tries: &[&[&str]], out: &Path) {
+    let path = out.join(file);
+    let mut why = String::new();
+    for flags in tries {
+        match gcc().args(*flags).arg(source).arg("-o").arg(&path).output() {
+            Ok(o) if o.status.success() => {
+                println!("cargo::rustc-env={var}={}", path.display());
+                return;
+            }
+            // The compiler's first error says what was missing, or which
+            // line did not compile.
+            Ok(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                let error = stderr.lines().find(|l| l.contains("error") || l.contains("cannot find")).unwrap_or("");
+                why = format!("gcc could not build it: {}", error.chars().take(160).collect::<String>());
+            }
+            Err(e) => why = format!("gcc for the target could not be run: {e}"),
+        }
+    }
+    let why = format!("{file}: {why}").replace(['\n', '\r'], " ");
+    println!("cargo::rustc-env={var}_UNBUILT=gcc: {why}");
+    println!("cargo::warning={var} not built, its tests will skip [gcc]: {why}");
+}
+
+fn main() {
+    println!("cargo::rerun-if-changed=programs");
+    println!("cargo::rerun-if-env-changed=MLV_TESTBED_SYSROOT");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
+    build("MLV_AT_REST", "at-rest", "programs/at_rest.c", &[&["-O2"]], &out);
+    // Static where the system has glibc's static library: linked
+    // dynamically, the program maps the C library with other processes,
+    // whose proportional shares move as those come and go, and its tests
+    // then check less.
+    let static_first: &[&[&str]] = &[&["-O2", "-static"], &["-O2"]];
+    build("MLV_MAPS_A_FILE", "maps-a-file", "programs/maps_a_file.c", static_first, &out);
+}

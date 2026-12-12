@@ -481,53 +481,6 @@ for line in sys.stdin:
     assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
 }
 
-/// Maps the file named, reads its 64 pages, writes 64 pages of its own,
-/// says "mapped" and where its own lie, then waits for its input to end,
-/// forking a child that sleeps at each line that begins with "f". Built
-/// static, it maps no library that other processes map too, whose
-/// proportional shares would move as they come and go.
-const MAPS_A_FILE: &str = r#"
-#include <fcntl.h>
-#include <signal.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    int fd = open(argv[1], O_RDONLY);
-    volatile char *m = mmap(0, 64 * 4096, PROT_READ, MAP_SHARED, fd, 0);
-    long total = 0;
-    for (int i = 0; i < 64; i++) total += m[i * 4096];
-    char *own = mmap(0, 64 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    memset(own, 1, 64 * 4096);
-    printf("mapped %ld %lx\n", total, (unsigned long)own);
-    fflush(stdout);
-    char buf[64];
-    while (read(0, buf, sizeof buf) > 0) {
-        if (buf[0] == 'f' && fork() == 0) {
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
-            pause();
-        }
-    }
-    return 0;
-}
-"#;
-
-/// Builds [`MAPS_A_FILE`] into `dir`, statically where the C library allows:
-/// without a static C library, the libraries' shares make most samples
-/// differ, which the tests then check less.
-fn maps_a_file(dir: &std::path::Path) -> std::path::PathBuf {
-    let (source, exe) = (dir.join("maps.c"), dir.join("maps"));
-    std::fs::write(&source, MAPS_A_FILE).unwrap();
-    let cc = |flags: &[&str]| {
-        let built = std::process::Command::new("cc").args(flags).arg("-o").arg(&exe).arg(&source).status();
-        built.is_ok_and(|s| s.success())
-    };
-    assert!(cc(&["-O2", "-static"]) || cc(&["-O2"]), "building the program with cc");
-    exe
-}
-
 /// A program asleep reads no file, but others change what the poller reads
 /// of it: another process mapping the pages of a file it maps shares them,
 /// which halves its proportional share; a file renamed renames its mapping,
@@ -539,11 +492,12 @@ fn maps_a_file(dir: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
     use mlv_core::pages::PAGE_SIZE;
+    let Some(exe) = mlv_testkit::programs::maps_a_file() else { return };
     let dir = std::env::temp_dir().join(format!("mlv-usage-asleep-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pages");
     std::fs::write(&path, vec![7u8; 64 * PAGE_SIZE as usize]).unwrap();
-    let mut command = std::process::Command::new(maps_a_file(&dir));
+    let mut command = std::process::Command::new(exe);
     command.arg(&path);
     let mut program = Sleeper::run(command);
     program.said("mapped");
@@ -623,11 +577,12 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
 #[test]
 fn the_usage_of_a_program_at_rest_follows_as_its_memory_changes_or_it_runs() {
     use mlv_core::pages::PAGE_SIZE;
+    let Some(exe) = mlv_testkit::programs::maps_a_file() else { return };
     let dir = std::env::temp_dir().join(format!("mlv-usage-at-rest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("pages");
     std::fs::write(&path, vec![7u8; 64 * PAGE_SIZE as usize]).unwrap();
-    let mut command = std::process::Command::new(maps_a_file(&dir));
+    let mut command = std::process::Command::new(exe);
     command.arg(&path);
     let mut program = Sleeper::run(command);
     let own = u64::from_str_radix(&program.said("mapped")[1], 16).unwrap();
