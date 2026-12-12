@@ -146,18 +146,55 @@ fn tracked() -> Option<(u32, u32, u32)> {
 
 /// Waking the reader for every record would cost an interrupt-time wakeup
 /// per traced system call, and the reader would handle records one by one.
-/// Instead records are written silently and the reader collects them every
-/// few milliseconds, unless this much is already waiting. A program's start
-/// wakes it at once (see `sched_process_exec`).
+/// Records ask for the ring buffer's own rule instead (no flag): the kernel
+/// wakes the reader for a record only if the reader had read everything
+/// before it. While records come, the reader keeps the last one it read
+/// (mlv-trace's `ring`), so that no record wakes it, and reads every few
+/// milliseconds; once two rounds in a row find nothing, it gives back every
+/// record and sleeps, and the next record wakes it. Every record wakes it
+/// once this much is waiting, and a program's start wakes it at once (see
+/// `sched_process_exec`).
 const WAKE_ABOVE_BYTES: u64 = 1 << 20;
-const BPF_RB_NO_WAKEUP: u64 = 1;
+const BPF_RB_WAKE_IF_CAUGHT_UP: u64 = 0;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
 const BPF_RB_AVAIL_DATA: u64 = 0;
 
 /// Whether submitting a record should wake the reader.
 #[inline(always)]
 fn wake_flags() -> u64 {
-    if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_NO_WAKEUP }
+    if EVENTS.query(BPF_RB_AVAIL_DATA) > WAKE_ABOVE_BYTES { BPF_RB_FORCE_WAKEUP } else { BPF_RB_WAKE_IF_CAUGHT_UP }
+}
+
+/// A record of nothing ([`kind::WAKE`]).
+#[repr(C)]
+struct Wake {
+    kind: u32,
+    tid: u32,
+    tgid: u32,
+    _pad: u32,
+}
+
+/// Wakes the reader if it sleeps until a record comes, for a change that
+/// writes no record. The reader sleeps only with every record given back,
+/// the ring empty: a record waiting has woken it already. One that gave
+/// every record back a moment ago may not be seen to have here; it reads
+/// the counters again once every program running then has ended (see
+/// mlv-trace's `grace`).
+#[inline(always)]
+fn wake_reader(tid: u32, tgid: u32) {
+    if EVENTS.query(BPF_RB_AVAIL_DATA) != 0 {
+        return;
+    }
+    let Some(mut entry) = EVENTS.reserve::<Wake>(0) else { return };
+    let w = entry.as_mut_ptr();
+    // SAFETY: `w` points to a reserved, writable record in the ring.
+    unsafe {
+        (*w).kind = kind::WAKE;
+        (*w).tid = tid;
+        (*w).tgid = tgid;
+        (*w)._pad = 0;
+    }
+    entry.submit(BPF_RB_WAKE_IF_CAUGHT_UP);
 }
 
 /// Counts a loss of the kind `slot` (see `mlv_ebpf_common::lost`), with its
@@ -773,9 +810,10 @@ pub fn rss_stat(ctx: TracePointContext) -> u32 {
     // Only the target's address space has its counters here; a child's
     // come from polling its /proc files.
     let curr: u32 = field(&ctx, cfg.rss_curr);
-    if curr == 0 || !matches!(tracked(), Some((_, _, role::TARGET | role::SHARES_MEMORY))) {
+    if curr == 0 {
         return 0;
     }
+    let Some((tid, tgid, role::TARGET | role::SHARES_MEMORY)) = tracked() else { return 0 };
     let member: i32 = field(&ctx, cfg.rss_member);
     let size: i64 = field(&ctx, cfg.rss_size);
     if !(0..rss::UPDATES as i32).contains(&member) {
@@ -790,6 +828,7 @@ pub fn rss_stat(ctx: TracePointContext) -> u32 {
         // SAFETY: as above; a lost increment only delays the next read.
         unsafe { *n += 1 };
     }
+    wake_reader(tid, tgid);
     0
 }
 

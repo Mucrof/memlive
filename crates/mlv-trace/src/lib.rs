@@ -20,6 +20,7 @@ pub mod frameless;
 mod grace;
 pub mod inherit;
 pub mod inspect;
+mod ring;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
@@ -37,7 +38,7 @@ use std::collections::HashMap as StdHashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
+use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
@@ -49,7 +50,9 @@ use mlv_ebpf_common::{
 use mlv_proc::mapped;
 use mlv_proc::target::Pin;
 
+use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
+use crate::ring::{Bell, Ring, Waiter};
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
 
@@ -308,6 +311,8 @@ pub struct Tracer {
     _end_watch: Option<EndWatch>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
+    /// Wakes the reader, which may sleep until a record comes.
+    bell: Bell,
 }
 
 /// Watches for the program's end through its pin, in a thread blocked on
@@ -1376,7 +1381,10 @@ impl Tracer {
             Some(pin) => Some(EndWatch::spawn(pin.clone(), pid, map_handle(&ebpf, "TARGETS")?, end.clone())?),
             None => None,
         };
-        let ring = RingBuf::try_from(ebpf.take_map("EVENTS").context("EVENTS map")?)?;
+        let Some(Map::RingBuf(events)) = ebpf.take_map("EVENTS") else { bail!("the EVENTS map is missing") };
+        let ring = Ring::new(events)?;
+        let waiter = Waiter::new(ring.fd())?;
+        let bell = waiter.bell();
         let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
         let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
@@ -1444,6 +1452,12 @@ impl Tracer {
             end,
             ended: false,
             after_end: 0,
+            waiter,
+            grace: {
+                let bell = bell.clone();
+                Grace::new("mlv-ebpf-grace", move || bell.ring())
+            },
+            quiet: Quiet::Reading,
         };
         let flag = stop.clone();
         let failed = Arc::new(AtomicBool::new(false));
@@ -1468,6 +1482,7 @@ impl Tracer {
             follows_forks,
             _end_watch: end_watch,
             _symbols: symbols,
+            bell,
         })
     }
 
@@ -1484,6 +1499,7 @@ impl Tracer {
 impl Drop for Tracer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.bell.ring();
         if let Some(t) = self.thread.take() {
             mlv_core::fault::join(t);
         }
@@ -1669,7 +1685,7 @@ struct Reader {
     /// Kept alive: dropping it detaches the programs.
     #[allow(dead_code, reason = "owns the attached programs")]
     ebpf: Ebpf,
-    ring: RingBuf<MapData>,
+    ring: Ring,
     rss: Array<MapData, u64>,
     lost: PerCpuArray<MapData, u64>,
     /// State mode: the kernel's live blocks, and what the last scan found
@@ -1728,7 +1744,42 @@ struct Reader {
     ended: bool,
     /// Records dropped as stamped after the end, not reported yet.
     after_end: u64,
+    /// What the reader waits on between rounds.
+    waiter: Waiter,
+    /// Grace periods, without which the reader never sleeps for longer
+    /// than [`POLL_MS`] (see [`Quiet::Settling`]).
+    grace: Option<Grace>,
+    /// How far the reader is in going to sleep until a record comes.
+    quiet: Quiet,
 }
+
+/// How far the reader is in going to sleep until a record comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quiet {
+    /// It reads every [`POLL_MS`], keeping the last record it read, so that
+    /// no record wakes it (see `ring`).
+    Reading,
+    /// A round read nothing: the reader goes on so for another round, so
+    /// that a program writing a record every few milliseconds wakes no one.
+    Idle,
+    /// A second round in a row read nothing, and the counters stood still:
+    /// every record is given back, and the next one wakes the reader, as
+    /// does a program that changes the counters with the ring empty. Such a
+    /// program may have seen the ring as it was just before, though, so the
+    /// reader goes on reading every [`POLL_MS`] until this grace period has
+    /// ended (see `grace`): every program running then has ended, its
+    /// counting seen, and the ones after see the ring empty.
+    Settling(u64),
+    /// It sleeps until woken, until a task of its own is due, or for
+    /// [`ASLEEP_AT_MOST`].
+    Asleep,
+}
+
+/// How long the reader sleeps at most while no record comes. The programs
+/// count some losses without writing a record (a call whose state they
+/// lost, see `mlv_ebpf_common::lost`), which wakes nobody: the counters are
+/// read again by then.
+const ASLEEP_AT_MOST: Duration = Duration::from_secs(1);
 
 /// Traced allocator calls so far, for what they cost the program.
 #[derive(Default)]
@@ -1742,9 +1793,11 @@ struct CallCounts {
 /// How often the tracer's cost is reported.
 const COST_EVERY: Duration = Duration::from_secs(1);
 
-/// How often records are collected. The kernel side does not wake the
-/// reader for each record (only when a lot is waiting, and at a program's
-/// start), so this is also the usual delay before an event is seen.
+/// How often records are collected while they come. The kernel side does
+/// not wake the reader for each of them (only when a lot is waiting, and at
+/// a program's start), so this is also the usual delay before an event is
+/// seen then. A reader that found nothing sleeps until a record comes (see
+/// [`Reader::settle`]).
 const POLL_MS: i32 = 10;
 
 const CLONE_VM: u64 = 0x100;
@@ -1759,10 +1812,19 @@ impl Reader {
         let mut last_verify = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = [0u64; lost::SLOTS as usize];
+        // Whether the counters changed when last read: the reader keeps its
+        // pace until they stand still.
+        let mut moved = false;
+        let mut wait = Some(Duration::ZERO);
         while !stop.load(Ordering::Relaxed) {
-            let mut pfd = libc::pollfd { fd: self.ring.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one valid pollfd.
-            unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
+            self.waiter.wait(wait);
+            // The grace period asked for as the reader gave every record
+            // back has ended: the counters this round reads are the last
+            // look before it sleeps.
+            let settled = match self.quiet {
+                Quiet::Settling(n) => self.grace.as_ref().is_some_and(|g| g.ended(n)),
+                _ => false,
+            };
             // The pin itself too, should the watch of the end not have run
             // yet: whichever notes the end first gives its time.
             if !self.ended && self.end.load(Ordering::Acquire) == 0 && self.cfg.pin.as_deref().is_some_and(Pin::ended) {
@@ -1782,8 +1844,9 @@ impl Reader {
             // At most a batch per round, as the pipeline's stages take
             // them: under a steady stream the ring never empties, and the
             // events read would pile up here unsent. What is left is read
-            // at once in the next round (the ring stays readable).
+            // at once in the next round (see `Reader::settle`).
             let mut read = 0;
+            let mut woken = false;
             while read < mlv_core::MAX_BATCH {
                 let Some(item) = self.ring.next() else { break };
                 read += 1;
@@ -1791,6 +1854,11 @@ impl Reader {
                     continue;
                 }
                 let kind = u32::from_ne_bytes(item[..4].try_into().expect("4 bytes"));
+                // A program woke the reader for a change of the counters.
+                if kind == kind::WAKE {
+                    woken = true;
+                    continue;
+                }
                 // Every record starts with its kind, thread and process.
                 // memlive's own come from measuring what a probe costs.
                 let tgid = u32::from_ne_bytes(item[8..12].try_into().expect("4 bytes"));
@@ -1819,7 +1887,7 @@ impl Reader {
                         self.ended = true;
                         stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
                     }
-                    if end != 0 && stamped(kind, &item) > end {
+                    if end != 0 && stamped(kind, item) > end {
                         self.after_end += 1;
                         continue;
                     }
@@ -1915,9 +1983,12 @@ impl Reader {
                 last_scan = Instant::now();
                 self.scan_live();
             }
-            if last_counters.elapsed() >= self.cfg.rss_interval {
+            // Every few rounds while records come; and as the reader wakes,
+            // or a program woke it, and after the grace period, once it
+            // sleeps until a record comes.
+            if woken || settled || self.quiet == Quiet::Asleep || last_counters.elapsed() >= self.cfg.rss_interval {
                 last_counters = Instant::now();
-                self.read_counters(&mut rss_updates, &mut lost_seen);
+                moved = self.read_counters(&mut rss_updates, &mut lost_seen);
             }
             if let Some(cost) = self.cost
                 && last_cost.elapsed() >= COST_EVERY
@@ -1937,6 +2008,11 @@ impl Reader {
             if !self.send() {
                 return;
             }
+            let due = [
+                self.cost.is_some().then(|| last_cost + COST_EVERY),
+                self.live.is_some().then(|| last_scan + Duration::from_secs(1)),
+            ];
+            wait = self.settle(read, moved, settled, due.into_iter().flatten().min());
         }
         // What was lost since the last reading.
         self.read_counters(&mut rss_updates, &mut lost_seen);
@@ -1945,6 +2021,51 @@ impl Reader {
 
     fn target(&mut self) -> &mut Proc {
         self.followed.target()
+    }
+
+    /// After a round that read `read` records, with the counters `moved`
+    /// when last read, the round of a grace period's end if `settled`: how
+    /// long the next wait lasts at most. `due` is when a task of the
+    /// reader's own is due. While records come or the counters change, or
+    /// verification watches the program's start, the reader keeps the last
+    /// record and reads every [`POLL_MS`], at once if more came meanwhile;
+    /// for a round that reads nothing too. A second one in a row gives every
+    /// record back: a record written in full before woke nobody, and is read
+    /// at once; one written after wakes the reader. The reader sleeps once
+    /// the grace period it asks for has ended.
+    fn settle(&mut self, read: usize, moved: bool, settled: bool, due: Option<Instant>) -> Option<Duration> {
+        let poll = Some(Duration::from_millis(POLL_MS as u64));
+        if read > 0 || moved || self.verify_until.is_some() {
+            if read > 0 {
+                self.ring.keep_last();
+            }
+            self.quiet = Quiet::Reading;
+            return if read >= mlv_core::MAX_BATCH || self.ring.pending() { Some(Duration::ZERO) } else { poll };
+        }
+        let until_due =
+            Some(due.map_or(ASLEEP_AT_MOST, |d| d.saturating_duration_since(Instant::now()).min(ASLEEP_AT_MOST)));
+        match self.quiet {
+            Quiet::Reading => {
+                self.quiet = Quiet::Idle;
+                poll
+            }
+            Quiet::Idle => {
+                self.ring.release();
+                if self.ring.pending() {
+                    return Some(Duration::ZERO);
+                }
+                if let Some(grace) = &self.grace {
+                    self.quiet = Quiet::Settling(grace.ask());
+                }
+                poll
+            }
+            Quiet::Settling(_) if settled => {
+                self.quiet = Quiet::Asleep;
+                until_due
+            }
+            Quiet::Settling(_) => poll,
+            Quiet::Asleep => until_due,
+        }
     }
 
     /// Sends what was read (see [`Followed::send`]); false once the
@@ -2182,14 +2303,17 @@ impl Reader {
 
     /// The target's memory counters, and the losses of each kind (see
     /// `mlv_ebpf_common::lost`): those may have been of any process
-    /// followed, so each is told, at the time of the latest loss.
-    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut [u64; lost::SLOTS as usize]) {
+    /// followed, so each is told, at the time of the latest loss. Whether
+    /// anything changed.
+    fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut [u64; lost::SLOTS as usize]) -> bool {
         let now = mlv_core_clock();
         let get = |i| self.rss.get(&i, 0).unwrap_or(0);
         let updates = get(rss::UPDATES);
+        let mut moved = false;
         // After the program's end they may be another process's.
         if updates != *rss_updates && !self.ended {
             *rss_updates = updates;
+            moved = true;
             let body =
                 Body::Rss { file: get(rss::FILE), anon: get(rss::ANON), swap: get(rss::SWAP), shmem: get(rss::SHMEM) };
             self.target().batch.push(Event::new(now, Source::Ebpf, body));
@@ -2202,6 +2326,7 @@ impl Reader {
             }
             let count = total - *seen;
             *seen = total;
+            moved = true;
             self.stats.lost.fetch_add(count, Ordering::Relaxed);
             let at = self.lost.get(&(lost::SLOTS + slot), 0).ok().and_then(|v| v.iter().copied().max());
             let ts = at.filter(|&t| t > 0 && t <= now).unwrap_or(now);
@@ -2219,6 +2344,7 @@ impl Reader {
             );
             let _ = self.tx.send(Message::warning(now, Collector::Ebpf, text));
         }
+        moved
     }
 }
 

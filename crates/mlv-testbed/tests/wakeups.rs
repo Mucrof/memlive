@@ -6,7 +6,9 @@
 //! time a reader takes to go to sleep, where a wakeup would be lost if the
 //! reader and the program raced. The call alone must arrive within [`bound`]
 //! of being made, and every call within the bound past its reader's next
-//! look ([`PACE`]).
+//! look ([`PACE`]). A change of the program's resident memory that no
+//! call makes must arrive within the bound too: eBPF's programs wake the
+//! reader for it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::RawFd;
@@ -19,9 +21,12 @@ use mlv_core::{Body, Event, Message};
 use mlv_ebpf_common::agent::Header;
 use mlv_testkit::{Need, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
+use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
-/// The size of the blocks `mlv-testbed pauses` allocates.
+/// The size of the blocks `mlv-testbed pauses` allocates, and how many
+/// pages it maps at a time.
 const BLOCK: u64 = 777;
+const PAGES: u64 = 3;
 
 /// How long a reader leaves a record unread at most while records come, and
 /// for a round after them: it reads every 10 ms then at the slowest, and no
@@ -216,4 +221,35 @@ fn a_call_after_a_pause_reaches_the_agent_s_reader_at_once() {
     // One call alone, then bursts of 1, 2, 7 and 64 calls in turn, 24 of them.
     assert_eq!(delays.len(), 1 + 6 * (1 + 2 + 7 + 64), "every allocation of {BLOCK} bytes");
     assert_in_time("allocations", &delays, &run, run.time_of("lone"));
+}
+
+/// eBPF's reader: the mapping the program makes after a second alone
+/// arrives within the bound, and so does the change of its resident memory
+/// alone, a page written for the first time, which writes no record of its
+/// own. Each of the bursts' mappings arrives within the bound past the
+/// reader's pace, and none is missed.
+#[test]
+fn a_call_after_a_pause_reaches_ebpf_s_reader_at_once() {
+    if !mlv_testkit::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"));
+    let child = cmd.arg("pauses").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(child.id(), cfg, tx, None).expect("starting eBPF tracing");
+    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+    let run = watch(child, &rx);
+    let delays = run.delays(|b| matches!(b, Body::Map { vma, .. } if vma.len() == PAGES * 4096));
+    assert_eq!(delays.len(), 1 + 6 * (1 + 2 + 7 + 64), "every mapping of {PAGES} pages");
+    assert_in_time("mappings", &delays, &run, run.time_of("lone"));
+    let touched = run.time_of("touched");
+    let (_, at) = run
+        .arrived
+        .iter()
+        .find(|(e, _)| e.ts_ns >= touched && matches!(e.body, Body::Rss { .. }))
+        .expect("the change of the resident memory never arrived");
+    let delay = Duration::from_nanos(at - touched);
+    eprintln!("resident memory: arrived in {delay:?}");
+    assert!(delay <= bound(), "the change of the resident memory arrived in {delay:?}, over {:?}", bound());
 }

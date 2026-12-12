@@ -94,6 +94,10 @@ pub mod kind {
     /// the target's by. Written by the task that ran out of memory, for any
     /// process, with that pid as its tid and tgid.
     pub const OOM_VICTIM: u32 = 31;
+    /// A record of nothing but its kind, thread and process, which wakes
+    /// memlive's reader while it sleeps until a record comes, for a change
+    /// that writes no record: the target's memory counters (`rss_stat`).
+    pub const WAKE: u32 = 32;
 }
 
 /// Allocation functions, in [`AllocRecord::func`].
