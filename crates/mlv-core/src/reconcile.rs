@@ -199,14 +199,50 @@ fn consistent(model: &Model, want: &Vma) -> bool {
     pos >= want.end
 }
 
-/// Bytes of `want` the model has unmapped or mapped with other permissions.
-fn wrong_bytes(model: &Model, want: &Vma) -> u64 {
+/// `ranges` sorted, with those that overlap or touch joined into one.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(s, e)| s < e);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// The parts of `a` that are also in `b`, both as [`joined`] makes them.
+fn common(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (s, e) = (a[i].0.max(b[j].0), a[i].1.min(b[j].1));
+        if s < e {
+            out.push((s, e));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Bytes of `want` the model has unmapped or mapped with other permissions,
+/// leaving out those it has nothing at in ranges it has never known
+/// (`unknown`, as [`joined`] makes it).
+fn wrong_bytes(model: &Model, want: &Vma, unknown: &[(u64, u64)]) -> u64 {
     let right: u64 = model
         .overlapping(want.start, want.end)
         .filter(|p| p.perms == want.perms)
         .map(|p| p.end.min(want.end) - p.start.max(want.start))
         .sum();
-    want.len() - right
+    let mapped = |s: u64, e: u64| -> u64 { model.overlapping(s, e).map(|p| p.end.min(e) - p.start.max(s)).sum() };
+    let unseen: u64 = common(unknown, &[(want.start, want.end)]).into_iter().map(|(s, e)| e - s - mapped(s, e)).sum();
+    want.len() - right - unseen
 }
 
 /// Compares the model with a snapshot of the mapping list (sorted by
@@ -214,7 +250,9 @@ fn wrong_bytes(model: &Model, want: &Vma) -> u64 {
 /// snapshot was being read, so the snapshot may show them either before or
 /// after the change; they are left alone (only those exact ranges: the rest
 /// of a mapping they belong to is still compared), and the next snapshot
-/// covers them.
+/// covers them. A mapping the snapshot shows in a range of `unknown` (sorted
+/// and disjoint) where the model has nothing is corrected but not counted
+/// as drift: the model has never known what is there (see [`Reconciler`]).
 ///
 /// A mapping of the snapshot that the model has exactly is left alone, so
 /// reconciling an up-to-date model produces nothing. Anything else is
@@ -222,7 +260,7 @@ fn wrong_bytes(model: &Model, want: &Vma) -> u64 {
 /// what is known about the pages when only names or boundaries differ
 /// (the kernel merges adjacent mappings that eBPF reported one by one), see
 /// `Model::apply`.
-pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconciliation {
+pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: &[(u64, u64)]) -> Reconciliation {
     let mut maps = Vec::new();
     let mut unmaps = Vec::new();
     let mut drift = 0u64;
@@ -237,7 +275,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconc
             };
             if !exact {
                 if counts(v) {
-                    drift += wrong_bytes(model, v);
+                    drift += wrong_bytes(model, v, unknown);
                 }
                 maps.push(Body::map(v.clone()));
             }
@@ -248,7 +286,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)]) -> Reconc
             let Some(part) = v.clipped(s, e) else { continue };
             if !consistent(model, &part) {
                 if counts(v) {
-                    drift += wrong_bytes(model, &part);
+                    drift += wrong_bytes(model, &part, unknown);
                 }
                 maps.push(Body::map(part));
             }
@@ -302,11 +340,27 @@ pub struct Reconciler {
     /// over and over: a snapshot like this one, of a table that has not
     /// changed since, needs no comparison.
     clean: Option<(Vec<Vma>, u64)>,
+    /// Where the model has never known what is mapped, sorted and disjoint.
+    /// That is all of the address space until a first snapshot is
+    /// compared, but what events map or unmap; then what of it each
+    /// comparison left alone (it changed during the read), and what the
+    /// model lacks of a mapping moved or grown from there (see
+    /// `Reconciler::learn`). A model that lacks the mappings made before
+    /// tracing started creates nothing for a mapping moved or grown from one
+    /// of them: without this, the next comparison counts what it lacks as
+    /// drift, although no event was missed. That comparison creates it,
+    /// without counting it.
+    unknown: Vec<(u64, u64)>,
 }
 
 impl Default for Reconciler {
     fn default() -> Self {
-        Reconciler { shadow: Model::address_space_only(), recent: VecDeque::new(), clean: None }
+        Reconciler {
+            shadow: Model::address_space_only(),
+            recent: VecDeque::new(),
+            clean: None,
+            unknown: vec![(0, u64::MAX)],
+        }
     }
 }
 
@@ -316,7 +370,14 @@ impl Reconciler {
     /// parent's mappings, which a /proc snapshot must find gone once they
     /// are, also when the change that removed them was not traced.
     pub fn with_shadow(shadow: Model) -> Reconciler {
-        Reconciler { shadow, recent: VecDeque::new(), clean: None }
+        Reconciler { shadow, recent: VecDeque::new(), clean: None, unknown: Vec::new() }
+    }
+
+    /// The ranges where the model has never known what is mapped, sorted
+    /// and disjoint: the next comparison corrects what it lacks there, and
+    /// counts no drift for it.
+    pub fn unknown(&self) -> &[(u64, u64)] {
+        &self.unknown
     }
 
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
@@ -330,7 +391,7 @@ impl Reconciler {
                 let drift_bytes = if same {
                     0
                 } else {
-                    let r = reconcile(&self.shadow, &vmas, &skip);
+                    let r = reconcile(&self.shadow, &vmas, &skip, &self.unknown);
                     let clean = skip.is_empty() && r.bodies.is_empty();
                     for body in r.bodies {
                         let e = at(body);
@@ -340,6 +401,10 @@ impl Reconciler {
                     self.clean = clean.then(|| (vmas, self.shadow.vmas_generation()));
                     r.drift_bytes
                 };
+                // What this comparison left alone stays unknown: nothing,
+                // when the snapshot is like the last and nothing changed
+                // during its read.
+                self.unknown = common(&self.unknown, &joined(skip));
                 let done = at(Body::Synced { drift_bytes, started_ns });
                 self.shadow.apply(done.clone());
                 out.push(done);
@@ -384,12 +449,48 @@ impl Reconciler {
         if needed {
             self.shadow.apply_ref(event);
         }
+        if body.changes_vmas() && !self.unknown.is_empty() {
+            self.learn(body);
+        }
+    }
+
+    /// Narrows `unknown` with `body`, a change of the address space the
+    /// shadow has just applied: what it maps or unmaps is known from then
+    /// on, and so is where a mapping moved from. Of a mapping moved or grown
+    /// from where the model knows nothing, the model creates nothing: what
+    /// the shadow lacks of its new range is unknown.
+    fn learn(&mut self, body: &Body) {
+        let (known, lacking) = match *body {
+            Body::Map { .. } | Body::Unmap { .. } => (body.range().into_iter().collect(), None),
+            Body::Remap { old_start, old_len, new_start, new_len, .. } => {
+                let old = (old_start, old_start.saturating_add(old_len));
+                let new = (new_start, new_start.saturating_add(new_len));
+                (vec![old, new], overlaps(&self.unknown, old.0, old.1.max(old.0 + 1)).then_some(new))
+            }
+            _ => return,
+        };
+        let known = joined(known);
+        let mut unknown: Vec<(u64, u64)> = self.unknown.iter().flat_map(|&(s, e)| outside(&known, s, e)).collect();
+        if let Some((s, e)) = lacking {
+            let mut pos = s;
+            for v in self.shadow.overlapping(s, e) {
+                if v.start > pos {
+                    unknown.push((pos, v.start));
+                }
+                pos = pos.max(v.end);
+            }
+            if pos < e {
+                unknown.push((pos, e));
+            }
+        }
+        self.unknown = joined(unknown);
     }
 }
 
 #[cfg(test)]
 mod reconcile_tests {
     use super::*;
+    use crate::heap::NO_STACK;
     use crate::pages::{PageFlags, PageRun};
     use crate::vma::{Perms, classify};
 
@@ -414,7 +515,7 @@ mod reconcile_tests {
     fn an_up_to_date_model_needs_no_correction() {
         let mut m = Model::default();
         m.apply(traced(10, Body::map(anon(0x1000, 0x3000, "rw-p"))));
-        let r = reconcile(&m, &[anon(0x1000, 0x3000, "rw-p")], &[]);
+        let r = reconcile(&m, &[anon(0x1000, 0x3000, "rw-p")], &[], &[]);
         assert!(r.bodies.is_empty());
     }
 
@@ -521,5 +622,68 @@ mod reconcile_tests {
         assert!(matches!(bodies.as_slice(), [Body::Unmap { .. }, Body::Synced { .. }]), "{bodies:?}");
         assert_eq!(ranges(&model), vec![(0x1000, 0x3000, "rw-p".into())]);
         assert_eq!(model.syncs(), 7, "every snapshot synced");
+    }
+
+    fn moved(ts: u64, from: u64, to: u64, len: u64) -> Event {
+        let body = Body::Remap {
+            old_start: from,
+            old_len: len,
+            new_start: to,
+            new_len: len,
+            begin_ns: ts - 1,
+            stack: NO_STACK,
+        };
+        traced(ts, body)
+    }
+
+    #[test]
+    fn a_move_during_the_first_read_is_no_drift_at_the_next_comparison() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        // Mapped before tracing started, so the model never had it, and
+        // moved at 20 while the first snapshot was read, from 15 to 25,
+        // which shows it where it was: the move creates nothing, and the
+        // comparison leaves both ranges alone.
+        rec.pass(traced(12, Body::map(anon(0x20000, 0x21000, "r--p"))), &mut out);
+        rec.pass(moved(20, 0x1000, 0x8000, 0x2000), &mut out);
+        rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p"), anon(0x20000, 0x21000, "r--p")]), &mut out);
+        // Where it was is known to be empty since.
+        assert_eq!(rec.unknown(), [(0x8000, 0xa000)]);
+        rec.pass(sync(40, 35, vec![anon(0x8000, 0xa000, "rw-p"), anon(0x20000, 0x21000, "r--p")]), &mut out);
+        let mut model = Model::default();
+        out.into_iter().for_each(|e| model.apply(e));
+        assert_eq!(ranges(&model), vec![(0x8000, 0xa000, "rw-p".into()), (0x20000, 0x21000, "r--p".into())]);
+        assert_eq!((model.syncs(), model.drift_bytes()), (2, 0));
+        assert!(rec.unknown().is_empty());
+    }
+
+    #[test]
+    fn a_move_from_where_the_model_never_knew_is_no_drift_either() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        rec.pass(traced(12, Body::map(anon(0x20000, 0x21000, "r--p"))), &mut out);
+        // Re-protected while the first snapshot was read: left alone.
+        rec.pass(
+            traced(
+                20,
+                Body::Protect { start: 0x1000, len: 0x2000, perms: Perms::parse("r--p").unwrap(), stack: NO_STACK },
+            ),
+            &mut out,
+        );
+        rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p"), anon(0x20000, 0x21000, "r--p")]), &mut out);
+        // Then moved, and once more, before the next comparison.
+        rec.pass(moved(30, 0x1000, 0x8000, 0x2000), &mut out);
+        rec.pass(moved(32, 0x8000, 0xc000, 0x2000), &mut out);
+        assert_eq!(rec.unknown(), [(0xc000, 0xe000)]);
+        rec.pass(sync(40, 35, vec![anon(0xc000, 0xe000, "r--p"), anon(0x20000, 0x21000, "r--p")]), &mut out);
+        let mut model = Model::default();
+        out.into_iter().for_each(|e| model.apply(e));
+        assert_eq!(ranges(&model), vec![(0xc000, 0xe000, "r--p".into()), (0x20000, 0x21000, "r--p".into())]);
+        assert_eq!(model.drift_bytes(), 0);
+        // Elsewhere, a mapping no event made is drift, as before.
+        let mut out = Vec::new();
+        let vmas = vec![anon(0xc000, 0xe000, "r--p"), anon(0x20000, 0x21000, "r--p"), anon(0x30000, 0x31000, "rw-p")];
+        rec.pass(sync(60, 55, vmas), &mut out);
+        assert!(matches!(out.last(), Some(Event { body: Body::Synced { drift_bytes: 0x1000, .. }, .. })), "{out:?}");
     }
 }

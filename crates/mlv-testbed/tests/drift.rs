@@ -38,16 +38,61 @@ fn coverage<'a>(vmas: impl Iterator<Item = &'a mlv_core::Vma>) -> Vec<(u64, u64,
     out
 }
 
+/// What the model has nothing at in the ranges it has never known (see
+/// `Reconciler::unknown`), sorted.
+fn never_known(model: &Model, unknown: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(s, e) in unknown {
+        let mut pos = s;
+        for v in model.overlapping(s, e) {
+            if v.start > pos {
+                out.push((pos, v.start));
+            }
+            pos = pos.max(v.end);
+        }
+        if pos < e {
+            out.push((pos, e));
+        }
+    }
+    out
+}
+
+/// `cov` without what lies in `gaps` (sorted, disjoint).
+fn without(cov: &[(u64, u64, String)], gaps: &[(u64, u64)]) -> Vec<(u64, u64, String)> {
+    let mut out = Vec::new();
+    for (s, e, perms) in cov {
+        let mut pos = *s;
+        for &(gs, ge) in gaps.iter().filter(|&&(gs, ge)| gs < *e && ge > *s) {
+            if gs > pos {
+                out.push((pos, gs, perms.clone()));
+            }
+            pos = pos.max(ge);
+        }
+        if pos < *e {
+            out.push((pos, *e, perms.clone()));
+        }
+    }
+    out
+}
+
+/// Events the storm goes on until the test has seen, past its time.
+const ENOUGH_EVENTS: usize = 12_000;
+
 #[test]
 fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
+    let seconds = common::storm_seconds(3);
+    let storm = Duration::from_secs(seconds.parse().unwrap());
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
-        .args(["mmap-storm", &std::env::var("MLV_DRIFT_THREADS").unwrap_or("8".into()), &common::storm_seconds(3)])
+        .args(["mmap-storm", &std::env::var("MLV_DRIFT_THREADS").unwrap_or("8".into()), &seconds, "until-told"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("starting the testbed");
+    let started = Instant::now();
+    let mut storming = child.stdin.take();
     let pid = child.id();
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     // Only the address space is checked here, not allocation tracing.
@@ -69,10 +114,18 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(120) + 3 * storm;
     let mut quiet = false;
     loop {
         assert!(Instant::now() < deadline, "the testbed never went quiet");
+        // Past its time, the storm goes on until enough of it has been
+        // seen, for up to three times as long: a loaded machine (the
+        // emulated one, beside builds) runs it a few times slower. Its
+        // input's end stops it.
+        let past = started.elapsed();
+        if past >= storm && (p.events > ENOUGH_EVENTS || past >= 3 * storm) {
+            drop(storming.take());
+        }
         quiet = quiet || quiet_rx.try_recv().is_ok();
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Message::Events(batch)) => {
@@ -95,6 +148,10 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     // Release what the sequencer still holds, then look at the model.
     p.feed(Vec::new(), true);
     let before = coverage(p.model.vmas());
+    // Where a mapping made before tracing started changed during the first
+    // comparison's read, the model has never known what is there: the next
+    // comparison tells it, without counting drift.
+    let gaps = never_known(&p.model, p.unknown());
     // Now compare with reality.
     p.feed(vec![snapshot(pid)], true);
     let (model, history, events) = (&p.model, &p.history, p.events);
@@ -109,14 +166,17 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     let ledger = model.ledger();
     let in_flight: u64 = [Layer::Mappings, Layer::Threads].map(|l| ledger.count(Loss::EbpfInFlight(l))).iter().sum();
     eprintln!(
-        "{events} events, {lost} lost ({}), drift {} bytes, {} syncs",
+        "{events} events, {lost} lost ({}), drift {} bytes, {} syncs, {} bytes never known",
         ledger.summary(),
         model.drift_bytes(),
-        model.syncs()
+        model.syncs(),
+        gaps.iter().map(|(s, e)| e - s).sum::<u64>()
     );
     assert!(events > 10_000, "the storm produced only {events} events");
     assert_eq!(lost - in_flight, 0, "events were lost, so drift would be expected: {}", ledger.summary());
     let truth = coverage(truth.iter());
+    assert_eq!(coverage(model.vmas()), truth, "the comparison after the storm corrects the model");
+    let truth = without(&truth, &gaps);
     if before != truth {
         let only_model: Vec<_> = before.iter().filter(|r| !truth.contains(r)).take(10).collect();
         let only_proc: Vec<_> = truth.iter().filter(|r| !before.contains(r)).take(10).collect();
@@ -138,7 +198,12 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
             }
             prev = now;
         }
-        for ev in history.iter().filter(|ev| ev.body.range().is_some_and(|(a, b)| a < e && b > s)) {
+        // The changes of that range (a move's two ranges apart), and the
+        // comparisons, which say when their snapshot was read.
+        let touches = |ev: &&mlv_core::Event| {
+            matches!(ev.body, mlv_core::Body::Synced { .. }) || ev.body.ranges().iter().any(|&(a, b)| a < e && b > s)
+        };
+        for ev in history.iter().filter(touches) {
             eprintln!("{} {:?} {:x?}", ev.ts_ns, ev.src, ev.body);
         }
         panic!("drift: model only {only_model:x?}\n/proc only {only_proc:x?}");

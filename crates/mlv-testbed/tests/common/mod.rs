@@ -91,6 +91,12 @@ impl Pipeline {
         (model, keyframes)
     }
 
+    /// Where the model has never known what is mapped (see
+    /// `Reconciler::unknown`).
+    pub fn unknown(&self) -> &[(u64, u64)] {
+        self.rec.unknown()
+    }
+
     pub fn feed(&mut self, events: Vec<Event>, flush: bool) {
         self.events += events.len();
         let mut released = Vec::new();

@@ -529,7 +529,7 @@ impl Model {
             Body::VmaSync { vmas, started_ns } => {
                 // Normally converted by the reconciler before it gets here;
                 // a model fed directly by a poller converts it itself.
-                let r = crate::reconcile::reconcile(self, vmas, &[]);
+                let r = crate::reconcile::reconcile(self, vmas, &[], &[]);
                 for body in r.bodies {
                     self.apply(Event { ts_ns: ts, tid: 0, src: Source::Reconcile, body });
                 }

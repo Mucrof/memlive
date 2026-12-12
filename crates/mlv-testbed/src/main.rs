@@ -10,6 +10,9 @@
 //! prints how many of each call succeeded (`calls mmap N munmap N mprotect N
 //! mremap N madvise N`), then `quiet`, on stdout, and sleeps until it is
 //! killed, leaving its mappings in place for comparison with `/proc/<pid>/maps`.
+//! With a third argument `until-told`, the storm goes on after SECONDS until
+//! a line comes on its input or the input ends: the test that reads it stops
+//! it once it has seen enough of it, which takes longer on a loaded machine.
 //!
 //! `mlv-testbed alloc-threads THREADS ROUNDS [realloc]` runs THREADS threads
 //! that each allocate a 64-byte block with malloc and free it at once, ROUNDS
@@ -156,7 +159,7 @@ fn storm(seed: u64, stop: &AtomicBool, ops: &AtomicU64, calls: &Calls, allowed: 
     std::mem::forget(regions);
 }
 
-fn mmap_storm(threads: usize, seconds: f64) {
+fn mmap_storm(threads: usize, seconds: f64, until_told: bool) {
     // MLV_STORM_OPS restricts the operations, by number (for example "0123"
     // for map and unmap only), to narrow down a problem.
     let allowed: Arc<Vec<u64>> = Arc::new(match std::env::var("MLV_STORM_OPS") {
@@ -178,8 +181,16 @@ fn mmap_storm(threads: usize, seconds: f64) {
     // Thread churn: glibc caches the stacks of exited threads and gives
     // them to new ones.
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    let told = Arc::new(AtomicBool::new(!until_told));
+    if until_told {
+        let told = told.clone();
+        thread::spawn(move || {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            told.store(true, Ordering::Relaxed);
+        });
+    }
     let mut churned = 0;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline || !told.load(Ordering::Relaxed) {
         let t =
             thread::Builder::new().name(format!("brief-{churned}")).spawn(|| thread::sleep(Duration::from_millis(5)));
         if let Ok(t) = t {
@@ -339,7 +350,7 @@ fn main() {
         Some("mmap-storm") => {
             let threads = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8);
             let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3.0);
-            mmap_storm(threads, seconds);
+            mmap_storm(threads, seconds, args.get(3).is_some_and(|a| a == "until-told"));
         }
         Some("alloc-threads") => {
             let threads = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(16);
@@ -349,7 +360,8 @@ fn main() {
         Some("pauses") => pauses(),
         _ => {
             eprintln!(
-                "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] | alloc-threads [THREADS] [ROUNDS] [realloc] | pauses"
+                "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] [until-told] | alloc-threads [THREADS] [ROUNDS] \
+                 [realloc] | pauses"
             );
             std::process::exit(2);
         }
