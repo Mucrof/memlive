@@ -27,9 +27,10 @@
 //! wake for them again and again. Beside the terminal it watches a socket
 //! that a resize's SIGWINCH sends on, since crossterm learns of resizes
 //! from that signal and not from the terminal, and on which it is told to
-//! stop. It then takes everything crossterm can give without waiting. A
-//! terminal that reports a hangup is not read at all: crossterm would read
-//! its end for ever.
+//! stop. It then takes everything crossterm can give without waiting, and
+//! has crossterm read on while the terminal holds more, as after a large
+//! paste ([`take_all`]). A terminal that reports a hangup is not read at
+//! all: crossterm would read its end for ever.
 //!
 //! A hangup found here also points standard output and error at
 //! `/dev/null` ([`quiet_if_hung_up`]), as SIGHUP's handler does. Where
@@ -83,9 +84,17 @@ pub(crate) struct TermInput {
 impl TermInput {
     /// Starts reading the terminal.
     pub(crate) fn start() -> Result<TermInput> {
+        TermInput::reading(InputFd::new(), crossterm_next)
+    }
+
+    /// Starts reading the events `next` gives, which come from `fd`.
+    fn reading(
+        fd: InputFd,
+        mut next: impl FnMut() -> std::io::Result<Option<Event>> + Send + 'static,
+    ) -> Result<TermInput> {
         let (tx, events) = sync_channel(QUEUED);
         let stop = Arc::new(AtomicBool::new(false));
-        let fd = Arc::new(InputFd::new());
+        let fd = Arc::new(fd);
         let (nudge, nudged) = UnixStream::pair()?;
         // Neither end ever blocks: a full socket already wakes the reader.
         nudge.set_nonblocking(true)?;
@@ -94,7 +103,7 @@ impl TermInput {
         let (stopped, tty) = (stop.clone(), fd.clone());
         let reader = std::thread::Builder::new()
             .name("mlv-input".into())
-            .spawn(move || read_terminal(&tx, &stopped, &tty, &nudged, resized))?;
+            .spawn(move || read_terminal(&tx, &stopped, &tty, &nudged, resized, &mut next))?;
         Ok(TermInput { events, fd, stop, nudge, reader: Some(reader), hung_up: false })
     }
 
@@ -163,17 +172,18 @@ pub fn quiet_if_hung_up() {
 }
 
 /// The reader's thread: sends what the terminal gives to `tx` until `stop`
-/// or a hangup.
+/// or a hangup. `next` gives the events, crossterm's but in tests.
 fn read_terminal(
     tx: &SyncSender<std::io::Result<Event>>,
     stop: &AtomicBool,
     tty: &InputFd,
     nudged: &UnixStream,
     resized: UnixStream,
+    next: &mut impl FnMut() -> std::io::Result<Option<Event>>,
 ) {
     // What crossterm has already. Its first poll sets up its own handler of
     // SIGWINCH.
-    if !take(tx, stop) {
+    if !take_all(tx, stop, tty, next) {
         return;
     }
     // A resize reaches crossterm as SIGWINCH, on a socket of its own that
@@ -181,7 +191,7 @@ fn read_terminal(
     // too, after crossterm's, which was registered first: once the reader
     // wakes, the resize is there for crossterm to give.
     let resize = send_on_resize(&resized);
-    if let Err(e) = wait_and_take(tx, stop, tty, nudged) {
+    if let Err(e) = wait_and_take(tx, stop, tty, nudged, next) {
         let _ = tx.send(Err(e));
         crate::bell::wake();
     }
@@ -210,17 +220,30 @@ fn send_on_resize(socket: &UnixStream) -> Option<signal_hook::SigId> {
     unsafe { signal_hook::low_level::register(libc::SIGWINCH, send) }.ok()
 }
 
-/// Sends `tx` everything crossterm has or can read without waiting,
-/// ringing the interface's bell after each. False once the reader is to
-/// stop: told to, or its interface gone or the terminal failing.
-fn take(tx: &SyncSender<std::io::Result<Event>>, stop: &AtomicBool) -> bool {
+/// The next event crossterm has or can read without waiting.
+fn crossterm_next() -> std::io::Result<Option<Event>> {
+    match event::poll(Duration::ZERO) {
+        Ok(false) => Ok(None),
+        Ok(true) => event::read().map(Some),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sends `tx` every event `next` gives, ringing the interface's bell after
+/// each. False once the reader is to stop: told to, or its interface gone
+/// or the terminal failing.
+fn take(
+    tx: &SyncSender<std::io::Result<Event>>,
+    stop: &AtomicBool,
+    next: &mut impl FnMut() -> std::io::Result<Option<Event>>,
+) -> bool {
     loop {
         if stop.load(Ordering::Relaxed) {
             return false;
         }
-        let read = match event::poll(Duration::ZERO) {
-            Ok(false) => return true,
-            Ok(true) => event::read(),
+        let read = match next() {
+            Ok(None) => return true,
+            Ok(Some(e)) => Ok(e),
             Err(e) => Err(e),
         };
         let failed = read.is_err();
@@ -232,6 +255,33 @@ fn take(tx: &SyncSender<std::io::Result<Event>>, stop: &AtomicBool) -> bool {
     }
 }
 
+/// [`take`], and again while the terminal holds bytes nobody has read.
+/// crossterm reads at most 1 KiB of the terminal at each readiness and
+/// returns at the first event it makes of them; it reads on only at the
+/// next readiness, which input brings, and which the rest of a paste that
+/// has all arrived would wait for. Setting the terminal's attributes as
+/// they are wakes its readers as input does (see [`InputFd::wake_readers`]),
+/// crossterm's epoll among them. Until nothing is left, or a wake-up took
+/// nothing more.
+fn take_all(
+    tx: &SyncSender<std::io::Result<Event>>,
+    stop: &AtomicBool,
+    tty: &InputFd,
+    next: &mut impl FnMut() -> std::io::Result<Option<Event>>,
+) -> bool {
+    let mut left = usize::MAX;
+    loop {
+        if !take(tx, stop, next) {
+            return false;
+        }
+        let unread = tty.unread();
+        if unread == 0 || unread >= left || !tty.wake_readers() {
+            return true;
+        }
+        left = unread;
+    }
+}
+
 /// Sleeps until the terminal sends something new or hangs up, a resize, or
 /// a nudge, then takes what crossterm gives; until the reader is to stop.
 fn wait_and_take(
@@ -239,6 +289,7 @@ fn wait_and_take(
     stop: &AtomicBool,
     tty: &InputFd,
     nudged: &UnixStream,
+    next: &mut impl FnMut() -> std::io::Result<Option<Event>>,
 ) -> std::io::Result<()> {
     const TERMINAL: u64 = 0;
     const NUDGE: u64 = 1;
@@ -279,7 +330,7 @@ fn wait_and_take(
         let mut buf = [0u8; 64];
         // SAFETY: recv into a buffer of its length, without waiting.
         while unsafe { libc::recv(nudged.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
-        if !take(tx, stop) {
+        if !take_all(tx, stop, tty, next) {
             return Ok(());
         }
     }
@@ -289,6 +340,11 @@ impl Drop for TermInput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = (&self.nudge).write(&[1]);
+        // A reader waiting for room in a full queue, as when a key quit
+        // with the rest of a paste still coming, gives up once the queue
+        // goes: dropped with this, after the reader, it would wait for ever.
+        let (_, none) = sync_channel(0);
+        drop(std::mem::replace(&mut self.events, none));
         // A reader that may be caught in crossterm's loop is left to
         // memlive's exit; one that is not stops at once, before anything
         // else reads the terminal (the interface after the picker asks the
@@ -329,6 +385,29 @@ impl InputFd {
         let n = unsafe { libc::poll(&mut p, 1, 0) };
         n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
+
+    /// How many bytes the terminal holds that nobody has read.
+    fn unread(&self) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int, into `n`.
+        if unsafe { libc::ioctl(self.raw(), libc::FIONREAD, &mut n) } != 0 {
+            return 0;
+        }
+        n.max(0) as usize
+    }
+
+    /// Wakes whatever waits for the terminal's input, as input does: its
+    /// attributes set as they are, which the kernel's line discipline
+    /// follows with that wake-up (`n_tty_set_termios`), changing nothing
+    /// else. False when the terminal took no attributes.
+    fn wake_readers(&self) -> bool {
+        // SAFETY: termios is plain data, which tcgetattr fills before
+        // tcsetattr reads it.
+        unsafe {
+            let mut attrs: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(self.raw(), &mut attrs) == 0 && libc::tcsetattr(self.raw(), libc::TCSANOW, &attrs) == 0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +435,33 @@ mod tests {
         // SAFETY: fcntl on a descriptor number.
         let open = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) } != -1;
         assert!(open, "the socket closed as the signal let go of it");
+    }
+
+    /// A reader that waits for room in a full queue, its interface having
+    /// stopped taking events (as when a key quits with the rest of a paste
+    /// still coming), stops as its input is dropped, which waits for it.
+    #[test]
+    fn input_dropped_with_its_queue_full_lets_its_reader_go() {
+        use std::sync::atomic::AtomicUsize;
+        // The reader rings the bell after each event.
+        let _bell = crate::bell::tests_lock();
+        let (tty, _terminal) = UnixStream::pair().unwrap();
+        let given = Arc::new(AtomicUsize::new(0));
+        let counted = given.clone();
+        let input = TermInput::reading(InputFd(Some(tty.into())), move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Event::FocusGained))
+        })
+        .unwrap();
+        // The queue is full, and the reader holds one more event.
+        while given.load(Ordering::Relaxed) <= QUEUED {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (dropped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(input);
+            let _ = dropped.send(());
+        });
+        assert!(done.recv_timeout(Duration::from_secs(10)).is_ok(), "dropping the input waits for its reader");
     }
 }
