@@ -214,9 +214,12 @@ pub enum Loss {
     EbpfRing(Layer),
     /// An eBPF program lost a call's state between its entry and its return,
     /// or had no room to watch a process that shares the target's memory. A
-    /// state is lost when its map is full at the call's entry; for the heap
-    /// also when an exception raised inside an allocation call gave its state
-    /// up, and the call returned all the same. Heap calls count once per call
+    /// state is lost when its map is full at the call's entry, or when the
+    /// kernel skipped the program's run at the entry or at the return (it
+    /// runs no tracepoint program on a processor while another BPF program
+    /// or a map lookup by system call holds it); for the heap also when an
+    /// exception raised inside an allocation call gave its state up, and the
+    /// call returned all the same. Heap calls count once per call
     /// of the program: the calls the allocator makes inside one count with
     /// it, and none counts when a call it tail-called kept its state and
     /// reported the block.
@@ -345,7 +348,11 @@ impl Loss {
                     .into()
             }
             Loss::EbpfState(l) => {
-                format!("calls of {} lost between entry and return: the eBPF programs' state map was full", of(l))
+                format!(
+                    "calls of {} lost between entry and return: the eBPF programs' state map was full, or the kernel \
+                     did not run them at the call's entry or return",
+                    of(l)
+                )
             }
             Loss::EbpfInFlight(l) => {
                 format!("calls of {} in flight when tracing started, seen only at their return", of(l))

@@ -20,6 +20,7 @@ pub mod frameless;
 mod grace;
 pub mod inherit;
 pub mod inspect;
+mod mapped_array;
 mod ring;
 pub mod symbols;
 pub mod tracefs;
@@ -38,7 +39,7 @@ use std::collections::HashMap as StdHashMap;
 use std::num::NonZeroU32;
 use std::path::Path;
 
-use aya::maps::{Array, HashMap, Map, MapData, PerCpuArray};
+use aya::maps::{Array, HashMap, Map, MapData};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
@@ -52,6 +53,7 @@ use mlv_proc::target::Pin;
 
 use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
+use crate::mapped_array::MappedArray;
 use crate::ring::{Bell, Ring, Waiter};
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Translator};
@@ -1385,8 +1387,8 @@ impl Tracer {
         let ring = Ring::new(events)?;
         let waiter = Waiter::new(ring.fd())?;
         let bell = waiter.bell();
-        let rss = Array::<_, u64>::try_from(ebpf.take_map("RSS").context("RSS map")?)?;
-        let lost = PerCpuArray::<_, u64>::try_from(ebpf.take_map("LOST").context("LOST map")?)?;
+        let rss = MappedArray::new(ebpf.take_map("RSS").context("RSS map")?).context("RSS map")?;
+        let lost = MappedArray::new(ebpf.take_map("LOST").context("LOST map")?).context("LOST map")?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
         let symbols = Symbols::spawn(pid, cfg.pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
@@ -1686,8 +1688,9 @@ struct Reader {
     #[allow(dead_code, reason = "owns the attached programs")]
     ebpf: Ebpf,
     ring: Ring,
-    rss: Array<MapData, u64>,
-    lost: PerCpuArray<MapData, u64>,
+    /// Read in place, not by lookups (see `mapped_array`).
+    rss: MappedArray,
+    lost: MappedArray,
     /// State mode: the kernel's live blocks, and what the last scan found
     /// (address → size, time).
     live: Option<HashMap<MapData, u64, LiveBlock>>,
@@ -2307,7 +2310,7 @@ impl Reader {
     /// anything changed.
     fn read_counters(&mut self, rss_updates: &mut u64, lost_seen: &mut [u64; lost::SLOTS as usize]) -> bool {
         let now = mlv_core_clock();
-        let get = |i| self.rss.get(&i, 0).unwrap_or(0);
+        let get = |i| self.rss.get(i);
         let updates = get(rss::UPDATES);
         let mut moved = false;
         // After the program's end they may be another process's.
@@ -2319,7 +2322,7 @@ impl Reader {
             self.target().batch.push(Event::new(now, Source::Ebpf, body));
         }
         for slot in 0..lost::SLOTS {
-            let total: u64 = self.lost.get(&slot, 0).map(|v| v.iter().sum()).unwrap_or(0);
+            let total = self.lost.get(slot);
             let seen = &mut lost_seen[slot as usize];
             if total <= *seen {
                 continue;
@@ -2328,8 +2331,8 @@ impl Reader {
             *seen = total;
             moved = true;
             self.stats.lost.fetch_add(count, Ordering::Relaxed);
-            let at = self.lost.get(&(lost::SLOTS + slot), 0).ok().and_then(|v| v.iter().copied().max());
-            let ts = at.filter(|&t| t > 0 && t <= now).unwrap_or(now);
+            let at = self.lost.get(lost::SLOTS + slot);
+            let ts = if at > 0 && at <= now { at } else { now };
             let loss = ebpf_loss(slot);
             for p in self.followed.procs.values_mut() {
                 p.batch.push(Event::new(ts, Source::Ebpf, Body::Lost { loss, count }));

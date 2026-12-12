@@ -63,7 +63,7 @@ use aya_ebpf::helpers::{
     bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
-use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use mlv_ebpf_common::{
@@ -93,9 +93,10 @@ static LAST_SP: LruHashMap<u32, u64> = LruHashMap::with_max_entries(16384, 0);
 static EVENTS: RingBuf = RingBuf::with_byte_size(8 << 20, 0);
 
 /// Losses by kind, and the time of the latest of each (see
-/// `mlv_ebpf_common::lost`).
+/// `mlv_ebpf_common::lost`). One array for every CPU, which the user side
+/// maps into its memory and reads there (`BPF_F_MMAPABLE`).
 #[map]
-static LOST: PerCpuArray<u64> = PerCpuArray::with_max_entries(2 * lost::SLOTS, 0);
+static LOST: Array<u64> = Array::with_max_entries(2 * lost::SLOTS, BPF_F_MMAPABLE);
 
 /// What each thread of the watched processes was seen entering since
 /// tracing started, and its allocation calls without a state
@@ -107,9 +108,17 @@ static ENTERED: HashMap<u32, u64> = HashMap::with_max_entries(1 << 16, 1);
 
 /// The target's memory counters, latest values (see `mlv_ebpf_common::rss`).
 /// They change on almost every page fault, far too often to send each
-/// change; the user side reads them a few times per second instead.
+/// change; the user side reads them a few times per second instead, where
+/// it maps the array into its memory (`BPF_F_MMAPABLE`).
 #[map]
-static RSS: Array<u64> = Array::with_max_entries(rss::SLOTS, 0);
+static RSS: Array<u64> = Array::with_max_entries(rss::SLOTS, BPF_F_MMAPABLE);
+
+/// An array map the user side can map into its memory. It reads the
+/// counters there rather than by a system call: a lookup by system call
+/// raises the processor's count of BPF programs running until it returns,
+/// and the kernel skips every tracepoint program on that processor
+/// meanwhile, also while the reader is preempted in the lookup.
+const BPF_F_MMAPABLE: u32 = 1 << 10;
 
 #[map]
 static CONFIG: Array<Config> = Array::with_max_entries(1, 0);
@@ -202,16 +211,15 @@ fn wake_reader(tid: u32, tgid: u32) {
 #[inline(always)]
 fn count_lost(slot: u32) {
     if let Some(n) = LOST.get_ptr_mut(slot) {
-        // SAFETY: a slot of this CPU's copy. The add is atomic: a uprobe
-        // program preempted between reading and writing it, while another
-        // run on this CPU counts a loss too, would otherwise lose a count.
-        // Its result is not used, so the BPF target's plain atomic add does
-        // it, which every kernel with BPF ring buffers has.
+        // SAFETY: a slot of the map, which programs on every CPU add to at
+        // once: the add is atomic. Its result is not used, so the BPF
+        // target's plain atomic add does it, which every kernel with BPF
+        // ring buffers has.
         unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(n, 1) };
     }
     if let Some(t) = LOST.get_ptr_mut(lost::SLOTS + slot) {
-        // SAFETY: as above. Two programs on this CPU can only race to store
-        // two times a moment apart.
+        // SAFETY: as above. Programs that race store two times a moment
+        // apart.
         unsafe { *t = bpf_ktime_get_ns() };
     }
 }

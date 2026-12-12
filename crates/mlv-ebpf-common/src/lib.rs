@@ -291,7 +291,7 @@ pub mod rss {
     pub const SLOTS: u32 = 5;
 }
 
-/// Slots of the `LOST` per-CPU array map, one per kind of loss: slot `k` counts
+/// Slots of the `LOST` array map, one per kind of loss: slot `k` counts
 /// losses of that kind, and slot `SLOTS + k` holds the time of the latest
 /// (`bpf_ktime_get_ns`). A call is counted once, where it ends.
 pub mod lost {
