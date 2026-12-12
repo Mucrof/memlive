@@ -33,11 +33,11 @@ fn programs() -> Vec<(&'static str, &'static str)> {
     .collect()
 }
 
-/// Whether `program`, untraced, catches its three std::bad_alloc, with
-/// `parked` threads waiting inside operator new meanwhile.
-fn catches_on_its_own(program: &str, parked: usize) -> bool {
+/// Whether `program`, untraced, catches its three std::bad_alloc, run with
+/// `arg` (see `throws_and_catches`).
+fn catches_on_its_own(program: &str, arg: &str) -> bool {
     let mut child = Command::new(program)
-        .arg(parked.to_string())
+        .arg(arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -54,7 +54,15 @@ fn settle(p: &mut Pipeline, rx: &Receiver<Message>, time: Duration) {
 
 #[test]
 fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
-    throws_and_catches(0, TraceConfig::default());
+    throws_and_catches("0", TraceConfig::default());
+}
+
+/// A new handler that throws and catches an exception of its own, inside a
+/// probed operator new, which then tries again and returns a block: the
+/// block is traced, and the throws after go through as above.
+#[test]
+fn a_block_returned_after_an_exception_caught_inside_the_operator_is_traced() {
+    throws_and_catches("room", TraceConfig::default());
 }
 
 /// As above, with no room for the throwing operator's state in the table of
@@ -63,13 +71,13 @@ fn a_bad_alloc_thrown_through_a_probed_operator_is_caught() {
 /// all the same, and its entry keeps where the return address is apart.
 #[test]
 fn a_bad_alloc_thrown_with_the_table_of_calls_full_is_caught() {
-    throws_and_catches(8, TraceConfig { alloc_state_entries: Some(4), ..TraceConfig::default() });
+    throws_and_catches("8", TraceConfig { alloc_state_entries: Some(4), ..TraceConfig::default() });
 }
 
 /// Runs the throwing program built against each malloc library, traced with
-/// `config`, with `parked` threads waiting inside operator new while it
-/// throws.
-fn throws_and_catches(parked: usize, config: TraceConfig) {
+/// `config`, with `arg`: the number of threads waiting inside operator new
+/// while it throws, or `room` (see cpp/throwing.cpp).
+fn throws_and_catches(arg: &str, config: TraceConfig) {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
@@ -80,12 +88,12 @@ fn throws_and_catches(parked: usize, config: TraceConfig) {
     for (name, program) in programs() {
         // Without memlive first: some allocators abort rather than throw
         // (mimalloc's operator new calls abort when memory runs out).
-        if !catches_on_its_own(program, parked) {
+        if !catches_on_its_own(program, arg) {
             skip_part(Need::Platform, format!("{name}: its operator new aborts instead of throwing std::bad_alloc"));
             continue;
         }
         let mut child = Command::new(program)
-            .arg(parked.to_string())
+            .arg(arg)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -127,6 +135,16 @@ fn throws_and_catches(parked: usize, config: TraceConfig) {
             })
             .count();
         assert_eq!(kept, 100, "{name}: blocks of keep_one traced after the throws");
+        if arg == "room" {
+            let roomy = heap
+                .allocations()
+                .filter(|(_, al)| {
+                    al.size == 64 << 20
+                        && heap.stack(al.stack).and_then(|s| s.site()).is_some_and(|s| s.starts_with("roomy"))
+                })
+                .count();
+            assert_eq!(roomy, 1, "{name}: the block of roomy, returned after the catch inside its operator new");
+        }
         writeln!(stdin, "go").unwrap();
         line.clear();
         out.read_line(&mut line).unwrap();

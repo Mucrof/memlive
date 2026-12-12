@@ -652,6 +652,13 @@ fn is_unwinder(path: &str) -> bool {
     name.starts_with("libgcc_s.so") || name.starts_with("libunwind.so")
 }
 
+/// The libraries whose `__cxa_begin_catch` every C++ catch calls, by name:
+/// GNU's libstdc++ and LLVM's libc++abi, or libc++ with it inside.
+fn is_cxx_runtime(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    ["libstdc++.so", "libc++abi.so", "libc++.so"].iter().any(|n| name.starts_with(n))
+}
+
 /// Whether this processor signs return addresses: aarch64's pointer
 /// authentication, which code built with `-mbranch-protection` (Ubuntu's)
 /// uses. A function then saves its return address signed, and the repair that
@@ -672,7 +679,8 @@ pub fn signs_return_addresses() -> bool {
 
 /// Once C++'s operators new are probed at their return, puts
 /// `exception_raised` on `_Unwind_RaiseException` in the unwinding
-/// libraries `pid` maps that are not in `done`. Returns a warning if it could
+/// libraries `pid` maps that are not in `done`, and `exception_caught` on
+/// `__cxa_begin_catch` in its C++ runtimes. Returns a warning if one could
 /// not be put where it was needed.
 fn probe_exceptions(
     ebpf: &mut Ebpf,
@@ -686,26 +694,27 @@ fn probe_exceptions(
     if !operators {
         return None;
     }
-    let mut files: Vec<(String, FileId)> = Vec::new();
-    for m in mapped_files(pid, |m| is_unwinder(&m.name())) {
+    // Each with whether it unwinds, or is a C++ runtime.
+    let mut files: Vec<(String, FileId, bool)> = Vec::new();
+    for m in mapped_files(pid, |m| is_unwinder(&m.name()) || is_cxx_runtime(&m.name())) {
         if let Some(file) = probe_path(pid, &m)
             && let Some(id) = FileId::of(&file)
             && !done.contains(&id)
-            && !files.iter().any(|(_, f)| *f == id)
+            && !files.iter().any(|(_, f, _)| *f == id)
         {
-            files.push((file, id));
+            files.push((file, id, is_unwinder(&m.name())));
         }
     }
     if files.is_empty() {
         return None;
     }
     if signs_return_addresses() {
-        done.extend(files.iter().map(|(_, id)| *id));
-        return Some(
+        done.extend(files.iter().map(|(_, id, _)| *id));
+        return files.iter().any(|(_, _, unwinds)| *unwinds).then(|| {
             "this processor signs return addresses (pointer authentication): a C++ exception thrown inside a \
              probed operator new would end the program, which memlive cannot prevent here"
-                .into(),
-        );
+                .into()
+        });
     }
     let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
     let mut sink = match inherited {
@@ -713,15 +722,25 @@ fn probe_exceptions(
         None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid)?)),
     };
     let mut warning = None;
-    for (file, id) in files {
+    for (file, id, unwinds) in files {
         done.push(id);
-        let at = sink.locate(&file, &["_Unwind_RaiseException"]);
+        let (prog, symbol, otherwise) = if unwinds {
+            (
+                "exception_raised",
+                "_Unwind_RaiseException",
+                "a C++ exception thrown inside a probed operator new would end the program",
+            )
+        } else {
+            (
+                "exception_caught",
+                "__cxa_begin_catch",
+                "a probed operator new that catches a C++ exception inside would return its block untraced",
+            )
+        };
+        let at = sink.locate(&file, &[symbol]);
         let Some(Some(at)) = at.first().copied() else { continue };
-        if let Err(why) = sink.put(ebpf, &file, "exception_raised", "_Unwind_RaiseException", at, false) {
-            warning = Some(format!(
-                "a C++ exception thrown inside a probed operator new would end the program: {} ({why})",
-                shown_path(&file)
-            ));
+        if let Err(why) = sink.put(ebpf, &file, prog, symbol, at, false) {
+            warning = Some(format!("{otherwise}: {} ({why})", shown_path(&file)));
         }
     }
     if let Err(why) = sink.finish(pid) {
@@ -1718,7 +1737,8 @@ struct Reader {
     /// The C++ libraries whose operators new were looked at for frame
     /// pointers (see [`frameless`]).
     frameless_files: Vec<FileId>,
-    /// The unwinding libraries `exception_raised` was put on.
+    /// The unwinding libraries `exception_raised` was put on, and the C++
+    /// runtimes `exception_caught` was put on.
     unwinder_files: Vec<FileId>,
     /// The processes whose trampoline page is in the kernel side's `XOL`.
     trampolines: Vec<u32>,
@@ -2536,8 +2556,9 @@ mod tests {
         assert!(programs.iter().filter(|p| p.subprogram()).all(|p| !p.private_stack()), "subprograms are small");
         let uprobes: Vec<_> = programs.iter().filter(|p| p.preemptible()).collect();
         // The allocation and free probes, alloc_return, the annotation
-        // probes, the entry of C++'s operators new and exception_raised.
-        let expected = ALLOC_FUNCTIONS.len() + FREE_FUNCTIONS.len() + 1 + USDT_PROBES.len() + 2;
+        // probes, the entry of C++'s operators new, exception_raised and
+        // exception_caught.
+        let expected = ALLOC_FUNCTIONS.len() + FREE_FUNCTIONS.len() + 1 + USDT_PROBES.len() + 3;
         assert_eq!(uprobes.len(), expected, "every allocation probe, alloc_return and the annotation probes");
         assert_eq!(bpf_stack::private_stack_risk(OBJECT), None);
         // The analysis does see large stacks: the tracepoint programs, which
