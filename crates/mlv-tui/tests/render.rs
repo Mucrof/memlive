@@ -49,7 +49,11 @@ fn sample_events() -> Vec<Event> {
         vma(0x7f00_1002_8000, 0x7f00_101b_0000, "r-xp", 22, Some("/usr/lib/libc.so.6")),
         vma(0x7ffc_0000_0000, 0x7ffc_0002_1000, "rw-p", 0, Some("[stack]")),
         Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
-        Event::new(1, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+        Event::new(
+            1,
+            Source::ProcPoll,
+            Body::Counters(Box::new(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+        ),
     ]
 }
 
@@ -739,7 +743,8 @@ fn recent_accesses_color_cells_by_age_and_say_what_is_not_tracked() {
     let mut app = sample_app();
     let base = 0x7f00_0000_0000u64;
     let round = |s: u64, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
-        let body = Body::Accesses { start: base, end: base + 0x21000, tracked, accessed };
+        let body =
+            Body::Accesses(Box::new(mlv_core::AccessRound { start: base, end: base + 0x21000, tracked, accessed }));
         Event::new(s * 1_000_000_000, Source::PageScan, body)
     };
     app.ingest(Message::Events(vec![
@@ -805,7 +810,7 @@ fn an_exec_is_named_in_the_header_and_marked_on_the_timeline() {
     app.ingest(Message::Events(vec![
         at(2_000_000_000, Body::unmap(0, u64::MAX)),
         at(2_000_000_000, Body::Exec { name: "worker".into() }),
-        at(4_000_000_000, Body::Counters(Counters { rss: 4 << 20, threads: 1, ..Default::default() })),
+        at(4_000_000_000, Body::Counters(Box::new(Counters { rss: 4 << 20, threads: 1, ..Default::default() }))),
     ]));
     let screen = render(&mut app, 120, 30);
     assert!(screen.lines().next().is_some_and(|l| l.contains("⇒ worker")), "the header names the new program");
@@ -930,7 +935,7 @@ fn a_traced_mapping_says_who_made_it() {
     app.ingest(Message::Events(vec![
         traced(Body::Stack { id: 2, frames: vec![0x5555_5555_6100, 0x5555_5555_6200], cut: false }),
         traced(Body::StackNames { id: 2, names: vec!["map_tiles(int)".into(), "main".into()] }),
-        traced(Body::Map { vma: region, stack: 2 }),
+        traced(Body::Map { vma: Box::new(region), stack: 2 }),
     ]));
     app.jump_to(0x7f00_2000_0000);
     let screen = render(&mut app, 160, 40);
@@ -1160,7 +1165,11 @@ fn text_from_the_program_cannot_drive_the_terminal() {
         Event::new(2, Source::Agent, Body::StackNames { id: 1, names: vec![hostile.into(), hostile.into()] }),
         Event::new(3, Source::Agent, Body::Alloc { addr: 0x5555_5557_0010, size: 64, stack: 1 }),
         Event::new(4, Source::Agent, Body::Mark { label: hostile.into() }),
-        Event::new(4, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+        Event::new(
+            4,
+            Source::ProcPoll,
+            Body::Counters(Box::new(Counters { rss: 3 << 20, threads: 1, ..Default::default() })),
+        ),
     ]));
     let mut shown = 0;
     for tab in Tab::ALL {

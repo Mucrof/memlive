@@ -719,7 +719,7 @@ mod tests {
         procs.relay().unwrap();
         bell.arm();
         let rss = Counters { rss: 1 << 20, ..Default::default() };
-        tx.send(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::Counters(rss))])).unwrap();
+        tx.send(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::Counters(Box::new(rss)))])).unwrap();
         let t = Instant::now();
         bell.wait(Some(Duration::from_secs(10)), quiet.as_raw_fd());
         assert!(t.elapsed() < Duration::from_secs(5), "the message did not ring the bell");

@@ -61,9 +61,11 @@ fn session(n: usize, seed: u64) -> Vec<Event> {
             7 => Body::ThreadStart { tid: 100 + rng.below(8) as u32, name: format!("t{}", rng.below(5)).into() },
             8 => Body::ThreadExit { tid: 100 + rng.below(8) as u32 },
             _ if i % 97 == 0 => Body::Mark { label: format!("mark {i}").into() },
-            _ => {
-                Body::Counters(Counters { rss: rng.below(1 << 30), threads: rng.below(8) as u32, ..Default::default() })
-            }
+            _ => Body::Counters(Box::new(Counters {
+                rss: rng.below(1 << 30),
+                threads: rng.below(8) as u32,
+                ..Default::default()
+            })),
         };
         events.push(Event::new(ts, Source::ProcPoll, body));
     }
@@ -200,7 +202,7 @@ fn keyframes_are_spaced_by_the_frames_of_the_call_stacks() {
         .map(|id| Event::new(1_000, Source::Agent, Body::Stack { id: id * 2, frames: frames(id), cut: false }))
         .collect();
     events.extend(
-        (0..20_000u64).map(|i| Event::new(2_000 + i * 10_000, Source::ProcPoll, Body::Counters(Counters::default()))),
+        (0..20_000u64).map(|i| Event::new(2_000 + i * 10_000, Source::ProcPoll, Body::Counters(Box::default()))),
     );
     for (name, outside) in [("spacing", false), ("spacing-outside", true)] {
         let path = temp_path(name);
@@ -1144,7 +1146,7 @@ fn growing(seconds: u64, step: u64) -> Vec<Message> {
             let rss = i * step;
             let start = BASE + i * 0x10_0000;
             Message::Events(vec![
-                Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss, ..Default::default() })),
+                Event::new(ts, Source::ProcPoll, Body::Counters(Box::new(Counters { rss, ..Default::default() }))),
                 Event::new(ts + 1, Source::ProcPoll, Body::map(vma(start, start + 0x1000, "rw-p"))),
             ])
         })
@@ -1257,7 +1259,7 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
     let at = |ts_ms: u64, tid: u32, body| Event { ts_ns: ts_ms * 1_000_000, tid, src: Source::Ebpf, body };
     let events = vec![
         at(1, 1, Body::HeapTraced { from_start: true }),
-        at(1, 1, Body::Counters(Counters { rss: 4096, ..Default::default() })),
+        at(1, 1, Body::Counters(Box::new(Counters { rss: 4096, ..Default::default() }))),
         at(2, 1, Body::ThreadStart { tid: 7, name: "worker".into() }),
         at(3, 7, Body::Alloc { addr: 0x1000, size: 64, stack: 0 }),
         at(5, 1, Body::ThreadRename { tid: 7, name: "worker \"two\"".into() }),
@@ -1265,7 +1267,7 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
         at(7, 1, Body::Fork { child: 99, name: "child".into() }),
         at(8, 1, Body::ThreadExit { tid: 7 }),
         at(9, 1, Body::ThreadStart { tid: 8, name: "late".into() }),
-        at(250, 1, Body::Counters(Counters { rss: 8192, ..Default::default() })),
+        at(250, 1, Body::Counters(Box::new(Counters { rss: 8192, ..Default::default() }))),
     ];
     let path = temp_path("chrome");
     write(&path, &events);

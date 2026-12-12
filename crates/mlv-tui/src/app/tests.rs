@@ -551,7 +551,7 @@ fn periodic_samples_wait_for_the_next_frame() {
     assert_eq!(app.shown_key(), shown, "a periodic sample asked for a frame at once");
     assert_ne!(app.live_generation(), live, "the present's events did not count the sample");
     let rss = mlv_core::Counters { rss: 1 << 20, ..Default::default() };
-    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(rss))]));
+    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(Box::new(rss)))]));
     assert_ne!(app.shown_key(), shown, "new counters wait for the next frame");
     let shown = app.shown_key();
     app.set_status("something to say");
@@ -582,7 +582,7 @@ fn paused_the_present_waits_for_the_next_frame() {
     app.handle_key(key(KeyCode::Char(' ')));
     let (shown, live) = (app.shown_key(), app.live_generation());
     let rss = mlv_core::Counters { rss: 1 << 20, ..Default::default() };
-    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(rss))]));
+    app.ingest(Message::Events(vec![Event::new(7, Source::ProcPoll, Body::Counters(Box::new(rss)))]));
     assert_eq!(app.shown_key(), shown, "the paused view changed");
     assert_ne!(app.live_generation(), live, "the present's change went unnoticed");
 }

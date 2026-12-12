@@ -715,7 +715,7 @@ mod tests {
             Body::Stack { id: 3, frames: vec![0x10, 0x20], cut: false },
             Body::StackNames { id: 3, names: vec!["make_a".into(), "main".into()] },
             Body::Usage(Vec::new()),
-            Body::Counters(mlv_core::Counters { rss: 5, ..Default::default() }),
+            Body::Counters(Box::new(mlv_core::Counters { rss: 5, ..Default::default() })),
             Body::map(vma),
             Body::Fork { child: 9, name: "child".into() },
         ];

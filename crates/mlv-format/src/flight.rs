@@ -378,7 +378,11 @@ mod tests {
     }
 
     fn counters(ts: u64, rss: u64) -> Event {
-        Event::new(ts, mlv_core::Source::ProcPoll, Body::Counters(mlv_core::Counters { rss, ..Default::default() }))
+        Event::new(
+            ts,
+            mlv_core::Source::ProcPoll,
+            Body::Counters(Box::new(mlv_core::Counters { rss, ..Default::default() })),
+        )
     }
 
     /// A threshold fires when crossed upwards, and again only after the

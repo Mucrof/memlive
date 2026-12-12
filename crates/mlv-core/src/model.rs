@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::contents::Capture;
-use crate::event::{Body, Counters, Event, ExitInfo, Source, VmaUsage};
+use crate::event::{AccessRound, Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
 use crate::ledger::{Collector, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
@@ -387,7 +387,7 @@ impl Model {
                 let call = if vma.name.as_deref() == Some("[heap]") { MapCall::Brk } else { MapCall::Mmap };
                 let made =
                     traced.then_some(Origin { start: 0, end: 0, call, stack: *stack, tid: event.tid, ts_ns: ts });
-                self.map(vma.clone(), ts, !traced, made);
+                self.map(Vma::clone(vma), ts, !traced, made);
                 if traced && !self.lean {
                     self.heap.mark_fresh(vma.start, vma.end);
                 }
@@ -425,7 +425,8 @@ impl Model {
                 }
                 false
             }
-            Body::Accesses { start, end, tracked, accessed } => {
+            Body::Accesses(round) => {
+                let AccessRound { start, end, tracked, accessed } = &**round;
                 // Runs are sorted and disjoint: give each mapping its own.
                 let within = |runs: &'_ [(u64, u64)], s: u64, e: u64| {
                     let first = runs.partition_point(|r| r.1 <= s);
@@ -443,7 +444,7 @@ impl Model {
                 false
             }
             Body::Counters(c) => {
-                self.counters = *c;
+                self.counters = **c;
                 false
             }
             Body::Rss { file, anon, swap, shmem } => {
@@ -1965,7 +1966,8 @@ mod tests {
         let mut m = Model::default();
         m.apply(at(10, Body::map(anon(0x1000, 0x9000, "rw-p"))));
         let round = |ts, tracked: Vec<(u64, u64)>, accessed: Vec<(u64, u64)>| {
-            Event::new(ts, Source::PageScan, Body::Accesses { start: 0x1000, end: 0x9000, tracked, accessed })
+            let round = AccessRound { start: 0x1000, end: 0x9000, tracked, accessed };
+            Event::new(ts, Source::PageScan, Body::Accesses(Box::new(round)))
         };
         m.apply(round(20, vec![(0x1000, 0x5000)], vec![(0x2000, 0x3000)]));
         m.apply(round(30, vec![(0x1000, 0x3000), (0x6000, 0x7000)], vec![(0x1000, 0x2000)]));

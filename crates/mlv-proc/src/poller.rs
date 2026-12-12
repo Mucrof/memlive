@@ -681,7 +681,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         && status.counters != st.counters
     {
         st.counters = status.counters;
-        events.push(ev(Body::Counters(status.counters)));
+        events.push(ev(Body::Counters(Box::new(status.counters))));
     }
 
     if let Some(every) = cfg.smaps_interval

@@ -51,7 +51,7 @@ fn events() -> Vec<Event> {
                 stack: mlv_core::heap::NO_STACK,
             },
             _ if i % 500 == 4 => Body::Mark { label: format!("phase {}", i / 500).into() },
-            _ => Body::Counters(Counters { rss: 1 << 20 | i, ..Counters::default() }),
+            _ => Body::Counters(Box::new(Counters { rss: 1 << 20 | i, ..Counters::default() })),
         };
         out.push(Event { tid: 1 + (i % 3) as u32, ..Event::new(ts, Source::Agent, body) });
     }

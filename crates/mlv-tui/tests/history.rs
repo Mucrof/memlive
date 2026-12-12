@@ -26,7 +26,11 @@ fn session() -> Vec<Event> {
         let ts = SEC + i * SEC;
         let start = 0x10000 * (i + 1);
         v.push(Event::new(ts, Source::ProcPoll, Body::map(vma(start, start + 0x8000))));
-        v.push(Event::new(ts, Source::ProcPoll, Body::Counters(Counters { rss: (i + 1) << 20, ..Default::default() })));
+        v.push(Event::new(
+            ts,
+            Source::ProcPoll,
+            Body::Counters(Box::new(Counters { rss: (i + 1) << 20, ..Default::default() })),
+        ));
         if i == 6 {
             v.push(Event::new(ts + 1, Source::ProcPoll, Body::unmap(0x30000, 0x8000)));
         }
@@ -252,7 +256,7 @@ fn a_paused_screen_does_not_change_while_the_present_does() {
             Event::new(ts, Source::PageScan, Body::PageRuns { start, end: start + 0x10000, runs }),
         );
         let rss = Counters { rss: 50 << 20, ..Default::default() };
-        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(rss)));
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(Box::new(rss))));
     }
     let (panel_after, after) = split_screen(&screen(&mut app));
     assert_eq!(before, after, "the paused map changed");
@@ -286,7 +290,7 @@ fn t_holds_the_timeline_still_while_paused() {
     for i in 0..10u64 {
         let ts = 12 * SEC + i * SEC;
         let rss = Counters { rss: (50 + i) << 20, ..Default::default() };
-        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(rss)));
+        feed(&mut app, &mut writer, Event::new(ts, Source::ProcPoll, Body::Counters(Box::new(rss))));
     }
     let (panel_after, _) = split_screen(&screen(&mut app));
     assert_eq!(panel_before, panel_after, "the held timeline moved");

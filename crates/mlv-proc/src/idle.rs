@@ -611,7 +611,8 @@ fn watch_accesses(
                         return;
                     }
                 }
-                let body = Body::Accesses { start, end, tracked: r.tracked, accessed: r.accessed };
+                let round = mlv_core::AccessRound { start, end, tracked: r.tracked, accessed: r.accessed };
+                let body = Body::Accesses(Box::new(round));
                 if tx.send(Message::Events(vec![Event::new(ts, Source::PageScan, body)])).is_err() {
                     return;
                 }

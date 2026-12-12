@@ -20,6 +20,15 @@ use crate::vma::{Perms, Vma};
 use crate::walk::HeapWalk;
 
 /// One observation about the target.
+///
+/// An event takes 64 bytes. It is moved several times on its way (the
+/// reader of the agent's rings, the sequencer, the recorder, the
+/// interface), millions of times a second, so the bodies that would make
+/// every event larger are boxed: a mapping, the process's counters and a
+/// round of access heat. They are rare beside the allocator's events.
+/// postcard and JSON write a box as the value it holds, and a variant
+/// holding a structure as a variant with that structure's fields: boxing
+/// changes neither recordings nor the wire.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// CLOCK_MONOTONIC nanoseconds at the moment the change took effect, or,
@@ -51,6 +60,15 @@ pub enum Source {
     /// The heap walker, which reads glibc's own records of the heap while the
     /// program's threads are stopped.
     Walker,
+}
+
+/// A round of idle page tracking over `[start, end)` (see [`Body::Accesses`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccessRound {
+    pub start: u64,
+    pub end: u64,
+    pub tracked: Vec<(u64, u64)>,
+    pub accessed: Vec<(u64, u64)>,
 }
 
 /// Process-wide memory counters from `/proc/<pid>/status`.
@@ -193,7 +211,7 @@ pub enum Body {
     /// as root, the preload agent in a launched program), and
     /// [`crate::heap::NO_STACK`] for a change found in /proc.
     Map {
-        vma: Vma,
+        vma: Box<Vma>,
         stack: StackId,
     },
     /// `[start, start + len)` is no longer mapped. Partially covered mappings
@@ -214,7 +232,7 @@ pub enum Body {
     /// A complete smaps sample. It replaces the previous sample; mappings
     /// that changed since are simply missing until the next one.
     Usage(Vec<VmaUsage>),
-    Counters(Counters),
+    Counters(Box<Counters>),
     ThreadStart {
         tid: u32,
         name: Arc<str>,
@@ -417,12 +435,7 @@ pub enum Body {
     /// time. Nothing is known of the other pages of the range: not in RAM,
     /// shared with another process (whose accesses would count as well), or not
     /// watched long enough yet. Both lists are sorted and disjoint.
-    Accesses {
-        start: u64,
-        end: u64,
-        tracked: Vec<(u64, u64)>,
-        accessed: Vec<(u64, u64)>,
-    },
+    Accesses(Box<AccessRound>),
     /// Which pages of `[start, end)` in RAM share their frame with other
     /// mappings (the copy-on-write view): runs of pages with the number of
     /// mappings of their frames, a [`crate::pages::Sharers`] code. Pages of the
@@ -463,7 +476,7 @@ pub enum Body {
 impl Body {
     /// A mapping found in /proc, with no call stack.
     pub fn map(vma: Vma) -> Body {
-        Body::Map { vma, stack: NO_STACK }
+        Body::Map { vma: Box::new(vma), stack: NO_STACK }
     }
 
     /// A removal found in /proc (or made by no particular call, as when the
@@ -617,6 +630,13 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body larger than the others makes every event larger: such a body
+    /// is boxed (see [`Event`]).
+    #[test]
+    fn an_event_takes_64_bytes() {
+        assert_eq!(size_of::<Event>(), 64);
+    }
 
     /// Statuses as `wait` and the kernel give them, and their words.
     #[test]

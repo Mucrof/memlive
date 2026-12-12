@@ -66,7 +66,7 @@ struct Held {
     event: Event,
 }
 
-/// Most events an emptied run keeps room for (about 2 MiB of them).
+/// Most events an emptied run keeps room for (about 1.5 MiB of them).
 const KEEP_RUN_ROOM: usize = 1 << 14;
 
 /// Events are held in runs, each sorted by key, and released by merging
@@ -208,7 +208,7 @@ impl Sequencer {
                 PeekMut::pop(top);
                 // An emptied run is used again, and would keep the room of
                 // the most it ever held: a burst fills one run with most of
-                // a window (hundreds of thousands of events, 120 bytes
+                // a window (hundreds of thousands of events, 96 bytes
                 // each), which then stayed allocated for good.
                 if self.runs[r].capacity() > KEEP_RUN_ROOM {
                     self.runs[r] = VecDeque::new();

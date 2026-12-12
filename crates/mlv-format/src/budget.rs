@@ -90,7 +90,7 @@ pub(crate) fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> R
 /// The most the meter charges a byte of a payload, with what is made of
 /// it. Charged most for their size are the events that say least, six
 /// bytes stored, each charged its stored form and the event made of it,
-/// about 200 bytes, and empty names, one byte each, charged a pointer and
+/// about 130 bytes, and empty names, one byte each, charged a pointer and
 /// a shared string's counts, 32 bytes.
 pub(crate) const MOST_PER_BYTE: u64 = 64;
 

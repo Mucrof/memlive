@@ -180,7 +180,9 @@ fn process_events() -> Vec<Event> {
     ]);
     // Recent accesses: two rounds of idle page tracking over the heap.
     let accesses = |ts: u64, accessed: Vec<(u64, u64)>| {
-        let body = Body::Accesses { start: HEAP, end: HEAP_END, tracked: vec![(HEAP, HEAP + 64 * K)], accessed };
+        let round =
+            mlv_core::AccessRound { start: HEAP, end: HEAP_END, tracked: vec![(HEAP, HEAP + 64 * K)], accessed };
+        let body = Body::Accesses(Box::new(round));
         at(ts, Source::PageScan, body)
     };
     events
@@ -206,13 +208,13 @@ fn process_events() -> Vec<Event> {
     events.push(at(
         30 * S,
         Source::ProcPoll,
-        Body::Counters(Counters {
+        Body::Counters(Box::new(Counters {
             rss: 3 << 20,
             rss_anon: 2 << 20,
             rss_file: 1 << 20,
             threads: 3,
             ..Default::default()
-        }),
+        })),
     ));
     events.sort_by_key(|e| e.ts_ns);
     events
@@ -577,7 +579,11 @@ fn with_marks(app: &mut App) {
         .map(|k| at(31 * S + k * S / 4, Source::Agent, Body::Mark { label: format!("phase {k} done").into() }))
         .collect();
     events.push(at(43 * S + S / 8, Source::Launcher, Body::Mark { label: "mark 1".into() }));
-    events.push(at(56 * S, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, ..Default::default() })));
+    events.push(at(
+        56 * S,
+        Source::ProcPoll,
+        Body::Counters(Box::new(Counters { rss: 3 << 20, ..Default::default() })),
+    ));
     events.sort_by_key(|e| e.ts_ns);
     app.ingest(Message::Events(events));
 }
@@ -643,7 +649,7 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     events.extend([
         at(31 * S, Source::Launcher, Body::Mark { label: "mark 1".into() }),
         at(31 * S, Source::Launcher, Body::Contents(Arc::new(capture))),
-        at(33 * S, Source::ProcPoll, Body::Counters(Counters { rss: 3 << 20, ..Default::default() })),
+        at(33 * S, Source::ProcPoll, Body::Counters(Box::new(Counters { rss: 3 << 20, ..Default::default() }))),
     ]);
     let path = std::env::temp_dir().join(format!("memlive-frames-{}-contents.mlvr", std::process::id()));
     let origin = mlv_format::Origin { tool: "test".into(), ..Default::default() };

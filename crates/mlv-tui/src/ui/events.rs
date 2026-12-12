@@ -105,7 +105,7 @@ pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::HeapWalk(_)
         | Body::PoolAlloc { .. }
         | Body::PoolFree { .. }
-        | Body::Accesses { .. }
+        | Body::Accesses(_)
         | Body::Sharing { .. } => ("", Color::Reset, String::new()),
         Body::HeapTraced { from_start: false } => {
             ("heap  ", Color::Yellow, "allocation tracing started (earlier blocks are unknown)".into())

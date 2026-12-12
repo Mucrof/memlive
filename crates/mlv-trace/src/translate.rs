@@ -541,7 +541,7 @@ impl Translator {
                 if r.flags & FLAG_IN_ALLOCATOR != 0 && anonymous {
                     vma.kind = VmaKind::Malloc;
                 }
-                push(r.ts_ns, Body::Map { vma, stack });
+                push(r.ts_ns, Body::Map { vma: Box::new(vma), stack });
             }
             kind::FREE => {
                 let size = match a[2] {
@@ -589,7 +589,7 @@ impl Translator {
                             name: Some(name),
                             kind,
                         };
-                        push(r.ts_ns, Body::Map { vma: heap, stack });
+                        push(r.ts_ns, Body::Map { vma: Box::new(heap), stack });
                     } else if new_end < old_end {
                         push(r.entry_ns, Body::Unmap { start: new_end, len: old_end - new_end, stack });
                     }
