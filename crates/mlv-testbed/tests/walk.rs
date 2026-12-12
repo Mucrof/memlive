@@ -709,7 +709,7 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
 /// Every try of the walk at attach counts against its 100 ms. A thread arena
 /// whose lock looks held at every try (the program sets its lock word, which no
 /// thread then takes: the thread that uses the arena waits for ever), in a
-/// program of 500 threads, so that each try stops and lets go of them all: the
+/// program of 100 threads, so that each try stops and lets go of them all: the
 /// walk tries again while those tries take half the bound at most, then walks
 /// the arenas not locked and names the locked one, and the program stood still
 /// 100 ms at most in all, as it sees it and as the walk says. Were each of the
@@ -723,9 +723,14 @@ fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
     use mlv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
+    // Few enough that a try takes a few milliseconds. The walk tries again
+    // only while the tries so far and the next, counted as long as this one,
+    // fit in half the bound: a first try of a quarter of it at most, which
+    // stopping 500 threads alone exceeds on a slow machine.
+    const THREADS: usize = 100;
     let mut child = Reap(
         Command::new(heap_cases)
-            .args(["threads", "tick", "idle=500"])
+            .args(["threads".to_string(), "tick".to_string(), format!("idle={THREADS}")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
