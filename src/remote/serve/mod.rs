@@ -387,6 +387,21 @@ fn admitted(stream: &UnixStream) -> Result<u32, String> {
 /// target's children.
 pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
     let ServeArgs { socket, stay, follow_forks } = args;
+    let started = matches!(what, Served::Started(..));
+    // A handler rather than ignoring the signals: a program serve starts
+    // gets their default actions back when it executes. In place before
+    // serve starts the program: the wait for the first viewer, which may
+    // be long, ends at a signal too.
+    // SAFETY: the handler only reads and stores atomics, which is
+    // async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+        if started {
+            libc::signal(libc::SIGQUIT, on_interrupt as *const () as libc::sighandler_t);
+        }
+    }
+    // Told to stop, or its terminal closed, serve stops in any case.
+    crate::signals::leave_on(&INTERRUPTED, &[libc::SIGTERM, libc::SIGHUP]);
     let (pid, mut target, launch) = match what {
         Served::Running(pid, target) => (pid, target, None),
         Served::Started(command, args) => {
@@ -400,7 +415,6 @@ pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
     // stops a thread by the pid once it has ended (see `Pin::guard`).
     let pin = Arc::new(target::Pin::new(pid).with_context(|| format!("holding process {pid}"))?);
     pin.guard();
-    let started = launch.is_some();
     let path = socket.unwrap_or_else(|| default_socket(pid));
     let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
     if started {
@@ -413,29 +427,37 @@ pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
     } else {
         eprintln!("memlive serves pid {pid}; view it as yourself with:\n  memlive view {}", path.display());
     }
+    // Until told to stop, which ends serve at once: a program it started is
+    // held still, and never runs.
+    listener.set_nonblocking(true)?;
     let (first, peer) = loop {
-        let (stream, _) = listener.accept().context("waiting for a viewer")?;
-        match admitted(&stream) {
-            Ok(peer) => break (stream, peer),
-            Err(why) => eprintln!("{why}"),
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                match admitted(&stream) {
+                    Ok(peer) => break (stream, peer),
+                    Err(why) => eprintln!("{why}"),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if INTERRUPTED.load(Ordering::Relaxed) {
+                    let _ = mlv_format::output::as_owner(invoking_user(), || std::fs::remove_file(&path));
+                    let name = mlv_core::text::printable(&target.name);
+                    eprintln!(
+                        "interrupted before a viewer connected; {}",
+                        if started { format!("{name} was never started") } else { "nothing was collected".into() }
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e).context("waiting for a viewer"),
         }
     };
 
     if started {
         PROGRAM_RUNS.store(true, Ordering::Relaxed);
     }
-    // A handler rather than ignoring the signals: a program serve starts
-    // gets their default actions back when it executes.
-    // SAFETY: the handler only reads and stores atomics, which is
-    // async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
-        if started {
-            libc::signal(libc::SIGQUIT, on_interrupt as *const () as libc::sighandler_t);
-        }
-    }
-    // Told to stop, or its terminal closed, serve stops in any case.
-    crate::signals::leave_on(&INTERRUPTED, &[libc::SIGTERM, libc::SIGHUP]);
     // The terminal's settings, to put back once the program is gone: an
     // interactive one stopped while it reads a line leaves it raw.
     let terminal = started.then(saved_terminal).flatten();
@@ -472,7 +494,6 @@ pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
         eprintln!("{}", mlv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.
-    listener.set_nonblocking(true)?;
     let accepting = Arc::new(AtomicBool::new(true));
     let acceptor = {
         let (server, accepting) = (server.clone(), accepting.clone());

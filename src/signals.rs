@@ -11,6 +11,12 @@
 //! event loop (through `mlv_tui::LEAVE`), and `record` and `serve` through
 //! their own loops.
 //!
+//! The handler is in place before memlive starts a program
+//! ([`from_the_start`]). A signal that comes while memlive prepares the
+//! program has it never run ([`asked_to_leave`]); one that comes after,
+//! before the mode gives its flag, sets that flag once given, and the mode
+//! stops at once, as for a signal that comes later.
+//!
 //! A terminal that hangs up also leaves its descriptors dead. The interface
 //! notices that directly, since it polls its terminal for the hang-up, and
 //! the flag backs that up. Its input library, which reads a dead terminal
@@ -25,10 +31,20 @@ static FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
 /// The signal that set the flag last (0 before any).
 static RECEIVED: AtomicI32 = AtomicI32::new(0);
 
-/// Has `flag` set when one of `signals` arrives. A signal ignored when
-/// memlive started (`nohup` ignores SIGHUP) stays ignored.
+/// The flag of [`from_the_start`], until a mode gives its own.
+static STARTING: AtomicBool = AtomicBool::new(false);
+
+/// Has `flag` set when one of `signals` arrives, and at once if one has
+/// arrived already: a mode that gives its own flag acts on a signal taken
+/// under the flag given before. A signal ignored when memlive started
+/// (`nohup` ignores SIGHUP) stays ignored.
 pub fn leave_on(flag: &'static AtomicBool, signals: &[libc::c_int]) {
-    FLAG.store(flag as *const AtomicBool as *mut AtomicBool, Ordering::Release);
+    // In one order with the handler's: a signal that comes meanwhile, on
+    // any thread, either finds this flag or is found here.
+    FLAG.store(flag as *const AtomicBool as *mut AtomicBool, Ordering::SeqCst);
+    if RECEIVED.load(Ordering::SeqCst) != 0 {
+        flag.store(true, Ordering::Relaxed);
+    }
     for &signal in signals {
         // SAFETY: sigaction with valid structures; the handler only stores
         // into atomics, sends a byte and reads this thread's errno.
@@ -47,19 +63,37 @@ pub fn leave_on(flag: &'static AtomicBool, signals: &[libc::c_int]) {
 }
 
 extern "C" fn on_signal(signal: libc::c_int) {
-    // SAFETY: errno is this thread's; the flag is static, set with Release.
+    // SAFETY: errno is this thread's; the flag is static.
     unsafe {
         let errno = *libc::__errno_location();
-        RECEIVED.store(signal, Ordering::Relaxed);
+        RECEIVED.store(signal, Ordering::SeqCst);
         if signal == libc::SIGHUP {
             mlv_tui::quiet_if_hung_up();
         }
-        if let Some(flag) = FLAG.load(Ordering::Acquire).as_ref() {
+        if let Some(flag) = FLAG.load(Ordering::SeqCst).as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
         mlv_tui::wake();
         *libc::__errno_location() = errno;
     }
+}
+
+/// Takes SIGTERM, SIGHUP and SIGINT before memlive starts a program, for
+/// memlive to act on once it has prepared the program ([`asked_to_leave`]),
+/// or for the mode once it gives its own flag to [`leave_on`]. Their
+/// default action would end memlive while it prepared the program, or held
+/// it before it runs, before any recording or log could say why. The
+/// program memlive holds has the handler until it executes, which gives it
+/// the default actions back.
+pub fn from_the_start() {
+    leave_on(&STARTING, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
+}
+
+/// Whether a signal has asked memlive to leave (see [`from_the_start`]),
+/// asked once memlive has prepared the program it starts: if one has, the
+/// program, held, never runs.
+pub fn asked_to_leave() -> bool {
+    RECEIVED.load(Ordering::SeqCst) != 0
 }
 
 /// Why memlive stopped, when it was not its user's choice: a terminal that

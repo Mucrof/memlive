@@ -163,6 +163,8 @@ temporary directory, or where `--socket PATH` says.
 - `serve` ends with its last viewer, and ends a program it started.
   `--stay` keeps it collecting for a viewer to come back; Ctrl-C then ends
   it.
+- Before the first viewer connects, Ctrl-C, SIGTERM or the terminal closing
+  ends `serve` at once, and a program it was to start never runs.
 - With `-f`, the viewers follow the program's children through `serve`.
 - `memlive view --record FILE` records what a viewer shows.
 
@@ -652,6 +654,10 @@ file).
 Stopped by SIGTERM or by its terminal closing, memlive ends as when you
 quit: recordings are finished, and a program it started is ended. Under
 `nohup`, `memlive record` goes on when its terminal closes.
+
+Stopped so, or by Ctrl-C, while `run` or `record` still prepares the
+program it was given, memlive never starts it and records nothing: it
+says "interrupted before NAME was started", in the log of `--log` too.
 
 ## Options and environment
 

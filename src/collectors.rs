@@ -571,6 +571,28 @@ pub(super) fn prepare_launch(
     Ok(Launch { held, agent, allocator_objects, program: program_file, notes })
 }
 
+/// Ends the program `launch` holds without letting it run, a signal having
+/// asked memlive to leave while it prepared the program (see
+/// `signals::asked_to_leave`): the program reads the end of its hold and
+/// exits before it executes. Says so, and in the log of `--log` with why,
+/// as `stopped_by` keeps it for a session that started.
+pub(super) fn cancel_launch(launch: Launch, command: &[OsString], log: Option<&Path>) -> Result<()> {
+    let pid = launch.held.pid();
+    let name = launched_summary(pid, command).name;
+    drop(launch);
+    let said = format!("interrupted before {name} was started");
+    say!("{}", mlv_core::text::printable(&said));
+    if let Some(log) = crate::cli::message_log(log)? {
+        let interface = mlv_core::Collector::Interface;
+        let note = mlv_core::Event::warning(monotonic_ns(), interface, said.as_str());
+        log.write(&note, pid, &name, &format!("warning: {}: {said}", interface.describe()));
+        if let Some(why) = signals::stopped_by(false) {
+            log.write(&note, pid, &name, &format!("warning: {}: {why}", interface.describe()));
+        }
+    }
+    Ok(())
+}
+
 /// The collectors of a session, from the program to the sequencer, and
 /// what an interface, in this process or another (`memlive serve`), may ask
 /// of them.
@@ -982,13 +1004,30 @@ pub(super) fn watch(
     });
     // The interface keeps the terminal, saying "stopping…", until the
     // collectors have stopped and the recordings are closed; what
-    // collection said is printed after.
-    let procs = mlv_tui::Processes::new(vec![(app, rx)]);
-    let (result, mut stopping) =
+    // collection said is printed after. Told to leave as memlive started
+    // its program (see `signals::from_the_start`), memlive shows none, on a
+    // terminal that may have hung up: the sessions hand their models over
+    // to the recordings that are kept, as when the interface leaves. A
+    // terminal that hangs up as the interface takes it fails the interface,
+    // its SIGHUP having asked to leave.
+    let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
+    let mut unseen = Vec::new();
+    let (result, mut stopping) = if leave() {
+        procs.leave();
+        unseen = procs.ends();
+        // Gone before the collectors stop, as the interface's sessions are:
+        // the threads of the heap walker and of the copier wait for their
+        // requests until then.
+        drop(procs);
+        (Ok(()), None)
+    } else {
         match mlv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mlv_tui::Follow)) {
             Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
+            Err(_) if leave() => (Ok(()), None),
             Err(e) => (Err(e), None),
-        };
+        }
+    };
     // Why the session ended, when it was not its user's choice, goes where
     // it can still be read: the recording and the log.
     let hung_up = mlv_tui::HUNG_UP.load(std::sync::atomic::Ordering::Relaxed);
@@ -1009,7 +1048,7 @@ pub(super) fn watch(
     if let Some(children) = children {
         kept.extend(children.join().unwrap_or_default());
     }
-    let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or_default();
+    let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or(unseen);
     drop(stopping);
     // The terminal may hang up after it was looked at, as the collectors
     // stop: a write that fails is no panic.

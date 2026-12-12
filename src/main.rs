@@ -16,7 +16,7 @@ use mlv_proc::{launch, target};
 
 use crate::cli::{Cli, Command, Level, ServeTarget, serve_target};
 #[cfg(feature = "collect")]
-use crate::collectors::{ProgramIo, launched_summary, prepare_launch, summary, watch};
+use crate::collectors::{ProgramIo, cancel_launch, launched_summary, prepare_launch, summary, watch};
 #[cfg(feature = "collect")]
 use crate::doctor::{agent_checks, ebpf_checks};
 #[cfg(feature = "collect")]
@@ -144,7 +144,12 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Run { program_output, output: _, poll, session, site_rule: _, launch, command } => {
             poll.config()?;
+            signals::from_the_start();
             let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
+            // Told to leave meanwhile: the program never runs.
+            if signals::asked_to_leave() {
+                return cancel_launch(held, &command, session.log.as_deref());
+            }
             let pid = held.held.pid();
             watch(pid, &poll, &session, launched_summary(pid, &command), Some(held))
         }
@@ -198,7 +203,12 @@ fn run_command() -> Result<()> {
                     record(pid, &poll, summary(&info, false), None, args)
                 }
                 None => {
+                    signals::from_the_start();
                     let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
+                    // Told to leave meanwhile: the program never runs.
+                    if signals::asked_to_leave() {
+                        return cancel_launch(held, &command, args.log);
+                    }
                     let pid = held.held.pid();
                     record(pid, &poll, launched_summary(pid, &command), Some(held), args)
                 }

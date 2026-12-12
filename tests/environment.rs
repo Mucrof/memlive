@@ -175,6 +175,42 @@ fn runs(pid: u32) -> bool {
         .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
 }
 
+/// The processes that run (see [`runs`]) with `arg` among their arguments.
+fn running_with(arg: &str) -> Vec<u32> {
+    let Ok(procs) = std::fs::read_dir("/proc") else { return Vec::new() };
+    procs
+        .flatten()
+        .filter_map(|p| p.file_name().to_str()?.parse().ok())
+        .filter(|&pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            args.split(|&b| b == 0).any(|a| a == arg.as_bytes()) && runs(pid)
+        })
+        .collect()
+}
+
+/// The name of process `pid` (empty once it is gone).
+fn comm(pid: u32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim_end().to_string()
+}
+
+/// Whether every thread of process `pid` is stopped (SIGSTOP).
+fn stopped(pid: u32) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    tasks.flatten().all(|t| {
+        std::fs::read_to_string(t.path().join("stat"))
+            .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('T')))
+    })
+}
+
+/// Whether `signal` waits to be taken by process `pid`.
+fn pending(pid: u32, signal: i32) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .filter_map(|l| l.strip_prefix("ShdPnd:"))
+        .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (signal - 1)) != 0))
+}
+
 /// The children of process `pid`.
 fn children(pid: u32) -> Vec<u32> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
@@ -277,9 +313,10 @@ fn interface_up(seen: &[u8]) -> bool {
     contains(seen, b"\x1b[?1049h")
 }
 
-/// No interface to wait for.
-fn started(_: &[u8]) -> bool {
-    true
+/// `record` has started its program and its recording: it says so, with
+/// how to stop it.
+fn recording(seen: &[u8]) -> bool {
+    contains(seen, b"Ctrl-C stops")
 }
 
 impl Session {
@@ -386,15 +423,12 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
 #[test]
 fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
     let dir = Dir::new("hangup");
-    for (mode, up) in [("run", asking_or_drawn as fn(&[u8]) -> bool), ("record", started)] {
+    for (mode, up) in [("run", asking_or_drawn as fn(&[u8]) -> bool), ("record", recording)] {
         let (path, log) = (dir.join(&format!("{mode}.mlvr")), dir.join(&format!("{mode}.log")));
         let output = if mode == "run" { "--record" } else { "-o" };
         let args = [OsStr::new(mode), OsStr::new(output), path.as_os_str(), OsStr::new("--log"), log.as_os_str()];
         let program = [OsStr::new("--"), OsStr::new("sleep"), OsStr::new("600")];
         let mut session = Session::start(&[&args[..], &program[..]].concat(), up);
-        if mode == "record" {
-            std::thread::sleep(Duration::from_millis(500));
-        }
         // Closing the terminal's other end hangs it up: its descriptors go
         // dead, and the kernel sends SIGHUP to memlive, which leads its
         // session.
@@ -407,6 +441,203 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         let notes = model.ledger().notes();
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
         logged(&log, &format!("warning: the interface: {WHY}"));
+    }
+}
+
+/// How memlive is told to leave in
+/// `a_signal_as_memlive_starts_its_program_is_acted_on`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Told {
+    /// Ctrl-C, typed into its terminal.
+    CtrlC,
+    Sigterm,
+    /// Its terminal's other end closed.
+    HangUp,
+}
+
+impl Told {
+    /// Why memlive stopped, as the log and the recording say it, if they
+    /// do: Ctrl-C is its user's choice.
+    fn why(self) -> Option<&'static str> {
+        match self {
+            Told::CtrlC => None,
+            Told::Sigterm => Some("memlive stopped: told to by SIGTERM"),
+            Told::HangUp => Some("memlive stopped: its terminal hung up"),
+        }
+    }
+}
+
+/// `memlive MODE` in a terminal of its own, recording to `path` and
+/// logging to `log`, on a shell whose first deed makes `marker`, and which
+/// then sleeps for `time` seconds, an argument no other process has.
+struct Early {
+    session: Session,
+    path: PathBuf,
+    log: PathBuf,
+    marker: PathBuf,
+    time: String,
+}
+
+impl Early {
+    fn start(dir: &Dir, mode: &str, n: usize) -> Early {
+        let name = |what: &str| dir.join(&format!("{mode}-{n}.{what}"));
+        let (path, log, marker) = (name("mlvr"), name("log"), name("marker"));
+        let time = format!("600.{}{n}", std::process::id());
+        let output = if mode == "run" { "--record" } else { "-o" };
+        // A shell that runs at all makes the marker: SIGTERM, which memlive
+        // sends a program it stops, is ignored until then.
+        let script = r#"trap "" TERM; touch "$1"; trap - TERM; exec sleep "$2""#;
+        let (terminal, slave) = terminal();
+        let mut cmd = Command::new(MEMLIVE);
+        cmd.args([mode, output]).arg(&path).arg("--log").arg(&log);
+        cmd.args(["--", "sh", "-c", script, "sh"]).arg(&marker).arg(&time);
+        cmd.env("MEMLIVE_GRAPHICS", "off");
+        on_terminal(&mut cmd, slave);
+        let memlive = cmd.spawn().expect("starting memlive");
+        let session = Session { memlive, program: 0, terminal: Some(terminal), seen: Vec::new() };
+        Early { session, path, log, marker, time }
+    }
+
+    /// Stops memlive (SIGSTOP) while the dynamic loader of its program,
+    /// its first child, lists the libraries the program loads: memlive,
+    /// which reaps that child before it goes on, is then preparing the
+    /// program, which nothing has started. False when memlive got past
+    /// that before it stopped.
+    fn stop_while_listing(&mut self) -> bool {
+        let pid = self.session.memlive.id();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let listing = loop {
+            if let Some(&child) = children(pid).first() {
+                // The program, held: forked by memlive's launcher thread
+                // once the listing is done.
+                if comm(child) == "mlv-launch" {
+                    return false;
+                }
+                break child;
+            }
+            assert!(Instant::now() < deadline, "memlive started nothing: {}", self.session.screen());
+            assert!(self.session.memlive.try_wait().unwrap().is_none(), "memlive ended: {}", self.session.screen());
+            std::thread::sleep(Duration::from_micros(50));
+        };
+        // SAFETY: a plain system call, to the memlive this test started.
+        unsafe { libc::kill(pid as i32, libc::SIGSTOP) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stopped(pid) {
+            assert!(Instant::now() < deadline, "memlive did not stop");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        children(pid) == [listing]
+    }
+
+    /// Tells memlive to leave as `told` says, and lets it go on if it was
+    /// stopped: the signal is the first thing it takes then.
+    fn tell(&mut self, told: Told) {
+        let pid = self.session.memlive.id();
+        match told {
+            Told::CtrlC => {
+                self.session.terminal.as_mut().expect("the terminal").write_all(b"\x03").unwrap();
+                // The terminal sends SIGINT to its foreground process group,
+                // memlive's, a moment after.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !pending(pid, libc::SIGINT) {
+                    assert!(Instant::now() < deadline, "Ctrl-C sent memlive no SIGINT");
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            // SAFETY: a plain system call, to the memlive this test started.
+            Told::Sigterm => unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            },
+            // The kernel sends SIGHUP to memlive, which leads the terminal's
+            // session, and SIGCONT.
+            Told::HangUp => drop(self.session.terminal.take()),
+        }
+        // SAFETY: as above.
+        unsafe { libc::kill(pid as i32, libc::SIGCONT) };
+    }
+
+    /// Waits for memlive to end with success, then for the program, and
+    /// whatever held it, to be gone; reads all memlive wrote.
+    fn ended(&mut self, what: &str) {
+        let status = self.session.ended(what);
+        self.session.drain();
+        assert!(status.success(), "{what}: memlive ended with {status}: {}", self.session.screen());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = running_with(&self.time);
+            if left.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                for &pid in &left {
+                    // SAFETY: a plain system call, to a process that runs
+                    // this test's own sleep.
+                    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
+                panic!("{what}: the program still runs 10 s after memlive left: {left:?}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A signal that comes as memlive starts its program. Ctrl-C, SIGTERM or a
+/// hang-up while `run --record` or `record` prepares the program has the
+/// program never run and nothing recorded: memlive says so, in the log
+/// too, and ends with success. The signal comes while memlive is stopped as
+/// the program's dynamic loader lists its libraries, and is taken there
+/// for certain. SIGTERM or a hang-up once the program runs (the marker it
+/// makes first is there) ends the session as quitting does: the program is
+/// stopped, and the recording and the log say why. By its default action,
+/// either signal would end memlive with nothing said.
+#[test]
+fn a_signal_as_memlive_starts_its_program_is_acted_on() {
+    let dir = Dir::new("early");
+    let mut n = 0;
+    for mode in ["run", "record"] {
+        for told in [Told::CtrlC, Told::Sigterm, Told::HangUp] {
+            let mut early = loop {
+                n += 1;
+                assert!(n <= 40, "memlive never stopped while its program's loader listed its libraries");
+                let mut early = Early::start(&dir, mode, n);
+                if early.stop_while_listing() {
+                    break early;
+                }
+                // Dropped: memlive is killed, and the program it held ends.
+            };
+            let what = format!("{mode}, {told:?} as it prepared the program");
+            early.tell(told);
+            early.ended(&what);
+            assert!(!early.marker.exists(), "{what}: the program ran");
+            assert!(!early.path.exists(), "{what}: memlive recorded");
+            const SAID: &str = "interrupted before sh was started";
+            if told != Told::HangUp {
+                assert!(contains(&early.session.seen, SAID.as_bytes()), "{what}: {}", early.session.screen());
+            }
+            let log = logged(&early.log, &format!("warning: the interface: {SAID}"));
+            if let Some(why) = told.why() {
+                assert!(log.contains(why), "{what}: {log}");
+            }
+        }
+        for told in [Told::Sigterm, Told::HangUp] {
+            n += 1;
+            let mut early = Early::start(&dir, mode, n);
+            let what = format!("{mode}, {told:?} once the program ran");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !early.marker.exists() {
+                assert!(Instant::now() < deadline, "{what}: the program never ran: {}", early.session.screen());
+                early.session.drain();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            early.tell(told);
+            early.ended(&what);
+            let why = told.why().expect("a reason");
+            let model = replayed(&early.path);
+            let notes = model.ledger().notes();
+            assert!(noted(&model, NoteKind::Warning(Collector::Interface), why), "{what}: {notes:?}");
+            let log = logged(&early.log, &format!("warning: the interface: {why}"));
+            assert!(!log.contains("interrupted before"), "{what}: {log}");
+        }
     }
 }
 

@@ -4,7 +4,8 @@
 //! the viewer stays connected. Here serve starts a program that allocates in a
 //! loop, which the preload agent traces without root, a viewer connects and
 //! reads nothing, and SIGTERM ends serve and the program well before serve
-//! would let that viewer go by itself.
+//! would let that viewer go by itself. Told before its first viewer, serve
+//! stops at once, and the program it holds never runs.
 #![cfg(feature = "collect")]
 
 use std::io::Read;
@@ -39,6 +40,25 @@ fn children(pid: u32) -> Vec<u32> {
         .flatten()
         .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
         .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+/// Whether process `pid` runs (neither gone nor a zombie).
+fn runs(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
+}
+
+/// The processes that run with `arg` among their arguments.
+fn running_with(arg: &str) -> Vec<u32> {
+    let Ok(procs) = std::fs::read_dir("/proc") else { return Vec::new() };
+    procs
+        .flatten()
+        .filter_map(|p| p.file_name().to_str()?.parse().ok())
+        .filter(|&pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            args.split(|&b| b == 0).any(|a| a == arg.as_bytes()) && runs(pid)
+        })
         .collect()
 }
 
@@ -101,6 +121,67 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(viewer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Told to stop before its first viewer connects, serve stops at once, with
+/// success: the program it holds never runs, and its socket goes. SIGTERM
+/// comes the moment serve's first child appears, while serve prepares the
+/// program, before it listens.
+#[test]
+fn serve_ends_on_sigterm_before_its_first_viewer() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("memlive-serve-early-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Anyone may make a socket in it: as root, memlive makes its socket as
+    // the user who ran sudo.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let socket = dir.join("serve.sock");
+    // The program's own argument, which finds it, and the copy of serve
+    // that holds it.
+    let time = format!("600.{}", std::process::id());
+    let serve = Command::new(env!("CARGO_BIN_EXE_memlive"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--", "sleep", &time])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting memlive serve");
+    let mut s = Serve { serve, program: Vec::new() };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while children(s.serve.id()).is_empty() {
+        assert!(Instant::now() < deadline, "serve started nothing");
+        assert!(s.serve.try_wait().unwrap().is_none(), "serve ended");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    // SAFETY: plain signal delivery to the serve this test started.
+    assert_eq!(unsafe { libc::kill(s.serve.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let told = Instant::now();
+    let status = loop {
+        if let Some(status) = s.serve.try_wait().unwrap() {
+            break status;
+        }
+        assert!(told.elapsed() < Duration::from_secs(20), "serve went on for 20 s after SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut said = String::new();
+    s.serve.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    assert!(status.success(), "{status}: {said}");
+    assert!(said.contains("interrupted before a viewer connected; sleep was never started"), "{said}");
+    let gone = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Killed when dropped, should this fail.
+        s.program = running_with(&time);
+        if s.program.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < gone, "the program serve held still runs: {:?}", s.program);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!socket.exists(), "serve left its socket");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
