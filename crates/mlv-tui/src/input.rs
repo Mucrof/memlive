@@ -180,7 +180,7 @@ fn read_terminal(
     // this reader does not watch. The signal sends on the reader's socket
     // too, after crossterm's, which was registered first: once the reader
     // wakes, the resize is there for crossterm to give.
-    let resize = signal_hook::low_level::pipe::register_raw(libc::SIGWINCH, resized.as_raw_fd()).ok();
+    let resize = send_on_resize(&resized);
     if let Err(e) = wait_and_take(tx, stop, tty, nudged) {
         let _ = tx.send(Err(e));
         crate::bell::wake();
@@ -190,6 +190,24 @@ fn read_terminal(
     }
     // `resized` closes only now that no signal sends on it.
     drop(resized);
+}
+
+/// Has SIGWINCH send a byte on `socket` until the action returned is
+/// unregistered. The socket stays the caller's, to close after that.
+/// signal-hook's `pipe::register_raw` takes its descriptor and closes it as
+/// the action is unregistered: the caller's close would then close
+/// whatever another thread had opened under the same number in between,
+/// such as a pipe to `tput`, which crossterm runs to learn the size of a
+/// terminal that hung up.
+fn send_on_resize(socket: &UnixStream) -> Option<signal_hook::SigId> {
+    let fd = socket.as_raw_fd();
+    let send = move || {
+        // SAFETY: sends one byte from a buffer of one, without waiting.
+        unsafe { libc::send(fd, [1u8].as_ptr().cast(), 1, libc::MSG_DONTWAIT) };
+    };
+    // SAFETY: the action only sends, which is async-signal-safe, on a
+    // descriptor the caller keeps open until it has unregistered the action.
+    unsafe { signal_hook::low_level::register(libc::SIGWINCH, send) }.ok()
 }
 
 /// Sends `tx` everything crossterm has or can read without waiting,
@@ -310,5 +328,33 @@ impl InputFd {
         // SAFETY: polls one descriptor; `p` is a valid buffer.
         let n = unsafe { libc::poll(&mut p, 1, 0) };
         n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// A resize sends a byte on the reader's socket, which stays open once
+    /// the signal no longer sends on it, for the reader to close. Closed as
+    /// the signal let go of it too, the reader's close would be a second
+    /// one, of whatever another thread had opened under its number in
+    /// between.
+    #[test]
+    fn a_resize_sends_on_a_socket_that_stays_the_readers() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let resize = send_on_resize(&socket).expect("an action for SIGWINCH");
+        // SAFETY: raise signals this thread, and returns once its handler
+        // has run.
+        unsafe { libc::raise(libc::SIGWINCH) };
+        let mut byte = [0u8; 1];
+        assert_eq!((&peer).read(&mut byte).ok(), Some(1), "a resize sent nothing");
+        signal_hook::low_level::unregister(resize);
+        // SAFETY: fcntl on a descriptor number.
+        let open = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) } != -1;
+        assert!(open, "the socket closed as the signal let go of it");
     }
 }
