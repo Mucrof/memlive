@@ -206,8 +206,13 @@ pub(crate) fn take_terminal() -> Result<(DefaultTerminal, Arc<Hook>)> {
     }
 }
 
-/// Puts back the panic hook [`take_terminal`] replaced.
+/// Puts back the panic hook [`take_terminal`] replaced, unless this thread
+/// panics: the hook cannot be changed then, and the attempt, a second
+/// panic while unwinding, would abort memlive.
 pub(crate) fn give_back_hook(before: Arc<Hook>) {
+    if std::thread::panicking() {
+        return;
+    }
     let _ = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| before(info)));
 }
@@ -356,5 +361,32 @@ impl News {
             },
             None => News { changed: true, unseen: true, chrome: true },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic that unwinds through the terminal held while memlive stops
+    /// gives the panic hook back on its way, which a panicking thread may
+    /// not do: the hook stays as it is. The attempt, a second panic while
+    /// unwinding, would abort memlive and leave its program running.
+    #[test]
+    fn a_panic_unwinds_through_the_hook_given_back() {
+        struct GivenBack(Option<Arc<Hook>>);
+        impl Drop for GivenBack {
+            fn drop(&mut self) {
+                if let Some(hook) = self.0.take() {
+                    give_back_hook(hook);
+                }
+            }
+        }
+        let before: Arc<Hook> = Arc::new(Box::new(|_| {}));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = GivenBack(Some(before));
+            panic!("memlive failed as it stopped");
+        }));
+        assert!(unwound.is_err());
     }
 }
