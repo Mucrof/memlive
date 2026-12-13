@@ -126,6 +126,11 @@ fn live_sessions_pause_rewind_and_return() {
         app.ingest(Message::Events(vec![e.clone()]));
     }
     writer.tick().unwrap();
+    // A pause shows what the writer's thread has written. `tick` waits only
+    // for the events it hands over itself, and a push that wrote a keyframe
+    // has handed its events over already: without the wait, a pause on a
+    // busy machine can miss the last chunk.
+    writer.sync().unwrap();
     assert!(app.following());
     app.handle_key(key(' '));
     assert!(!app.following(), "paused in the past");
@@ -221,9 +226,13 @@ fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Records `e` and has the viewer receive it, once the writer's thread has
+/// written it, so that a pause shows it (see `writer.sync()` in
+/// `live_sessions_pause_rewind_and_return`).
 fn feed(app: &mut App, writer: &mut Writer, e: Event) {
     writer.push(e.clone()).unwrap();
     writer.tick().unwrap();
+    writer.sync().unwrap();
     app.ingest(Message::Events(vec![e]));
 }
 
