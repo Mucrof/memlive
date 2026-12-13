@@ -379,8 +379,8 @@ impl Heat {
         let mut latest = 0;
         for (&k, w) in self.0.range(chunk_of(start)..=chunk_of(end - 1)) {
             let base = k * CHUNK_BYTES;
-            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
-            latest = latest.max(if s == base && e == base + CHUNK_BYTES {
+            let (s, e) = (start.max(base), chunk_end(k, end));
+            latest = latest.max(if s == base && e - base == CHUNK_BYTES {
                 w.latest
             } else {
                 w.at[page_in_chunk(s)..page_in_chunk(e - 1) + 1].iter().copied().max().unwrap_or(0)
@@ -426,7 +426,7 @@ impl Residency {
     /// Addresses are rounded to page boundaries.
     pub fn apply_scan(&mut self, start: u64, end: u64, runs: &[PageRun]) {
         let start = start - start % PAGE_SIZE;
-        let end = end.next_multiple_of(PAGE_SIZE);
+        let end = page_ceil(end);
         if start >= end {
             return;
         }
@@ -463,7 +463,7 @@ impl Residency {
     /// unmapped. Its pages become unknown again.
     pub fn clear(&mut self, start: u64, end: u64) {
         let start = start - start % PAGE_SIZE;
-        let end = end.next_multiple_of(PAGE_SIZE);
+        let end = page_ceil(end);
         self.known.remove(start, end);
         self.zero_range(start, end);
         self.written.stamp(start, end, 0);
@@ -518,7 +518,7 @@ impl Residency {
         }
         for (&k, c) in self.sharing.range(chunk_of(start)..=chunk_of(end - 1)) {
             let base = k * CHUNK_BYTES;
-            let (s, e) = (start.max(base), end.min(base + CHUNK_BYTES));
+            let (s, e) = (start.max(base), chunk_end(k, end));
             for &code in &c[page_in_chunk(s)..page_in_chunk(e - 1) + 1] {
                 out.add(code, 1);
             }
@@ -528,7 +528,7 @@ impl Residency {
 
     /// The pages of `[start, end)` were found written by a scan at `ts`.
     pub fn mark_written(&mut self, start: u64, end: u64, ts: u64) {
-        self.written.stamp(start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE), ts);
+        self.written.stamp(start - start % PAGE_SIZE, page_ceil(end), ts);
     }
 
     /// When a page of `[start, end)` was last found written, if ever while
@@ -583,9 +583,8 @@ impl Residency {
         let keys: Vec<u64> = self.chunks.range(chunk_of(start)..=chunk_of(end - 1)).map(|(&k, _)| k).collect();
         for k in keys {
             let chunk = self.chunks.get_mut(&k).expect("key just listed");
-            let base = k * CHUNK_BYTES;
-            let s = start.max(base);
-            let e = end.min(base + CHUNK_BYTES);
+            let s = start.max(k * CHUNK_BYTES);
+            let e = chunk_end(k, end);
             chunk.flags[page_in_chunk(s)..page_in_chunk(e - 1) + 1].fill(0);
             if chunk.is_empty() {
                 self.chunks.remove(&k);
@@ -626,8 +625,8 @@ impl Residency {
         for (&k, chunk) in self.chunks.range(chunk_of(start)..=chunk_of(end - 1)) {
             let base = k * CHUNK_BYTES;
             let s = start.max(base);
-            let e = end.min(base + CHUNK_BYTES);
-            if s == base && e == base + CHUNK_BYTES {
+            let e = chunk_end(k, end);
+            if s == base && e - base == CHUNK_BYTES {
                 let mut c = chunk.counts;
                 c.known = 0;
                 out.add(&c);
@@ -738,13 +737,37 @@ mod tests {
 
     #[test]
     fn the_last_chunk_of_the_address_space_ends_the_loops() {
-        // Its end, 2^64, does not fit in an address: the loops over chunks
-        // once started again at 0 and made a chunk for every 2 MiB.
+        // Its end, 2^64, does not fit in an address: a loop that computed it
+        // would start again at 0 and make a chunk for every 2 MiB.
         let top = u64::MAX - 2 * P + 1;
         let mut r = Residency::default();
         r.apply_scan(top, u64::MAX - P + 1, &[PageRun { start: top, end: u64::MAX - P + 1, flags: PRESENT }]);
         assert_eq!(r.chunks.len(), 1);
         assert_eq!(r.counts(top, u64::MAX).present, 1);
+    }
+
+    /// A range that ends inside the last chunk of the address space counts
+    /// and changes its own pages alone, though the chunk's end, 2^64, is
+    /// no address; one that ends in the last page, which no range ends
+    /// after, stops at that page's start.
+    #[test]
+    fn a_range_that_ends_in_the_last_chunk_is_its_own_pages_alone() {
+        // Two pages, then the last of the address space.
+        let (a, b, last) = (u64::MAX - 3 * P + 1, u64::MAX - 2 * P + 1, u64::MAX - P + 1);
+        let mut r = Residency::default();
+        r.apply_scan(a, u64::MAX, &[PageRun { start: a, end: u64::MAX, flags: PRESENT }]);
+        assert_eq!((r.counts(a, b).present, r.counts(a, u64::MAX).present), (1, 2));
+        r.apply_sharing(a, last, &[(a, last, Sharers::PRIVATE)]);
+        assert_eq!(r.sharing(a, b).private, 1);
+        r.mark_written(a, b, 3);
+        r.mark_written(b, u64::MAX, 5);
+        assert_eq!((r.last_written(a, b), r.last_written(a, last)), (Some(3), Some(5)));
+        // A scan of the first page alone leaves the second as it was.
+        r.apply_scan(a, b, &[]);
+        assert_eq!(r.counts(a, last).present, 1);
+        r.clear(a, u64::MAX);
+        assert_eq!((r.counts(a, u64::MAX).present, r.sharing(a, last).total(), r.last_written(a, last)), (0, 0, None));
+        r.check().unwrap();
     }
 
     #[test]
