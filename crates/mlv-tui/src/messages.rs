@@ -61,6 +61,9 @@ pub struct SessionEnd {
     /// When the session started, on the events' clock, for the times of
     /// its messages.
     pub start_ns: u64,
+    /// What each copy of its recording saved with Ctrl+S holds, and where
+    /// it is, or why saving it failed: one line each.
+    pub saved: Vec<String>,
 }
 
 /// What memlive prints after exit: for each session that lost something or had
@@ -118,8 +121,8 @@ mod tests {
         ledger.lost(3_500_000_000, Loss::AgentRing, 12);
         ledger.lost(4_000_000_000, Loss::AgentRing, 3);
         let ends = [
-            SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 500_000_000 },
-            SessionEnd { pid: 8, name: "quiet".into(), ledger: Ledger::default(), start_ns: 0 },
+            SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 500_000_000, saved: Vec::new() },
+            SessionEnd { pid: 8, name: "quiet".into(), ledger: Ledger::default(), start_ns: 0, saved: Vec::new() },
         ];
         let report = exit_report(&ends);
         let lines: Vec<&str> = report.lines().collect();
@@ -140,7 +143,7 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.lost(1_000_000_000, Loss::AgentRing, 1);
         ledger.lost(2_000_000_000, Loss::ChildNotFollowed, 1);
-        let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0 }];
+        let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new() }];
         let report = exit_report(&ends);
         assert!(report.contains("\n  lost: 1 record: "), "{report}");
         assert!(report.contains("\n  lost: 1 child: "), "{report}");

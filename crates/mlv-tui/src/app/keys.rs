@@ -113,6 +113,10 @@ impl App {
             self.handle_prompt_key(key);
             return;
         }
+        // On every tab and in every view, as quitting is.
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.ask_where_to_save();
+        }
         if self.time_view.is_some() && self.handle_time_view_key(key) {
             return;
         }
@@ -550,6 +554,7 @@ impl App {
                     PromptKind::Goto => self.goto(&input),
                     PromptKind::Granularity => self.set_granularity(&input),
                     PromptKind::Search => self.start_search(&input),
+                    PromptKind::Save => self.save_to(&input),
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
                             self.events.filter = f;

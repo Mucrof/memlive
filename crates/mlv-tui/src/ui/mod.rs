@@ -355,10 +355,11 @@ pub(crate) fn time_state(app: &App) -> String {
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(p) = &app.prompt {
         let label = match p.kind {
-            PromptKind::Goto => "go to (hex address, mapping, function or variable): ",
-            PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ",
-            PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ",
-            PromptKind::EventFilter => "show events: ",
+            PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
+            PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ".into(),
+            PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ".into(),
+            PromptKind::EventFilter => "show events: ".into(),
+            PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
         };
         Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(p.input.clone()), "█".into()])
     } else if let Some(s) = app.status() {

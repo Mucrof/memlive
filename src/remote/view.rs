@@ -489,11 +489,20 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     for (p, rx) in initial {
         sessions.push(ctx.open(p, rx)?);
     }
-    let result = if hello.follows {
+    let procs = mlv_tui::Processes::new(sessions);
+    let held = if hello.follows {
         let mut follow = RemoteFollow { ctx: &mut ctx, arrived };
-        mlv_tui::run_processes(sessions, Some(&mut follow))
+        mlv_tui::run_holding(procs, Some(&mut follow))
     } else {
-        mlv_tui::run_processes(sessions, None)
+        mlv_tui::run_holding(procs, None)
+    };
+    // The copies saved with Ctrl+S, listed once the terminal is given back.
+    let (result, saved) = match held {
+        Ok(mut stopping) => {
+            let saved: Vec<String> = stopping.ends.iter().flat_map(|e| e.saved.clone()).collect();
+            (stopping.result.take().unwrap_or(Ok(())), saved)
+        }
+        Err(e) => (Err(e), Vec::new()),
     };
     done.store(true, Ordering::Relaxed);
     // Closing the connection ends the reader, and with the senders of the
@@ -503,6 +512,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let kept = ctx.finish();
     for k in &kept {
         eprintln!("{}", k.report);
+    }
+    for line in &saved {
+        eprintln!("{line}");
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();

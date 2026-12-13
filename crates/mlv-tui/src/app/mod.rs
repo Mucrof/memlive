@@ -38,6 +38,7 @@ mod hex;
 mod jobs;
 mod keys;
 mod playback;
+mod save;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -145,6 +146,8 @@ pub enum PromptKind {
     Search,
     /// The filter of the Events tab (`f` there).
     EventFilter,
+    /// The name of a copy of the recording (Ctrl+S).
+    Save,
 }
 
 /// What `/` looks for.
@@ -333,6 +336,12 @@ pub struct App {
     /// Where keyframes go when the recorder keeps no model, and the model when
     /// the session ends, for a recording that is kept.
     keyframes: Option<std::sync::mpsc::Sender<mlv_format::FromViewer>>,
+    /// Where Ctrl+S asks the recorder for a copy of what it keeps, the copy
+    /// being written, and what the copies written hold, for the report at
+    /// exit.
+    saver: Option<std::sync::mpsc::Sender<mlv_format::SaveRequest>>,
+    saving: Option<save::Saving>,
+    saved: Vec<String>,
     /// The messages of the session's ledger read so far: opening Help reads
     /// them.
     pub messages_read: u64,
@@ -460,6 +469,9 @@ impl App {
             status: None,
             error_announced_ns: 0,
             keyframes: None,
+            saver: None,
+            saving: None,
+            saved: Vec::new(),
             messages_read: 0,
             end_ledger: None,
             exit_ledger: None,
@@ -611,6 +623,13 @@ impl App {
     /// recorder that keeps none.
     pub fn with_keyframes(mut self, tx: std::sync::mpsc::Sender<mlv_format::FromViewer>) -> App {
         self.keyframes = Some(tx);
+        self
+    }
+
+    /// Ctrl+S saves what the recording keeps through `saver`, the
+    /// recorder's (see [`mlv_format::Recorder::saver`]).
+    pub fn with_saver(mut self, saver: std::sync::mpsc::Sender<mlv_format::SaveRequest>) -> App {
+        self.saver = Some(saver);
         self
     }
 
@@ -782,7 +801,7 @@ impl App {
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
         self.flush_outbox();
-        let read = self.poll_biography() | self.poll_findings() | self.poll_samples();
+        let read = self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();
@@ -864,6 +883,7 @@ impl App {
             name: if self.target.cmdline.is_empty() { self.target.name.clone() } else { self.target.cmdline.clone() },
             ledger: self.session_ledger().clone(),
             start_ns: self.timeline.start.unwrap_or(0),
+            saved: self.saves_at_end(),
         }
     }
 
@@ -978,7 +998,8 @@ impl App {
         let playing = matches!(self.mode, Mode::History { playing: true, .. });
         let reading = matches!(&self.findings, Some(f) if matches!(f.state, FindingsState::Working(_)))
             || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
-            || self.samples.is_some();
+            || self.samples.is_some()
+            || self.saving();
         if playing || reading || !self.outbox.is_empty() {
             return Some(now + BUSY_POLL);
         }

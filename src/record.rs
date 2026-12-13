@@ -534,7 +534,9 @@ pub(super) fn start_recording(
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept, limit, in_ram: in_ram(dir) };
-    let mut started = std::mem::replace(app, App::new(target.clone())).with_recording(player, info, marks);
+    let mut started = std::mem::replace(app, App::new(target.clone()))
+        .with_recording(player, info, marks)
+        .with_saver(recorder.saver());
     if outside {
         started = started.with_keyframes(keyframes);
     }

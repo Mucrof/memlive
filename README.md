@@ -148,7 +148,8 @@ to select, scroll to zoom.
 ## Record and replay
 
 Every live session keeps a rewind buffer (up to 1 GiB by default), so you
-can pause and go back without recording anything. To keep a session:
+can pause and go back without recording anything; Ctrl+S saves it to a
+file when you see something worth keeping. To keep a whole session:
 
 ```
 memlive run --record out.mlvr -- cmd args                    # record while you watch

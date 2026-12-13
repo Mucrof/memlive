@@ -263,6 +263,7 @@ key.
 | `m` `'` | set a mark; jump to the next one (yours, the program's, or an exec) |
 | `w` | watch the cursor's cell: playback stops when it changes |
 | `T` | while paused, hold the timeline still too |
+| Ctrl+S | save the rewind buffer as a recording of its own (see [The rewind buffer](#the-rewind-buffer)) |
 | `t` | the timeline full screen: `h` `l` move its cursor, `+` `-` `0` zoom, `'` `"` go to the marks, Enter shows that moment, `a` scales the curves, `t` or Esc closes |
 
 Pausing freezes only what is shown: collection goes on, the timeline keeps
@@ -543,6 +544,15 @@ goes on meanwhile.
 - The timeline's title gives its size and says whether it is in RAM, where
   it takes memory as memlive does, or on disk; the Stats tab gives its
   limit, which bound set it, and its directory too.
+- Ctrl+S saves the buffer as a recording of its own, to replay or share
+  later. memlive asks for the name of a new file, offering the program's
+  name and pid (as `prog-1234.mlvr`, in the directory memlive started in;
+  `~/` stands for your home directory). It copies the buffer while the
+  session goes on, from its start, or its earliest moment kept, to the
+  moment you asked. The status line says when the copy is written, and
+  memlive lists the copies as it ends. A copy of a full buffer takes a few
+  seconds. With `--record`, Ctrl+S saves a copy of what the recording holds
+  so far.
 - `--no-dvr` keeps no buffer.
 
 ### Recording

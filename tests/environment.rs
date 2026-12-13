@@ -326,9 +326,17 @@ impl Session {
     /// questions about images are not asked: nothing answers them here, and
     /// they would wait two seconds for an answer.
     fn start<S: AsRef<OsStr>>(args: &[S], up: fn(&[u8]) -> bool) -> Session {
+        Session::start_in(None, args, up)
+    }
+
+    /// As [`Session::start`], with memlive started in `dir`, if given.
+    fn start_in<S: AsRef<OsStr>>(dir: Option<&Path>, args: &[S], up: fn(&[u8]) -> bool) -> Session {
         let (master, slave) = terminal();
         let mut cmd = Command::new(MEMLIVE);
         cmd.args(args).env("MEMLIVE_GRAPHICS", "off");
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
         on_terminal(&mut cmd, slave);
         let memlive = cmd.spawn().expect("starting memlive");
         let mut session = Session { memlive, program: 0, terminal: Some(master), seen: Vec::new() };
@@ -734,6 +742,30 @@ fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
     session.program_gone("memlive left");
     let model = replayed(&path);
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+}
+
+/// Ctrl+S saves the rewind buffer under the name it offers, in the
+/// directory memlive started in. Quitting at once after, memlive waits for
+/// the copy, lists it as it ends, and the copy replays.
+#[test]
+fn ctrl_s_saves_the_rewind_buffer_where_memlive_started() {
+    let dir = Dir::new("save");
+    let mut session = Session::start_in(Some(&dir.0), &["run", "--", "sleep", "600"], interface_up);
+    std::thread::sleep(Duration::from_millis(500));
+    session.keys("\x13");
+    let pid = session.program;
+    let name = format!("sleep-{pid}.mlvr");
+    assert!(contains(&session.seen, name.as_bytes()), "the name offered: {}", session.screen());
+    session.keys("\rq");
+    let status = session.ended("q");
+    assert!(status.success(), "memlive ended with {status}: {}", session.screen());
+    session.program_gone("memlive left");
+    let listed = format!(" of pid {pid} (sleep), +");
+    let replay = format!(", to {name}; replay with: memlive replay {name}");
+    let screen = session.screen();
+    assert!(screen.lines().any(|l| l.contains(&listed) && l.contains(&replay)), "listed at the end: {screen}");
+    let model = replayed(&dir.join(&name));
+    assert!(model.events_applied() > 0 && model.vmas().count() > 0, "the session's start, replayed");
 }
 
 /// The program killed while `W` walks its heap: the walk fails, and says

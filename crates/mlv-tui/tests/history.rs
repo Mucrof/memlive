@@ -2,14 +2,14 @@
 //! through the keys a user would press.
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_format::{Header, Player, Reader, Writer, WriterConfig};
 use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
 use mlv_tui::{App, TargetSummary};
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const SEC: u64 = 1_000_000_000;
 
@@ -626,4 +626,104 @@ fn live_processes_pause_together() {
     wb.finish().unwrap();
     std::fs::remove_file(&pa).unwrap();
     std::fs::remove_file(&pb).unwrap();
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+/// A live session whose recorder takes the copies Ctrl+S asks for through
+/// the receiver returned.
+fn saving_app(name: &str) -> (App, Writer, std::path::PathBuf, mpsc::Receiver<mlv_format::SaveRequest>) {
+    let path = temp(&format!("{name}-{:?}", std::thread::current().id()));
+    let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
+    let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
+    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: None, in_ram: false };
+    let (tx, _rx) = mpsc::sync_channel(16);
+    let (saver, requests) = mpsc::channel();
+    let target = TargetSummary { pid: 4242, name: "my prog".into(), ..Default::default() };
+    let app = App::new(target).with_recording(player, info, tx).with_saver(saver);
+    (app, writer, path, requests)
+}
+
+/// Ctrl+S saves the rewind buffer as a recording of its own. The prompt
+/// offers a name made of the program's name and pid; the recorder (here
+/// the test, as `mlv_format::Recorder` does) writes the copy beside the
+/// recording while the session goes on; the copy replays from the
+/// buffer's start to the moment Ctrl+S was pressed; and the report at exit
+/// lists it.
+#[test]
+fn ctrl_s_saves_the_rewind_buffer_as_a_recording_of_its_own() {
+    let (mut app, mut writer, path, requests) = saving_app("save");
+    let copy = temp(&format!("save-copy-{:?}", std::thread::current().id()));
+    let _ = std::fs::remove_file(&copy);
+    let events = session();
+    for e in &events[..12] {
+        feed(&mut app, &mut writer, e.clone());
+    }
+    app.handle_key(ctrl('s'));
+    assert_eq!(app.prompt.as_ref().map(|p| p.input.as_str()), Some("my_prog-4242.mlvr"), "a name offered");
+    app.prompt.as_mut().unwrap().input = copy.display().to_string();
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert!(app.prompt.is_none());
+    let asked = format!("saving the rewind buffer to {}…", copy.display());
+    assert_eq!(app.status(), Some(asked.as_str()));
+    let request = requests.try_recv().expect("a copy asked of the recorder");
+    assert_eq!(request.path, copy);
+    writer.start_save_copy(&request.path, request.reply).unwrap();
+    for e in &events[12..] {
+        feed(&mut app, &mut writer, e.clone());
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.status().is_some_and(|s| s.starts_with("saved")) {
+        assert!(Instant::now() < deadline, "no word of the copy: {:?}", app.status());
+        app.tick(Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let said = app.status().unwrap().to_string();
+    let replay = format!(", +0.0s to +5.0s, to {}; replay with: memlive replay {}", copy.display(), copy.display());
+    assert!(said.starts_with("saved 12 events (") && said.ends_with(&replay), "{said}");
+    let mut player = Player::new(Reader::open(&copy).unwrap());
+    assert_eq!(player.total_events(), 12);
+    player.seek_index(12).unwrap();
+    assert_eq!(player.model().vmas().count(), 6, "the first six seconds' mappings");
+    let saved = app.end().saved;
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].contains(" of pid 4242 (my prog), +0.0s to +5.0s, to "), "{}", saved[0]);
+    drop(writer);
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Ctrl+S says why it saves nothing where there is nothing to save, or a
+/// copy is being written; Esc at its prompt saves nothing.
+#[test]
+fn ctrl_s_says_why_it_saves_nothing() {
+    let mut app = App::new(TargetSummary::default());
+    app.handle_key(ctrl('s'));
+    assert!(app.prompt.is_none());
+    assert_eq!(app.status(), Some("nothing records this session (--no-dvr): there is no rewind buffer to save"));
+    app.replay = true;
+    app.handle_key(ctrl('s'));
+    assert_eq!(app.status(), Some("a replay shows a recording that is saved already"));
+
+    let (mut app, writer, path, requests) = saving_app("save-nothing");
+    app.handle_key(ctrl('s'));
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    assert!(app.prompt.is_none() && requests.try_recv().is_err(), "Esc: nothing asked");
+    app.handle_key(ctrl('s'));
+    app.prompt.as_mut().unwrap().input = "  ".into();
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.status(), Some("no file name given: nothing saved"));
+    assert!(requests.try_recv().is_err());
+    app.handle_key(ctrl('s'));
+    app.prompt.as_mut().unwrap().input = "elsewhere.mlvr".into();
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    let _request = requests.try_recv().expect("asked");
+    app.handle_key(ctrl('s'));
+    assert!(app.prompt.is_none());
+    assert_eq!(app.status(), Some("still saving to elsewhere.mlvr: one copy at a time"));
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
 }

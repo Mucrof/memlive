@@ -398,8 +398,13 @@ impl Processes {
         }
     }
 
-    /// What each session's ledger said at the end, after [`Processes::leave`].
-    pub fn ends(&self) -> Vec<crate::messages::SessionEnd> {
+    /// What each session's ledger said at the end, and the copies of its
+    /// recording it saved, after [`Processes::leave`]. Copies still being
+    /// written are waited for (see [`App::finish_saving`]).
+    pub fn ends(&mut self) -> Vec<crate::messages::SessionEnd> {
+        for p in &mut self.list {
+            p.app.finish_saving(&p.rx);
+        }
         self.list.iter().map(|p| p.app.end()).collect()
     }
 

@@ -1060,6 +1060,9 @@ pub(super) fn watch(
     for k in &kept {
         say!("{}", k.report);
     }
+    for line in ends.iter().flat_map(|e| &e.saved) {
+        say!("{line}");
+    }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
         say!("replay them together with: memlive replay {}", files.join(" "));
