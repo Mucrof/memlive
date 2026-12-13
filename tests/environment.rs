@@ -18,6 +18,7 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use mlv_core::contents::{Capture, PageCopy};
 use mlv_core::ledger::NoteKind;
 use mlv_core::{Collector, Model};
 use mlv_testkit::{Need, is_root, skip};
@@ -780,12 +781,26 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
 }
 
 /// The program killed while `X` copies its heap: the copy says how much
-/// the program's end left unread, or that nothing was kept.
+/// the program's end left unread, or that nothing was kept. The kill is
+/// sent as soon as the copy has stopped the program's threads, but it can
+/// come too late: a busy machine can keep the killer off the processors,
+/// and a killed program takes a moment to end. The copy then reads every
+/// page and has nothing to say, and the test starts over with a new
+/// program, five times at most.
 #[test]
 fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     let dir = Dir::new("capture");
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
-    let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
+    let cut = (1..=5).any(|n| killed_during_a_copy(&dir, &program, n));
+    assert!(cut, "each of five copies read every page before the program ended");
+}
+
+/// Try `n` of [`a_program_killed_during_a_copy_of_its_memory_is_said_so`]:
+/// true once it has checked what the copy said, false if the copy read
+/// every page before the program ended.
+fn killed_during_a_copy(dir: &Dir, program: &Path, n: u32) -> bool {
+    let (path, log, out) =
+        (dir.join(&format!("r{n}.mlvr")), dir.join(&format!("{n}.log")), dir.join(&format!("out{n}")));
     let mut session = Session::start(
         &[
             OsStr::new("run"),
@@ -819,7 +834,23 @@ fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     session.keys("X");
     assert!(killer.join().unwrap(), "the copy never stopped the program's threads: {}", session.screen());
     session.program_gone("SIGKILL");
-    let log_text = logged(&log, "warning: captures: ");
+    // The copy ends in a warning, or whole if the kill came too late. Only
+    // the recording says that it was whole.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let log_text = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|l| l.contains("warning: captures: ")) {
+            break text;
+        }
+        if copied_whole(&path, "mark 1") {
+            session.keys("q");
+            let status = session.ended("q");
+            assert!(status.success(), "memlive ended with {status}: {}", session.screen());
+            return false;
+        }
+        assert!(Instant::now() < deadline, "no warning of the copy, and no copy whole in the recording:\n{text}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
     let cut = "mark 1: the program ended during the copy of its contents";
     assert!(log_text.contains(cut) || log_text.contains("contents not kept at mark 1"), "{log_text}");
     session.keys("q");
@@ -829,6 +860,21 @@ fn a_program_killed_during_a_copy_of_its_memory_is_said_so() {
     let notes = model.ledger().notes();
     assert!(notes.iter().any(|n| n.kind == NoteKind::Warning(Collector::Capture)), "{notes:?}");
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
+    true
+}
+
+/// Whether the recording at `path`, which memlive may still be writing,
+/// holds the copy taken at mark `label` with every page of it read. A
+/// recording still written ends in a chunk being written; reading it stops
+/// before that chunk.
+fn copied_whole(path: &Path, label: &str) -> bool {
+    let Ok(reader) = mlv_format::Reader::open(path) else { return false };
+    let mut player = mlv_format::Player::new(reader);
+    if player.seek_index(player.total_events()).is_err() {
+        return false;
+    }
+    let unread = |c: &Capture| c.bytes_by_state().0[PageCopy::Unreadable as usize];
+    player.model().captures().iter().any(|(_, c)| &*c.label == label && unread(c) == 0)
 }
 
 /// Entries of /proc that vanish as they are read, threads and mappings
