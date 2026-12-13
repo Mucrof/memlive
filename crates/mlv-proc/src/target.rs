@@ -661,9 +661,17 @@ mod tests {
         for p in [&pin, &by_start] {
             assert_eq!((p.ended(), p.holds()), (true, false));
         }
-        // A later process with that pid is not the one pinned.
-        let later = Pin::by(std::process::id(), Held::Start(start));
-        assert_eq!((later.ended(), later.holds()), (true, false));
+        // A later process with that pid is not the one pinned: one that
+        // started three of the start time's ticks (10 ms each) after sleep.
+        // Not this test's own process, which may have started in the tick
+        // sleep did.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut next = std::process::Command::new("sleep").arg("1000").spawn().expect("starting sleep");
+        let later = Pin::by(next.id(), Held::Start(start));
+        let seen = (later.ended(), later.holds());
+        next.kill().unwrap();
+        next.wait().unwrap();
+        assert_eq!(seen, (true, false));
         // No such process; a thread that does not lead its process.
         assert_eq!(Pin::new(u32::MAX >> 1).err().and_then(|e| e.raw_os_error()), Some(libc::ESRCH));
         let (tid_tx, tid_rx) = std::sync::mpsc::channel();
