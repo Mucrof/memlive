@@ -26,9 +26,9 @@ pub mod recorder;
 pub mod wire;
 
 pub use file::{
-    ChunkKind, ChunkMeta, Header, Index, Reader, SharedIndex, Stopped, Summarizer, SummarizerFactory, Writer,
-    WriterConfig,
+    ChunkKind, ChunkMeta, Header, Index, Reader, SavedCopy, SharedIndex, Stopped, Summarizer, SummarizerFactory,
+    Writer, WriterConfig,
 };
 pub use origin::Origin;
 pub use player::{Player, Stop};
-pub use recorder::{FromViewer, OutsideKeyframe, Recorder, RecordingStats};
+pub use recorder::{FromViewer, OutsideKeyframe, Recorder, RecordingStats, SaveRequest};

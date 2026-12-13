@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ pub enum FromViewer {
     Model(Box<Model>, Box<dyn Summarizer>),
 }
 
-use crate::file::{Header, SharedIndex, Stopped, Summarizer, Writer, WriterConfig};
+use crate::file::{Header, SavedCopy, SharedIndex, Stopped, Summarizer, Writer, WriterConfig};
 use crate::flight::{Flight, FlightConfig, Save};
 
 /// Size counters the interface can show while recording.
@@ -86,11 +86,22 @@ impl RecordingStats {
     }
 }
 
+/// A request to save what the recording keeps now, from its start or its
+/// earliest moment kept to its latest event, as a recording of its own at
+/// `path`, which must not exist yet (see [`Writer::start_save_copy`]).
+/// `reply` gets what the copy holds once it is written, or why nothing was
+/// saved.
+pub struct SaveRequest {
+    pub path: PathBuf,
+    pub reply: Sender<Result<SavedCopy>>,
+}
+
 pub struct Recorder {
     thread: Option<JoinHandle<Result<()>>>,
     index: SharedIndex,
     path: PathBuf,
     stats: Arc<RecordingStats>,
+    saves: Sender<SaveRequest>,
 }
 
 impl Recorder {
@@ -174,6 +185,7 @@ impl Recorder {
         let index = writer.index();
         let stats = Arc::new(RecordingStats::default());
         let thread_stats = stats.clone();
+        let (saves, save_requests) = channel();
         let thread = thread::Builder::new()
             .name("mlv-recorder".into())
             .spawn(move || {
@@ -201,7 +213,10 @@ impl Recorder {
                     Layers::NONE,
                     || 0,
                     told,
-                    || run(writer, &input, &output, &thread_stats, limit, exit_only, outside, flight, &last_ts),
+                    || {
+                        let streams = Streams { input: &input, output: &output, saves: &save_requests };
+                        run(writer, streams, &thread_stats, limit, exit_only, outside, flight, &last_ts)
+                    },
                 );
                 ran.unwrap_or_else(|| {
                     for m in input.iter() {
@@ -211,7 +226,7 @@ impl Recorder {
                 })
             })
             .expect("spawning the recorder thread");
-        Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats })
+        Ok(Recorder { thread: Some(thread), index, path: path.to_path_buf(), stats, saves })
     }
 
     pub fn index(&self) -> SharedIndex {
@@ -224,6 +239,13 @@ impl Recorder {
 
     pub fn stats(&self) -> Arc<RecordingStats> {
         self.stats.clone()
+    }
+
+    /// Where to ask for a copy of what the recording keeps (see
+    /// [`SaveRequest`]). The recorder serves a request once the batch it
+    /// received before is recorded, within 100 ms when nothing arrives.
+    pub fn saver(&self) -> Sender<SaveRequest> {
+        self.saves.clone()
     }
 
     /// Waits for the recorder to finish the file (after all senders are
@@ -239,11 +261,17 @@ impl Recorder {
     }
 }
 
+/// What the recorder thread reads and where it passes the stream on.
+struct Streams<'a> {
+    input: &'a Receiver<Message>,
+    output: &'a Out,
+    saves: &'a Receiver<SaveRequest>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     mut writer: Writer,
-    input: &Receiver<Message>,
-    output: &Out,
+    streams: Streams,
     stats: &RecordingStats,
     limit: Option<u64>,
     exit_only: bool,
@@ -251,6 +279,7 @@ fn run(
     mut flight: Option<Flight>,
     last_ts: &Cell<u64>,
 ) -> Result<()> {
+    let Streams { input, output, saves } = streams;
     // The error that stopped the recording, which `finish` reports: the
     // file holds none of the events received after it, and ends without
     // them.
@@ -434,6 +463,18 @@ fn run(
         if let Err(e) = result {
             warn(output, last_ts.get(), format!("recording stopped: {e:#}"));
             failed = Some(e);
+        }
+        // Copies asked for, of everything recorded up to here. The
+        // interface shows only events recorded first, so a copy holds all
+        // that it had shown when it asked.
+        for SaveRequest { path, reply } in saves.try_iter() {
+            let started = match &failed {
+                Some(e) => Err(anyhow::anyhow!("the recording stopped earlier: {e:#}")),
+                None => writer.start_save_copy(&path, reply.clone()),
+            };
+            if let Err(e) = started {
+                let _ = reply.send(Err(e));
+            }
         }
         if let Some(msg) = msg.filter(|m| !matches!(m, Message::Events(e) if e.is_empty())) {
             pass_on(output, msg);

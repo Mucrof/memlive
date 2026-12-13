@@ -8,7 +8,9 @@ use mlv_core::ledger::NoteKind;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Collector, Counters, Event, Message, Model, Perms, Source, Vma};
-use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Recorder, Stop, Stopped, Writer, WriterConfig};
+use mlv_format::{
+    ChunkKind, Header, Origin, Player, Reader, Recorder, SaveRequest, Stop, Stopped, Writer, WriterConfig,
+};
 
 /// A small deterministic pseudo-random generator (no dependencies needed).
 struct Rng(u64);
@@ -829,6 +831,96 @@ fn a_recording_that_gives_back_its_oldest_part_still_replays_the_rest() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A copy saved while the recording goes on holds every event recorded
+/// before it was asked for, from the start, and none after, and replays as
+/// the recording does. A second copy to the same name is refused, and the
+/// first stays as it was.
+#[test]
+fn a_copy_saved_aside_holds_what_was_recorded_before_it_was_asked_for() {
+    let events = session(20_000, 19);
+    let path = temp_path("aside");
+    let copy = temp_path("aside-copy");
+    let _ = std::fs::remove_file(&copy);
+    let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
+    for e in &events[..12_000] {
+        w.push(e.clone()).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    w.start_save_copy(&copy, tx.clone()).unwrap();
+    for e in &events[12_000..] {
+        w.push(e.clone()).unwrap();
+    }
+    let saved = rx.recv().unwrap().unwrap();
+    assert_eq!((saved.events, saved.from_ns, saved.to_ns), (12_000, events[0].ts_ns, events[11_999].ts_ns));
+    assert_eq!(saved.bytes, std::fs::metadata(&copy).unwrap().len());
+    let first = std::fs::read(&copy).unwrap();
+    w.start_save_copy(&copy, tx).unwrap();
+    let refused = rx.recv().unwrap().unwrap_err();
+    assert!(format!("{refused:#}").contains("exists already"), "{refused:#}");
+    assert_eq!(std::fs::read(&copy).unwrap(), first, "the first copy as it was");
+    w.finish().unwrap();
+
+    let reader = Reader::open(&copy).unwrap();
+    assert!(!reader.was_recovered(), "ended properly, with its index");
+    let mut player = Player::new(reader);
+    assert_eq!(player.total_events(), 12_000);
+    for target in [0, 5_000, 12_000, 7] {
+        player.seek_index(target).unwrap();
+        assert_eq!(fingerprint(player.model()), reference(&events, target as usize), "at {target}");
+    }
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    player.seek_index(20_000).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 20_000), "the recording went on");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Giving back the oldest part of a recording waits for a copy that reads
+/// it: a hole punched under the copy would leave zeros where its chunks
+/// should be. Memory contents that do not compress make the copy long
+/// enough to be under way when the space is given back.
+#[test]
+fn space_given_back_during_a_copy_waits_for_it() {
+    use mlv_core::contents::Capture;
+    use std::sync::Arc;
+    let mut rng = Rng(23);
+    let mut events = session(8_000, 23);
+    let mut captures = Vec::new();
+    for i in (0..8).rev() {
+        let mut c = Capture::new(BASE, BASE + (4 << 20), format!("mark {i}").into());
+        let bytes: Vec<u8> = (0..4 << 20).map(|_| rng.next() as u8).collect();
+        c.push_copied(BASE, &bytes);
+        let c = Arc::new(c);
+        let ts = events[1_000 * i].ts_ns;
+        events.insert(1_000 * i + 1, Event::new(ts, Source::Launcher, Body::Contents(c.clone())));
+        captures.push((ts, c));
+    }
+    let path = temp_path("copy-forget");
+    let copy = temp_path("copy-forget-copy");
+    let _ = std::fs::remove_file(&copy);
+    let cfg = WriterConfig { keyframe_every_events: 1_000, ..WriterConfig::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+    }
+    let (tx, rx) = mpsc::channel();
+    w.start_save_copy(&copy, tx).unwrap();
+    assert!(w.forget_oldest(w.bytes_kept() / 8).unwrap().is_some(), "most of the recording given back");
+    let saved = rx.try_recv().expect("the copy was written before that").unwrap();
+    assert_eq!(saved.events, events.len() as u64);
+    w.finish().unwrap();
+
+    let mut player = Player::new(Reader::open(&copy).unwrap());
+    assert_eq!(player.contents_held().0, 8);
+    for (ts, c) in &captures {
+        assert_eq!(player.capture(*ts).unwrap().as_deref(), Some(&**c), "the capture at {ts}");
+    }
+    player.seek_index(events.len() as u64).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, events.len()));
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Memory contents captured at a mark: the bytes go into a chunk of their own,
 /// the stream and the model keep the description, keyframes carry it, and the
 /// player reads the bytes back, also from a file whose writer was killed.
@@ -901,6 +993,43 @@ fn captured_contents_are_kept_apart_and_read_back() {
     assert_eq!(player.contents_held().0, 2);
     assert_eq!(player.capture(t2).unwrap().as_deref(), Some(&*second));
     std::fs::remove_file(&cut_path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A copy asked of the recorder holds every event it passed on before: the
+/// interface shows only those, so a copy holds all it had shown when it
+/// asked.
+#[test]
+fn the_recorder_saves_a_copy_of_what_it_passed_on() {
+    let events = session(3_000, 29);
+    let path = temp_path("recorder-save");
+    let copy = temp_path("recorder-save-copy");
+    let _ = std::fs::remove_file(&copy);
+    let (in_tx, in_rx) = mpsc::channel();
+    let (out_tx, out_rx) = mpsc::sync_channel(1 << 16);
+    let recorder = Recorder::spawn(&path, &header(), WriterConfig::default(), in_rx, out_tx, None, None).unwrap();
+    for chunk in events[..2_000].chunks(100) {
+        in_tx.send(Message::Events(chunk.to_vec())).unwrap();
+    }
+    let mut shown = 0;
+    while shown < 2_000 {
+        if let Message::Events(e) = out_rx.recv().unwrap() {
+            shown += e.len();
+        }
+    }
+    let (reply, saved) = mpsc::channel();
+    recorder.saver().send(SaveRequest { path: copy.clone(), reply }).unwrap();
+    assert_eq!(saved.recv().unwrap().unwrap().events, 2_000);
+    for chunk in events[2_000..].chunks(100) {
+        in_tx.send(Message::Events(chunk.to_vec())).unwrap();
+    }
+    drop(in_tx);
+    recorder.finish().unwrap();
+    let mut player = Player::new(Reader::open(&copy).unwrap());
+    assert_eq!(player.total_events(), 2_000);
+    player.seek_index(2_000).unwrap();
+    assert_eq!(fingerprint(player.model()), reference(&events, 2_000));
+    std::fs::remove_file(&copy).unwrap();
     std::fs::remove_file(&path).unwrap();
 }
 
