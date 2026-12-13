@@ -1,5 +1,5 @@
-//! Compiles the C programs, from `programs`, that tests of crates without a
-//! build script of their own run (mlv-proc's), as mlv-testbed's build script
+//! Compiles the C programs, from `programs`, that the tests of crates memlive
+//! links run (mlv-proc's, mlv-trace's), as mlv-testbed's build script
 //! compiles its own: with gcc for this machine, or the target's cross
 //! compiler. This crate is only ever a dev-dependency, so only a build of
 //! tests runs this script, never a build of memlive itself.
@@ -69,4 +69,8 @@ fn main() {
     // then check less.
     let static_first: &[&[&str]] = &[&["-O2", "-static"], &["-O2"]];
     build("MLV_MAPS_A_FILE", "maps-a-file", "programs/maps_a_file.c", static_first, &out);
+    // Each function in a section of its own, which the linker removes when
+    // nothing calls it.
+    let removed: &[&str] = &["-g", "-O1", "-ffunction-sections", "-Wl,--gc-sections"];
+    build("MLV_REMOVED_CODE", "removed-code", "programs/removed_code.c", &[removed], &out);
 }

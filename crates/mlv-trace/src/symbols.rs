@@ -389,9 +389,28 @@ fn names_elsewhere(
 }
 
 /// The name of the function at `offset` in the file at `path`.
+///
+/// A function the debug information places at address 0 is one the linker
+/// removed: GNU ld and LLD write 0 for the address of code they discard.
+/// Its range then covers the start of the file, where the ELF header lies,
+/// and in a small program the first functions too, such as `_start`, which
+/// has no debug information of its own. Such an answer is asked again of
+/// the symbol table alone, which names only code the file holds.
 fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>> {
-    match symbolizer.symbolize_single(&Source::Elf(Elf::new(path)), Input::FileOffset(offset)) {
-        Ok(Symbolized::Sym(sym)) => Some(Arc::from(&*sym.name)),
+    match symbol_at(symbolizer, path, offset, true)? {
+        (0, _) => symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0).map(|(_, name)| name),
+        (_, name) => Some(name),
+    }
+}
+
+/// The address in the file at `path` where the function holding `offset`
+/// starts, and its name, from the symbol table and, with `debug_syms`, the
+/// debug information too.
+fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<(u64, Arc<str>)> {
+    let mut elf = Elf::new(path);
+    elf.debug_syms = debug_syms;
+    match symbolizer.symbolize_single(&Source::Elf(elf), Input::FileOffset(offset)) {
+        Ok(Symbolized::Sym(sym)) => Some((sym.addr, Arc::from(&*sym.name))),
         _ => None,
     }
 }
@@ -584,6 +603,30 @@ mod tests {
         }
         files.keep(&[]);
         assert!(files.0.is_empty(), "files kept, with their names, after their mappings went");
+    }
+
+    /// A function the linker removed, whose debug information says it
+    /// starts at address 0, names no frame: an address in the ELF header
+    /// has no name, and one in `_start`, which that function's range covers
+    /// too, is named `_start`. `_start` is the outermost frame of every
+    /// stack of a program's first thread.
+    #[test]
+    fn a_function_the_linker_removed_names_no_frame() {
+        use object::{Object, ObjectSymbol};
+        let Some(path) = mlv_testkit::programs::removed_code() else { return };
+        let path = Path::new(path);
+        let data = std::fs::read(path).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let start = file.symbols().find(|s| s.name() == Ok("_start")).expect("_start").address();
+        let start = crate::frameless::file_offset(&file, start).expect("_start loaded") + 4;
+        let symbolizer = Symbolizer::new();
+        // What the debug information alone says of both.
+        for offset in [0x10, start] {
+            let said = symbol_at(&symbolizer, path, offset, true);
+            assert_eq!(said, Some((0, "never_called".into())), "at {offset:#x}");
+        }
+        assert_eq!(name_at(&symbolizer, path, 0x10), None);
+        assert_eq!(name_at(&symbolizer, path, start).as_deref(), Some("_start"));
     }
 
     #[test]

@@ -148,7 +148,7 @@ pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
 
 /// The file offset of the virtual address `vaddr`, through the segment
 /// that loads it.
-fn file_offset(file: &object::File, vaddr: u64) -> Option<u64> {
+pub(crate) fn file_offset(file: &object::File, vaddr: u64) -> Option<u64> {
     file.segments().find_map(|s| {
         let (offset, size) = s.file_range();
         (s.address()..s.address() + size).contains(&vaddr).then(|| vaddr - s.address() + offset)

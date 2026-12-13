@@ -35,9 +35,9 @@
 //! the test skips for that need. A test is never compiled out: one behind a
 //! `cfg` would vanish from the results, not even reported `ok`.
 //!
-//! mlv-proc's tests take theirs from [`programs`] instead, which this
-//! crate's build script compiles in the same way: a build script of
-//! mlv-proc would run in every build of memlive, which links it, whereas
+//! mlv-proc's and mlv-trace's tests take theirs from [`programs`] instead,
+//! which this crate's build script compiles in the same way: a build script
+//! of those crates runs in every build of memlive, which links them, whereas
 //! this crate, only ever a dev-dependency, is built only with tests.
 //!
 //! # Expected needs
@@ -242,6 +242,13 @@ pub mod programs {
     /// in /proc in mlv-proc.
     pub fn leader_exits() -> Option<&'static str> {
         crate::built!("MLV_LEADER_EXITS")
+    }
+
+    /// `removed_code.c`: a program with debug information whose linker
+    /// removed a function of 64 KiB, for the tests of the names mlv-trace
+    /// gives the frames of a stack.
+    pub fn removed_code() -> Option<&'static str> {
+        crate::built!("MLV_REMOVED_CODE")
     }
 }
 
