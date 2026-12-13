@@ -22,6 +22,7 @@ pub mod inherit;
 pub mod inspect;
 mod mapped_array;
 mod ring;
+pub mod skips;
 pub mod symbols;
 pub mod tracefs;
 pub mod translate;
@@ -286,6 +287,9 @@ pub struct TraceStats {
     /// Records under the program's pid stamped after its end, dropped: by
     /// then another process may have its pid (see `EndWatch`).
     pub after_end: AtomicU64,
+    /// Runs of the programs that report changes, which the kernel skipped
+    /// (see [`skips`]): of any process, the program's or another's.
+    pub skipped_runs: AtomicU64,
 }
 
 /// Running eBPF programs. Dropping it detaches them.
@@ -1437,11 +1441,13 @@ impl Tracer {
         let target =
             Proc { tx: tx.clone(), translator, calls: CallCounts::default(), batch: Vec::new(), symbols: None };
         let exits = exits::Exits::new(cfg.exit.clone());
+        let skips = skips::Skips::new(&ebpf);
         let reader = Reader {
             ebpf,
             ring,
             rss,
             lost,
+            skips,
             live: state_mode.then_some(live),
             known: StdHashMap::new(),
             followed: Followed {
@@ -1710,6 +1716,8 @@ struct Reader {
     /// Read in place, not by lookups (see `mapped_array`).
     rss: MappedArray,
     lost: MappedArray,
+    /// The runs of the programs the kernel skipped.
+    skips: skips::Skips,
     /// State mode: the kernel's live blocks, and what the last scan found
     /// (address → size, time).
     live: Option<HashMap<MapData, u64, LiveBlock>>,
@@ -1833,6 +1841,7 @@ impl Reader {
         let mut last_trampolines = Instant::now();
         let mut last_cost = Instant::now();
         let mut last_verify = Instant::now();
+        let mut last_skips = Instant::now();
         let mut rss_updates = 0u64;
         let mut lost_seen = [0u64; lost::SLOTS as usize];
         // Whether the counters changed when last read: the reader keeps its
@@ -2013,6 +2022,10 @@ impl Reader {
                 last_counters = Instant::now();
                 moved = self.read_counters(&mut rss_updates, &mut lost_seen);
             }
+            if last_skips.elapsed() >= skips::EVERY {
+                last_skips = Instant::now();
+                self.read_skips();
+            }
             if let Some(cost) = self.cost
                 && last_cost.elapsed() >= COST_EVERY
             {
@@ -2039,6 +2052,7 @@ impl Reader {
         }
         // What was lost since the last reading.
         self.read_counters(&mut rss_updates, &mut lost_seen);
+        self.read_skips();
         self.send();
     }
 
@@ -2387,6 +2401,22 @@ impl Reader {
             let _ = self.tx.send(Message::warning(now, Collector::Ebpf, text));
         }
         moved
+    }
+
+    /// Warns of the runs of the programs the kernel skipped since the last
+    /// reading (see [`skips`]). Each process followed is told, since they
+    /// may have been any process's.
+    fn read_skips(&mut self) {
+        let count = self.skips.read();
+        if count == 0 {
+            return;
+        }
+        self.stats.skipped_runs.fetch_add(count, Ordering::Relaxed);
+        let text = if self.live.is_some() { skips::SKIPPED_STATE } else { skips::SKIPPED };
+        let now = mlv_core_clock();
+        for p in self.followed.procs.values_mut() {
+            p.batch.push(Event::warning(now, Collector::Ebpf, text));
+        }
     }
 }
 

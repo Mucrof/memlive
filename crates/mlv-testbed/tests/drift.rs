@@ -1,19 +1,22 @@
 //! Under a multi-threaded mmap/munmap storm, the model built from eBPF events
-//! matches /proc/<pid>/maps with zero drift.
+//! matches /proc/<pid>/maps with zero drift; and where the kernel skipped the
+//! programs' runs, which leaves the model to drift, the tracer says so.
 //!
 //! Needs root (eBPF). Without it the test says it skips and passes; run it
 //! with `cargo test -p mlv-testbed --no-run` and then the printed test
-//! binary under sudo.
+//! binary under sudo. The tests run one at a time (see [`alone`]).
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 mod common;
 
 use common::{Pipeline, snapshot};
-use mlv_core::{Layer, Loss, Message, Model};
+use mlv_core::{Body, Event, Layer, Loss, Message, Model};
 use mlv_proc::target::{MapsRead, read_maps};
 use mlv_testkit::{Need, skip};
 use mlv_trace::{AllocMode, TraceConfig, Tracer};
@@ -75,6 +78,14 @@ fn without(cov: &[(u64, u64, String)], gaps: &[(u64, u64)]) -> Vec<(u64, u64, St
     out
 }
 
+/// One test at a time: `runs_the_kernel_skipped_are_warned_of` makes the
+/// kernel skip the runs of every tracepoint program on a processor, those of
+/// the other tests' tracers too, which would then warn.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Events the storm goes on until the test has seen, past its time.
 const ENOUGH_EVENTS: usize = 12_000;
 
@@ -83,6 +94,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
+    let _alone = alone();
     let seconds = common::storm_seconds(3);
     let storm = Duration::from_secs(seconds.parse().unwrap());
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
@@ -222,6 +234,7 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
+    let _alone = alone();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
         .args(["mmap-storm", "2", &common::storm_seconds(1)])
         .stdout(Stdio::piped())
@@ -310,4 +323,165 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
         !map_sites.is_empty() && map_sites.keys().all(|s| s.starts_with("mlv_testbed::")),
         "the storm's mappings are made by the testbed's own code: {map_sites:?}"
     );
+}
+
+/// The processors the calling thread may run on.
+fn affinity() -> libc::cpu_set_t {
+    // SAFETY: a mask of bits, which may be all zero.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: the mask is writable, of the size given.
+    let r = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) };
+    assert_eq!(r, 0, "sched_getaffinity: {}", std::io::Error::last_os_error());
+    set
+}
+
+/// Keeps the calling thread to the processors of `set`.
+fn set_affinity(set: &libc::cpu_set_t) {
+    // SAFETY: the mask is readable, of the size given.
+    let r = unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), set) };
+    assert_eq!(r, 0, "sched_setaffinity: {}", std::io::Error::last_os_error());
+}
+
+/// The mask of processor `cpu` alone.
+fn only(cpu: usize) -> libc::cpu_set_t {
+    // SAFETY: a mask of bits, which may be all zero; CPU_SET checks that
+    // `cpu` is within it.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        set
+    }
+}
+
+/// `bpf()`'s commands and the type of map the test makes (`linux/bpf.h`).
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
+
+/// The size of the value the test looks up: its copy takes about a
+/// millisecond, in which the scheduler may preempt the thread.
+const HELD_BYTES: u32 = 8 << 20;
+
+/// An eBPF array of one value of `bytes`.
+fn array(bytes: u32) -> OwnedFd {
+    // The first fields of `union bpf_attr` for the command: the map's
+    // type, its key's size, its value's, its entries and its flags. The
+    // kernel takes the fields left out as zero.
+    let attr: [u32; 5] = [BPF_MAP_TYPE_ARRAY, 4, bytes, 1, 0];
+    // SAFETY: the attributes are readable for the size given; the call
+    // returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_bpf, BPF_MAP_CREATE, attr.as_ptr(), size_of_val(&attr)) };
+    assert!(fd >= 0, "making an eBPF array: {}", std::io::Error::last_os_error());
+    // SAFETY: a descriptor just made, which nothing else owns.
+    unsafe { OwnedFd::from_raw_fd(fd as RawFd) }
+}
+
+/// Copies the value of `map`, an array of one, into `value`.
+fn look_up(map: &OwnedFd, value: &mut [u8]) {
+    /// `union bpf_attr` for the command.
+    #[repr(C)]
+    struct Lookup {
+        map_fd: u32,
+        pad: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
+    }
+    let key = 0u32;
+    let attr = Lookup {
+        map_fd: map.as_raw_fd() as u32,
+        pad: 0,
+        key: &key as *const u32 as u64,
+        value: value.as_mut_ptr() as u64,
+        flags: 0,
+    };
+    // SAFETY: the attributes are readable for their size; the key and the
+    // value outlive the call, and `value` holds the map's value.
+    let r = unsafe { libc::syscall(libc::SYS_bpf, BPF_MAP_LOOKUP_ELEM, &attr as *const Lookup, size_of::<Lookup>()) };
+    assert_eq!(r, 0, "looking up the eBPF array: {}", std::io::Error::last_os_error());
+}
+
+/// Kills and reaps the program as the test ends, also when it fails.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// How many warnings of skipped runs `batch` holds.
+fn skip_warnings(batch: &[Event]) -> usize {
+    let skipped = |text: &str| text == mlv_trace::skips::SKIPPED;
+    batch.iter().filter(|e| matches!(&e.body, Body::Warning { text, .. } if skipped(text))).count()
+}
+
+/// Where a system call holds a processor with an eBPF map, the kernel skips
+/// the programs' runs there, and the tracer warns of it. A thread of the test
+/// looks up a large value on the processor the storm runs on alone: the
+/// scheduler preempts it in the copy, the processor still held, and runs the
+/// storm there until the lookup goes on.
+#[test]
+fn runs_the_kernel_skipped_are_warned_of() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    if mlv_proc::doctor::kernel_version(&release).is_some_and(|v| v < (6, 7)) {
+        return skip(Need::Kernel, "tracepoint programs count their skipped runs from Linux 6.7");
+    }
+    let _alone = alone();
+    // The last processor the test may use, for the storm and the lookups.
+    let all = affinity();
+    // SAFETY: CPU_ISSET checks that the processor is within the mask.
+    let cpu = (0..libc::CPU_SETSIZE as usize).rev().find(|&c| unsafe { libc::CPU_ISSET(c, &all) }).unwrap();
+    // The storm's threads inherit the mask of the thread that starts it.
+    set_affinity(&only(cpu));
+    let child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
+        .args(["mmap-storm", "1", &common::storm_seconds(1), "until-told"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn();
+    set_affinity(&all);
+    let child = Reaped(child.expect("starting the testbed"));
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(child.0.id(), cfg, tx, None).expect("starting eBPF tracing");
+    let stats = tracer.stats();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let holder = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            set_affinity(&only(cpu));
+            let map = array(HELD_BYTES);
+            let mut value = vec![0u8; HELD_BYTES as usize];
+            let mut lookups = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                look_up(&map, &mut value);
+                lookups += 1;
+            }
+            lookups
+        })
+    };
+    let hold = Duration::from_secs(common::storm_seconds(1).parse().unwrap());
+    let started = Instant::now();
+    let mut warned = 0;
+    while started.elapsed() < hold {
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(100)) {
+            warned += skip_warnings(&batch);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let lookups = holder.join().unwrap();
+    // The tracer reads the counts once more as it stops.
+    drop(tracer);
+    drop(child);
+    warned += rx.try_iter().map(|m| if let Message::Events(b) = m { skip_warnings(&b) } else { 0 }).sum::<usize>();
+    let skipped = stats.skipped_runs.load(Ordering::Relaxed);
+    eprintln!("{lookups} lookups of {HELD_BYTES} bytes on processor {cpu}: {skipped} runs skipped, {warned} warnings");
+    assert!(lookups > 0);
+    assert!(skipped > 0, "the kernel skipped no run of the programs");
+    assert!(warned > 0, "the tracer did not warn of the runs skipped");
 }

@@ -797,6 +797,13 @@ tab (`?`) of a session lists what it lost and why. Common cases:
   `MEMLIVE_REORDER_MS` under [Environment
   variables](#environment-variables). By default the program waits rather
   than lose calls (`--on-full`).
+- **The kernel skipped runs of memlive's eBPF programs.** The kernel runs
+  no tracepoint program on a processor while another eBPF program runs
+  there, or while a system call uses an eBPF map there. Another tracing or
+  monitoring tool may do that, and so does `--alloc state` as it reads the
+  live blocks. Changes the program made meanwhile to its mappings and
+  threads may be missing until the next comparison with `/proc` finds them.
+  Allocations are not affected.
 - **A recording is refused.** It was written by a memlive of another
   format version, which the message names (version and commit). Replay it
   with that version.
