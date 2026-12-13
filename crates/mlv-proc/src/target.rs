@@ -729,12 +729,12 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `leader-exits`, killed and reaped however the test ends: its other
     /// thread rests for ever.
-    struct LeaderExits(std::process::Child);
+    pub(crate) struct LeaderExits(pub(crate) std::process::Child);
 
     impl Drop for LeaderExits {
         fn drop(&mut self) {
@@ -745,7 +745,7 @@ mod tests {
 
     impl LeaderExits {
         /// Started, once it is ready; `None` where it was not built.
-        fn start() -> Option<LeaderExits> {
+        pub(crate) fn start() -> Option<LeaderExits> {
             use std::io::BufRead;
             let program = mlv_testkit::programs::leader_exits()?;
             let mut child = LeaderExits(
@@ -763,7 +763,7 @@ mod tests {
 
         /// Ends its main thread, and waits until that thread is a zombie,
         /// the process running on.
-        fn end_main_thread(&mut self) {
+        pub(crate) fn end_main_thread(&mut self) {
             use std::io::Write;
             let pid = self.0.id();
             self.0.stdin.take().unwrap().write_all(b"end\n").unwrap();

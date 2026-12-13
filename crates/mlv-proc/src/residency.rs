@@ -319,12 +319,13 @@ enum Outcome {
 /// makes the target take a minor page fault, once per page and clear, which is
 /// the cost of the overlay.
 struct Heat {
-    path: String,
+    pid: u32,
     /// The program's `clear_refs`, opened when heat is first on, while the
     /// program runs, and written through from then on: a descriptor of a
     /// file of `/proc/PID` names the process it was opened for, where a
-    /// write by the path reaches whichever process has the pid then.
-    file: Option<File>,
+    /// write by the path reaches whichever process has the pid then. With
+    /// the thread it was opened through (see [`Heat::clear`]).
+    file: Option<(File, u32)>,
     last_clear: Option<Instant>,
     failed: bool,
     /// Clears made so far.
@@ -343,35 +344,71 @@ impl Heat {
         if self.failed || self.last_clear.is_some_and(|t| t.elapsed() < HEAT_PERIOD) {
             return Outcome::Continue;
         }
-        if self.file.is_none() {
-            match OpenOptions::new().write(true).open(&self.path) {
-                // Opened before the program had ended, the file is its own:
-                // no other process could have its pid until then.
-                Ok(_) if pin.is_some_and(Pin::ended) => return Outcome::Stop,
-                Ok(file) => self.file = Some(file),
-                Err(e) => {
-                    self.fail(&e, tx);
-                    return Outcome::Continue;
-                }
-            }
-        }
-        // "4" clears the soft-dirty bits of every page of the process.
-        match self.file.as_ref().map(|mut file| file.write_all(b"4")) {
-            Some(Ok(())) => {
+        match self.clear(pin) {
+            Ok(true) => {
                 self.last_clear = Some(Instant::now());
                 self.clears += 1;
             }
+            Ok(false) => {}
             // The process has ended, and its parent has reaped it.
-            Some(Err(e)) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
-            Some(Err(e)) => self.fail(&e, tx),
-            None => {}
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
+            Err(e) => self.fail(&e, tx),
         }
         Outcome::Continue
     }
 
+    /// Clears the bits; `Ok(false)` if it did not, the program having ended
+    /// or the threads written through exiting in turn. The kernel clears
+    /// those of the memory of the thread `clear_refs` was opened through,
+    /// on each write, and nothing once that thread has let go of the memory
+    /// in its exit, without a word: a main thread that called
+    /// `pthread_exit` while others run on has. So the file is opened through
+    /// a thread that holds the memory (see
+    /// [`crate::target::memory_thread`]). A thread that has begun to exit
+    /// by the end of a write may have cleared nothing: the file is opened
+    /// again through another, which writes again, twice at most.
+    fn clear(&mut self, pin: Option<&Pin>) -> io::Result<bool> {
+        let pid = self.pid;
+        // A thread other than the main one is gone once it exits.
+        let gone = |tid, e: &io::Error| tid != pid && matches!(e.raw_os_error(), Some(libc::ESRCH | libc::ENOENT));
+        for _ in 0..3 {
+            let (file, tid) = match &mut self.file {
+                Some(open) => open,
+                None => {
+                    let tid = crate::target::memory_thread(pid);
+                    // Every thread has begun to exit: the program is ending.
+                    if tid == pid && crate::target::thread_exiting(pid, pid) {
+                        return Ok(false);
+                    }
+                    let file =
+                        match OpenOptions::new().write(true).open(crate::target::thread_path(pid, tid, "clear_refs")) {
+                            Ok(file) => file,
+                            Err(e) if gone(tid, &e) => continue,
+                            Err(e) => return Err(e),
+                        };
+                    // Opened before the program had ended, the file is its
+                    // own: no other process could have its pid until then.
+                    if pin.is_some_and(Pin::ended) {
+                        return Ok(false);
+                    }
+                    self.file.insert((file, tid))
+                }
+            };
+            let tid = *tid;
+            // "4" clears the soft-dirty bits of every page of the process.
+            match file.write_all(b"4") {
+                Ok(()) if !crate::target::thread_exiting(pid, tid) => return Ok(true),
+                Err(e) if !gone(tid, &e) => return Err(e),
+                _ => {}
+            }
+            self.file = None;
+        }
+        Ok(false)
+    }
+
     fn fail(&mut self, e: &io::Error, tx: &SyncSender<Message>) {
         self.failed = true;
-        let text = format!("write heat is not available: {}: {e}", self.path);
+        let text = format!("write heat is not available: /proc/{}/clear_refs: {e}", self.pid);
         let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Pages, text));
     }
 }
@@ -388,8 +425,7 @@ fn run(
     stop: &Pause,
 ) {
     let mut st = State::default();
-    let mut heat =
-        Heat { path: format!("/proc/{pid}/clear_refs"), file: None, last_clear: None, failed: false, clears: 0 };
+    let mut heat = Heat { pid, file: None, last_clear: None, failed: false, clears: 0 };
     while !stop.stopped() {
         // Once the program has ended, its pid may name another process: the
         // watcher stops.
@@ -727,5 +763,40 @@ mod tests {
             })
             .collect();
         assert_eq!(ranges, vec![slice], "only the slice of the page");
+    }
+
+    /// Soft-dirty pages of process `pid`: written since its bits were last
+    /// cleared.
+    fn soft_dirty(pid: u32) -> u64 {
+        let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid).unwrap() else { panic!("no maps") };
+        let mut scanner = PageScanner::open(pid).unwrap();
+        scanner.set_soft_dirty(true);
+        let mut runs = Vec::new();
+        for v in maps.iter().filter(|v| v.name.as_deref() != Some("[vsyscall]")) {
+            scanner.scan(v.start, v.end, 0, &mut runs).unwrap();
+        }
+        let dirty = runs.iter().filter(|r| r.flags.has(mlv_core::pages::PageFlags::SOFT_DIRTY));
+        dirty.map(|r| (r.end - r.start) / mlv_core::pages::PAGE_SIZE).sum()
+    }
+
+    /// Write heat clears the soft-dirty bits of a program whose main thread
+    /// ended while another runs on. The main thread's `clear_refs`, opened
+    /// while it ran as the heat opens it when turned on, then takes writes
+    /// that clear nothing: the heat writes through the other thread's.
+    #[test]
+    fn write_heat_clears_a_program_whose_main_thread_ended() {
+        if !crate::pagemap::soft_dirty_supported() {
+            return mlv_testkit::skip(mlv_testkit::Need::Kernel, "this kernel keeps no soft-dirty bits");
+        }
+        let Some(mut child) = crate::target::tests::LeaderExits::start() else { return };
+        let pid = child.0.id();
+        let mut main = OpenOptions::new().write(true).open(format!("/proc/{pid}/clear_refs")).unwrap();
+        child.end_main_thread();
+        main.write_all(b"4").expect("a write through the main thread's file");
+        let dirty = soft_dirty(pid);
+        assert!(dirty > 0, "nothing is cleared through the main thread's file");
+        let mut heat = Heat { pid, file: Some((main, pid)), last_clear: None, failed: false, clears: 0 };
+        assert!(heat.clear(None).unwrap(), "the heat cleared");
+        assert_eq!(soft_dirty(pid), 0, "{dirty} pages were soft-dirty before");
     }
 }
