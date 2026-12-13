@@ -219,12 +219,33 @@ pub fn cpu_time(pid: u32) -> Option<u64> {
     Some(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64)
 }
 
-/// Whether the process still exists as something other than a zombie.
+/// Whether the process still exists as something other than a zombie. A
+/// main thread that called `pthread_exit` is a zombie while the others run
+/// on: another thread's state is read then.
 pub fn is_alive(pid: u32) -> bool {
+    let dead = |state| matches!(state, 'Z' | 'X');
     match read_status(pid) {
-        Ok(st) => !matches!(st.state, 'Z' | 'X'),
+        Ok(st) if dead(st.state) => another_thread(pid, |stat| !thread_state(stat).is_some_and(dead)),
+        Ok(_) => true,
         Err(_) => false,
     }
+}
+
+/// Whether a thread of process `pid` other than its main one has a `stat`
+/// file in /proc whose text `is` holds for.
+fn another_thread(pid: u32, is: impl Fn(&str) -> bool) -> bool {
+    let Ok(threads) = fs::read_dir(proc_path(pid, "task")) else { return false };
+    let main = pid.to_string();
+    threads
+        .flatten()
+        .filter(|t| t.file_name().to_str() != Some(main.as_str()))
+        .any(|t| read_text(t.path().join("stat")).is_ok_and(|s| is(&s)))
+}
+
+/// The state a thread's `stat` file in /proc gives: the letter after its
+/// name.
+fn thread_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 /// A process held by more than its pid. Once a process has ended and its
@@ -548,10 +569,10 @@ impl std::fmt::Debug for Pin {
 }
 
 /// Whether process `pid` has ended or is ending: gone, a zombie, killed
-/// (SIGKILL pending), or with its exit begun. A program killed while memlive
-/// had its threads stopped is still tearing its memory down for a while after
-/// they resume, and reads of its memory fail meanwhile, which says nothing of
-/// the memory.
+/// (SIGKILL pending), or with the exit of every thread begun. A program
+/// killed while memlive had its threads stopped is still tearing its memory
+/// down for a while after they resume, and reads of its memory fail
+/// meanwhile, which says nothing of the memory.
 pub fn is_ending(pid: u32) -> bool {
     let killed = |status: &str| {
         status
@@ -559,9 +580,14 @@ pub fn is_ending(pid: u32) -> bool {
             .filter_map(|l| l.strip_prefix("SigPnd:").or_else(|| l.strip_prefix("ShdPnd:")))
             .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (libc::SIGKILL - 1)) != 0))
     };
-    !is_alive(pid)
-        || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s))
-        || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| exiting(&s))
+    !is_alive(pid) || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s)) || every_thread_exiting(pid)
+}
+
+/// Whether every thread of process `pid` has begun to exit. A main thread
+/// that called `pthread_exit` has begun for good while the others run on:
+/// their own files are read then.
+fn every_thread_exiting(pid: u32) -> bool {
+    read_text(proc_path(pid, "stat")).is_ok_and(|s| exiting(&s)) && !another_thread(pid, |s| !exiting(s))
 }
 
 /// Reads the first byte of the first readable mapping with
@@ -588,48 +614,84 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// `leader-exits`, killed and reaped however the test ends: its other
+    /// thread rests for ever.
+    struct LeaderExits(std::process::Child);
+
+    impl Drop for LeaderExits {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl LeaderExits {
+        /// Started, once it is ready; `None` where it was not built.
+        fn start() -> Option<LeaderExits> {
+            use std::io::BufRead;
+            let program = mlv_testkit::programs::leader_exits()?;
+            let mut child = LeaderExits(
+                std::process::Command::new(program)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("starting leader-exits"),
+            );
+            let mut line = String::new();
+            std::io::BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            assert_eq!(line, "ready\n");
+            Some(child)
+        }
+
+        /// Ends its main thread, and waits until that thread is a zombie,
+        /// the process running on.
+        fn end_main_thread(&mut self) {
+            use std::io::Write;
+            let pid = self.0.id();
+            self.0.stdin.take().unwrap().write_all(b"end\n").unwrap();
+            let zombie = || read_text(proc_path(pid, "stat")).is_ok_and(|s| s.contains(") Z "));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !zombie() {
+                assert!(std::time::Instant::now() < deadline, "the main thread did not end");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
     /// A process whose main thread ended while another runs on has the main
     /// thread's files in /proc given to root, its memory being gone,
     /// whatever the process runs as. Its owner is read through the other
     /// thread, and it has not come to run as another user.
     #[test]
     fn a_main_thread_that_ended_leaves_the_owner_as_it_was() {
-        use std::io::{BufRead, Write};
         use std::os::unix::fs::MetadataExt;
-        let Some(program) = mlv_testkit::programs::leader_exits() else { return };
-        /// Stopped however the test ends: its other thread rests for ever.
-        struct Stopped(std::process::Child);
-        impl Drop for Stopped {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Stopped(
-            std::process::Command::new(program)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .expect("starting leader-exits"),
-        );
+        let Some(mut child) = LeaderExits::start() else { return };
         let pid = child.0.id();
-        let mut line = String::new();
-        std::io::BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        assert_eq!(line, "ready\n");
         // SAFETY: geteuid has no preconditions.
         let me = unsafe { libc::geteuid() };
         let pin = Pin::new(pid).expect("pinning leader-exits");
         assert_eq!(pin.owner(), Some(me));
-        child.0.stdin.take().unwrap().write_all(b"end\n").unwrap();
-        // The main thread a zombie, the process running on.
-        let zombie = || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !zombie() {
-            assert!(std::time::Instant::now() < deadline, "the main thread did not end");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        child.end_main_thread();
         assert_eq!(fs::metadata(proc_path(pid, "stat")).unwrap().uid(), 0, "the main thread's files are root's");
         assert_eq!((owner(pid), pin.changed_owner(), pin.ended()), (Some(me), false, false));
+    }
+
+    /// A process whose main thread ended while another runs on is alive and
+    /// not ending, though that thread is a zombie whose flags say it has
+    /// begun to exit; once killed, it is ending.
+    #[test]
+    fn a_main_thread_that_ended_leaves_the_process_running() {
+        let Some(mut child) = LeaderExits::start() else { return };
+        let pid = child.0.id();
+        child.end_main_thread();
+        assert!(read_text(proc_path(pid, "stat")).is_ok_and(|s| exiting(&s)), "the main thread has begun to exit");
+        assert!(is_alive(pid) && !is_ending(pid), "the process runs on");
+        child.0.kill().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !is_ending(pid) {
+            assert!(std::time::Instant::now() < deadline, "the killed process is not ending");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A pin says when its process ends and when its pid is free again,

@@ -347,9 +347,7 @@ fn ended(pid: u32, pin: Option<&Pin>, exit: Option<&ExitWatch>, child: &mut Opti
 
 /// Whether a process memlive did not start has ended: its pin says so,
 /// which a process that got its pid since cannot hide; unpinned, no live
-/// process has its pid (a zombie has, or none). The pin is asked alone: a
-/// process whose first thread has exited while others run on (it called
-/// `pthread_exit`) shows as a zombie under its pid, and has not ended.
+/// process has its pid (see [`target::is_alive`]).
 fn gone(pid: u32, pin: Option<&Pin>) -> bool {
     match pin {
         Some(pin) => pin.ended(),
