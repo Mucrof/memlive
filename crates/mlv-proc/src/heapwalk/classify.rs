@@ -329,7 +329,7 @@ pub(super) fn walk_arenas(
         }
     }
 
-    if let Some(sc) = scattered {
+    if let Some(sc) = &scattered {
         // The segments holding the top chunk and the chunks of the bins,
         // when the scan above did not reach them: each is looked for from
         // below that chunk, down to where its area starts.
@@ -372,11 +372,11 @@ pub(super) fn walk_arenas(
         }
     }
     if let Some((at, _)) = w.budget.spent_at {
-        out.skipped.push(format!(
-            "{} ran out at {at:#x}: blocks mapped on their own, and parts of a main arena that is not contiguous, \
-             that it had not reached are not walked",
-            w.budget.what_ran_out()
-        ));
+        let parts = match scattered {
+            Some(_) => "blocks mapped on their own and parts of the main arena",
+            None => "blocks mapped on their own",
+        };
+        out.skipped.push(format!("{parts} that it had not reached: {}, at {at:#x}", w.budget.left_out()));
     }
     // The chunks read are classified next, within the same budget. None can be
     // told from a cached one before the caches and the fast bins are known,
@@ -622,13 +622,14 @@ pub(super) fn walk_arenas(
     if unread > 0 && classified > 0 {
         let why = why.unwrap_or_default();
         let (whose, them) = match unread {
-            1 => ("a thread's cache was".to_string(), "it"),
-            n => (format!("the caches of {n} threads were"), "them"),
+            1 => ("a thread's cache".to_string(), "it"),
+            n => (format!("the caches of {n} threads"), "them"),
         };
-        out.skipped.push(match unsure {
-            true => format!("{whose} not read ({why}): {unknown_kept} chunks that could be in {them} are left unknown"),
-            false => format!(
-                "{whose} not read ({why}): the chunks in {them} are told by the key that marks cached chunks, \
+        out.skipped.push(match (unsure, unknown_kept) {
+            (true, 1) => format!("{whose}: not read ({why}): a chunk that could be in {them} is left unknown"),
+            (true, n) => format!("{whose}: not read ({why}): {n} chunks that could be in {them} are left unknown"),
+            (false, _) => format!(
+                "{whose}: not read ({why}): the chunks in {them} are told by the key that marks cached chunks, \
                  but not whose they are"
             ),
         });
@@ -637,9 +638,9 @@ pub(super) fn walk_arenas(
         0 => {}
         1 => out
             .skipped
-            .push("a chunk is left unknown: the word that says whether it is cached could not be read again".into()),
+            .push("a chunk: not classified: the word that says whether it is cached could not be read again".into()),
         n => out.skipped.push(format!(
-            "{n} chunks are left unknown: the word that says whether each is cached could not be read again"
+            "{n} chunks: not classified: the word that says whether each is cached could not be read again"
         )),
     }
     for s in &segs[classified..] {
@@ -724,15 +725,12 @@ pub(super) fn walk_arenas(
     }
     if let Some(at) = joined {
         out.skipped.push(format!(
-            "damaged at {at:#x}: a list of free or cached chunks reaches this chunk a second time; the counts of \
-             glibc's bins and caches stop there"
+            "the rest of a list of free or cached chunks: damaged at {at:#x}: the list reaches this chunk a second \
+             time, and the counts of glibc's bins and caches stop there"
         ));
     }
     if w.budget.late {
-        out.skipped.push(format!(
-            "{} ran out before glibc's bins and caches were all counted: their counts stop there",
-            w.budget.time()
-        ));
+        out.skipped.push(format!("some of glibc's bins and caches: not counted: {} ran out first", w.budget.time()));
     }
     out.caches.sort_unstable_by_key(|c| (c.tid, c.addr));
     // What malloc_trim(0) would give back.
@@ -761,7 +759,7 @@ pub(super) fn walk_arenas(
             Some(ranges) => arena.trim = ranges,
             None => {
                 out.skipped.push(format!(
-                    "{} ran out before what malloc_trim would give back was worked out",
+                    "what malloc_trim would give back: not worked out: {} ran out first",
                     w.budget.time()
                 ));
                 break;

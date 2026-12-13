@@ -442,15 +442,6 @@ impl Budget {
         }
     }
 
-    /// What ran out: "the 100 ms the walk may stop the program for", or its
-    /// steps.
-    fn what_ran_out(&self) -> String {
-        match self.spent_at {
-            Some((_, Spent::Steps)) => "the walk's steps".into(),
-            _ => self.time(),
-        }
-    }
-
     /// Whether the deadline has passed, then or before, the clock read now:
     /// for work whose units each cost a system call (a read of the
     /// program's memory), far more than a reading of the clock.

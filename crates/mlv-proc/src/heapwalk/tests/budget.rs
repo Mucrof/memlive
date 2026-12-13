@@ -95,6 +95,47 @@ fn a_walk_past_its_deadline_before_classifying_names_every_heap() {
                      before its chunks were classified";
         assert_eq!(cut.skipped.iter().filter(|m| m.ends_with(named)).count(), heaps, "{:?}", cut.skipped);
         assert!(cut.arenas.iter().all(|a| a.bins.is_empty() && a.fast.is_empty()) && cut.caches.is_empty());
-        assert!(cut.skipped.iter().any(|m| m.contains("bins and caches were all counted")), "{:?}", cut.skipped);
+        let counts = "the heap walk left out some of glibc's bins and caches: not counted: the time the walk may \
+                      stop the program for ran out first";
+        assert!(cut.left_out().any(|m| m == counts), "{:?}", cut.skipped);
+    }
+}
+
+/// A walk whose steps run out names each part it had not reached, and each
+/// reads as one sentence in the warning that says what the walk left out:
+/// the heap it was in, the heaps after it, and the blocks mapped on their
+/// own (with the parts of a main arena that is not contiguous, which are
+/// found among them).
+#[test]
+fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
+    for scattered in [false, true] {
+        let img = heap_image(&L, 6, scattered);
+        let glibc = Glibc::with_layout("libc.so.6", L);
+        let budget = Budget::new(far(), 10);
+        let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+        let said: Vec<String> = cut.left_out().collect();
+        // The steps run out at the tenth chunk of the first heap walked:
+        // the main arena's, or the thread arena's when the main arena's
+        // parts are looked for among the blocks mapped on their own.
+        let h = img.parts[1].0;
+        let first = if scattered { h } else { img.parts[0].0 };
+        let at = img.chunks.iter().map(|c| c.0).filter(|a| (first..first + IMAGE_BYTES / 2).contains(a)).nth(9);
+        let at = at.expect("ten chunks in the heap");
+        let gone = format!("not walked: the walk's steps had run out, at {at:#x}");
+        let not_reached = match scattered {
+            false => format!("the heap walk left out blocks mapped on their own that it had not reached: {gone}"),
+            true => format!(
+                "the heap walk left out blocks mapped on their own and parts of the main arena that it had not \
+                 reached: {gone}"
+            ),
+        };
+        assert!(said.contains(&not_reached), "scattered {scattered}: {said:#?}");
+        if !scattered {
+            let main = format!(
+                "the heap walk left out main arena: damaged at {at:#x}, or searched too long: the walk's steps ran \
+                 out there (twice as many as its memory holds chunks)"
+            );
+            assert_eq!(said, [main, format!("the heap walk left out heap at {h:#x}: {gone}"), not_reached]);
+        }
     }
 }

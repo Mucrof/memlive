@@ -167,8 +167,12 @@ fn a_list_that_loops_is_counted_once() {
         walk(&img.mem, &img.maps, &img.threads, &Glibc::with_layout("libc.so.6", L), false, far()).unwrap().unwrap();
     let unsorted: u32 = walk.arenas.iter().flat_map(|a| &a.bins).filter(|t| t.index == 1).map(|t| t.count).sum();
     assert_eq!(unsorted as usize, img.free.len());
-    assert_eq!(walk.skipped.len(), 1, "{:?}", walk.skipped);
-    assert!(walk.skipped[0].contains(&format!("damaged at {last:#x}")), "{:?}", walk.skipped);
+    let said: Vec<String> = walk.left_out().collect();
+    let line = format!(
+        "the heap walk left out the rest of a list of free or cached chunks: damaged at {last:#x}: the list reaches \
+         this chunk a second time, and the counts of glibc's bins and caches stop there"
+    );
+    assert_eq!(said, [line]);
 }
 
 /// How many images the property below corrupts: `PROPTEST_CASES`, or

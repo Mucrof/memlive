@@ -142,7 +142,11 @@ pub struct HeapWalk {
     pub chunks: Vec<Chunk>,
     /// Arenas, by the address of their state in the program's memory.
     pub arenas: Vec<WalkedArena>,
-    /// What was found but not walked, and why: shown to the user.
+    /// What was found but not walked, and why: shown to the user. Each entry
+    /// names the part, then why, as "heap at 0x7f…: damaged at 0x7f…: …",
+    /// never as a sentence of its own: the walker's warnings put it after
+    /// "the heap walk left out " ([`HeapWalk::left_out`]), and the line that
+    /// announces a walk shows the first one alone.
     pub skipped: Vec<String>,
     /// How long the program's threads were stopped.
     pub stopped_ns: u64,

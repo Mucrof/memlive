@@ -70,11 +70,10 @@ fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
         img.mem.put_u64(tc + l.tcache_entries as u64, tc);
         let glibc = Glibc::with_layout("libc.so.6", l);
         let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
-        let said: Vec<&String> =
-            walk.skipped.iter().filter(|m| m.starts_with("a thread's cache was not read")).collect();
-        assert_eq!(said.len(), 1, "{l:?}: {:?}", walk.skipped);
-        assert!(said[0].contains("thread 42") && said[0].ends_with("could be in it are left unknown"), "{said:?}");
-        assert_eq!(walk.skipped.len(), 1, "{l:?}: {:?}", walk.skipped);
+        let said: Vec<String> = walk.left_out().collect();
+        assert_eq!(said.len(), 1, "{l:?}: {said:?}");
+        assert!(said[0].starts_with("the heap walk left out a thread's cache: not read (thread 42: "), "{said:?}");
+        assert!(said[0].ends_with("chunks that could be in it are left unknown"), "{said:?}");
         let covered = |a: u64| walk.regions.iter().any(|&(s, e)| (s..e).contains(&a));
         let (mut unknown, mut cached) = (0, 0);
         for &(addr, made) in &img.chunks {
@@ -195,6 +194,31 @@ fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
     assert!(walk.chunks.iter().all(|c| c.addr != cached), "{cached:#x} kept");
     assert!(!walk.regions.iter().any(|&(s, e)| (s..e).contains(&cached)), "its memory taken as known");
     assert!(walk.chunks.iter().any(|c| matches!(c.state, ChunkState::Tcache { .. })), "no chunk cached");
-    let said = "a chunk is left unknown: the word that says whether it is cached could not be read again";
-    assert!(walk.skipped.iter().any(|m| m == said), "{:?}", walk.skipped);
+    let said = "the heap walk left out a chunk: not classified: the word that says whether it is cached could not \
+                be read again";
+    assert!(walk.left_out().any(|m| m == said), "{:?}", walk.skipped);
+}
+
+/// A thread whose storage cannot be read has a cache the walk cannot read
+/// either. Where another thread's cache gives the key that marks cached
+/// chunks, the key tells the chunks the first could hold: none is left
+/// unknown, and the warning says only that whose they are is not known.
+#[test]
+fn a_cache_not_read_beside_one_that_gives_the_key_leaves_no_chunk_unknown() {
+    let mut img = heap_image(&L, 4, false);
+    // Thread 43's thread pointer lies in memory the program has not mapped.
+    img.threads.push(StoppedThread { tid: 43, tp: 0x7e00_4000_8000, ..img.threads[0] });
+    let glibc = Glibc::with_layout("libc.so.6", L);
+    let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+    let said: Vec<String> = walk.left_out().collect();
+    let why = "thread 43: its storage could not be read";
+    let line = format!(
+        "the heap walk left out a thread's cache: not read ({why}): the chunks in it are told by the key that marks \
+         cached chunks, but not whose they are"
+    );
+    assert_eq!(said, [line]);
+    for &(addr, made) in &img.chunks {
+        let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);
+        assert_eq!(found, Some(made), "{addr:#x}");
+    }
 }
