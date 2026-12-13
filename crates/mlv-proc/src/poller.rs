@@ -654,6 +654,13 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         read_children(pid, &[pid], st, &mut events, ev);
     } else if let Ok(mut tids) = target::read_thread_ids(pid) {
         tids.sort_unstable();
+        // A main thread that ended (`pthread_exit`) while others run on
+        // stays listed, a zombie, until the process ends. It has ended all
+        // the same: left out, its end is told once, and a poller that
+        // starts after it does not list it.
+        if tids.len() > 1 && target::thread_exiting(pid, pid) {
+            tids.retain(|&tid| tid != pid);
+        }
         st.threads_read(tids.len());
         let (read, exited) = st.read_this_tick(pid, &tids);
         for tid in exited {

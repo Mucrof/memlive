@@ -372,6 +372,36 @@ fn told(rx: &mpsc::Receiver<Message>, seen: &mut Vec<Body>, within: Duration, wa
     }
 }
 
+/// A main thread that ended with `pthread_exit` while another runs on stays
+/// in /proc, a zombie, until the process ends: the poller tells its end,
+/// and a poller that starts after the end lists the thread that runs alone.
+#[test]
+fn a_main_thread_that_ended_is_told_ended() {
+    let Some(exe) = mlv_testkit::programs::leader_exits() else { return };
+    let mut program = Sleeper::run(std::process::Command::new(exe));
+    program.said("ready");
+    let pid = program.child.id();
+    let cfg = PollConfig { interval: Duration::from_millis(50), smaps_interval: None, ..Default::default() };
+    let main = |b: &Body| matches!(b, Body::ThreadStart { tid, .. } if *tid == pid);
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let poller = Poller::spawn(pid, cfg.clone(), None, tx);
+    let mut seen = Vec::new();
+    assert!(told(&rx, &mut seen, Duration::from_secs(5), main), "the main thread was not listed: {seen:?}");
+    program.tell("end");
+    let ended = told(&rx, &mut seen, Duration::from_secs(5), |b| matches!(b, Body::ThreadExit { tid } if *tid == pid));
+    drop(poller);
+    assert!(ended, "the main thread's end was not told: {seen:?}");
+    let other = target::read_thread_ids(pid).unwrap().into_iter().find(|&t| t != pid).expect("the other thread");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut seen = Vec::new();
+    let listed =
+        told(&rx, &mut seen, Duration::from_secs(5), |b| matches!(b, Body::ThreadStart { tid, .. } if *tid == other));
+    drop(poller);
+    assert!(listed, "the thread that runs was not listed: {seen:?}");
+    assert!(!seen.iter().any(main), "the main thread was listed after its end: {seen:?}");
+}
+
 /// While a program sleeps, its processor time stands still, and the poller
 /// does not read its threads again: a thread starts, exits or names itself
 /// only as the program runs. Here a program asleep is woken to have a
