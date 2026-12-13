@@ -236,6 +236,13 @@ pub mod programs {
     pub fn maps_a_file() -> Option<&'static str> {
         crate::built!("MLV_MAPS_A_FILE")
     }
+
+    /// `leader_exits.c`: a program whose main thread ends as it is told,
+    /// while another runs on, for the tests of who owns a process's files
+    /// in /proc in mlv-proc.
+    pub fn leader_exits() -> Option<&'static str> {
+        crate::built!("MLV_LEADER_EXITS")
+    }
 }
 
 /// Writes the skip's line, or panics when the run expects `need`.

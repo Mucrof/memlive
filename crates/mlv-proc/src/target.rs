@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -306,6 +306,8 @@ impl Pin {
     /// [`owner`]), executing a set-user-ID program, say, or making itself
     /// undumpable. Once seen, it stays so, also if the owner changes back.
     /// A process that has ended has not changed its owner: it has ended.
+    /// Nor has one whose every thread has begun to exit, before its pidfd
+    /// tells the end: its files went to root with its memory.
     pub fn changed_owner(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         if self.changed.load(Relaxed) {
@@ -313,8 +315,9 @@ impl Pin {
         }
         // Read first, then asked whether it ended: the owner read is the
         // pinned process's if it had not ended by then.
-        if owner(self.pid) == self.owner || self.ended() {
-            return false;
+        match owner_or_ending(self.pid) {
+            Ok(now) if now != self.owner && !self.ended() => {}
+            _ => return false,
         }
         self.changed.store(true, Relaxed);
         true
@@ -378,9 +381,75 @@ impl Pin {
 /// or trace only those of the same user it may read. Not its directory,
 /// which is its effective user's whatever it may read (`task_dump_owner`
 /// in the kernel's fs/proc/base.c): a file in it, `stat`.
+///
+/// The kernel gives root the files of a thread that has released its
+/// memory too, whatever it ran as, and a thread releases it early in its
+/// exit: a main thread that called `pthread_exit` while others run on, or
+/// every thread of a process before its pidfd tells the end. The owner is
+/// then read through a thread that has not begun to exit. `None` if no
+/// thread's file could be read, or if every thread has begun to exit.
 pub fn owner(pid: u32) -> Option<u32> {
+    owner_or_ending(pid).unwrap_or(None)
+}
+
+/// Every thread of the process read had begun to exit: it is ending.
+struct Ending;
+
+/// [`owner`]'s reading, which tells a process whose threads have all
+/// begun to exit (`Err`) from one whose files could not be read
+/// (`Ok(None)`). The main thread's file first, which is all there is to
+/// read unless it is exiting.
+fn owner_or_ending(pid: u32) -> Result<Option<u32>, Ending> {
+    match thread_owner(&proc_path(pid, "stat")) {
+        ThreadOwner::Is(uid) => return Ok(Some(uid)),
+        ThreadOwner::Unknown => return Ok(None),
+        ThreadOwner::Exiting => {}
+    }
+    let main = pid.to_string();
+    let threads = fs::read_dir(proc_path(pid, "task")).map_err(|_| Ending)?;
+    for thread in threads.flatten().filter(|t| t.file_name().to_str() != Some(main.as_str())) {
+        if let ThreadOwner::Is(uid) = thread_owner(&thread.path().join("stat")) {
+            return Ok(Some(uid));
+        }
+    }
+    Err(Ending)
+}
+
+/// Who owns a thread's files in /proc, as [`thread_owner`] reads them.
+enum ThreadOwner {
+    Is(u32),
+    /// Root's, of a thread that has begun to exit, whose memory is gone or
+    /// going: root's whatever it ran as.
+    Exiting,
+    /// Its file could not be read.
+    Unknown,
+}
+
+/// Who owns `stat`, a thread's file in /proc. Only root's may be so for
+/// an exit alone; then the thread's flags are read, after the owner: a
+/// thread begins to exit (`PF_EXITING`) before it releases its memory, so
+/// that one whose file went to root with its memory is seen exiting.
+fn thread_owner(stat: &Path) -> ThreadOwner {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(proc_path(pid, "stat")).ok().map(|m| m.uid())
+    match fs::metadata(stat).map(|m| m.uid()) {
+        Ok(0) => match fs::read_to_string(stat) {
+            Ok(text) if exiting(&text) => ThreadOwner::Exiting,
+            Ok(_) => ThreadOwner::Is(0),
+            Err(_) => ThreadOwner::Unknown,
+        },
+        Ok(uid) => ThreadOwner::Is(uid),
+        Err(_) => ThreadOwner::Unknown,
+    }
+}
+
+/// Whether the thread whose `stat` file in /proc reads `stat` has begun
+/// to exit: `PF_EXITING` in its flags, the field after the terminal's
+/// foreground process group.
+fn exiting(stat: &str) -> bool {
+    const PF_EXITING: u64 = 0x4;
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
+        .is_some_and(|flags| flags & PF_EXITING != 0)
 }
 
 /// The pins that guard their pid (see [`Pin::guard`]).
@@ -484,17 +553,11 @@ impl std::fmt::Debug for Pin {
 /// they resume, and reads of its memory fail meanwhile, which says nothing of
 /// the memory.
 pub fn is_ending(pid: u32) -> bool {
-    const PF_EXITING: u64 = 0x4;
     let killed = |status: &str| {
         status
             .lines()
             .filter_map(|l| l.strip_prefix("SigPnd:").or_else(|| l.strip_prefix("ShdPnd:")))
             .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (libc::SIGKILL - 1)) != 0))
-    };
-    let exiting = |stat: &str| {
-        stat.rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
-            .is_some_and(|flags| flags & PF_EXITING != 0)
     };
     !is_alive(pid)
         || read_text(format!("/proc/{pid}/status")).is_ok_and(|s| killed(&s))
@@ -524,6 +587,50 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process whose main thread ended while another runs on has the main
+    /// thread's files in /proc given to root, its memory being gone,
+    /// whatever the process runs as. Its owner is read through the other
+    /// thread, and it has not come to run as another user.
+    #[test]
+    fn a_main_thread_that_ended_leaves_the_owner_as_it_was() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::fs::MetadataExt;
+        let Some(program) = mlv_testkit::programs::leader_exits() else { return };
+        /// Stopped however the test ends: its other thread rests for ever.
+        struct Stopped(std::process::Child);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Stopped(
+            std::process::Command::new(program)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("starting leader-exits"),
+        );
+        let pid = child.0.id();
+        let mut line = String::new();
+        std::io::BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let pin = Pin::new(pid).expect("pinning leader-exits");
+        assert_eq!(pin.owner(), Some(me));
+        child.0.stdin.take().unwrap().write_all(b"end\n").unwrap();
+        // The main thread a zombie, the process running on.
+        let zombie = || read_text(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !zombie() {
+            assert!(std::time::Instant::now() < deadline, "the main thread did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::metadata(proc_path(pid, "stat")).unwrap().uid(), 0, "the main thread's files are root's");
+        assert_eq!((owner(pid), pin.changed_owner(), pin.ended()), (Some(me), false, false));
+    }
 
     /// A pin says when its process ends and when its pid is free again,
     /// by its pidfd and by the start time an older kernel leaves it.

@@ -62,6 +62,7 @@ fn main() {
     println!("cargo::rerun-if-env-changed=MLV_TESTBED_SYSROOT");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     build("MLV_AT_REST", "at-rest", "programs/at_rest.c", &[&["-O2"]], &out);
+    build("MLV_LEADER_EXITS", "leader-exits", "programs/leader_exits.c", &[&["-O2", "-pthread"]], &out);
     // Static where the system has glibc's static library: linked
     // dynamically, the program maps the C library with other processes,
     // whose proportional shares move as those come and go, and its tests
