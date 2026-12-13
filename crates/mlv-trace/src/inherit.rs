@@ -21,15 +21,36 @@
 //! events before it runs, and the uprobe fires in those too: a child is
 //! traced from its first instruction.
 //!
+//! # Probes that share an event
+//!
+//! A tracefs event can hold several probes, which then share its filter,
+//! its perf events and its eBPF programs. The probes of one batch that run
+//! the same program share an event: the nine allocation functions' returns
+//! all run `alloc_return`, and `free` and every operator delete run
+//! `free_entry`. A thread then takes a perf event per program rather than
+//! per function: 13 rather than 21 on glibc. Probes are defined first and
+//! opened as a batch ([`InheritedProbes::open`]): the kernel puts an
+//! event's probes in place as the event is first opened, and a probe added
+//! to an event in use stays out.
+//!
 //! # Where the eBPF program is attached
 //!
-//! The eBPF program goes to one more perf event of the probe, which is not
-//! inherited. A program attached to the tracefs event sees its hits in every
-//! process the probe fires in, once per hit. But an inherited perf event
-//! takes a reference to its parent's program, and when that event goes,
-//! with a child that exited, the kernel takes the program off the tracefs
-//! event for everybody. Measured: with the program on the inherited events,
-//! a program's second child was not traced at all once the first had exited.
+//! The eBPF program goes to one more perf event of each tracefs event,
+//! which is not inherited. A program attached to the tracefs event sees its
+//! hits in every process the probe fires in, once per hit. But an inherited
+//! perf event takes a reference to its parent's program, and when that
+//! event goes, with a child that exited, the kernel takes the program off
+//! the tracefs event for everybody. Measured: with the program on the
+//! inherited events, a program's second child was not traced at all once
+//! the first had exited.
+//!
+//! # Disabled events
+//!
+//! Every perf event stays disabled. The program runs from the tracefs
+//! event, whatever the state of its perf events, which only feed its
+//! filter. An enabled event goes in and out with its thread at each
+//! context switch. Measured with 21 events on each thread of a program, a
+//! context switch cost 4.4 µs more with them enabled, and 0.8 µs disabled.
 //!
 //! # Cleaning up
 //!
@@ -40,6 +61,7 @@
 //! they cost nothing without perf events, and the next one to define probes
 //! removes them.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -75,8 +97,7 @@ const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const FLAG_DISABLED: u64 = 1;
 const FLAG_INHERIT: u64 = 1 << 1;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
-/// `_IO('$', 0)` and `_IOW('$', 8, __u32)`.
-const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
+/// `_IOW('$', 8, __u32)`.
 const PERF_EVENT_IOC_SET_BPF: libc::c_ulong = 0x4004_2408;
 
 const _: () = assert!(size_of::<PerfEventAttr>() == 64);
@@ -106,14 +127,29 @@ pub fn offsets(path: &str, symbols: &[&str]) -> Result<Vec<Option<u64>>> {
 pub struct InheritedProbes {
     root: &'static str,
     group: String,
-    /// Names of the events defined so far, within `group`.
+    /// Names of the events defined so far, within `group`, opened or not.
     events: Vec<String>,
-    /// Their perf attributes, to open them for threads found later.
+    /// The perf attributes of the events opened, to open them for threads
+    /// found later.
     attrs: Vec<PerfEventAttr>,
+    /// The events of the batch being defined, not opened yet.
+    pending: Vec<Pending>,
+    /// How many batches were opened: names the next batch's events.
+    batch: u32,
     /// The threads every event was opened for.
-    covered: std::collections::HashSet<u32>,
-    /// The perf events, one per probe and thread.
+    covered: HashSet<u32>,
+    /// The perf events: one per event and thread, and each event's carrier.
     fds: Vec<OwnedFd>,
+}
+
+/// An event being defined: the probes of a batch that run one program.
+struct Pending {
+    /// The program, and whether it runs at the functions' returns.
+    key: (String, bool),
+    /// The event's name within the group.
+    name: String,
+    /// The program's descriptor.
+    program: OwnedFd,
 }
 
 impl InheritedProbes {
@@ -126,74 +162,89 @@ impl InheritedProbes {
             group,
             events: Vec::new(),
             attrs: Vec::new(),
+            pending: Vec::new(),
+            batch: 0,
             covered: Default::default(),
             fds: Vec::new(),
         })
     }
 
-    fn define(&self, line: &str) -> std::io::Result<()> {
+    fn write_events(&self, line: &str) -> std::io::Result<()> {
         let mut f = OpenOptions::new().append(true).open(format!("{}/uprobe_events", self.root))?;
         f.write_all(line.as_bytes())
     }
 
-    /// Puts `program` (a loaded uprobe program) at `offset` of the file at
-    /// `path`, its entry, or with `ret`, the return of the function there.
-    /// The event is opened for each thread of `tids`, which pass it on to
-    /// the threads and processes they create.
-    pub fn attach(&mut self, program: BorrowedFd<'_>, path: &str, offset: u64, ret: bool, tids: &[u32]) -> Result<()> {
+    /// Puts `program` (a loaded uprobe program named `name`) at `offset` of
+    /// the file at `path`, its entry, or with `ret`, the return of the
+    /// function there. The probe is defined at once, and opened with the
+    /// rest of its batch by [`InheritedProbes::open`].
+    pub fn define(&mut self, program: BorrowedFd<'_>, name: &str, path: &str, offset: u64, ret: bool) -> Result<()> {
         if path.contains(char::is_whitespace) {
             bail!("tracefs cannot name {path}: it holds a space");
         }
-        let name = format!("p{}", self.events.len());
-        let line = format!("{}:{}/{name} {path}:{offset:#x}\n", if ret { 'r' } else { 'p' }, self.group);
-        self.define(&line).with_context(|| format!("defining a uprobe at {path}:{offset:#x} in tracefs"))?;
-        self.events.push(name.clone());
-        let id_path = format!("{}/events/{}/{name}/id", self.root, self.group);
-        let id: u64 = std::fs::read_to_string(&id_path)
-            .with_context(|| format!("reading {id_path}"))?
-            .trim()
-            .parse()
-            .context("the event's id")?;
-        let attr = PerfEventAttr {
-            kind: PERF_TYPE_TRACEPOINT,
-            size: size_of::<PerfEventAttr>() as u32,
-            config: id,
-            sample_period: 1,
-            sample_type: PERF_SAMPLE_RAW,
-            flags: FLAG_DISABLED | FLAG_INHERIT,
-            wakeup_events: 1,
-            ..PerfEventAttr::default()
+        let key = (name.to_string(), ret);
+        let known = self.pending.iter().position(|p| p.key == key);
+        let event = match known {
+            Some(i) => self.pending[i].name.clone(),
+            None => format!("b{}_{name}{}", self.batch, if ret { "_r" } else { "" }),
         };
-        let mut opened = Vec::with_capacity(tids.len() + 1);
-        for &tid in tids {
-            match open(&attr, tid) {
-                Ok(fd) => opened.push(fd),
-                // A thread that exited since it was listed.
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
+        let line = format!("{}:{}/{event} {path}:{offset:#x}\n", if ret { 'r' } else { 'p' }, self.group);
+        self.write_events(&line).with_context(|| format!("defining a uprobe at {path}:{offset:#x} in tracefs"))?;
+        if known.is_none() {
+            let program = program.try_clone_to_owned().context("keeping the program's descriptor")?;
+            self.events.push(event.clone());
+            self.pending.push(Pending { key, name: event, program });
+        }
+        Ok(())
+    }
+
+    /// Opens the events defined since the last batch for each thread of
+    /// `tids`, which pass them on to the threads and processes they create,
+    /// and gives each its program.
+    pub fn open(&mut self, tids: &[u32]) -> Result<()> {
+        for pending in std::mem::take(&mut self.pending) {
+            let id_path = format!("{}/events/{}/{}/id", self.root, self.group, pending.name);
+            let id: u64 = std::fs::read_to_string(&id_path)
+                .with_context(|| format!("reading {id_path}"))?
+                .trim()
+                .parse()
+                .context("the event's id")?;
+            let attr = PerfEventAttr {
+                kind: PERF_TYPE_TRACEPOINT,
+                size: size_of::<PerfEventAttr>() as u32,
+                config: id,
+                sample_period: 1,
+                sample_type: PERF_SAMPLE_RAW,
+                flags: FLAG_DISABLED | FLAG_INHERIT,
+                wakeup_events: 1,
+                ..PerfEventAttr::default()
+            };
+            let mut opened = Vec::with_capacity(tids.len() + 1);
+            for &tid in tids {
+                match open(&attr, tid) {
+                    Ok(fd) => opened.push(fd),
+                    // A thread that exited since it was listed.
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
+                }
             }
-        }
-        let Some(&first) = tids.iter().find(|_| !opened.is_empty()) else {
-            bail!("none of the target's threads exists any more")
-        };
-        // The program goes to the tracefs event through a perf event of
-        // its own, which no thread or process inherits.
-        let carrier = PerfEventAttr { flags: FLAG_DISABLED, ..attr };
-        let carrier = open(&carrier, first).context("opening the uprobe event that holds the program")?;
-        // SAFETY: plain ioctls on our own descriptors.
-        if unsafe { libc::ioctl(carrier.as_raw_fd(), PERF_EVENT_IOC_SET_BPF, program.as_raw_fd()) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("giving the uprobe event its eBPF program");
-        }
-        opened.push(carrier);
-        for fd in &opened {
-            // SAFETY: as above.
-            if unsafe { libc::ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_ENABLE, 0) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("enabling the uprobe event");
+            let Some(&first) = tids.iter().find(|_| !opened.is_empty()) else {
+                bail!("none of the target's threads exists any more")
+            };
+            // The program goes to the tracefs event through a perf event of
+            // its own, which no thread or process inherits.
+            let carrier = PerfEventAttr { flags: FLAG_DISABLED, ..attr };
+            let carrier = open(&carrier, first).context("opening the uprobe event that holds the program")?;
+            // SAFETY: a plain ioctl on our own descriptors.
+            if unsafe { libc::ioctl(carrier.as_raw_fd(), PERF_EVENT_IOC_SET_BPF, pending.program.as_raw_fd()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("giving the uprobe event its eBPF program");
             }
+            opened.push(carrier);
+            self.fds.extend(opened);
+            self.attrs.push(attr);
         }
-        self.fds.extend(opened);
-        self.attrs.push(attr);
         self.covered.extend(tids.iter().copied());
+        self.batch += 1;
         Ok(())
     }
 
@@ -208,13 +259,7 @@ impl InheritedProbes {
         for &tid in &new {
             for attr in &self.attrs {
                 match open(attr, tid) {
-                    Ok(fd) => {
-                        // SAFETY: a plain ioctl on our own descriptor.
-                        if unsafe { libc::ioctl(fd.as_raw_fd(), PERF_EVENT_IOC_ENABLE, 0) } != 0 {
-                            return Err(std::io::Error::last_os_error()).context("enabling the uprobe event");
-                        }
-                        self.fds.push(fd);
-                    }
+                    Ok(fd) => self.fds.push(fd),
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => break,
                     Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
                 }
@@ -222,15 +267,6 @@ impl InheritedProbes {
             self.covered.insert(tid);
         }
         Ok(new.len())
-    }
-
-    /// How many probes are defined.
-    pub fn len(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
     }
 }
 
@@ -259,10 +295,11 @@ impl Drop for InheritedProbes {
     fn drop(&mut self) {
         // The perf events first: an event in use cannot be removed.
         self.fds.clear();
+        // Removing an event by name removes every probe it holds.
         for name in &self.events {
             let line = format!("-:{}/{name}\n", self.group);
             for _ in 0..20 {
-                match self.define(&line) {
+                match self.write_events(&line) {
                     Err(e) if e.raw_os_error() == Some(libc::EBUSY) => std::thread::sleep(Duration::from_millis(50)),
                     _ => break,
                 }
@@ -274,14 +311,15 @@ impl Drop for InheritedProbes {
 /// Removes the events of memlive processes that no longer run.
 fn remove_stale(root: &str) {
     let Ok(text) = std::fs::read_to_string(format!("{root}/uprobe_events")) else { return };
+    let mut removed = HashSet::new();
     for line in text.lines() {
-        // `p:memlive_PID_N/pK PATH:OFFSET`
+        // `p:memlive_PID_N/EVENT PATH:OFFSET`, a line per probe.
         let Some((_, event)) = line.split_whitespace().next().and_then(|e| e.split_once(':')) else { continue };
         let Some(pid) = event.strip_prefix("memlive_").and_then(|r| r.split('_').next()?.parse::<u32>().ok()) else {
             continue;
         };
         let comm = crate::read_text(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if pid == std::process::id() || comm.trim() == "memlive" {
+        if pid == std::process::id() || comm.trim() == "memlive" || !removed.insert(event.to_string()) {
             continue;
         }
         if let Ok(mut f) = OpenOptions::new().append(true).open(format!("{root}/uprobe_events")) {

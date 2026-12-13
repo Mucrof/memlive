@@ -1033,7 +1033,7 @@ impl Sink<'_> {
     fn put(&mut self, ebpf: &mut Ebpf, file: &str, prog: &str, symbol: &str, at: u64, ret: bool) -> Result<(), String> {
         match self {
             Sink::One(scope) => attach_at(ebpf, prog, symbol, file, *scope),
-            Sink::Inherited(probes, tids) => {
+            Sink::Inherited(probes, _) => {
                 let p: &mut UProbe = ebpf
                     .program_mut(prog)
                     .ok_or_else(|| format!("{prog} missing from the object"))?
@@ -1043,15 +1043,17 @@ impl Sink<'_> {
                     p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
                 }
                 let fd = p.fd().map_err(|e| format!("{e}"))?;
-                probes.attach(fd.as_fd(), file, at, ret, tids).map_err(|e| format!("{e:#}"))
+                probes.define(fd.as_fd(), prog, file, at, ret).map_err(|e| format!("{e:#}"))
             }
         }
     }
 
-    /// Threads made while tracefs events were opened one by one have only
-    /// some of them: opens them all for those, until no new thread turns up.
+    /// Opens the batch's tracefs events on the threads listed. Threads made
+    /// meanwhile have only some of them: opens them all for those, until no
+    /// new thread turns up.
     fn finish(&mut self, pid: u32) -> Result<(), String> {
-        if let Sink::Inherited(probes, _) = self {
+        if let Sink::Inherited(probes, tids) = self {
+            probes.open(tids).map_err(|e| format!("{e:#}"))?;
             for _ in 0..16 {
                 if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
                     break;
