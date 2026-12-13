@@ -606,3 +606,26 @@ fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
     assert!(model.vmas().any(|v| v.name.as_deref() == exe.to_str()), "no mapping of the program:\n{printed}");
     assert!(model.counters().rss > 0, "no memory counters:\n{printed}");
 }
+
+/// Attached as root after its first thread has exited, memlive loads the
+/// agent into the program through the thread that runs, which then traces
+/// its allocations: the first thread has let go of the memory, the
+/// descriptors and the files in /proc they share.
+#[test]
+fn the_agent_loads_into_a_program_whose_first_thread_exited() {
+    if !able_as_root() || !able_to_load_the_agent() {
+        return;
+    }
+    let dir = Dir::new("first-thread-agent");
+    let Some((program, _)) = first_thread_gone(&dir) else { return };
+    let (pid, out) = (program.0.id(), dir.0.join("r.mlvr"));
+    let (ok, printed) = record(pid, &out, 3, &[]);
+    assert!(ok, "{printed}");
+    let maps = std::fs::read_to_string(mlv_proc::target::memory_file(pid, "maps")).unwrap();
+    assert!(maps.contains("memlive-agent-rings"), "the agent was not loaded into the program:\n{printed}");
+    let model = replayed(&out);
+    let heap = model.heap();
+    assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
+    let method = method(&model);
+    assert!(method.contains("agent (malloc), loaded into the program"), "{method}");
+}

@@ -228,7 +228,11 @@ pub enum FrameRule {
 /// The most frames [`Thread::at_safe_point`] walks.
 const MAX_FRAMES: usize = 512;
 
-/// A thread of another process, stopped under ptrace for calls.
+/// A thread of another process, stopped under ptrace for calls. Its
+/// process's memory is read and written by the thread's own id, which names
+/// it while memlive traces it (a traced thread that exits waits for its
+/// tracer). The pid reads nothing once the main thread has exited while
+/// others run on (see [`crate::target::memory_thread`]).
 pub struct Thread {
     pid: u32,
     tid: u32,
@@ -605,7 +609,7 @@ impl Thread {
         // The stub's descriptor first: it closes it on its way out, made
         // or not.
         self.write(park.page + page::PFD as u64, &(read_end as u32 as u64).to_ne_bytes())?;
-        let copy = copy_fd(self.pid, write_end);
+        let copy = copy_fd(self.pid, self.tid, write_end);
         self.system_call(libc::SYS_close, &[write_end as u64]).context("closing the pipe's write end")?;
         self.hangup = Some(copy?);
         Ok(())
@@ -849,7 +853,7 @@ impl Thread {
         let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: 16 };
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: 16 };
         // SAFETY: reads 16 bytes of the other process into `out`.
-        let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        let n = unsafe { libc::process_vm_readv(self.tid as libc::pid_t, &local, 1, &remote, 1, 0) };
         crate::rest::touched();
         (n == 16).then_some(out)
     }
@@ -860,7 +864,7 @@ impl Thread {
         let local = libc::iovec { iov_base: out.as_mut_ptr().cast(), iov_len: max };
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: max };
         // SAFETY: reads up to `max` bytes of the other process into `out`.
-        let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        let n = unsafe { libc::process_vm_readv(self.tid as libc::pid_t, &local, 1, &remote, 1, 0) };
         crate::rest::touched();
         out.truncate(n.max(0) as usize);
         let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
@@ -871,7 +875,7 @@ impl Thread {
         let local = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
         let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: data.len() };
         // SAFETY: writes `data` into the other process, below its stack.
-        let n = unsafe { libc::process_vm_writev(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+        let n = unsafe { libc::process_vm_writev(self.tid as libc::pid_t, &local, 1, &remote, 1, 0) };
         crate::rest::touched();
         if n != data.len() as isize {
             bail!("cannot write into process {}: {}", self.pid, std::io::Error::last_os_error());
@@ -1645,12 +1649,10 @@ pub fn signal_return(pid: u32) -> Option<u64> {
             }
             let (lo, hi) = (m.start, m.end);
             let mut code = vec![0u8; (hi - lo).min(16 << 20) as usize];
-            let local = libc::iovec { iov_base: code.as_mut_ptr().cast(), iov_len: code.len() };
-            let remote = libc::iovec { iov_base: lo as *mut libc::c_void, iov_len: code.len() };
-            // SAFETY: reads the other process's code into `code`.
-            let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
-            crate::rest::touched();
-            code.truncate(n.max(0) as usize);
+            // Through a thread that holds the memory, if the main one has
+            // let go of it.
+            let n = mlv_core::memory::MemoryReader::read(&crate::ProcessMemory::new(pid), lo, &mut code).unwrap_or(0);
+            code.truncate(n);
             if let Some(i) = code.windows(SIGNAL_RETURN.len()).position(|w| w == SIGNAL_RETURN) {
                 return Some(lo + i as u64);
             }
@@ -1661,10 +1663,20 @@ pub fn signal_return(pid: u32) -> Option<u64> {
 
 /// A copy in this process of descriptor `fd` of process `pid`
 /// (`pidfd_getfd`, which takes the right to trace it), close-on-exec.
-pub fn copy_fd(pid: u32, fd: i32) -> Result<OwnedFd> {
+/// Through thread `tid`, a thread of the process memlive holds stopped,
+/// where the kernel names threads by pidfd (`PIDFD_THREAD`, Linux 6.9):
+/// a main thread that exited while others run on has let go of the
+/// descriptors they share, and a pidfd of the pid finds none then.
+pub fn copy_fd(pid: u32, tid: u32, fd: i32) -> Result<OwnedFd> {
+    /// `PIDFD_THREAD`: the pidfd names the thread, not its process.
+    const PIDFD_THREAD: libc::c_long = libc::O_EXCL as libc::c_long;
     // SAFETY: plain system calls; results checked, descriptors owned.
     unsafe {
-        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0) as i32;
+        let mut pidfd = libc::syscall(libc::SYS_pidfd_open, tid as libc::c_long, PIDFD_THREAD) as i32;
+        // Kernels before 6.9 refuse the flag.
+        if pidfd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            pidfd = libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, 0) as i32;
+        }
         if pidfd < 0 {
             return Err(std::io::Error::last_os_error()).context("pidfd_open");
         }
