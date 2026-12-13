@@ -194,7 +194,7 @@ fn own_exe() -> Option<&'static std::path::PathBuf> {
 
 impl Image {
     fn of(pid: u32, vmas: &[Vma]) -> Option<Image> {
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let exe = target::read_exe(pid)?;
         Some(Image { exe, vdso: vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start) })
     }
 
@@ -597,7 +597,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     // snapshot is not compared: the next one is whole. Compared, it
     // reported the exec twice, once for the executable and once more for
     // the new memory the next snapshot showed.
-    let exe_before = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe_before = target::read_exe(pid);
     match target::read_maps(pid) {
         Ok(MapsRead::Live(vmas)) => {
             // The snapshot goes out whole; the reconciler, which knows the
@@ -680,7 +680,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         read_children(pid, &read, st, &mut events, ev);
     }
 
-    let status = target::read_status(pid).ok();
+    let status = target::read_memory_status(pid).ok();
     if let Some(status) = &status
         && status.counters != st.counters
     {

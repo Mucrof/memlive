@@ -472,7 +472,11 @@ fn probe_path(pid: u32, m: &mapped::Mapping) -> Option<String> {
     if same(&map_file) {
         return Some(map_file);
     }
-    let through_root = format!("/proc/{pid}/root{}", m.name());
+    // The root through a thread that has one (see
+    // `mlv_proc::target::memory_thread`): uprobes follow the path once, as
+    // they attach.
+    let root = mlv_proc::target::memory_file(pid, "root");
+    let through_root = format!("{}{}", root.display(), m.name());
     same(&through_root).then_some(through_root)
 }
 
@@ -489,9 +493,16 @@ fn allocator_files(pid: u32) -> Vec<String> {
         mapped_files(pid, |m| is_malloc_library(&m.name())).iter().filter_map(|m| probe_path(pid, m)).collect();
     files.extend(libc_of(pid));
     if files.is_empty() {
-        files.push(format!("/proc/{pid}/exe"));
+        files.push(program_path(pid));
     }
     files
+}
+
+/// The path of process `pid`'s executable in /proc, through a thread that
+/// shows its memory (see `mlv_proc::target::memory_thread`): a main thread
+/// that exited while others run on has none.
+fn program_path(pid: u32) -> String {
+    mlv_proc::target::memory_file(pid, "exe").display().to_string()
 }
 
 /// Whether the program file at `path` defines malloc itself: an allocator
@@ -783,7 +794,7 @@ fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
 fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
     let entries = frameless::entries(pid, done, |m| FileId { dev: m.dev, inode: m.inode });
     // The program's own code, once per executable file.
-    let exe = format!("/proc/{pid}/exe");
+    let exe = program_path(pid);
     let program = FileId::of(&exe).filter(|id| !done.contains(id)).is_some_and(|id| {
         done.push(id);
         mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
@@ -971,7 +982,7 @@ fn attach_program(
         Some(probes) => Sink::Inherited(probes, tids),
         None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?)),
     };
-    let shown = probe_program(ebpf, &mut sink, &format!("/proc/{pid}/exe"), own_malloc);
+    let shown = probe_program(ebpf, &mut sink, &program_path(pid), own_malloc);
     sink.finish(pid)?;
     Ok(shown)
 }
@@ -1331,7 +1342,7 @@ impl Tracer {
             _ => None,
         };
         let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
-        let program = cfg.program.clone().unwrap_or_else(|| format!("/proc/{pid}/exe"));
+        let program = cfg.program.clone().unwrap_or_else(|| program_path(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
             _ => attach_allocator(&mut ebpf, pid, &files, Some(&program), inherited.as_mut()),
@@ -2231,7 +2242,7 @@ impl Reader {
             }
             // Not mapped yet; at the end, a program without one.
             None if Instant::now() < until => return,
-            None => Some(format!("/proc/{}/exe", self.pid)),
+            None => Some(program_path(self.pid)),
         };
         self.verify_until = None;
         if let Some(target) = target {
@@ -2240,7 +2251,7 @@ impl Reader {
         if !self.program_probed {
             self.program_probed = true;
             // A static program's malloc is probed already as its allocator.
-            let own = FileId::of(&format!("/proc/{}/exe", self.pid)).is_none_or(|f| !self.probed_files.contains(&f));
+            let own = FileId::of(&program_path(self.pid)).is_none_or(|f| !self.probed_files.contains(&f));
             let _ = attach_program(&mut self.ebpf, self.pid, own, self.inherited.as_mut());
         }
     }

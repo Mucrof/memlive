@@ -235,7 +235,7 @@ impl Program {
 fn read_identified(pid: u32) -> Option<(Vec<Mapping>, Identity)> {
     let maps = mapped::read(pid).ok().filter(|m| !m.is_empty())?;
     let vdso = maps.iter().find(|m| m.path == b"[vdso]").map_or(0, |m| m.start);
-    let exe = std::fs::metadata(format!("/proc/{pid}/exe")).map_or(0, |m| m.ino());
+    let exe = std::fs::metadata(mlv_proc::target::memory_file(pid, "exe")).map_or(0, |m| m.ino());
     let exe_inode = if exe != 0 && maps.iter().any(|m| m.inode == exe) { exe } else { 0 };
     Some((maps, Identity { vdso, exe_inode }))
 }

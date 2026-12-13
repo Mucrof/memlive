@@ -536,15 +536,22 @@ fn an_attach_without_root_says_the_agent_needs_root() {
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
 }
 
-/// Its first thread exits, and its other thread runs on for 30 s: a
-/// process whose pid shows a zombie in /proc although it runs.
+/// Its first thread exits, and its other thread runs on, allocating and
+/// freeing a block of 4 KiB every 2 ms: a process whose pid shows a zombie
+/// in /proc although it runs.
 const FIRST_THREAD_GONE: &str = r#"
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 static void *worker(void *arg) {
     (void)arg;
-    sleep(30);
+    for (;;) {
+        char *volatile p = malloc(4096);
+        p[0] = 1;
+        usleep(2000);
+        free(p);
+    }
     return NULL;
 }
 int main(void) {
@@ -556,18 +563,18 @@ int main(void) {
 }
 "#;
 
-/// A program whose first thread has exited while another runs on is recorded
-/// until the recording's end: its pin says it has not ended. The poller took a
-/// zombie under its pid for its end, and `record -p` stopped 0.1 s after it
-/// started.
-#[test]
-fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
-    let dir = Dir::new("first-thread");
+/// The program of [`FIRST_THREAD_GONE`], built into `dir` and started, once
+/// its first thread has exited; `None` once the test skips without gcc.
+/// Frame pointers kept, so that the agent finds a thread at a safe point
+/// to load through.
+fn first_thread_gone(dir: &Dir) -> Option<(Reap, PathBuf)> {
     let (src, exe) = (dir.0.join("gone.c"), dir.0.join("gone"));
     std::fs::write(&src, FIRST_THREAD_GONE).unwrap();
-    let built = Command::new("gcc").args(["-O2", "-pthread", "-o"]).arg(&exe).arg(&src).status();
+    let built =
+        Command::new("gcc").args(["-O2", "-pthread", "-fno-omit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        return skip(Need::Gcc, "gcc could not build the test program");
+        skip(Need::Gcc, "gcc could not build the test program");
+        return None;
     }
     let mut program = Reap(Command::new(&exe).stdout(Stdio::piped()).spawn().expect("starting the program"));
     let mut line = String::new();
@@ -579,9 +586,23 @@ fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
         assert!(Instant::now() < deadline, "the first thread did not exit");
         std::thread::sleep(Duration::from_millis(5));
     }
+    Some((program, exe))
+}
+
+/// A program whose first thread has exited while another runs on is recorded
+/// until the recording's end, its pin saying it has not ended, and its memory
+/// is read through the thread that runs: the first thread's files in /proc
+/// show none of it.
+#[test]
+fn a_program_whose_first_thread_exited_is_recorded_while_another_runs() {
+    let dir = Dir::new("first-thread");
+    let Some((program, exe)) = first_thread_gone(&dir) else { return };
     let started = Instant::now();
-    let (ok, printed) = record(pid, &dir.0.join("r.mlvr"), 2, &["--via", "poll"]);
+    let (ok, printed) = record(program.0.id(), &dir.0.join("r.mlvr"), 2, &["--via", "poll"]);
     assert!(ok, "{printed}");
     assert!(!told_the_end(&printed), "taken for ended after {:?}:\n{printed}", started.elapsed());
     assert!(started.elapsed() >= Duration::from_secs(2), "recorded for {:?} only:\n{printed}", started.elapsed());
+    let model = replayed(&dir.0.join("r.mlvr"));
+    assert!(model.vmas().any(|v| v.name.as_deref() == exe.to_str()), "no mapping of the program:\n{printed}");
+    assert!(model.counters().rss > 0, "no memory counters:\n{printed}");
 }

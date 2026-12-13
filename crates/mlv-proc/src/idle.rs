@@ -181,14 +181,16 @@ pub struct IdlePages {
 }
 
 impl IdlePages {
-    /// Opens what idle page tracking of `pid` needs. Fails without root, or
-    /// on a kernel built without idle page tracking.
+    /// Opens what idle page tracking of `pid` needs, its pagemap through a
+    /// thread that shows its memory (see
+    /// [`crate::target::memory_thread`]). Fails without root, or on a kernel
+    /// built without idle page tracking.
     pub fn open(pid: u32) -> io::Result<IdlePages> {
         let with = |path: &str, e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}"));
         let bitmap = OpenOptions::new().read(true).write(true).open(BITMAP).map_err(|e| with(BITMAP, e))?;
         let kpageflags = File::open(KPAGEFLAGS).map_err(|e| with(KPAGEFLAGS, e))?;
-        let path = format!("/proc/{pid}/pagemap");
-        let pagemap = File::open(&path).map_err(|e| with(&path, e))?;
+        let path = crate::target::memory_file(pid, "pagemap");
+        let pagemap = File::open(&path).map_err(|e| with(&path.to_string_lossy(), e))?;
         Ok(IdlePages::with(Box::new(Files { pagemap, bitmap, kpageflags, buf: Vec::new() })))
     }
 

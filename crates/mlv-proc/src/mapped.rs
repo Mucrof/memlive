@@ -141,9 +141,10 @@ pub fn parse(maps: &[u8]) -> Vec<Mapping> {
     maps.split(|&b| b == b'\n').filter_map(parse_line).collect()
 }
 
-/// The mappings of process `pid`.
+/// The mappings of process `pid`, through a thread that shows them (see
+/// [`crate::target::memory_thread`]).
 pub fn read(pid: u32) -> io::Result<Vec<Mapping>> {
-    Ok(parse(&std::fs::read(format!("/proc/{pid}/maps"))?))
+    Ok(parse(&std::fs::read(crate::target::memory_file(pid, "maps"))?))
 }
 
 /// Whether a file of this name is a C library: glibc's (`libc.so.6`, or
@@ -312,11 +313,15 @@ fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64
 /// (a chrooted one, whose maps give paths from memlive's root) or one that
 /// has ended, never for one in another mount namespace (see
 /// [`shares_mounts`]); each of the last two only if the file there has the
-/// mapping's device and inode.
+/// mapping's device and inode. The root and the namespace are read through
+/// a thread that has them (see [`crate::target::memory_thread`]): a main
+/// thread that exited while others run on has neither, and then no
+/// `map_files` either, which only the process's directory holds.
 pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     if !m.is_file() {
         return Err(refused("not a file"));
     }
+    let dir = crate::target::memory_dir(pid);
     // What refused a file found, else why none was found.
     let (mut refusal, mut failure) = (None, None);
     let mut attempt = |fd: io::Result<OwnedFd>, dev, inode| match fd {
@@ -340,7 +345,7 @@ pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
         return Ok(f);
     }
     let (dev, inode) = (Some(m.dev), Some(m.inode));
-    let root = format!("/proc/{pid}/root");
+    let root = format!("{}/root", dir.display());
     let found = open_path(None, root.as_bytes(), 0).and_then(|dir| {
         let rel = m.path.strip_prefix(b"/").unwrap_or(&m.path);
         match open_path(Some(&dir), rel, libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_MAGICLINKS) {
@@ -360,7 +365,7 @@ pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     // the root of the process reading them, so a chrooted program's are
     // from memlive's root; and a program that has ended has no root left
     // to look in.
-    if shares_mounts(pid)
+    if shares_mounts(&dir)
         && let Some(f) = attempt(open_path(None, &m.path, 0), dev, inode)
     {
         return Ok(f);
@@ -368,17 +373,18 @@ pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     Err(refusal.or(failure).unwrap_or_else(|| refused("not found")))
 }
 
-/// Whether a path in process `pid`'s maps names a file of memlive's own
-/// namespace: its mount namespace is memlive's, or it has ended (a process
-/// that has exited has no namespace left, and one reaped no entry in /proc). In
-/// another mount namespace, a container's, the path here can name another file
-/// than the program's, which on btrfs and overlayfs only the inode would tell
-/// apart, as they give a file another device than its mount's. A namespace that
-/// cannot be read for another reason is taken for another.
-fn shares_mounts(pid: u32) -> bool {
+/// Whether a path in the maps of the process whose directory in /proc is
+/// `dir` names a file of memlive's own namespace: its mount namespace is
+/// memlive's, or it has ended (a process that has exited has no namespace
+/// left, and one reaped no entry in /proc). In another mount namespace, a
+/// container's, the path here can name another file than the program's,
+/// which on btrfs and overlayfs only the inode would tell apart, as they
+/// give a file another device than its mount's. A namespace that cannot be
+/// read for another reason is taken for another.
+fn shares_mounts(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let ns = |path: &str| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
-    match (ns(&format!("/proc/{pid}/ns/mnt")), ns("/proc/self/ns/mnt")) {
+    let ns = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+    match (ns(&dir.join("ns/mnt")), ns(Path::new("/proc/self/ns/mnt"))) {
         (Ok(theirs), Ok(ours)) => theirs == ours,
         (Err(e), Ok(_)) => e.kind() == io::ErrorKind::NotFound,
         (_, Err(_)) => false,
@@ -396,10 +402,11 @@ pub fn open_here(m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     take(open_path(None, &m.path, 0)?, Some(m.dev), Some(m.inode), max_bytes)
 }
 
-/// Opens the executable of process `pid` (its `/proc/PID/exe`), if it is a
-/// regular file of at most `max_bytes`.
+/// Opens the executable of process `pid` (its `/proc/PID/exe`, through a
+/// thread that shows its memory: see [`crate::target::memory_thread`]), if
+/// it is a regular file of at most `max_bytes`.
 pub fn open_exe(pid: u32, max_bytes: u64) -> io::Result<MappedFile> {
-    let fd = open_path(None, format!("/proc/{pid}/exe").as_bytes(), 0)?;
+    let fd = open_path(None, crate::target::memory_file(pid, "exe").as_os_str().as_bytes(), 0)?;
     take(fd, None, None, max_bytes)
 }
 

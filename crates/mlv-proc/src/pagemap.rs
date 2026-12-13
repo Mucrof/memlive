@@ -180,10 +180,12 @@ pub struct PageScanner {
 }
 
 impl PageScanner {
-    /// Opens the target's pagemap and finds out which method works.
+    /// Opens the target's pagemap, through a thread that shows its memory
+    /// (see [`crate::target::memory_thread`]), and finds out which method
+    /// works.
     pub fn open(pid: u32) -> Result<PageScanner> {
-        let file =
-            File::open(format!("/proc/{pid}/pagemap")).with_context(|| format!("opening /proc/{pid}/pagemap"))?;
+        let path = crate::target::memory_file(pid, "pagemap");
+        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
         let mut scanner = PageScanner {
             file,
             method: Method::Scan,

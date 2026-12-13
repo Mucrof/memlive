@@ -53,8 +53,10 @@ pub struct SharingScanner {
 }
 
 impl SharingScanner {
+    /// Opens the pagemap of process `pid`, through a thread that shows its
+    /// memory (see [`crate::target::memory_thread`]), and kpagecount.
     pub fn open(pid: u32) -> io::Result<SharingScanner> {
-        let pagemap = File::open(format!("/proc/{pid}/pagemap"))?;
+        let pagemap = File::open(crate::target::memory_file(pid, "pagemap"))?;
         // Only root may read it, and only root sees frame numbers.
         let kpagecount = File::open("/proc/kpagecount").ok();
         Ok(SharingScanner { pagemap, kpagecount, entries: Vec::new() })

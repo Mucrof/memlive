@@ -78,7 +78,8 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     let root = unsafe { libc::geteuid() } == 0;
     // What neither the agent nor uprobes would see, whichever traces the
     // program.
-    let linked = (root && poll.alloc != Alloc::Off).then(|| mlv_trace::linked_allocators(&format!("/proc/{pid}/exe")));
+    let exe = mlv_proc::target::memory_file(pid, "exe");
+    let linked = (root && poll.alloc != Alloc::Off).then(|| mlv_trace::linked_allocators(&exe.to_string_lossy()));
     for text in linked.iter().flat_map(linked_unseen) {
         warn(text);
     }
@@ -202,7 +203,7 @@ pub(super) fn attach_path(pid: u32) -> AttachPath {
     if let Some(why) = injection_blocker(pid) {
         return instead(format!("the agent cannot be loaded, as {why}"));
     }
-    let linked = mlv_trace::linked_allocators(&format!("/proc/{pid}/exe"));
+    let linked = mlv_trace::linked_allocators(&mlv_proc::target::memory_file(pid, "exe").to_string_lossy());
     if !linked.probed.is_empty() {
         let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
         return instead(format!(

@@ -7,6 +7,7 @@ use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
 
 use crate::pagemap::{Method, PageScanner};
+use crate::target;
 
 /// The most pages [`ProcessMemory::written`] looks at in one range through
 /// the page map's slow fallback (kernels before 6.7), which reads eight
@@ -24,12 +25,60 @@ pub struct ProcessMemory {
     /// The program's page map, opened the first time [`MemoryReader::written`]
     /// is asked (`None` inside when it could not be).
     pages: Mutex<Option<Option<PageScanner>>>,
+    /// The thread read by once the main thread has let go of the memory
+    /// (see [`ProcessMemory::read_by_thread`]), with its start time.
+    thread: Mutex<Option<(u32, u64)>>,
 }
 
 impl ProcessMemory {
     pub fn new(pid: u32) -> ProcessMemory {
-        ProcessMemory { pid, pages: Mutex::new(None) }
+        ProcessMemory { pid, pages: Mutex::new(None), thread: Mutex::new(None) }
     }
+
+    /// Reads by the id of a thread that holds the memory, once the read by
+    /// the pid failed as the process had ended or its main thread had let
+    /// go of the memory (see [`target::memory_thread`]). An id names its
+    /// thread while the thread runs, and may name another process once it
+    /// has exited: a read is kept only if the thread has, after it, the
+    /// start time it had when chosen (see [`target::thread_started`]).
+    /// Another thread is chosen when not, twice at most. The thread chosen
+    /// is kept for the reads after.
+    fn read_by_thread(&self, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut kept = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..3 {
+            let (tid, start) = match *kept {
+                Some(chosen) => chosen,
+                None => match target::memory_thread(self.pid) {
+                    tid if tid == self.pid => break,
+                    tid => match target::thread_started(self.pid, tid) {
+                        Some(start) => (tid, start),
+                        None => continue,
+                    },
+                },
+            };
+            let read = read_by(tid, addr, buf);
+            let gone = read.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH));
+            if !gone && target::thread_started(self.pid, tid) == Some(start) {
+                *kept = Some((tid, start));
+                return read;
+            }
+            *kept = None;
+        }
+        Err(io::Error::from_raw_os_error(libc::ESRCH))
+    }
+}
+
+/// Reads `buf.len()` bytes at `addr` of the memory of the process or
+/// thread whose id is `id`, with `process_vm_readv`.
+fn read_by(id: u32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: buf.len() };
+    // SAFETY: `local` describes `buf`, which is valid and writable for its
+    // length; `remote` is only interpreted by the kernel in the target's
+    // address space.
+    let n = unsafe { libc::process_vm_readv(id as libc::pid_t, &local, 1, &remote, 1, 0) };
+    crate::rest::touched();
+    if n >= 0 { Ok(n as usize) } else { Err(io::Error::last_os_error()) }
 }
 
 impl MemoryReader for ProcessMemory {
@@ -37,17 +86,14 @@ impl MemoryReader for ProcessMemory {
         if buf.is_empty() {
             return Ok(0);
         }
-        let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: buf.len() };
-        // SAFETY: `local` describes `buf`, which is valid and writable for
-        // its length; `remote` is only interpreted by the kernel in the
-        // target's address space.
-        let n = unsafe { libc::process_vm_readv(self.pid as libc::pid_t, &local, 1, &remote, 1, 0) };
-        crate::rest::touched();
-        if n >= 0 {
-            return Ok(n as usize);
-        }
-        let err = io::Error::last_os_error();
+        let read = match read_by(self.pid, addr, buf) {
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => self.read_by_thread(addr, buf),
+            read => read,
+        };
+        let err = match read {
+            Ok(n) => return Ok(n),
+            Err(err) => err,
+        };
         Err(match err.raw_os_error() {
             Some(libc::EPERM) => {
                 "memory contents are not readable: this needs root, or starting the program with `memlive run`"

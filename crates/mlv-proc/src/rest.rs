@@ -74,7 +74,7 @@ impl Signs {
         if cpu.is_none() || last.is_none_or(|l| l.cpu != cpu) {
             return Signs::with(cpu, None, last);
         }
-        Signs::with(cpu, target::read_status(pid).ok().as_ref(), last)
+        Signs::with(cpu, target::read_memory_status(pid).ok().as_ref(), last)
     }
 
     /// The program's processor time.

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use blazesym::SymType;
 use blazesym::inspect::Inspector;
@@ -20,28 +20,31 @@ const MAX_FOUND: usize = 200;
 /// not shared between threads, so each search makes its own and parses
 /// the files again.
 pub struct ElfSymbols {
-    /// The program's view of the file system (`/proc/<pid>/root`), for a
-    /// live program; a replay reads the files by their paths.
-    root: Option<PathBuf>,
+    /// The live program whose view of the file system (its root in /proc)
+    /// the files are opened in; a replay reads the files by their paths.
+    pid: Option<u32>,
 }
 
 impl ElfSymbols {
-    pub fn new(root: Option<PathBuf>) -> ElfSymbols {
-        ElfSymbols { root }
+    pub fn new(pid: Option<u32>) -> ElfSymbols {
+        ElfSymbols { pid }
     }
 
     /// For the live program `pid`, whose files may be in another mount
     /// namespace (a container).
     pub fn of_process(pid: u32) -> ElfSymbols {
-        ElfSymbols::new(Some(PathBuf::from(format!("/proc/{pid}/root"))))
+        ElfSymbols::new(Some(pid))
     }
 
     /// The file at `path` with inode `inode` (unless 0), opened inside the
     /// program's root (links resolved there too) while it runs, else here.
+    /// The root is read through a thread that has not exited (see
+    /// `mlv_proc::target::memory_thread`): a main thread that exited while
+    /// others run on has none.
     fn open(&self, path: &str, inode: u64) -> std::io::Result<mlv_proc::mapped::MappedFile> {
         use mlv_proc::mapped::{MAX_FILE_BYTES, open_in};
-        let root = self.root.as_deref().filter(|r| r.exists());
-        open_in(root, Path::new(path), inode, MAX_FILE_BYTES)
+        let root = self.pid.map(|pid| mlv_proc::target::memory_file(pid, "root")).filter(|r| r.exists());
+        open_in(root.as_deref(), Path::new(path), inode, MAX_FILE_BYTES)
     }
 }
 

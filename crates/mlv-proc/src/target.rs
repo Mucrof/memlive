@@ -45,6 +45,75 @@ fn proc_path(pid: u32, file: &str) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/{file}"))
 }
 
+/// The path of `file` of thread `tid` of process `pid` in /proc: the
+/// process's own for its main thread, which are that thread's.
+pub fn thread_path(pid: u32, tid: u32, file: &str) -> PathBuf {
+    if tid == pid { proc_path(pid, file) } else { PathBuf::from(format!("/proc/{pid}/task/{tid}/{file}")) }
+}
+
+/// The thread of process `pid` whose files in /proc show the process's
+/// memory, and whose id reads it.
+///
+/// The files of `/proc/<pid>/` are the main thread's, and a thread lets go
+/// of the memory early in its exit. A main thread that called
+/// `pthread_exit` while others run on has let go of it for good: its
+/// `maps` is empty, `smaps_rollup` and `pagemap` fail, `exe` cannot be
+/// read, `status` has no memory counters, and `process_vm_readv` by the
+/// pid fails. The same files of a thread that runs, in
+/// `/proc/<pid>/task/<tid>/`, show the memory every thread shares, and its
+/// id reads it.
+///
+/// So: the main thread (`pid`) until it begins to exit, then the first
+/// other thread found that has not. The main thread still if none is
+/// found: every thread has begun to exit, and the process is ending.
+pub fn memory_thread(pid: u32) -> u32 {
+    if !read_text(proc_path(pid, "stat")).is_ok_and(|s| exiting(&s)) {
+        return pid;
+    }
+    other_thread(pid, |s| !exiting(s)).unwrap_or(pid)
+}
+
+/// The path of `file`, one of the files of process `pid` in /proc that show
+/// its memory, through [`memory_thread`]. A file opened by it stays the
+/// process's when that thread exits later, if the kernel ties the open file
+/// to the memory, as `pagemap` and `mem`. Others name the thread on every
+/// use, as `clear_refs`, which does nothing once the thread has exited.
+pub fn memory_file(pid: u32, file: &str) -> PathBuf {
+    thread_path(pid, memory_thread(pid), file)
+}
+
+/// The directory of process `pid` in /proc whose files show its memory:
+/// `/proc/<pid>`, or `/proc/<pid>/task/<tid>` of the thread
+/// [`memory_thread`] chooses. For a reader of several of its files, which
+/// should all be the same thread's.
+pub fn memory_dir(pid: u32) -> PathBuf {
+    match memory_thread(pid) {
+        tid if tid == pid => PathBuf::from(format!("/proc/{pid}")),
+        tid => PathBuf::from(format!("/proc/{pid}/task/{tid}")),
+    }
+}
+
+/// Reads `file`, one of the files of process `pid` in /proc that show its
+/// memory: the main thread's first, which costs nothing more while the main
+/// thread runs. While what was read does not `show` the memory, the same
+/// file of the thread [`memory_thread`] chooses is read. That thread may
+/// exit in turn: then another is chosen, twice at most. Returns what was
+/// read last.
+fn read_memory_file(pid: u32, file: &str, shows: impl Fn(&str) -> bool) -> io::Result<String> {
+    let mut read = read_text(proc_path(pid, file));
+    for _ in 0..3 {
+        if read.as_deref().is_ok_and(&shows) {
+            break;
+        }
+        let tid = memory_thread(pid);
+        if tid == pid {
+            break;
+        }
+        read = read_text(thread_path(pid, tid, file));
+    }
+    read
+}
+
 /// Explains an I/O error from `/proc/<pid>/...` in terms of what the user
 /// can do about it.
 fn explain(pid: u32, file: &str, err: io::Error) -> anyhow::Error {
@@ -60,6 +129,14 @@ fn explain(pid: u32, file: &str, err: io::Error) -> anyhow::Error {
 
 pub fn read_status(pid: u32) -> Result<Status> {
     let text = read_text(proc_path(pid, "status")).map_err(|e| explain(pid, "status", e))?;
+    Ok(parse_status(&text))
+}
+
+/// The status of process `pid` for its memory counters: through the thread
+/// [`memory_thread`] chooses once the main thread's status has none (see
+/// there). Its name and state are then that thread's.
+pub fn read_memory_status(pid: u32) -> Result<Status> {
+    let text = read_memory_file(pid, "status", |s| s.contains("\nVmRSS:")).map_err(|e| explain(pid, "status", e))?;
     Ok(parse_status(&text))
 }
 
@@ -86,11 +163,14 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
     if status.tgid != 0 && status.tgid != pid {
         bail!("{pid} is a thread of process {}; attach to the process instead", status.tgid);
     }
-    let maps = read_text(proc_path(pid, "maps")).map_err(|e| explain(pid, "maps", e))?;
-    if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
+    let shows = |text: &str| !text.trim().is_empty();
+    let maps = read_memory_file(pid, "maps", shows).map_err(|e| explain(pid, "maps", e))?;
+    if !shows(&maps) && !matches!(status.state, 'Z' | 'X') {
         bail!("{pid} ({}) is a kernel thread and has no user address space", status.name);
     }
-    let cmdline = fs::read(proc_path(pid, "cmdline"))
+    // The arguments are in the program's memory: read through a thread
+    // that shows it.
+    let cmdline = fs::read(memory_file(pid, "cmdline"))
         .map(|raw| {
             raw.split(|&b| b == 0)
                 .filter(|a| !a.is_empty())
@@ -99,12 +179,24 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
                 .join(" ")
         })
         .unwrap_or_default();
-    let exe = fs::read_link(proc_path(pid, "exe")).ok();
+    let exe = read_exe(pid);
     Ok(TargetInfo { pid, name: status.name, cmdline, exe })
 }
 
+/// The executable of process `pid`, if its link may be followed (it needs
+/// ptrace-read access): through the main thread, else through the thread
+/// [`memory_thread`] chooses.
+pub fn read_exe(pid: u32) -> Option<PathBuf> {
+    fs::read_link(proc_path(pid, "exe")).ok().or_else(|| {
+        let tid = memory_thread(pid);
+        (tid != pid).then(|| fs::read_link(thread_path(pid, tid, "exe")).ok()).flatten()
+    })
+}
+
+/// The mappings of process `pid`, through a thread that shows them (see
+/// [`memory_thread`]).
 pub fn read_maps(pid: u32) -> Result<MapsRead> {
-    match read_text(proc_path(pid, "maps")) {
+    match read_memory_file(pid, "maps", |text| !text.trim().is_empty()) {
         Ok(text) if text.trim().is_empty() => Ok(MapsRead::Gone),
         Ok(text) => parse_maps(&text).map(MapsRead::Live),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) => Ok(MapsRead::Gone),
@@ -112,8 +204,10 @@ pub fn read_maps(pid: u32) -> Result<MapsRead> {
     }
 }
 
+/// What each mapping of process `pid` uses, through a thread that shows
+/// it (see [`memory_thread`]).
 pub fn read_smaps(pid: u32) -> Result<Vec<VmaUsage>> {
-    let text = read_text(proc_path(pid, "smaps")).map_err(|e| explain(pid, "smaps", e))?;
+    let text = read_memory_file(pid, "smaps", |text| !text.trim().is_empty()).map_err(|e| explain(pid, "smaps", e))?;
     Ok(parse_smaps(&text))
 }
 
@@ -225,21 +319,22 @@ pub fn cpu_time(pid: u32) -> Option<u64> {
 pub fn is_alive(pid: u32) -> bool {
     let dead = |state| matches!(state, 'Z' | 'X');
     match read_status(pid) {
-        Ok(st) if dead(st.state) => another_thread(pid, |stat| !thread_state(stat).is_some_and(dead)),
+        Ok(st) if dead(st.state) => other_thread(pid, |stat| !thread_state(stat).is_some_and(dead)).is_some(),
         Ok(_) => true,
         Err(_) => false,
     }
 }
 
-/// Whether a thread of process `pid` other than its main one has a `stat`
-/// file in /proc whose text `is` holds for.
-fn another_thread(pid: u32, is: impl Fn(&str) -> bool) -> bool {
-    let Ok(threads) = fs::read_dir(proc_path(pid, "task")) else { return false };
+/// The first thread found of process `pid`, other than its main one, with
+/// a `stat` file in /proc whose text `is` holds for.
+fn other_thread(pid: u32, is: impl Fn(&str) -> bool) -> Option<u32> {
+    let threads = fs::read_dir(proc_path(pid, "task")).ok()?;
     let main = pid.to_string();
     threads
         .flatten()
         .filter(|t| t.file_name().to_str() != Some(main.as_str()))
-        .any(|t| read_text(t.path().join("stat")).is_ok_and(|s| is(&s)))
+        .find(|t| read_text(t.path().join("stat")).is_ok_and(|s| is(&s)))
+        .and_then(|t| t.file_name().to_str()?.parse().ok())
 }
 
 /// The state a thread's `stat` file in /proc gives: the letter after its
@@ -510,7 +605,27 @@ pub fn unstoppable(pid: u32) -> Option<String> {
 /// When process `pid` started, in clock ticks since boot (field 22 of its
 /// stat file), and whether it still runs (it is neither a zombie nor dead).
 fn started(pid: u32) -> Option<(u64, bool)> {
-    let stat = read_text(proc_path(pid, "stat")).ok()?;
+    start_of(&read_text(proc_path(pid, "stat")).ok()?)
+}
+
+/// Whether thread `tid` of process `pid` has begun to exit, or has exited:
+/// once it has begun, it may have let go of the process's memory (see
+/// [`memory_thread`]).
+pub fn thread_exiting(pid: u32, tid: u32) -> bool {
+    read_text(thread_path(pid, tid, "stat")).ok().is_none_or(|s| exiting(&s))
+}
+
+/// When thread `tid` of process `pid` started, in clock ticks since boot,
+/// if it has not exited. A thread's id names it while it runs, and may name
+/// another process once it has exited: if the thread has the same start
+/// time after a call made by its id as before, the call reached it.
+pub fn thread_started(pid: u32, tid: u32) -> Option<u64> {
+    start_of(&read_text(thread_path(pid, tid, "stat")).ok()?).and_then(|(start, runs)| runs.then_some(start))
+}
+
+/// The start time (field 22) of the `stat` file of a process or thread in
+/// /proc, and whether it still runs (it is neither a zombie nor dead).
+fn start_of(stat: &str) -> Option<(u64, bool)> {
     // The fields after the name, which is in parentheses and may hold
     // spaces: the state is field 3.
     let f: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
@@ -587,13 +702,15 @@ pub fn is_ending(pid: u32) -> bool {
 /// that called `pthread_exit` has begun for good while the others run on:
 /// their own files are read then.
 fn every_thread_exiting(pid: u32) -> bool {
-    read_text(proc_path(pid, "stat")).is_ok_and(|s| exiting(&s)) && !another_thread(pid, |s| !exiting(s))
+    read_text(proc_path(pid, "stat")).is_ok_and(|s| exiting(&s)) && other_thread(pid, |s| !exiting(s)).is_none()
 }
 
 /// Reads the first byte of the first readable mapping with
 /// `process_vm_readv`, to find out whether memory contents are accessible.
 /// That needs ptrace *attach* access, which Yama `ptrace_scope=1` grants only
-/// for descendants (or root), unlike the maps and pagemap files.
+/// for descendants (or root), unlike the maps and pagemap files. By the id
+/// of a thread that holds the memory (see [`memory_thread`]); only whether
+/// the read works is kept, not the byte.
 pub fn can_read_memory(pid: u32) -> Result<()> {
     let MapsRead::Live(vmas) = read_maps(pid)? else { bail!("process is gone") };
     let vma = vmas
@@ -603,9 +720,10 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
     let mut byte = [0u8; 1];
     let local = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
     let remote = libc::iovec { iov_base: vma.start as *mut libc::c_void, iov_len: 1 };
+    let tid = memory_thread(pid);
     // SAFETY: both iovecs describe valid memory of length 1; the remote one
     // is only interpreted by the kernel in the target's address space.
-    let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+    let n = unsafe { libc::process_vm_readv(tid as libc::pid_t, &local, 1, &remote, 1, 0) };
     crate::rest::touched();
     if n == 1 { Ok(()) } else { Err(io::Error::last_os_error().into()) }
 }
@@ -692,6 +810,39 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the killed process is not ending");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A process whose main thread ended while another runs on is read
+    /// through the other thread, whose files in /proc show the memory that
+    /// the main thread's no longer do: its mappings, what they use, its
+    /// memory counters, its executable and arguments, its page map, and
+    /// the memory itself, by that thread's id.
+    #[test]
+    fn a_main_thread_that_ended_leaves_the_memory_readable_through_another() {
+        use mlv_core::memory::MemoryReader;
+        let Some(mut child) = LeaderExits::start() else { return };
+        let pid = child.0.id();
+        child.end_main_thread();
+        assert_eq!(read_text(proc_path(pid, "maps")).unwrap(), "", "the main thread's maps are empty");
+        assert_eq!(read_status(pid).unwrap().counters.rss, 0, "the main thread's status has no counters");
+        let tid = memory_thread(pid);
+        assert_ne!(tid, pid, "another thread shows the memory");
+        assert_eq!(memory_file(pid, "maps"), PathBuf::from(format!("/proc/{pid}/task/{tid}/maps")));
+        let MapsRead::Live(maps) = read_maps(pid).unwrap() else { panic!("no mappings read") };
+        assert!(!read_smaps(pid).unwrap().is_empty(), "no usage read");
+        assert!(read_memory_status(pid).unwrap().counters.rss > 0, "no counters read");
+        let exe = read_exe(pid).expect("the executable");
+        assert!(inspect(pid).unwrap().cmdline.ends_with("leader-exits"), "the arguments");
+        // The executable's first mapping starts with its ELF header.
+        let first = maps.iter().find(|v| v.offset == 0 && v.name.as_deref() == exe.to_str()).expect("a header");
+        let mut magic = [0u8; 4];
+        assert_eq!(crate::ProcessMemory::new(pid).read(first.start, &mut magic), Ok(4));
+        assert_eq!(&magic, b"\x7fELF");
+        let stack = maps.iter().find(|v| v.name.as_deref() == Some("[stack]")).expect("a stack");
+        let mut runs = Vec::new();
+        crate::pagemap::PageScanner::open(pid).unwrap().scan(stack.start, stack.end, 0, &mut runs).unwrap();
+        let present = |r: &&mlv_core::pages::PageRun| r.flags.has(mlv_core::pages::PageFlags::PRESENT);
+        assert!(runs.iter().any(|r| present(&r)), "the stack has pages in RAM: {runs:?}");
     }
 
     /// A pin says when its process ends and when its pid is free again,
