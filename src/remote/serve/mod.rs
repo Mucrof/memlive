@@ -239,7 +239,7 @@ impl Server {
                     bail!("it ended as serve started following it");
                 }
                 let from_fork = inherited.is_some();
-                Process::spawn(&server, c, target, pin, inherited.unwrap_or_default(), from_fork)
+                Process::spawn(&server, c, target, pin, inherited.unwrap_or_default(), from_fork, || {})
             })();
             let waiting = lock(&server.pending).remove(&child).unwrap_or_default();
             match started {
@@ -489,8 +489,15 @@ pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
         pending: Mutex::new(HashMap::new()),
         viewers: Mutex::new(Vec::new()),
     });
-    let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false)?;
-    if let Err(e) = server.welcome(first, peer) {
+    // The first viewer joins before the stream forwards anything, and gets
+    // every event from the start of collection. Joined later, it would
+    // start from a model that holds the first events instead, as a viewer
+    // that comes later does: the stream's thread may apply them first.
+    let mut welcomed = Ok(());
+    let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false, || {
+        welcomed = server.welcome(first, peer);
+    })?;
+    if let Err(e) = welcomed {
         eprintln!("{}", mlv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.

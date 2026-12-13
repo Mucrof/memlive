@@ -96,7 +96,10 @@ pub(super) enum Asking {
 const ASKED_MAX: usize = 64;
 
 impl Process {
-    /// Starts serving `c`'s stream, from `model`.
+    /// Starts serving `c`'s stream, from `model`. `listed` runs once the
+    /// process is in the server's list, before its stream forwards any
+    /// event: a viewer that joins there gets every event, none of them
+    /// folded into the model it starts from.
     pub(super) fn spawn(
         server: &Arc<Server>,
         mut c: Collectors,
@@ -104,6 +107,7 @@ impl Process {
         pin: Arc<target::Pin>,
         model: Model,
         from_fork: bool,
+        listed: impl FnOnce(),
     ) -> Result<Arc<Process>> {
         let pid = target.pid;
         let collected = c.collected.take().expect("not taken yet");
@@ -131,13 +135,20 @@ impl Process {
             asked: Mutex::new(Vec::new()),
             forwarder: Mutex::new(None),
         });
+        lock(&server.processes).push(p.clone());
+        listed();
         let (server_, p_) = (server.clone(), p.clone());
         let forwarder = std::thread::Builder::new()
             .name("mlv-serve-stream".into())
-            .spawn(move || forward(&server_, &p_, collected))
-            .context("starting the thread that serves a stream")?;
+            .spawn(move || forward(&server_, &p_, collected));
+        let forwarder = match forwarder {
+            Ok(forwarder) => forwarder,
+            Err(e) => {
+                lock(&server.processes).retain(|q| !Arc::ptr_eq(q, &p));
+                return Err(e).context("starting the thread that serves a stream");
+            }
+        };
         *lock(&p.forwarder) = Some(forwarder);
-        lock(&server.processes).push(p.clone());
         Ok(p)
     }
 
