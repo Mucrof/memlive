@@ -570,3 +570,141 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
         assert!(n.iter().all(|f| own(f)), "run {run}: named from another program's mappings: {n:?}");
     }
 }
+
+/// How many blocks leader-exits' other thread makes once its main thread
+/// has ended.
+const AFTER_THE_END: usize = 1000;
+
+/// A program whose main thread ended with `pthread_exit` while another runs
+/// on: the allocations the other thread makes after the end are all traced
+/// with uprobes, whether tracing started before the end or after it, and
+/// whether children are followed or not. The kernel takes an uprobe out of
+/// the program at the first call after the thread its perf event was opened
+/// for has ended: opened for the main thread alone, the probes traced none
+/// of these allocations, and could not be opened at all after the end.
+#[test]
+fn allocations_after_the_main_thread_ended_are_traced() {
+    let Some(leader_exits) = mlv_testkit::programs::leader_exits() else { return };
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    for (before, follow) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!(
+            "tracing started {} the main thread ended{}",
+            if before { "before" } else { "after" },
+            if follow { ", children followed" } else { "" }
+        );
+        let (model, warnings) = after_the_main_thread(leader_exits, before, follow, true);
+        assert!(warnings.is_empty(), "{case}: {warnings:?}");
+        assert_eq!(blocks_of(&model, 4321), AFTER_THE_END, "{case}: the blocks made after the end");
+    }
+}
+
+/// Where uprobes cannot be opened on every thread through tracefs, they are
+/// opened through perf on one thread: the main thread while it runs, whose
+/// end takes them out of the program, which a warning says; tracing that
+/// starts after the end opens them on a thread that runs.
+#[test]
+fn allocations_after_the_main_thread_ended_without_tracefs_are_said_untraced() {
+    let Some(leader_exits) = mlv_testkit::programs::leader_exits() else { return };
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let (model, warnings) = after_the_main_thread(leader_exits, true, false, false);
+    eprintln!("tracing started before the end: {warnings:?}");
+    assert_eq!(blocks_of(&model, 4321), 0, "the blocks made after the end");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("allocations are not traced from here on:"), "{warnings:?}");
+    let (model, warnings) = after_the_main_thread(leader_exits, false, false, false);
+    assert!(warnings.is_empty(), "tracing started after the end: {warnings:?}");
+    assert_eq!(blocks_of(&model, 4321), AFTER_THE_END, "tracing started after the end: the blocks made after it");
+}
+
+/// The live blocks of `size` bytes in `model`.
+fn blocks_of(model: &Model, size: u64) -> usize {
+    model.heap().allocations().filter(|(_, al)| al.size == size).count()
+}
+
+/// Children a test does not expect: none is followed.
+struct NoChildren;
+
+impl mlv_trace::Streams for NoChildren {
+    fn open(
+        &self,
+        _parent: u32,
+        _child: u32,
+        _copy: bool,
+        _source: mlv_core::Source,
+    ) -> Option<mpsc::SyncSender<mlv_core::Message>> {
+        None
+    }
+}
+
+/// Traces leader-exits, from before its main thread ends (`before`) or
+/// after, following its children or not, and with `per_thread` probes or
+/// not (see [`TraceConfig::per_thread_probes`]), while its other thread
+/// makes [`AFTER_THE_END`] blocks of 4321 bytes once the main thread has
+/// ended. Returns the model built from the events, and the warnings given.
+fn after_the_main_thread(program: &str, before: bool, follow: bool, per_thread: bool) -> (Model, Vec<String>) {
+    use mlv_core::Message;
+    let child = Command::new(program)
+        .arg(AFTER_THE_END.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting leader-exits");
+    let mut child = Reap(child, None);
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let mut end_main = || {
+        writeln!(stdin, "end").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let zombie = || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
+        while !zombie() {
+            assert!(Instant::now() < deadline, "the main thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    if !before {
+        end_main();
+    }
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let streams = follow.then(|| std::sync::Arc::new(NoChildren) as std::sync::Arc<dyn mlv_trace::Streams>);
+    let cfg = TraceConfig { per_thread_probes: per_thread, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx, streams).expect("starting eBPF tracing");
+    assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
+    let mut p = Pipeline::new();
+    p.feed(vec![snapshot(pid)], false);
+    let mut warnings = Vec::new();
+    let mut take = |p: &mut Pipeline, until: Instant| {
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(Message::Events(batch)) => {
+                    warnings.extend(common::said(&batch));
+                    p.feed(batch, false);
+                }
+                Ok(Message::Warning(w)) => warnings.push(w),
+                Ok(Message::KeyframeWanted(_)) => {}
+                Err(_) => break,
+            }
+        }
+    };
+    if before {
+        end_main();
+        // The end is told before the other thread allocates.
+        take(&mut p, Instant::now() + Duration::from_millis(300));
+    }
+    writeln!(stdin, "allocate").unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("allocated {AFTER_THE_END}\n"));
+    take(&mut p, Instant::now() + Duration::from_millis(1500));
+    p.feed(Vec::new(), true);
+    drop(child);
+    drop(tracer);
+    (p.model, warnings)
+}

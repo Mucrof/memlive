@@ -1,25 +1,41 @@
-//! Allocation probes that the target's child processes inherit.
+//! Allocation probes opened on every thread of the target, which pass them
+//! on to the threads they create, and to the processes too when children
+//! are followed.
 //!
 //! # The problem
 //!
-//! A uprobe fires only in the address spaces it was opened for. aya opens
-//! one for the target's process, so a child the target forks, which has an
-//! address space of its own, is not traced, even with its process id among
-//! the targets the eBPF programs watch. The kernel removes the breakpoint
-//! from the child the first time the child reaches it.
+//! A uprobe opened through perf for a process is tied to one of its
+//! threads: the perf event's target. The kernel lets a hit through only
+//! when the memory of the thread that hit it is the memory of the target
+//! thread of one of the probe's perf events (`uprobe_perf_filter`), and
+//! otherwise takes the breakpoint out of the process. aya opens one perf
+//! event, for the main thread. Two cases then go untraced without a word:
+//!
+//! - A main thread that ended with `pthread_exit` while other threads run
+//!   on has let go of the memory. The next call takes the probe out:
+//!   measured, none of 1 000 allocations made after the main thread ended
+//!   were traced.
+//! - A child the target forks has an address space of its own. The kernel
+//!   takes the breakpoint out of the child the first time the child
+//!   reaches it.
 //!
 //! # The way round it
 //!
-//! Perf events can be inherited by the tasks a task creates. A uprobe
-//! defined in tracefs (`uprobe_events`) is opened as an event of tracepoint
-//! type, which the kernel lets children inherit without checking permissions
+//! A uprobe defined in tracefs (`uprobe_events`) is opened as an event of
+//! tracepoint type. The kernel keeps one filter for all the perf events
+//! opened on such an event: a hit passes while any of their target threads
+//! holds the memory. And perf events can be inherited by the tasks a task
+//! creates; the kernel lets them be inherited without checking permissions
 //! again, as it does for `perf stat -- PROGRAM`.
 //!
-//! So when children are followed, each probe is defined in tracefs and
-//! opened as a perf event for each of the target's threads, with inheritance
-//! on. The kernel then gives every thread and process they create the same
-//! events before it runs, and the uprobe fires in those too: a child is
-//! traced from its first instruction.
+//! So each probe is defined in tracefs and opened as a perf event for each
+//! of the target's threads, with inheritance on. The kernel gives every
+//! thread they create the same events before it runs. A probe then fires
+//! in the target while any of its threads runs. When children are
+//! followed, the processes they create inherit the events too, and a child
+//! is traced from its first instruction. Otherwise the events pass to
+//! threads alone (`inherit_thread`, Linux 5.13): a child would keep the
+//! breakpoints and stop at each of its calls for nothing.
 //!
 //! # Probes that share an event
 //!
@@ -85,17 +101,20 @@ struct PerfEventAttr {
     sample_period: u64,
     sample_type: u64,
     read_format: u64,
-    /// Bit 0: disabled, bit 1: inherit.
+    /// Bit 0: disabled, bit 1: inherit, bit 35: inherit to threads alone.
     flags: u64,
     wakeup_events: u32,
     bp_type: u32,
     config1: u64,
 }
 
+const PERF_TYPE_SOFTWARE: u32 = 1;
 const PERF_TYPE_TRACEPOINT: u32 = 2;
+const PERF_COUNT_SW_DUMMY: u64 = 9;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
 const FLAG_DISABLED: u64 = 1;
 const FLAG_INHERIT: u64 = 1 << 1;
+const FLAG_INHERIT_THREAD: u64 = 1 << 35;
 const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 /// `_IOW('$', 8, __u32)`.
 const PERF_EVENT_IOC_SET_BPF: libc::c_ulong = 0x4004_2408;
@@ -127,6 +146,9 @@ pub fn offsets(path: &str, symbols: &[&str]) -> Result<Vec<Option<u64>>> {
 pub struct InheritedProbes {
     root: &'static str,
     group: String,
+    /// Whether the processes the threads create inherit the events too
+    /// (children are followed), or only their threads.
+    processes: bool,
     /// Names of the events defined so far, within `group`, opened or not.
     events: Vec<String>,
     /// The perf attributes of the events opened, to open them for threads
@@ -153,13 +175,19 @@ struct Pending {
 }
 
 impl InheritedProbes {
-    pub fn new() -> Result<InheritedProbes> {
+    /// Probes whose events the threads of the target pass on to the threads
+    /// they create, and with `processes`, to the processes too.
+    pub fn new(processes: bool) -> Result<InheritedProbes> {
         let group = format!("memlive_{}_{}", std::process::id(), GROUPS.fetch_add(1, Ordering::Relaxed));
         let root = root()?;
+        if !processes && !passes_to_threads_alone() {
+            bail!("this kernel cannot pass perf events on to threads alone (Linux 5.13 can)");
+        }
         remove_stale(root);
         Ok(InheritedProbes {
             root,
             group,
+            processes,
             events: Vec::new(),
             attrs: Vec::new(),
             pending: Vec::new(),
@@ -167,6 +195,11 @@ impl InheritedProbes {
             covered: Default::default(),
             fds: Vec::new(),
         })
+    }
+
+    /// Whether the processes the threads create inherit the events too.
+    pub fn follows_children(&self) -> bool {
+        self.processes
     }
 
     fn write_events(&self, line: &str) -> std::io::Result<()> {
@@ -199,9 +232,13 @@ impl InheritedProbes {
     }
 
     /// Opens the events defined since the last batch for each thread of
-    /// `tids`, which pass them on to the threads and processes they create,
-    /// and gives each its program.
+    /// `tids`, which pass them on as [`InheritedProbes::new`] says, and
+    /// gives each its program.
     pub fn open(&mut self, tids: &[u32]) -> Result<()> {
+        let mut inherit = FLAG_INHERIT;
+        if !self.processes {
+            inherit |= FLAG_INHERIT_THREAD;
+        }
         for pending in std::mem::take(&mut self.pending) {
             let id_path = format!("{}/events/{}/{}/id", self.root, self.group, pending.name);
             let id: u64 = std::fs::read_to_string(&id_path)
@@ -215,22 +252,27 @@ impl InheritedProbes {
                 config: id,
                 sample_period: 1,
                 sample_type: PERF_SAMPLE_RAW,
-                flags: FLAG_DISABLED | FLAG_INHERIT,
+                flags: FLAG_DISABLED | inherit,
                 wakeup_events: 1,
                 ..PerfEventAttr::default()
             };
             let mut opened = Vec::with_capacity(tids.len() + 1);
+            // The first thread whose event opened: one that runs. A main
+            // thread that ended while others run on is still listed, as a
+            // zombie, and refuses it.
+            let mut first = None;
             for &tid in tids {
                 match open(&attr, tid) {
-                    Ok(fd) => opened.push(fd),
+                    Ok(fd) => {
+                        opened.push(fd);
+                        first.get_or_insert(tid);
+                    }
                     // A thread that exited since it was listed.
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
                     Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
                 }
             }
-            let Some(&first) = tids.iter().find(|_| !opened.is_empty()) else {
-                bail!("none of the target's threads exists any more")
-            };
+            let Some(first) = first else { bail!("none of the target's threads exists any more") };
             // The program goes to the tracefs event through a perf event of
             // its own, which no thread or process inherits.
             let carrier = PerfEventAttr { flags: FLAG_DISABLED, ..attr };
@@ -270,7 +312,21 @@ impl InheritedProbes {
     }
 }
 
-/// Opens the perf event `attr` for thread `tid`.
+/// Whether the kernel can pass perf events on to the threads a thread
+/// creates and to no process (`inherit_thread`, Linux 5.13), tried with a
+/// software event on the calling thread: an older kernel refuses the flag.
+fn passes_to_threads_alone() -> bool {
+    let attr = PerfEventAttr {
+        kind: PERF_TYPE_SOFTWARE,
+        size: size_of::<PerfEventAttr>() as u32,
+        config: PERF_COUNT_SW_DUMMY,
+        flags: FLAG_DISABLED | FLAG_INHERIT | FLAG_INHERIT_THREAD,
+        ..PerfEventAttr::default()
+    };
+    open(&attr, 0).is_ok()
+}
+
+/// Opens the perf event `attr` for thread `tid` (0: the calling thread).
 fn open(attr: &PerfEventAttr, tid: u32) -> std::io::Result<OwnedFd> {
     // SAFETY: a valid attribute block of the size it says; the result is
     // checked.

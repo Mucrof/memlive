@@ -804,6 +804,12 @@ tab (`?`) of a session lists what it lost and why. Common cases:
   live blocks. Changes the program made meanwhile to its mappings and
   threads may be missing until the next comparison with `/proc` finds them.
   Allocations are not affected.
+- **Allocations untraced after a thread ended.** memlive puts its uprobes
+  on every thread of the program through the kernel's tracefs, so that
+  they trace while any thread runs. Without tracefs, it ties them to one
+  thread, and the kernel removes them once that thread ends, which memlive
+  then says. Mount tracefs (`sudo mount -t tracefs nodev
+  /sys/kernel/tracing`) to avoid it.
 - **A recording is refused.** It was written by a memlive of another
   format version, which the message names (version and commit). Replay it
   with that version.

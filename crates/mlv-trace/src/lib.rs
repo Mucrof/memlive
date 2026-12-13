@@ -249,6 +249,10 @@ pub struct TraceConfig {
     /// (`ALLOC_STATE`, 16384 by default): set smaller only to test that the
     /// calls it loses are counted.
     pub alloc_state_entries: Option<u32>,
+    /// Whether probes are opened on every thread through tracefs (see
+    /// [`inherit`]): off, they are opened through perf on one thread, as
+    /// where tracefs cannot be used. Set off only to test that.
+    pub per_thread_probes: bool,
     /// Where to tell how the target ends.
     pub exit: Option<Arc<mlv_proc::exit::ExitWatch>>,
     /// The program, pinned when collection started (see [`Pin`]): once it
@@ -273,6 +277,7 @@ impl Default for TraceConfig {
             from_start: false,
             agent_allocs: false,
             alloc_state_entries: None,
+            per_thread_probes: true,
             exit: None,
             pin: None,
         }
@@ -697,12 +702,7 @@ pub fn signs_return_addresses() -> bool {
 /// libraries `pid` maps that are not in `done`, and `exception_caught` on
 /// `__cxa_begin_catch` in its C++ runtimes. Returns a warning if one could
 /// not be put where it was needed.
-fn probe_exceptions(
-    ebpf: &mut Ebpf,
-    pid: u32,
-    done: &mut Vec<FileId>,
-    inherited: Option<&mut InheritedProbes>,
-) -> Option<String> {
+fn probe_exceptions(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>, probes: &mut ProbeSet) -> Option<String> {
     // Only once an operator's return is probed: the program writes memory
     // of the target, which the kernel warns about when it is loaded.
     let operators = ebpf.program("operator_new_enter").is_some_and(|p| p.fd().is_ok());
@@ -731,11 +731,7 @@ fn probe_exceptions(
                 .into()
         });
     }
-    let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
-    let mut sink = match inherited {
-        Some(probes) => Sink::Inherited(probes, tids),
-        None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid)?)),
-    };
+    let mut sink = Sink::new(probes, pid);
     let mut warning = None;
     for (file, id, unwinds) in files {
         done.push(id);
@@ -867,9 +863,9 @@ const MAX_PROBE_SITES: usize = 4096;
 /// Puts uprobes on the annotation probes of every executable file the
 /// target has mapped, and returns how many it put. Files mapped later
 /// (dlopen) are not looked at.
-fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
+fn attach_annotations(ebpf: &mut Ebpf, pid: u32, probes: &mut ProbeSet) -> usize {
     let files = mapped_files(pid, mapped::Mapping::executable);
-    let Some(scope) = NonZeroU32::new(pid).map(UProbeScope::OneProcess) else { return 0 };
+    let mut sink = Sink::new(probes, pid);
     let mut attached = 0;
     for m in files {
         // The very file mapped, which in a container is its own.
@@ -877,34 +873,33 @@ fn attach_annotations(ebpf: &mut Ebpf, pid: u32) -> usize {
         let Ok(probes) = usdt::probes(Path::new(&path)) else { continue };
         for probe in probes.iter().filter(|p| p.provider == "memlive") {
             let Some(&(_, prog)) = USDT_PROBES.iter().find(|(name, _)| *name == probe.name) else { continue };
-            let Some(Ok(p)) = ebpf.program_mut(prog).map(<&mut UProbe>::try_from) else { continue };
-            if p.fd().is_err() && p.load().is_err() {
-                continue;
-            }
-            if attached < MAX_PROBE_SITES && p.attach([probe.offset], &path, scope).is_ok() {
+            if attached < MAX_PROBE_SITES && sink.put(ebpf, &path, prog, "", probe.offset, false).is_ok() {
                 attached += 1;
             }
         }
     }
-    attached
+    match sink.finish(pid) {
+        Ok(()) => attached,
+        Err(_) => 0,
+    }
 }
 
 /// Puts the allocation probes on `files`, the malloc libraries and C
 /// library of `pid` (see [`allocator_files`]), each for the functions of
 /// the malloc family it has, and with `program` (its executable) on the
 /// allocators linked into it: its own malloc if it defines one (a static
-/// tcmalloc), and those of [`STATIC_ALLOCATORS`]. With `inherited`, through
-/// probes that the threads and processes it creates inherit (see
-/// [`inherit`]), so that its child processes are traced too. Fails unless
-/// one of `files` has malloc and free; what the program links in is
-/// probed where it can be, and its probes that fail are left out. Returns
-/// what was probed, to show.
+/// tcmalloc), and those of [`STATIC_ALLOCATORS`]. The probes go where
+/// `probes` says: through tracefs, on every thread, which pass them on to
+/// the threads they create, and to their child processes when those are
+/// followed (see [`inherit`]). Fails unless one of `files` has malloc and
+/// free; what the program links in is probed where it can be, and its
+/// probes that fail are left out. Returns what was probed, to show.
 fn attach_allocator(
     ebpf: &mut Ebpf,
     pid: u32,
     files: &[String],
     program: Option<&str>,
-    inherited: Option<&mut InheritedProbes>,
+    probes: &mut ProbeSet,
 ) -> Result<String, String> {
     // A uprobe program on a private stack can crash the kernel (see
     // `bpf_stack`); the test of this crate keeps that from being built, and
@@ -912,11 +907,7 @@ fn attach_allocator(
     if let Some(why) = bpf_stack::private_stack_risk(OBJECT) {
         return Err(why);
     }
-    let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
-    let mut sink = match inherited {
-        Some(probes) => Sink::Inherited(probes, tids),
-        None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?)),
-    };
+    let mut sink = Sink::new(probes, pid);
     let mut probed = Vec::new();
     let mut first_error = None;
     for file in files {
@@ -971,17 +962,8 @@ fn probe_program(ebpf: &mut Ebpf, sink: &mut Sink, program: &str, own_malloc: bo
 
 /// [`probe_program`] for `pid`'s program once it has executed, with
 /// probes as [`attach_allocator`] puts them.
-fn attach_program(
-    ebpf: &mut Ebpf,
-    pid: u32,
-    own_malloc: bool,
-    inherited: Option<&mut InheritedProbes>,
-) -> Result<String, String> {
-    let tids = if inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
-    let mut sink = match inherited {
-        Some(probes) => Sink::Inherited(probes, tids),
-        None => Sink::One(UProbeScope::OneProcess(NonZeroU32::new(pid).ok_or("pid 0")?)),
-    };
+fn attach_program(ebpf: &mut Ebpf, pid: u32, own_malloc: bool, probes: &mut ProbeSet) -> Result<String, String> {
+    let mut sink = Sink::new(probes, pid);
     let shown = probe_program(ebpf, &mut sink, &program_path(pid), own_malloc);
     sink.finish(pid)?;
     Ok(shown)
@@ -1006,58 +988,144 @@ fn shown_path(file: &str) -> String {
     }
 }
 
-/// Where allocation probes go: uprobes on one process, or tracefs events
-/// that its threads pass on to what they create (-f, [`inherit`]).
-enum Sink<'a> {
-    One(UProbeScope),
-    /// With the threads listed when the probes started.
-    Inherited(&'a mut InheritedProbes, Vec<u32>),
+/// The probes put on the target, wherever they went, kept by the tracer
+/// for those it puts later.
+struct ProbeSet {
+    /// tracefs events on each of its threads, which pass them on (see
+    /// [`inherit`]), where tracefs can be used.
+    inherited: Option<InheritedProbes>,
+    /// Why tracefs is not used, where it is not.
+    why_not: Option<String>,
+    /// The uprobes opened through perf instead, each for one thread of the
+    /// target, with what it probes: all of them without tracefs, else the
+    /// functions whose files do not give their offsets. The kernel takes
+    /// them out of the process once that thread ends (see [`inherit`]).
+    tied: Vec<(u32, String)>,
 }
 
-impl Sink<'_> {
+impl ProbeSet {
+    /// Probes on every thread through tracefs where `per_thread` allows it
+    /// and tracefs can be used, passed on to the processes the threads
+    /// create too when `children` are followed.
+    fn new(children: bool, per_thread: bool) -> ProbeSet {
+        let inherited = match per_thread {
+            true => InheritedProbes::new(children).map_err(|e| format!("{e:#}")),
+            false => Err("memlive was told not to open them through tracefs".to_string()),
+        };
+        let (inherited, why_not) = match inherited {
+            Ok(p) => (Some(p), None),
+            Err(why) => (None, Some(why)),
+        };
+        ProbeSet { inherited, why_not, tied: Vec::new() }
+    }
+
+    /// Whether the probes put through tracefs pass to child processes,
+    /// which an uprobe opened through perf would not follow.
+    fn children(&self) -> bool {
+        self.inherited.as_ref().is_some_and(InheritedProbes::follows_children)
+    }
+
+    /// The warning to give as thread `tid` of the target ends while others
+    /// run on, if probes were tied to it.
+    fn thread_ended(&mut self, tid: u32) -> Option<String> {
+        let mut what: Vec<String> = Vec::new();
+        self.tied.retain(|(t, probe)| {
+            if *t == tid && !what.contains(probe) {
+                what.push(probe.clone());
+            }
+            *t != tid
+        });
+        if what.is_empty() {
+            return None;
+        }
+        let ended = format!("thread {tid}, which has ended, and the kernel removes such probes then");
+        Some(match &self.why_not {
+            Some(why) => format!(
+                "allocations are not traced from here on: memlive's uprobes were tied to {ended} (tracefs, which \
+                 ties them to every thread, cannot be used: {why})"
+            ),
+            None => format!(
+                "calls to {} are not traced from here on: their uprobes were tied to {ended} (tracefs, which ties \
+                 them to every thread, needs offsets their files do not give)",
+                what.join(", ")
+            ),
+        })
+    }
+}
+
+/// Where a batch of probes goes: tracefs events opened on each of the
+/// target's threads when the batch is done, or an uprobe opened through
+/// perf on one of its threads.
+struct Sink<'a> {
+    set: &'a mut ProbeSet,
+    /// The target's threads, listed as the batch started.
+    tids: Vec<u32>,
+    /// The thread an uprobe opened through perf is tied to: one that has
+    /// not begun to exit, as the main thread may have.
+    tied: u32,
+}
+
+impl<'a> Sink<'a> {
+    fn new(set: &'a mut ProbeSet, pid: u32) -> Sink<'a> {
+        let tids = if set.inherited.is_some() { inherit::threads(pid) } else { Vec::new() };
+        Sink { set, tids, tied: mlv_proc::target::memory_thread(pid) }
+    }
+
     /// Where `symbols` are in `file`, as file offsets, which only defined
     /// symbols have: tracefs events need them, and functions that share
     /// one (aliases: mimalloc's free is also its operator delete[]) are
-    /// probed once. Uprobes on one process find their symbols by name, so
-    /// one not found here is still tried there (`Some(0)`, unknown).
+    /// probed once. An uprobe opened through perf finds its symbol by name,
+    /// so one not found here is still tried that way (`Some(0)`, unknown),
+    /// unless children are followed: they would not inherit it.
     fn locate(&self, file: &str, symbols: &[&str]) -> Vec<Option<u64>> {
         let found = inherit::offsets(file, symbols).unwrap_or_else(|_| vec![None; symbols.len()]);
-        match self {
-            Sink::One(_) => found.into_iter().map(|o| Some(o.unwrap_or(0))).collect(),
-            Sink::Inherited(..) => found,
+        if self.set.children() {
+            return found;
         }
+        found.into_iter().map(|o| Some(o.unwrap_or(0))).collect()
     }
 
-    /// Puts the program `prog` on `symbol` of `file` (at offset `at` for
-    /// tracefs events), on its return if `ret`.
+    /// Puts the program `prog` on `symbol` of `file`, at offset `at` (0:
+    /// unknown), on its return if `ret`. An annotation's probe has no
+    /// symbol, only its offset.
     fn put(&mut self, ebpf: &mut Ebpf, file: &str, prog: &str, symbol: &str, at: u64, ret: bool) -> Result<(), String> {
-        match self {
-            Sink::One(scope) => attach_at(ebpf, prog, symbol, file, *scope),
-            Sink::Inherited(probes, _) => {
-                let p: &mut UProbe = ebpf
-                    .program_mut(prog)
-                    .ok_or_else(|| format!("{prog} missing from the object"))?
-                    .try_into()
-                    .map_err(|e| format!("{e}"))?;
-                if p.fd().is_err() {
-                    p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
-                }
-                let fd = p.fd().map_err(|e| format!("{e}"))?;
-                probes.define(fd.as_fd(), prog, file, at, ret).map_err(|e| format!("{e:#}"))
-            }
+        let p: &mut UProbe = ebpf
+            .program_mut(prog)
+            .ok_or_else(|| format!("{prog} missing from the object"))?
+            .try_into()
+            .map_err(|e| format!("{e}"))?;
+        if p.fd().is_err() {
+            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
         }
+        if let Some(probes) = self.set.inherited.as_mut()
+            && at != 0
+        {
+            let fd = p.fd().map_err(|e| format!("{e}"))?;
+            return probes.define(fd.as_fd(), prog, file, at, ret).map_err(|e| format!("{e:#}"));
+        }
+        let scope = UProbeScope::OneProcess(NonZeroU32::new(self.tied).ok_or("pid 0")?);
+        let attached = match symbol {
+            "" => p.attach([at], file, scope),
+            _ => p.attach([symbol], file, scope),
+        };
+        attached.map_err(|e| format!("{symbol}: {e}"))?;
+        let what = match symbol {
+            "" => format!("the annotations of {}", shown_path(file)),
+            _ => symbol.to_string(),
+        };
+        self.set.tied.push((self.tied, what));
+        Ok(())
     }
 
     /// Opens the batch's tracefs events on the threads listed. Threads made
     /// meanwhile have only some of them: opens them all for those, until no
     /// new thread turns up.
     fn finish(&mut self, pid: u32) -> Result<(), String> {
-        if let Sink::Inherited(probes, tids) = self {
-            probes.open(tids).map_err(|e| format!("{e:#}"))?;
-            for _ in 0..16 {
-                if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
-                    break;
-                }
+        let Some(probes) = self.set.inherited.as_mut() else { return Ok(()) };
+        probes.open(&self.tids).map_err(|e| format!("{e:#}"))?;
+        for _ in 0..16 {
+            if probes.cover(&inherit::threads(pid)).map_err(|e| format!("{e:#}"))? == 0 {
+                break;
             }
         }
         Ok(())
@@ -1115,19 +1183,6 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
         }
     }
     Ok(())
-}
-
-/// Puts the uprobe program `prog` on `symbol` of the file at `path`.
-fn attach_at(ebpf: &mut Ebpf, prog: &str, symbol: &str, path: &str, scope: UProbeScope) -> Result<(), String> {
-    let p: &mut UProbe = ebpf
-        .program_mut(prog)
-        .ok_or_else(|| format!("{prog} missing from the object"))?
-        .try_into()
-        .map_err(|e| format!("{e}"))?;
-    if p.fd().is_err() {
-        p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
-    }
-    p.attach([symbol], path, scope).map(|_| ()).map_err(|e| format!("{symbol}: {e}"))
 }
 
 /// A function of an allocator: its symbol, the probe on its entry, and
@@ -1331,23 +1386,20 @@ impl Tracer {
             exits::attach(&mut ebpf, watch, &mut missing);
         }
 
-        // Followed children need probes they inherit; without tracefs,
-        // only the target's allocations are traced.
-        let mut inherited = match (&streams, cfg.alloc) {
-            (Some(_), AllocMode::Events) => match InheritedProbes::new() {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    missing.push(format!("allocations of child processes: {e:#}"));
-                    None
-                }
-            },
-            _ => None,
-        };
+        // Probes on every thread, which keep firing while any of the
+        // target's threads runs, and which followed children inherit (see
+        // `inherit`). Without tracefs, they are tied to one thread, and only
+        // the target's allocations are traced.
+        let follow = streams.is_some() && cfg.alloc == AllocMode::Events;
+        let mut probes = ProbeSet::new(follow, cfg.per_thread_probes);
+        if follow && let Some(why) = &probes.why_not {
+            missing.push(format!("allocations of child processes: {why}"));
+        }
         let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
         let program = cfg.program.clone().unwrap_or_else(|| program_path(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
-            _ => attach_allocator(&mut ebpf, pid, &files, Some(&program), inherited.as_mut()),
+            _ => attach_allocator(&mut ebpf, pid, &files, Some(&program), &mut probes),
         };
         // The C library probed, to compare with the one the program maps,
         // or the static executable; and every file probed.
@@ -1359,7 +1411,7 @@ impl Tracer {
         let mut unwinder_files = Vec::new();
         if allocator.is_ok() {
             fill_frameless(&mut ebpf, pid, &mut frameless_files);
-            if let Some(w) = probe_exceptions(&mut ebpf, pid, &mut unwinder_files, inherited.as_mut()) {
+            if let Some(w) = probe_exceptions(&mut ebpf, pid, &mut unwinder_files, &mut probes) {
                 let _ = tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
             }
         }
@@ -1376,7 +1428,7 @@ impl Tracer {
         // files it has mapped. A launched program has not mapped its own yet:
         // it gets the preload agent instead.
         let annotations = if (allocator.is_ok() || cfg.agent_allocs) && !cfg.from_start {
-            attach_annotations(&mut ebpf, pid)
+            attach_annotations(&mut ebpf, pid, &mut probes)
         } else {
             0
         };
@@ -1471,7 +1523,7 @@ impl Tracer {
                 heap_traced: allocator.is_ok(),
                 unwatch: Vec::new(),
             },
-            inherited,
+            probes,
             tx,
             cfg,
             stats: stats.clone(),
@@ -1737,9 +1789,8 @@ struct Reader {
     known: StdHashMap<u64, (u64, u64)>,
     /// The target and the child processes followed with it.
     followed: Followed,
-    /// Probes the target's threads pass on to the threads and processes
-    /// they create (see [`inherit`]), when children are followed.
-    inherited: Option<InheritedProbes>,
+    /// The probes put on the target, and where they went.
+    probes: ProbeSet,
     /// The target's stream.
     tx: SyncSender<Message>,
     cfg: TraceConfig,
@@ -1997,6 +2048,15 @@ impl Reader {
                             execs.push(r.ts_ns);
                         }
                         f.lifecycle(owner, &r);
+                        // The uprobes opened through perf on a thread of the
+                        // target stop firing once it ends (see `inherit`).
+                        if kind == kind::TASK_EXIT
+                            && owner == self.pid
+                            && r.args[1] == 0
+                            && let Some(w) = self.probes.thread_ended(r.args[0] as u32)
+                        {
+                            let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
+                        }
                     }
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
@@ -2225,7 +2285,7 @@ impl Reader {
         }
         self.probe_new_malloc_libraries();
         fill_frameless(&mut self.ebpf, self.pid, &mut self.frameless_files);
-        if let Some(w) = probe_exceptions(&mut self.ebpf, self.pid, &mut self.unwinder_files, self.inherited.as_mut()) {
+        if let Some(w) = probe_exceptions(&mut self.ebpf, self.pid, &mut self.unwinder_files, &mut self.probes) {
             let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
         }
         let target = match mapped_libc(self.pid) {
@@ -2254,7 +2314,7 @@ impl Reader {
             self.program_probed = true;
             // A static program's malloc is probed already as its allocator.
             let own = FileId::of(&program_path(self.pid)).is_none_or(|f| !self.probed_files.contains(&f));
-            let _ = attach_program(&mut self.ebpf, self.pid, own, self.inherited.as_mut());
+            let _ = attach_program(&mut self.ebpf, self.pid, own, &mut self.probes);
         }
     }
 
@@ -2263,23 +2323,18 @@ impl Reader {
     fn move_allocator(&mut self, probed: &Probed, target: String) {
         let Some(file) = FileId::of(&target).filter(|f| *f != probed.file) else { return };
         let (shown, was) = (shown_path(&target), shown_path(&probed.path));
-        let text = match attach_allocator(
-            &mut self.ebpf,
-            self.pid,
-            std::slice::from_ref(&target),
-            None,
-            self.inherited.as_mut(),
-        ) {
-            Ok(_) => {
-                self.probed = Some(Probed { path: target, file });
-                self.probed_files.push(file);
-                format!(
-                    "the program's allocator is in {shown}, not in {was}, which was probed: allocations are traced \
+        let text =
+            match attach_allocator(&mut self.ebpf, self.pid, std::slice::from_ref(&target), None, &mut self.probes) {
+                Ok(_) => {
+                    self.probed = Some(Probed { path: target, file });
+                    self.probed_files.push(file);
+                    format!(
+                        "the program's allocator is in {shown}, not in {was}, which was probed: allocations are traced \
                      from now on, and earlier ones were missed"
-                )
-            }
-            Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
-        };
+                    )
+                }
+                Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
+            };
         let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
     }
 
@@ -2308,7 +2363,7 @@ impl Reader {
                 self.pid,
                 std::slice::from_ref(&file),
                 None,
-                self.inherited.as_mut(),
+                &mut self.probes,
             ) {
                 Ok(_) => format!(
                     "the program maps {shown}, a malloc library that was not probed: its allocations are traced from \
