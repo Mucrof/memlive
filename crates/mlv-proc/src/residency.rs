@@ -11,8 +11,10 @@
 //!
 //! Results that did not change since the previous scan of the same range
 //! are not sent at all, which keeps the event stream small for processes
-//! whose memory is stable. Like the poller, the thread limits its own duty
-//! cycle so that huge targets slow it down instead of eating a whole core.
+//! whose memory is stable; but for ranges whose pages the model lost
+//! meanwhile, which the sequencer names (see [`SharedMaps::rescan`]). Like
+//! the poller, the thread limits its own duty cycle so that huge targets
+//! slow it down instead of eating a whole core.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -26,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlv_core::focus::Focus;
-use mlv_core::pages::PageRun;
+use mlv_core::pages::{PageRun, RangeSet};
 use mlv_core::{Body, Event, Message, Source, Vma};
 
 use crate::clock::monotonic_ns;
@@ -35,11 +37,26 @@ use crate::pause::Pause;
 use crate::rest::Signs;
 use crate::target::Pin;
 
-/// The scannable mappings, published by the poller after each snapshot.
+/// The scannable mappings, published by the poller after each snapshot, and
+/// where the sequencer saw the model lose the pages scanned.
 #[derive(Debug, Default)]
 pub struct SharedMaps {
     published: Mutex<Published>,
+    rescan: Mutex<Rescan>,
 }
+
+/// See [`SharedMaps::rescan`].
+#[derive(Debug, Default)]
+struct Rescan {
+    /// Until the residency scanner takes them.
+    ranges: RangeSet,
+    /// How many times ranges came.
+    times: u64,
+}
+
+/// Ranges to scan again that are kept apart at most. With no scanner to take
+/// them, a program that maps memory all the time would add to them for ever.
+const MAX_RESCAN: usize = 1024;
 
 #[derive(Clone, Debug, Default)]
 struct Published {
@@ -90,6 +107,40 @@ impl SharedMaps {
         if let Ok(mut p) = self.published.lock() {
             *p = Published { mappings: Arc::new(mappings), calls: Arc::new(calls) };
         }
+    }
+
+    /// Has the pages of `ranges` sent again, also where a scan finds them as
+    /// the last one sent did: the model no longer holds them (see
+    /// `Reconciler::take_rescan`). Without it they would stay lost, for as
+    /// long as they do not change. A scan covers the holes between the
+    /// mappings published, so it may find a new mapping's pages before the
+    /// poller reads of the mapping, which the model takes no page of until
+    /// then. And a program may map a range again, or give its pages back,
+    /// and have written them all by the next scan.
+    pub fn rescan(&self, ranges: &RangeSet) {
+        if ranges.is_empty() {
+            return;
+        }
+        let Ok(mut rescan) = self.rescan.lock() else { return };
+        rescan.times += 1;
+        ranges.iter().for_each(|(s, e)| rescan.ranges.insert(s, e));
+        if rescan.ranges.len() > MAX_RESCAN {
+            // One range over them all.
+            let ends = (rescan.ranges.iter().next(), rescan.ranges.iter().last());
+            if let (Some((start, _)), Some((_, end))) = ends {
+                rescan.ranges.insert(start, end);
+            }
+        }
+    }
+
+    /// What [`SharedMaps::rescan`] was given since the last call.
+    pub(crate) fn take_rescan(&self) -> RangeSet {
+        self.rescan.lock().map(|mut r| std::mem::take(&mut r.ranges)).unwrap_or_default()
+    }
+
+    /// How many times [`SharedMaps::rescan`] was given ranges.
+    pub(crate) fn rescans(&self) -> u64 {
+        self.rescan.lock().map_or(0, |r| r.times)
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {
@@ -220,6 +271,9 @@ struct State {
     background_pos: u64,
     /// Hash of the last runs sent for each background slice, by slice range.
     background_sent: HashMap<(u64, u64), u64>,
+    /// Where the model lost pages of `last_focus` since (see
+    /// [`SharedMaps::rescan`]).
+    focus_lost: RangeSet,
     /// How long a call of the background is expected to take: the longest
     /// of late, forgotten an eighth at a time.
     call_time: Duration,
@@ -263,12 +317,21 @@ impl Rest {
 
     /// Whether this round rests, the program being `pid`, the mappings
     /// published `mappings`, scans reporting the soft-dirty bits if
-    /// `soft_dirty`, and a whole pass being due `every`.
-    fn rests(&mut self, pid: u32, mappings: &Arc<Vec<(u64, u64)>>, soft_dirty: bool, every: Duration) -> bool {
+    /// `soft_dirty`, the model having lost pages since the last round if
+    /// `lost`, and a whole pass being due `every`.
+    fn rests(
+        &mut self,
+        pid: u32,
+        mappings: &Arc<Vec<(u64, u64)>>,
+        soft_dirty: bool,
+        lost: bool,
+        every: Duration,
+    ) -> bool {
         let signs = Signs::read(pid, self.last.as_ref().map(|(signs, _, _)| signs));
         let now = (signs, soft_dirty, self.clears);
         let same_maps = self.mappings.as_ref().is_some_and(|m| Arc::ptr_eq(m, mappings) || m == mappings);
-        let still = same_maps
+        let still = !lost
+            && same_maps
             && self.last.as_ref().is_some_and(|(signs, d, c)| now.0.still_since(signs) && (now.1, now.2) == (*d, *c));
         (self.last, self.mappings) = (Some(now), Some(mappings.clone()));
         if !still {
@@ -285,6 +348,18 @@ impl Rest {
 }
 
 impl State {
+    /// The model lost the pages of `ranges`: the next scans there are sent,
+    /// whatever was sent last.
+    fn lost(&mut self, ranges: &RangeSet) {
+        if ranges.is_empty() {
+            return;
+        }
+        self.background_sent.retain(|&(s, e), _| ranges.within(s, e).next().is_none());
+        if let Some(((start, end), _)) = self.last_focus {
+            ranges.within(start, end).for_each(|(s, e)| self.focus_lost.insert(s, e));
+        }
+    }
+
     /// The background goes on from `pos`. A pass back where it began has
     /// ended.
     fn move_to(&mut self, pos: u64) {
@@ -445,7 +520,10 @@ fn run(
         let soft_dirty = on && !heat.failed;
         scanner.set_soft_dirty(soft_dirty);
         let (targets, mappings) = (maps.pieces(scanner.method()), maps.snapshot());
-        let rests = cfg.whole_at_rest.is_some_and(|every| st.rest.rests(pid, &mappings, soft_dirty, every));
+        let lost = maps.take_rescan();
+        st.lost(&lost);
+        let rests =
+            cfg.whole_at_rest.is_some_and(|every| st.rest.rests(pid, &mappings, soft_dirty, !lost.is_empty(), every));
         if !rests && !targets.is_empty() {
             let view = focus.get();
             if let Outcome::Stop = scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
@@ -491,18 +569,30 @@ fn scan_pieces(
     Outcome::Continue
 }
 
-/// Sends a scan, if the program had not ended when it was over: its page
-/// map, opened while it ran, reads as empty after its end, which no page of
-/// the program's is.
-fn send(tx: &SyncSender<Message>, pin: Option<&Pin>, ts: u64, start: u64, end: u64, runs: Vec<PageRun>) -> Outcome {
-    if pin.is_some_and(Pin::ended) {
-        return Outcome::Stop;
-    }
-    let ev = Event::new(ts, Source::PageScan, Body::PageRuns { start, end, runs });
-    if tx.send(Message::Events(vec![ev])).is_err() { Outcome::Stop } else { Outcome::Continue }
+/// What a scan begun at `ts` found of `[start, end)`.
+fn found(ts: u64, start: u64, end: u64, runs: Vec<PageRun>) -> Event {
+    Event::new(ts, Source::PageScan, Body::PageRuns { start, end, runs })
 }
 
-/// Scans the range in view, `view`, whole.
+/// Sends what a scan found, if the program had not ended when it was over:
+/// its page map, opened while it ran, reads as empty after its end, which no
+/// page of the program's is.
+fn send(tx: &SyncSender<Message>, pin: Option<&Pin>, found: Vec<Event>) -> Outcome {
+    if pin.is_some_and(Pin::ended) || tx.send(Message::Events(found)).is_err() {
+        return Outcome::Stop;
+    }
+    Outcome::Continue
+}
+
+/// What of `runs`, sorted and disjoint, lies in `[start, end)`.
+fn clipped(runs: &[PageRun], start: u64, end: u64) -> Vec<PageRun> {
+    let first = runs.partition_point(|r| r.end <= start);
+    let inside = runs[first..].iter().take_while(|r| r.start < end);
+    inside.map(|r| PageRun { start: r.start.max(start), end: r.end.min(end), flags: r.flags }).collect()
+}
+
+/// Scans the range in view, `view`, whole, and sends what it finds if that
+/// is not what it last sent; else only where the model lost the pages since.
 fn scan_focus(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
@@ -518,15 +608,17 @@ fn scan_focus(
         return Outcome::Stop;
     }
     let key = ((start, end), hash_runs(&runs));
+    let lost = std::mem::take(&mut st.focus_lost);
     if st.last_focus == Some(key) {
-        return Outcome::Continue;
+        let again: Vec<Event> = lost.iter().map(|(s, e)| found(ts, s, e, clipped(&runs, s, e))).collect();
+        return if again.is_empty() { Outcome::Continue } else { send(tx, pin, again) };
     }
     st.last_focus = Some(key);
     // The model holds this scan of the range now: what the background sent
     // of it before tells nothing of the model any more, and a page back as
     // it was then must be sent again once the view has moved on.
     st.background_sent.retain(|&(s, e), _| e <= start || s >= end);
-    send(tx, pin, ts, start, end, runs)
+    send(tx, pin, vec![found(ts, start, end, runs)])
 }
 
 /// Scans the rest of the address space, from where the last round stopped,
@@ -617,7 +709,7 @@ fn scan_background(
         if st.last_focus.is_some_and(|((start, end), _)| start < walk_end && from < end) {
             st.last_focus = None;
         }
-        if let Outcome::Stop = send(tx, pin, ts, from, walk_end, runs) {
+        if let Outcome::Stop = send(tx, pin, vec![found(ts, from, walk_end, runs)]) {
             return Outcome::Stop;
         }
     }
@@ -632,6 +724,22 @@ mod tests {
     fn vma(start: u64, name: Option<&str>) -> Vma {
         let (perms, offset, dev, inode, kind) = (Default::default(), 0, (0, 0), 0, VmaKind::Anon);
         Vma { start, end: start + 0x1000, perms, offset, dev, inode, name: name.map(Into::into), kind }
+    }
+
+    /// Ranges to scan again that nothing takes stay few, and still hold
+    /// every one given.
+    #[test]
+    fn ranges_to_scan_again_stay_few_and_cover_all_given() {
+        let maps = SharedMaps::default();
+        for i in 1..=3 * MAX_RESCAN as u64 {
+            let mut one = RangeSet::default();
+            one.insert(i * 0x10000, i * 0x10000 + 0x1000);
+            maps.rescan(&one);
+        }
+        let ranges = maps.take_rescan();
+        assert!(ranges.len() <= MAX_RESCAN, "{} ranges", ranges.len());
+        assert!((1..=3 * MAX_RESCAN as u64).all(|i| ranges.covered(i * 0x10000, i * 0x10000 + 0x1000) == 0x1000));
+        assert!(maps.take_rescan().is_empty());
     }
 
     /// A call covers up to `MAPPINGS_A_CALL` mappings in a row, never one

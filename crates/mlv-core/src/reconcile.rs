@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 
 use crate::event::{Body, Event, Source};
 use crate::model::Model;
+use crate::pages::RangeSet;
 use crate::vma::Vma;
 
 /// Diffs two snapshots of the mapping list, each sorted by start address.
@@ -185,6 +186,22 @@ fn outside(skip: &[(u64, u64)], start: u64, end: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The parts of `[start, end)` where `model` has no mapping that `has` takes.
+fn lacking(model: &Model, start: u64, end: u64, has: impl Fn(&Vma) -> bool) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut pos = start;
+    for v in model.overlapping(start, end).filter(|v| has(v)) {
+        if v.start > pos {
+            out.push((pos, v.start));
+        }
+        pos = pos.max(v.end);
+    }
+    if pos < end {
+        out.push((pos, end));
+    }
+    out
+}
+
 /// Whether the model has `want` over its whole range, possibly split into
 /// several mappings: same permissions and backing, no hole.
 fn consistent(model: &Model, want: &Vma) -> bool {
@@ -351,6 +368,8 @@ pub struct Reconciler {
     /// drift, although no event was missed. That comparison creates it,
     /// without counting it.
     unknown: Vec<(u64, u64)>,
+    /// See [`Reconciler::take_rescan`].
+    rescan: RangeSet,
 }
 
 impl Default for Reconciler {
@@ -360,6 +379,7 @@ impl Default for Reconciler {
             recent: VecDeque::new(),
             clean: None,
             unknown: vec![(0, u64::MAX)],
+            rescan: RangeSet::default(),
         }
     }
 }
@@ -370,7 +390,7 @@ impl Reconciler {
     /// parent's mappings, which a /proc snapshot must find gone once they
     /// are, also when the change that removed them was not traced.
     pub fn with_shadow(shadow: Model) -> Reconciler {
-        Reconciler { shadow, recent: VecDeque::new(), clean: None, unknown: Vec::new() }
+        Reconciler { shadow, recent: VecDeque::new(), clean: None, unknown: Vec::new(), rescan: RangeSet::default() }
     }
 
     /// The ranges where the model has never known what is mapped, sorted
@@ -378,6 +398,15 @@ impl Reconciler {
     /// counts no drift for it.
     pub fn unknown(&self) -> &[(u64, u64)] {
         &self.unknown
+    }
+
+    /// Where the events passed since the last call made the model lose what
+    /// it held of the pages: memory mapped, or moved to, whose pages it does
+    /// not know, and memory the program gave back, whose pages it takes for
+    /// gone. A scan made since may find these pages as the last scan did,
+    /// the model having lost them in between; it has to be told them again.
+    pub fn take_rescan(&mut self) -> RangeSet {
+        std::mem::take(&mut self.rescan)
     }
 
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
@@ -394,6 +423,14 @@ impl Reconciler {
                     let r = reconcile(&self.shadow, &vmas, &skip, &self.unknown);
                     let clean = skip.is_empty() && r.bodies.is_empty();
                     for body in r.bodies {
+                        // The model keeps the pages of memory it had, however
+                        // the kernel merged, split or named it.
+                        if let Body::Map { vma, .. } = &body {
+                            let had = |v: &Vma| v.may_be_same_memory(vma);
+                            for (s, e) in lacking(&self.shadow, vma.start, vma.end, had) {
+                                self.rescan.insert(s, e);
+                            }
+                        }
                         let e = at(body);
                         self.shadow.apply(e.clone());
                         out.push(e);
@@ -431,6 +468,16 @@ impl Reconciler {
                 self.recent.pop_front();
             }
         }
+        match *body {
+            Body::Map { ref vma, .. } => self.rescan.insert(vma.start, vma.end),
+            Body::Discard { start, len, .. } => self.rescan.insert(start, start.saturating_add(len)),
+            Body::Remap { old_start, old_len, new_start, new_len, .. } => {
+                // Grown in place, the memory there was keeps its pages.
+                let kept = if new_start == old_start { old_len } else { 0 };
+                self.rescan.insert(new_start.saturating_add(kept), new_start.saturating_add(new_len));
+            }
+            _ => {}
+        }
         // The shadow only needs the address space and whether it is
         // traced; residency and counters would only cost time.
         let needed = !matches!(
@@ -460,7 +507,7 @@ impl Reconciler {
     /// from where the model knows nothing, the model creates nothing: what
     /// the shadow lacks of its new range is unknown.
     fn learn(&mut self, body: &Body) {
-        let (known, lacking) = match *body {
+        let (known, moved) = match *body {
             Body::Map { .. } | Body::Unmap { .. } => (body.range().into_iter().collect(), None),
             Body::Remap { old_start, old_len, new_start, new_len, .. } => {
                 let old = (old_start, old_start.saturating_add(old_len));
@@ -471,17 +518,8 @@ impl Reconciler {
         };
         let known = joined(known);
         let mut unknown: Vec<(u64, u64)> = self.unknown.iter().flat_map(|&(s, e)| outside(&known, s, e)).collect();
-        if let Some((s, e)) = lacking {
-            let mut pos = s;
-            for v in self.shadow.overlapping(s, e) {
-                if v.start > pos {
-                    unknown.push((pos, v.start));
-                }
-                pos = pos.max(v.end);
-            }
-            if pos < e {
-                unknown.push((pos, e));
-            }
+        if let Some((s, e)) = moved {
+            unknown.extend(lacking(&self.shadow, s, e, |_| true));
         }
         self.unknown = joined(unknown);
     }
@@ -535,6 +573,54 @@ mod reconcile_tests {
         assert_eq!(ranges(&model), vec![(0x1000, 0x5000, "rw-p".into())]);
         assert_eq!(model.residency().counts(0x1000, 0x5000).present, 4, "pages kept");
         assert_eq!((model.syncs(), model.drift_bytes()), (2, 0));
+    }
+
+    /// Where the reconciler says the pages are to be sent again is where
+    /// the model lost them: compared with a model that knew every mapped
+    /// page in RAM before each event.
+    #[test]
+    fn the_pages_the_model_loses_are_those_to_scan_again() {
+        const END: u64 = 0x20000;
+        let present = PageFlags(PageFlags::PRESENT);
+        let mut rec = Reconciler::default();
+        let mut model = Model::default();
+        let mut pass = |ts: u64, what: &str, event: Event, want: &[(u64, u64)]| {
+            let runs = vec![PageRun { start: 0, end: END, flags: present }];
+            model.apply(Event::new(ts, Source::PageScan, Body::PageRuns { start: 0, end: END, runs }));
+            let mut out = Vec::new();
+            rec.pass(event, &mut out);
+            out.into_iter().for_each(|e| model.apply(e));
+            let lost = (0..END).step_by(0x1000).filter(|&page| {
+                let known = model.residency().page(page).is_some_and(|f| f.has(PageFlags::PRESENT));
+                model.vma_at(page).is_some() && !known
+            });
+            let mut set = RangeSet::default();
+            lost.for_each(|page| set.insert(page, page + 0x1000));
+            assert_eq!(set.iter().collect::<Vec<_>>(), want, "lost by the model: {what}");
+            assert_eq!(rec.take_rescan().iter().collect::<Vec<_>>(), want, "to scan again: {what}");
+            assert!(rec.take_rescan().is_empty(), "taken once");
+        };
+        let snapshot = vec![anon(0x1000, 0x5000, "rw-p"), anon(0x8000, 0x9000, "rw-p")];
+        pass(10, "the first snapshot", sync(11, 10, snapshot), &[(0x1000, 0x5000), (0x8000, 0x9000)]);
+        pass(20, "mapped again", traced(21, Body::map(anon(0x2000, 0x3000, "rw-p"))), &[(0x2000, 0x3000)]);
+        let given_back = Body::Discard { start: 0x3000, len: 0x1000, stack: NO_STACK };
+        pass(30, "given back", traced(31, given_back), &[(0x3000, 0x4000)]);
+        pass(40, "unmapped", traced(41, Body::unmap(0x4000, 0x1000)), &[]);
+        let remap = |old_start, old_len, new_start, new_len, at| {
+            traced(at, Body::Remap { old_start, old_len, new_start, new_len, begin_ns: at, stack: NO_STACK })
+        };
+        pass(50, "grown in place", remap(0x8000, 0x1000, 0x8000, 0x3000, 51), &[(0x9000, 0xb000)]);
+        pass(60, "shrunk in place", remap(0x8000, 0x3000, 0x8000, 0x2000, 61), &[]);
+        pass(70, "moved", remap(0x8000, 0x2000, 0xc000, 0x2000, 71), &[(0xc000, 0xe000)]);
+        // What the kernel merged, and beside it a mapping nothing told of.
+        let snapshot = vec![anon(0x1000, 0x4000, "rw-p"), anon(0xc000, 0x10000, "rw-p")];
+        pass(80, "a correction", sync(81, 80, snapshot), &[(0xe000, 0x10000)]);
+        let readable = anon(0x1000, 0x4000, "r--p");
+        let snapshot = vec![readable.clone(), anon(0xc000, 0x10000, "rw-p")];
+        pass(90, "other permissions", sync(91, 90, snapshot), &[]);
+        let file = Vma { inode: 7, name: Some("/lib/x".into()), ..anon(0xd000, 0xe000, "r--p") };
+        let snapshot = vec![readable, anon(0xc000, 0xd000, "rw-p"), file, anon(0xe000, 0x10000, "rw-p")];
+        pass(100, "a file where there was none", sync(101, 100, snapshot), &[(0xd000, 0xe000)]);
     }
 
     #[test]

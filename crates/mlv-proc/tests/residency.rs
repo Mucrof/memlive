@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use mlv_core::focus::Focus;
-use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun, RangeSet};
 use mlv_core::{Body, Message, Vma, VmaKind};
 use mlv_proc::idle::AccessWatcher;
 use mlv_proc::pagemap::{Method, PageScanner};
@@ -56,11 +56,11 @@ impl Drop for Region {
     }
 }
 
-/// The mapping list the watcher scans: these regions alone. The rest of the
-/// test process changes as other tests run, which a scan covering it would
-/// send, whatever the test checks.
+/// The mapping list the watcher scans: these regions alone, by address. The
+/// rest of the test process changes as other tests run, which a scan covering
+/// it would send, whatever the test checks.
 fn alone(regions: &[&Region]) -> Arc<SharedMaps> {
-    let vmas: Vec<Vma> = regions
+    let mut vmas: Vec<Vma> = regions
         .iter()
         .map(|r| Vma {
             start: r.addr,
@@ -73,6 +73,7 @@ fn alone(regions: &[&Region]) -> Arc<SharedMaps> {
             kind: VmaKind::Anon,
         })
         .collect();
+    vmas.sort_by_key(|v| v.start);
     let maps = Arc::new(SharedMaps::default());
     maps.publish(&vmas);
     maps
@@ -302,6 +303,83 @@ fn a_view_back_on_a_range_scanned_meanwhile_is_sent_again() {
     assert!(next(true), "the view back on the region did not tell the page in RAM");
 }
 
+/// The ranges `[start, end)` given, as the sequencer names those whose pages
+/// the model lost.
+fn lost(ranges: &[(u64, u64)]) -> RangeSet {
+    let mut set = RangeSet::default();
+    ranges.iter().for_each(|&(s, e)| set.insert(s, e));
+    set
+}
+
+/// Pages the model lost are sent again although they are as the last scans
+/// found them, once: of the view, the ranges lost alone; of the rest, what
+/// the background scans in one call.
+#[test]
+fn pages_the_model_lost_are_sent_again_as_they_are() {
+    let (shown, other) = (Region::new(), Region::new());
+    let maps = alone(&[&shown, &other]);
+    let focus = Arc::new(Focus::default());
+    focus.set(shown.addr, shown.addr + shown.len);
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let _watcher =
+        ResidencyWatcher::spawn(std::process::id(), None, ResidencyConfig::default(), maps.clone(), focus, tx).unwrap();
+    // What is sent until nothing more comes.
+    let sent = || {
+        let mut scans = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Ok(message) = rx.recv_timeout(Duration::from_millis(400)) {
+            assert!(Instant::now() < deadline, "scans of unchanged pages keep coming: {scans:x?}");
+            let Message::Events(evs) = message else { continue };
+            for e in evs {
+                if let Body::PageRuns { start, end, runs } = e.body {
+                    let pages: Vec<(u64, u64)> = runs.iter().map(|r| (r.start, r.end)).collect();
+                    scans.push((start, end, pages));
+                }
+            }
+        }
+        scans
+    };
+    assert!(sent().len() >= 2, "the view and the rest");
+    maps.rescan(&lost(&[(shown.page(2), shown.page(11)), (shown.page(20), shown.page(30))]));
+    let pages = vec![(shown.page(2), shown.page(4)), (shown.page(10), shown.page(11))];
+    let want = [(shown.page(2), shown.page(11), pages), (shown.page(20), shown.page(30), vec![])];
+    assert_eq!(sent(), want, "what the model lost of the view");
+    maps.rescan(&lost(&[(other.page(1), other.page(2))]));
+    let scans = sent();
+    let [(start, end, pages)] = &scans[..] else { panic!("one slice of the rest: {scans:x?}") };
+    assert!(*start <= other.page(1) && other.page(2) <= *end, "{scans:x?}");
+    assert!(*end <= shown.addr || shown.addr + shown.len <= *start, "not the view: {scans:x?}");
+    assert!(pages.contains(&(other.page(0), other.page(4))), "{scans:x?}");
+}
+
+/// The copy-on-write view, which sends nothing while what it finds stays the
+/// same, sends it again once the model lost pages.
+#[test]
+fn sharing_is_sent_again_once_the_model_lost_pages() {
+    let region = Region::new();
+    let maps = alone(&[&region]);
+    let focus = Arc::new(Focus::default());
+    focus.set(region.addr, region.addr + region.len);
+    focus.set_sharing(true);
+    let (tx, rx) = mpsc::sync_channel(1 << 10);
+    let _watcher = SharingWatcher::spawn(std::process::id(), None, maps.clone(), focus, tx);
+    let sent = |within: Duration| {
+        let deadline = Instant::now() + within;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(Message::Events(evs)) = rx.recv_timeout(left) else { continue };
+            if evs.iter().any(|e| matches!(e.body, Body::Sharing { .. })) {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(sent(Duration::from_secs(5)), "the first scan");
+    assert!(!sent(Duration::from_millis(1500)), "the same again");
+    maps.rescan(&lost(&[(region.page(0), region.page(1))]));
+    assert!(sent(Duration::from_secs(5)), "the model lost a page");
+    assert!(!sent(Duration::from_millis(1500)), "more than once");
+}
+
 /// Once the pinned program has ended, its pid may name another process: the
 /// watcher stops, and sends nothing it scanned after the end. Its page map,
 /// opened while the program ran, reads as empty after the end; a watcher that
@@ -451,19 +529,20 @@ impl AtRest {
     /// A residency watcher of the program, rounds every 20 ms, a whole pass
     /// at rest every `whole`; once its first passes are in, and it sends
     /// nothing more.
-    fn watch(&self, whole: Duration) -> (ResidencyWatcher, mpsc::Receiver<Message>) {
+    fn watch(&self, whole: Duration) -> (ResidencyWatcher, Arc<SharedMaps>, mpsc::Receiver<Message>) {
         let maps = Arc::new(SharedMaps::default());
         let MapsRead::Live(vmas) = target::read_maps(self.pid()).unwrap() else { panic!("the program is gone") };
         maps.publish(&vmas);
         let cfg =
             ResidencyConfig { period: Duration::from_millis(20), whole_at_rest: Some(whole), ..Default::default() };
         let (tx, rx) = mpsc::sync_channel(1 << 16);
-        let watcher = ResidencyWatcher::spawn(self.pid(), None, cfg, maps, Arc::new(Focus::default()), tx).unwrap();
+        let focus = Arc::new(Focus::default());
+        let watcher = ResidencyWatcher::spawn(self.pid(), None, cfg, maps.clone(), focus, tx).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
             assert!(Instant::now() < deadline, "the watcher never fell quiet");
         }
-        (watcher, rx)
+        (watcher, maps, rx)
     }
 }
 
@@ -503,10 +582,20 @@ fn scanned(
 #[test]
 fn a_program_at_rest_is_scanned_again_once_it_runs() {
     let Some(mut program) = AtRest::start("runs", false) else { return };
-    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let (_watcher, _, rx) = program.watch(Duration::from_secs(60));
     let page = program.anon + 40 * PAGE_SIZE;
     program.read(40);
     assert!(scanned(&rx, Duration::from_secs(1), page, |f| f.is_some_and(|f| f.has(PageFlags::PRESENT))));
+}
+
+/// A program at rest is scanned again where the model lost its pages, which
+/// no sign of the program's shows.
+#[test]
+fn a_program_at_rest_is_scanned_again_where_the_model_lost_its_pages() {
+    let Some(program) = AtRest::start("lost", false) else { return };
+    let (_watcher, maps, rx) = program.watch(Duration::from_secs(60));
+    maps.rescan(&lost(&[(program.anon, program.anon + PAGE_SIZE)]));
+    assert!(scanned(&rx, Duration::from_secs(1), program.anon, |f| f.is_some_and(|f| f.has(PageFlags::PRESENT))));
 }
 
 /// Another process shrinks a file the program maps, which takes its pages
@@ -515,7 +604,7 @@ fn a_program_at_rest_is_scanned_again_once_it_runs() {
 #[test]
 fn a_program_at_rest_is_scanned_again_as_its_resident_memory_changes() {
     let Some(program) = AtRest::start("resident", false) else { return };
-    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let (_watcher, _, rx) = program.watch(Duration::from_secs(60));
     let page = program.file + 12 * PAGE_SIZE;
     let file = std::fs::OpenOptions::new().write(true).open(program.dir.join("pages")).unwrap();
     file.set_len(8 * PAGE_SIZE).unwrap();
@@ -528,7 +617,7 @@ fn a_program_at_rest_is_scanned_again_as_its_resident_memory_changes() {
 fn a_program_at_rest_is_scanned_again_as_memlive_reads_its_memory() {
     use mlv_core::memory::MemoryReader;
     let Some(program) = AtRest::start("read", false) else { return };
-    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let (_watcher, _, rx) = program.watch(Duration::from_secs(60));
     let page = program.anon + 41 * PAGE_SIZE;
     let mut byte = [0u8];
     assert_eq!(mlv_proc::ProcessMemory::new(program.pid()).read(page, &mut byte), Ok(1));
@@ -544,7 +633,7 @@ fn a_program_at_rest_is_scanned_again_as_its_huge_pages_change() {
         return mlv_testkit::skip(mlv_testkit::Need::Root, "another process's MADV_COLLAPSE needs CAP_SYS_NICE");
     }
     let Some(program) = AtRest::start("huge", true) else { return };
-    let (_watcher, rx) = program.watch(Duration::from_secs(60));
+    let (_watcher, _, rx) = program.watch(Duration::from_secs(60));
     // SAFETY: plain system calls on the program's pid and on a pidfd this
     // test owns; the iovec names memory of the program, which only the
     // kernel interprets.
@@ -571,7 +660,7 @@ fn a_program_at_rest_is_scanned_again_as_its_huge_pages_change() {
 #[test]
 fn a_program_at_rest_is_scanned_whole_every_so_often() {
     let Some(program) = AtRest::start("whole", false) else { return };
-    let (_watcher, rx) = program.watch(Duration::from_secs(1));
+    let (_watcher, _, rx) = program.watch(Duration::from_secs(1));
     let page = program.anon + 42 * PAGE_SIZE;
     let mut byte = [0u8];
     let local = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };

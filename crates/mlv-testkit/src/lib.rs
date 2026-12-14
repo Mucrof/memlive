@@ -244,6 +244,13 @@ pub mod programs {
         crate::built!("MLV_LEADER_EXITS")
     }
 
+    /// `maps_anew.c`: a program that maps memory again, or gives its pages
+    /// back, and has them all again at once, for memlive's tests of the
+    /// pages a recording knows.
+    pub fn maps_anew() -> Option<&'static str> {
+        crate::built!("MLV_MAPS_ANEW")
+    }
+
     /// `removed_code.c`: a program with debug information whose linker
     /// removed a function of 64 KiB, for the tests of the names mlv-trace
     /// gives the frames of a stack.

@@ -255,16 +255,23 @@ impl RangeSet {
 
     /// Number of bytes of `[start, end)` covered by the set.
     pub fn covered(&self, start: u64, end: u64) -> u64 {
+        self.within(start, end).map(|(s, e)| e - s).sum()
+    }
+
+    /// What of the set lies in `[start, end)`, `start` being below `end`:
+    /// `(start, end)` each, in address order.
+    pub fn within(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         let first = self.ranges.range(..start).next_back().filter(|&(_, &e)| e > start);
-        first
-            .into_iter()
-            .chain(self.ranges.range(start..end))
-            .map(|(&s, &e)| e.min(end).saturating_sub(s.max(start)))
-            .sum()
+        first.into_iter().chain(self.ranges.range(start..end)).map(move |(&s, &e)| (s.max(start), e.min(end)))
     }
 
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
+    }
+
+    /// How many ranges the set holds.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
     }
 
     /// The ranges, `(start, end)`, in address order.

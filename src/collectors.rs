@@ -676,6 +676,7 @@ impl Collectors {
         });
         cfg.exit = Some(exit.clone());
         let fed = feed.as_ref().map(|f| (f.ebpf, f.agent));
+        let maps = Arc::new(SharedMaps::default());
         // Collectors send into `tx`. The sequencer puts their events into
         // one timestamp order and sends them on to `collected`.
         let (tx, collected, sequencer) = match feed {
@@ -684,14 +685,17 @@ impl Collectors {
                 let (sorted_tx, collected) = mlv_core::pipeline();
                 let reconciler = f.seed.map(mlv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
                 let window = mlv_core::sequencer::window_ns();
-                let (sequencer, _) = mlv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler);
+                let (sequencer, _) =
+                    mlv_proc::sequencer::spawn_from(f.events, sorted_tx, window, reconciler, maps.clone());
                 (f.tx, collected, sequencer)
             }
             None => {
                 let (tx, unsorted) = mlv_core::pipeline();
                 let (sorted_tx, collected) = mlv_core::pipeline();
-                let (sequencer, _seq_stats) =
-                    mlv_proc::sequencer::spawn(unsorted, sorted_tx, mlv_core::sequencer::window_ns());
+                let window = mlv_core::sequencer::window_ns();
+                let reconciler = mlv_core::reconcile::Reconciler::default();
+                let (sequencer, _) =
+                    mlv_proc::sequencer::spawn_from(unsorted, sorted_tx, window, reconciler, maps.clone());
                 (tx, collected, sequencer)
             }
         };
@@ -840,7 +844,6 @@ impl Collectors {
         let _ =
             tx.send(Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]));
         let focus = Arc::new(Focus::default());
-        let maps = Arc::new(SharedMaps::default());
         // Residency first: it opens pagemap now, so a permission problem is
         // reported in the header rather than failing silently later.
         let residency = if poll.no_pages {

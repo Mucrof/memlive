@@ -1,7 +1,9 @@
 //! The sequencer thread: collectors send into it, it sends events on in
 //! timestamp order (see `mlv_core::sequencer` for how and why), with /proc
 //! snapshots replaced by the corrections they call for
-//! (`mlv_core::reconcile::Reconciler`).
+//! (`mlv_core::reconcile::Reconciler`). It tells the residency scanner where
+//! those events make the model lose the pages scanned
+//! (`SharedMaps::rescan`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +16,7 @@ use mlv_core::sequencer::Sequencer;
 use mlv_core::{Body, Collector, Event, Layer, Layers, MAX_BATCH, Message};
 
 use crate::clock::monotonic_ns;
+use crate::residency::SharedMaps;
 
 /// How long the sequencer waits at most while its window is full.
 const TICK: Duration = Duration::from_millis(10);
@@ -49,16 +52,18 @@ pub fn spawn(
     output: SyncSender<Message>,
     window_ns: u64,
 ) -> (JoinHandle<()>, Arc<SequencerStats>) {
-    spawn_from(input, output, window_ns, Reconciler::default())
+    spawn_from(input, output, window_ns, Reconciler::default(), Arc::default())
 }
 
 /// As [`spawn`], with `reconciler` (one that starts from a forked child's
-/// inherited address space, see `Reconciler::with_shadow`).
+/// inherited address space, see `Reconciler::with_shadow`), telling the
+/// residency scanner of `maps` which pages to send again.
 pub fn spawn_from(
     input: Receiver<Message>,
     output: SyncSender<Message>,
     window_ns: u64,
     reconciler: Reconciler,
+    maps: Arc<SharedMaps>,
 ) -> (JoinHandle<()>, Arc<SequencerStats>) {
     let stats = Arc::new(SequencerStats::default());
     let shared = stats.clone();
@@ -73,7 +78,7 @@ pub fn spawn_from(
                 Layers::of(&Layer::ALL),
                 monotonic_ns,
                 &fault_out,
-                || run(input, output, window_ns, reconciler, &shared),
+                || run(input, output, window_ns, reconciler, &maps, &shared),
             );
         })
         .expect("spawning the sequencer thread");
@@ -85,6 +90,7 @@ fn run(
     output: SyncSender<Message>,
     window_ns: u64,
     mut reconciler: Reconciler,
+    maps: &SharedMaps,
     stats: &SequencerStats,
 ) {
     let mut seq = Sequencer::new(window_ns);
@@ -125,6 +131,9 @@ fn run(
         if !pass_on(&mut seq, &mut released, now, &mut reconciler, &output) || done {
             return;
         }
+        // Once the events are on their way: a scan made from now on is
+        // stamped later, and follows them.
+        maps.rescan(&reconciler.take_rescan());
     }
 }
 
@@ -184,6 +193,28 @@ fn reconciled(events: impl Iterator<Item = Event>, reconciler: &mut Reconciler, 
 mod tests {
     use super::*;
     use mlv_core::{Body, Event, Source};
+
+    /// The scanner is told where the events that went out made the model lose
+    /// the pages scanned, whatever they came with.
+    #[test]
+    fn the_scanner_is_told_where_the_model_lost_the_pages() {
+        let vma = |start: u64, end: u64| {
+            crate::parse::parse_maps_line(&format!("{start:x}-{end:x} rw-p 00000000 00:00 0")).unwrap()
+        };
+        let (tx, rx) = mlv_core::pipeline();
+        let (out_tx, _out_rx) = std::sync::mpsc::sync_channel(16);
+        let maps = Arc::new(SharedMaps::default());
+        let (handle, _) = spawn_from(rx, out_tx, 0, Reconciler::default(), maps.clone());
+        let mapped = Event::new(monotonic_ns(), Source::Agent, Body::map(vma(0x1000, 0x3000)));
+        let usage = Event::new(monotonic_ns(), Source::ProcPoll, Body::Usage(Vec::new()));
+        tx.send(Message::Events(vec![mapped, usage])).unwrap();
+        let vmas = vec![vma(0x1000, 0x3000), vma(0x8000, 0x9000)];
+        let snapshot = Body::VmaSync { vmas, started_ns: monotonic_ns() };
+        tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::ProcPoll, snapshot)])).unwrap();
+        drop(tx);
+        handle.join().unwrap();
+        assert_eq!(maps.take_rescan().iter().collect::<Vec<_>>(), [(0x1000, 0x3000), (0x8000, 0x9000)]);
+    }
 
     /// An event alone leaves once its window is over, with nothing more
     /// arriving to wake the sequencer: it waits for that time, not for

@@ -1,7 +1,7 @@
-//! Compiles the C programs, from `programs`, that the tests of crates memlive
-//! links run (mlv-proc's, mlv-trace's), as mlv-testbed's build script
-//! compiles its own: with gcc for this machine, or the target's cross
-//! compiler. This crate is only ever a dev-dependency, so only a build of
+//! Compiles the C programs, from `programs`, that the tests of memlive itself
+//! and of the crates it links run (mlv-proc's, mlv-trace's), as mlv-testbed's
+//! build script compiles its own: with gcc for this machine, or the target's
+//! cross compiler. This crate is only ever a dev-dependency, so only a build of
 //! tests runs this script, never a build of memlive itself.
 //!
 //! For each program this crate gets `MLV_X`, its path, or, when it could not
@@ -63,6 +63,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo"));
     build("MLV_AT_REST", "at-rest", "programs/at_rest.c", &[&["-O2"]], &out);
     build("MLV_LEADER_EXITS", "leader-exits", "programs/leader_exits.c", &[&["-O2", "-pthread"]], &out);
+    build("MLV_MAPS_ANEW", "maps-anew", "programs/maps_anew.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
     // Static where the system has glibc's static library: linked
     // dynamically, the program maps the C library with other processes,
     // whose proportional shares move as those come and go, and its tests

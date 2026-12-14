@@ -32,8 +32,8 @@ top=$(cd "$here/../.." && pwd)
 # mlv-testbed's, the root package's, and mlv-proc's unit tests and its
 # tests of a live process.
 root_tests="access allocators annotations doctor drift exceptions forks heap inject launch mappings pointers sharing
-threads unwind untrusted wakeups walk attach capabilities environment exits faults loader messages printable serve signals
-mlv_proc live_process"
+threads unwind untrusted wakeups walk attach capabilities environment exits faults loader messages pages printable serve
+signals mlv_proc live_process"
 
 # Lists the skip lines of FILE, by need, with their counts.
 skipped() {

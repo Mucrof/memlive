@@ -223,8 +223,10 @@ fn watch_sharing(
     let mut last: Option<Instant> = None;
     let mut wait = PERIOD;
     let mut said = false;
-    // What was sent last, to send nothing when nothing changed.
-    let mut sent: Option<((u64, u64), Runs)> = None;
+    // What was sent last, to send nothing when nothing changed, and how many
+    // times the model had lost pages when it was scanned: it has to be sent
+    // again once the model may have lost it (see `SharedMaps::rescan`).
+    let mut sent: Option<((u64, u64), Runs, u64)> = None;
     let warn = |text: String| tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Sharing, text)).is_ok();
     let ended = || pin.is_some_and(Pin::ended);
     while !stop.load(Ordering::Relaxed) {
@@ -272,6 +274,7 @@ fn watch_sharing(
             targets[first..].iter().take_while(|&&(s, _)| s < end).map(|&(s, e)| (s.max(start), e.min(end))).collect();
         let started = Instant::now();
         last = Some(started);
+        let lost = maps.rescans();
         let ts = monotonic_ns();
         let scanned = sc.scan(&ranges, MAX_PAGES);
         wait = PERIOD.max(started.elapsed() * 5);
@@ -295,14 +298,14 @@ fn watch_sharing(
                         return;
                     }
                 }
-                if sent.as_ref().is_some_and(|(r, s)| *r == (start, end) && *s == runs) {
+                if sent.as_ref().is_some_and(|(r, s, l)| *r == (start, end) && *s == runs && *l == lost) {
                     continue;
                 }
                 let body = Body::Sharing { start, end, runs: runs.clone() };
                 if tx.send(Message::Events(vec![Event::new(ts, Source::PageScan, body)])).is_err() {
                     return;
                 }
-                sent = Some(((start, end), runs));
+                sent = Some(((start, end), runs, lost));
             }
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
             Err(e) => {
