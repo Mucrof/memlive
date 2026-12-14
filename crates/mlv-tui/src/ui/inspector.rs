@@ -510,18 +510,16 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
     lines
 }
 
-/// Residency of the cursor's cell: one page described exactly, or counts.
+/// Residency of the cursor's cell: its one mapped page, wherever in the
+/// cell it lies, described exactly, or counts.
 fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let page_start = start - start % PAGE_SIZE;
     let page_end = end.next_multiple_of(PAGE_SIZE);
-    let mapped: u64 =
-        app.view().overlapping(page_start, page_end).map(|v| v.end.min(page_end) - v.start.max(page_start)).sum();
-    let mapped_pages = mapped / PAGE_SIZE;
-    if mapped_pages == 0 {
-        return Vec::new();
-    }
+    let mapped = || app.view().overlapping(page_start, page_end);
+    let Some(first) = mapped().next().map(|v| v.start.max(page_start)) else { return Vec::new() };
+    let mapped_pages = mapped().map(|v| v.end.min(page_end) - v.start.max(page_start)).sum::<u64>() / PAGE_SIZE;
     if mapped_pages == 1 {
-        let text = match app.view().residency().page(page_start) {
+        let text = match app.view().residency().page(first) {
             None => "not scanned yet".to_string(),
             Some(f) => {
                 let mut parts = Vec::new();

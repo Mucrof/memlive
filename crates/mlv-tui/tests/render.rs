@@ -72,6 +72,27 @@ fn render(app: &mut App, w: u16, h: u16) -> String {
     out
 }
 
+/// A cell whose one mapped page is not its first is described by that page:
+/// of the first, which is not mapped, nothing is ever known.
+#[test]
+fn a_cell_with_one_page_mapped_at_its_end_is_described_by_that_page() {
+    use mlv_core::pages::{PageFlags, PageRun};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let (start, end) = (0x7000_1000, 0x7000_2000);
+    let mut app = App::new(TargetSummary::default());
+    let runs = vec![PageRun { start, end, flags: PageFlags(PageFlags::PRESENT) }];
+    let scan = Event::new(2, Source::PageScan, Body::PageRuns { start, end, runs });
+    app.ingest(Message::Events(vec![vma(start, end, "rw-p", 0, None), scan]));
+    render(&mut app, 120, 30);
+    for c in "=8K".chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    let screen = render(&mut app, 120, 30);
+    assert!(screen.contains("cell    8 KiB [0x70000000"), "a cell that begins a page before");
+    assert!(screen.contains("page    in RAM"));
+}
+
 #[test]
 fn overview_fits_and_folds_gaps() {
     let mut app = sample_app();
