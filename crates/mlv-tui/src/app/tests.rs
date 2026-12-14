@@ -77,9 +77,15 @@ fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
 }
 
 fn app_with(ranges: &[(u64, u64, &str)]) -> App {
+    let ranges: Vec<(u64, u64, &str, &str)> = ranges.iter().map(|&(s, e, name)| (s, e, "rw-p", name)).collect();
+    app_with_mappings(&ranges)
+}
+
+/// An app that shows mappings `(start, end, permissions, name)`.
+fn app_with_mappings(mappings: &[(u64, u64, &str, &str)]) -> App {
     let mut app = App::new(TargetSummary::default());
-    for &(start, end, name) in ranges {
-        let perms = Perms::parse("rw-p").unwrap();
+    for &(start, end, perms, name) in mappings {
+        let perms = Perms::parse(perms).unwrap();
         let name: Option<std::sync::Arc<str>> = (!name.is_empty()).then(|| name.into());
         let vma = Vma {
             start,
@@ -125,6 +131,100 @@ fn vertical_moves_jump_over_folded_gaps() {
     app.handle_key(key(KeyCode::Right));
     app.handle_key(key(KeyCode::Down));
     assert_eq!(app.grid.cursor, Some(0x7f00_0000_1000), "same column, next row past the gap");
+}
+
+/// A glibc arena: two rows and a bit the program uses, then the rest of its
+/// 64 MiB without access, then a mapping of the program's again.
+const ARENA: u64 = 0x7f00_0000_0000;
+const AFTER: u64 = ARENA + (64 << 20);
+const WITH_A_RESERVATION: [(u64, u64, &str, &str); 3] =
+    [(ARENA, ARENA + 0x21000, "rw-p", ""), (ARENA + 0x21000, AFTER, "---p", ""), (AFTER, AFTER + 0x20000, "rw-p", "")];
+
+/// A reservation takes one line, which the keys that move the cursor step
+/// over, from row to row and from the last cell of one to the first of the
+/// next.
+#[test]
+fn the_cursor_steps_over_memory_without_access() {
+    let mut app = app_with_mappings(&WITH_A_RESERVATION);
+    fixed_grid(&mut app);
+    assert_eq!(app.layout().total_lines(), 6, "three rows, the fold and two rows");
+    let go = |app: &mut App, code| {
+        app.handle_key(key(code));
+        app.grid.cursor.unwrap()
+    };
+    app.jump_to(ARENA + 0x20000 + 0x1000);
+    assert_eq!(go(&mut app, KeyCode::Down), AFTER + 0x1000, "the same column past the fold");
+    assert_eq!(go(&mut app, KeyCode::Up), ARENA + 0x21000, "and back, onto the row the reservation shares");
+    assert_eq!(go(&mut app, KeyCode::End), AFTER + 0x10000);
+    assert_eq!(go(&mut app, KeyCode::Home), ARENA);
+    app.jump_to(AFTER);
+    assert_eq!(go(&mut app, KeyCode::Left), ARENA + 0x2f000, "the last cell before the fold");
+    assert_eq!(go(&mut app, KeyCode::Right), AFTER, "the first cell after it");
+    assert_eq!(app.cursor_fold(), None, "the keys never stop on it");
+}
+
+/// A jump into memory that is folded away puts the cursor on the fold's
+/// line, which stays on screen; from there the keys go on to the rows beside
+/// it. `Z` has nothing to fit there and says so, and `u` draws the memory
+/// at its size, the cursor on the cell jumped to.
+#[test]
+fn a_jump_into_memory_without_access_shows_its_fold() {
+    let mut app = app_with_mappings(&WITH_A_RESERVATION);
+    fixed_grid(&mut app);
+    app.prepare_grid(16, 2);
+    let inside = ARENA + (32 << 20);
+    let jump = |app: &mut App| {
+        app.jump_to(inside);
+        assert_eq!(app.cursor_fold(), Some((ARENA + 0x30000, AFTER, mlv_core::layout::Fold::Reserved)));
+        let layout = app.prepare_grid(16, 2);
+        let shown = app.grid.top_line..app.grid.top_line + 2;
+        assert!(shown.contains(&layout.line_showing(inside).unwrap()), "the fold is off the screen");
+    };
+    for (code, to) in [
+        (KeyCode::Down, AFTER),
+        (KeyCode::Up, ARENA + 0x20000),
+        (KeyCode::Right, AFTER),
+        (KeyCode::Left, ARENA + 0x2f000),
+    ] {
+        jump(&mut app);
+        app.handle_key(key(code));
+        assert_eq!(app.grid.cursor, Some(to), "{code:?}");
+    }
+    jump(&mut app);
+    let (top, size) = (app.grid.top_line, app.grid.bytes_per_cell);
+    app.handle_key(key(KeyCode::Char('Z')));
+    assert!(app.status().unwrap().contains("folds this memory into one line: u draws it"), "{:?}", app.status());
+    assert_eq!((app.grid.top_line, app.grid.bytes_per_cell), (top, size), "nothing moved");
+    app.handle_key(key(KeyCode::Char('u')));
+    let layout = app.prepare_grid(16, 10);
+    assert_eq!((app.cursor_fold(), app.grid.cursor), (None, Some(inside)));
+    assert!(layout.line_of_addr(inside).is_some(), "drawn at its size");
+    app.handle_key(key(KeyCode::Char('Z')));
+    assert_ne!(app.grid.bytes_per_cell, size, "Z fits the reservation then");
+}
+
+/// Memory that folds may be the first or the last there is, or all of it:
+/// Home and End go to the first and last rows, and where there is no row the
+/// cursor stays on the fold it starts on.
+#[test]
+fn folds_at_the_ends_of_memory_leave_the_first_and_last_rows_reachable() {
+    let rings = "/memfd:memlive-agent-rings (deleted)";
+    let (reserved, used) = ((0x10000, 0x110000, "---p", ""), (0x110000, 0x130000, "rw-p", ""));
+    let mut app = app_with_mappings(&[reserved, used, (0x130000, 0x930000, "rw-s", rings)]);
+    fixed_grid(&mut app);
+    assert_eq!(app.layout().total_lines(), 4);
+    assert_eq!(app.grid.cursor, Some(0x10000), "the cursor starts on the first mapping, a fold");
+    for (code, to) in [(KeyCode::Home, 0x110000), (KeyCode::End, 0x120000), (KeyCode::Down, 0x120000)] {
+        app.handle_key(key(code));
+        assert_eq!(app.grid.cursor, Some(to), "{code:?}");
+    }
+    let mut app = app_with_mappings(&[reserved]);
+    fixed_grid(&mut app);
+    for code in [KeyCode::Down, KeyCode::Right, KeyCode::End, KeyCode::Home, KeyCode::Left, KeyCode::Up] {
+        app.handle_key(key(code));
+        assert_eq!(app.grid.cursor, Some(0x10000), "{code:?}");
+        app.prepare_grid(16, 10);
+    }
 }
 
 #[test]
@@ -524,6 +624,15 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
     check(&mut app, 16, 10, "a mapping that grew");
     app.apply_live(Event::new(2, Source::ProcPoll, Body::unmap(0x5555_0000_0000, 0x100_0000)));
     check(&mut app, 16, 10, "an unmapped one");
+    let rows = app.layout().total_lines();
+    let none = Perms::parse("---p").unwrap();
+    app.apply_live(Event::new(
+        3,
+        Source::ProcPoll,
+        Body::Protect { start: 0x10000, len: 0x80000, perms: none, stack: mlv_core::heap::NO_STACK },
+    ));
+    check(&mut app, 16, 10, "a mapping whose access was taken away");
+    assert!(app.layout().total_lines() < rows, "it folds");
     check(&mut app, 16, 3, "fewer rows");
     check(&mut app, 64, 3, "more columns");
     app.grid.dense = true;

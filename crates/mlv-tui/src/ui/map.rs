@@ -1,9 +1,9 @@
 //! The map: the grid of cells, with their colors, bars and glyphs, the
-//! gaps between mappings, the contours along their boundaries, the
+//! folds between them, the contours along the mappings' boundaries, the
 //! flashes of recent changes and the ghosts of freed memory.
 
 use mlv_core::cells::{CellSummary, summarize_row};
-use mlv_core::layout::{Curve, Geometry, Line as GridLine, cells_per_row_for};
+use mlv_core::layout::{Curve, Fold, Geometry, Line as GridLine, cells_per_row_for};
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::units::{addr_width, format_size, format_size_short};
 use ratatui::Frame;
@@ -149,19 +149,44 @@ pub(super) fn cell_style(look: &Look, truecolor: bool) -> (Style, &'static str) 
     (Style::new().fg(color), look.glyph())
 }
 
-fn draw_gap(buf: &mut Buffer, inner: Rect, sy: u16, start: u64, end: u64) {
-    let width = inner.width.saturating_sub(1) as usize;
-    // Address 2^63 is non-canonical with both 4- and 5-level paging, so a
-    // gap containing it runs from the end of user space through the hole
-    // into the kernel's half.
-    let label = if start < KERNEL_HALF && end > KERNEL_HALF {
-        format!(" {} unmapped (end of user space; hole and kernel half) ", format_size(end - start))
-    } else {
-        format!(" {} unmapped ", format_size(end - start))
+/// What the line of a fold says, from the fullest to the shortest. How much
+/// of it is in RAM stays until last: memory without access may hold pages
+/// from before it lost it.
+fn fold_labels(app: &App, start: u64, end: u64, what: Fold) -> [String; 3] {
+    let (name, [full, short]) = match what {
+        // Address 2^63 is non-canonical with both 4- and 5-level paging, so a
+        // fold containing it runs from the end of user space through the hole
+        // into the kernel's half.
+        Fold::Unmapped if start < KERNEL_HALF && end > KERNEL_HALF => {
+            ("unmapped", [" (end of user space; hole and kernel half)", " (end of user space)"])
+        }
+        Fold::Unmapped => ("unmapped", ["", ""]),
+        Fold::Reserved => ("reserved", [", no access", ""]),
+        Fold::Agent => ("of memlive's agent", [", not the program's", ""]),
     };
-    let side = width.saturating_sub(label.chars().count()) / 2;
-    let text = format!("{}{label}{}", "┄".repeat(side), "┄".repeat(width.saturating_sub(side + label.chars().count())));
+    let name = format!("{} {name}", format_size(end - start));
+    let in_ram = match app.view().residency().resident_bytes(start, end) {
+        0 => String::new(),
+        n => format!(" ({} in RAM)", format_size_short(n)),
+    };
+    [format!("{name}{full}{in_ram}"), format!("{name}{short}{in_ram}"), name]
+}
+
+/// Draws a fold's line: the fullest of its `labels` that fits, between
+/// dashes, in the cursor's colors when the cursor is on it.
+fn draw_fold(buf: &mut Buffer, inner: Rect, sy: u16, labels: &[String; 3], cursor: Option<Style>) {
+    let width = inner.width.saturating_sub(1) as usize;
+    let (before, after) = if cursor.is_some() { ("[ ", " ]") } else { (" ", " ") };
+    let len = |label: &str| label.chars().count() + before.len() + after.len();
+    let label = labels.iter().find(|l| len(l) <= width).unwrap_or(&labels[2]);
+    let len = len(label);
+    let side = width.saturating_sub(len) / 2;
+    let dashes = |n: usize| "┄".repeat(n);
+    let text = format!("{}{before}{label}{after}{}", dashes(side), dashes(width.saturating_sub(side + len)));
     buf.set_stringn(inner.x + 1, sy, text, width, faint());
+    if let Some(style) = cursor {
+        buf.set_style(Rect { x: inner.x + 1 + side as u16, y: sy, width: len.min(width) as u16, height: 1 }, style);
+    }
 }
 
 pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
@@ -181,13 +206,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         right: inner.right(),
         cell_w,
         geom,
-        rows: rows
-            .iter()
-            .map(|r| match layout.line(r.first) {
-                Some(GridLine::Row { base, sub }) => Some((base, sub)),
-                _ => None,
-            })
-            .collect(),
+        rows: rows.iter().map(|r| layout.line(r.first)).collect(),
     });
     let app: &App = app;
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
@@ -274,8 +293,10 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         let sy = inner.y + 1 + y as u16;
         let (base, sub) = match layout.line(srow.first) {
             Some(GridLine::Row { base, sub }) => (base, sub),
-            Some(GridLine::Gap { start, end }) => {
-                draw_gap(buf, inner, sy, start, end);
+            Some(GridLine::Fold { start, end, what }) => {
+                let on_it = cursor.is_some_and(|c| start <= c && c < end);
+                let style = on_it.then(|| cursor_style(truecolor));
+                draw_fold(buf, inner, sy, &fold_labels(app, start, end, what), style);
                 above = vec![(None, None); geom.columns as usize];
                 continue;
             }

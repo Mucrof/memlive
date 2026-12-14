@@ -188,8 +188,9 @@ From top to bottom:
 - **The map.** Each row starts with its address, and each cell's address is
   that address plus its column times the size of a cell. The ruler above
   the rows gives the offset of every few columns: as a size from a page a
-  cell up, in hex bytes below. Long unmapped stretches fold into one `┄`
-  line that says how large they are.
+  cell up, in hex bytes below. Long stretches that hold nothing of the
+  program's fold into one `┄` line each, which says how large they are and
+  what (see [Mappings](#mappings)).
 - **The inspector**, beside the map, describes the cell under the cursor:
   its mapping and file, its pages in RAM, its RSS and PSS, and its heap
   blocks with the call stacks that allocated them. Under it, the legend
@@ -228,7 +229,7 @@ key.
 | `b` | contours between mappings, and at 16 bytes a cell or less around each block |
 | `F` | flashes: cells changed in the last second, and ghosts of freed memory |
 | `D` | dense: half blocks, four times as many cells, color only |
-| `u` | true scale: unmapped memory drawn at its size instead of folded |
+| `u` | true scale: unmapped and reserved memory drawn at its size instead of folded |
 | `#` | Hilbert layout: 8×8 tiles that keep nearby addresses together |
 | `M` | a minimap of the whole address space |
 | `d` | take a baseline, then color what grew (green) or shrank (orange) since; `d` again ends it |
@@ -322,9 +323,8 @@ events reach memlive only with `set -g mouse on`.
 
 ### Mappings
 
-Every mapping of the address space. Each unmapped gap, however large, folds
-into one line (`u` draws gaps at their size). Color says what the memory is:
-code, heap, stack, file, shared or anonymous. Other color modes (`c`) show
+Every mapping of the address space. Color says what the memory is: code,
+heap, stack, file, shared or anonymous. Other color modes (`c`) show
 permissions, objects, page states, recent writes, recent accesses,
 copy-on-write sharing, and, for the heap, the allocation site, thread,
 arena, block age or block size. A cell holding blocks of several sites
@@ -332,6 +332,19 @@ takes the site with the most bytes there, or by thread the thread: thirty
 64-byte blocks of one site outweigh a 1 KiB block of another. The
 inspector gives that share ("mostly"). By age or size, a cell takes its
 largest block's.
+
+Three rows or more in a run that hold nothing of the program's fold into
+one `┄` line, however large they are:
+
+- unmapped memory;
+- memory reserved without access, such as the rest of the 64 MiB glibc
+  reserves for each arena, or the part of a garbage collector's heap not
+  used yet;
+- the rings of memlive's own agent.
+
+The line says how large they are, and how much of them is in RAM if any is.
+The arrow keys pass over it; a click or `g` goes to it, and the inspector
+then describes the memory there. `u` draws everything at its size.
 
 When memlive traces the address space (a program it started, or anything
 as root), each change (mmap, munmap, mprotect, mremap, madvise, brk) comes

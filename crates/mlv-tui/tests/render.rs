@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use mlv_core::layout::Line;
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_tui::app::Tab;
@@ -1039,13 +1040,18 @@ fn the_mouse_moves_selects_and_zooms() {
 fn the_wheel_keeps_zooming_at_its_cell_while_the_pointer_stays() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseEventKind};
     let mut app = sample_app();
+    // Large enough to fill the screen at each size of cell.
+    let large = 0x7f00_4000_0000;
+    app.ingest(Message::Events(vec![vma(large, large + (256 << 20), "rw-p", 0, None)]));
     app.grid.fit = false;
     app.grid.bytes_per_cell = 64 * 1024;
     render(&mut app, 120, 30);
+    app.jump_to(large);
+    render(&mut app, 120, 30);
     let h = app.grid_hits.clone().unwrap();
-    // The sixth cell of the first row of the arena's reservation.
-    let row = h.rows.iter().position(|r| r.is_some_and(|(base, _)| base >= 0x7f00_0000_0000)).unwrap() as u16;
-    let (x, y) = (h.x + 5 * h.cell_w, h.y + row);
+    // The sixth cell of its first row.
+    let row = |r: &Option<Line>| matches!(r, Some(Line::Row { base, .. }) if *base == large);
+    let (x, y) = (h.x + 5 * h.cell_w, h.y + h.rows.iter().position(row).unwrap() as u16);
     let addr = app.cell_at(x, y).unwrap();
     for _ in 0..3 {
         assert!(app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y)));
@@ -1150,7 +1156,89 @@ fn true_scale_draws_unmapped_memory_at_its_size() {
     assert!(unfolded.contains("true scale (u)"), "the map's title says so");
     assert!(app.grid.bytes_per_cell > coarse, "the whole space on one screen needs coarser cells");
     let layout = app.layout();
-    assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(mlv_core::layout::Line::Row { .. }))));
+    assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(Line::Row { .. }))));
+}
+
+/// What holds nothing of the program's takes a line each, however large: an
+/// arena's reservation, and the rings of memlive's agent, whose line says
+/// how little of them is in RAM. A click on such a line puts the cursor
+/// there, drawn in the cursor's red, and the inspector describes the
+/// mapping. `u` draws both at their size.
+#[test]
+fn reserved_memory_and_the_agents_rings_fold_into_a_line_each() {
+    use mlv_core::pages::{PageFlags, PageRun};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
+    let mut app = sample_app();
+    let rings = 0x7f00_2000_0000;
+    let rings_end = rings + 0x17c8_0000;
+    let written = PageRun { start: rings + 0x10_0000, end: rings + 0x11_c000, flags: PageFlags(PageFlags::PRESENT) };
+    app.ingest(Message::Events(vec![
+        vma(rings, rings_end, "rw-s", 77, Some("/memfd:memlive-agent-rings (deleted)")),
+        Event::new(2, Source::PageScan, Body::PageRuns { start: rings, end: rings_end, runs: vec![written] }),
+    ]));
+    render(&mut app, 120, 40);
+    for c in "=4K".chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    app.jump_to(0x7f00_0000_0000);
+    let screen = render(&mut app, 120, 40);
+    let line = |screen: &str, what: &str| screen.lines().position(|l| l.contains(what));
+    assert!(line(&screen, "┄ 63.8 MiB reserved, no access ┄").is_some(), "the arena's reservation is one line");
+    app.jump_to(0x7f00_101a_0000);
+    let screen = render(&mut app, 120, 40);
+    let agent = "380.5 MiB of memlive's agent, not the program's (112K in RAM)";
+    let y = line(&screen, agent).expect("the agent's rings are one line");
+    assert!(!screen.contains("folded"), "the cursor is not on a fold");
+    let hits = app.grid_hits.clone().expect("a map drawn");
+    let click = mouse(MouseEventKind::Down(MouseButton::Left), hits.x + 4, y as u16);
+    assert!(app.handle_mouse(click), "a click on the fold");
+    assert_eq!(app.grid.cursor, Some(rings));
+    let screen = render(&mut app, 120, 40);
+    assert!(screen.contains(&format!("[ {agent} ]")), "the fold under the cursor is bracketed");
+    assert!(screen.contains("folded  into one line (u unfolds)"));
+    assert!(screen.contains("memlive-agent-rings"), "the inspector names the mapping");
+    // The wheel zooms there too, and back.
+    let turn = |app: &mut App, kind| {
+        assert!(app.handle_mouse(mouse(kind, hits.x + 4, y as u16)), "{kind:?}");
+        render(app, 120, 40);
+        (app.grid.bytes_per_cell, app.cursor_fold().map(|(start, ..)| start))
+    };
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollDown), (16 << 10, Some(rings)));
+    assert_eq!(turn(&mut app, MouseEventKind::ScrollUp), (4 << 10, Some(rings)));
+    app.handle_key(KeyEvent::from(KeyCode::Char('u')));
+    let screen = render(&mut app, 120, 40);
+    assert!(!screen.contains("not the program's") && !screen.contains("reserved, no access"), "nothing folds");
+    assert!(screen.contains("7f0020000000"), "the rings' own rows");
+}
+
+/// The label of a fold gives up its least telling words where it would not
+/// fit, rather than be cut off: how much is in RAM stays.
+#[test]
+fn the_label_of_a_fold_fits_the_map() {
+    use mlv_core::pages::{PageFlags, PageRun};
+    let mut app = App::new(TargetSummary::default());
+    let (start, end) = (0x7f00_0000_0000, 0x7f00_2000_0000);
+    let written =
+        PageRun { start: start + 0x1000_0000, end: start + 0x1001_c000, flags: PageFlags(PageFlags::PRESENT) };
+    app.ingest(Message::Events(vec![
+        vma(0x5555_5555_4000, 0x5555_5555_6000, "rw-p", 11, Some("/usr/bin/demo")),
+        vma(start, end, "rw-s", 77, Some("/memfd:memlive-agent-rings (deleted)")),
+        vma(0xffff_ffff_ff60_0000, 0xffff_ffff_ff60_1000, "--xp", 0, Some("[vsyscall]")),
+        Event::new(2, Source::PageScan, Body::PageRuns { start, end, runs: vec![written] }),
+    ]));
+    let mut labels = |width: u16| -> Vec<String> {
+        let screen = render(&mut app, width, 40);
+        let folds = screen.lines().filter(|l| l.contains("┄ "));
+        folds.map(|l| l.split('│').nth(1).unwrap().trim_matches([' ', '┄']).to_string()).collect()
+    };
+    let shown = labels(200);
+    assert_eq!(shown[1], "512 MiB of memlive's agent, not the program's (112K in RAM)");
+    assert!(shown[2].ends_with("unmapped (end of user space; hole and kernel half)"), "{shown:?}");
+    let shown = labels(110);
+    assert_eq!(shown[1], "512 MiB of memlive's agent (112K in RAM)");
+    assert!(shown[2].ends_with("unmapped (end of user space)"), "{shown:?}");
+    assert_eq!(labels(42)[1], "512 MiB of memlive's agent");
 }
 
 /// Text from the program reaches no cell with what a terminal would act on:

@@ -23,10 +23,11 @@ impl App {
         self.sync_focus(true);
     }
 
-    /// The mouse: on the map, a click moves the cursor, a drag selects a range
-    /// as `v` does, and the wheel zooms in or out at the cell under the
-    /// pointer; elsewhere the wheel scrolls as `k` and `j` do, and zooms in
-    /// time in the full-screen timeline. Returns whether anything changed.
+    /// The mouse: on the map, a click moves the cursor, onto a fold too, a
+    /// drag selects a range as `v` does, and the wheel zooms in or out at the
+    /// cell under the pointer; elsewhere the wheel scrolls as `k` and `j` do,
+    /// and zooms in time in the full-screen timeline. Returns whether anything
+    /// changed.
     ///
     /// While the pointer stays still, the wheel keeps zooming at the cell it
     /// zoomed at first, as Enter and `-` keep zooming at the cursor. A zoom
@@ -48,9 +49,10 @@ impl App {
         }
         let on_map = self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none();
         let cell = if on_map { self.cell_at(ev.column, ev.row) } else { None };
+        let pointed = cell.or_else(|| if on_map { self.fold_at(ev.column, ev.row) } else { None });
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some(addr) = cell else { return false };
+                let Some(addr) = pointed else { return false };
                 (self.selection, self.grid.cursor, self.grid.aim) = (None, Some(addr), None);
                 self.drag_from = Some(addr);
             }
@@ -77,7 +79,7 @@ impl App {
                         // `z` would land in the larger cell that holds it.
                         // Zooming in, no other aim: the cursor lands where
                         // `z` says, as with `+`.
-                        let Some(addr) = cell else { return false };
+                        let Some(addr) = pointed else { return false };
                         let end = addr.saturating_add(self.grid.bytes_per_cell);
                         let aim = self.grid.aim.filter(|a| (addr..end).contains(a));
                         self.grid.cursor = Some(addr);
@@ -318,9 +320,9 @@ impl App {
             KeyCode::Char('u') => {
                 self.grid.true_scale = !self.grid.true_scale;
                 self.set_status(if self.grid.true_scale {
-                    "true scale: unmapped memory is drawn at its size, nothing folded (u folds it again)"
+                    "true scale: unmapped and reserved memory is drawn at its size, nothing folded (u folds it again)"
                 } else {
-                    "long unmapped stretches folded into one line each (u: true scale)"
+                    "long stretches unmapped or without access folded into one line each (u: true scale)"
                 });
             }
             KeyCode::Char('D') => {

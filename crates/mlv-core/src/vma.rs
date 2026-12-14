@@ -150,6 +150,13 @@ impl Vma {
         self.inode != 0
     }
 
+    /// Whether memlive's agent mapped this for itself in the program: its
+    /// rings and its table of unwind rules, memory files named after it. It
+    /// is memlive's, not the program's.
+    pub fn is_the_agents(&self) -> bool {
+        self.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive-agent"))
+    }
+
     /// Display name: the path, the bracketed pseudo-name, or `[anon]`.
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or("[anon]")

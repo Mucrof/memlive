@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use mlv_core::Vma;
-use mlv_core::layout::{Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL};
+use mlv_core::layout::{Fold, Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL, Span};
 use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 
@@ -120,21 +120,37 @@ impl LandedOn {
 /// Tile side of the Hilbert layout: 8 × 8 cells per tile.
 pub const HILBERT_SIDE: u64 = 8;
 
+/// The range of `v`, and what it folds as on the map. A mapping without
+/// access holds nothing the program can use, and the agent's memory is
+/// memlive's. Drawn at their size, a reservation of 64 MiB takes 256 rows at
+/// 4 KiB a cell, and the agent's rings six times as many, between the parts
+/// of the program's own memory.
+fn span_of(v: &Vma) -> Span {
+    let fold = if v.is_the_agents() {
+        Some(Fold::Agent)
+    } else if v.perms.is_none() {
+        Some(Fold::Reserved)
+    } else {
+        None
+    };
+    Span { start: v.start, end: v.end, fold }
+}
+
 /// The map's layout and the overview's granularity, kept from one frame to
 /// the next. Finding the overview's granularity builds a layout at each
 /// power of two until one fits, and each build goes through every mapping:
 /// with thousands of mappings that is milliseconds a frame. Both are made
-/// again only when what they come from changes: the mappings' ranges (their
-/// names and permissions do not count), the granularity, the space on
-/// screen, the arrangement or the scale.
+/// again only when what they come from changes: the mappings' ranges and
+/// what they fold as, the granularity, the space on screen, the arrangement
+/// or the scale.
 #[derive(Debug, Default)]
 pub(super) struct LayoutMemo {
-    /// The ranges of the mappings, `[start, end)` in address order, that
-    /// both were made from.
-    ranges: Vec<(u64, u64)>,
+    /// The ranges of the mappings, in address order, that both were made
+    /// from.
+    spans: Vec<Span>,
     /// The overview's granularity, with the space and arrangement it fits.
     fit: Option<(FitKey, u64)>,
-    /// The layout last built, with its geometry and whether it folds gaps.
+    /// The layout last built, with its geometry and whether it folds.
     layout: Option<(Geometry, bool, Rc<Layout>)>,
 }
 
@@ -151,9 +167,9 @@ pub(super) struct FitKey {
 impl LayoutMemo {
     /// Forgets what was made from mappings other than `view`'s.
     fn sync(&mut self, view: &mlv_core::Model) {
-        if !view.vmas().map(|v| (v.start, v.end)).eq(self.ranges.iter().copied()) {
-            self.ranges.clear();
-            self.ranges.extend(view.vmas().map(|v| (v.start, v.end)));
+        if !view.vmas().map(span_of).eq(self.spans.iter().copied()) {
+            self.spans.clear();
+            self.spans.extend(view.vmas().map(span_of));
             self.fit = None;
             self.layout = None;
         }
@@ -195,7 +211,7 @@ pub struct GridState {
     /// Terminal rows available to the grid, set by the renderer.
     pub term_rows: u64,
     /// Layout lines that fit on screen from `top_line` (twice the terminal
-    /// rows in dense mode, minus folded gaps).
+    /// rows in dense mode, less one for each fold).
     pub rows_visible: u64,
     /// Arrange cells along a Hilbert curve instead of left to right.
     pub hilbert: bool,
@@ -208,7 +224,8 @@ pub struct GridState {
     /// Draw each cell as a bar as high as its mapped share, or in the
     /// allocator's memory its share in live blocks (`f`).
     pub bars: bool,
-    /// Unmapped stretches drawn at their size instead of folded (`u`).
+    /// What folds drawn at its size instead (`u`): unmapped stretches, those
+    /// without access and memlive's own.
     pub true_scale: bool,
     /// Cells changed in the last second drawn brighter, and the outline of
     /// freed memory where nothing lives now (`F`). Off by default: a channel of
@@ -250,8 +267,8 @@ pub struct ScreenRow {
 }
 
 /// Which layout lines go on which terminal row, starting at line `top`.
-/// In dense mode two consecutive row lines share a terminal row; a folded
-/// gap always gets a terminal row of its own, so its label stays readable.
+/// In dense mode two consecutive row lines share a terminal row; a fold
+/// always gets a terminal row of its own, so its label stays readable.
 pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> Vec<ScreenRow> {
     let mut out = Vec::with_capacity(term_rows as usize);
     let mut line = top;
@@ -279,9 +296,8 @@ pub struct GridHits {
     pub right: u16,
     pub cell_w: u16,
     pub geom: Geometry,
-    /// Per screen row from `y`: the base address of the row it shows and
-    /// which of the row's lines, or None for a fold.
-    pub rows: Vec<Option<(u64, u64)>>,
+    /// The layout line each screen row from `y` shows.
+    pub rows: Vec<Option<Line>>,
 }
 
 /// Number of layout lines visible from `top` (more than fit when the layout
@@ -422,7 +438,7 @@ impl App {
         {
             return layout.clone();
         }
-        let layout = Rc::new(Layout::build_at_scale(memo.ranges.iter().copied(), geom, fold));
+        let layout = Rc::new(Layout::build_at_scale(memo.spans.iter().copied(), geom, fold));
         memo.layout = Some((geom, fold, layout.clone()));
         layout
     }
@@ -444,7 +460,7 @@ impl App {
         {
             return bytes;
         }
-        let bytes = self.fit_granularity(&memo.ranges, FIT_MIN_BYTES_PER_CELL);
+        let bytes = self.fit_granularity(&memo.spans, FIT_MIN_BYTES_PER_CELL);
         memo.fit = Some((key, bytes));
         bytes
     }
@@ -454,13 +470,13 @@ impl App {
         lines_fitting(layout, 0, self.grid.term_rows, self.grid.dense) >= layout.total_lines()
     }
 
-    /// Finest granularity from `min` at which all of `ranges` fits on screen.
-    fn fit_granularity(&self, ranges: &[(u64, u64)], min: u64) -> u64 {
+    /// Finest granularity from `min` at which all of `spans` fits on screen.
+    fn fit_granularity(&self, spans: &[Span], min: u64) -> u64 {
         let template = self.geometry();
         let mut b = min;
         while b < MAX_BYTES_PER_CELL {
             let layout =
-                Layout::build_at_scale(ranges.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
+                Layout::build_at_scale(spans.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
             if self.fits(&layout) {
                 return b;
             }
@@ -512,8 +528,20 @@ impl App {
         }
     }
 
+    /// The line that shows the cursor: that of its cell, or a fold.
     fn cursor_line(&self, layout: &Layout) -> Option<u64> {
-        layout.nearest_row_line(self.grid.cursor?)
+        layout.nearest_line(self.grid.cursor?)
+    }
+
+    /// The fold the cursor is on, `[start, end)`, if its address is folded
+    /// away. The keys that move the cursor step over folds; a jump or a
+    /// click puts it on one.
+    pub fn cursor_fold(&self) -> Option<(u64, u64, Fold)> {
+        let layout = self.layout();
+        match layout.line(layout.line_showing(self.grid.cursor?)?)? {
+            Line::Fold { start, end, what } => Some((start, end, what)),
+            Line::Row { .. } => None,
+        }
     }
 
     fn fitting(&self, layout: &Layout, top: u64) -> u64 {
@@ -532,8 +560,8 @@ impl App {
         let max_top = layout.total_lines().saturating_sub(capacity);
         // The line index of the same place changes when mappings appear or go
         // away above it: find the place by its address. An address no longer
-        // in the layout snaps to the nearest row.
-        let held = self.grid.top_addr.and_then(|a| layout.line_showing(a).or_else(|| layout.nearest_row_line(a)));
+        // in the layout snaps to its nearest line.
+        let held = self.grid.top_addr.and_then(|a| layout.nearest_line(a));
         let mut top = held.unwrap_or(self.grid.top_line).min(max_top);
         if let Some(line) = self.cursor_line(layout) {
             if line < top {
@@ -541,8 +569,8 @@ impl App {
             } else if line >= top + self.fitting(layout, top) {
                 top = line.saturating_sub(capacity.saturating_sub(1));
             }
-            // In dense mode folded gaps take a whole terminal row, so the
-            // exact number of visible lines depends on where we start.
+            // In dense mode folds take a whole terminal row, so the exact
+            // number of visible lines depends on where we start.
             while line >= top + self.fitting(layout, top) {
                 top += 1;
             }
@@ -551,26 +579,24 @@ impl App {
         self.grid.rows_visible = self.fitting(layout, top).min(layout.total_lines().saturating_sub(top)).max(1);
     }
 
-    /// Next row line from `line` in direction `dir` (±1), skipping gap lines.
+    /// Next row line from `line` in direction `dir` (±1), skipping folds.
     fn step_row(layout: &Layout, line: u64, dir: i64) -> Option<u64> {
-        let mut l = line;
-        loop {
-            l = if dir < 0 { l.checked_sub(1)? } else { l + 1 };
-            match layout.line(l)? {
-                Line::Row { .. } => return Some(l),
-                Line::Gap { .. } => continue,
-            }
-        }
+        layout.row_line_from(line.checked_add_signed(dir)?, dir)
     }
 
     /// Moves the cursor by `dx` cells and `dy` rows. Horizontal moves wrap to
-    /// the neighbouring row, and both directions jump over folded gaps.
+    /// the neighbouring row, and both directions jump over folds. From a
+    /// fold, a step to the side goes to the cell before it or after it.
     pub fn move_cursor(&mut self, dx: i64, dy: i64) {
         let layout = self.layout();
         let geom = layout.geometry();
         let (Some(cursor), Some(mut line)) = (self.grid.cursor, self.cursor_line(&layout)) else { return };
         let w = geom.columns as i64;
-        let mut col = if layout.line_of_addr(cursor).is_some() { geom.position(cursor).0 as i64 } else { 0 };
+        let mut col = match layout.line_of_addr(cursor) {
+            Some(_) => geom.position(cursor).0 as i64,
+            None if dx > 0 => w - 1,
+            None => 0,
+        };
         for _ in 0..dy.unsigned_abs() {
             match Self::step_row(&layout, line, dy.signum()) {
                 Some(l) => line = l,
@@ -605,14 +631,10 @@ impl App {
     pub(super) fn move_to_line(&mut self, target: LineTarget) {
         let layout = self.layout();
         let line = match target {
-            LineTarget::First => 0,
-            LineTarget::Last => layout.total_lines().saturating_sub(1),
+            LineTarget::First => layout.row_line_from(0, 1),
+            LineTarget::Last => layout.row_line_from(layout.total_lines().saturating_sub(1), -1),
         };
-        let line = match layout.line(line) {
-            Some(Line::Row { .. }) => line,
-            _ => return,
-        };
-        if let Some(Line::Row { base, sub }) = layout.line(line) {
+        if let Some(Line::Row { base, sub }) = line.and_then(|l| layout.line(l)) {
             self.grid.cursor = Some(layout.geometry().cell_at(base, 0, sub));
         }
         self.scroll_to_cursor(&layout);
@@ -775,13 +797,29 @@ impl App {
         self.set_status("selecting: move to the other end; Z fits it, B tells its biography, p who points into it; v or Esc ends it");
     }
 
+    /// `Z` on memory that folds, where no size of cell would show more of it:
+    /// says so, and returns whether it did.
+    fn fit_is_folded(&mut self, spans: &[Span]) -> bool {
+        let folded = !self.grid.true_scale && !spans.is_empty() && spans.iter().all(|s| s.fold.is_some());
+        if folded {
+            self.set_status("the map folds this memory into one line: u draws it at its size, then Z fits it");
+        }
+        folded
+    }
+
     /// `Z` with a selection: the selection's mapped parts fill the screen.
     pub(super) fn fit_selection(&mut self) {
         let Some((start, end)) = self.selected_range() else { return };
-        let mut parts: Vec<(u64, u64)> =
-            self.view().overlapping(start, end).map(|v| (v.start.max(start), v.end.min(end))).collect();
+        let mut parts: Vec<Span> = self
+            .view()
+            .overlapping(start, end)
+            .map(|v| Span { start: v.start.max(start), end: v.end.min(end), ..span_of(v) })
+            .collect();
+        if self.fit_is_folded(&parts) {
+            return;
+        }
         if parts.is_empty() {
-            parts.push((start, end));
+            parts.push(Span::drawn(start, end));
         }
         let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL);
         self.set_bytes_per_cell(b, true, Landing::Address);
@@ -807,7 +845,11 @@ impl App {
             self.set_status("no mapping under the cursor");
             return;
         };
-        let b = self.fit_granularity(&[(vma.start, vma.end)], MIN_BYTES_PER_CELL);
+        let span = span_of(&vma);
+        if self.fit_is_folded(&[span]) {
+            return;
+        }
+        let b = self.fit_granularity(&[span], MIN_BYTES_PER_CELL);
         self.grid.cursor = Some(vma.start);
         self.set_bytes_per_cell(b, true, Landing::Address);
         let layout = self.layout();
@@ -869,10 +911,12 @@ impl App {
                 self.hex_jump(addr, true);
                 return;
             }
-            if self.view().vma_at(addr).is_none() {
-                self.set_status(format!("{addr:#x} is not mapped; showing the nearest row"));
-            }
             self.jump_to(addr);
+            if self.view().vma_at(addr).is_none() {
+                let shown = self.layout().line_showing(addr).is_some();
+                let instead = if shown { "" } else { "; showing the nearest row" };
+                self.set_status(format!("{addr:#x} is not mapped{instead}"));
+            }
             return;
         }
         let needle = input.to_lowercase();
@@ -975,13 +1019,26 @@ impl App {
 
     /// The map's cell at screen position `(x, y)`, as last drawn.
     pub fn cell_at(&self, x: u16, y: u16) -> Option<u64> {
+        let (h, Line::Row { base, sub }) = self.line_at(x, y)? else { return None };
+        let col = ((x - h.x) / h.cell_w) as u64;
+        (col < h.geom.columns).then(|| base + h.geom.index_at(col, sub) * h.geom.bytes_per_cell)
+    }
+
+    /// Where the fold drawn at screen position `(x, y)` starts.
+    pub(super) fn fold_at(&self, x: u16, y: u16) -> Option<u64> {
+        match self.line_at(x, y)?.1 {
+            Line::Fold { start, .. } => Some(start),
+            Line::Row { .. } => None,
+        }
+    }
+
+    /// The layout line at screen position `(x, y)`, as last drawn.
+    fn line_at(&self, x: u16, y: u16) -> Option<(&GridHits, Line)> {
         let h = self.grid_hits.as_ref()?;
         if x < h.x || x >= h.right || y < h.y {
             return None;
         }
-        let (base, sub) = (*h.rows.get((y - h.y) as usize)?)?;
-        let col = ((x - h.x) / h.cell_w) as u64;
-        (col < h.geom.columns).then(|| base + h.geom.index_at(col, sub) * h.geom.bytes_per_cell)
+        Some((h, (*h.rows.get((y - h.y) as usize)?)?))
     }
 
     /// The cursor's cell, `[start, end)`.

@@ -513,8 +513,7 @@ impl<'a> Painter<'a> {
         let view = self.view;
         let o = view.origins_in(addr, addr.saturating_add(self.bytes_per_cell)).next()?;
         let v = view.vma_at(o.start.max(addr))?;
-        let usable = v.perms.read || v.perms.write || v.perms.exec;
-        if !usable || v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive")) {
+        if v.perms.is_none() || v.is_the_agents() {
             return None;
         }
         self.call_sites.entry(o.stack).or_insert_with(|| call_site_key(view, o.stack).map(Arc::from)).clone()

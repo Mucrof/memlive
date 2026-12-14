@@ -73,9 +73,7 @@ impl ProcessPointers {
 /// the kernel's pages and the agent's rings.
 fn writable(maps: &[Vma]) -> impl Iterator<Item = &Vma> {
     maps.iter().filter(|v| {
-        v.perms.read
-            && v.perms.write
-            && !v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive-agent") || n.starts_with("[v"))
+        v.perms.read && v.perms.write && !v.is_the_agents() && !v.name.as_deref().is_some_and(|n| n.starts_with("[v"))
     })
 }
 

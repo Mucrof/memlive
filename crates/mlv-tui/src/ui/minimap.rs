@@ -27,11 +27,8 @@ pub(super) fn minimap_lines(app: &App, width: usize, rows: usize) -> Vec<Line<'s
     // Reservations without access hold no memory (glibc's arenas reserve 64
     // MiB each), and the rings of memlive's own agent are not the
     // program's: both would only crowd out its memory.
-    let vmas: Vec<&mlv_core::Vma> = view
-        .vmas()
-        .filter(|v| v.start < 1 << 63 && !v.perms.is_none())
-        .filter(|v| !v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive-agent")))
-        .collect();
+    let vmas: Vec<&mlv_core::Vma> =
+        view.vmas().filter(|v| v.start < 1 << 63 && !v.perms.is_none() && !v.is_the_agents()).collect();
     let total: u64 = vmas.iter().map(|v| v.len()).sum();
     let (pw, ph) = (width * 2, rows * 4);
     if total == 0 || pw == 0 {
@@ -106,11 +103,8 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
         return;
     }
     let view = app.view();
-    let vmas: Vec<&mlv_core::Vma> = view
-        .vmas()
-        .filter(|v| v.start < 1 << 63 && !v.perms.is_none())
-        .filter(|v| !v.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive-agent")))
-        .collect();
+    let vmas: Vec<&mlv_core::Vma> =
+        view.vmas().filter(|v| v.start < 1 << 63 && !v.perms.is_none() && !v.is_the_agents()).collect();
     let total: u64 = vmas.iter().map(|v| v.len()).sum();
     let image_area = Rect { y: area.y + 1, height: area.height - 1, ..area };
     let (_, w, h) = crate::graphics::image_size(g, image_area);

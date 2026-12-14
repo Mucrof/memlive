@@ -107,7 +107,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let text = Text::from(vec![
         section("Reading the map (the legend under the inspector explains every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
-        Line::raw("  column × cell size. Long unmapped stretches fold into one ┄ line. A cell says three things:"),
+        Line::raw("  column × cell size. Long stretches that hold nothing of the program's fold into one ┄ line"),
+        Line::raw("  each: unmapped ones, those reserved without access, and memlive's own. A cell says three things:"),
         channel("color", "what the memory is, by the mode c selects (kind, permissions, file, site, ...)"),
         channel("shade", "how much of it is in RAM: the color itself = all of it, darker = some, darkest = none."),
         channel("", "Swapped-out pages and the zero page are not in RAM; the page-state mode tells them apart."),
@@ -161,7 +162,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("b", "contours between mappings on/off; at 16 B a cell or less, between blocks too"),
         key("F", "flashes on/off: cells changed in the last second, ghosts ▏▕ of freed memory"),
         key("D", "dense mode: half blocks, four times as many cells, color only"),
-        key("u", "true scale: unmapped memory drawn at its size instead of folded into one line"),
+        key("u", "true scale: unmapped and reserved memory drawn at its size instead of folded into ┄ lines"),
         key("#", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
         key("x", "hex view of the memory at the cursor (needs `memlive run` or root)"),
         key("X", "keep the memory contents of the selection (v), else of the lines of the hex view, else of the"),

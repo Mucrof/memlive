@@ -122,8 +122,9 @@ the view stands in time (LIVE, PAUSED, PAST, REPLAY); the tabs (`1` Map,
 the cursor and a legend for every color on screen; and a timeline of
 resident memory, live heap and events over the session.
 
-Each row of the map starts with its address. Long unmapped stretches fold
-into a single `┄` line that says how large they are.
+Each row of the map starts with its address. A long stretch that holds
+nothing of the program's folds into a single `┄` line, which says how large
+it is and what: unmapped, reserved without access, or memlive's own.
 
 ## Main keys
 
