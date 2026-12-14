@@ -3164,7 +3164,10 @@ fn refused_below(cmd: Command, word: &str, what: &str) {
     assert!(runs(pid), "the program ended");
     let threads = threads_of(pid);
     assert!(threads.iter().all(|&(_, _, tracer)| tracer == 0), "traced: {threads:?}");
-    assert!(threads.iter().any(|&(_, state, _)| state == 'S'), "the waiting thread does not wait: {threads:?}");
+    // It waits a millisecond at a time: between two waits, it runs.
+    until("the waiting thread does not wait", Duration::from_secs(10), || {
+        threads_of(pid).iter().any(|&(_, state, _)| state == 'S')
+    });
 }
 
 /// A thread waiting in a system call inside a `dl_iterate_phdr` callback,
