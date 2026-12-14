@@ -844,6 +844,7 @@ impl Collectors {
         let _ =
             tx.send(Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]));
         let focus = Arc::new(Focus::default());
+        cfg.publish_maps = Some(maps.clone());
         // Residency first: it opens pagemap now, so a permission problem is
         // reported in the header rather than failing silently later.
         let residency = if poll.no_pages {
@@ -860,7 +861,6 @@ impl Collectors {
             ) {
                 Ok(w) => {
                     target.residency = w.method().label().into();
-                    cfg.publish_maps = Some(maps.clone());
                     Some(w)
                 }
                 Err(e) => {

@@ -2,8 +2,8 @@
 //! timestamp order (see `mlv_core::sequencer` for how and why), with /proc
 //! snapshots replaced by the corrections they call for
 //! (`mlv_core::reconcile::Reconciler`). It tells the residency scanner where
-//! those events make the model lose the pages scanned
-//! (`SharedMaps::rescan`).
+//! those events make the model lose the pages scanned, and the poller when
+//! they call for another snapshot (`SharedMaps`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,7 +57,7 @@ pub fn spawn(
 
 /// As [`spawn`], with `reconciler` (one that starts from a forked child's
 /// inherited address space, see `Reconciler::with_shadow`), telling the
-/// residency scanner of `maps` which pages to send again.
+/// residency scanner and the poller through `maps` what to send again.
 pub fn spawn_from(
     input: Receiver<Message>,
     output: SyncSender<Message>,
@@ -134,6 +134,7 @@ fn run(
         // Once the events are on their way: a scan made from now on is
         // stamped later, and follows them.
         maps.rescan(&reconciler.take_rescan());
+        maps.set_uncompared(reconciler.uncompared());
     }
 }
 

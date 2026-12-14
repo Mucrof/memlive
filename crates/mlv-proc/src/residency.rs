@@ -21,6 +21,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -37,12 +38,15 @@ use crate::pause::Pause;
 use crate::rest::Signs;
 use crate::target::Pin;
 
-/// The scannable mappings, published by the poller after each snapshot, and
-/// where the sequencer saw the model lose the pages scanned.
+/// What the collectors that read the program's memory tell one another: the
+/// scannable mappings, published by the poller after each snapshot, and from
+/// the sequencer, where it saw the model lose the pages scanned, and whether
+/// events changed the mappings since a snapshot was compared with them.
 #[derive(Debug, Default)]
 pub struct SharedMaps {
     published: Mutex<Published>,
     rescan: Mutex<Rescan>,
+    uncompared: AtomicBool,
 }
 
 /// See [`SharedMaps::rescan`].
@@ -141,6 +145,16 @@ impl SharedMaps {
     /// How many times [`SharedMaps::rescan`] was given ranges.
     pub(crate) fn rescans(&self) -> u64 {
         self.rescan.lock().map_or(0, |r| r.times)
+    }
+
+    /// Whether the poller is to send its next snapshot also if it is like
+    /// the last (see `Reconciler::uncompared`).
+    pub(crate) fn uncompared(&self) -> bool {
+        self.uncompared.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_uncompared(&self, uncompared: bool) {
+        self.uncompared.store(uncompared, Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {

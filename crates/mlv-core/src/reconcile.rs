@@ -370,6 +370,9 @@ pub struct Reconciler {
     unknown: Vec<(u64, u64)>,
     /// See [`Reconciler::take_rescan`].
     rescan: RangeSet,
+    /// The shadow's table as the last comparison left it, if that one left
+    /// no range alone (see [`Reconciler::uncompared`]).
+    compared: Option<u64>,
 }
 
 impl Default for Reconciler {
@@ -380,6 +383,7 @@ impl Default for Reconciler {
             clean: None,
             unknown: vec![(0, u64::MAX)],
             rescan: RangeSet::default(),
+            compared: None,
         }
     }
 }
@@ -390,7 +394,14 @@ impl Reconciler {
     /// parent's mappings, which a /proc snapshot must find gone once they
     /// are, also when the change that removed them was not traced.
     pub fn with_shadow(shadow: Model) -> Reconciler {
-        Reconciler { shadow, recent: VecDeque::new(), clean: None, unknown: Vec::new(), rescan: RangeSet::default() }
+        Reconciler {
+            shadow,
+            recent: VecDeque::new(),
+            clean: None,
+            unknown: Vec::new(),
+            rescan: RangeSet::default(),
+            compared: None,
+        }
     }
 
     /// The ranges where the model has never known what is mapped, sorted
@@ -398,6 +409,17 @@ impl Reconciler {
     /// counts no drift for it.
     pub fn unknown(&self) -> &[(u64, u64)] {
         &self.unknown
+    }
+
+    /// Whether events changed the table since a snapshot was last compared
+    /// with all of it. The next snapshot then has to be compared, also when
+    /// it shows what the last one did: where events do not tell every
+    /// change, they may have told one that another has undone. The agent
+    /// tells the calls the program makes, not those the C library makes
+    /// itself: of memory the program unmaps and `malloc` then maps again,
+    /// it tells that it is unmapped.
+    pub fn uncompared(&self) -> bool {
+        self.compared != Some(self.shadow.vmas_generation())
     }
 
     /// Where the events passed since the last call made the model lose what
@@ -438,6 +460,7 @@ impl Reconciler {
                     self.clean = clean.then(|| (vmas, self.shadow.vmas_generation()));
                     r.drift_bytes
                 };
+                self.compared = skip.is_empty().then(|| self.shadow.vmas_generation());
                 // What this comparison left alone stays unknown: nothing,
                 // when the snapshot is like the last and nothing changed
                 // during its read.
@@ -621,6 +644,28 @@ mod reconcile_tests {
         let file = Vma { inode: 7, name: Some("/lib/x".into()), ..anon(0xd000, 0xe000, "r--p") };
         let snapshot = vec![readable, anon(0xc000, 0xd000, "rw-p"), file, anon(0xe000, 0x10000, "rw-p")];
         pass(100, "a file where there was none", sync(101, 100, snapshot), &[(0xd000, 0xe000)]);
+    }
+
+    /// A snapshot like the last is compared again once events changed the
+    /// table, and until a comparison leaves nothing alone.
+    #[test]
+    fn events_since_the_last_comparison_ask_for_another() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        let vmas = || vec![anon(0x1000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "rw-p")];
+        assert!(rec.uncompared(), "nothing compared yet");
+        rec.pass(sync(10, 9, vmas()), &mut out);
+        assert!(!rec.uncompared(), "what a snapshot corrects is as the snapshot says");
+        rec.pass(Event::new(11, Source::Agent, Body::Mark { label: "x".into() }), &mut out);
+        assert!(!rec.uncompared(), "an event that maps nothing");
+        rec.pass(Event::new(20, Source::Agent, Body::unmap(0x1000, 0x2000)), &mut out);
+        assert!(rec.uncompared(), "an event that does");
+        rec.pass(sync(21, 19, vmas()), &mut out);
+        assert!(rec.uncompared(), "what changed during the read was left alone");
+        assert_eq!(ranges(&rec.shadow).len(), 1);
+        rec.pass(sync(30, 29, vmas()), &mut out);
+        assert!(!rec.uncompared());
+        assert_eq!(ranges(&rec.shadow).len(), 2, "mapped again by a call that no event told");
     }
 
     #[test]

@@ -52,7 +52,8 @@ pub struct PollConfig {
     /// While the program is at rest (see `rest`), smaps is not read, but
     /// this often; `None`, it is read at every interval.
     pub whole_at_rest: Option<Duration>,
-    /// Where to publish each new mapping list for the residency scanner.
+    /// Where to publish each new mapping list for the residency scanner, and
+    /// where the sequencer says that a snapshot like the last is to be sent.
     pub publish_maps: Option<Arc<SharedMaps>>,
     /// Send every snapshot, also when it did not change. While eBPF traces
     /// the address space, an unchanged snapshot still checks that the
@@ -618,7 +619,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             }
             remapped = vmas != st.vmas;
             st.remapped |= remapped;
-            if cfg.always_sync || remapped {
+            let uncompared = cfg.publish_maps.as_ref().is_some_and(|maps| maps.uncompared());
+            if cfg.always_sync || remapped || uncompared {
                 synced = true;
                 let read = monotonic_ns();
                 events.push(Event::new(read, Source::ProcPoll, Body::VmaSync { vmas: vmas.clone(), started_ns: ts }));

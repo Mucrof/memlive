@@ -1,12 +1,12 @@
 //! Tests against a real child process.
 
 use std::ffi::OsString;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use mlv_core::{Body, Message, Model};
+use mlv_core::{Body, Event, Message, Model, Source};
 use mlv_proc::target::{self, MapsRead};
-use mlv_proc::{PollConfig, Poller, launch};
+use mlv_proc::{PollConfig, Poller, SharedMaps, launch};
 
 fn sleeper() -> std::process::Child {
     launch::launch(&OsString::from("sleep"), &[OsString::from("30")], None).expect("starting sleep")
@@ -660,6 +660,43 @@ fn the_usage_of_a_program_at_rest_follows_as_its_memory_changes_or_it_runs() {
     assert!(first, "the program's usage was not told");
     assert!(shrunk, "the file's pages taken out of the program were not told");
     assert!(forked, "the pages shared with the child were not told");
+}
+
+/// Events may tell one change of a mapping and not the next, which undoes it
+/// (the agent tells the program's own calls, not the C library's): what they
+/// left wrong is corrected by the next snapshot, though it shows what the
+/// last one did, the program asleep since.
+#[test]
+fn a_snapshot_like_the_last_corrects_what_events_got_wrong() {
+    let mut child = sleeper();
+    let pid = child.id();
+    asleep(pid, Duration::from_millis(300));
+    let maps = Arc::new(SharedMaps::default());
+    let (tx, unsorted) = mpsc::sync_channel(1 << 12);
+    let (sorted, rx) = mpsc::sync_channel(1 << 12);
+    let _ = mlv_proc::sequencer::spawn_from(unsorted, sorted, 20_000_000, Default::default(), maps.clone());
+    let cfg = PollConfig { publish_maps: Some(maps), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(pid, cfg, None, tx.clone());
+    let mut seen = Vec::new();
+    let synced = |b: &Body| matches!(b, Body::Synced { .. });
+    assert!(told(&rx, &mut seen, Duration::from_secs(5), synced), "no snapshot was compared");
+    let mapped = seen.iter().find_map(|b| match b {
+        Body::Map { vma, .. } if vma.perms.write => Some((vma.start, vma.len())),
+        _ => None,
+    });
+    let (start, len) = mapped.expect("sleep maps memory it writes");
+    // Nothing more is compared while nothing changes, but for a snapshot
+    // that was on its way.
+    let more = || told(&rx, &mut Vec::new(), Duration::from_millis(600), synced);
+    assert!(!(more() && more()), "snapshots of a program asleep keep being compared");
+    let wrong = Event::new(mlv_proc::clock::monotonic_ns(), Source::Agent, Body::unmap(start, len));
+    tx.send(Message::Events(vec![wrong])).unwrap();
+    let again = |b: &Body| matches!(b, Body::Map { vma, .. } if vma.start == start && vma.len() == len);
+    let corrected = told(&rx, &mut Vec::new(), Duration::from_secs(5), again);
+    drop(poller);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(corrected, "the mapping stays unmapped");
 }
 
 /// A shell that executes another program: the poller reports the exec

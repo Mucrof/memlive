@@ -3,8 +3,10 @@
 //! before the poller read of the mapping, and where the program mapped memory
 //! again, or gave its pages back, and had written them all by the next scan:
 //! what that scan finds is what the last one found, while the model lost the
-//! pages in between. The program (`maps_anew.c` of mlv-testkit) does each a
-//! few times; its recording is replayed to the end. As root, eBPF follows the
+//! pages in between. And that the recording ends with the mappings the program
+//! has, where the C library changed one again in the moment after the program
+//! did. The program (`maps_anew.c` of mlv-testkit) does each a few times; its
+//! recording is replayed to the end. As root, eBPF follows the
 //! program; without, the agent in a program memlive starts, or polling.
 #![cfg(feature = "collect")]
 
@@ -19,11 +21,18 @@ use mlv_testkit::programs;
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
+const BASE: u64 = 0x10_0000_0000;
+
 /// The program's regions of 64 KiB, in address order: 8 times one mapped
-/// before it says "ready", then changed, with one mapped since behind it.
+/// before it says "ready", then changed, with one mapped since behind it;
+/// then one unmapped and mapped again.
 fn regions() -> impl Iterator<Item = (u64, u64)> {
-    (0..8).flat_map(|i| [0, 0x20000].map(|behind| 0x10_0000_0000 + (i << 24) + behind)).map(|at| (at, at + 0x10000))
+    let pairs = (0..8).flat_map(|i| [0, 0x20000].map(|behind| BASE + (i << 24) + behind));
+    pairs.chain([BASE + (8 << 24)]).map(|at| (at, at + 0x10000))
 }
+
+/// A region it maps and unmaps again.
+const GONE: u64 = BASE + (9 << 24);
 
 /// A process killed and reaped when dropped.
 struct Reap(Child);
@@ -66,16 +75,17 @@ fn wait_for(lines: &Receiver<String>, word: &str) {
     }
 }
 
-/// The regions whose pages the recording at `path` does not know to be in
-/// RAM, every one, at its end: where each starts, how many of its pages are
-/// known, and how many in RAM.
+/// What the recording at `path` has wrong at its end: the regions whose pages
+/// it does not know to be in RAM, every one, with where each starts, how many
+/// of its pages are known, and how many in RAM; and the one that is gone.
 fn lost(path: &Path) -> Vec<String> {
     let mut player = mlv_format::Player::new(mlv_format::Reader::open(path).expect("opening the recording"));
     player.seek_index(player.total_events()).expect("replaying to the end");
     let pages =
         regions().map(|(start, end)| (start, (end - start) / PAGE_SIZE, player.model().residency().counts(start, end)));
     let lost = pages.filter(|(_, all, c)| (c.known, c.present) != (*all, *all));
-    lost.map(|(start, all, c)| format!("{start:#x}: {} known, {} in RAM of {all}", c.known, c.present)).collect()
+    let lost = lost.map(|(start, all, c)| format!("{start:#x}: {} known, {} in RAM of {all}", c.known, c.present));
+    lost.chain(player.model().vma_at(GONE).map(|_| format!("{GONE:#x}: mapped"))).collect()
 }
 
 /// Records the program, started before, with `args`: its regions lost.
