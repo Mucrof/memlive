@@ -1537,6 +1537,72 @@ fn the_stream_goes_on_while_the_flight_recorder_saves() {
     assert!(overtaken, "the stream waited for each of {} saves", files.len());
 }
 
+/// A rewind buffer that reaches its limit while Ctrl+S copies it passes the
+/// stream on, and gives back its oldest part once the copy is written: a
+/// recorder that waited for the copy would stop the interface and the
+/// program for as long. The test sees the buffer past its limit before the
+/// copy is written; on a loaded machine a copy may be faster once, so one of
+/// five buffers has to show it.
+#[test]
+fn the_stream_goes_on_while_a_full_rewind_buffer_is_copied() {
+    let path = temp_path("full-copied");
+    let copy = temp_path("full-copied-copy");
+    let mut rng = Rng(37);
+    let kept = incompressible(&mut rng, "kept");
+    let s = 1_000_000_000u64;
+    let overtaken = (0..5).any(|_| {
+        let _ = std::fs::remove_file(&copy);
+        let (in_tx, in_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::sync_channel(1 << 16);
+        // Eight times 4 MiB stay within the limit, nine pass it.
+        let limit = 34 << 20;
+        let recorder = Recorder::spawn(&path, &header(), keyframed(), in_rx, out_tx, Some(limit), None).unwrap();
+        let stats = recorder.stats();
+        // Sends one event and waits until it is passed on.
+        let send = |ts: u64, body| {
+            in_tx.send(Message::Events(vec![Event::new(ts, Source::Launcher, body)])).unwrap();
+            loop {
+                match out_rx.recv_timeout(Duration::from_secs(60)).expect("passed on") {
+                    Message::Events(events) if events[0].ts_ns == ts => break,
+                    _ => {}
+                }
+            }
+        };
+        (1..=8).for_each(|i| send(i * s, Body::Contents(kept.clone())));
+        let (reply, outcome) = mpsc::channel();
+        recorder.saver().send(SaveRequest { path: copy.clone(), reply }).unwrap();
+        // Recorded before the request is served.
+        send(9 * s, Body::ThreadStart { tid: 7, name: "worker".into() });
+        send(10 * s, Body::Contents(kept.clone()));
+        let mut ts = 11 * s;
+        let overtaken = loop {
+            let written = outcome.try_recv().is_ok();
+            if written || stats.bytes.load(Ordering::Relaxed) >= limit {
+                break !written;
+            }
+            send(ts, Body::ThreadRename { tid: 7, name: "worker".into() });
+            ts += 1_000;
+        };
+        if overtaken {
+            outcome.recv().unwrap().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while stats.kept_from_ns.load(Ordering::Relaxed) == 0 {
+                assert!(Instant::now() < deadline, "nothing was given back after the copy");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut player = Player::new(Reader::open(&copy).unwrap());
+            assert_eq!(player.contents_held().0, 8);
+            assert_eq!(player.capture(s).unwrap().as_deref(), Some(&*kept), "copied before it was given back");
+        }
+        drop(in_tx);
+        recorder.finish().unwrap();
+        overtaken
+    });
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(overtaken, "the stream waited for each copy");
+}
+
 /// Triggers that fire while a save is written wait for it and go into the
 /// next one together, so that a program that marks often does not have one
 /// copy of the window written per mark, all at once. Every trigger is told

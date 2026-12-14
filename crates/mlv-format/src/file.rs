@@ -1210,7 +1210,7 @@ impl Writer {
     /// This turns a recording that would stop at its size limit into one
     /// that keeps its latest part, as a rewind buffer should. A copy in
     /// flight ([`Writer::start_save_copy`]) reads that part: giving it back
-    /// waits until the copy is written.
+    /// waits until the copy is written ([`Writer::copying`] tells).
     pub fn forget_oldest(&mut self, keep: u64) -> Result<Option<u64>> {
         let (tx, rx) = channel();
         self.send(Job::Forget { keep, reply: tx })?;

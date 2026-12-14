@@ -551,8 +551,8 @@ goes on meanwhile.
   session goes on, from its start, or its earliest moment kept, to the
   moment you asked. The status line says when the copy is written, and
   memlive lists the copies as it ends. A copy of a full buffer takes a few
-  seconds. With `--record`, Ctrl+S saves a copy of what the recording holds
-  so far.
+  seconds, during which the buffer may pass its limit by up to a quarter.
+  With `--record`, Ctrl+S saves a copy of what the recording holds so far.
 - `--no-dvr` keeps no buffer.
 
 ### Recording

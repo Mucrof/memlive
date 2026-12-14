@@ -110,11 +110,13 @@ impl Recorder {
     /// when every sender of `input` is gone. With `limit`, the file keeps
     /// at most about that many bytes: once it reaches them, it gives back
     /// the space of its oldest part, a quarter of the limit at a time,
-    /// and keeps the latest part (see [`Writer::forget_oldest`]). Where the
-    /// file system cannot do that, recording stops there instead. The user
-    /// is told either way. `cfg` says how the file is created. With
-    /// `initial`, the recording starts from that model instead of an empty
-    /// one (see [`Writer::start_from`]).
+    /// and keeps the latest part (see [`Writer::forget_oldest`]); while a
+    /// copy of it is written ([`Recorder::saver`]), it may first pass the
+    /// limit by a quarter. Where the file system cannot give back part of a
+    /// file, recording stops there instead. The user is told either way.
+    /// `cfg` says how the file is created. With `initial`, the recording
+    /// starts from that model instead of an empty one (see
+    /// [`Writer::start_from`]).
     pub fn spawn(
         path: &Path,
         header: &Header,
@@ -393,8 +395,12 @@ fn run(
             if result.is_ok() {
                 result = writer.tick();
             }
+            // Giving back the oldest part waits for a copy that reads it
+            // (see `Writer::start_save_copy`), and the stream with it. So
+            // while one is written, the buffer may pass its limit by a
+            // quarter, as it may while it has no keyframe to start from.
             if let Some(limit) = limit
-                && writer.bytes_kept() >= limit
+                && writer.bytes_kept() >= if writer.copying() { limit + limit / 4 } else { limit }
                 && result.is_ok()
             {
                 let size = mlv_core::units::format_size(limit);
