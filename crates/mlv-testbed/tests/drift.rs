@@ -6,9 +6,9 @@
 //! with `cargo test -p mlv-testbed --no-run` and then the printed test
 //! binary under sudo. The tests run one at a time (see [`alone`]).
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -221,6 +221,85 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         panic!("drift: model only {only_model:x?}\n/proc only {only_proc:x?}");
     }
     assert_eq!(model.drift_bytes(), 0);
+}
+
+/// `held_calls.c`, whose calls stay in progress until it is told to let them
+/// return: as it starts, those of its first step.
+struct Held {
+    program: Reaped,
+    input: ChildStdin,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Held {
+    fn start() -> Option<Held> {
+        let mut program = Command::new(mlv_testkit::programs::held_calls()?)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting the program that holds its calls");
+        let (input, output) = (program.stdin.take().unwrap(), program.stdout.take().unwrap());
+        let (said, lines) = mpsc::channel();
+        std::thread::spawn(move || BufReader::new(output).lines().map_while(Result::ok).try_for_each(|l| said.send(l)));
+        let held = Held { program: Reaped(program), input, lines };
+        held.says("held");
+        Some(held)
+    }
+
+    fn pid(&self) -> u32 {
+        self.program.0.id()
+    }
+
+    fn says(&self, what: &str) {
+        assert_eq!(self.lines.recv_timeout(Duration::from_secs(60)).as_deref(), Ok(what));
+    }
+
+    /// Lets the calls held return, and waits until those of the next step
+    /// are held, or it is `done`.
+    fn go_on(&mut self, next: &str) {
+        self.input.write_all(b"\n").unwrap();
+        self.says("returned");
+        self.says(next);
+    }
+
+    /// `len` pages from page `from` on of the region that call `i` is about.
+    fn pages(i: u64, from: u64, len: u64) -> (u64, u64) {
+        (0x10_0000_0000 + (i << 24) + 4096 * from, 4096 * len)
+    }
+}
+
+/// Tracing starts in the middle of two calls, whose entry it does not see.
+/// They are told all the same as they return, and none counts as lost: the
+/// kernel keeps the arguments they were entered with until then. A call that
+/// memlive does not tell, as one that only lets the kernel reclaim pages
+/// later, is not told for having no state either.
+#[test]
+fn calls_in_progress_as_tracing_starts_are_told() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let Some(mut held) = Held::start() else { return };
+    let _alone = alone();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let _tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+    held.go_on("held");
+    held.go_on("held");
+    // Until the second step's call is told, and with it all that came before.
+    let unmaps = |b: &Body, range| matches!(*b, Body::Unmap { start, len, .. } if (start, len) == range);
+    let discards = |b: &Body, range| matches!(*b, Body::Discard { start, len, .. } if (start, len) == range);
+    let mut told: Vec<Body> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !told.iter().any(|b| unmaps(b, Held::pages(2, 24, 16))) {
+        assert!(Instant::now() < deadline, "not told: {told:#x?}");
+        if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(100)) {
+            told.extend(batch.into_iter().map(|e| e.body));
+        }
+    }
+    let times = |is: &dyn Fn(&Body) -> bool| told.iter().filter(|b| is(b)).count();
+    assert_eq!(times(&|b| unmaps(b, Held::pages(0, 0, 64))), 1, "the munmap in progress: {told:#x?}");
+    assert_eq!(times(&|b| discards(b, Held::pages(1, 0, 64))), 1, "the madvise in progress: {told:#x?}");
+    assert_eq!(times(&|b| matches!(b, Body::Lost { .. })), 0, "{told:#x?}");
 }
 
 /// As root, every change of the address space comes with the call stack of the

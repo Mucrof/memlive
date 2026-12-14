@@ -27,7 +27,9 @@
 //!
 //! The user side stamps removals with the entry time and creations with the
 //! exit time (the effect-timestamp rule). A failed call produces nothing, so
-//! no cancellation is ever needed.
+//! no cancellation is ever needed. A call that changes the address space is
+//! told also if its entry was not seen, as one in progress when tracing
+//! started: its arguments are still in the registers that the kernel saved.
 //!
 //! # Allocations: a small stack
 //!
@@ -457,6 +459,39 @@ fn enter(ctx: &TracePointContext, kind: u32, nargs: usize) {
     let _ = STASH.insert(&tid, &s, 0);
 }
 
+#[cfg(bpf_target_arch = "x86_64")]
+const PT_REGS_ARGUMENTS: [u32; 6] = mlv_ebpf_common::arch::x86_64::PT_REGS_ARGUMENTS;
+#[cfg(bpf_target_arch = "aarch64")]
+const PT_REGS_ARGUMENTS: [u32; 6] = mlv_ebpf_common::arch::aarch64::PT_REGS_ARGUMENTS;
+
+/// Argument `i` of the system call that the current thread returns from,
+/// among the registers the kernel saved as the thread entered it.
+#[inline(always)]
+fn saved_arg(i: usize) -> Option<u64> {
+    // SAFETY: helpers that return the current task and its saved registers.
+    let regs = unsafe { bpf_task_pt_regs(bpf_get_current_task_btf()) } as *const u8;
+    if regs.is_null() {
+        return None;
+    }
+    let at = regs.wrapping_add(PT_REGS_ARGUMENTS[i] as usize) as *const u64;
+    // SAFETY: reading kernel memory through the helper, which fails safely.
+    unsafe { bpf_probe_read_kernel(at) }.ok()
+}
+
+#[inline(always)]
+fn saved_args() -> Option<[u64; 6]> {
+    Some([saved_arg(0)?, saved_arg(1)?, saved_arg(2)?, saved_arg(3)?, saved_arg(4)?, saved_arg(5)?])
+}
+
+/// Whether madvise throws pages away at once with `advice`, which alone
+/// changes what memlive shows: MADV_DONTNEED (4), MADV_REMOVE (9),
+/// MADV_DONTNEED_LOCKED (24). MADV_FREE only lets the kernel reclaim the
+/// pages later.
+#[inline(always)]
+fn discards(advice: u64) -> bool {
+    matches!(advice, 4 | 9 | 24)
+}
+
 #[inline(always)]
 fn exit(ctx: &TracePointContext, kind: u32) {
     let Some((tid, tgid, _)) = tracked() else { return };
@@ -477,22 +512,34 @@ fn exit(ctx: &TracePointContext, kind: u32) {
             if let Some(s) = other {
                 count_lost(syscall_slot(s.kind, false));
             }
-            // No state for this call. A failed call changed nothing; only
-            // some advice of madvise is stashed; and a clone's child
-            // returns from a call it never entered.
-            let unstashed = kind == kind::MADVISE || (matches!(kind, kind::CLONE | kind::CLONE3) && ret == 0);
-            if !failed && !unstashed {
-                count_lost(syscall_slot(kind, !has_entered(tid, entered::SYSCALL)));
+            // No state for this call. A failed call changed nothing, and a
+            // clone's child returns from a call it never entered.
+            let clone = matches!(kind, kind::CLONE | kind::CLONE3);
+            if failed || clone && ret == 0 {
+                return;
             }
-            return;
+            // Only some advice of madvise is told, and stashed.
+            if kind == kind::MADVISE && !saved_arg(2).is_some_and(discards) {
+                return;
+            }
+            let args = if clone { None } else { saved_args() };
+            let Some(args) = args else {
+                count_lost(syscall_slot(kind, !has_entered(tid, entered::SYSCALL)));
+                return;
+            };
+            Stash { kind, flags: in_allocator(tid), entry_ns: 0, args }
         }
     };
     if failed {
         return;
     }
     let ts_ns = unsafe { bpf_ktime_get_ns() };
+    // Not seen entering, it counts as entered now: what it removed was there
+    // when tracing started, if not since, and the memory is seldom mapped
+    // again before the call that gave it back has returned.
+    let entry_ns = if s.entry_ns == 0 { ts_ns } else { s.entry_ns };
     if matches!(kind, kind::CLONE | kind::CLONE3) {
-        let r = Record { kind, tid, tgid, flags: s.flags, entry_ns: s.entry_ns, ts_ns, args: s.args, ret };
+        let r = Record { kind, tid, tgid, flags: s.flags, entry_ns, ts_ns, args: s.args, ret };
         emit_thread(&r);
         return;
     }
@@ -510,7 +557,7 @@ fn exit(ctx: &TracePointContext, kind: u32) {
         (*m).r.tid = tid;
         (*m).r.tgid = tgid;
         (*m).r.flags = s.flags;
-        (*m).r.entry_ns = s.entry_ns;
+        (*m).r.entry_ns = entry_ns;
         (*m).r.ts_ns = ts_ns;
         (*m).r.args = s.args;
         (*m).r.ret = ret;
@@ -617,10 +664,7 @@ syscall!(enter_clone, exit_clone, kind::CLONE, 5);
 
 #[tracepoint]
 pub fn enter_madvise(ctx: TracePointContext) -> u32 {
-    // Only advice that throws pages away changes what memlive shows:
-    // MADV_DONTNEED (4), MADV_REMOVE (9), MADV_DONTNEED_LOCKED (24).
-    // MADV_FREE only lets the kernel reclaim the pages later.
-    if matches!(arg(&ctx, 2), 4 | 9 | 24) {
+    if discards(arg(&ctx, 2)) {
         enter(&ctx, kind::MADVISE, 3);
     }
     0

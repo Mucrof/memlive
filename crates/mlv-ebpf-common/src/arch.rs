@@ -49,6 +49,11 @@ pub mod x86_64 {
     /// Where `struct pt_regs` holds the frame pointer: its 5th slot.
     pub const PT_REGS_FRAME_POINTER: u32 = 4 * 8;
 
+    /// Where `struct pt_regs` holds the arguments of the system call a thread
+    /// is in, until it has returned to the program: rdi, rsi, rdx, r10, r8
+    /// and r9.
+    pub const PT_REGS_ARGUMENTS: [u32; 6] = [14 * 8, 13 * 8, 12 * 8, 7 * 8, 9 * 8, 8 * 8];
+
     /// Whether a thread's static thread-local blocks lie below its thread
     /// pointer: they do here, in the ELF standard's variant II.
     pub const TLS_BELOW_THREAD_POINTER: bool = true;
@@ -98,6 +103,12 @@ pub mod aarch64 {
 
     /// Where `struct pt_regs` holds the frame pointer, x29.
     pub const PT_REGS_FRAME_POINTER: u32 = 29 * 8;
+
+    /// Where `struct pt_regs` holds the arguments of the system call a thread
+    /// is in, until it has returned to the program. Its result takes the
+    /// place of the first, x0, which the kernel keeps apart, behind the
+    /// registers (`orig_x0`); the others are in x1 to x5.
+    pub const PT_REGS_ARGUMENTS: [u32; 6] = [34 * 8, 8, 2 * 8, 3 * 8, 4 * 8, 5 * 8];
 
     /// Where `struct pt_regs` holds the link register x30, which holds a
     /// function's return address from its entry until it saves it.

@@ -251,6 +251,13 @@ pub mod programs {
         crate::built!("MLV_MAPS_ANEW")
     }
 
+    /// `held_calls.c`: a program whose system calls stay in progress until
+    /// it is told to let them return, for the tests of tracing them in
+    /// mlv-testbed.
+    pub fn held_calls() -> Option<&'static str> {
+        crate::built!("MLV_HELD_CALLS")
+    }
+
     /// `removed_code.c`: a program with debug information whose linker
     /// removed a function of 64 KiB, for the tests of the names mlv-trace
     /// gives the frames of a stack.

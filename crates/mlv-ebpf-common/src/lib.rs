@@ -319,7 +319,8 @@ pub mod lost {
     /// [`super::entered::STATELESS_SHIFT`]).
     pub const STATE_HEAP: u32 = 5;
     /// A system call of the address space in flight when tracing started:
-    /// its exit came from a thread not yet seen entering one (`ENTERED`).
+    /// its exit came from a thread not yet seen entering one (`ENTERED`), and
+    /// the arguments it was entered with could not be read any more.
     pub const FLIGHT_MAPS: u32 = 6;
     /// A clone in flight when tracing started.
     pub const FLIGHT_THREADS: u32 = 7;

@@ -226,7 +226,9 @@ pub enum Loss {
     EbpfState(Layer),
     /// A call in flight when tracing started on the running program: its
     /// return came without the state of its entry. The snapshot or heap
-    /// walk taken at the attach may not hold what it did.
+    /// walk taken at the attach may not hold what it did. One that changes
+    /// the address space is told all the same, as long as the kernel side can
+    /// read the arguments it was entered with.
     EbpfInFlight(Layer),
     /// State mode: the table of live blocks was full.
     EbpfLive,

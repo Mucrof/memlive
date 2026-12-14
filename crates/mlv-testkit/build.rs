@@ -64,6 +64,7 @@ fn main() {
     build("MLV_AT_REST", "at-rest", "programs/at_rest.c", &[&["-O2"]], &out);
     build("MLV_LEADER_EXITS", "leader-exits", "programs/leader_exits.c", &[&["-O2", "-pthread"]], &out);
     build("MLV_MAPS_ANEW", "maps-anew", "programs/maps_anew.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
+    build("MLV_HELD_CALLS", "held-calls", "programs/held_calls.c", &[&["-O2", "-pthread"]], &out);
     // Static where the system has glibc's static library: linked
     // dynamically, the program maps the C library with other processes,
     // whose proportional shares move as those come and go, and its tests
