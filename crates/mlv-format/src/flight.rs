@@ -1,8 +1,9 @@
 //! The flight recorder: a recording that keeps only its latest part, and is
 //! saved when something worth keeping happens. The recorder's thread asks
 //! [`Flight`] after every batch of events whether a trigger fired, gives back
-//! what is older than the window (`Writer::forget_before`), and saves the
-//! window when a save is due (`Writer::save_copy`).
+//! what is older than the window (`Writer::forget_before`), and has the
+//! window saved when a save is due (`Writer::start_save_since`), while it goes
+//! on recording.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

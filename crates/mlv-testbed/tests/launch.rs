@@ -344,7 +344,14 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
             "the rewind buffer or the rolling file",
             Box::new(move |p| Writer::create(p, &header, cfg(true)).and_then(|w| w.finish()).map_err(|e| fail(&e))),
         ),
-        ("a save of the flight recorder", Box::new(move |p| rolling.save_copy(p).map(|_| ()).map_err(|e| fail(&e)))),
+        (
+            "a save of the flight recorder",
+            Box::new(move |p| {
+                let (reply, outcome) = std::sync::mpsc::channel();
+                rolling.start_save_since(p, u64::MAX, reply).map_err(|e| fail(&e))?;
+                outcome.recv().map_err(|e| fail(&e))?.map(|_| ()).map_err(|e| fail(&e))
+            }),
+        ),
         (
             "an export",
             Box::new(move |p| {

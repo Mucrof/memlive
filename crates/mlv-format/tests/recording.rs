@@ -1,13 +1,16 @@
 //! End-to-end tests of recording and replay with a synthetic session.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use mlv_core::contents::Capture;
 use mlv_core::ledger::NoteKind;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Collector, Counters, Event, Message, Model, Perms, Source, Vma};
+use mlv_format::flight::{FlightConfig, Trigger};
 use mlv_format::{
     ChunkKind, Header, Origin, Player, Reader, Recorder, SaveRequest, Stop, Stopped, Writer, WriterConfig,
 };
@@ -345,8 +348,6 @@ fn a_writer_goes_on_from_a_model_handed_over() {
 /// in the stream.
 #[test]
 fn events_lent_to_the_writer_are_written_as_those_handed_over() {
-    use mlv_core::contents::Capture;
-    use std::sync::Arc;
     let mut capture = Capture::new(BASE, BASE + 2 * PAGE_SIZE, "mark".into());
     capture.push_copied(BASE, &vec![0x5a; 2 * PAGE_SIZE as usize]);
     let mut events = session(10_000, 23);
@@ -875,22 +876,25 @@ fn a_copy_saved_aside_holds_what_was_recorded_before_it_was_asked_for() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// 4 MiB of memory contents that do not compress. Eight of them make a copy
+/// of a recording take long enough to be under way while other things happen.
+fn incompressible(rng: &mut Rng, label: &str) -> Arc<Capture> {
+    let mut c = Capture::new(BASE, BASE + (4 << 20), label.into());
+    let bytes: Vec<u8> = (0..4 << 20).map(|_| rng.next() as u8).collect();
+    c.push_copied(BASE, &bytes);
+    Arc::new(c)
+}
+
 /// Giving back the oldest part of a recording waits for a copy that reads
 /// it: a hole punched under the copy would leave zeros where its chunks
-/// should be. Memory contents that do not compress make the copy long
-/// enough to be under way when the space is given back.
+/// should be.
 #[test]
 fn space_given_back_during_a_copy_waits_for_it() {
-    use mlv_core::contents::Capture;
-    use std::sync::Arc;
     let mut rng = Rng(23);
     let mut events = session(8_000, 23);
     let mut captures = Vec::new();
     for i in (0..8).rev() {
-        let mut c = Capture::new(BASE, BASE + (4 << 20), format!("mark {i}").into());
-        let bytes: Vec<u8> = (0..4 << 20).map(|_| rng.next() as u8).collect();
-        c.push_copied(BASE, &bytes);
-        let c = Arc::new(c);
+        let c = incompressible(&mut rng, &format!("mark {i}"));
         let ts = events[1_000 * i].ts_ns;
         events.insert(1_000 * i + 1, Event::new(ts, Source::Launcher, Body::Contents(c.clone())));
         captures.push((ts, c));
@@ -926,8 +930,7 @@ fn space_given_back_during_a_copy_waits_for_it() {
 /// player reads the bytes back, also from a file whose writer was killed.
 #[test]
 fn captured_contents_are_kept_apart_and_read_back() {
-    use mlv_core::contents::{Capture, PageCopy};
-    use std::sync::Arc;
+    use mlv_core::contents::PageCopy;
     let capture = |label: &str, fill: u8| {
         let mut c = Capture::new(BASE, BASE + 4 * PAGE_SIZE, label.into());
         c.push_copied(BASE, &vec![fill; 2 * PAGE_SIZE as usize]);
@@ -1049,7 +1052,7 @@ fn the_recorder_forwards_everything_it_records() {
     recorder.finish().unwrap();
     let forwarded: Vec<Message> = out_rx.try_iter().collect();
     assert_eq!(forwarded.len(), 21);
-    assert_eq!(stats.events.load(std::sync::atomic::Ordering::Relaxed), 2_000);
+    assert_eq!(stats.events.load(Ordering::Relaxed), 2_000);
     let mut player = Player::new(Reader::open(&path).unwrap());
     player.seek_index(2_000).unwrap();
     assert_eq!(fingerprint(player.model()), reference(&events, 2_000));
@@ -1350,8 +1353,7 @@ fn growing(seconds: u64, step: u64) -> Vec<Message> {
 /// moment of the crossing. A run whose limit is never crossed keeps nothing.
 #[test]
 fn the_flight_recorder_saves_the_window_before_a_threshold() {
-    use mlv_format::flight::{FlightConfig, Trigger};
-    static SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static SIGNAL: AtomicBool = AtomicBool::new(false);
     let s = 1_000_000_000u64;
     let rolling = temp_path("flight-rolling");
     let saved = temp_path("flight-saved");
@@ -1377,7 +1379,7 @@ fn the_flight_recorder_saves_the_window_before_a_threshold() {
     drop(in_tx);
     recorder.finish().unwrap();
     let notes = stats.take_notes();
-    assert_eq!(stats.saves.load(std::sync::atomic::Ordering::Relaxed), 1, "{notes:#?}");
+    assert_eq!(stats.saves.load(Ordering::Relaxed), 1, "{notes:#?}");
     assert!(notes.iter().any(|n| n.contains("resident memory at 16.1 MiB, above 16 MiB, at +12.9s")), "{notes:#?}");
     let reader = Reader::open(&saved).unwrap();
     let chunks = reader.chunks();
@@ -1440,6 +1442,193 @@ fn the_flight_recorder_saves_the_window_before_a_threshold() {
     assert_eq!(stats.take_notes(), vec!["flight recorder: nothing saved, no trigger fired".to_string()]);
     assert!(!saved.exists());
     std::fs::remove_file(&rolling).unwrap();
+}
+
+/// A flight recorder that saves at once at each mark, and holds 32 MiB that
+/// a save takes a while to copy; `send` gives it one event in a batch of its
+/// own.
+struct Marked {
+    recorder: Recorder,
+    input: mpsc::Sender<Message>,
+    passed_on: mpsc::Receiver<Message>,
+    rolling: PathBuf,
+    saved: PathBuf,
+    ts: u64,
+}
+
+impl Marked {
+    fn start(name: &str) -> Marked {
+        static SIGNAL: AtomicBool = AtomicBool::new(false);
+        let rolling = temp_path(&format!("{name}-rolling"));
+        let saved = temp_path(name);
+        let flight = FlightConfig {
+            keep: Duration::from_secs(3600),
+            after: Duration::ZERO,
+            triggers: vec![Trigger::Mark(None)],
+            output: saved.clone(),
+            signal: &SIGNAL,
+        };
+        let (input, in_rx) = mpsc::channel();
+        let (out_tx, passed_on) = mpsc::sync_channel(1 << 16);
+        let recorder = Recorder::spawn_flight(&rolling, &header(), keyframed(), in_rx, out_tx, flight).unwrap();
+        let mut marked = Marked { recorder, input, passed_on, rolling, saved, ts: 1_000_000_000 };
+        let mut rng = Rng(29);
+        for _ in 0..8 {
+            marked.send(Body::Contents(incompressible(&mut rng, "kept")));
+        }
+        marked
+    }
+
+    fn send(&mut self, body: Body) {
+        self.ts += 1_000_000;
+        self.input.send(Message::Events(vec![Event::new(self.ts, Source::Launcher, body)])).unwrap();
+    }
+
+    fn mark(&mut self, label: &str) {
+        self.send(Body::Mark { label: label.into() });
+    }
+
+    /// Waits until an event `is` that is passed on.
+    fn wait_for(&self, is: impl Fn(&Body) -> bool) {
+        loop {
+            match self.passed_on.recv_timeout(Duration::from_secs(60)).expect("passed on") {
+                Message::Events(events) if events.iter().any(|e| is(&e.body)) => return,
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends the recording: what the recorder said of each save, and where
+    /// the saves are.
+    fn finish(self) -> (Vec<String>, Vec<PathBuf>) {
+        let stats = self.recorder.stats();
+        drop(self.input);
+        self.recorder.finish().unwrap();
+        std::fs::remove_file(&self.rolling).unwrap();
+        let said = stats.take_notes().into_iter().filter(|n| n.starts_with("flight recorder: saved ")).collect();
+        let files = (1..).map(|n| mlv_format::flight::save_path(&self.saved, n)).take_while(|p| p.exists()).collect();
+        (said, files)
+    }
+}
+
+/// The flight recorder passes the stream on while a save is written: a
+/// recorder that copied its window itself would hold up the program watched
+/// for as long, at the moment worth recording. An event sent after a trigger
+/// comes out before the save is written; on a loaded machine a copy may be
+/// faster once, so one of five saves has to show it.
+#[test]
+fn the_stream_goes_on_while_the_flight_recorder_saves() {
+    let mut flight = Marked::start("flight-beside");
+    let stats = flight.recorder.stats();
+    let overtaken = (1..=5).any(|n| {
+        flight.mark(&format!("mark {n}"));
+        flight.send(Body::ThreadStart { tid: n, name: "after the mark".into() });
+        flight.wait_for(|b| matches!(b, Body::ThreadStart { tid, .. } if *tid == n));
+        let overtaken = stats.saves.load(Ordering::Relaxed) < u64::from(n);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stats.saves.load(Ordering::Relaxed) < u64::from(n) {
+            assert!(Instant::now() < deadline, "save {n} was never written: {:?}", stats.take_notes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        overtaken
+    });
+    let (_, files) = flight.finish();
+    files.iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    assert!(overtaken, "the stream waited for each of {} saves", files.len());
+}
+
+/// Triggers that fire while a save is written wait for it and go into the
+/// next one together, so that a program that marks often does not have one
+/// copy of the window written per mark, all at once. Every trigger is told
+/// once, with a save that holds it.
+#[test]
+fn triggers_that_fire_during_a_save_go_into_the_next_one() {
+    let mut flight = Marked::start("flight-joined");
+    let labels: Vec<String> = (0..20).map(|i| format!("mark {i:02}")).collect();
+    labels.iter().for_each(|l| flight.mark(l));
+    let (said, files) = flight.finish();
+    assert_eq!(said.len(), files.len(), "{said:#?}");
+    assert!(files.len() < labels.len(), "no trigger joined another: {said:#?}");
+    for l in &labels {
+        assert_eq!(said.iter().filter(|s| s.contains(&format!("\"{l}\""))).count(), 1, "{l} in {said:#?}");
+    }
+    for (said, file) in said.iter().zip(&files) {
+        let mut player = Player::new(Reader::open(file).unwrap());
+        assert_eq!(player.contents_held().0, 8, "the whole window");
+        let mut held = Vec::new();
+        player
+            .for_each_event(|e| {
+                if let Body::Mark { label } = &e.body {
+                    held.push(label.to_string());
+                }
+            })
+            .unwrap();
+        for l in labels.iter().filter(|l| said.contains(&format!("\"{l}\""))) {
+            assert!(held.contains(l), "{l} is not in {}, which {said}", file.display());
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+/// What the flight recorder gives back each second waits for no copy: while
+/// one is written, nothing is given back, and what it copies stays whole.
+#[test]
+fn a_window_is_given_back_once_its_copy_is_written() {
+    let path = temp_path("window-copy");
+    let copy = temp_path("window-copy-copy");
+    let mut rng = Rng(31);
+    let mut w = Writer::create(&path, &header(), keyframed()).unwrap();
+    let events = session(12_000, 31);
+    for (i, e) in events.iter().enumerate() {
+        if i % 1_500 == 0 {
+            w.push(Event::new(e.ts_ns, Source::Launcher, Body::Contents(incompressible(&mut rng, "kept")))).unwrap();
+        }
+        w.push(e.clone()).unwrap();
+    }
+    let (first, last) = (events[0].ts_ns, events[11_999].ts_ns);
+    let (tx, rx) = mpsc::channel();
+    let under_way = (0..5).any(|_| {
+        w.start_save_since(&copy, 0, tx.clone()).unwrap();
+        assert!(w.copying());
+        let given_back = w.forget_before(last).unwrap();
+        let under_way = rx.try_recv().is_err();
+        if under_way {
+            assert_eq!(given_back, None, "given back under a copy");
+            let saved = rx.recv().unwrap().unwrap();
+            assert_eq!((saved.events, saved.from_ns), (12_008, first), "no keyframe is that old: all of it");
+        }
+        under_way
+    });
+    assert!(under_way, "giving back waited for each copy");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while w.copying() {
+        assert!(Instant::now() < deadline, "the copy never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let from = w.forget_before(last).unwrap().expect("given back once the copy is written");
+    assert!(from > first && from <= last);
+
+    // A copy since a time starts at the keyframe at or before it, though
+    // the recording keeps more.
+    for e in session(12_000, 32) {
+        w.push(Event { ts_ns: e.ts_ns + last, ..e }).unwrap();
+    }
+    w.sync().unwrap();
+    let chunks: Vec<_> = w.index().lock().unwrap().chunks.clone();
+    let keyframes: Vec<u64> = chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe).map(|c| c.t_last).collect();
+    let (at, next) = (keyframes[1], keyframes[2]);
+    w.start_save_since(&copy, next - 1, tx).unwrap();
+    let saved = rx.recv().unwrap().unwrap();
+    assert_eq!(saved.from_ns, at, "from the keyframe at or before {}: {keyframes:?}", next - 1);
+    w.finish().unwrap();
+    let mut player = Player::new(Reader::open(&copy).unwrap());
+    let mut whole = Player::new(Reader::open(&path).unwrap());
+    for player in [&mut player, &mut whole] {
+        player.seek_time(u64::MAX).unwrap();
+    }
+    assert_eq!(fingerprint(player.model()), fingerprint(whole.model()), "both replay to the same end");
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
 }
 
 /// The Chrome trace, written as it is made: one JSON object whose events are a

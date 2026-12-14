@@ -603,8 +603,9 @@ says what, and can be repeated:
 Without `--save-on`, it saves on a crash or the signal. It saves the
 minutes before and a few seconds after (`--after`, 5 seconds by default),
 to the file of `-o`, then to `leak-2.mlvr` and so on for `-o leak.mlvr`, and
-then keeps watching for the next time. Meanwhile it keeps the latest
-minutes in a hidden file next to the output (`.leak.mlvr.rolling-PID` for
+then keeps watching for the next time. Recording goes on while a save is
+written; what fires meanwhile goes into the next one. The latest minutes
+are kept in a hidden file next to the output (`.leak.mlvr.rolling-PID` for
 `-o leak.mlvr`, with memlive's pid), removed at the end.
 
 ### Replay

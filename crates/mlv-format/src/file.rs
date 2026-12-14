@@ -355,6 +355,9 @@ pub struct Writer {
     captures: (u64, u64),
     /// Keeps the summary written at the end, if asked for.
     summary: Option<Box<dyn Summarizer>>,
+    /// Each copy in flight holds another reference to this (see
+    /// [`Writer::copying`]).
+    copies: Arc<()>,
 }
 
 /// The thread that writes chunks, and what it reports.
@@ -454,21 +457,24 @@ enum Job {
         ts: u64,
         reply: Sender<Result<Option<u64>>>,
     },
-    /// See [`Writer::save_copy`].
-    SaveCopy {
-        path: PathBuf,
-        owner: Option<(u32, u32)>,
-        reply: Sender<Result<SavedCopy>>,
-    },
-    /// See [`Writer::start_save_copy`].
-    StartCopy {
-        path: PathBuf,
-        owner: Option<(u32, u32)>,
-        reply: Sender<Result<SavedCopy>>,
-    },
+    Copy(CopyJob),
     /// The summary of the recording, written as a chunk of its own.
     Summary(Vec<u8>),
     Finish(Sender<Result<()>>),
+}
+
+/// A copy to make of what the recording keeps (see
+/// [`Writer::start_save_copy`] and [`Writer::start_save_since`]).
+struct CopyJob {
+    path: PathBuf,
+    /// The first time it must hold, or `None` for all that is kept.
+    since: Option<u64>,
+    existing: Existing,
+    owner: Option<(u32, u32)>,
+    reply: Sender<Result<SavedCopy>>,
+    /// Dropped once the copy is written or given up (see
+    /// [`Writer::copying`]).
+    in_flight: Arc<()>,
 }
 
 /// The writing thread's side: the file and where it stands.
@@ -544,21 +550,13 @@ impl Out {
                     let _ = reply.send(if failed { self.state.check().map(|_| None) } else { self.forget_before(ts) });
                     Ok(())
                 }
-                Job::SaveCopy { path, owner, reply } => {
-                    let _ = reply.send(if failed {
-                        self.state.check().map(|_| SavedCopy::default())
-                    } else {
-                        self.save_copy(&path, owner)
-                    });
-                    Ok(())
-                }
-                Job::StartCopy { path, owner, reply } => {
+                Job::Copy(copy) => {
                     if failed {
                         let why =
                             self.state.check().err().unwrap_or_else(|| anyhow::anyhow!("writing the recording failed"));
-                        let _ = reply.send(Err(why));
+                        let _ = copy.reply.send(Err(why));
                     } else {
-                        self.start_copy(path, owner, reply);
+                        self.start_copy(copy);
                     }
                     Ok(())
                 }
@@ -739,7 +737,7 @@ impl Out {
     fn forget_before(&mut self, ts: u64) -> Result<Option<u64>> {
         let cut = {
             let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
-            index.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= ts).copied()
+            keyframe_before(&index, ts)
         };
         match cut {
             Some(k) => self.forget_to(k),
@@ -787,18 +785,12 @@ impl Out {
         Ok(Some(cut.t_last))
     }
 
-    /// See [`Writer::save_copy`]. The flight recorder saves to a name the
-    /// user gave (then numbered): what is there may be replaced, if it is a
-    /// file of theirs.
-    fn save_copy(&mut self, path: &Path, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
-        self.kept_part()?.write(path, Existing::Replace, owner)
-    }
-
     /// See [`Writer::start_save_copy`]: the copy is written in a thread of
-    /// its own, which sends `reply` the outcome.
-    fn start_copy(&mut self, path: PathBuf, owner: Option<(u32, u32)>, reply: Sender<Result<SavedCopy>>) {
+    /// its own, which sends its `reply` the outcome.
+    fn start_copy(&mut self, copy: CopyJob) {
         self.copies.retain(|c| !c.is_finished());
-        let part = match self.kept_part() {
+        let CopyJob { path, since, existing, owner, reply, in_flight } = copy;
+        let part = match self.kept_part(since) {
             Ok(part) => part,
             Err(e) => {
                 let _ = reply.send(Err(e));
@@ -807,7 +799,8 @@ impl Out {
         };
         let told = reply.clone();
         let copy = std::thread::Builder::new().name("mlv-copy".into()).spawn(move || {
-            let _ = reply.send(part.write(&path, Existing::Refuse, owner));
+            let _ = reply.send(part.write(&path, existing, owner));
+            drop(in_flight);
         });
         match copy {
             Ok(copy) => self.copies.push(copy),
@@ -824,18 +817,21 @@ impl Out {
         }
     }
 
-    /// What the recording keeps now, to copy (see [`KeptPart`]).
-    fn kept_part(&self) -> Result<KeptPart> {
-        let (chunks, touches) = {
+    /// What the recording keeps now, to copy (see [`KeptPart`]): all of it,
+    /// or from the latest keyframe at or before `since`.
+    fn kept_part(&self, since: Option<u64>) -> Result<KeptPart> {
+        let (start, chunks, touches) = {
             let index = self.index.lock().map_err(|_| anyhow::anyhow!("the index lock is poisoned"))?;
-            let chunks: Vec<ChunkMeta> = index.chunks.iter().filter(|c| c.offset >= self.kept_from).copied().collect();
+            let keyframe = since.and_then(|ts| keyframe_before(&index, ts));
+            let start = keyframe.map_or(self.kept_from, |k| k.offset.max(self.kept_from));
+            let chunks: Vec<ChunkMeta> = index.chunks.iter().filter(|c| c.offset >= start).copied().collect();
             let mut touches: Vec<(u64, Touches)> =
-                index.touches.iter().filter(|&(&o, _)| o >= self.kept_from).map(|(&o, t)| (o, (**t).clone())).collect();
+                index.touches.iter().filter(|&(&o, _)| o >= start).map(|(&o, t)| (o, (**t).clone())).collect();
             touches.sort_unstable_by_key(|(o, _)| *o);
-            (chunks, touches)
+            (start, chunks, touches)
         };
         let file = self.file.try_clone().context("opening the recording to copy it")?;
-        Ok(KeptPart { file, header_len: self.header_len, kept_from: self.kept_from, end: self.pos, chunks, touches })
+        Ok(KeptPart { file, header_len: self.header_len, start, end: self.pos, chunks, touches })
     }
 
     /// Ends the recording as it should: what each event chunk touched, the
@@ -1096,7 +1092,7 @@ impl Writer {
     /// file that exists is replaced only if it is a regular file of the
     /// owner's with one name, unless `cfg.exclusive` refuses it (see
     /// [`output::open`]). Readable too, for a copy of what it keeps
-    /// (`save_copy`). Room for the end of the recording is kept on the disk
+    /// (`start_save_copy`). Room for the end of the recording is kept on the disk
     /// from the start, so that a write that fails later still leaves the
     /// file ending properly (see `Room`).
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
@@ -1150,6 +1146,7 @@ impl Writer {
             external_frames: 0,
             captures: (0, 0),
             summary: cfg.summarizer.map(|make| make()),
+            copies: Arc::new(()),
         })
     }
 
@@ -1224,8 +1221,13 @@ impl Writer {
     /// before `ts` (CLOCK_MONOTONIC), as [`Writer::forget_oldest`] does by
     /// size: what is kept then starts at a keyframe and holds everything
     /// since `ts`. Returns that keyframe's time, or `None` when nothing was
-    /// given back. For the flight recorder.
+    /// given back. For the flight recorder, which asks every second: while a
+    /// copy is being written this gives back nothing rather than wait for
+    /// it, as that would hold up the stream.
     pub fn forget_before(&mut self, ts: u64) -> Result<Option<u64>> {
+        if self.copying() {
+            return Ok(None);
+        }
         let (tx, rx) = channel();
         self.send(Job::ForgetBefore { ts, reply: tx })?;
         rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
@@ -1234,25 +1236,43 @@ impl Writer {
     /// Writes what the recording keeps now, from its first kept keyframe
     /// to its latest event, to `path` as a recording of its own: compact
     /// (the chunks copied with their offsets moved back, so that no hole
-    /// remains) and finished (index and footer). The recording goes on.
-    /// For the flight recorder.
-    pub fn save_copy(&mut self, path: &Path) -> Result<SavedCopy> {
-        self.flush_events()?;
-        let (tx, rx) = channel();
-        self.send(Job::SaveCopy { path: path.to_path_buf(), owner: self.cfg.owner, reply: tx })?;
-        rx.recv().map_err(|_| anyhow::anyhow!("the thread writing the recording has stopped"))?
+    /// remains) and finished (index and footer).
+    ///
+    /// A thread of its own writes the copy, and the recording goes on
+    /// meanwhile. A rewind buffer of a few hundred MiB takes seconds to
+    /// copy, and a recorder that waited that long would hold up the stream,
+    /// and with it the program watched. `reply` gets what the copy holds, or
+    /// why there is none. A file at `path` already is left as it is; a file
+    /// this copy began is removed if writing it fails. [`Writer::finish`]
+    /// waits for the copy.
+    pub fn start_save_copy(&mut self, path: &Path, reply: Sender<Result<SavedCopy>>) -> Result<()> {
+        self.start_copy(path, None, Existing::Refuse, reply)
     }
 
-    /// As [`Writer::save_copy`], to a new file, written in a thread of its
-    /// own: the recording goes on meanwhile. A rewind buffer of a few
-    /// hundred MiB takes seconds to copy, and a recorder that waited that
-    /// long would hold up the stream, and with it the program watched.
-    /// `reply` gets what the copy holds, or why there is none. A file at
-    /// `path` already is left as it is; a file this copy began is removed if
-    /// writing it fails. [`Writer::finish`] waits for the copy.
-    pub fn start_save_copy(&mut self, path: &Path, reply: Sender<Result<SavedCopy>>) -> Result<()> {
+    /// As [`Writer::start_save_copy`], of what the recording keeps since
+    /// `since`: from the latest keyframe at or before it (from the first one
+    /// kept if none is that old). For the flight recorder, which saves to a
+    /// name the user gave, then numbered: a file of theirs at `path` is
+    /// replaced.
+    pub fn start_save_since(&mut self, path: &Path, since: u64, reply: Sender<Result<SavedCopy>>) -> Result<()> {
+        self.start_copy(path, Some(since), Existing::Replace, reply)
+    }
+
+    fn start_copy(
+        &mut self,
+        path: &Path,
+        since: Option<u64>,
+        existing: Existing,
+        reply: Sender<Result<SavedCopy>>,
+    ) -> Result<()> {
         self.flush_events()?;
-        self.send(Job::StartCopy { path: path.to_path_buf(), owner: self.cfg.owner, reply })
+        let (path, owner, in_flight) = (path.to_path_buf(), self.cfg.owner, self.copies.clone());
+        self.send(Job::Copy(CopyJob { path, since, existing, owner, reply, in_flight }))
+    }
+
+    /// Whether a copy is being written.
+    pub fn copying(&self) -> bool {
+        Arc::strong_count(&self.copies) > 1
     }
 
     /// The model the writer keeps (empty when it takes keyframes from
@@ -1995,16 +2015,16 @@ pub fn can_punch_holes(dir: &Path) -> Result<()> {
 }
 
 /// What a recording keeps at one moment, to copy into a recording of its
-/// own (see [`Writer::save_copy`]): its header, its chunks from the first
-/// kept on, and what those touched.
+/// own (see [`Writer::start_save_copy`]): its header, its chunks from a
+/// keyframe on, and what those touched.
 struct KeptPart {
     /// The recording's file, through a descriptor of its own. A copy reads
     /// at given offsets, as the writing thread writes, so neither moves
     /// where the other reads or writes.
     file: File,
     header_len: u64,
-    /// Where the chunks kept start and end in the file.
-    kept_from: u64,
+    /// Where those chunks start and end in the file.
+    start: u64,
     end: u64,
     chunks: Vec<ChunkMeta>,
     touches: Vec<(u64, Touches)>,
@@ -2012,9 +2032,9 @@ struct KeptPart {
 
 impl KeptPart {
     /// Writes the part to `path` as a recording of its own: the header,
-    /// then every chunk kept (its bytes as they are: a chunk does not hold
+    /// then every chunk of it (its bytes as they are: a chunk does not hold
     /// its own offset), then what they touched and the index with their
-    /// offsets moved back by what was given back, and the footer. A new
+    /// offsets moved back by what comes before the part, and the footer. A new
     /// file ([`Existing::Refuse`]) whose writing fails is removed again.
     fn write(self, path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
         let file = output::open(path, existing, owner)?;
@@ -2028,8 +2048,8 @@ impl KeptPart {
     fn write_to(self, file: File) -> Result<SavedCopy> {
         let mut dst = BufWriter::new(file);
         copy_range(&self.file, 0, self.header_len, &mut dst)?;
-        copy_range(&self.file, self.kept_from, self.end, &mut dst)?;
-        let shift = self.kept_from - self.header_len;
+        copy_range(&self.file, self.start, self.end, &mut dst)?;
+        let shift = self.start - self.header_len;
         let moved: Vec<ChunkMeta> = self.chunks.iter().map(|c| ChunkMeta { offset: c.offset - shift, ..*c }).collect();
         let touches: Vec<(u64, Touches)> = self.touches.into_iter().map(|(o, t)| (o - shift, t)).collect();
         let bytes = write_tail(&mut dst, self.end - shift, moved, &touches)?;
@@ -2044,14 +2064,19 @@ impl KeptPart {
     }
 }
 
-/// A recording [`Writer::save_copy`] wrote: its size, the time of its
-/// first chunk and of its last, and its events.
+/// A recording [`Writer::start_save_copy`] wrote: its size, the time of
+/// its first chunk and of its last, and its events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SavedCopy {
     pub bytes: u64,
     pub from_ns: u64,
     pub to_ns: u64,
     pub events: u64,
+}
+
+/// The latest keyframe at or before `ts`.
+fn keyframe_before(index: &Index, ts: u64) -> Option<ChunkMeta> {
+    index.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= ts).copied()
 }
 
 /// Copies `[from, to)` of `src` to `dst`.
