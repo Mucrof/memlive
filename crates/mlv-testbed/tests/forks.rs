@@ -299,8 +299,12 @@ fn a_program_whose_leader_exited_is_told_killed_by_the_out_of_memory_killer() {
 /// then writes memory until the out-of-memory killer kills it, in a scope
 /// held to 64 MiB, attached as `memlive record -p PID` attaches; checks
 /// that its end is told as the killer's. Skips on a machine without
-/// systemd-run, which makes the scope.
+/// systemd, which makes the scope.
 fn told_killed_for_memory(script: &str) {
+    // systemd-run asks the system's systemd for the scope.
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        return skip(Need::System, "systemd does not run here, to hold python3 to 64 MiB in a scope of its own");
+    }
     // `systemd-run --scope` puts itself in the new scope, then becomes
     // python3: the pid stays the test's child.
     let scope = ["--scope", "--collect", "-q", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "--"];

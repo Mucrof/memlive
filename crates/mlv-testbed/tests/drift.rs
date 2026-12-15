@@ -668,6 +668,12 @@ fn runs_the_kernel_skipped_are_warned_of() {
     if mlv_proc::doctor::kernel_version(&release).is_some_and(|v| v < (6, 7)) {
         return skip(Need::Kernel, "tracepoint programs count their skipped runs from Linux 6.7");
     }
+    // The kernel's mode, as `none voluntary (full) lazy` names it, where
+    // debugfs is mounted.
+    let preempt = std::fs::read_to_string("/sys/kernel/debug/sched/preempt").unwrap_or_default();
+    if preempt.contains("(none)") || preempt.contains("(voluntary)") {
+        return skip(Need::Kernel, "this kernel lets a system call run until it gives up the processor itself");
+    }
     let _alone = alone();
     // The last processor the test may use, for the storm and the lookups.
     let all = affinity();
