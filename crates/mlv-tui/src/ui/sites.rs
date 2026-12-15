@@ -217,8 +217,9 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         Some((ts, _)) => format!(" · leaked: scan at +{:.1}s", app.timeline.rel(*ts)),
         None => " · R: leak scan".into(),
     };
+    let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
     let title = format!(
-        " sites · {n} · {} live in {} blocks · by {} (s){diff}{leaks} · l: call paths · Enter: on the map ",
+        " sites · {n} · {} live in {} blocks · by {} (s){diff}{leaks}{split} · l: call paths · Enter: on the map ",
         size(total.live_bytes),
         total.live_count,
         app.sites.sort.label()

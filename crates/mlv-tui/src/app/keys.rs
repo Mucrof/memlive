@@ -2,6 +2,7 @@
 //! prompt. The hex view's keys are in `hex`, the full-screen timeline's in
 //! `playback`.
 
+use mlv_core::site::SiteRule;
 use mlv_core::walk::WalkBound;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -363,6 +364,20 @@ impl App {
 
     fn handle_sites_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('L') => {
+                let by_line = !SiteRule::by_line();
+                SiteRule::split_by_line(by_line);
+                // Names of sites told apart the other way.
+                if matches!(self.solo, Some(Solo::Site(_))) {
+                    self.solo = None;
+                }
+                (self.sites.selected, self.sites.open) = (0, None);
+                self.set_status(if by_line {
+                    "sites split by line: each line of a function that allocates is a site (L joins them)"
+                } else {
+                    "sites by function (L splits them by line)"
+                });
+            }
             KeyCode::Char('s') => {
                 self.sites.sort = self.sites.sort.next();
                 self.sites.selected = 0;

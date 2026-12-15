@@ -45,7 +45,7 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×22 abf8×7 7a69×91
   256 7a69×22 abf8×7 7a69×91
-03|┌ sites · 3 · 71.5K live in 48 blocks · by live bytes (s) · d: baseline · R: leak scan · l: call paths · Enter: on the ┐
+03|┌ sites · 3 · 71.5K live in 48 blocks · by live bytes (s) · d: baseline · R: leak scan · L: by line · l: call paths · E┐
   24  50a4×120
   256 50a4×120
 04|│live      share  trend              blocks   allocs    frees     total     temp  lifetime     site (first frame outsid│

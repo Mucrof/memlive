@@ -677,6 +677,47 @@ fn the_inspector_shows_inlined_functions_and_lines() {
     assert!(screen.contains("← build ← main"), "its callers: {screen}");
 }
 
+/// Two allocations on two lines of one function make one site; `L` in the
+/// Sites tab splits it by line, the callers at their lines too, and `L`
+/// again joins them.
+#[test]
+fn sites_split_by_line_and_join_again() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let at = |function: &str, file: &str, line| {
+        mlv_core::FrameName::new(vec![mlv_core::SourceLine {
+            function: function.into(),
+            file: Some(file.into()),
+            line,
+        }])
+        .unwrap()
+    };
+    let mut events = vec![agent(Body::HeapTraced { from_start: false })];
+    for (id, line) in [(2, 57), (3, 58)] {
+        let frames = vec![0x5555_5555_7000, 0x5555_5555_7100 + u64::from(line), 0x5555_5555_7200];
+        let names = vec!["malloc".into(), at("build(int)", "/src/tree.cc", line), at("main", "/src/main.cc", 9)];
+        events.push(agent(Body::Stack { id, frames, cut: false }));
+        events.push(agent(Body::StackNames { id, names }));
+        events.push(agent(Body::Alloc { addr: arena + 0x1_0000 * u64::from(id), size: 4000, stack: id }));
+    }
+    app.ingest(Message::Events(events));
+    app.tab = Tab::Sites;
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("build(int)") && !screen.contains("tree.cc:57"), "one site by function: {screen}");
+    app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("build tree.cc:57") && screen.contains("build tree.cc:58"), "{screen}");
+    assert!(screen.contains("split by line (L)"), "{screen}");
+    app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("← main main.cc:9"), "the callers at their lines: {screen}");
+    app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+    let screen = render(&mut app, 160, 30);
+    assert!(!screen.contains("tree.cc:57") && screen.contains("L: by line"), "joined again: {screen}");
+}
+
 /// In dense mode a character holds two cells. Where only the lower one is
 /// mapped, the upper half must show the terminal's background: drawn as
 /// `▀` with the default foreground, it showed the text color instead, a

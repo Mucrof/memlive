@@ -69,6 +69,14 @@ pub trait SymbolFinder: Send + Sync {
     fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch;
 }
 
+/// A short form of a C++ or Rust function name for tables: no argument list.
+pub fn short_name(name: &str) -> &str {
+    match name.find('(') {
+        Some(i) if i > 0 => &name[..i],
+        _ => name,
+    }
+}
+
 /// The name of a demangled function or variable without its parameters,
 /// return type and template arguments: `Cache::grow` for `Cache::grow()`,
 /// `std::vector::push_back` for `std::vector<int>::push_back(int const&)`.

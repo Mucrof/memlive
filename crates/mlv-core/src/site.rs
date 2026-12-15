@@ -19,7 +19,23 @@
 //! session, its rewind buffer, a replay and a viewer of `serve` each tell
 //! sites by the rule they were given, whatever rule the recording or the
 //! collector had.
+//!
+//! # Sites by line
+//!
+//! A site is a function, chosen among the functions inlined at a frame's
+//! address too (see [`crate::stacks::FrameName`]). A thread can tell sites
+//! apart by their line as well ([`SiteRule::split_by_line`]): the
+//! interface's, with `L` in the Sites tab. The choice of a stack's site
+//! stays the same; only what tells two sites apart changes. The switch is
+//! the thread's, not a model's:
+//!
+//! - the interface's thread reads by it every model it makes later, from a
+//!   keyframe after a seek too;
+//! - the recorder's thread, which samples each site's bytes over time, keeps
+//!   telling sites apart by function, so the samples of one session agree;
+//! - tests that run beside one another do not see each other's.
 
+use std::cell::Cell;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::symbols::qualified_name;
@@ -65,6 +81,12 @@ static PROCESS: OnceLock<SiteRule> = OnceLock::new();
 /// The built-in prefixes alone: the process's rule until one is set.
 static BUILTIN: LazyLock<SiteRule> = LazyLock::new(SiteRule::builtin);
 
+thread_local! {
+    /// Whether this thread tells sites apart by line (see
+    /// [`SiteRule::split_by_line`]).
+    static BY_LINE: Cell<bool> = const { Cell::new(false) };
+}
+
 impl SiteRule {
     /// The built-in prefixes alone.
     pub fn builtin() -> SiteRule {
@@ -88,6 +110,17 @@ impl SiteRule {
     /// The process's rule (see [`SiteRule::default`]), borrowed.
     pub fn of_process() -> &'static SiteRule {
         PROCESS.get().unwrap_or(&BUILTIN)
+    }
+
+    /// Tells sites apart by their line too, on this thread, or by their
+    /// function alone, the default (see the module's documentation).
+    pub fn split_by_line(on: bool) {
+        BY_LINE.with(|b| b.set(on));
+    }
+
+    /// Whether this thread tells sites apart by their line too.
+    pub fn by_line() -> bool {
+        BY_LINE.with(Cell::get)
     }
 
     /// The prefixes added to the built-in ones.

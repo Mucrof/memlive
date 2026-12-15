@@ -11,6 +11,7 @@ use mlv_core::heap::{Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy
 
 use crate::history::Trend;
 use mlv_core::pages::PAGE_SIZE;
+use mlv_core::site::SiteRule;
 use mlv_core::stacks::SourceRef;
 
 /// What solo mode keeps: everything else is dimmed.
@@ -21,13 +22,14 @@ pub enum Solo {
 }
 
 /// The name of the site of `stack`, or a placeholder while names are not
-/// known yet.
+/// known yet. Split by line (`L` in the Sites tab), a function at each of
+/// its lines is a site of its own (see `mlv_core::site`).
 pub fn site_name(heap: &Heap, stack: StackId) -> String {
     match heap.stack(stack) {
         None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
         None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
         None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
-        Some(st) if st.site().is_some() => st.site().unwrap_or_default().to_string(),
+        Some(st) if st.site().is_some() => st.site_label().map(String::from).unwrap_or_default(),
         Some(st) if !st.frames.is_empty() && !st.is_named() => format!("(stack #{stack}, naming…)"),
         _ => format!("(stack #{stack})"),
     }
@@ -428,13 +430,7 @@ pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
     })
 }
 
-/// A short form of a C++ or Rust function name for tables: no argument list.
-pub fn short_name(name: &str) -> &str {
-    match name.find('(') {
-        Some(i) if i > 0 => &name[..i],
-        _ => name,
-    }
-}
+pub use mlv_core::symbols::short_name;
 
 /// One row of the Sites tab: every stack with the same site, together.
 #[derive(Clone, Debug, Default)]
@@ -844,19 +840,19 @@ pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
 
 /// The callers of the site in a call stack, innermost first: the functions
 /// of the frames' sources after the site's (a site's call paths), those the
-/// compiler inlined marked so. A stack whose frames are not named yet has
-/// none. A stack cut at the frames kept ends in "…", so that its path stays
+/// compiler inlined marked so, each at its line when sites are split by
+/// line. A stack whose frames are not named yet has none. A stack cut at the frames kept ends in "…", so that its path stays
 /// apart from one that ends there.
 pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
     let from = st.site_line.map_or(usize::MAX, |i| i + 1);
-    let mut callers: Vec<String> = st
-        .lines()
-        .skip(from)
-        .map(|l| {
-            if l.inlined { format!("{} (inlined)", short_name(l.function)) } else { short_name(l.function).to_string() }
-        })
-        .collect();
+    let by_line = SiteRule::by_line();
+    let caller = |l: SourceRef<'_>| match (by_line, l.inlined) {
+        (true, _) => line_text(l, true),
+        (false, true) => format!("{} (inlined)", short_name(l.function)),
+        (false, false) => short_name(l.function).to_string(),
+    };
+    let mut callers: Vec<String> = st.lines().skip(from).map(caller).collect();
     if st.cut {
         callers.push("…".into());
     }

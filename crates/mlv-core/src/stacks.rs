@@ -32,6 +32,7 @@
 //! keyframe is refused rather than read into stacks whose names are not
 //! there.
 
+use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::heap::{FastMap, StackId};
 use crate::site::SiteRule;
+use crate::symbols::short_name;
 
 /// The place of a string, a function's name or a file's path, in a table of
 /// names ([`Names`]).
@@ -366,8 +368,24 @@ impl<'a> StackRef<'a> {
         self.site_line().map(|l| l.frame)
     }
 
+    /// The allocation site's name as this thread tells sites apart (see
+    /// [`SiteRule::split_by_line`]): its function's, or, split by line and
+    /// where the line is known, the function's without its arguments with
+    /// the last part of its file and its line, "make_node node.h:12".
+    pub fn site_label(&self) -> Option<Cow<'a, str>> {
+        let site = self.site_line()?;
+        Some(match site.file {
+            Some(file) if site.line > 0 && SiteRule::by_line() => {
+                let file = file.rsplit('/').next().unwrap_or(file);
+                Cow::Owned(format!("{} {file}:{}", short_name(site.function), site.line))
+            }
+            _ => Cow::Borrowed(&**site.function),
+        })
+    }
+
     /// The function of the allocation site as its place in the table: every
-    /// stack through that function has it, and no other name does.
+    /// stack through that function has it, and no other name does. Sites
+    /// split by line share it too.
     pub fn site_id(&self) -> Option<NameId> {
         let (i, table) = (self.stack.site_line?, self.table);
         let spots = self.stack.names.iter().filter_map(|&place| table.sources.get(place as usize));
@@ -599,6 +617,28 @@ mod tests {
         table.add(2, vec![0x1000], false);
         table.name(2, &[inner]);
         assert_eq!((table.names().sources(), table.names().len()), (2, 10));
+    }
+
+    /// A site is named by its function, or split by line on this thread by
+    /// its function at its file's line; a site whose line is not known
+    /// keeps its function's name either way.
+    #[test]
+    fn a_site_split_by_line_is_named_by_its_line() {
+        let mut table = StackTable::default();
+        let built = FrameName::new(vec![at("make_node(int)", "/src/node.h", 12), at("build()", "/src/tree.cc", 57)]);
+        table.add(1, vec![0x1000], false);
+        table.name(1, &[built.unwrap()]);
+        named(&mut table, 2, &["malloc", "load(int)"]);
+        let label = |table: &StackTable, id| table.get(id).and_then(|st| st.site_label()).map(String::from);
+        assert!(!SiteRule::by_line(), "by function unless this thread splits them");
+        assert_eq!(label(&table, 1).as_deref(), Some("make_node(int)"));
+        SiteRule::split_by_line(true);
+        assert_eq!(label(&table, 1).as_deref(), Some("make_node node.h:12"));
+        assert_eq!(label(&table, 2).as_deref(), Some("load(int)"));
+        // Another thread keeps its own.
+        assert!(!std::thread::spawn(SiteRule::by_line).join().unwrap());
+        SiteRule::split_by_line(false);
+        assert_eq!(label(&table, 1).as_deref(), Some("make_node(int)"));
     }
 
     /// The files and lines of the sources come back from a keyframe, each
