@@ -23,6 +23,7 @@ pub mod pointers;
 pub mod poller;
 pub mod residency;
 pub mod rest;
+pub mod segments;
 pub mod sequencer;
 pub mod sharing;
 pub mod stop;

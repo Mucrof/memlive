@@ -157,6 +157,17 @@ impl Vma {
         self.name.as_deref().is_some_and(|n| n.starts_with("/memfd:memlive-agent"))
     }
 
+    /// Where the System V shared memory segment this mapping is a piece of
+    /// was attached, if it is one. The kernel names a segment's mappings
+    /// `/SYSV` and the segment's key in eight hex digits, gives them the
+    /// segment's id for inode, and maps a segment whole at offset 0. A later
+    /// `mprotect` splits it and `munmap` takes pieces out, but each piece
+    /// stays at its offset from where it was attached: `shmdt` finds the
+    /// pieces it removes so.
+    pub fn attached_at(&self) -> Option<u64> {
+        self.name.as_deref().is_some_and(|n| n.starts_with("/SYSV")).then(|| self.start.checked_sub(self.offset))?
+    }
+
     /// Display name: the path, the bracketed pseudo-name, or `[anon]`.
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or("[anon]")
