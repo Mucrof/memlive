@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 
 use mlv_core::heap::StackId;
 use mlv_core::vma::classify;
-use mlv_core::{Body, Event, Loss, Perms, Source, Vma, VmaKind};
+use mlv_core::{Body, Event, Loss, PendingChange, Perms, Source, Vma, VmaKind};
 use mlv_ebpf_common::arch::native;
 use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
@@ -25,12 +25,43 @@ const PROT_EXEC: u64 = 4;
 const MAP_SHARED: u64 = 0x01;
 const MAP_TYPE: u64 = 0x0f;
 const MAP_SHARED_VALIDATE: u64 = 0x03;
+const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+const MREMAP_FIXED: u64 = 2;
+const MREMAP_DONTUNMAP: u64 = 4;
 const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x10000;
 
 fn page_up(n: u64) -> u64 {
     n.saturating_add(PAGE - 1) & !(PAGE - 1)
+}
+
+/// What a call of `kind` in progress changes, as far as the arguments it was
+/// entered with tell (see `mlv_core::PendingCall`).
+pub(crate) fn pending_changes(kind: u32, a: &[u64; 5]) -> Vec<PendingChange> {
+    let range = |start: u64, len: u64| PendingChange::Within(start, start.saturating_add(page_up(len)));
+    match kind {
+        kind::MMAP if a[3] & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 => vec![range(a[0], a[1])],
+        // Without those, an address is a hint, which the kernel may not
+        // follow.
+        kind::MMAP => vec![PendingChange::Somewhere(page_up(a[1]))],
+        kind::MUNMAP | kind::MPROTECT => vec![range(a[0], a[1])],
+        kind::MREMAP => {
+            let (old_len, new_len, flags) = (a[1], a[2], a[3]);
+            let old = range(a[0], old_len);
+            if flags & MREMAP_FIXED != 0 {
+                vec![old, range(a[4], new_len)]
+            } else if new_len > old_len || flags & MREMAP_DONTUNMAP != 0 {
+                // Grown where it is, or moved.
+                vec![old, PendingChange::Somewhere(page_up(new_len))]
+            } else {
+                vec![old]
+            }
+        }
+        kind::BRK => vec![PendingChange::Break(page_up(a[0]))],
+        _ => Vec::new(),
+    }
 }
 
 /// What the loader can find out about a mapped file while the descriptor
@@ -673,6 +704,33 @@ mod tests {
         let mut out = Vec::new();
         t.translate(&r, &mut out);
         out
+    }
+
+    /// What a call in progress will change, from its arguments alone.
+    #[test]
+    fn calls_in_progress_tell_what_they_change() {
+        use PendingChange::{Break, Somewhere, Within};
+        let of = |kind, args| pending_changes(kind, &args);
+        let anonymous = MAP_ANONYMOUS | 2;
+        assert_eq!(of(kind::MMAP, [0, 5000, 3, anonymous, 0]), [Somewhere(0x2000)]);
+        assert_eq!(of(kind::MMAP, [0x7000, 5000, 3, anonymous, 0]), [Somewhere(0x2000)], "a hint");
+        for fixed in [MAP_FIXED, MAP_FIXED_NOREPLACE] {
+            assert_eq!(of(kind::MMAP, [0x7000, 5000, 3, anonymous | fixed, 0]), [Within(0x7000, 0x9000)]);
+        }
+        for kind in [kind::MUNMAP, kind::MPROTECT] {
+            assert_eq!(of(kind, [0x7000, 1, 0, 0, 0]), [Within(0x7000, 0x8000)]);
+        }
+        let may_move = 1;
+        let old = Within(0x7000, 0x9000);
+        assert_eq!(of(kind::MREMAP, [0x7000, 0x2000, 0x1000, may_move, 0]), [old], "made smaller");
+        assert_eq!(of(kind::MREMAP, [0x7000, 0x2000, 0x3000, may_move, 0]), [old, Somewhere(0x3000)]);
+        let keeps = may_move | MREMAP_DONTUNMAP;
+        assert_eq!(of(kind::MREMAP, [0x7000, 0x2000, 0x2000, keeps, 0]), [old, Somewhere(0x2000)]);
+        let there = may_move | MREMAP_FIXED;
+        assert_eq!(of(kind::MREMAP, [0x7000, 0x2000, 0x3000, there, 0x20000]), [old, Within(0x20000, 0x23000)]);
+        assert_eq!(of(kind::BRK, [0x7001, 0, 0, 0, 0]), [Break(0x8000)]);
+        assert_eq!(of(kind::MADVISE, [0x7000, 0x1000, 4, 0, 0]), []);
+        assert_eq!(of(kind::MUNMAP, [0x7000, u64::MAX, 0, 0, 0]).len(), 1, "no overflow");
     }
 
     #[test]

@@ -40,6 +40,44 @@ pub struct Event {
     pub body: Body,
 }
 
+/// The mappings of a process as `/proc/<pid>/maps` shows them (see
+/// [`Body::VmaSync`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VmaSnapshot {
+    /// The mappings, sorted by address.
+    pub vmas: Vec<Vma>,
+    /// When reading them began.
+    pub started_ns: u64,
+    /// The calls in progress as reading began and as it ended, where a
+    /// collector tells them.
+    pub calls: Vec<PendingCall>,
+}
+
+/// A system call in progress that changes the address space. It may take
+/// long: the kernel frees or fills gigabytes of pages in one, and a call
+/// waits for another thread's to let go of the address space. /proc shows
+/// what it did before any event tells it, or does not yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCall {
+    pub tid: u32,
+    /// When the thread entered it. With `tid`, this tells one call from
+    /// another.
+    pub entry_ns: u64,
+    pub change: PendingChange,
+}
+
+/// What a [`PendingCall`] changes. A call that moves memory has two: the
+/// range it moves from, and the memory it maps somewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingChange {
+    /// What is mapped from the first address up to the second.
+    Within(u64, u64),
+    /// It maps this many bytes, where the kernel chooses.
+    Somewhere(u64),
+    /// It moves the end of the heap (the program's "break") here.
+    Break(u64),
+}
+
 /// Which collector produced an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
@@ -332,15 +370,12 @@ pub enum Body {
     Collection {
         method: Arc<str>,
     },
-    /// A complete `/proc/<pid>/maps` snapshot, read between `started_ns` and
-    /// the event's timestamp. It is not applied as such: it is compared with
-    /// the model and turned into the corrections needed to make the two
+    /// A complete `/proc/<pid>/maps` snapshot, read between its `started_ns`
+    /// and the event's timestamp. It is not applied as such: it is compared
+    /// with the model and turned into the corrections needed to make the two
     /// agree (see `reconcile::reconcile`). Recordings contain those
     /// corrections, never the snapshot.
-    VmaSync {
-        vmas: Vec<Vma>,
-        started_ns: u64,
-    },
+    VmaSync(Box<VmaSnapshot>),
     /// The model was compared with a /proc snapshot and corrected; the
     /// corrections precede this event. `drift_bytes` counts the bytes whose
     /// mapping or permissions were wrong while the address space was being

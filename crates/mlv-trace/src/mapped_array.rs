@@ -1,5 +1,5 @@
-//! Array maps of `u64` that the kernel side writes and the reader polls,
-//! read where the kernel maps them into this process's memory.
+//! Array maps that the kernel side writes and the user side polls, read where
+//! the kernel maps them into this process's memory.
 //!
 //! A lookup by system call raises the processor's count of BPF programs
 //! running (`bpf_prog_active`) until it returns, and the kernel skips every
@@ -15,25 +15,31 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
+use aya::Pod;
 use aya::maps::{Array, IterableMap, Map, MapData};
 
-/// An array map of `u64` created with `BPF_F_MMAPABLE`, mapped read-only.
-pub(crate) struct MappedArray {
+/// An array map created with `BPF_F_MMAPABLE`, mapped read-only. Its values
+/// are read as words of 64 bits, of which `V` has one or more.
+pub(crate) struct MappedArray<V: Pod = u64> {
     words: *const AtomicU64,
+    /// How many words there are.
     len: u32,
     bytes: usize,
     /// Keeps the map open while it is mapped.
-    _map: Array<MapData, u64>,
+    _map: Array<MapData, V>,
 }
 
 // SAFETY: the mapping is only read, by atomic loads, and lives as long as
 // the value, whichever thread holds it.
-unsafe impl Send for MappedArray {}
+unsafe impl<V: Pod> Send for MappedArray<V> {}
+// SAFETY: as above.
+unsafe impl<V: Pod> Sync for MappedArray<V> {}
 
-impl MappedArray {
-    pub(crate) fn new(map: Map) -> Result<MappedArray> {
-        let array = Array::<_, u64>::try_from(map)?;
-        let len = array.len();
+impl<V: Pod> MappedArray<V> {
+    pub(crate) fn new(map: Map) -> Result<MappedArray<V>> {
+        const { assert!(size_of::<V>().is_multiple_of(8), "the kernel rounds a value up to whole words") };
+        let array = Array::<_, V>::try_from(map)?;
+        let len = array.len() * (size_of::<V>() / 8) as u32;
         // SAFETY: sysconf has no preconditions.
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096).max(1);
         let bytes = (len as usize * 8).div_ceil(page) * page;
@@ -48,7 +54,7 @@ impl MappedArray {
         Ok(MappedArray { words: p.cast(), len, bytes, _map: array })
     }
 
-    /// The value at `index`, 0 past the end.
+    /// The word at `index`, 0 past the end.
     pub(crate) fn get(&self, index: u32) -> u64 {
         if index >= self.len {
             return 0;
@@ -59,7 +65,7 @@ impl MappedArray {
     }
 }
 
-impl Drop for MappedArray {
+impl<V: Pod> Drop for MappedArray<V> {
     fn drop(&mut self) {
         // SAFETY: the mapping `new` made, unmapped once.
         unsafe { libc::munmap(self.words as *mut libc::c_void, self.bytes) };

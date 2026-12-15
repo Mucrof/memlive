@@ -526,14 +526,14 @@ impl Model {
                 self.ledger.collection(ts, method.clone());
                 true
             }
-            Body::VmaSync { vmas, started_ns } => {
+            Body::VmaSync(snapshot) => {
                 // Normally converted by the reconciler before it gets here;
                 // a model fed directly by a poller converts it itself.
-                let r = crate::reconcile::reconcile(self, vmas, &[], &[]);
+                let r = crate::reconcile::reconcile(self, &snapshot.vmas, &[], &[]);
                 for body in r.bodies {
                     self.apply(Event { ts_ns: ts, tid: 0, src: Source::Reconcile, body });
                 }
-                let synced = Body::Synced { drift_bytes: r.drift_bytes, started_ns: *started_ns };
+                let synced = Body::Synced { drift_bytes: r.drift_bytes, started_ns: snapshot.started_ns };
                 self.apply(Event::new(ts, Source::Reconcile, synced));
                 false
             }
@@ -1387,7 +1387,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Source;
+    use crate::event::{Source, VmaSnapshot};
     use crate::heap::NO_STACK;
     use crate::vma::{Perms, VmaKind};
 
@@ -1894,7 +1894,8 @@ mod tests {
     }
 
     fn sync(ts: u64, vmas: Vec<Vma>) -> Event {
-        Event::new(ts, Source::ProcPoll, Body::VmaSync { vmas, started_ns: ts - 1 })
+        let snapshot = VmaSnapshot { vmas, started_ns: ts - 1, calls: Vec::new() };
+        Event::new(ts, Source::ProcPoll, Body::VmaSync(Box::new(snapshot)))
     }
 
     fn alloc(ts: u64, addr: u64, size: u64) -> Event {

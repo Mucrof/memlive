@@ -291,6 +291,36 @@ pub mod rss {
     pub const SLOTS: u32 = 5;
 }
 
+/// Entries of the `CALLS` array map, a [`CallSlot`] each.
+pub mod calls {
+    /// More than the threads of a program that are ever in such a call at
+    /// once, so that two seldom want the same slot.
+    pub const SLOTS: u32 = 4096;
+    /// How many slots a thread looks at for a free one, from the one its id
+    /// names on.
+    pub const TRIES: u32 = 4;
+}
+
+/// A system call in progress that changes the address space, kept from its
+/// entry to its return: nothing else tells the user side of a call before
+/// it has returned.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CallSlot {
+    /// The thread in the call: its process's id in the upper half and its own
+    /// in the lower, 0 while the slot is free. It is written last, and
+    /// cleared first.
+    pub thread: u64,
+    /// Which call ([`kind`]).
+    pub kind: u32,
+    /// The process's [`role`].
+    pub role: u32,
+    /// When the thread entered it, 0 for the instant until that is known.
+    pub entry_ns: u64,
+    /// The first of [`Record::args`].
+    pub args: [u64; 5],
+}
+
 /// Slots of the `LOST` array map, one per kind of loss: slot `k` counts
 /// losses of that kind, and slot `SLOTS + k` holds the time of the latest
 /// (`bpf_ktime_get_ns`). A call is counted once, where it ends.
@@ -502,6 +532,7 @@ mod user {
     unsafe impl aya::Pod for super::AllocWindowRecord {}
     unsafe impl aya::Pod for super::LiveBlock {}
     unsafe impl aya::Pod for super::MapRecord {}
+    unsafe impl aya::Pod for super::CallSlot {}
 }
 
 /// The shared memory between the preload agent (`mlv-agent`, loaded into a

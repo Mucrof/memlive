@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use std::collections::VecDeque;
 
-use crate::event::{Body, Event, Source};
+use crate::event::{Body, Event, PendingCall, PendingChange, Source, VmaSnapshot};
 use crate::model::Model;
 use crate::pages::RangeSet;
 use crate::vma::Vma;
@@ -216,6 +216,16 @@ fn consistent(model: &Model, want: &Vma) -> bool {
     pos >= want.end
 }
 
+/// Whether the snapshot's mapping `v` is what a range of `skip` left of the
+/// model's `p`: a call in progress that unmaps or changes part of a mapping
+/// gives the rest other ends.
+fn cut_from(p: &Vma, v: &Vma, skip: &[(u64, u64)]) -> bool {
+    let cut = |at: u64| overlaps(skip, at, at.saturating_add(1));
+    let starts = p.start == v.start || p.start < v.start && cut(v.start - 1);
+    let ends = p.end == v.end || p.end > v.end && cut(v.end);
+    starts && ends && p.clipped(v.start, v.end).is_some_and(|part| part.same_mapping(v))
+}
+
 /// `ranges` sorted, with those that overlap or touch joined into one.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.retain(|&(s, e)| s < e);
@@ -262,17 +272,75 @@ fn wrong_bytes(model: &Model, want: &Vma, unknown: &[(u64, u64)]) -> u64 {
     want.len() - right - unseen
 }
 
+/// What moving the program's break to `to` changes: what lies between there
+/// and where the break was, which is the end of the heap in the model. A heap
+/// may be several mappings, one after the other.
+fn moved_break(model: &Model, to: u64) -> (u64, u64) {
+    match model.vma_at(to).filter(|v| v.name.as_deref() == Some("[heap]")) {
+        Some(heap) => {
+            let mut end = heap.end;
+            while let Some(next) = model.vma_at(end).filter(|next| next.name == heap.name) {
+                end = next.end;
+            }
+            (to, end)
+        }
+        None => (model.prev_vma(to).map_or(0, |v| v.end), to),
+    }
+}
+
+/// Where `calls`, in progress while `snapshot` was read, may have made it
+/// differ from `model`, which no event has told of them yet. `changed` are
+/// ranges left alone already, and `unknown` as for [`reconcile`].
+///
+/// The address of memory the kernel places is told only as its call returns.
+/// It is memory that the snapshot shows and the model lacks: as much as the
+/// calls map is left alone, and the next snapshot is compared there. What
+/// the model has never known is not: the snapshot tells it, and that is no
+/// drift.
+fn pending_ranges(
+    model: &Model,
+    snapshot: &[Vma],
+    calls: &[PendingCall],
+    changed: &[(u64, u64)],
+    unknown: &[(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let mut out = changed.to_vec();
+    let mut placed = 0u64;
+    for call in calls {
+        match call.change {
+            PendingChange::Within(start, end) => out.push((start, end)),
+            PendingChange::Somewhere(len) => placed = placed.saturating_add(len),
+            PendingChange::Break(to) => out.push(moved_break(model, to)),
+        }
+    }
+    out.retain(|&(s, e)| s < e);
+    if placed == 0 {
+        return out;
+    }
+    let told = joined(out.clone());
+    for v in snapshot {
+        for (s, e) in lacking(model, v.start, v.end, |_| true).into_iter().flat_map(|(s, e)| outside(&told, s, e)) {
+            if e - s <= placed && !overlaps(unknown, s, e) {
+                placed -= e - s;
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
 /// Compares the model with a snapshot of the mapping list (sorted by
 /// address) and returns the corrections. Ranges in `skip` changed while the
-/// snapshot was being read, so the snapshot may show them either before or
-/// after the change; they are left alone (only those exact ranges: the rest
+/// snapshot was being read, or a call in progress changes them, so the
+/// snapshot may show them either before or after the change; they are left alone (only those exact ranges: the rest
 /// of a mapping they belong to is still compared), and the next snapshot
 /// covers them. A mapping the snapshot shows in a range of `unknown` (sorted
 /// and disjoint) where the model has nothing is corrected but not counted
 /// as drift: the model has never known what is there (see [`Reconciler`]).
 ///
-/// A mapping of the snapshot that the model has exactly is left alone, so
-/// reconciling an up-to-date model produces nothing. Anything else is
+/// A mapping of the snapshot that the model has exactly, or has but for an
+/// end that a range of `skip` cut, is left alone, so reconciling an
+/// up-to-date model produces nothing. Anything else is
 /// re-reported as it appears in the snapshot. Applying that does not lose
 /// what is known about the pages when only names or boundaries differ
 /// (the kernel merges adjacent mappings that eBPF reported one by one), see
@@ -287,7 +355,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: 
         if !overlaps(skip, v.start, v.end) {
             let mut pieces = model.overlapping(v.start, v.end);
             let exact = match (pieces.next(), pieces.next()) {
-                (Some(p), None) => p.same_mapping(v),
+                (Some(p), None) => p.same_mapping(v) || cut_from(p, v, skip),
                 _ => false,
             };
             if !exact {
@@ -433,9 +501,19 @@ impl Reconciler {
 
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
         match event.body {
-            Body::VmaSync { vmas, started_ns } => {
-                let skip: Vec<(u64, u64)> =
-                    self.recent.iter().filter(|(t, _, _)| *t >= started_ns).map(|&(_, s, e)| (s, e)).collect();
+            Body::VmaSync(snapshot) => {
+                let VmaSnapshot { vmas, started_ns, calls } = *snapshot;
+                // What changed during the read, and what a call in progress
+                // then did, if it has returned since: the event of a removal
+                // has the time the call was entered.
+                let mut entered: Vec<u64> = calls.iter().map(|c| c.entry_ns).collect();
+                entered.sort_unstable();
+                let during = |t: u64| t >= started_ns || entered.binary_search(&t).is_ok();
+                let mut skip: Vec<(u64, u64)> =
+                    self.recent.iter().filter(|(t, _, _)| during(*t)).map(|&(_, s, e)| (s, e)).collect();
+                if !calls.is_empty() {
+                    skip = pending_ranges(&self.shadow, &vmas, &calls, &skip, &self.unknown);
+                }
                 let at = |body| Event { ts_ns: event.ts_ns, tid: 0, src: Source::Reconcile, body };
                 let generation = self.shadow.vmas_generation();
                 let same = skip.is_empty() && self.clean.as_ref().is_some_and(|(v, g)| *g == generation && *v == vmas);
@@ -480,7 +558,7 @@ impl Reconciler {
     /// does, for a caller that passes the event on itself: it goes on
     /// unchanged. A snapshot ([`Body::VmaSync`]) must go through `pass`.
     pub fn observe(&mut self, event: &Event) {
-        debug_assert!(!matches!(event.body, Body::VmaSync { .. }), "a snapshot observed, not passed");
+        debug_assert!(!matches!(event.body, Body::VmaSync(_)), "a snapshot observed, not passed");
         let body = &event.body;
         if body.changes_vmas() {
             for (s, e) in body.ranges() {
@@ -565,7 +643,15 @@ mod reconcile_tests {
     }
 
     fn sync(ts: u64, started: u64, vmas: Vec<Vma>) -> Event {
-        Event::new(ts, Source::ProcPoll, Body::VmaSync { vmas, started_ns: started })
+        sync_with(ts, started, vmas, 0, &[])
+    }
+
+    /// As `sync`, read while calls entered at `entry_ns` that make `changes`
+    /// were in progress.
+    fn sync_with(ts: u64, started: u64, vmas: Vec<Vma>, entry_ns: u64, changes: &[PendingChange]) -> Event {
+        let calls = changes.iter().map(|&change| PendingCall { tid: 7, entry_ns, change }).collect();
+        let snapshot = VmaSnapshot { vmas, started_ns: started, calls };
+        Event::new(ts, Source::ProcPoll, Body::VmaSync(Box::new(snapshot)))
     }
 
     fn ranges(m: &Model) -> Vec<(u64, u64, String)> {
@@ -666,6 +752,115 @@ mod reconcile_tests {
         rec.pass(sync(30, 29, vmas()), &mut out);
         assert!(!rec.uncompared());
         assert_eq!(ranges(&rec.shadow).len(), 2, "mapped again by a call that no event told");
+    }
+
+    /// What a call in progress changes is left alone, whether the snapshot
+    /// shows it done or not, and is no drift. The event that tells the call
+    /// as it returns then changes the model, and the next snapshot agrees.
+    /// The event of a removal may even go before the snapshot, which waits
+    /// for its turn: it is stamped with the time the call was entered.
+    #[test]
+    fn a_call_in_progress_is_left_for_the_next_comparison() {
+        use PendingChange::{Break, Somewhere, Within};
+        let heap = |end: u64| Vma { name: Some("[heap]".into()), ..anon(0x1000, end, "rw-p") };
+        let before = || vec![heap(0x5000), anon(0x10000, 0x14000, "rw-p"), anon(0x20000, 0x24000, "rw-p")];
+        let with = |i: usize, v: Option<Vma>| {
+            let mut vmas = before();
+            vmas.splice(i..=i, v);
+            vmas
+        };
+        let and = |v: Vma| [before(), vec![v]].concat();
+        let moved = Body::Remap {
+            old_start: 0x10000,
+            old_len: 0x4000,
+            new_start: 0x30000,
+            new_len: 0x6000,
+            begin_ns: 35,
+            stack: 0,
+        };
+        let moved_to = [with(1, None), vec![anon(0x30000, 0x36000, "rw-p")]].concat();
+        let read_only = || anon(0x10000, 0x14000, "r--p");
+        let protect = Body::Protect { start: 0x10000, len: 0x4000, perms: read_only().perms, stack: 0 };
+        let placed = || anon(0x40000, 0x48000, "rw-p");
+        let part = || anon(0x11000, 0x12000, "r--p");
+        // The second mapping with that part of it gone, or changed.
+        let holed = |part: Option<Vma>| {
+            let rest = [Some(anon(0x10000, 0x11000, "rw-p")), part, Some(anon(0x12000, 0x14000, "rw-p"))];
+            [vec![before().remove(0)], rest.into_iter().flatten().collect(), vec![before().remove(2)]].concat()
+        };
+        let cases: Vec<(&str, Vec<PendingChange>, Vec<Vma>, Body)> = vec![
+            ("munmap", vec![Within(0x10000, 0x14000)], with(1, None), Body::unmap(0x10000, 0x4000)),
+            ("munmap of a part", vec![Within(0x11000, 0x12000)], holed(None), Body::unmap(0x11000, 0x1000)),
+            ("mprotect of a part", vec![Within(0x11000, 0x12000)], holed(Some(part())), {
+                Body::Protect { start: 0x11000, len: 0x1000, perms: part().perms, stack: 0 }
+            }),
+            ("mmap", vec![Somewhere(0x8000)], and(placed()), Body::map(placed())),
+            ("mmap of a fixed address", vec![Within(0x40000, 0x48000)], and(placed()), Body::map(placed())),
+            ("mprotect", vec![Within(0x10000, 0x14000)], with(1, Some(read_only())), protect),
+            ("mremap", vec![Within(0x10000, 0x14000), Somewhere(0x6000)], moved_to, moved),
+            ("a smaller heap", vec![Break(0x2000)], with(0, Some(heap(0x2000))), Body::unmap(0x2000, 0x3000)),
+            ("a larger heap", vec![Break(0x9000)], with(0, Some(heap(0x9000))), {
+                Body::map(Vma { start: 0x5000, ..heap(0x9000) })
+            }),
+        ];
+        for (call, changes, after, event) in cases {
+            let removal = matches!(event, Body::Unmap { .. });
+            // The snapshot shows the call's effect already, or does not yet.
+            for (shown, told) in [(after.clone(), false), (before(), false), (after.clone(), true), (before(), true)] {
+                if told && !removal {
+                    continue;
+                }
+                let case = format!("{call}, shown: {}, told before: {told}", shown == after);
+                let event = |ts| Event::new(ts, Source::Ebpf, event.clone());
+                let mut rec = Reconciler::default();
+                let mut out = Vec::new();
+                // Only what eBPF traces can drift.
+                rec.pass(Event::new(1, Source::Ebpf, Body::Mark { label: "traced".into() }), &mut out);
+                rec.pass(sync(10, 9, before()), &mut out);
+                if told {
+                    rec.pass(event(35), &mut out);
+                }
+                out.clear();
+                let agreed = shown == if told { after.clone() } else { before() };
+                rec.pass(sync_with(40, 39, shown, 35, &changes), &mut out);
+                let alone = matches!(out.as_slice(), [Event { body: Body::Synced { drift_bytes: 0, .. }, .. }]);
+                assert!(alone, "{case}: {out:#?}");
+                assert!(rec.uncompared() || agreed, "{case}: the next snapshot is to be compared there");
+                if !told {
+                    rec.pass(event(50), &mut out);
+                }
+                out.clear();
+                rec.pass(sync(60, 59, after.clone()), &mut out);
+                let agrees = matches!(out.last(), Some(Event { body: Body::Synced { drift_bytes: 0, .. }, .. }));
+                assert!(agrees, "{case}, then told: {out:#?}");
+                assert!(!rec.uncompared(), "{case}");
+            }
+        }
+    }
+
+    /// Of memory the kernel places, only as much is left alone as the calls
+    /// in progress map. What else the model lacks is corrected, and drift.
+    #[test]
+    fn calls_in_progress_hide_no_more_than_they_map() {
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        let known = || anon(0x1000, 0x2000, "rw-p");
+        rec.pass(Event::new(1, Source::Ebpf, Body::map(known())), &mut out);
+        rec.pass(sync(10, 9, vec![known()]), &mut out);
+        out.clear();
+        let vmas = vec![known(), anon(0x10000, 0x18000, "rw-p"), anon(0x20000, 0x24000, "rw-p")];
+        rec.pass(sync_with(20, 19, vmas, 18, &[PendingChange::Somewhere(0x4000)]), &mut out);
+        let [Event { body: Body::Map { vma, .. }, .. }, Event { body: Body::Synced { drift_bytes, .. }, .. }] =
+            out.as_slice()
+        else {
+            panic!("{out:#?}")
+        };
+        assert_eq!((vma.start, vma.end, *drift_bytes), (0x10000, 0x18000, 0x8000));
+        // Attaching, the first snapshot tells all the model does not know.
+        let mut rec = Reconciler::default();
+        out.clear();
+        rec.pass(sync_with(10, 9, vec![known()], 8, &[PendingChange::Somewhere(0x1000)]), &mut out);
+        assert_eq!(ranges(&rec.shadow).len(), 1);
     }
 
     #[test]

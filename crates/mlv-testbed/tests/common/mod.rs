@@ -9,18 +9,27 @@ use std::time::Duration;
 
 use mlv_core::reconcile::Reconciler;
 use mlv_core::sequencer::Sequencer;
-use mlv_core::{Body, Event, Message, Model, Source};
+use mlv_core::{Body, Event, Message, Model, Source, VmaSnapshot};
 use mlv_proc::clock::monotonic_ns;
-use mlv_proc::target::{MapsRead, read_maps};
+use mlv_proc::poller::{PendingCalls, read_maps_and_calls};
+use mlv_proc::target::MapsRead;
 
 pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// A snapshot of the mappings of `pid`, as the poller makes it.
 pub fn snapshot(pid: u32) -> Event {
-    let started = monotonic_ns();
-    let MapsRead::Live(vmas) = read_maps(pid).expect("reading maps") else { panic!("target gone") };
-    Event::new(monotonic_ns(), Source::ProcPoll, Body::VmaSync { vmas, started_ns: started })
+    snapshot_beside(pid, None)
+}
+
+/// As [`snapshot`], of a program that may be in the middle of a call, which
+/// `pending` tells.
+pub fn snapshot_beside(pid: u32, pending: Option<&dyn PendingCalls>) -> Event {
+    let started_ns = monotonic_ns();
+    let (maps, calls) = read_maps_and_calls(pid, pending);
+    let MapsRead::Live(vmas) = maps.expect("reading maps") else { panic!("target gone") };
+    Event::new(monotonic_ns(), Source::ProcPoll, Body::VmaSync(Box::new(VmaSnapshot { vmas, started_ns, calls })))
 }
 
 /// Sequencer, reconciler and model, as in memlive.

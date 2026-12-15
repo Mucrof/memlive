@@ -755,6 +755,7 @@ impl Collectors {
         {
             f.set_streaming();
             f.set_ebpf_failed(t.failed());
+            f.set_pending_calls(t.pending_calls());
         }
         let mut sources: Vec<String> = Vec::new();
         // The rate polling takes over at, should the eBPF reader fail.
@@ -762,6 +763,7 @@ impl Collectors {
         if let Some(t) = &tracer {
             cfg.interval = RECONCILE_INTERVAL;
             cfg.always_sync = true;
+            cfg.pending = Some(t.pending_calls());
             sources.push(
                 match (&t.allocator, poll.alloc) {
                     (Ok(_), Alloc::State) => "eBPF + live blocks each 1s",
@@ -809,6 +811,7 @@ impl Collectors {
             if ebpf {
                 cfg.interval = RECONCILE_INTERVAL;
                 cfg.always_sync = true;
+                cfg.pending = family.and_then(|f| f.pending_calls());
             }
             let by = match (ebpf, agent) {
                 (true, true) => "eBPF + agent",

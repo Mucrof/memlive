@@ -94,7 +94,7 @@ pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         | Body::PageRuns { .. }
         | Body::Rss { .. }
         | Body::StackPointer { .. }
-        | Body::VmaSync { .. }
+        | Body::VmaSync(_)
         | Body::Synced { .. }
         | Body::Alloc { .. }
         | Body::Free { .. }

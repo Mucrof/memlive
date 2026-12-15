@@ -30,8 +30,8 @@ pub mod vma;
 pub mod walk;
 
 pub use event::{
-    AccessRound, Body, Counters, Event, ExitInfo, MARK_NOT_SET, MAX_BATCH, Message, PIPELINE_DEPTH, Source, VmaUsage,
-    pipeline,
+    AccessRound, Body, Counters, Event, ExitInfo, MARK_NOT_SET, MAX_BATCH, Message, PIPELINE_DEPTH, PendingCall,
+    PendingChange, Source, VmaSnapshot, VmaUsage, pipeline,
 };
 pub use ledger::{Collector, Layer, Layers, Ledger, Loss};
 pub use model::{ChildProcess, Model};

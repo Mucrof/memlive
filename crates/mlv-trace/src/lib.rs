@@ -14,6 +14,7 @@ pub mod agent;
 pub mod bpf_stack;
 pub mod btf;
 pub mod calibrate;
+mod calls;
 pub mod cfi;
 mod exits;
 pub mod frameless;
@@ -50,8 +51,10 @@ use mlv_ebpf_common::{
 };
 
 use mlv_proc::mapped;
+use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::Pin;
 
+use crate::calls::Calls;
 use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
@@ -318,6 +321,7 @@ pub struct Tracer {
     pub follows_forks: bool,
     /// Set when the reader failed: polling then takes over the address space.
     failed: Arc<AtomicBool>,
+    pending: Arc<Calls>,
     /// Takes the program out of the kernel side's targets as it ends.
     _end_watch: Option<EndWatch>,
     /// Stops after the reader, which holds its sender.
@@ -1477,6 +1481,7 @@ impl Tracer {
         let bell = waiter.bell();
         let rss = MappedArray::new(ebpf.take_map("RSS").context("RSS map")?).context("RSS map")?;
         let lost = MappedArray::new(ebpf.take_map("LOST").context("LOST map")?).context("LOST map")?;
+        let ebpf_calls = ebpf.take_map("CALLS").context("CALLS map")?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
         let symbols = Symbols::spawn(pid, cfg.pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
@@ -1553,6 +1558,8 @@ impl Tracer {
         };
         let flag = stop.clone();
         let failed = Arc::new(AtomicBool::new(false));
+        let calls = MappedArray::new(ebpf_calls).context("CALLS map")?;
+        let pending = Arc::new(Calls::new(calls, failed.clone()));
         let failed_flag = failed.clone();
         let thread = thread::Builder::new()
             .name("mlv-ebpf".into())
@@ -1566,6 +1573,7 @@ impl Tracer {
             stop,
             thread: Some(thread),
             failed,
+            pending,
             stats,
             missing,
             allocator,
@@ -1585,6 +1593,12 @@ impl Tracer {
     /// Set when the reader fails.
     pub fn failed(&self) -> Arc<AtomicBool> {
         self.failed.clone()
+    }
+
+    /// Tells the calls in progress of the processes traced, for the poller
+    /// (see `mlv_proc::PollConfig::pending`).
+    pub fn pending_calls(&self) -> Arc<dyn PendingCalls> {
+        self.pending.clone()
     }
 }
 

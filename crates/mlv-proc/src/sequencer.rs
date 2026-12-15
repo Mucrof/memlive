@@ -161,7 +161,7 @@ fn pass_on(
     while seq.next_due().is_some_and(|due| due <= now_ns) {
         let mut batch = Vec::with_capacity(seq.held().min(MAX_BATCH));
         seq.release_at_most(now_ns, &mut batch, MAX_BATCH);
-        if batch.iter().any(|e| matches!(e.body, Body::VmaSync { .. })) {
+        if batch.iter().any(|e| matches!(e.body, Body::VmaSync(_))) {
             if !reconciled(batch.into_iter(), reconciler, output) {
                 return false;
             }
@@ -193,7 +193,7 @@ fn reconciled(events: impl Iterator<Item = Event>, reconciler: &mut Reconciler, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlv_core::{Body, Event, Source};
+    use mlv_core::{Body, Event, Source, VmaSnapshot};
 
     /// The scanner is told where the events that went out made the model lose
     /// the pages scanned, whatever they came with.
@@ -210,7 +210,8 @@ mod tests {
         let usage = Event::new(monotonic_ns(), Source::ProcPoll, Body::Usage(Vec::new()));
         tx.send(Message::Events(vec![mapped, usage])).unwrap();
         let vmas = vec![vma(0x1000, 0x3000), vma(0x8000, 0x9000)];
-        let snapshot = Body::VmaSync { vmas, started_ns: monotonic_ns() };
+        let snapshot = VmaSnapshot { vmas, started_ns: monotonic_ns(), calls: Vec::new() };
+        let snapshot = Body::VmaSync(Box::new(snapshot));
         tx.send(Message::Events(vec![Event::new(monotonic_ns(), Source::ProcPoll, snapshot)])).unwrap();
         drop(tx);
         handle.join().unwrap();

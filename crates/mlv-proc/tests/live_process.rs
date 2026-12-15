@@ -1,10 +1,11 @@
 //! Tests against a real child process.
 
 use std::ffi::OsString;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use mlv_core::{Body, Event, Message, Model, Source};
+use mlv_core::{Body, Event, Message, Model, PendingCall, PendingChange, Source};
+use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::{self, MapsRead};
 use mlv_proc::{PollConfig, Poller, SharedMaps, launch};
 
@@ -660,6 +661,76 @@ fn the_usage_of_a_program_at_rest_follows_as_its_memory_changes_or_it_runs() {
     assert!(first, "the program's usage was not told");
     assert!(shrunk, "the file's pages taken out of the program were not told");
     assert!(forked, "the pages shared with the child were not told");
+}
+
+/// The calls in progress are asked for before the mappings are read and after,
+/// and each goes once with the snapshot: one may return meanwhile, and one
+/// may be entered. This process is the one polled, and who tells the calls
+/// maps a file named for the question as it is asked, so that the snapshot
+/// shows when it was read. A name, not an address: another test may unmap
+/// memory after the mappings were read, and the next mapping may go into
+/// the hole, which the snapshot still shows mapped.
+#[test]
+fn a_snapshot_comes_with_the_calls_in_progress_around_it() {
+    /// When it was asked, and what it mapped then.
+    #[derive(Debug, Default)]
+    struct Asked(Mutex<Vec<(u64, usize)>>);
+    /// The name of the file mapped as the `nth` question is asked.
+    fn named(nth: usize) -> String {
+        format!("mlv-asked-{}", ["first", "second"].get(nth).unwrap_or(&"more"))
+    }
+    impl PendingCalls for Asked {
+        fn pending(&self, _: u32) -> Vec<PendingCall> {
+            let mut asked = self.0.lock().unwrap();
+            let now = mlv_proc::clock::monotonic_ns();
+            let name = std::ffi::CString::new(named(asked.len())).unwrap();
+            // SAFETY: a new file of this process's own, mapped where the
+            // kernel chooses; nothing else uses either.
+            let p = unsafe {
+                let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+                assert!(fd >= 0, "memfd_create failed");
+                assert_eq!(libc::ftruncate(fd, 4096), 0);
+                let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+                libc::close(fd);
+                p
+            };
+            assert_ne!(p, libc::MAP_FAILED);
+            asked.push((now, p as usize));
+            let call = |tid| PendingCall { tid, entry_ns: 1, change: PendingChange::Somewhere(4096) };
+            if asked.len() % 2 == 1 { vec![call(1), call(2)] } else { vec![call(2), call(3)] }
+        }
+    }
+    let asked = Arc::new(Asked::default());
+    let cfg = PollConfig {
+        interval: Duration::from_secs(10),
+        smaps_interval: None,
+        pending: Some(asked.clone()),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::sync_channel(64);
+    let poller = Poller::spawn(std::process::id(), cfg, None, tx);
+    let (read, snapshot) = loop {
+        let Message::Events(events) = rx.recv_timeout(Duration::from_secs(5)).expect("a snapshot") else { continue };
+        let snapshot = |e: Event| if let Body::VmaSync(s) = e.body { Some((e.ts_ns, s)) } else { None };
+        if let Some(found) = events.into_iter().find_map(snapshot) {
+            break found;
+        }
+    };
+    drop(poller);
+    assert_eq!(snapshot.calls.iter().map(|c| c.tid).collect::<Vec<_>>(), [1, 2, 3]);
+    let asked = asked.0.lock().unwrap();
+    let [(before, _), (after, _)] = asked[..] else { panic!("asked {} times", asked.len()) };
+    let shown = |nth| {
+        let name = named(nth);
+        snapshot.vmas.iter().any(|v| v.name.as_deref().is_some_and(|n| n.contains(name.as_str())))
+    };
+    assert!(shown(0), "the calls were asked for only after the mappings were read");
+    assert!(!shown(1), "the calls were asked for again before the mappings were read");
+    assert!(snapshot.started_ns <= before && after <= read, "its times do not span the questions");
+    for &(_, p) in asked.iter() {
+        // SAFETY: what `pending` mapped.
+        unsafe { libc::munmap(p as *mut _, 4096) };
+    }
 }
 
 /// Events may tell one change of a mapping and not the next, which undoes it

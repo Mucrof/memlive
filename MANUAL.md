@@ -178,9 +178,12 @@ From top to bottom:
   Then the process's resident memory (RSS) with its anonymous, file and
   shared parts, its peak, swap and virtual size, its numbers of mappings and
   threads, the color mode, how memlive collects, and what tracing costs the
-  program per call. At the right end, when there is room: what memlive
-  itself takes, the CPU of all its threads as a share of one core and its
-  resident memory, measured each second (under `view`, the viewer's own).
+  program per call. With eBPF, `drift` counts the bytes that a comparison
+  with `/proc`, made every two seconds, found mapped otherwise than the
+  events had told: it stays at 0 unless something was missed. At the right
+  end, when there is room: what memlive itself takes, the CPU of all its
+  threads as a share of one core and its resident memory, measured each
+  second (under `view`, the viewer's own).
 - **The tabs**, `1` to `8`: the map; Mappings; Sites, the code that
   allocates; Threads; Events, the log of changes; Stats, per arena, under
   what watching costs (memlive's CPU and memory, and its rewind buffer with

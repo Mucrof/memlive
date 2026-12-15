@@ -709,6 +709,7 @@ impl PollArgs {
             whole_at_rest: Some(mlv_proc::rest::WHOLE_EVERY),
             publish_maps: None,
             always_sync: false,
+            pending: None,
             fallback: None,
             exit: None,
             pin: None,

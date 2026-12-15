@@ -8,8 +8,8 @@
 //! lookup, so the programs cost other processes almost nothing.
 //!
 //! The exception is `sched_process_exit`, which first removes the exiting
-//! thread's entries from five hash maps, for every thread that exits on the
-//! machine. It cannot wait for the check: a process sharing the target's
+//! thread's entries from the maps kept by thread, for every thread that exits
+//! on the machine. It cannot wait for the check: a process sharing the target's
 //! memory leaves `TARGETS` at its first thread's exit, or as it executes a
 //! program when children are not followed, while threads of its own that
 //! hold entries may still run.
@@ -24,6 +24,9 @@
 //!   arguments and the result is written to the `EVENTS` ring buffer, with
 //!   the thread's user call stack for the calls that change the address
 //!   space.
+//!
+//! In between, a call that changes the address space is also in `CALLS`, for
+//! the user side: /proc shows what it does before its record tells it.
 //!
 //! The user side stamps removals with the entry time and creations with the
 //! exit time (the effect-timestamp rule). A failed call produces nothing, so
@@ -68,9 +71,10 @@ use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
+use core::ptr::{addr_of, addr_of_mut};
 use mlv_ebpf_common::{
-    ALLOC_WALK, AllocRecord, AllocWindowRecord, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_WALK, LiveBlock,
-    MapRecord, NoteRecord, Record, WINDOW_WORDS, entered, func, kind, lost, role, rss,
+    ALLOC_WALK, AllocRecord, AllocWindowRecord, CallSlot, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_WALK,
+    LiveBlock, MapRecord, NoteRecord, Record, WINDOW_WORDS, calls, entered, func, kind, lost, role, rss,
 };
 
 mod exits;
@@ -85,6 +89,12 @@ static TARGETS: HashMap<u32, u32> = HashMap::with_max_entries(1024, 0);
 /// System call arguments between entry and exit, per thread.
 #[map]
 static STASH: LruHashMap<u32, Stash> = LruHashMap::with_max_entries(16384, 0);
+
+/// The system calls in progress that change the address space (see
+/// `mlv_ebpf_common::CallSlot`). The user side maps the array into its
+/// memory and reads it there (`BPF_F_MMAPABLE`).
+#[map]
+static CALLS: Array<CallSlot> = Array::with_max_entries(calls::SLOTS, BPF_F_MMAPABLE);
 
 /// When each thread's stack pointer was last sampled.
 #[map]
@@ -446,17 +456,101 @@ fn arg(ctx: &TracePointContext, i: usize) -> u64 {
     unsafe { ctx.read_at::<u64>(SYSCALL_ARGS + 8 * i).unwrap_or(0) }
 }
 
+/// Whether calls of `kind` change what is mapped, or how.
+#[inline(always)]
+const fn changes_mappings(kind: u32) -> bool {
+    matches!(kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK)
+}
+
+/// The slots of `CALLS` where a call of thread `tid` may be, one by one.
+#[inline(always)]
+fn call_slot(tid: u32, try_: u32) -> Option<*mut CallSlot> {
+    CALLS.get_ptr_mut(tid.wrapping_add(try_) % calls::SLOTS)
+}
+
+/// Keeps the call that the current thread enters in `CALLS`, and gives its
+/// slot. Two threads that find the same slot free at the same instant both
+/// take it, and one call is not told: a comparison with /proc may then take
+/// what that call did for a change it missed. It is rare enough to do
+/// without an atomic exchange, which Linux has from 5.12 only.
+#[inline(always)]
+fn note_call(s: &Stash, tid: u32, tgid: u32, role: u32) -> Option<*mut CallSlot> {
+    let thread = (tgid as u64) << 32 | tid as u64;
+    let mut i = 0;
+    while i < calls::TRIES {
+        let slot = call_slot(tid, i)?;
+        // SAFETY: a slot of the map, whose fields are plain integers that
+        // are read and written whole. The thread goes last: a reader that
+        // sees it sees the call.
+        unsafe {
+            let owner = addr_of!((*slot).thread).read_volatile();
+            if owner == 0 || owner == thread {
+                addr_of_mut!((*slot).thread).write_volatile(0);
+                addr_of_mut!((*slot).kind).write_volatile(s.kind);
+                addr_of_mut!((*slot).role).write_volatile(role);
+                addr_of_mut!((*slot).entry_ns).write_volatile(0);
+                let mut a = 0;
+                while a < 5 {
+                    addr_of_mut!((*slot).args[a]).write_volatile(s.args[a]);
+                    a += 1;
+                }
+                addr_of_mut!((*slot).thread).write_volatile(thread);
+                return Some(slot);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Takes the call of thread `tid` out of `CALLS`, if it has one there.
+#[inline(always)]
+fn forget_call(tid: u32) {
+    let mut i = 0;
+    while i < calls::TRIES {
+        let Some(slot) = call_slot(tid, i) else { return };
+        // SAFETY: as in `note_call`. Only the thread itself writes a slot
+        // it has.
+        unsafe {
+            if addr_of!((*slot).thread).read_volatile() as u32 == tid {
+                addr_of_mut!((*slot).thread).write_volatile(0);
+                return;
+            }
+        }
+        i += 1;
+    }
+}
+
 #[inline(always)]
 fn enter(ctx: &TracePointContext, kind: u32, nargs: usize) {
-    let Some((tid, _, _)) = tracked() else { return };
+    let Some((tid, tgid, role)) = tracked() else { return };
     mark_entered(tid, entered::SYSCALL);
-    let mut s = Stash { kind, flags: in_allocator(tid), entry_ns: unsafe { bpf_ktime_get_ns() }, args: [0; 6] };
+    let mut s = Stash { kind, flags: in_allocator(tid), entry_ns: 0, args: [0; 6] };
     let mut i = 0;
     while i < nargs && i < 6 {
         s.args[i] = arg(ctx, i);
         i += 1;
     }
+    // Noted before it is timed: a call stamped before some moment is in
+    // `CALLS` at that moment, or has returned.
+    let noted = if changes_mappings(kind) { note_call(&s, tid, tgid, role) } else { None };
+    s.entry_ns = unsafe { bpf_ktime_get_ns() };
+    if let Some(slot) = noted {
+        // SAFETY: the slot this thread has just taken.
+        unsafe { addr_of_mut!((*slot).entry_ns).write_volatile(s.entry_ns) };
+    }
     let _ = STASH.insert(&tid, &s, 0);
+}
+
+#[inline(always)]
+fn exit(ctx: &TracePointContext, kind: u32) {
+    let Some((tid, tgid, _)) = tracked() else { return };
+    tell_call(ctx, kind, tid, tgid);
+    // Once its record is in the ring: at any moment, the one or the other
+    // tells the call.
+    if changes_mappings(kind) {
+        forget_call(tid);
+    }
 }
 
 #[cfg(bpf_target_arch = "x86_64")]
@@ -492,9 +586,10 @@ fn discards(advice: u64) -> bool {
     matches!(advice, 4 | 9 | 24)
 }
 
+/// Writes the record of a call that returns, unless it failed or what it
+/// was asked is not known.
 #[inline(always)]
-fn exit(ctx: &TracePointContext, kind: u32) {
-    let Some((tid, tgid, _)) = tracked() else { return };
+fn tell_call(ctx: &TracePointContext, kind: u32, tid: u32, tgid: u32) {
     // SAFETY: the result follows the common header in sys_exit records.
     let ret: i64 = unsafe { ctx.read_at(SYSCALL_ARGS).unwrap_or(-1) };
     // Errors are -4095..-1. Everything else (an address, a tid, 0) is success.
@@ -763,6 +858,8 @@ pub fn sched_process_exit(ctx: TracePointContext) -> u32 {
     let _ = LIVE_SCRATCH.remove(&tid);
     let _ = ENTERED.remove(&tid);
     let _ = STASH.remove(&tid);
+    // Still there only if the kernel skipped the program at its return.
+    forget_call(tid);
     let _ = ALLOC_STATE.remove(&tid);
     let _ = NEW_SLOT.remove(&tid);
     let _ = PUT_BACK.remove(&tid);

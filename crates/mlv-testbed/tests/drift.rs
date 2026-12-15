@@ -9,15 +9,17 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 mod common;
 
-use common::{Pipeline, snapshot};
-use mlv_core::{Body, Event, Layer, Loss, Message, Model};
+use common::{Pipeline, snapshot, snapshot_beside};
+use mlv_core::{Body, Collector, Event, Layer, Loss, Message, Model, PendingCall, PendingChange};
+use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::{MapsRead, read_maps};
+use mlv_proc::{PollConfig, Poller};
 use mlv_testkit::{Need, skip};
 use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
@@ -115,7 +117,8 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     // The same pipeline as memlive: sequencer, then reconciler, then model.
     let mut p = Pipeline::new();
     // The starting point: one snapshot, then only events.
-    p.feed(vec![snapshot(pid)], false);
+    let calls = tracer.pending_calls();
+    p.feed(vec![snapshot_beside(pid, Some(&*calls))], false);
 
     let (quiet_tx, quiet_rx) = mpsc::channel();
     let stdout = child.stdout.take().unwrap();
@@ -165,7 +168,7 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
     // comparison tells it, without counting drift.
     let gaps = never_known(&p.model, p.unknown());
     // Now compare with reality.
-    p.feed(vec![snapshot(pid)], true);
+    p.feed(vec![snapshot_beside(pid, Some(&*calls))], true);
     let (model, history, events) = (&p.model, &p.history, p.events);
     let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!() };
     let _ = child.kill();
@@ -221,6 +224,102 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
         panic!("drift: model only {only_model:x?}\n/proc only {only_proc:x?}");
     }
     assert_eq!(model.drift_bytes(), 0);
+}
+
+/// The tracer's calls in progress, counted by what they change.
+#[derive(Debug)]
+struct Counted {
+    calls: Arc<dyn PendingCalls>,
+    /// Told to change a range, to map memory somewhere, and to move the break.
+    told: [AtomicUsize; 3],
+}
+
+impl PendingCalls for Counted {
+    fn pending(&self, pid: u32) -> Vec<PendingCall> {
+        let calls = self.calls.pending(pid);
+        for call in &calls {
+            let kind = match call.change {
+                PendingChange::Within(..) => 0,
+                PendingChange::Somewhere(_) => 1,
+                PendingChange::Break(_) => 2,
+            };
+            self.told[kind].fetch_add(1, Ordering::Relaxed);
+        }
+        calls
+    }
+}
+
+/// /proc shows what a system call does to the address space before the call
+/// returns, which may take long, and only then does an event tell it. A
+/// comparison made meanwhile finds no drift, also not where a call waits for
+/// another thread's.
+#[test]
+fn calls_in_progress_are_no_drift() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let _alone = alone();
+    let child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
+        .args(["long-calls", "96", &common::storm_seconds(4)])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting the testbed");
+    let pid = child.id();
+    let mut child = Reaped(child);
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    let (quiet_tx, quiet_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if lines.any(|l| l.is_ok_and(|l| l == "quiet")) {
+            let _ = quiet_tx.send(());
+        }
+    });
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx.clone(), None).expect("starting eBPF tracing");
+    let counted = Arc::new(Counted { calls: tracer.pending_calls(), told: Default::default() });
+    let cfg = PollConfig {
+        interval: Duration::from_millis(4),
+        smaps_interval: None,
+        always_sync: true,
+        pending: Some(counted.clone()),
+        ..PollConfig::default()
+    };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut p = Pipeline::new();
+    let mut drifted = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut quiet_at = None;
+    // A while longer than the events wait to be put in order.
+    while quiet_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(1)) {
+        assert!(Instant::now() < deadline, "the testbed never went quiet");
+        if quiet_at.is_none() && quiet_rx.try_recv().is_ok() {
+            quiet_at = Some(Instant::now());
+        }
+        let before = (p.model.drift_bytes(), p.history.len());
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Message::Events(mut batch)) => {
+                // The poller says when it cannot keep the pace asked for.
+                batch.retain(|e| !matches!(e.body, Body::Warning { from: Collector::Poller, .. }));
+                if let Some(w) = common::said(&batch) {
+                    panic!("warning: {w}");
+                }
+                p.feed(batch, false);
+            }
+            Ok(Message::Warning(w)) => panic!("warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
+            Err(_) => p.feed(Vec::new(), false),
+        }
+        if p.model.drift_bytes() != before.0 {
+            drifted.extend(p.history[before.1..].iter().filter(|e| e.src == mlv_core::Source::Reconcile).cloned());
+        }
+    }
+    drop(poller);
+    let told = counted.told.each_ref().map(|n| n.load(Ordering::Relaxed));
+    eprintln!("{} comparisons, {} bytes of drift, calls told {told:?}", p.model.syncs(), p.model.drift_bytes());
+    assert!(told.iter().all(|&n| n > 0), "no comparison met a call that changes a range, maps or moves the break");
+    assert_eq!(p.model.drift_bytes(), 0, "{:#?}", &drifted[..drifted.len().min(6)]);
+    let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!("the testbed ended") };
+    assert_eq!(coverage(p.model.vmas()), coverage(truth.iter()));
 }
 
 /// `held_calls.c`, whose calls stay in progress until it is told to let them
@@ -300,6 +399,65 @@ fn calls_in_progress_as_tracing_starts_are_told() {
     assert_eq!(times(&|b| unmaps(b, Held::pages(0, 0, 64))), 1, "the munmap in progress: {told:#x?}");
     assert_eq!(times(&|b| discards(b, Held::pages(1, 0, 64))), 1, "the madvise in progress: {told:#x?}");
     assert_eq!(times(&|b| matches!(b, Body::Lost { .. })), 0, "{told:#x?}");
+}
+
+/// Calls that last, each in progress until the test lets it return. The change
+/// a call makes is in /proc from its start, and no drift: the comparisons made
+/// until it returns leave it alone, and then the event tells it.
+#[test]
+fn calls_held_in_progress_are_no_drift() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let Some(mut held) = Held::start() else { return };
+    let _alone = alone();
+    let pid = held.pid();
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx.clone(), None).expect("starting eBPF tracing");
+    let cfg = PollConfig {
+        interval: Duration::from_millis(25),
+        smaps_interval: None,
+        always_sync: true,
+        pending: Some(tracer.pending_calls()),
+        ..PollConfig::default()
+    };
+    let _poller = Poller::spawn(pid, cfg, None, tx);
+    let mut p = Pipeline::new();
+    // Takes what comes until a dozen comparisons more: more than the
+    // sequencer waits for events that come late, so that the model then has
+    // what the program did before.
+    let compare = |p: &mut Pipeline| {
+        let (until, deadline) = (p.model.syncs() + 12, Instant::now() + Duration::from_secs(60));
+        while p.model.syncs() < until {
+            assert!(Instant::now() < deadline, "no comparisons");
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Message::Events(mut batch)) => {
+                    // The poller says when it cannot keep the pace asked for.
+                    batch.retain(|e| !matches!(e.body, Body::Warning { from: Collector::Poller, .. }));
+                    if let Some(w) = common::said(&batch) {
+                        panic!("warning: {w}");
+                    }
+                    p.feed(batch, false);
+                }
+                Ok(_) => {}
+                Err(_) => p.feed(Vec::new(), false),
+            }
+        }
+    };
+    compare(&mut p);
+    let ((hole, _), (moved, _)) = (Held::pages(2, 24, 16), Held::pages(3, 0, 64));
+    for at in [hole, moved] {
+        held.go_on("held");
+        compare(&mut p);
+        assert!(p.model.vma_at(at).is_some(), "{at:#x} is still mapped, until the call that unmaps it has returned");
+    }
+    held.go_on("done");
+    compare(&mut p);
+    assert_eq!([hole, moved].map(|at| p.model.vma_at(at).is_some()), [false, false]);
+    assert_eq!(p.model.drift_bytes(), 0, "{:#x?}", p.history);
+    let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!("the program ended") };
+    assert_eq!(coverage(p.model.vmas()), coverage(truth.iter()));
 }
 
 /// As root, every change of the address space comes with the call stack of the

@@ -35,6 +35,16 @@
 //! T`), each line printed after what it says, T the monotonic clock in
 //! nanoseconds just before. Then it prints `done` and waits for its input to
 //! end.
+//!
+//! `mlv-testbed long-calls MIB SECONDS` makes system calls that take long, to
+//! test comparisons with `/proc/<pid>/maps` made while they run. For SECONDS
+//! seconds its main thread maps MIB MiB that the kernel fills at once
+//! (`MAP_POPULATE`), makes them read-only, enlarges them, unmaps a quarter in
+//! their middle and then the rest, and grows the heap by half of MIB MiB,
+//! writes them and shrinks it again. In every other round, another thread
+//! maps and unmaps 4 pages over and over: its calls wait for the first
+//! thread's, and who reads `/proc/<pid>/maps` then waits for both. Then it
+//! prints `quiet` and sleeps until it is killed.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -344,6 +354,56 @@ fn pauses() {
     std::process::exit(0);
 }
 
+/// See the crate's documentation.
+fn long_calls(len: usize, seconds: f64) {
+    let (stop, joins) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (stopped, joining) = (stop.clone(), joins.clone());
+    let filled = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE;
+    let map = move |len: usize| {
+        // SAFETY: new memory where the kernel chooses.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, filled, -1, 0) };
+        assert_ne!(p, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        p.cast::<u8>()
+    };
+    let small = thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            if joining.load(Ordering::Relaxed) {
+                let p = map(4 * PAGE);
+                // SAFETY: the memory just mapped, which nothing else knows.
+                unsafe { libc::munmap(p.cast(), 4 * PAGE) };
+            }
+            thread::sleep(Duration::from_micros(300));
+        }
+    });
+    let (quarter, half, grown) = (len / 4, len / 2, len + 16 * PAGE);
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+    while Instant::now() < deadline {
+        joins.fetch_xor(true, Ordering::Relaxed);
+        let p = map(len);
+        // SAFETY: the memory just mapped, moved and unmapped, which nothing
+        // else knows; the break goes back to where it was, and no other code
+        // moves it meanwhile: the program's threads allocate nothing.
+        unsafe {
+            assert_eq!(libc::mprotect(p.cast(), len, libc::PROT_READ), 0);
+            let p = libc::mremap(p.cast(), len, grown, libc::MREMAP_MAYMOVE).cast::<u8>();
+            assert_ne!(p.cast(), libc::MAP_FAILED, "mremap: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::munmap(p.add(quarter).cast(), quarter), 0);
+            assert_eq!(libc::munmap(p.cast(), grown), 0);
+            let heap = libc::sbrk(half as libc::intptr_t);
+            assert_ne!(heap as isize, -1, "sbrk: {}", std::io::Error::last_os_error());
+            heap.cast::<u8>().write_bytes(1, half);
+            libc::sbrk(-(half as libc::intptr_t));
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = small.join();
+    println!("quiet");
+    let _ = std::io::stdout().flush();
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -358,10 +418,15 @@ fn main() {
             alloc_threads(threads, rounds, args.get(3).is_some_and(|a| a == "realloc"));
         }
         Some("pauses") => pauses(),
+        Some("long-calls") => {
+            let mib = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(64);
+            let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3.0);
+            long_calls(mib << 20, seconds);
+        }
         _ => {
             eprintln!(
                 "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] [until-told] | alloc-threads [THREADS] [ROUNDS] \
-                 [realloc] | pauses"
+                 [realloc] | pauses | long-calls [MIB] [SECONDS]"
             );
             std::process::exit(2);
         }

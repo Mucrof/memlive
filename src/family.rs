@@ -28,6 +28,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mlv_core::{Message, Source};
+use mlv_proc::poller::PendingCalls;
 
 /// Most streams open at once: as many children as the interface shows
 /// besides the target.
@@ -78,6 +79,8 @@ pub struct Family {
     /// Set when the eBPF reader that follows them fails: polling then
     /// takes over what it traced in each child it fed.
     ebpf_failed: std::sync::OnceLock<Arc<AtomicBool>>,
+    /// See [`Family::pending_calls`].
+    pending: std::sync::OnceLock<Arc<dyn PendingCalls>>,
 }
 
 impl Family {
@@ -130,6 +133,18 @@ impl Family {
     /// failed by setting `failed` (see `mlv_trace::Tracer::failed`).
     pub fn set_ebpf_failed(&self, failed: Arc<AtomicBool>) {
         let _ = self.ebpf_failed.set(failed);
+    }
+
+    /// The tracer that follows children from their fork tells their calls in
+    /// progress too (see `mlv_trace::Tracer::pending_calls`).
+    pub fn set_pending_calls(&self, pending: Arc<dyn PendingCalls>) {
+        let _ = self.pending.set(pending);
+    }
+
+    /// Who tells the calls in progress of children followed from their fork,
+    /// if eBPF traces them.
+    pub fn pending_calls(&self) -> Option<Arc<dyn PendingCalls>> {
+        self.pending.get().cloned()
     }
 
     /// Set when the eBPF reader that follows children fails, if one does.

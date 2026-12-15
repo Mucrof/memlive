@@ -21,7 +21,9 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mlv_core::{Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, Source, Vma, VmaUsage};
+use mlv_core::{
+    Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, PendingCall, Source, Vma, VmaSnapshot, VmaUsage,
+};
 
 use crate::clock::monotonic_ns;
 use crate::exit::ExitWatch;
@@ -43,6 +45,37 @@ fn smooth(avg: f64, sample: f64) -> f64 {
     if avg == 0.0 { sample } else { avg * 0.8 + sample * 0.2 }
 }
 
+/// Tells the system calls in progress that change a process's address space
+/// (eBPF sees them, see `mlv_trace::Tracer::pending_calls`).
+pub trait PendingCalls: std::fmt::Debug + Send + Sync {
+    /// Those of process `pid`. A call this no longer tells has returned, and
+    /// the event that tells what it did is on its way.
+    fn pending(&self, pid: u32) -> Vec<PendingCall>;
+}
+
+/// Reads the mappings of process `pid`, and the calls in progress that
+/// `pending` tells as reading begins and once it is over.
+///
+/// Those calls, and the changes that events stamp meanwhile, are all that
+/// the mappings read may show or not: a call that returned before was told
+/// before, and one entered after has changed nothing yet. So the caller takes
+/// the snapshot's `started_ns` before it calls this, and the time of its event
+/// after.
+pub fn read_maps_and_calls(
+    pid: u32,
+    pending: Option<&dyn PendingCalls>,
+) -> (anyhow::Result<MapsRead>, Vec<PendingCall>) {
+    let ask = || pending.map_or_else(Vec::new, |p| p.pending(pid));
+    let mut calls = ask();
+    let maps = target::read_maps(pid);
+    for call in ask() {
+        if !calls.contains(&call) {
+            calls.push(call);
+        }
+    }
+    (maps, calls)
+}
+
 #[derive(Clone, Debug)]
 pub struct PollConfig {
     /// How often maps, threads and counters are sampled.
@@ -59,6 +92,10 @@ pub struct PollConfig {
     /// the address space, an unchanged snapshot still checks that the
     /// events did not miss anything.
     pub always_sync: bool,
+    /// Who tells the program's calls in progress, which go with each
+    /// snapshot: it may show what such a call did before the event that
+    /// tells the call comes.
+    pub pending: Option<Arc<dyn PendingCalls>>,
     /// What to do when the collector that traces the address space fails.
     pub fallback: Option<Fallback>,
     /// How the process ends: its status, and what eBPF adds to it, read once it
@@ -91,6 +128,7 @@ impl Default for PollConfig {
             whole_at_rest: Some(crate::rest::WHOLE_EVERY),
             publish_maps: None,
             always_sync: false,
+            pending: None,
             fallback: None,
             exit: None,
             pin: None,
@@ -374,6 +412,7 @@ fn poll(
         if let Some(f) = cfg.fallback.take_if(|f| f.failed.load(Ordering::Acquire)) {
             cfg.interval = f.interval;
             cfg.always_sync = false;
+            cfg.pending = None;
             let method = Event::new(monotonic_ns(), Source::ProcPoll, Body::Collection { method: f.method.into() });
             if tx.send(Message::Events(vec![method])).is_err() {
                 break false;
@@ -599,7 +638,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     // reported the exec twice, once for the executable and once more for
     // the new memory the next snapshot showed.
     let exe_before = target::read_exe(pid);
-    match target::read_maps(pid) {
+    let (maps, calls) = read_maps_and_calls(pid, cfg.pending.as_deref());
+    match maps {
         Ok(MapsRead::Live(vmas)) => {
             // The snapshot goes out whole; the reconciler, which knows the
             // model, turns it into corrections (mlv_core::reconcile). It is
@@ -623,7 +663,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             if cfg.always_sync || remapped || uncompared {
                 synced = true;
                 let read = monotonic_ns();
-                events.push(Event::new(read, Source::ProcPoll, Body::VmaSync { vmas: vmas.clone(), started_ns: ts }));
+                let snapshot = VmaSnapshot { vmas: vmas.clone(), started_ns: ts, calls };
+                events.push(Event::new(read, Source::ProcPoll, Body::VmaSync(Box::new(snapshot))));
             }
             st.vmas = vmas;
             st.warned = false;
