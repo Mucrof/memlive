@@ -269,6 +269,13 @@ pub mod programs {
     pub fn removed_code() -> Option<&'static str> {
         crate::built!("MLV_REMOVED_CODE")
     }
+
+    /// `split_code.c`: a program with debug information whose function
+    /// `split_work` lies in two ranges of code, its rarely run part moved
+    /// away, for the same tests.
+    pub fn split_code() -> Option<&'static str> {
+        crate::built!("MLV_SPLIT_CODE")
+    }
 }
 
 /// Writes the skip's line, or panics when the run expects `need`.

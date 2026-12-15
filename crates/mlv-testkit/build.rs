@@ -75,4 +75,8 @@ fn main() {
     // nothing calls it.
     let removed: &[&str] = &["-g", "-O1", "-ffunction-sections", "-Wl,--gc-sections"];
     build("MLV_REMOVED_CODE", "removed-code", "programs/removed_code.c", &[removed], &out);
+    // A function whose rarely run part the compiler moves away, which GCC
+    // does at -O2 by default for x86 only.
+    let split: &[&str] = &["-g", "-O2", "-freorder-blocks-and-partition"];
+    build("MLV_SPLIT_CODE", "split-code", "programs/split_code.c", &[split], &out);
 }

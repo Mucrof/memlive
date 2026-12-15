@@ -61,6 +61,7 @@ use blazesym::symbolize::cache::{self, Cache};
 use blazesym::symbolize::source::{Elf, Process, Source};
 use blazesym::symbolize::{CodeInfo, Input, Sym, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
+use mlv_core::symbols::bare_name;
 use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource, SourceLine};
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
@@ -409,19 +410,48 @@ fn names_elsewhere(
     }
 }
 
-/// The name of the function at `offset` in the file at `path`.
+/// The source at `offset` in the file at `path`.
 ///
-/// A function the debug information places at address 0 is one the linker
-/// removed: GNU ld and LLD write 0 for the address of code they discard.
-/// Its range then covers the start of the file, where the ELF header lies,
-/// and in a small program the first functions too, such as `_start`, which
-/// has no debug information of its own. Such an answer is asked again of
-/// the symbol table alone, which names only code the file holds.
+/// blazesym says that a function starts at address 0 in two cases:
+///
+/// - the linker removed it: GNU ld and LLD write 0 for the address of code
+///   they discard. Its range then covers the start of the file, where the
+///   ELF header lies, and in a small program the first functions too, such
+///   as `_start`, which has no debug information of its own;
+/// - its code lies in two ranges, as GCC moves a function's rarely run part
+///   to a section of its own at `-O2` (`main.cold`), and its debug
+///   information then gives it no single start.
+///
+/// The symbol table, which names only code the file holds, tells them
+/// apart. Where it names the same function (see [`same_function`]), the
+/// answer stands, with its files, lines and inlined functions, under the
+/// table's name, which can be the fuller; elsewhere the symbol table's
+/// name, or none, is taken.
 fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
     match symbol_at(symbolizer, path, offset, true)? {
-        (0, _) => symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0).map(|(_, name)| name),
-        (_, name) => Some(name),
+        (0, named) => {
+            let (_, table) = symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0)?;
+            if !same_function(named.function(), table.function()) {
+                return Some(table);
+            }
+            let mut lines = named.lines().to_vec();
+            if let Some(own) = lines.last_mut() {
+                own.function = table.function().clone();
+            }
+            FrameName::new(lines)
+        }
+        (_, named) => Some(named),
     }
+}
+
+/// Whether `debug`, the name the debug information gives a function, and
+/// `table`, the symbol table's, name the same function: alike, or alike
+/// without parameters and template arguments, or the table's then ends with
+/// the other's, as for a member function the debug information names
+/// alone (`_M_run` for `std::thread::_State_impl<…>::_M_run()`).
+fn same_function(debug: &str, table: &str) -> bool {
+    let (debug, table) = (bare_name(debug), bare_name(table));
+    table == debug || table.strip_suffix(&debug).is_some_and(|scope| scope.ends_with("::"))
 }
 
 /// The address in the file at `path` where the function holding `offset`
@@ -650,6 +680,37 @@ mod tests {
         }
         assert_eq!(name_at(&symbolizer, path, 0x10), None);
         assert_eq!(name_at(&symbolizer, path, start).as_ref().map(|n| &**n.function()), Some("_start"));
+    }
+
+    /// A function whose rarely run part the compiler moved away lies in two
+    /// ranges of code, and blazesym says it starts at address 0, as it says
+    /// of a function the linker removed. Its frames keep their file and
+    /// line: the symbol table names the same function there.
+    #[test]
+    fn a_function_in_two_ranges_keeps_its_lines() {
+        use object::{Object, ObjectSymbol};
+        let Some(path) = mlv_testkit::programs::split_code() else { return };
+        let path = Path::new(path);
+        let data = std::fs::read(path).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        assert!(file.symbols().any(|s| s.name() == Ok("split_work.cold")), "the rarely run part moved away");
+        let work = file.symbols().find(|s| s.name() == Ok("split_work")).expect("split_work").address();
+        let offset = crate::frameless::file_offset(&file, work).expect("split_work loaded") + 4;
+        let symbolizer = Symbolizer::new();
+        let said = symbol_at(&symbolizer, path, offset, true).map(|(at, _)| at);
+        assert_eq!(said, Some(0), "blazesym gives a function in two ranges no start");
+        let named = name_at(&symbolizer, path, offset).expect("named");
+        let own = named.lines().last().unwrap();
+        assert_eq!(&*own.function, "split_work");
+        assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+    }
+
+    #[test]
+    fn functions_are_the_same_by_their_names_however_qualified() {
+        assert!(same_function("make_vector(unsigned long)", "make_vector(unsigned long)"));
+        let member = "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run()";
+        assert!(same_function("_M_run", member));
+        assert!(!same_function("never_called", "_start") && !same_function("run", member));
     }
 
     #[test]
