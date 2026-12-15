@@ -53,6 +53,21 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_ALLOC_WITH_THE_AGENT: &str =
     "the agent reports every call: --min-alloc applies to uprobes, and to what `memlive record --level filtered` keeps";
 
+/// Sends `msg`, what the collectors say as they start, without waiting for
+/// room in the pipeline. Nothing reads the pipeline until they have started,
+/// and the readers started first may have filled it already: the agent's
+/// reader sends hundreds of messages a second for a program that allocates
+/// at a steady pace. Waiting, memlive would never start, and the program
+/// would wait for room in the agent's rings. Where there is no room, a
+/// thread of its own waits for it. An event keeps its time, by which the
+/// sequencer puts it in its place.
+fn send_unblocked(tx: &mpsc::SyncSender<Message>, msg: Message) {
+    if let Err(mpsc::TrySendError::Full(msg)) = tx.try_send(msg) {
+        let tx = tx.clone();
+        let _ = std::thread::Builder::new().name("mlv-setup".into()).spawn(move || tx.send(msg));
+    }
+}
+
 /// Loads the preload agent into running process `pid` when attaching as
 /// root. It is not loaded when:
 ///
@@ -71,9 +86,7 @@ const MIN_ALLOC_WITH_THE_AGENT: &str =
 /// would see. Returns the agent once loaded, and whether memlive said what
 /// traces the allocations in its stead.
 fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (Option<mlv_trace::agent::Agent>, bool) {
-    let warn = |text: String| {
-        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
-    };
+    let warn = |text: String| send_unblocked(tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
     // What neither the agent nor uprobes would see, whichever traces the
@@ -273,9 +286,7 @@ fn start_tracer(
     let via = poll.via;
     let root = unsafe { libc::geteuid() } == 0;
     let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
-    let warn = |text: String| {
-        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
-    };
+    let warn = |text: String| send_unblocked(tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
     // Without eBPF at all, as root. An agent not loaded said so already, with
     // what traces the allocations then; without root the header says why.
     let untraced = |why: &str| {
@@ -706,7 +717,7 @@ impl Collectors {
                 "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
                  until collection stops"
             );
-            let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+            send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
         }
         // eBPF first, so that nothing the target does from the first /proc
         // snapshot on is missed. A child followed from its fork is traced by
@@ -788,7 +799,7 @@ impl Collectors {
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
-                    let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
+                    send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
                 }
                 Some(l.held.release()?)
             }
@@ -841,8 +852,10 @@ impl Collectors {
         // How changes are collected, from the start: the ledger keeps it,
         // and a change later.
         let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
-        let _ =
-            tx.send(Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]));
+        send_unblocked(
+            &tx,
+            Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]),
+        );
         let focus = Arc::new(Focus::default());
         cfg.publish_maps = Some(maps.clone());
         // Residency first: it opens pagemap now, so a permission problem is
@@ -1071,4 +1084,27 @@ pub(super) fn watch(
         say!("replay them together with: memlive replay {}", files.join(" "));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Into a pipeline that is full and that nothing reads yet, a message
+    /// goes without its sender waiting, once there is room.
+    #[test]
+    fn what_the_collectors_say_as_they_start_does_not_wait_for_room() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let say = |ts, text: &str| Message::warning(ts, mlv_core::Collector::Setup, text);
+        send_unblocked(&tx, say(1, "first"));
+        let started = std::time::Instant::now();
+        send_unblocked(&tx, say(2, "second"));
+        assert!(started.elapsed() < Duration::from_secs(1), "it waited");
+        let times = |m: Message| match m {
+            Message::Events(events) => events[0].ts_ns,
+            _ => 0,
+        };
+        let got: Vec<u64> = (0..2).map(|_| times(rx.recv_timeout(Duration::from_secs(5)).expect("sent"))).collect();
+        assert_eq!(got, [1, 2]);
+    }
 }
