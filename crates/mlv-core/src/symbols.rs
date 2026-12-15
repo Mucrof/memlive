@@ -69,12 +69,47 @@ pub trait SymbolFinder: Send + Sync {
     fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch;
 }
 
-/// A short form of a C++ or Rust function name for tables: no argument list.
+/// A short form of a C++ or Rust function name for tables: no parameter
+/// list, nor what follows it (`const`, `[clone .cold]`). The list is the
+/// parentheses that close the name, not the first ones: a name holds others
+/// before it, in its template arguments (`_State_impl<…{lambda()#1}…>::_M_run()`)
+/// and in an operator's own name (`operator()`), which stay.
 pub fn short_name(name: &str) -> &str {
-    match name.find('(') {
-        Some(i) if i > 0 => &name[..i],
-        _ => name,
+    let mut s = name.trim_end();
+    loop {
+        let before = s.len();
+        // GCC's suffix for a copy of a function it changed (`.cold`,
+        // `.constprop.0`, `.isra.0`), then a trailing qualifier.
+        if let Some(i) = s.rfind(" [clone ").filter(|_| s.ends_with(']')) {
+            s = &s[..i];
+        }
+        for q in [" const", " volatile", " &&", " &", " noexcept"] {
+            s = s.strip_suffix(q).unwrap_or(s);
+        }
+        if s.len() == before {
+            break;
+        }
     }
+    let Some(body) = s.strip_suffix(')') else { return s };
+    let mut depth = 1;
+    for (i, c) in body.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => {
+                depth -= 1;
+                if depth == 0 {
+                    let head = &body[..i];
+                    // `operator()` is a name, not a call.
+                    let operator = head
+                        .strip_suffix("operator")
+                        .is_some_and(|before| !before.ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+                    return if head.is_empty() || operator { s } else { head };
+                }
+            }
+            _ => {}
+        }
+    }
+    s
 }
 
 /// The name of a demangled function or variable without its parameters,
@@ -166,6 +201,33 @@ pub fn named(demangled: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_lose_the_parameters_that_close_them() {
+        let cases = [
+            ("make_node(int)", "make_node"),
+            ("malloc", "malloc"),
+            ("Cache::grow() const", "Cache::grow"),
+            ("make_string[abi:cxx11](unsigned long)", "make_string[abi:cxx11]"),
+            ("make_vector(unsigned long) [clone .cold]", "make_vector"),
+            ("operator new(unsigned long)", "operator new"),
+            ("operator()", "operator()"),
+            ("main::{lambda()#1}::operator()() const", "main::{lambda()#1}::operator()"),
+            ("my_operator()", "my_operator"),
+            ("__invoke_impl<void, main()::<lambda()> >", "__invoke_impl<void, main()::<lambda()> >"),
+            (
+                "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run()",
+                "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run",
+            ),
+            ("(anonymous namespace)::grow(void (*)(int))", "(anonymous namespace)::grow"),
+            ("(anonymous namespace)::pool", "(anonymous namespace)::pool"),
+            ("(unbalanced", "(unbalanced"),
+            ("unbalanced)", "unbalanced)"),
+        ];
+        for (name, short) in cases {
+            assert_eq!(short_name(name), short, "{name}");
+        }
+    }
 
     #[test]
     fn names_lose_their_parameters_templates_and_return_types() {
