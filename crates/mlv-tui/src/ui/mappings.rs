@@ -86,6 +86,6 @@ const MADE_BY_FROM: u16 = 140;
 fn made_by(app: &App, addr: u64) -> String {
     let view = app.view();
     view.origin_at(addr)
-        .map(|o| clip(&format!("{} {}", o.call.name(), call_site_name(view, o.stack)), MADE_BY_WIDTH - 1))
+        .map(|o| clip(&format!("{} {}", view.call_name(o), call_site_name(view, o.stack)), MADE_BY_WIDTH - 1))
         .unwrap_or_default()
 }

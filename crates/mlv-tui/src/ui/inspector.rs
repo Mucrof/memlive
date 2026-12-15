@@ -436,7 +436,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
     let mut lines = vec![
         kv(
             "made by",
-            clip(&format!("{} in {}", o.call.name(), call_site_name(view, o.stack)), width.saturating_sub(8)),
+            clip(&format!("{} in {}", view.call_name(o), call_site_name(view, o.stack)), width.saturating_sub(8)),
         ),
         kv(
             "",

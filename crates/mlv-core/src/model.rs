@@ -1092,6 +1092,16 @@ impl Model {
         self.origins.range(..=addr).next_back().map(|(_, o)| o).filter(|o| o.end > addr)
     }
 
+    /// The name of the call that made the memory of `o`. A System V segment
+    /// comes as memory mapped, as `shmat` maps it, and the mapping there is
+    /// named after the segment (see [`Vma::attached_at`]).
+    pub fn call_name(&self, o: &Origin) -> &'static str {
+        match o.call {
+            MapCall::Mmap if self.vma_at(o.start).is_some_and(|v| v.attached_at().is_some()) => "shmat",
+            call => call.name(),
+        }
+    }
+
     /// The origins of the memory in `[start, end)`, in address order (see
     /// [`Origin`]).
     pub fn origins_in(&self, start: u64, end: u64) -> impl Iterator<Item = &Origin> {
@@ -2115,6 +2125,15 @@ mod tests {
         heap.name = Some("[heap]".into());
         m.apply(call(30, 6, Body::map(heap)));
         assert_eq!(m.origin_at(0x51000).map(|o| o.call), Some(MapCall::Brk));
+        // A System V segment, which shmat maps: named after it.
+        let mut segment = anon(0x60000, 0x64000, "rw-s");
+        (segment.name, segment.inode) = (Some("/SYSV00000000 (deleted)".into()), 9);
+        m.apply(call(35, 7, Body::map(segment)));
+        let name = |m: &Model, addr| m.origin_at(addr).map(|o| m.call_name(o));
+        assert_eq!(
+            [name(&m, 0x62000), name(&m, 0x51000), name(&m, 0x1000)],
+            [Some("shmat"), Some("brk"), Some("mmap")]
+        );
         // A new program: nothing of the old one is left.
         m.apply(at(40, Body::unmap(0, u64::MAX)));
         assert!(origins(&m).is_empty());

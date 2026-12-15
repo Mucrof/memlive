@@ -145,7 +145,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("c  C", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
         key("", "sharing / site / thread / arena / block age / block size: c the next, C the previous"),
         key("", "site: each heap block by the code that allocated it, and memory outside the allocator by the"),
-        key("", "code that mapped it (mmap, mremap, brk), when that call was traced; the inspector's \"made by\""),
+        key(
+            "",
+            "code that mapped it (mmap, mremap, brk, shmat), when that call was traced; the inspector's \"made by\"",
+        ),
         key("", "and the Mappings tab name it, the Events tab follows each change with it (←)"),
         key("", "block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
         key("", "last second, 10 s, minute, or longer ago; up to 64 B, 1 KiB, 128 KiB, or larger"),
