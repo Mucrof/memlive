@@ -71,7 +71,7 @@ pub(super) fn export(
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
-            Some(mlv_format::export::pprof_window(player.model().heap(), &w, unix_ns(w.from_ns))?)
+            Some(mlv_format::export::pprof_window(player.model(), &w, unix_ns(w.from_ns))?)
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;

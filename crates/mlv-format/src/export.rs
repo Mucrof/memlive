@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::io::Write;
 
 use anyhow::{Context, Result};
-use mlv_core::heap::{Heap, StackId, TCACHE_STRUCT, WALKED};
+use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
 use mlv_core::{Body, Event, Model};
 
 use crate::player::Player;
@@ -84,14 +84,33 @@ impl Strings {
 }
 
 /// A profile with the given sample types (name, unit) and, per call stack,
-/// one value of each; names of frames from `heap`.
+/// one value of each; names of frames from `model`'s heap, the files they
+/// lie in from its mappings.
+///
+/// - One location per distinct frame address. Its lines are the functions
+///   of the frame's source, innermost first, each at its line: pprof's own
+///   order for functions inlined at an address, in which "the last entry
+///   represents the caller into which the preceding entries were inlined".
+///   A frame not named stands as its address.
+/// - One function per name and file, with its file's path.
+/// - One mapping per file mapping that holds a frame, as the model has it
+///   at the profile's moment, marked as having functions, file names, line
+///   numbers and inlined frames, so that pprof does not name them again.
+///   Its build ID is read from the file at its path if that file is still
+///   the one mapped (see [`build_id`]). A program that executed another
+///   while watched gets none: the stacks of the program before would be
+///   given the files of the one after.
+/// - A stack cut at the frames kept ends in a location of its own, with no
+///   address, named "[cut at N frames]": pprof shows the cut where the
+///   missing callers would be.
 fn profile(
-    heap: &Heap,
+    model: &Model,
     types: &[(&str, &str)],
     samples: &[(StackId, Vec<u64>)],
     time_ns: u64,
     duration_ns: u64,
 ) -> Vec<u8> {
+    let heap = model.heap();
     let mut strings = Strings::new();
     let mut out = Vec::new();
     // sample_type = 1
@@ -101,36 +120,33 @@ fn profile(
         int_field(&mut vt, 2, strings.get(unit));
         bytes_field(&mut out, 1, &vt);
     }
-    // One location per distinct frame address, one function per name. A
-    // stack cut at the frames kept ends in a location of its own, with no
-    // address, named "[cut at N frames]": pprof shows the cut where the
-    // missing callers would be.
-    let mut locations: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut cuts: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut functions: HashMap<String, u64> = HashMap::new();
-    let mut loc_function: Vec<(u64, u64, u64)> = Vec::new(); // (id, address, function id)
+    let mut ids = Ids { with_mappings: model.execs().is_empty(), ..Ids::default() };
     for (id, values) in samples {
         let mut loc_ids = Vec::new();
         if let Some(st) = heap.stack(*id) {
             for (i, &addr) in st.frames.iter().enumerate() {
-                let next = (locations.len() + cuts.len()) as u64 + 1;
-                let loc = *locations.entry(addr).or_insert_with(|| {
-                    let name = st.name(i).map(|n| n.to_string()).unwrap_or_else(|| format!("{addr:#x}"));
-                    let next_fn = functions.len() as u64 + 1;
-                    let f = *functions.entry(name).or_insert(next_fn);
-                    loc_function.push((next, addr, f));
-                    next
-                });
-                loc_ids.push(loc);
+                if let Some(&loc) = ids.at.get(&addr) {
+                    loc_ids.push(loc);
+                    continue;
+                }
+                let mut lines: Vec<(u64, u64)> =
+                    st.source(i).map(|l| (ids.function(l.function, l.file.map(|f| &**f)), u64::from(l.line))).collect();
+                if lines.is_empty() {
+                    lines.push((ids.function(&format!("{addr:#x}"), None), 0));
+                }
+                let mapping = ids.mapping(model, addr);
+                loc_ids.push(ids.location(addr, mapping, lines));
             }
             if st.cut {
-                let next = (locations.len() + cuts.len()) as u64 + 1;
-                let loc = *cuts.entry(st.frames.len()).or_insert_with(|| {
-                    let next_fn = functions.len() as u64 + 1;
-                    let f = *functions.entry(format!("[cut at {} frames]", st.frames.len())).or_insert(next_fn);
-                    loc_function.push((next, 0, f));
-                    next
-                });
+                let loc = match ids.cuts.get(&st.frames.len()) {
+                    Some(&loc) => loc,
+                    None => {
+                        let lines = vec![(ids.function(&format!("[cut at {} frames]", st.frames.len()), None), 0)];
+                        let loc = ids.location(0, 0, lines);
+                        ids.cuts.insert(st.frames.len(), loc);
+                        loc
+                    }
+                };
                 loc_ids.push(loc);
             }
         }
@@ -139,23 +155,52 @@ fn profile(
         packed_field(&mut sample, 2, values);
         bytes_field(&mut out, 2, &sample);
     }
-    for (id, addr, f) in loc_function {
+    // mapping = 3
+    for mapping in &ids.mappings {
+        let mut m = Vec::new();
+        int_field(&mut m, 1, mapping.id);
+        int_field(&mut m, 2, mapping.start);
+        int_field(&mut m, 3, mapping.end);
+        int_field(&mut m, 4, mapping.offset);
+        int_field(&mut m, 5, strings.get(&mapping.path));
+        if let Some(build) = &mapping.build {
+            int_field(&mut m, 6, strings.get(build));
+        }
+        for has in 7..=10 {
+            int_field(&mut m, has, 1);
+        }
+        bytes_field(&mut out, 3, &m);
+    }
+    // location = 4
+    for location in &ids.locations {
         let mut loc = Vec::new();
-        int_field(&mut loc, 1, id);
-        int_field(&mut loc, 3, addr);
-        let mut line = Vec::new();
-        int_field(&mut line, 1, f);
-        bytes_field(&mut loc, 4, &line);
+        int_field(&mut loc, 1, location.id);
+        if location.mapping != 0 {
+            int_field(&mut loc, 2, location.mapping);
+        }
+        int_field(&mut loc, 3, location.addr);
+        for &(f, number) in &location.lines {
+            let mut line = Vec::new();
+            int_field(&mut line, 1, f);
+            if number != 0 {
+                int_field(&mut line, 2, number);
+            }
+            bytes_field(&mut loc, 4, &line);
+        }
         bytes_field(&mut out, 4, &loc);
     }
-    let mut by_id: Vec<(String, u64)> = functions.into_iter().collect();
-    by_id.sort_by_key(|(_, id)| *id);
-    for (name, id) in by_id {
+    // function = 5
+    let mut by_id: Vec<(&(String, Option<String>), &u64)> = ids.functions.iter().collect();
+    by_id.sort_by_key(|(_, id)| **id);
+    for ((name, file), id) in by_id {
         let mut f = Vec::new();
-        int_field(&mut f, 1, id);
-        let n = strings.get(&name);
+        int_field(&mut f, 1, *id);
+        let n = strings.get(name);
         int_field(&mut f, 2, n);
         int_field(&mut f, 3, n);
+        if let Some(file) = file {
+            int_field(&mut f, 4, strings.get(file));
+        }
         bytes_field(&mut out, 5, &f);
     }
     for s in &strings.table {
@@ -164,6 +209,103 @@ fn profile(
     int_field(&mut out, 9, time_ns);
     int_field(&mut out, 10, duration_ns);
     out
+}
+
+/// The ids a profile gives its locations, functions and mappings, from 1,
+/// with what each holds.
+#[derive(Default)]
+struct Ids {
+    /// Whether frames get the mappings that hold them (see [`profile`]).
+    with_mappings: bool,
+    /// The location of each frame address, and of each stack cut at so many
+    /// frames.
+    at: BTreeMap<u64, u64>,
+    cuts: BTreeMap<usize, u64>,
+    locations: Vec<Location>,
+    functions: HashMap<(String, Option<String>), u64>,
+    /// The mapping of each mapping's start.
+    mapping_at: BTreeMap<u64, u64>,
+    mappings: Vec<Mapping>,
+}
+
+/// A location of a profile: a frame's address, and its lines, each a
+/// function's id and its line (0 where not known).
+struct Location {
+    id: u64,
+    addr: u64,
+    /// The mapping that holds the address; 0 for none.
+    mapping: u64,
+    lines: Vec<(u64, u64)>,
+}
+
+/// A mapping of a profile: a file mapped from `offset` at `[start, end)`.
+struct Mapping {
+    id: u64,
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: String,
+    build: Option<String>,
+}
+
+impl Ids {
+    fn location(&mut self, addr: u64, mapping: u64, lines: Vec<(u64, u64)>) -> u64 {
+        let id = self.locations.len() as u64 + 1;
+        if addr != 0 {
+            self.at.insert(addr, id);
+        }
+        self.locations.push(Location { id, addr, mapping, lines });
+        id
+    }
+
+    fn function(&mut self, name: &str, file: Option<&str>) -> u64 {
+        let next = self.functions.len() as u64 + 1;
+        *self.functions.entry((name.to_string(), file.map(str::to_string))).or_insert(next)
+    }
+
+    /// The mapping of the file mapping that holds the return address
+    /// `addr` in `model`, or 0.
+    fn mapping(&mut self, model: &Model, addr: u64) -> u64 {
+        if !self.with_mappings {
+            return 0;
+        }
+        let Some(v) = model.vma_at(addr.saturating_sub(1)) else { return 0 };
+        let Some(path) = v.name.as_deref().filter(|p| p.starts_with('/') && v.inode != 0) else { return 0 };
+        if let Some(&id) = self.mapping_at.get(&v.start) {
+            return id;
+        }
+        let id = self.mappings.len() as u64 + 1;
+        let build = build_id(path, v.dev, v.inode);
+        let (start, end, offset, path) = (v.start, v.end, v.offset, path.to_string());
+        self.mappings.push(Mapping { id, start, end, offset, path, build });
+        self.mapping_at.insert(v.start, id);
+        id
+    }
+}
+
+/// The GNU build ID of the file at `path`, in hexadecimal, if that file is
+/// still the one a mapping held: a regular file of device `dev` and inode
+/// `inode`. On another machine, or after a rebuild, there is none. Only the
+/// ELF headers and the note that holds it are read; a path that is no
+/// regular file is not opened, as a FIFO would make the export wait.
+fn build_id(path: &str, dev: (u32, u32), inode: u64) -> Option<String> {
+    use object::Object as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.ino() != inode || device(meta.dev()) != dev {
+        return None;
+    }
+    let data = object::ReadCache::new(std::fs::File::open(path).ok()?);
+    let id = object::File::parse(&data).ok()?.build_id().ok()??;
+    Some(id.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The major and minor numbers of device `dev`, as Linux encodes them and
+/// /proc's maps show them.
+fn device(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major as u32, minor as u32)
 }
 
 /// The live heap of `model` as an uncompressed pprof profile, taken at
@@ -178,7 +320,7 @@ pub fn pprof_profile(model: &Model, unix_ns: u64) -> Vec<u8> {
         .map(|(id, t)| (*id, vec![t.live_count, t.live_bytes]))
         .collect();
     stacks.sort_by_key(|(id, _)| *id);
-    profile(heap, &[("inuse_objects", "count"), ("inuse_space", "bytes")], &stacks, unix_ns, 0)
+    profile(model, &[("inuse_objects", "count"), ("inuse_space", "bytes")], &stacks, unix_ns, 0)
 }
 
 /// What a call stack allocated in a window of time (see [`window`]).
@@ -235,20 +377,20 @@ pub fn window(player: &mut Player, from: u64, to: u64) -> Result<Window> {
 
 /// A window as an uncompressed pprof profile with four sample types, as Go
 /// heap profiles have them: blocks and bytes allocated in the window, and
-/// those of them still live at its end. Names come from `heap`. The window
-/// starts at `start_unix_ns`, its start in nanoseconds since the Unix
+/// those of them still live at its end. Names come from `model`'s heap. The
+/// window starts at `start_unix_ns`, its start in nanoseconds since the Unix
 /// epoch.
-pub fn pprof_window_profile(heap: &Heap, w: &Window, start_unix_ns: u64) -> Vec<u8> {
+pub fn pprof_window_profile(model: &Model, w: &Window, start_unix_ns: u64) -> Vec<u8> {
     let samples: Vec<(StackId, Vec<u64>)> =
         w.stacks.iter().map(|(id, t)| (*id, vec![t.alloc_count, t.alloc_bytes, t.live_count, t.live_bytes])).collect();
     let types =
         [("alloc_objects", "count"), ("alloc_space", "bytes"), ("inuse_objects", "count"), ("inuse_space", "bytes")];
-    profile(heap, &types, &samples, start_unix_ns, w.to_ns - w.from_ns)
+    profile(model, &types, &samples, start_unix_ns, w.to_ns - w.from_ns)
 }
 
 /// A window as a gzipped pprof profile.
-pub fn pprof_window(heap: &Heap, w: &Window, start_unix_ns: u64) -> Result<Vec<u8>> {
-    gzip(&pprof_window_profile(heap, w, start_unix_ns))
+pub fn pprof_window(model: &Model, w: &Window, start_unix_ns: u64) -> Result<Vec<u8>> {
+    gzip(&pprof_window_profile(model, w, start_unix_ns))
 }
 
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -810,6 +952,90 @@ mod tests {
             packed_field(&mut sample, 1, locations);
             assert!(p.windows(sample.len()).any(|w| w == sample), "a sample at {locations:?}");
         }
+    }
+
+    /// A frame whose helper was inlined has one location, whose lines are
+    /// the helper's then its caller's, innermost first, each at its line;
+    /// each function carries its file.
+    #[test]
+    fn a_frame_with_an_inlined_function_has_a_line_for_each() {
+        let mut m = Model::default();
+        let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Agent, body };
+        m.apply(ev(Body::HeapTraced { from_start: false }));
+        let at = |function: &str, file: &str, line| mlv_core::SourceLine {
+            function: function.into(),
+            file: Some(file.into()),
+            line,
+        };
+        let inlined =
+            mlv_core::FrameName::new(vec![at("make_node(int)", "/src/node.h", 12), at("build()", "/src/tree.cc", 57)]);
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000], cut: false }));
+        m.apply(ev(Body::StackNames { id: 1, names: vec![inlined.unwrap(), "main".into()] }));
+        m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
+        let p = pprof_profile(&m, 5);
+        let mut location = Vec::new();
+        int_field(&mut location, 1, 1);
+        int_field(&mut location, 3, 0x1000);
+        for (function, number) in [(1, 12), (2, 57)] {
+            let mut line = Vec::new();
+            int_field(&mut line, 1, function);
+            int_field(&mut line, 2, number);
+            bytes_field(&mut location, 4, &line);
+        }
+        let mut expected = Vec::new();
+        bytes_field(&mut expected, 4, &location);
+        assert!(p.windows(expected.len()).any(|w| w == expected), "the frame's location, with two lines");
+        let text = String::from_utf8_lossy(&p);
+        assert!(text.contains("/src/node.h") && text.contains("/src/tree.cc"), "the functions' files");
+    }
+
+    /// A frame in a file mapping gets that mapping, with the file's build
+    /// ID while the file at its path is the one mapped; frames of a program
+    /// that executed another get none.
+    #[test]
+    fn frames_get_the_mappings_that_hold_them() {
+        use std::os::unix::fs::MetadataExt as _;
+        let exe = std::env::current_exe().unwrap();
+        let (meta, path) = (std::fs::metadata(&exe).unwrap(), exe.to_str().unwrap());
+        let build = build_id(path, device(meta.dev()), meta.ino()).expect("the test binary's build ID");
+        assert!(build.len() >= 16 && build.bytes().all(|b| b.is_ascii_hexdigit()), "{build}");
+        assert_eq!(build_id(path, device(meta.dev()), meta.ino() + 1), None, "another file at the path");
+        assert_eq!(build_id("/dev/null", (1, 3), 4), None, "no regular file");
+        let profile = |exec: bool| {
+            let mut m = Model::default();
+            let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Agent, body };
+            let perms = mlv_core::Perms::parse("r-xp").unwrap();
+            let kind = mlv_core::vma::classify(perms, meta.ino(), Some(path));
+            let (dev, inode, name) = (device(meta.dev()), meta.ino(), Some(path.into()));
+            m.apply(ev(Body::map(mlv_core::Vma {
+                start: 0x1000,
+                end: 0x3000,
+                perms,
+                offset: 0x4000,
+                dev,
+                inode,
+                name,
+                kind,
+            })));
+            if exec {
+                m.apply(ev(Body::Exec { name: "next".into() }));
+            }
+            m.apply(ev(Body::HeapTraced { from_start: false }));
+            m.apply(ev(Body::Stack { id: 1, frames: vec![0x1010, 0x9000], cut: false }));
+            m.apply(ev(Body::StackNames { id: 1, names: vec!["make_thing".into(), "main".into()] }));
+            m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
+            pprof_profile(&m, 5)
+        };
+        let p = profile(false);
+        let text = String::from_utf8_lossy(&p);
+        assert!(text.contains(path) && text.contains(&build), "the mapping's file and build ID");
+        let mut location = Vec::new();
+        int_field(&mut location, 1, 1);
+        int_field(&mut location, 2, 1);
+        int_field(&mut location, 3, 0x1010);
+        assert!(p.windows(location.len()).any(|w| w == location), "the frame's location in mapping 1");
+        let p = profile(true);
+        assert!(!String::from_utf8_lossy(&p).contains(path), "no mapping after an exec");
     }
 
     #[test]
