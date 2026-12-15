@@ -593,15 +593,21 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     let _alone = alone();
+    let seconds = common::storm_seconds(1);
+    let storm = Duration::from_secs(seconds.parse().unwrap());
+    let started = Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
-        .args(["mmap-storm", "2", &common::storm_seconds(1)])
+        .args(["mmap-storm", "2", &seconds, "until-told"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("starting the testbed");
+    let mut storming = child.stdin.take();
     let pid = child.id();
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
     let tracer = Tracer::start(pid, cfg, tx, None).expect("starting eBPF tracing");
+    let traced = Instant::now();
     let mut p = Pipeline::new();
     p.feed(vec![snapshot(pid)], false);
     let mut quiet = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -614,16 +620,24 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
     // The storm's workers start before tracing does. The other threads
     // are the main one and the short-lived ones it starts and names.
     let mut brief = std::collections::HashSet::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut quiet_since = None;
-    // The names of the last stacks follow within a second of the end.
-    while quiet_since.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(2)) {
-        assert!(Instant::now() < deadline, "the testbed never went quiet");
-        if quiet_since.is_none() && quiet_rx.try_recv().is_ok() {
-            quiet_since = Some(Instant::now());
+    let deadline = traced + Duration::from_secs(120) + 3 * storm;
+    let (mut went_quiet, mut last_batch) = (false, Instant::now());
+    // Tracing starts while the storm runs. The emulated arm64 machine takes
+    // seconds to start it, and longer than the whole storm when its host
+    // is busy: so the storm goes on for its time after tracing started.
+    // Its input's end stops it. Then the test reads until nothing has come
+    // for 2 s: a slow machine's reader falls seconds behind the storm, and
+    // the names of the last stacks follow within a second of them.
+    while !went_quiet || last_batch.elapsed() < Duration::from_secs(2) {
+        let late = if went_quiet { "the events never stopped coming" } else { "the testbed never went quiet" };
+        assert!(Instant::now() < deadline, "{late}");
+        if traced.elapsed() >= storm {
+            drop(storming.take());
         }
+        went_quiet = went_quiet || quiet_rx.try_recv().is_ok();
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Message::Events(batch)) => {
+                last_batch = Instant::now();
                 for e in &batch {
                     if let mlv_core::Body::ThreadRename { tid, name } | mlv_core::Body::ThreadStart { tid, name } =
                         &e.body
@@ -675,7 +689,10 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
         }
         *sites.entry(site).or_default() += 1;
     }
-    eprintln!("{changes} changes of the address space; the storm's call sites: {sites:?}");
+    eprintln!(
+        "{changes} changes of the address space, traced from {:.1?} into the storm; the storm's call sites: {sites:?}",
+        traced - started
+    );
     assert!(changes > 1000, "only {changes} changes");
     assert!(
         !map_sites.is_empty() && map_sites.keys().all(|s| s.starts_with("mlv_testbed::")),
