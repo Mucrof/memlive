@@ -306,6 +306,7 @@ else the mapping.
 | `1` to `8`, Tab, Shift+Tab | switch tabs (`8` is Help, as is `?`) |
 | `s` (Mappings) | sort by address, size, RSS or swap; Enter shows the mapping on the map |
 | `s` (Sites) | sort by live bytes, live blocks, allocations, temporary allocations, growth since the baseline, or growth rate (the sites that only grow first); Enter shows the site on the map, `l` `h` open and close its call paths |
+| `L` (Sites) | split every site by line, where the program has debug information, and join them again |
 | `f` (Events) | filter by kind, thread, address range or the cursor's cell; Esc clears it |
 | `P` | the next process, with `-f` |
 | Esc | cancel a prompt, clear the message |
@@ -402,6 +403,10 @@ Every malloc, free and realloc, with its call stack and thread.
   first the sites that only grow, the usual sign of a leak. A program that
   allocates through a wrapper of its own shows its blocks as the
   wrapper's: see [Allocation sites](#allocation-sites).
+- **Lines.** With debug information (`-g`), each frame of a stack names
+  the functions whose code is there, those the compiler inlined
+  included, each at its file and line. The inspector gives each a row:
+  `make_node (inlined) node.h:12`, then `build tree.cc:57`.
 - **Arenas**, glibc's separate heaps, get statistics in the Stats tab:
   bloat (free memory still in RAM), fragmentation, and how much of the
   bloat `malloc_trim(0)` would give back.
@@ -664,7 +669,7 @@ you share a recording.
 
 | Format | What it writes |
 |---|---|
-| `pprof` | the live heap per call stack; with `--range`, what was allocated in the window and how much of it is still live at its end |
+| `pprof` | the live heap per call stack; with `--range`, what was allocated in the window and how much of it is still live at its end. Frames carry their files, lines and inlined functions (`pprof -list FUNCTION` shows the bytes by line), and the files mapped, with their build IDs |
 | `chrome` | counters, threads and marks over time, as JSON for Perfetto or `chrome://tracing` |
 | `csv` | the mappings and the live blocks |
 | `jsonl` | the events, one JSON object per line, for scripts |
@@ -742,6 +747,16 @@ memlive run --site-skip xmalloc --site-skip xstrdup -- ./prog
 - A recording keeps the names of the call stacks, not the option: give it
   to `replay` and `export` again, with the same or other prefixes. Help's
   first page lists the prefixes in use.
+
+With debug information, the site is chosen among the functions the
+compiler inlined too. A helper of the program inlined into its caller is
+a site of its own, while the standard library's inlined code is passed
+over, by its name or by its file (`/include/c++/`, Rust's library). Two
+allocations in one function make one site, as in pprof. `L` in the Sites
+tab splits every site by line (`build tree.cc:57`) for the map's colors,
+solo, the Sites tab, its call paths and the leak scan, and `L` again
+joins them. The growth curves stay by function. The recording keeps the
+lines, so a replay shows them on a machine without the program.
 
 ### For a program memlive starts with the agent
 

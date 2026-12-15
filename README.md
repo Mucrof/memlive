@@ -19,10 +19,11 @@ describes each key as it is pressed; it is not part of memlive.*
 - **Seeing what is really in RAM.** Every mapping, and how much of it is
   resident, swapped out, shared with other processes or copy-on-write.
 - **Finding memory that keeps growing.** Every malloc, free and realloc is
-  traced with its call stack and thread. The Sites tab ranks the code that
-  allocates, and one sort order puts first the sites that only ever grow,
-  the usual sign of a leak. A conservative leak scan finds live blocks that
-  no pointer reaches.
+  traced with its call stack and thread, named down to the line, inlined
+  functions included, where the program has debug information. The Sites
+  tab ranks the code that allocates, and one sort order puts first the
+  sites that only ever grow, the usual sign of a leak. A conservative leak
+  scan finds live blocks that no pointer reaches.
 - **Measuring heap bloat and fragmentation.** For each glibc arena: free
   memory still held in RAM, fragmentation, and how much `malloc_trim(0)`
   would give back.
