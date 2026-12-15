@@ -50,6 +50,13 @@ pub mod kind {
     pub const EXEC: u32 = 12;
     /// A thread was switched off its CPU: arg 0 is its user stack pointer.
     pub const STACK_POINTER: u32 = 13;
+    /// `shmat`, which attaches a System V shared memory segment: args are
+    /// the segment's id, the address asked for and the flags, then the size
+    /// it was mapped with, which the call's arguments do not hold (0 when not
+    /// known); `ret` is the address it was attached at.
+    pub const SHMAT: u32 = 14;
+    /// `shmdt`, which detaches the segment attached at its arg 0.
+    pub const SHMDT: u32 = 15;
     /// An allocation function returned: an [`super::AllocRecord`].
     pub const ALLOC: u32 = 20;
     /// free, free_sized or free_aligned_sized was entered: args are the
@@ -258,17 +265,17 @@ pub struct Record {
 
 /// A system call that changed the address space (a [`Record`] of kind
 /// [`kind::MMAP`], [`kind::MUNMAP`], [`kind::MREMAP`], [`kind::MPROTECT`],
-/// [`kind::BRK`] or [`kind::MADVISE`]) with the user call stack of the
-/// thread that made it.
+/// [`kind::BRK`], [`kind::MADVISE`], [`kind::SHMAT`] or [`kind::SHMDT`])
+/// with the user call stack of the thread that made it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MapRecord {
     pub r: Record,
     /// The return address at the top of the user stack, when the system
     /// call instruction is in a function that keeps no frame of its own
-    /// (glibc's `munmap`, `mprotect`, `madvise` and `brk` on x86-64): the
-    /// frame pointer chain then goes from that function straight to its
-    /// caller's caller, and this is the caller. 0 otherwise.
+    /// (glibc's `munmap`, `mprotect`, `madvise`, `brk`, `shmat` and `shmdt`
+    /// on x86-64): the frame pointer chain then goes from that function
+    /// straight to its caller's caller, and this is the caller. 0 otherwise.
     pub leaf_ret: u64,
     /// How many of `frames` are valid.
     pub nframes: u32,
@@ -490,6 +497,10 @@ pub struct Config {
     pub file_inode: u32,
     /// Offset of `i_ino` in `struct inode`, the inode's number.
     pub inode_ino: u32,
+    /// Offsets of `vm_start` and `vm_end` in `struct vm_area_struct`, the
+    /// bounds of a mapping: of a System V segment as `shmat` maps it.
+    pub vma_start: u32,
+    pub vma_end: u32,
 }
 
 impl Default for Config {
@@ -517,6 +528,8 @@ impl Default for Config {
             mm_vdso: u32::MAX,
             file_inode: u32::MAX,
             inode_ino: u32::MAX,
+            vma_start: u32::MAX,
+            vma_end: u32::MAX,
         }
     }
 }

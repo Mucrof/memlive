@@ -76,6 +76,14 @@ pub enum PendingChange {
     Somewhere(u64),
     /// It moves the end of the heap (the program's "break") here.
     Break(u64),
+    /// It attaches the System V shared memory segment of this id
+    /// (`shmat`), whose size is not among its arguments: where the program
+    /// or the kernel places it, a mapping whose inode is the id (see
+    /// [`crate::Vma::attached_at`]).
+    Attach(u64),
+    /// It detaches the System V segment attached at this address (`shmdt`):
+    /// the pieces of it that lie at their offset from there.
+    Detach(u64),
 }
 
 /// Which collector produced an event.

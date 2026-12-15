@@ -230,8 +230,9 @@ fn a_traced_model_does_not_drift_under_an_mmap_storm() {
 #[derive(Debug)]
 struct Counted {
     calls: Arc<dyn PendingCalls>,
-    /// Told to change a range, to map memory somewhere, and to move the break.
-    told: [AtomicUsize; 3],
+    /// Told to change a range, to map memory somewhere, to move the break,
+    /// to attach a System V segment and to detach one.
+    told: [AtomicUsize; 5],
 }
 
 impl PendingCalls for Counted {
@@ -242,6 +243,8 @@ impl PendingCalls for Counted {
                 PendingChange::Within(..) => 0,
                 PendingChange::Somewhere(_) => 1,
                 PendingChange::Break(_) => 2,
+                PendingChange::Attach(_) => 3,
+                PendingChange::Detach(_) => 4,
             };
             self.told[kind].fetch_add(1, Ordering::Relaxed);
         }
@@ -316,10 +319,128 @@ fn calls_in_progress_are_no_drift() {
     drop(poller);
     let told = counted.told.each_ref().map(|n| n.load(Ordering::Relaxed));
     eprintln!("{} comparisons, {} bytes of drift, calls told {told:?}", p.model.syncs(), p.model.drift_bytes());
-    assert!(told.iter().all(|&n| n > 0), "no comparison met a call that changes a range, maps or moves the break");
+    assert!(told[..3].iter().all(|&n| n > 0), "no comparison met a call that changes a range, maps or moves the break");
     assert_eq!(p.model.drift_bytes(), 0, "{:#?}", &drifted[..drifted.len().min(6)]);
     let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!("the testbed ended") };
     assert_eq!(coverage(p.model.vmas()), coverage(truth.iter()));
+}
+
+/// A program that attaches and detaches System V shared memory, among other
+/// changes of those mappings, and had one segment attached already as tracing
+/// started: every attach is told by eBPF, at the size it was mapped with and
+/// with the stack of the call that made it, and comparisons with /proc find
+/// no drift, also while an attach or a detach is in progress. Its memory is
+/// locked, so that the kernel fills a segment as it attaches it, and some
+/// calls take tens of milliseconds.
+#[test]
+fn system_v_segments_are_traced_without_drift() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let _alone = alone();
+    let child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
+        .args(["shm", "20", "locked"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting the testbed");
+    let pid = child.id();
+    let mut child = Reaped(child);
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().and_then(Result::ok).as_deref(), Some("ready"));
+    let (said, heard) = mpsc::channel();
+    std::thread::spawn(move || lines.map_while(Result::ok).try_for_each(|l| said.send(l)));
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { alloc: AllocMode::Off, ..TraceConfig::default() };
+    let tracer = Tracer::start(pid, cfg, tx.clone(), None).expect("starting eBPF tracing");
+    assert!(tracer.missing.is_empty(), "{:?}", tracer.missing);
+    let counted = Arc::new(Counted { calls: tracer.pending_calls(), told: Default::default() });
+    let cfg = PollConfig {
+        interval: Duration::from_millis(4),
+        smaps_interval: None,
+        always_sync: true,
+        pending: Some(counted.clone()),
+        ..PollConfig::default()
+    };
+    let poller = Poller::spawn(pid, cfg, None, tx);
+    let mut p = Pipeline::new();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // The poller's first snapshot, before the program goes on: the model
+    // then has the segment attached before tracing started, which the
+    // program detaches first.
+    while p.model.syncs() == 0 {
+        assert!(Instant::now() < deadline, "no snapshot of the testbed");
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Message::Events(batch)) => p.feed(batch, false),
+            _ => p.feed(Vec::new(), false),
+        }
+    }
+    child.0.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let mut drifted = Vec::new();
+    let mut counts = None;
+    let mut quiet_at = None;
+    // A while longer than the events wait to be put in order.
+    while quiet_at.is_none_or(|t: Instant| t.elapsed() < Duration::from_secs(1)) {
+        assert!(Instant::now() < deadline, "the testbed never went quiet");
+        for line in heard.try_iter() {
+            if let Some((a, d)) = line.strip_prefix("attached ").and_then(|l| l.split_once(" detached ")) {
+                counts = Some((a.parse::<usize>().unwrap(), d.parse::<usize>().unwrap()));
+            }
+            if line == "quiet" {
+                quiet_at = Some(Instant::now());
+            }
+        }
+        let before = (p.model.drift_bytes(), p.history.len());
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(Message::Events(mut batch)) => {
+                // The poller says when it cannot keep the pace asked for.
+                batch.retain(|e| !matches!(e.body, Body::Warning { from: Collector::Poller, .. }));
+                if let Some(w) = common::said(&batch) {
+                    panic!("warning: {w}");
+                }
+                p.feed(batch, false);
+            }
+            Ok(Message::Warning(w)) => panic!("warning: {w}"),
+            Ok(Message::KeyframeWanted(_)) => {}
+            Err(_) => p.feed(Vec::new(), false),
+        }
+        if p.model.drift_bytes() != before.0 {
+            drifted.extend(p.history[before.1..].iter().filter(|e| e.src == mlv_core::Source::Reconcile).cloned());
+        }
+    }
+    drop(poller);
+    p.feed(Vec::new(), true);
+    let lost = tracer.stats().lost.load(Ordering::Relaxed);
+    let told = counted.told.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let (attached, detached) = counts.expect("the testbed's counts");
+    // The attaches eBPF told: the size each was mapped with, and its stack.
+    let sizes: Vec<(u64, mlv_core::heap::StackId)> = p
+        .history
+        .iter()
+        .filter(|e| e.src == mlv_core::Source::Ebpf)
+        .filter_map(|e| match &e.body {
+            Body::Map { vma, stack } if vma.attached_at().is_some() => Some((vma.len(), *stack)),
+            _ => None,
+        })
+        .collect();
+    eprintln!(
+        "{attached} attaches, {detached} detaches, {} told; {} comparisons, {} bytes of drift, calls told {told:?}",
+        sizes.len(),
+        p.model.syncs(),
+        p.model.drift_bytes()
+    );
+    assert_eq!(lost, 0, "{}", p.model.ledger().summary());
+    assert_eq!(sizes.len(), attached, "every attach is told");
+    let page = 4096;
+    let made = [5 * page, 16 * page, 256 * page, 32 << 20, 8 * page];
+    assert!(sizes.iter().all(|(len, _)| made.contains(len)), "{sizes:?}");
+    assert!(sizes.iter().all(|&(_, stack)| stack != mlv_core::heap::NO_STACK), "{sizes:?}");
+    assert!(told[3] > 0 && told[4] > 0, "no comparison met an attach or a detach in progress: {told:?}");
+    assert_eq!(p.model.drift_bytes(), 0, "{:#?}", &drifted[..drifted.len().min(6)]);
+    let MapsRead::Live(truth) = read_maps(pid).unwrap() else { panic!("the testbed ended") };
+    assert_eq!(coverage(p.model.vmas()), coverage(truth.iter()));
+    let kept: Vec<_> = p.model.vmas().filter(|v| v.attached_at().is_some()).collect();
+    assert!(matches!(kept[..], [v] if v.len() == 8 * page), "the segment kept: {kept:#?}");
 }
 
 /// `held_calls.c`, whose calls stay in progress until it is told to let them

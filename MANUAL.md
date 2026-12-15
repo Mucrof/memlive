@@ -350,7 +350,8 @@ The arrow keys pass over it; a click or `g` goes to it, and the inspector
 then describes the memory there. `u` draws everything at its size.
 
 When memlive traces the address space (a program it started, or anything
-as root), each change (mmap, munmap, mprotect, mremap, madvise, brk) comes
+as root), each change (mmap, munmap, mprotect, mremap, madvise, brk; as root
+also shmat and shmdt, which attach and detach System V shared memory) comes
 with the call stack of the code that made it. The inspector says who made a
 mapping, and the site color mode colors mapped memory by that code too.
 

@@ -311,6 +311,16 @@ fn pending_ranges(
             PendingChange::Within(start, end) => out.push((start, end)),
             PendingChange::Somewhere(len) => placed = placed.saturating_add(len),
             PendingChange::Break(to) => out.push(moved_break(model, to)),
+            // The segment's size is not among the call's arguments: what
+            // the snapshot shows of the segment is what the call made.
+            PendingChange::Attach(id) => out.extend(
+                snapshot.iter().filter(|v| v.inode == id && v.attached_at().is_some()).map(|v| (v.start, v.end)),
+            ),
+            // What is left of the segment attached there, which the
+            // snapshot may still show and the model still has.
+            PendingChange::Detach(at) => out.extend(
+                snapshot.iter().chain(model.vmas()).filter(|v| v.attached_at() == Some(at)).map(|v| (v.start, v.end)),
+            ),
         }
     }
     out.retain(|&(s, e)| s < e);
@@ -761,15 +771,37 @@ mod reconcile_tests {
     /// for its turn: it is stamped with the time the call was entered.
     #[test]
     fn a_call_in_progress_is_left_for_the_next_comparison() {
-        use PendingChange::{Break, Somewhere, Within};
+        use PendingChange::{Attach, Break, Detach, Somewhere, Within};
         let heap = |end: u64| Vma { name: Some("[heap]".into()), ..anon(0x1000, end, "rw-p") };
-        let before = || vec![heap(0x5000), anon(0x10000, 0x14000, "rw-p"), anon(0x20000, 0x24000, "rw-p")];
+        // A System V segment, id `id`, attached at `at`: its piece from
+        // `start` to `end`.
+        let segment = |id: u64, at: u64, start: u64, end: u64, perms: &str| {
+            let name: Arc<str> = format!("/SYSV{:08x} (deleted)", id + 0x100).into();
+            let v = anon(start, end, perms);
+            let kind = classify(v.perms, id, Some(&name));
+            Vma { offset: start - at, dev: (0, 1), inode: id, name: Some(name), kind, ..v }
+        };
+        // The last two: segment 3 attached at 0x60000, its first pages made
+        // read-only since.
+        let before = || {
+            vec![
+                heap(0x5000),
+                anon(0x10000, 0x14000, "rw-p"),
+                anon(0x20000, 0x24000, "rw-p"),
+                segment(3, 0x60000, 0x60000, 0x62000, "r--s"),
+                segment(3, 0x60000, 0x62000, 0x68000, "rw-s"),
+            ]
+        };
         let with = |i: usize, v: Option<Vma>| {
             let mut vmas = before();
             vmas.splice(i..=i, v);
             vmas
         };
-        let and = |v: Vma| [before(), vec![v]].concat();
+        let and = |v: Vma| {
+            let mut vmas = [before(), vec![v]].concat();
+            vmas.sort_by_key(|v| v.start);
+            vmas
+        };
         let moved = Body::Remap {
             old_start: 0x10000,
             old_len: 0x4000,
@@ -778,7 +810,8 @@ mod reconcile_tests {
             begin_ns: 35,
             stack: 0,
         };
-        let moved_to = [with(1, None), vec![anon(0x30000, 0x36000, "rw-p")]].concat();
+        let mut moved_to = [with(1, None), vec![anon(0x30000, 0x36000, "rw-p")]].concat();
+        moved_to.sort_by_key(|v| v.start);
         let read_only = || anon(0x10000, 0x14000, "r--p");
         let protect = Body::Protect { start: 0x10000, len: 0x4000, perms: read_only().perms, stack: 0 };
         let placed = || anon(0x40000, 0x48000, "rw-p");
@@ -786,8 +819,10 @@ mod reconcile_tests {
         // The second mapping with that part of it gone, or changed.
         let holed = |part: Option<Vma>| {
             let rest = [Some(anon(0x10000, 0x11000, "rw-p")), part, Some(anon(0x12000, 0x14000, "rw-p"))];
-            [vec![before().remove(0)], rest.into_iter().flatten().collect(), vec![before().remove(2)]].concat()
+            [vec![before().remove(0)], rest.into_iter().flatten().collect(), before()[2..].to_vec()].concat()
         };
+        let attached = || segment(9, 0x70000, 0x70000, 0x74000, "rw-s");
+        let replacing = || segment(9, 0x20000, 0x20000, 0x24000, "rw-s");
         let cases: Vec<(&str, Vec<PendingChange>, Vec<Vma>, Body)> = vec![
             ("munmap", vec![Within(0x10000, 0x14000)], with(1, None), Body::unmap(0x10000, 0x4000)),
             ("munmap of a part", vec![Within(0x11000, 0x12000)], holed(None), Body::unmap(0x11000, 0x1000)),
@@ -802,6 +837,9 @@ mod reconcile_tests {
             ("a larger heap", vec![Break(0x9000)], with(0, Some(heap(0x9000))), {
                 Body::map(Vma { start: 0x5000, ..heap(0x9000) })
             }),
+            ("shmat", vec![Attach(9)], and(attached()), Body::map(attached())),
+            ("shmat over a mapping", vec![Attach(9)], with(2, Some(replacing())), Body::map(replacing())),
+            ("shmdt", vec![Detach(0x60000)], before()[..3].to_vec(), Body::unmap(0x60000, 0x8000)),
         ];
         for (call, changes, after, event) in cases {
             let removal = matches!(event, Body::Unmap { .. });

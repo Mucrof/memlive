@@ -43,16 +43,16 @@ use std::path::Path;
 
 use aya::maps::{Array, HashMap, Map, MapData};
 use aya::programs::uprobe::UProbeScope;
-use aya::programs::{TracePoint, UProbe};
+use aya::programs::{KProbe, TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
-use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
+use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source, Vma};
 use mlv_ebpf_common::{
     AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, lost, role, rss,
 };
 
 use mlv_proc::mapped;
 use mlv_proc::poller::PendingCalls;
-use mlv_proc::target::Pin;
+use mlv_proc::target::{MapsRead, Pin};
 
 use crate::calls::Calls;
 use crate::grace::Grace;
@@ -144,6 +144,11 @@ const ATTACH: &[(&str, &str, &str, bool)] = &[
     ("exit_brk", "syscalls", "sys_exit_brk", true),
     ("enter_madvise", "syscalls", "sys_enter_madvise", false),
     ("exit_madvise", "syscalls", "sys_exit_madvise", false),
+    // A kernel without System V IPC has neither, and no such memory either.
+    ("enter_shmat", "syscalls", "sys_enter_shmat", false),
+    ("exit_shmat", "syscalls", "sys_exit_shmat", false),
+    ("enter_shmdt", "syscalls", "sys_enter_shmdt", false),
+    ("exit_shmdt", "syscalls", "sys_exit_shmdt", false),
     ("enter_clone", "syscalls", "sys_enter_clone", false),
     ("exit_clone", "syscalls", "sys_exit_clone", false),
     ("enter_clone3", "syscalls", "sys_enter_clone3", false),
@@ -1231,10 +1236,11 @@ const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
 ];
 
 /// The tracepoint layouts this kernel uses, and the offsets in its
-/// structures that lead from a task to who its program is.
+/// structures that lead from a task to who its program is, and that bound a
+/// mapping.
 fn layout() -> Config {
     let get = |cat: &str, name: &str, field: &str| tracefs::offset(cat, name, field).unwrap_or(u32::MAX);
-    let program = btf::IdentityOffsets::kernel();
+    let program = btf::KernelOffsets::kernel();
     Config {
         newtask_pid: get("task", "task_newtask", "pid"),
         newtask_comm: get("task", "task_newtask", "comm"),
@@ -1252,18 +1258,17 @@ fn layout() -> Config {
         mm_vdso: program.mm_vdso,
         file_inode: program.file_inode,
         inode_ino: program.inode_ino,
+        vma_start: program.vma_start,
+        vma_end: program.vma_end,
         ..Config::default()
     }
 }
 
-/// The program break of `pid` now: the end of its `[heap]` mapping, or, if
-/// it has none yet, where the heap will start (field 47 of `stat`).
-fn current_brk(pid: u32) -> Option<u64> {
-    let maps = crate::read_text(format!("/proc/{pid}/maps")).ok()?;
-    let heap = maps.lines().find(|l| l.ends_with("[heap]")).and_then(|l| {
-        let range = l.split_whitespace().next()?;
-        u64::from_str_radix(range.split('-').nth(1)?, 16).ok()
-    });
+/// The program break of `pid` now: the end of its `[heap]` mapping among
+/// `maps`, its mappings, or, if it has none yet, where the heap will start
+/// (field 47 of `stat`).
+fn current_brk(pid: u32, maps: &[Vma]) -> Option<u64> {
+    let heap = maps.iter().find(|v| v.name.as_deref() == Some("[heap]")).map(|v| v.end);
     heap.or_else(|| {
         let stat = crate::read_text(format!("/proc/{pid}/stat")).ok()?;
         // Fields after the command name, which is in parentheses and may
@@ -1383,7 +1388,22 @@ impl Tracer {
             match attached {
                 Ok(()) => {}
                 Err(e) if required => return Err(e.context(format!("eBPF program {prog}"))),
+                // A system call this kernel does not have changes nothing:
+                // System V shared memory without CONFIG_SYSVIPC.
+                Err(_) if cat == "syscalls" && !tracefs::exists(cat, tp) => {}
                 Err(e) => missing.push(format!("{prog}: {e:#}")),
+            }
+        }
+        if tracefs::exists("syscalls", "sys_enter_shmat") {
+            let sizes = (|| -> Result<()> {
+                let p: &mut KProbe = ebpf.program_mut("segment_size").context("missing from the object")?.try_into()?;
+                p.load().context("the kernel rejected it")?;
+                p.attach("shm_mmap", 0).context("attaching to shm_mmap")?;
+                Ok(())
+            })();
+            if let Err(e) = sizes {
+                let what = "segment_size (System V segments detached before memlive reads their size are not shown)";
+                missing.push(format!("{what}: {e:#}"));
             }
         }
         if let Some(watch) = &cfg.exit {
@@ -1485,7 +1505,14 @@ impl Tracer {
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
         let symbols = Symbols::spawn(pid, cfg.pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
-        let mut translator = Translator::new(current_brk(pid), resolve_fd).with_symbolizer(symbols.sender());
+        let maps = match mlv_proc::target::read_maps(pid) {
+            Ok(MapsRead::Live(vmas)) => vmas,
+            _ => Vec::new(),
+        };
+        let mut translator = Translator::new(current_brk(pid, &maps), resolve_fd)
+            .with_segments(mlv_proc::segments::attached_segment)
+            .with_attached(&maps)
+            .with_symbolizer(symbols.sender());
         // Sizes of blocks freed come from glibc's chunk headers, which
         // another allocator does not keep: a malloc library, or a malloc
         // the program defines (a static program's is its C library's).
@@ -1752,7 +1779,9 @@ impl Followed {
         let symbols = Symbols::spawn(child, None, tx.clone(), mlv_core_clock, Source::Ebpf);
         let translator = match self.procs.get(&parent) {
             Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None),
-            _ => Translator::new(None, resolve_fd).with_symbolizer(symbols.sender()),
+            _ => Translator::new(None, resolve_fd)
+                .with_segments(mlv_proc::segments::attached_segment)
+                .with_symbolizer(symbols.sender()),
         };
         let mut batch = Vec::new();
         if !copy && self.heap_traced {
@@ -2042,7 +2071,14 @@ impl Reader {
                     p.translator.translate_alloc(&r, &mut p.batch);
                 } else if matches!(
                     kind,
-                    kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE
+                    kind::MMAP
+                        | kind::MUNMAP
+                        | kind::MREMAP
+                        | kind::MPROTECT
+                        | kind::BRK
+                        | kind::MADVISE
+                        | kind::SHMAT
+                        | kind::SHMDT
                 ) && item.len() >= size_of::<MapRecord>()
                 {
                     let m: MapRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };

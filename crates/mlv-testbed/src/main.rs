@@ -45,6 +45,23 @@
 //! maps and unmaps 4 pages over and over: its calls wait for the first
 //! thread's, and who reads `/proc/<pid>/maps` then waits for both. Then it
 //! prints `quiet` and sleeps until it is killed.
+//!
+//! `mlv-testbed shm ROUNDS [locked]` attaches and detaches System V shared
+//! memory, to test how memlive traces it. It attaches a segment of 4 pages and
+//! 100 bytes, prints `ready` and waits for a line on its input; then it
+//! detaches that segment. In each round it makes a segment (of 4 pages and
+//! 100 bytes, 16 or 256 pages, in turn), attaches it twice, the second time
+//! read-only, and writes the first. It makes the first page of the first
+//! attach read-only, unmaps its second page and maps anonymous memory there,
+//! and detaches it, which leaves that memory mapped; it unmaps that too. Then
+//! it attaches the segment over the read-only attach (`SHM_REMAP`), detaches
+//! that, and removes the segment. Rounds are 5 ms apart. Then it attaches a
+//! segment of 8 pages, which it keeps, prints `attached N detached M` (the
+//! attaches and detaches it made) and `quiet`, and sleeps until it is killed.
+//! With `locked`, it first locks its memory, now and to come (`mlockall`,
+//! which needs root or a high enough `RLIMIT_MEMLOCK`), so that the kernel
+//! fills each segment as it attaches it; and each round ends with a segment
+//! of 32 MiB attached and detached, calls that take tens of milliseconds.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -404,6 +421,89 @@ fn long_calls(len: usize, seconds: f64) {
     }
 }
 
+/// See the crate's documentation.
+fn shm(rounds: usize, locked: bool) {
+    let segment = |len: usize| {
+        // SAFETY: makes a new private segment, which nothing else knows.
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, len, libc::IPC_CREAT | 0o600) };
+        assert!(id >= 0, "shmget: {}", std::io::Error::last_os_error());
+        id
+    };
+    let attach = |id: i32, at: *mut u8, flags: i32| -> *mut u8 {
+        // SAFETY: where the kernel chooses, or over an attach of this
+        // program's own that nothing uses any more.
+        let p = unsafe { libc::shmat(id, at.cast(), flags) };
+        assert_ne!(p as isize, -1, "shmat: {}", std::io::Error::last_os_error());
+        p.cast()
+    };
+    // Removed, a segment goes with its last detach, also if the program is
+    // killed.
+    // SAFETY: a segment of this program's own.
+    let remove = |id: i32| unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+    // SAFETY: a call without memory arguments.
+    if locked && unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } != 0 {
+        panic!("mlockall: {}", std::io::Error::last_os_error());
+    }
+    let early_id = segment(4 * PAGE + 100);
+    let early = attach(early_id, std::ptr::null_mut(), 0);
+    remove(early_id);
+    println!("ready");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let (mut attached, mut detached) = (0, 0);
+    // SAFETY: the segment attached above, which nothing uses.
+    assert_eq!(unsafe { libc::shmdt(early.cast()) }, 0);
+    detached += 1;
+    for round in 0..rounds {
+        let len = [4 * PAGE + 100, 16 * PAGE, 256 * PAGE][round % 3];
+        let id = segment(len);
+        let p = attach(id, std::ptr::null_mut(), 0);
+        let q = attach(id, std::ptr::null_mut(), libc::SHM_RDONLY);
+        attached += 2;
+        // SAFETY: the segment's pages, and the page mapped in its place, which
+        // nothing else uses.
+        unsafe {
+            p.write_bytes(1, len);
+            assert_eq!(libc::mprotect(p.cast(), PAGE, libc::PROT_READ), 0);
+            let second = p.add(PAGE).cast();
+            assert_eq!(libc::munmap(second, PAGE), 0);
+            let fixed = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+            let anon = libc::mmap(second, PAGE, libc::PROT_READ | libc::PROT_WRITE, fixed, -1, 0);
+            assert_eq!(anon, second, "mmap: {}", std::io::Error::last_os_error());
+            assert_eq!(libc::shmdt(p.cast()), 0);
+            assert_eq!(libc::munmap(anon, PAGE), 0);
+        }
+        let r = attach(id, q, libc::SHM_REMAP);
+        assert_eq!(r, q);
+        // SAFETY: the attach just made, which nothing uses.
+        assert_eq!(unsafe { libc::shmdt(r.cast()) }, 0);
+        attached += 1;
+        detached += 2;
+        remove(id);
+        if locked {
+            let large = segment(32 << 20);
+            let p = attach(large, std::ptr::null_mut(), 0);
+            remove(large);
+            // SAFETY: the attach just made, which nothing uses.
+            assert_eq!(unsafe { libc::shmdt(p.cast()) }, 0);
+            attached += 1;
+            detached += 1;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let last = segment(8 * PAGE);
+    attach(last, std::ptr::null_mut(), 0);
+    attached += 1;
+    remove(last);
+    println!("attached {attached} detached {detached}");
+    println!("quiet");
+    let _ = std::io::stdout().flush();
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -423,10 +523,14 @@ fn main() {
             let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3.0);
             long_calls(mib << 20, seconds);
         }
+        Some("shm") => {
+            let rounds = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
+            shm(rounds, args.get(2).is_some_and(|a| a == "locked"));
+        }
         _ => {
             eprintln!(
                 "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] [until-told] | alloc-threads [THREADS] [ROUNDS] \
-                 [realloc] | pauses | long-calls [MIB] [SECONDS]"
+                 [realloc] | pauses | long-calls [MIB] [SECONDS] | shm [ROUNDS] [locked]"
             );
             std::process::exit(2);
         }

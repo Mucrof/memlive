@@ -67,7 +67,7 @@ use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_ktime_get_ns, bpf_probe_read_kernel, bpf_probe_read_user,
     bpf_probe_read_user_str_bytes,
 };
-use aya_ebpf::macros::{map, tracepoint, uprobe, uretprobe};
+use aya_ebpf::macros::{kprobe, map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
@@ -459,7 +459,7 @@ fn arg(ctx: &TracePointContext, i: usize) -> u64 {
 /// Whether calls of `kind` change what is mapped, or how.
 #[inline(always)]
 const fn changes_mappings(kind: u32) -> bool {
-    matches!(kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK)
+    matches!(kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::SHMAT | kind::SHMDT)
 }
 
 /// The slots of `CALLS` where a call of thread `tid` may be, one by one.
@@ -618,10 +618,15 @@ fn tell_call(ctx: &TracePointContext, kind: u32, tid: u32, tgid: u32) {
                 return;
             }
             let args = if clone { None } else { saved_args() };
-            let Some(args) = args else {
+            let Some(mut args) = args else {
                 count_lost(syscall_slot(kind, !has_entered(tid, entered::SYSCALL)));
                 return;
             };
+            if kind == kind::SHMAT {
+                // The size goes there, and `segment_size` writes it into a
+                // state only: the register read holds no argument of shmat.
+                args[3] = 0;
+            }
             Stash { kind, flags: in_allocator(tid), entry_ns: 0, args }
         }
     };
@@ -667,10 +672,11 @@ fn tell_call(ctx: &TracePointContext, kind: u32, tid: u32, tgid: u32) {
 /// The return address at the top of the user stack, if the system call
 /// instruction before `ip` is the body of a function that keeps no frame:
 /// `endbr64; mov $N, %eax; syscall` from its start, which is how glibc's
-/// `munmap`, `mprotect`, `madvise` and `brk` look on x86-64. The frame
-/// pointer still holds the caller's frame then, so the stack walk goes from
-/// that function to its caller's caller, and the caller's return address is
-/// only at the stack pointer. 0 for anything else.
+/// `munmap`, `mprotect`, `madvise`, `brk`, `shmat` and `shmdt` look on
+/// x86-64. The frame pointer still holds the caller's frame then, so the
+/// stack walk goes from that function to its caller's caller, and the
+/// caller's return address is only at the stack pointer. 0 for anything
+/// else.
 #[cfg(bpf_target_arch = "x86_64")]
 #[inline(always)]
 fn leaf_return(ip: u64) -> u64 {
@@ -756,6 +762,30 @@ syscall!(enter_mprotect, exit_mprotect, kind::MPROTECT, 3);
 syscall!(enter_pkey_mprotect, exit_pkey_mprotect, kind::MPROTECT, 3);
 syscall!(enter_brk, exit_brk, kind::BRK, 1);
 syscall!(enter_clone, exit_clone, kind::CLONE, 5);
+syscall!(enter_shmat, exit_shmat, kind::SHMAT, 3);
+syscall!(enter_shmdt, exit_shmdt, kind::SHMDT, 1);
+
+/// `shm_mmap(file, vma)`, which the kernel calls as `shmat` maps a System V
+/// segment, and for nothing else: the mapping's bounds are set by then. Its
+/// size goes into the state of the thread's `shmat`, as its fourth
+/// argument, since the call's own arguments do not hold it. The user side
+/// would otherwise read it from /proc, where a segment detached by then is
+/// gone.
+#[kprobe]
+pub fn segment_size(ctx: ProbeContext) -> u32 {
+    let Some((tid, _, _)) = tracked() else { return 0 };
+    let Some(cfg) = config() else { return 0 };
+    let vma: u64 = ctx.arg(1).unwrap_or(0);
+    let (start, end) = (kernel_word(vma, cfg.vma_start), kernel_word(vma, cfg.vma_end));
+    let Some(s) = STASH.get_ptr_mut(&tid) else { return 0 };
+    // SAFETY: the state of the current thread, which only that thread writes.
+    unsafe {
+        if (*s).kind == kind::SHMAT && end > start {
+            (*s).args[3] = end - start;
+        }
+    }
+    0
+}
 
 #[tracepoint]
 pub fn enter_madvise(ctx: TracePointContext) -> u32 {

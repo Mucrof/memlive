@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::mpsc::Sender;
 
@@ -30,8 +30,15 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const MREMAP_FIXED: u64 = 2;
 const MREMAP_DONTUNMAP: u64 = 4;
+const SHM_RDONLY: u64 = 0o10000;
+const SHM_EXEC: u64 = 0o100000;
 const CLONE_VM: u64 = 0x100;
 const CLONE_THREAD: u64 = 0x10000;
+
+/// The name of a System V segment whose mapping memlive did not see. The
+/// kernel names it `/SYSV` and the segment's key in eight hex digits, which
+/// only the mapping tells.
+const UNSEEN_SEGMENT: &str = "/SYSV???????? (deleted)";
 
 fn page_up(n: u64) -> u64 {
     n.saturating_add(PAGE - 1) & !(PAGE - 1)
@@ -60,6 +67,24 @@ pub(crate) fn pending_changes(kind: u32, a: &[u64; 5]) -> Vec<PendingChange> {
             }
         }
         kind::BRK => vec![PendingChange::Break(page_up(a[0]))],
+        kind::SHMAT => vec![PendingChange::Attach(a[0])],
+        kind::SHMDT => vec![PendingChange::Detach(a[0])],
+        _ => Vec::new(),
+    }
+}
+
+/// The ranges whose mappings a call of `kind` that returned `ret` took
+/// away or mapped over, as far as its arguments tell. An attach's range is
+/// known only once its size is (see [`Translator::translate_with_stack`]).
+fn taken_away(kind: u32, a: &[u64; 6], ret: u64) -> Vec<(u64, u64)> {
+    let range = |start: u64, len: u64| (start, start.saturating_add(page_up(len)));
+    match kind {
+        kind::MUNMAP => vec![range(a[0], a[1])],
+        kind::MMAP if a[3] & MAP_FIXED != 0 => vec![range(ret, a[1])],
+        // Moved: from all of the old range, to the new.
+        kind::MREMAP if ret != a[0] => vec![range(a[0], a[1]), range(ret, a[2])],
+        // Made smaller where it is: its end.
+        kind::MREMAP => vec![(range(a[0], a[2]).1, range(a[0], a[1]).1)],
         _ => Vec::new(),
     }
 }
@@ -112,6 +137,16 @@ pub struct Translator {
     brk: Option<u64>,
     /// Looks up an open file descriptor of the target: `(tgid, fd)`.
     resolve_fd: fn(u32, i32) -> Option<FileInfo>,
+    /// Looks up the System V segment that a process attached: `(tgid,
+    /// address, id)`, as `mlv_proc::segments::attached_segment` does.
+    resolve_segment: fn(u32, u64, u64) -> Option<Vma>,
+    /// The System V shared memory segments attached, by the address each
+    /// was attached at: the ranges of it still mapped there. `shmdt` takes
+    /// out what is left of the segment attached at its address, and nothing
+    /// else. The kernel finds the pieces by their offset from that address,
+    /// so what the program unmapped of it, mapped over or moved is no longer
+    /// the segment's there. Pieces that `mprotect` split off stay.
+    attached: BTreeMap<u64, Vec<(u64, u64)>>,
     /// Interned stacks, with when each was announced. Ids are odd for eBPF
     /// and even for the preload agent (0 is "no stack"): when both trace
     /// one program (launched as root, eBPF sees the system calls and the
@@ -224,6 +259,8 @@ impl Translator {
         Translator {
             brk,
             resolve_fd,
+            resolve_segment: |_, _, _| None,
+            attached: BTreeMap::new(),
             stacks: HashMap::default(),
             cut_stacks: HashMap::default(),
             cap: mlv_ebpf_common::ALLOC_FRAMES,
@@ -295,10 +332,48 @@ impl Translator {
     }
 
     /// The process has ended, and its pid may name another process by now: no
-    /// descriptor is looked up by its pid any more, and a file it mapped is
-    /// named by its descriptor's number only.
+    /// descriptor or segment is looked up by its pid any more. A file it
+    /// mapped is named by its descriptor's number only, and a segment it
+    /// attached without its key.
     pub fn forget_descriptors(&mut self) {
         self.resolve_fd = |_, _| None;
+        self.resolve_segment = |_, _, _| None;
+    }
+
+    /// Finds each System V segment the process attaches through `resolve`:
+    /// `(tgid, address, id)` gives the segment of that id attached there, as
+    /// one mapping. Without it, only the size the kernel side gives tells an
+    /// attach.
+    pub fn with_segments(mut self, resolve: fn(u32, u64, u64) -> Option<Vma>) -> Translator {
+        self.resolve_segment = resolve;
+        self
+    }
+
+    /// The segments attached when tracing started, from the process's
+    /// mappings then (sorted by address), so that detaching them is told too.
+    pub fn with_attached(mut self, vmas: &[Vma]) -> Translator {
+        for v in vmas {
+            if let Some(at) = v.attached_at() {
+                let pieces = self.attached.entry(at).or_default();
+                match pieces.last_mut() {
+                    Some(last) if last.1 == v.start => last.1 = v.end,
+                    _ => pieces.push((v.start, v.end)),
+                }
+            }
+        }
+        self
+    }
+
+    /// What is mapped from `start` to `end` is no segment's any more.
+    fn cut_attached(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        self.attached.retain(|_, pieces| {
+            let left = |&(s, e): &(u64, u64)| [(s, e.min(start)), (s.max(end), e)];
+            *pieces = pieces.iter().flat_map(left).filter(|(s, e)| s < e).collect();
+            !pieces.is_empty()
+        });
     }
 
     /// Sends each new stack to the symbolizer (see [`Translator::send_names`]).
@@ -337,6 +412,8 @@ impl Translator {
         Translator {
             brk: self.brk,
             resolve_fd: self.resolve_fd,
+            resolve_segment: self.resolve_segment,
+            attached: self.attached.clone(),
             stacks,
             cut_stacks,
             cap: self.cap,
@@ -532,9 +609,23 @@ impl Translator {
             self.freed_by.insert(a[0], r.tid);
         }
         let src = self.source;
-        let changes_mappings =
-            matches!(r.kind, kind::MMAP | kind::MUNMAP | kind::MREMAP | kind::MPROTECT | kind::BRK | kind::MADVISE);
+        let changes_mappings = matches!(
+            r.kind,
+            kind::MMAP
+                | kind::MUNMAP
+                | kind::MREMAP
+                | kind::MPROTECT
+                | kind::BRK
+                | kind::MADVISE
+                | kind::SHMAT
+                | kind::SHMDT
+        );
         let stack = if changes_mappings { self.intern(frames, r.ts_ns, out) } else { mlv_core::heap::NO_STACK };
+        if !self.attached.is_empty() {
+            for (s, e) in taken_away(r.kind, &a, r.ret as u64) {
+                self.cut_attached(s, e);
+            }
+        }
         let mut push = |ts: u64, body: Body| out.push(Event { ts_ns: ts, tid: r.tid, src, body });
         match r.kind {
             kind::MMAP => {
@@ -627,6 +718,38 @@ impl Translator {
                 }
             }
             kind::MADVISE => push(r.entry_ns, Body::Discard { start: a[0], len: page_up(a[1]), stack }),
+            kind::SHMAT => {
+                let (id, flags, at, len) = (a[0], a[2], r.ret as u64, a[3]);
+                // The kernel side gives the size the segment was mapped with,
+                // 0 if it could not, and the mapping there gives its name and
+                // device while the segment is attached. One detached by the
+                // time this is read is told without them; if its size is
+                // unknown too, it is not shown, and a comparison with /proc
+                // finds it gone too.
+                let found = (self.resolve_segment)(r.tgid, at, id);
+                let end = match (len, &found) {
+                    (0, None) => return,
+                    (0, Some(v)) => v.end,
+                    _ => at.saturating_add(len),
+                };
+                let (name, dev) = match found {
+                    Some(v) => (v.name, v.dev),
+                    None => (Some(UNSEEN_SEGMENT.into()), (0, 0)),
+                };
+                let perms =
+                    Perms { read: true, write: flags & SHM_RDONLY == 0, exec: flags & SHM_EXEC != 0, shared: true };
+                let kind = classify(perms, id, name.as_deref());
+                let vma = Vma { start: at, end, perms, offset: 0, dev, inode: id, name, kind };
+                // With SHM_REMAP it took the place of what was mapped there.
+                self.cut_attached(vma.start, vma.end);
+                self.attached.insert(at, vec![(vma.start, vma.end)]);
+                push(r.ts_ns, Body::Map { vma: Box::new(vma), stack });
+            }
+            kind::SHMDT => {
+                for (start, end) in self.attached.remove(&a[0]).unwrap_or_default() {
+                    push(r.entry_ns, Body::Unmap { start, len: end - start, stack });
+                }
+            }
             kind::CLONE3 => {
                 let (flags, stack, size, tls) = (a[0], a[1], a[2], a[3]);
                 if flags & CLONE_VM != 0 && stack != 0 && size != 0 {
@@ -674,6 +797,7 @@ impl Translator {
                     // kernel maps the new program without system calls, so
                     // the next /proc snapshot brings it in.
                     self.brk = None;
+                    self.attached.clear();
                     push(r.ts_ns, Body::unmap(0, u64::MAX));
                     push(r.ts_ns, Body::Exec { name: name([a[2], a[3]]) });
                 }
@@ -709,7 +833,7 @@ mod tests {
     /// What a call in progress will change, from its arguments alone.
     #[test]
     fn calls_in_progress_tell_what_they_change() {
-        use PendingChange::{Break, Somewhere, Within};
+        use PendingChange::{Attach, Break, Detach, Somewhere, Within};
         let of = |kind, args| pending_changes(kind, &args);
         let anonymous = MAP_ANONYMOUS | 2;
         assert_eq!(of(kind::MMAP, [0, 5000, 3, anonymous, 0]), [Somewhere(0x2000)]);
@@ -731,6 +855,124 @@ mod tests {
         assert_eq!(of(kind::BRK, [0x7001, 0, 0, 0, 0]), [Break(0x8000)]);
         assert_eq!(of(kind::MADVISE, [0x7000, 0x1000, 4, 0, 0]), []);
         assert_eq!(of(kind::MUNMAP, [0x7000, u64::MAX, 0, 0, 0]).len(), 1, "no overflow");
+        assert_eq!(of(kind::SHMAT, [7, 0x7000, 0, 0, 0]), [Attach(7)]);
+        assert_eq!(of(kind::SHMDT, [0x7000, 0, 0, 0, 0]), [Detach(0x7000)]);
+    }
+
+    /// Where the fake lookup below finds segment 5.
+    const SEGMENT_AT: u64 = 0x7000_0000;
+
+    /// A piece of System V segment `id` attached at `at`, as /proc shows it.
+    fn piece(id: u64, at: u64, start: u64, end: u64, perms: &str) -> Vma {
+        let perms = Perms::parse(perms).unwrap();
+        let name: Arc<str> = format!("/SYSV{id:08x} (deleted)").into();
+        let kind = classify(perms, id, Some(&name));
+        Vma { start, end, perms, offset: start - at, dev: (0, 1), inode: id, name: Some(name), kind }
+    }
+
+    /// A lookup that finds segment 5 attached at `SEGMENT_AT`, 6 pages, and
+    /// nothing else.
+    fn segment_5(_: u32, at: u64, id: u64) -> Option<Vma> {
+        (at == SEGMENT_AT && id == 5).then(|| piece(5, at, at, at + 0x6000, "rw-s"))
+    }
+
+    /// The mappings made and taken away among `events`: (time, start, end,
+    /// the permissions or "unmap").
+    fn told(events: &[Event]) -> Vec<(u64, u64, u64, String)> {
+        let told = |e: &Event| match &e.body {
+            Body::Map { vma, .. } => Some((e.ts_ns, vma.start, vma.end, vma.perms.to_string())),
+            Body::Unmap { start, len, .. } => Some((e.ts_ns, *start, start + len, "unmap".into())),
+            _ => None,
+        };
+        events.iter().filter_map(told).collect()
+    }
+
+    fn shmdt(entry: u64, at: u64) -> Record {
+        rec(kind::SHMDT, entry, entry + 10, [at, 0, 0, 0, 0, 0], 0)
+    }
+
+    /// An attach is mapped whole, as the call's flags made it, and its
+    /// detach takes away what is left of it there: the kernel leaves what
+    /// the program mapped in its place, and what it moved elsewhere.
+    #[test]
+    fn a_segment_is_attached_and_detached_as_the_kernel_does() {
+        let at = SEGMENT_AT;
+        let mut t = Translator::new(None, |_, _| None).with_segments(segment_5);
+        let m = run(&mut t, rec(kind::SHMAT, 100, 110, [5, 0, SHM_RDONLY, 0, 0, 0], at as i64));
+        assert_eq!(told(&m), [(110, at, at + 0x6000, "r--s".into())]);
+        let Body::Map { vma, stack } = &m.last().unwrap().body else { unreachable!() };
+        assert_eq!((vma.inode, vma.dev, vma.offset, vma.kind), (5, (0, 1), 0, VmaKind::Shared));
+        assert_eq!(vma.name.as_deref(), Some("/SYSV00000005 (deleted)"));
+        assert_eq!(*stack, mlv_core::heap::NO_STACK, "no frames in this record");
+        // Its third page unmapped, and anonymous memory mapped there; its
+        // first two pages made writable; its last page moved elsewhere.
+        let private = MAP_ANONYMOUS | 2;
+        run(&mut t, rec(kind::MUNMAP, 200, 210, [at + 0x2000, 0x1000, 0, 0, 0, 0], 0));
+        let fixed = [at + 0x2000, 0x1000, 3, private | MAP_FIXED, u64::MAX, 0];
+        run(&mut t, rec(kind::MMAP, 300, 310, fixed, (at + 0x2000) as i64));
+        run(&mut t, rec(kind::MPROTECT, 400, 410, [at, 0x2000, 3, 0, 0, 0], 0));
+        let moved = [at + 0x5000, 0x1000, 0x1000, 1 | MREMAP_FIXED, 0x9000_0000, 0];
+        run(&mut t, rec(kind::MREMAP, 500, 510, moved, 0x9000_0000));
+        let d = run(&mut t, shmdt(600, at));
+        assert_eq!(told(&d), [(600, at, at + 0x2000, "unmap".into()), (600, at + 0x3000, at + 0x5000, "unmap".into())]);
+        assert!(told(&run(&mut t, shmdt(700, at))).is_empty(), "detached already");
+        // Attached again over memory of its own (SHM_REMAP), then its end
+        // made smaller where it is.
+        run(&mut t, rec(kind::SHMAT, 800, 810, [5, at, 0o40000, 0, 0, 0], at as i64));
+        run(&mut t, rec(kind::MREMAP, 900, 910, [at, 0x6000, 0x4000, 0, 0, 0], at as i64));
+        assert_eq!(told(&run(&mut t, shmdt(1000, at))), [(1000, at, at + 0x4000, "unmap".into())]);
+    }
+
+    /// The size the kernel side gives is the one the segment was mapped
+    /// with, whatever the program has done to the mapping since. One that
+    /// the program detached before its mapping was read is told with that
+    /// size alone; without it, neither its attach nor its detach is.
+    #[test]
+    fn a_segment_detached_before_it_is_read_is_told_by_its_size() {
+        let at = SEGMENT_AT;
+        let mut t = Translator::new(None, |_, _| None).with_segments(segment_5);
+        // Mapped with 8 pages, of which /proc shows 6 by now.
+        let m = run(&mut t, rec(kind::SHMAT, 100, 110, [5, 0, 0, 0x8000, 0, 0], at as i64));
+        assert_eq!(told(&m), [(110, at, at + 0x8000, "rw-s".into())]);
+        let Body::Map { vma, .. } = &m[0].body else { unreachable!() };
+        assert_eq!((vma.name.as_deref(), vma.dev), (Some("/SYSV00000005 (deleted)"), (0, 1)));
+        assert_eq!(told(&run(&mut t, shmdt(200, at))), [(200, at, at + 0x8000, "unmap".into())]);
+        // Gone before it was read.
+        let other = 0x5000_0000;
+        let m = run(&mut t, rec(kind::SHMAT, 300, 310, [6, 0, 0, 0x3000, 0, 0], other as i64));
+        assert_eq!(told(&m), [(310, other, other + 0x3000, "rw-s".into())]);
+        let Body::Map { vma, .. } = &m[0].body else { unreachable!() };
+        assert_eq!((vma.name.as_deref(), vma.dev, vma.inode), (Some(UNSEEN_SEGMENT), (0, 0), 6));
+        assert_eq!(vma.attached_at(), Some(other));
+        assert_eq!(told(&run(&mut t, shmdt(400, other))), [(400, other, other + 0x3000, "unmap".into())]);
+        // Neither the size nor the mapping.
+        assert!(told(&run(&mut t, rec(kind::SHMAT, 500, 510, [6, 0, 0, 0, 0, 0], other as i64))).is_empty());
+        assert!(told(&run(&mut t, shmdt(600, other))).is_empty());
+        // A translator without the lookup shows only what the size tells.
+        let mut t = Translator::new(None, |_, _| None);
+        assert!(told(&run(&mut t, rec(kind::SHMAT, 700, 710, [5, 0, 0, 0, 0, 0], at as i64))).is_empty());
+    }
+
+    /// Segments attached before tracing started are known from the mappings
+    /// then; a forked child has them too, and a new program none.
+    #[test]
+    fn segments_attached_before_tracing_are_detached_too() {
+        let at = 0x6000_0000;
+        let maps = [
+            piece(9, at, at, at + 0x1000, "r--s"),
+            piece(9, at, at + 0x1000, at + 0x4000, "rw-s"),
+            piece(9, at, at + 0x5000, at + 0x6000, "rw-s"),
+            piece(3, at + 0x6000, at + 0x6000, at + 0x8000, "rw-s"),
+        ];
+        let mut t = Translator::new(None, |_, _| None).with_attached(&maps);
+        let mut child = t.fork(50, None, None);
+        let pieces = [(100, at, at + 0x4000, "unmap".into()), (100, at + 0x5000, at + 0x6000, "unmap".into())];
+        assert_eq!(told(&run(&mut t, shmdt(100, at))), pieces);
+        assert_eq!(told(&run(&mut child, shmdt(100, at))), pieces);
+        let comm = u64::from_le_bytes(*b"worker\0\0");
+        run(&mut t, rec(kind::EXEC, 0, 200, [10, 0, comm, 0, 0, 0], 0));
+        assert!(told(&run(&mut t, shmdt(300, at + 0x6000))).is_empty(), "an exec detaches every segment");
+        assert_eq!(told(&run(&mut child, shmdt(300, at + 0x6000))), [(300, at + 0x6000, at + 0x8000, "unmap".into())]);
     }
 
     #[test]

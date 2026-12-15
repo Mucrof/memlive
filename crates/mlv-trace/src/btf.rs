@@ -247,11 +247,12 @@ fn word(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-/// Where the eBPF programs find who the program a task runs is, by the
-/// pointers they follow from the task (see `mlv_ebpf_common::Config`); each
-/// a byte offset, `u32::MAX` where unknown.
+/// Where the eBPF programs find what they read in the kernel's structures
+/// (see `mlv_ebpf_common::Config`): who the program a task runs is, by the
+/// pointers they follow from the task, and the bounds of a mapping. Each a
+/// byte offset, `u32::MAX` where unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdentityOffsets {
+pub struct KernelOffsets {
     /// `mm` in `struct task_struct`: the task's address space.
     pub task_mm: u32,
     /// `exe_file` in `struct mm_struct`: the executable the address space
@@ -263,36 +264,45 @@ pub struct IdentityOffsets {
     pub file_inode: u32,
     /// `i_ino` in `struct inode`: the inode's number.
     pub inode_ino: u32,
+    /// `vm_start` and `vm_end` in `struct vm_area_struct`: where a mapping
+    /// begins and ends.
+    pub vma_start: u32,
+    pub vma_end: u32,
 }
 
-impl IdentityOffsets {
+impl KernelOffsets {
     /// All unknown.
-    pub const UNKNOWN: IdentityOffsets = IdentityOffsets {
+    pub const UNKNOWN: KernelOffsets = KernelOffsets {
         task_mm: u32::MAX,
         mm_exe_file: u32::MAX,
         mm_vdso: u32::MAX,
         file_inode: u32::MAX,
         inode_ino: u32::MAX,
+        vma_start: u32::MAX,
+        vma_end: u32::MAX,
     };
 
     /// The offsets `btf` gives.
-    pub fn of(btf: &Btf) -> IdentityOffsets {
-        let [task, mm, file, inode] = btf.named_structs(["task_struct", "mm_struct", "file", "inode"]);
+    pub fn of(btf: &Btf) -> KernelOffsets {
+        let [task, mm, file, inode, vma] =
+            btf.named_structs(["task_struct", "mm_struct", "file", "inode", "vm_area_struct"]);
         let get = |id: Option<u32>, path: &[&str]| id.and_then(|id| btf.field(id, path)).unwrap_or(u32::MAX);
-        IdentityOffsets {
+        KernelOffsets {
             task_mm: get(task, &["mm"]),
             mm_exe_file: get(mm, &["exe_file"]),
             mm_vdso: get(mm, &["context", "vdso"]),
             file_inode: get(file, &["f_inode"]),
             inode_ino: get(inode, &["i_ino"]),
+            vma_start: get(vma, &["vm_start"]),
+            vma_end: get(vma, &["vm_end"]),
         }
     }
 
     /// The running kernel's, read once: its file of types takes a few
     /// megabytes.
-    pub fn kernel() -> IdentityOffsets {
-        static KERNEL: OnceLock<IdentityOffsets> = OnceLock::new();
-        *KERNEL.get_or_init(|| Btf::kernel().map_or(IdentityOffsets::UNKNOWN, |btf| IdentityOffsets::of(&btf)))
+    pub fn kernel() -> KernelOffsets {
+        static KERNEL: OnceLock<KernelOffsets> = OnceLock::new();
+        *KERNEL.get_or_init(|| Btf::kernel().map_or(KernelOffsets::UNKNOWN, |btf| KernelOffsets::of(&btf)))
     }
 }
 
@@ -388,7 +398,7 @@ mod tests {
         }
         let start = std::time::Instant::now();
         let btf = Btf::kernel().expect("the kernel's BTF parses");
-        let offsets = IdentityOffsets::of(&btf);
+        let offsets = KernelOffsets::of(&btf);
         eprintln!("{offsets:?}, read in {:?}", start.elapsed());
         let size = |name: &str| btf.record(btf.named_structs([name])[0].unwrap()).unwrap().size_or_type;
         for (offset, of) in [
@@ -397,9 +407,12 @@ mod tests {
             (offsets.mm_vdso, "mm_struct"),
             (offsets.file_inode, "file"),
             (offsets.inode_ino, "inode"),
+            (offsets.vma_start, "vm_area_struct"),
+            (offsets.vma_end, "vm_area_struct"),
         ] {
             assert!(offset != u32::MAX && offset + 8 <= size(of), "{offsets:?}: not in struct {of}");
         }
-        assert_eq!(IdentityOffsets::kernel(), offsets);
+        assert_eq!(offsets.vma_end, offsets.vma_start + 8, "the end follows the start");
+        assert_eq!(KernelOffsets::kernel(), offsets);
     }
 }

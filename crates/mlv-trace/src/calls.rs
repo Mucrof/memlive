@@ -101,8 +101,9 @@ fn changes_memory_of(c: &CallSlot, pid: u32) -> bool {
 fn overdue(c: &CallSlot, now: u64) -> bool {
     let bytes = match c.kind {
         kind::MREMAP => c.args[1].max(c.args[2]),
-        // Where the break was is not among its arguments.
-        kind::BRK => 0,
+        // Where the break was is not among its arguments, nor a segment's
+        // size.
+        kind::BRK | kind::SHMAT | kind::SHMDT => 0,
         _ => c.args[1],
     };
     let allowed = PATIENCE_NS.saturating_add((bytes / SLOWEST).saturating_mul(1_000_000_000));
