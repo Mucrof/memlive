@@ -466,8 +466,7 @@ impl<'de> Deserialize<'de> for StackTable {
 /// The site of `stack` by `rule`, among the functions of its frames' sources
 /// in `names`.
 fn site_line(rule: &SiteRule, names: &Names, stack: &Stack) -> Option<usize> {
-    let lines = stack.names.iter().enumerate().flat_map(|(i, &place)| names.source(place, i));
-    rule.site_frame(lines.map(|l| l.function))
+    rule.site_line(stack.names.iter().enumerate().flat_map(|(i, &place)| names.source(place, i)))
 }
 
 impl StackTable {

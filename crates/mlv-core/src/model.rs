@@ -1131,7 +1131,7 @@ impl Model {
                 .vma_at(pc.saturating_sub(1))
                 .and_then(|v| v.name.as_deref())
                 .is_some_and(crate::heap::is_system_library);
-            !system && !crate::heap::is_mapping_call(l.function) && !rule.skips(l.function)
+            !system && !crate::heap::is_mapping_call(l.function) && !rule.skips_line(l)
         })
     }
 

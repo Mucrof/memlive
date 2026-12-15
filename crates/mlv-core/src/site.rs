@@ -38,7 +38,17 @@
 use std::cell::Cell;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use crate::stacks::SourceRef;
 use crate::symbols::qualified_name;
+
+/// Whether `file`, a source file the debug information names, holds the C++
+/// or Rust standard library's code: GCC's and LLVM's C++ headers
+/// (`/usr/include/c++/15/bits/shared_ptr.h`, `…/include/c++/v1/…`), and
+/// Rust's library, as its debug information names its files
+/// (`/rustc/<commit>/library/alloc/src/raw_vec.rs`).
+pub fn is_library_source(file: &str) -> bool {
+    file.contains("/include/c++/") || (file.starts_with("/rustc/") && file.contains("/library/"))
+}
 
 /// Functions that are part of allocating, not reasons for it: the site of
 /// an allocation is the first frame whose qualified name (see
@@ -134,10 +144,36 @@ impl SiteRule {
         ALLOCATOR_FRAMES.iter().any(|p| name.starts_with(p)) || self.added.iter().any(|p| name.starts_with(&**p))
     }
 
-    /// The site among `names`, the functions of a stack innermost first
-    /// (those inlined at a frame's address before the frame's own, see
-    /// [`crate::stacks::FrameName`]): the place of the first not skipped,
-    /// or of the outermost when every one is; `None` without names.
+    /// Whether a function of a frame's source is part of allocating (see
+    /// [`crate::stacks::FrameName`]): by its name (see [`SiteRule::skips`]),
+    /// or, inlined, by its file, where the C++ or Rust standard library's
+    /// code lies (see [`is_library_source`]). The debug information names
+    /// an inlined function as it can: unqualified for some of the library's
+    /// function templates (`__invoke_impl`), or still mangled where the
+    /// demangler fails (`std::make_shared`'s `_ZSt11make_sharedI4NodeJE…`).
+    /// Its file then tells what its name does not.
+    pub fn skips_line(&self, l: &SourceRef<'_>) -> bool {
+        self.skips(l.function) || (l.inlined && l.file.is_some_and(|f| is_library_source(f)))
+    }
+
+    /// The site among `lines`, the functions of a stack innermost first:
+    /// the place of the first not skipped (see [`SiteRule::skips_line`]), or
+    /// of the outermost when every one is; `None` without lines.
+    pub fn site_line<'a>(&self, lines: impl IntoIterator<Item = SourceRef<'a>>) -> Option<usize> {
+        let mut last = None;
+        for (i, l) in lines.into_iter().enumerate() {
+            if !self.skips_line(&l) {
+                return Some(i);
+            }
+            last = Some(i);
+        }
+        last
+    }
+
+    /// The site among `names`, the functions of a stack innermost first,
+    /// told by their names alone (see [`SiteRule::site_line`]): the place
+    /// of the first not skipped, or of the outermost when every one is;
+    /// `None` without names.
     pub fn site_frame<S: AsRef<str>>(&self, names: impl IntoIterator<Item = S>) -> Option<usize> {
         let mut last = None;
         for (i, name) in names.into_iter().enumerate() {
@@ -182,6 +218,34 @@ mod tests {
         // Every frame skipped: the outermost; no names: no site.
         assert_eq!(rule.site_frame(names(&["malloc", "operator new(unsigned long)"])), Some(1));
         assert_eq!(rule.site_frame(names(&[])), None);
+    }
+
+    /// An inlined function of the C++ or Rust standard library is part of
+    /// allocating by its file, whatever its name says; the program's own
+    /// inlined helper is not, nor the library's function that is not
+    /// inlined, which its name tells.
+    #[test]
+    fn inlined_library_code_is_told_by_its_file() {
+        let rule = SiteRule::builtin();
+        let line = |function: &'static Arc<str>, file: &'static Arc<str>, inlined| SourceRef {
+            frame: 0,
+            function,
+            file: Some(file),
+            line: 7,
+            inlined,
+        };
+        let leak = |s: &str| -> &'static Arc<str> { Box::leak(Box::new(Arc::from(s))) };
+        let shared = leak("/usr/include/c++/15/bits/shared_ptr.h");
+        let mangled =
+            leak("_ZSt11make_sharedI4NodeJEESt10shared_ptrINSt9enable_ifIXntsrSt8is_arrayIT_E5valueES4_E4typeEEDpOT0_");
+        let raw_vec = leak("/rustc/0123456789abcdef/library/alloc/src/raw_vec/mod.rs");
+        let own = leak("/home/someone/src/node.h");
+        assert!(rule.skips_line(&line(mangled, shared, true)));
+        assert!(rule.skips_line(&line(leak("grow_one"), raw_vec, true)));
+        assert!(!rule.skips_line(&line(leak("make_node"), own, true)));
+        assert!(!rule.skips_line(&line(mangled, shared, false)), "not inlined: its name alone");
+        let lines = [line(mangled, shared, true), line(leak("make_node"), own, true), line(leak("build"), own, false)];
+        assert_eq!(rule.site_line(lines), Some(1));
     }
 
     #[test]
