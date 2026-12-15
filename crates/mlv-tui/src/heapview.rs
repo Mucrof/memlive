@@ -11,6 +11,7 @@ use mlv_core::heap::{Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy
 
 use crate::history::Trend;
 use mlv_core::pages::PAGE_SIZE;
+use mlv_core::stacks::SourceRef;
 
 /// What solo mode keeps: everything else is dimmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,17 +360,52 @@ impl<'h> Holders<'h> {
 }
 
 /// Who made a change of the address space whose call stack is `stack`, in
-/// words: the function of its call site (see [`Model::call_site`]), or what
-/// else is known.
+/// words: the function of its call site (see [`Model::call_site`]) with its
+/// file and line, or what else is known.
 pub fn call_site_name(model: &Model, stack: StackId) -> String {
     match model.heap().stack(stack) {
         None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
         None => format!("(stack #{stack})"),
         Some(st) if !st.is_named() => format!("(stack #{stack}, naming…)"),
-        Some(_) => match call_site_key(model, stack) {
-            Some(name) => short_name(&name).to_string(),
-            None => "ld.so or libc".into(),
+        Some(_) => match (model.call_site(stack), call_site_key(model, stack)) {
+            (Some(site), Some(_)) if !site.function.starts_with("0x") => line_text(site, true),
+            (_, Some(name)) => short_name(&name).to_string(),
+            (_, None) => "ld.so or libc".into(),
         },
+    }
+}
+
+/// A function of a call stack in words: its name without its arguments,
+/// with `inlined`, "(inlined)" if the compiler inlined it into its caller,
+/// and the last part of its file with its line, where known:
+/// "make_node (inlined) node.h:12".
+pub fn line_text(l: SourceRef<'_>, inlined: bool) -> String {
+    let mut text = short_name(l.function).to_string();
+    if inlined && l.inlined {
+        text.push_str(" (inlined)");
+    }
+    if let Some(at) = location(l) {
+        text.push(' ');
+        text.push_str(&at);
+    }
+    text
+}
+
+/// Where a function of a call stack is: the last part of its file and its
+/// line, "node.h:12", or the file alone where the line is not known.
+pub fn location(l: SourceRef<'_>) -> Option<String> {
+    let file = l.file?;
+    let file = file.rsplit('/').next().unwrap_or(file);
+    Some(if l.line > 0 { format!("{file}:{}", l.line) } else { file.to_string() })
+}
+
+/// The site of `stack` in words, as the inspector shows it under a block:
+/// as [`line_text`] writes it once named, the placeholders of
+/// [`site_name`] before.
+pub fn site_text(heap: &Heap, stack: StackId) -> String {
+    match heap.stack(stack).and_then(|st| st.site_line()) {
+        Some(site) => line_text(site, true),
+        None => short_name(&site_name(heap, stack)).to_string(),
     }
 }
 
@@ -451,14 +487,15 @@ pub fn error_summary(e: &HeapError) -> String {
     }
 }
 
-/// A call stack in one line, innermost first: at most `n` names.
+/// A call stack in one line, innermost first: at most `n` functions, each
+/// with its file and line where known.
 pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
     match heap.stack(stack) {
         None => "(stack not captured)".to_string(),
         Some(st) if !st.is_named() => {
             st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
         }
-        Some(st) => st.names().take(n).map(|s| short_name(s)).collect::<Vec<_>>().join(" ← "),
+        Some(st) => st.lines().take(n).map(|l| line_text(l, false)).collect::<Vec<_>>().join(" ← "),
     }
 }
 
@@ -805,15 +842,20 @@ pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
     out
 }
 
-/// The callers of the site in a call stack, innermost first: the frames
-/// after the site's own (a site's call paths). Frames not named yet stand as
-/// their addresses. A stack cut at the frames kept ends in "…", so that its
-/// path stays apart from one that ends there.
+/// The callers of the site in a call stack, innermost first: the functions
+/// of the frames' sources after the site's (a site's call paths), those the
+/// compiler inlined marked so. A stack whose frames are not named yet has
+/// none. A stack cut at the frames kept ends in "…", so that its path stays
+/// apart from one that ends there.
 pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
-    let from = st.site_frame().map_or(st.frames.len(), |i| i + 1);
-    let mut callers: Vec<String> = (from..st.frames.len())
-        .map(|i| st.name(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
+    let from = st.site_line.map_or(usize::MAX, |i| i + 1);
+    let mut callers: Vec<String> = st
+        .lines()
+        .skip(from)
+        .map(|l| {
+            if l.inlined { format!("{} (inlined)", short_name(l.function)) } else { short_name(l.function).to_string() }
+        })
         .collect();
     if st.cut {
         callers.push("…".into());

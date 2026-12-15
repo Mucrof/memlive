@@ -625,12 +625,56 @@ fn the_inspector_says_that_a_stack_was_cut() {
     let screen = render(&mut app, 160, 50);
     assert!(screen.contains("stack   0x7f0000000010, cut at 16"), "said where the stack starts: {screen}");
     assert!(screen.contains("eval_frame_11"), "the frames shown");
-    assert!(screen.contains("… 4 more frames, cut at 16: the callers above not kept"), "{screen}");
+    assert!(screen.contains("… 4 more callers, cut at 16 frames: those above not kept"), "{screen}");
     // A call path of the site in the Sites tab says so before its callers.
     app.tab = Tab::Sites;
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('l')));
     let screen = render(&mut app, 160, 30);
     assert!(screen.contains("(cut) ← eval_frame_2 ← eval_frame_3"), "{screen}");
+}
+
+/// A block allocated by a helper the compiler inlined: the inspector shows
+/// the helper as its site, marked inlined, and each function at its file's
+/// line; the site's call paths name the function it was inlined into.
+#[test]
+fn the_inspector_shows_inlined_functions_and_lines() {
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let at = |function: &str, file: &str, line| mlv_core::SourceLine {
+        function: function.into(),
+        file: Some(file.into()),
+        line,
+    };
+    let inner = vec![at("make_node(int)", "/src/lib/node.h", 12), at("build(int)", "/src/tree.cc", 57)];
+    let names: Vec<mlv_core::FrameName> = vec![
+        "malloc".into(),
+        mlv_core::FrameName::new(inner).unwrap(),
+        mlv_core::FrameName::new(vec![at("main", "/src/main.cc", 9)]).unwrap(),
+    ];
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: false }),
+        agent(Body::Stack { id: 2, frames: vec![0x5555_5555_7000, 0x5555_5555_7100, 0x5555_5555_7200], cut: false }),
+        agent(Body::StackNames { id: 2, names }),
+        agent(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(arena);
+    let screen = render(&mut app, 160, 50);
+    let rows: Vec<&str> = screen.lines().collect();
+    let at_row = |text: &str| rows.iter().position(|r| r.contains(text)).unwrap_or_else(|| panic!("{text}: {screen}"));
+    // The site under the block, then the stack's rows in order, malloc's
+    // first.
+    let site = at_row("  make_node (inlined) node.h:12 ");
+    assert!(site < at_row("  malloc ") && at_row("  malloc ") < at_row("  build tree.cc:57 "), "{screen}");
+    assert!(at_row("  build tree.cc:57 ") < at_row("  main main.cc:9 "), "{screen}");
+    app.tab = Tab::Sites;
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("make_node"), "the helper is the site: {screen}");
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('l')));
+    let screen = render(&mut app, 160, 30);
+    assert!(screen.contains("← build ← main"), "its callers: {screen}");
 }
 
 /// In dense mode a character holds two cells. Where only the lower one is

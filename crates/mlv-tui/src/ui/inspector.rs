@@ -14,8 +14,8 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::heapview::{
-    BLOCK_LIST_MAX_CELL, CellBlock, CountBy, Holder, Holders, call_site_name, cell_blocks, error_summary,
-    settled_errors, short_name, site_name, stack_line,
+    BLOCK_LIST_MAX_CELL, CellBlock, CountBy, Holder, Holders, call_site_name, cell_blocks, error_summary, line_text,
+    settled_errors, short_name, site_name, site_text, stack_line,
 };
 use crate::legend;
 use crate::paint::{FillOf, Look, Seen};
@@ -317,7 +317,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
     for (i, b) in blocks.iter().enumerate().skip(first).take(SHOWN) {
         // A block a heap walk found has no age, thread or site of its own.
         let (when, site) = match (&b.pool, b.stack) {
-            (Some(pool), _) => (format!("pool {pool} t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string()),
+            (Some(pool), _) => (format!("pool {pool} t{}", b.tid), site_text(heap, b.stack)),
             (None, WALKED) => {
                 (format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
             }
@@ -327,7 +327,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
             ),
             (None, _) => {
                 let age = now.saturating_sub(b.born_ns) as f64 / 1e9;
-                (format!("{age:.1}s t{}", b.tid), short_name(&site_name(heap, b.stack)).to_string())
+                (format!("{age:.1}s t{}", b.tid), site_text(heap, b.stack))
             }
         };
         let mark = if blocks.len() > 1 && i == picked { "▸" } else { "" };
@@ -384,24 +384,27 @@ fn mostly(app: &App, start: u64, end: u64) -> String {
 /// Most frames of a call stack the inspector shows.
 const INSPECTOR_FRAMES: usize = 12;
 
-/// The call stack of a block, innermost frame first: the frames inside the
-/// allocator dimmed, the site bold, then its callers.
+/// The call stack of a block, innermost first, a row for each function of
+/// the frames' sources (those the compiler inlined marked so, each with its
+/// file and line where known): the rows inside the allocator dimmed, the
+/// site bold, then its callers. A stack not named yet has a row for each
+/// frame, its address.
 fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width: usize) -> Vec<Line<'static>> {
     let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
     // Said here too: the inspector may lack the rows to reach the stack's end.
     let cut = if st.cut { format!(", cut at {}", st.frames.len()) } else { String::new() };
     let which = if of > 1 { format!("{:#x}{cut} (i: next)", b.addr) } else { format!("{:#x}{cut}", b.addr) };
     let mut lines = vec![kv("stack", which)];
-    for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
-        let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
-        let style = match st.site_frame() {
+    let rows = stack_rows(&st);
+    for (i, row) in rows.iter().enumerate().take(INSPECTOR_FRAMES) {
+        let style = match st.site_line {
             Some(site) if i == site => Style::new().bold(),
             Some(site) if i < site => dim(),
             _ => Style::new(),
         };
-        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+        lines.push(Line::styled(clip(&format!("  {row}"), width), style));
     }
-    if let Some(end) = stack_end(&st, INSPECTOR_FRAMES) {
+    if let Some(end) = stack_end(&st, rows.len(), INSPECTOR_FRAMES) {
         lines.push(Line::styled(clip(&end, width), dim()));
     } else if !st.is_named() {
         lines.push(Line::styled("  (naming the frames…)", dim()));
@@ -409,17 +412,29 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
     lines
 }
 
-/// What follows the first `shown` frames of a stack: how many more it has,
-/// and whether it was cut, its outer callers missing (it went deeper than
-/// the frames kept).
-fn stack_end(st: &mlv_core::stacks::Stack, shown: usize) -> Option<String> {
-    let more = st.frames.len().saturating_sub(shown);
+/// The rows of a call stack, innermost first: each function of the frames'
+/// sources as [`line_text`] writes it once named, each frame's address
+/// before.
+fn stack_rows(st: &mlv_core::stacks::StackRef<'_>) -> Vec<String> {
+    if st.is_named() {
+        st.lines().map(|l| line_text(l, true)).collect()
+    } else {
+        st.frames.iter().map(|pc| format!("{pc:#x}")).collect()
+    }
+}
+
+/// What follows the first `shown` rows of a stack: how many more callers it
+/// has (a row for each function, inlined ones too, once named), and whether
+/// it was cut, its outer callers missing (it went deeper than the frames
+/// kept).
+fn stack_end(st: &mlv_core::stacks::Stack, rows: usize, shown: usize) -> Option<String> {
+    let more = rows.saturating_sub(shown);
     let n = st.frames.len();
     match (more, st.cut) {
         (0, false) => None,
         (0, true) => Some(format!("  … cut at {n} frames: the callers above not kept")),
-        (more, false) => Some(format!("  … {more} more frames")),
-        (more, true) => Some(format!("  … {more} more frames, cut at {n}: the callers above not kept")),
+        (more, false) => Some(format!("  … {more} more callers")),
+        (more, true) => Some(format!("  … {more} more callers, cut at {n} frames: those above not kept")),
     }
 }
 
@@ -450,18 +465,19 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
     if st.cut {
         lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
     }
-    let site = view.call_site(o.stack).map(|l| l.frame);
-    for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
-        let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
+    // The call site's row: the place of its function among the stack's.
+    let site = view.call_site(o.stack).and_then(|site| st.lines().position(|l| l == site));
+    let rows = stack_rows(&st);
+    for (i, row) in rows.iter().enumerate().take(ORIGIN_FRAMES) {
         let style = match site {
             Some(s) if i == s => Style::new().bold(),
             Some(s) if i < s => dim(),
             None => dim(),
             _ => Style::new(),
         };
-        lines.push(Line::styled(clip(&format!("  {name}"), width), style));
+        lines.push(Line::styled(clip(&format!("  {row}"), width), style));
     }
-    if let Some(end) = stack_end(&st, ORIGIN_FRAMES) {
+    if let Some(end) = stack_end(&st, rows.len(), ORIGIN_FRAMES) {
         lines.push(Line::styled(clip(&end, width), dim()));
     }
     lines
