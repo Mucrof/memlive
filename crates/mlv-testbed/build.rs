@@ -222,6 +222,8 @@ fn main() {
         c("MLV_FORKS", "forks", &["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"], "cpp/forks.c"),
         // Allocations through the program's own wrappers of malloc.
         c("MLV_WRAPPERS", "wrappers", &["-O2", "-fno-omit-frame-pointer"], "cpp/wrappers.c"),
+        // Blocks that only source lines tell apart: debug information.
+        c("MLV_LINES", "lines", &["-O2", "-g", "-fno-omit-frame-pointer"], "cpp/lines.c"),
         // A program that turns against memlive. With frame pointers: the
         // agent is loaded into it at a safe point, which a walk of its frame
         // pointers tells.

@@ -97,6 +97,9 @@ pub enum Need {
     Ptrace,
     /// A feature of the running kernel.
     Kernel,
+    /// Go's pprof tool (`go tool pprof`, in the golang-go package), which
+    /// reads memlive's pprof exports.
+    Pprof,
     /// What the platform is: the processor's architecture and features, and
     /// how the system's libraries were built (Ubuntu's mimalloc is built as
     /// C, so its operator new aborts where C++'s throws; a C library may
@@ -108,7 +111,7 @@ pub enum Need {
 
 impl Need {
     /// Every need, in the order the scripts list them.
-    pub const ALL: [Need; 18] = [
+    pub const ALL: [Need; 19] = [
         Need::Root,
         Need::User,
         Need::Sudo,
@@ -125,6 +128,7 @@ impl Need {
         Need::Agent,
         Need::Ptrace,
         Need::Kernel,
+        Need::Pprof,
         Need::Platform,
         Need::System,
     ];
@@ -148,6 +152,7 @@ impl Need {
             Need::Agent => "agent",
             Need::Ptrace => "ptrace",
             Need::Kernel => "kernel",
+            Need::Pprof => "pprof",
             Need::Platform => "platform",
             Need::System => "system",
         }
