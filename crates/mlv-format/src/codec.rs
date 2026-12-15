@@ -14,9 +14,12 @@
 //!   thousand runs, and an absolute 47-bit address costs seven bytes, while
 //!   "skip one page, then one page" costs two;
 //! - the names of call stacks' frames are stored once a chunk, before its
-//!   events, which name them by their place among those names. A program's
-//!   stacks share most of their names: a compiler's recording held 201 MB
-//!   of names in its events, of 12 220 functions (226 KB).
+//!   events: each string, a function's name or a file's path, once, then
+//!   each frame's source once (the functions at its address with their
+//!   files and lines, see [`FrameName`]), as places among the strings. The
+//!   events name each frame by its source's place. A program's stacks share
+//!   most of their names: a compiler's recording held 201 MB of names in
+//!   its events, of 12 220 functions (226 KB).
 //!
 //! The payload is then compressed with zstd, which removes most of what
 //! remains, because consecutive scans and polls are very similar.
@@ -30,7 +33,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::contents::Capture;
 use mlv_core::heap::{FastMap, StackId};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
-use mlv_core::{Body, Event, Model, Source};
+use mlv_core::{Body, Event, FrameName, Model, Source, SourceLine};
 use serde::{Deserialize, Serialize};
 
 use crate::budget;
@@ -54,7 +57,7 @@ enum StoredBody {
         end: u64,
         runs: Vec<(u64, u64, u8)>,
     },
-    /// The names of a call stack's frames, as places among the names of
+    /// The names of a call stack's frames, as places among the sources of
     /// the chunk.
     StackNames {
         id: StackId,
@@ -88,25 +91,77 @@ struct StoredEventOut<'a> {
     body: StoredBodyOut<'a>,
 }
 
-/// A chunk's events as stored: the names of stack frames its events carry,
-/// each once, then the events.
+/// A frame's source as a chunk stores it: for each function, innermost
+/// first, the places of its name and of its file among the chunk's strings
+/// (the file's place plus one, 0 where the file is not known), and its line.
+type StoredSource = Vec<(u32, u32, u32)>;
+
+/// A chunk's events as stored: the strings of the stack frames its events
+/// name, each once, then the frames' sources, each once, then the events.
 #[derive(Deserialize)]
 struct StoredEvents {
     names: Vec<Arc<str>>,
+    sources: Vec<StoredSource>,
     events: Vec<StoredEvent>,
 }
 
 #[derive(Serialize)]
 struct StoredEventsOut<'a> {
-    names: Vec<&'a str>,
+    names: Vec<Arc<str>>,
+    sources: Vec<StoredSource>,
     events: Vec<StoredEventOut<'a>>,
+}
+
+/// The strings and the frames' sources of a chunk, each once, as the chunk
+/// is written: the place of each.
+#[derive(Default)]
+struct Sources {
+    names: Vec<Arc<str>>,
+    places: FastMap<Arc<str>, u32>,
+    sources: Vec<StoredSource>,
+    source_places: FastMap<FrameName, u32>,
+}
+
+impl Sources {
+    /// The place of the source `name`, added at the end with its strings if
+    /// it is new.
+    fn place(&mut self, name: &FrameName) -> u32 {
+        if let Some(&place) = self.source_places.get(name) {
+            return place;
+        }
+        let (names, places) = (&mut self.names, &mut self.places);
+        let mut string = |s: &Arc<str>| match places.get(&**s) {
+            Some(&place) => place,
+            None => {
+                let place = names.len() as u32;
+                names.push(s.clone());
+                places.insert(s.clone(), place);
+                place
+            }
+        };
+        let stored = name
+            .lines()
+            .iter()
+            .map(|l| (string(&l.function), l.file.as_ref().map_or(0, |f| string(f) + 1), l.line))
+            .collect();
+        let place = self.sources.len() as u32;
+        self.sources.push(stored);
+        self.source_places.insert(name.clone(), place);
+        place
+    }
+
+    fn clear(&mut self) {
+        self.names.clear();
+        self.places.clear();
+        self.sources.clear();
+        self.source_places.clear();
+    }
 }
 
 /// `events` (in order) in their stored form, their times relative to
 /// `t_first`, the timestamp of the first one.
 fn store(events: &[Event], t_first: u64) -> StoredEventsOut<'_> {
-    let mut names = Vec::new();
-    let mut places: FastMap<&str, u32> = FastMap::default();
+    let mut sources = Sources::default();
     let mut prev = t_first;
     let events = events
         .iter()
@@ -118,20 +173,37 @@ fn store(events: &[Event], t_first: u64) -> StoredEventsOut<'_> {
                     StoredBodyOut::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
                 }
                 Body::StackNames { id, names: frames } => {
-                    let places = frames.iter().map(|name| {
-                        *places.entry(&**name).or_insert_with(|| {
-                            names.push(&**name);
-                            names.len() as u32 - 1
-                        })
-                    });
-                    StoredBodyOut::StackNames { id: *id, names: places.collect() }
+                    StoredBodyOut::StackNames { id: *id, names: frames.iter().map(|n| sources.place(n)).collect() }
                 }
                 other => StoredBodyOut::Plain(other),
             };
             StoredEventOut { dt, tid: e.tid, src: e.src, body }
         })
         .collect();
-    StoredEventsOut { names, events }
+    StoredEventsOut { names: sources.names, sources: sources.sources, events }
+}
+
+/// The frames' sources a chunk stores, made of its strings `names`; an error
+/// if one names a string the chunk does not hold, or none.
+fn restore_sources(names: &[Arc<str>], sources: Vec<StoredSource>) -> Result<Vec<FrameName>, String> {
+    sources
+        .into_iter()
+        .enumerate()
+        .map(|(place, stored)| {
+            let lines = stored.into_iter().map(|(function, file, line)| {
+                let function = names.get(function as usize).cloned()?;
+                let file = match file {
+                    0 => None,
+                    f => Some(names.get(f as usize - 1).cloned()?),
+                };
+                Some(SourceLine { function, file, line })
+            });
+            let lines: Option<Vec<SourceLine>> = lines.collect();
+            lines
+                .and_then(FrameName::new)
+                .ok_or_else(|| format!("frame source {place} names a string outside the chunk's names, or none"))
+        })
+        .collect()
 }
 
 /// The events stored as `stored`, the first at `t_first`. A stack frame
@@ -139,7 +211,8 @@ fn store(events: &[Event], t_first: u64) -> StoredEventsOut<'_> {
 /// the end of the address space, makes it an error: the chunk was damaged
 /// or made by hand.
 fn restore(stored: StoredEvents, t_first: u64) -> Result<Vec<Event>, String> {
-    let StoredEvents { names, events } = stored;
+    let StoredEvents { names, sources, events } = stored;
+    let sources = restore_sources(&names, sources)?;
     let mut ts = t_first;
     events
         .into_iter()
@@ -156,8 +229,8 @@ fn restore(stored: StoredEvents, t_first: u64) -> Result<Vec<Event>, String> {
                     Body::PageRuns { start, end, runs }
                 }
                 StoredBody::StackNames { id, names: places } => {
-                    let named = places.iter().map(|&place| names.get(place as usize).cloned());
-                    let frames: Option<Vec<Arc<str>>> = named.collect();
+                    let named = places.iter().map(|&place| sources.get(place as usize).cloned());
+                    let frames: Option<Vec<FrameName>> = named.collect();
                     let frames =
                         frames.ok_or_else(|| format!("call stack {id} names a frame outside the chunk's names"))?;
                     Body::StackNames { id, names: frames }
@@ -210,10 +283,9 @@ pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
 /// the same bytes.
 #[derive(Default)]
 pub struct EventEncoder {
-    /// The names of stack frames the chunk's events carry, each once, and
-    /// the place of each.
-    names: Vec<Arc<str>>,
-    places: FastMap<Arc<str>, u32>,
+    /// The strings and the sources of the stack frames the chunk's events
+    /// name, each once, and the place of each.
+    sources: Sources,
     /// The events encoded so far, after their count in the payload.
     events: Vec<u8>,
     count: u32,
@@ -284,17 +356,7 @@ impl EventEncoder {
                 StoredBodyOut::Runs { start: *start, end: *end, runs: pack_runs(*start, runs) }
             }
             Body::StackNames { id, names: frames } => {
-                let (names, places) = (&mut self.names, &mut self.places);
-                let at = frames.iter().map(|name| match places.get(&**name) {
-                    Some(&place) => place,
-                    None => {
-                        let place = names.len() as u32;
-                        names.push(name.clone());
-                        places.insert(name.clone(), place);
-                        place
-                    }
-                });
-                StoredBodyOut::StackNames { id: *id, names: at.collect() }
+                StoredBodyOut::StackNames { id: *id, names: frames.iter().map(|n| self.sources.place(n)).collect() }
             }
             other => StoredBodyOut::Plain(other),
         };
@@ -386,12 +448,15 @@ impl EventEncoder {
     /// chunk's header and its entry among the touches say of them; the
     /// encoder starts a new chunk.
     pub fn finish(&mut self) -> Result<EncodedEvents> {
-        let names: Vec<&str> = self.names.iter().map(|n| &**n).collect();
+        let names = &self.sources.names;
         let text: usize = names.iter().map(|n| n.len() + 5).sum();
-        let raw = Vec::with_capacity(text + 20 + self.events.len());
-        // The events' count after the names, as a list's length precedes
-        // its elements.
-        let head = postcard::to_extend(&names, raw).and_then(|raw| postcard::to_extend(&u64::from(self.count), raw));
+        let held: usize = self.sources.sources.iter().map(|s| 5 + 15 * s.len()).sum();
+        let raw = Vec::with_capacity(text + held + 20 + self.events.len());
+        // The events' count after the strings and the sources, as a list's
+        // length precedes its elements.
+        let head = postcard::to_extend(names, raw)
+            .and_then(|raw| postcard::to_extend(&self.sources.sources, raw))
+            .and_then(|raw| postcard::to_extend(&u64::from(self.count), raw));
         let chunk = head.map(|mut raw| {
             raw.extend_from_slice(&self.events);
             EncodedEvents {
@@ -402,8 +467,7 @@ impl EventEncoder {
                 touches: std::mem::take(&mut self.touches),
             }
         });
-        self.names.clear();
-        self.places.clear();
+        self.sources.clear();
         self.events.clear();
         self.count = 0;
         self.touches = crate::biography::Touches::default();
@@ -426,14 +490,19 @@ pub fn decode_events(raw: &[u8], t_first: u64, budget: u64) -> Result<Vec<Event>
 }
 
 /// What making events of `stored` takes beyond what decoding it took: the
-/// events, the runs of each scan unpacked, and the names of each stack.
+/// frames' sources, the events, the runs of each scan unpacked, and the
+/// names of each stack.
 fn restored_size(stored: &StoredEvents) -> u64 {
     let room = |n: usize, size: usize| (n as u64).saturating_mul(size as u64);
-    stored.events.iter().fold(room(stored.events.len(), size_of::<Event>()), |sum, s| {
+    // A source's lines, behind the two counts of its shared pointer.
+    let sources = stored.sources.iter().fold(0u64, |sum, s| {
+        sum.saturating_add(room(s.len(), size_of::<SourceLine>())).saturating_add(room(3, size_of::<usize>()))
+    });
+    stored.events.iter().fold(sources.saturating_add(room(stored.events.len(), size_of::<Event>())), |sum, s| {
         sum.saturating_add(match &s.body {
             StoredBody::Plain(_) => 0,
             StoredBody::Runs { runs, .. } => room(runs.len(), size_of::<PageRun>()),
-            StoredBody::StackNames { names, .. } => room(names.len(), size_of::<Arc<str>>()),
+            StoredBody::StackNames { names, .. } => room(names.len(), size_of::<FrameName>()),
         })
     })
 }
@@ -551,6 +620,11 @@ mod tests {
 
     use super::*;
 
+    /// A frame named by its function alone.
+    fn frame(s: &str) -> FrameName {
+        s.into()
+    }
+
     fn label(s: &str) -> Arc<str> {
         Arc::from(s)
     }
@@ -573,23 +647,47 @@ mod tests {
     #[test]
     fn a_chunk_holds_each_name_of_a_frame_once() {
         let long =
-            label("void std::vector<Block, std::allocator<Block> >::_M_realloc_append<Block const&>(Block const&)");
+            frame("void std::vector<Block, std::allocator<Block> >::_M_realloc_append<Block const&>(Block const&)");
         let evs: Vec<Event> = (1..=100)
             .map(|id| {
-                let names = vec![label("malloc"), long.clone(), label(&format!("load_{id}(int)")), label("main")];
+                let names = vec![frame("malloc"), long.clone(), frame(&format!("load_{id}(int)")), frame("main")];
                 Event::new(u64::from(id), Source::Agent, Body::StackNames { id, names })
             })
             .collect();
         let raw = encode_events(&evs, 1).unwrap();
         let held = |text: &str| raw.windows(text.len()).filter(|w| *w == text.as_bytes()).count();
-        assert_eq!((held(&long), held("main"), held("load_7(int)")), (1, 1, 1));
+        assert_eq!((held(long.function()), held("main"), held("load_7(int)")), (1, 1, 1));
         let back = decode_events(&raw, 1, u64::MAX).unwrap();
         assert_eq!(back, evs);
         let name = |e: &Event, i: usize| match &e.body {
             Body::StackNames { names, .. } => names[i].clone(),
             other => panic!("{other:?}"),
         };
-        assert!(Arc::ptr_eq(&name(&back[0], 1), &name(&back[99], 1)));
+        assert!(Arc::ptr_eq(name(&back[0], 1).function(), name(&back[99], 1).function()));
+    }
+
+    /// A frame's source, the functions inlined at its address with their
+    /// files and lines, comes back whole; each file is held once, and each
+    /// source once, whatever the number of stacks through it.
+    #[test]
+    fn a_chunk_holds_the_lines_and_inlined_functions_of_each_frame_once() {
+        let file = "/home/someone/project/src/node.h";
+        let at = |function: &str, line| SourceLine { function: function.into(), file: Some(file.into()), line };
+        let inlined = FrameName::new(vec![at("make_node(int)", 12), at("build()", 57)]).unwrap();
+        let evs: Vec<Event> = (1..=50)
+            .map(|id| {
+                let names = vec![frame("malloc"), inlined.clone(), FrameName::new(vec![at("main", id)]).unwrap()];
+                Event::new(u64::from(id), Source::Agent, Body::StackNames { id, names })
+            })
+            .collect();
+        let raw = encode_events(&evs, 1).unwrap();
+        assert_eq!(raw.windows(file.len()).filter(|w| *w == file.as_bytes()).count(), 1);
+        let back = decode_events(&raw, 1, u64::MAX).unwrap();
+        assert_eq!(back, evs);
+        let Body::StackNames { names, .. } = &back[9].body else { panic!() };
+        let lines: Vec<(&str, u32)> = names[1].lines().iter().map(|l| (&*l.function, l.line)).collect();
+        assert_eq!(lines, [("make_node(int)", 12), ("build()", 57)]);
+        assert_eq!(names[2].lines()[0].line, 10);
     }
 
     /// A chunk whose stack names a place outside the chunk's names, damaged
@@ -597,7 +695,8 @@ mod tests {
     #[test]
     fn a_chunk_naming_a_place_outside_its_names_is_refused() {
         let stored = |place| StoredEventsOut {
-            names: vec!["malloc", "main"],
+            names: vec![label("malloc"), label("main")],
+            sources: vec![vec![(0, 0, 0)], vec![(1, 0, 0)]],
             events: vec![StoredEventOut {
                 dt: 0,
                 tid: 1,
@@ -607,10 +706,15 @@ mod tests {
         };
         let raw = |place| postcard::to_stdvec(&stored(place)).unwrap();
         let read = decode_events(&raw(1), 5, u64::MAX).unwrap();
-        let names = vec![label("malloc"), label("main")];
+        let names = vec![frame("malloc"), frame("main")];
         assert_eq!(read, [Event { ts_ns: 5, tid: 1, src: Source::Agent, body: Body::StackNames { id: 3, names } }]);
         let refused = decode_events(&raw(2), 5, u64::MAX).unwrap_err();
         assert!(format!("{refused:#}").contains("outside the chunk's names"), "{refused:#}");
+        // A source naming a string the chunk does not hold.
+        let mut bad = stored(1);
+        bad.sources[1] = vec![(1, 7, 3)];
+        let refused = decode_events(&postcard::to_stdvec(&bad).unwrap(), 5, u64::MAX).unwrap_err();
+        assert!(format!("{refused:#}").contains("frame source 1"), "{refused:#}");
     }
 
     /// The encoder makes the payload postcard makes of the same events, the
@@ -631,7 +735,7 @@ mod tests {
             kind: classify(perms, 0, None),
         };
         let p = PageFlags(PageFlags::PRESENT);
-        let names = |n: &[&str]| n.iter().map(|s| label(s)).collect::<Vec<_>>();
+        let names = |n: &[&str]| n.iter().map(|s| frame(s)).collect::<Vec<_>>();
         let bodies = vec![
             Body::map(vma),
             Body::Alloc { addr: 0x5555_0000_1000, size: 24, stack: 1 },
@@ -698,7 +802,7 @@ mod tests {
         for (id, frames) in [(2, vec![0x10, 0x20, 0x30]), (4, vec![0x10])] {
             model.apply(Event::new(1, Source::Agent, Body::Stack { id, frames, cut: false }));
         }
-        model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![label("f"), label("main")] }));
+        model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![frame("f"), frame("main")] }));
         assert_eq!(model.heap().stack_frames(), 4);
         let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
         assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
@@ -745,7 +849,7 @@ mod tests {
         let mut model = Model::default();
         model.set_site_rule(SiteRule::skipping(["xmalloc"]));
         model.apply(Event::new(1, Source::Agent, Body::Stack { id: 1, frames: vec![0x10, 0x20], cut: false }));
-        let names = vec![label("xmalloc"), label("parse_config(char const*)")];
+        let names = vec![frame("xmalloc"), frame("parse_config(char const*)")];
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 1, names }));
         assert_eq!(model.heap().stack(1).and_then(|s| s.site()), Some("parse_config(char const*)"));
         let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
@@ -769,10 +873,11 @@ mod tests {
         assert!(packed.len() < 4096, "a regular pattern compresses to almost nothing: {}", packed.len());
     }
 
-    /// The meter charges the events that say least, and empty names, no
-    /// more than `budget::MOST_PER_BYTE` times their bytes, with the events
-    /// made of them: postcard alone may decode what is that many times
-    /// smaller than its budget.
+    /// The meter charges the events that say least, empty names, empty
+    /// sources and the sources' smallest lines, no more than
+    /// `budget::MOST_PER_BYTE` times their bytes, with what is made of
+    /// them: postcard alone may decode what is that many times smaller than
+    /// its budget.
     #[test]
     fn what_says_least_is_charged_within_the_most_per_byte() {
         let charged = |raw: &[u8]| {
@@ -782,9 +887,15 @@ mod tests {
         let events: Vec<Event> =
             (0..1000).map(|_| Event::new(0, Source::Agent, Body::HeapTraced { from_start: false })).collect();
         let events = charged(&postcard::to_stdvec(&store(&events, 0)).unwrap());
-        let names = charged(&postcard::to_stdvec(&(vec![""; 1000], Vec::<u8>::new())).unwrap());
+        let names = charged(&postcard::to_stdvec(&(vec![""; 1000], Vec::<u8>::new(), Vec::<u8>::new())).unwrap());
+        let empty: Vec<StoredSource> = vec![Vec::new(); 1000];
+        let sources = charged(&postcard::to_stdvec(&(Vec::<u8>::new(), empty, Vec::<u8>::new())).unwrap());
+        let least: Vec<StoredSource> = vec![vec![(0, 0, 0)]; 1000];
+        let lines = charged(&postcard::to_stdvec(&(Vec::<u8>::new(), least, Vec::<u8>::new())).unwrap());
         assert!(events <= budget::MOST_PER_BYTE as f64, "an event that says least: {events:.1} per byte");
         assert!(names <= budget::MOST_PER_BYTE as f64, "an empty name: {names:.1} per byte");
+        assert!(sources <= budget::MOST_PER_BYTE as f64, "an empty source: {sources:.1} per byte");
+        assert!(lines <= budget::MOST_PER_BYTE as f64, "a source's line that says least: {lines:.1} per byte");
         assert!(events > 20.0 && names > 20.0, "{events:.1} and {names:.1} per byte");
     }
 }

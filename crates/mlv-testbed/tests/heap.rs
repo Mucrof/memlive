@@ -566,8 +566,12 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
         let n = names.get(&stacks[0]).unwrap_or_else(|| panic!("run {run}: stack {} was not named", stacks[0]));
         eprintln!("run {run}: the stack of the second execs' blocks, named {n:?}");
         assert!(stacks.iter().all(|s| *s == stacks[0]), "run {run}: one stack for the blocks of main");
-        assert_eq!(n.first().map(|f| &**f), Some("main"), "run {run}: main named from the program's own mappings");
-        assert!(n.iter().all(|f| own(f)), "run {run}: named from another program's mappings: {n:?}");
+        assert_eq!(
+            n.first().map(|f| &**f.function()),
+            Some("main"),
+            "run {run}: main named from the program's own mappings"
+        );
+        assert!(n.iter().all(|f| own(f.function())), "run {run}: named from another program's mappings: {n:?}");
     }
 }
 

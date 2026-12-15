@@ -379,12 +379,13 @@ pub fn call_site_name(model: &Model, stack: StackId) -> String {
 /// library has no name: its file says more than its address.
 pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
     let st = model.heap().stack(stack)?;
-    let i = model.call_site(stack)?;
-    let name = st.name(i)?;
+    let site = model.call_site(stack)?;
+    let name = site.function;
     if !name.starts_with("0x") {
         return Some(name.to_string());
     }
-    let file = model.vma_at(st.frames[i].saturating_sub(1)).and_then(|v| v.name.as_deref());
+    let pc = st.frames.get(site.frame).copied().unwrap_or_default();
+    let file = model.vma_at(pc.saturating_sub(1)).and_then(|v| v.name.as_deref());
     Some(match file {
         Some(f) => format!("{} ({name})", f.rsplit('/').next().unwrap_or(f)),
         None => name.to_string(),
@@ -810,7 +811,7 @@ pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
 /// path stays apart from one that ends there.
 pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
-    let from = st.site_frame.map_or(st.frames.len(), |i| i + 1);
+    let from = st.site_frame().map_or(st.frames.len(), |i| i + 1);
     let mut callers: Vec<String> = (from..st.frames.len())
         .map(|i| st.name(i).map_or_else(|| format!("{:#x}", st.frames[i]), |n| short_name(n).to_string()))
         .collect();

@@ -682,8 +682,8 @@ fn every_traced_mapping_carries_the_stack_that_made_it() {
         if e.tid == pid || brief.contains(&e.tid) {
             continue;
         }
-        let st = p.model.heap().stack(stack).expect("a stack announced before its use");
-        let site = p.model.call_site(stack).and_then(|i| st.name(i)).map_or("(none)".into(), |n| n.to_string());
+        assert!(p.model.heap().stack(stack).is_some(), "a stack announced before its use");
+        let site = p.model.call_site(stack).map_or("(none)".into(), |l| l.function.to_string());
         if matches!(e.body, mlv_core::Body::Map { .. }) {
             *map_sites.entry(site.clone()).or_default() += 1;
         }

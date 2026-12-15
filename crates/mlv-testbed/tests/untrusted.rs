@@ -1150,9 +1150,9 @@ fn not_utf8(via: Via) {
     }
     stdin.write_all(b"g").unwrap();
     let mut frames: HashMap<_, Vec<u64>> = HashMap::new();
-    let mut names: HashMap<_, Vec<Arc<str>>> = HashMap::new();
+    let mut names: HashMap<_, Vec<mlv_core::FrameName>> = HashMap::new();
     let mut stacks = Vec::new();
-    let whole = |names: &HashMap<_, Vec<Arc<str>>>, stacks: &Vec<_>| {
+    let whole = |names: &HashMap<_, Vec<mlv_core::FrameName>>, stacks: &Vec<_>| {
         stacks.len() >= 50 && stacks.iter().all(|s| names.contains_key(s))
     };
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -1172,7 +1172,8 @@ fn not_utf8(via: Via) {
     for s in &stacks {
         let f = frames.get(s).map(Vec::as_slice).unwrap_or_default();
         let n = names.get(s).map(Vec::as_slice).unwrap_or_default();
-        let sites = n.len() >= 3 && n[0].contains("leaf") && n[1].contains("middle") && n[2].contains("outer");
+        let named = |i: usize, what: &str| n.get(i).is_some_and(|f| f.function().contains(what));
+        let sites = named(0, "leaf") && named(1, "middle") && named(2, "outer");
         assert!(f.len() >= 3 && sites, "a stack not whole, or not named: {f:x?} {n:?}");
     }
     eprintln!("{} allocations, their stacks whole and named", stacks.len());

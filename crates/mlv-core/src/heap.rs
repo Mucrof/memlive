@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pages::{PAGE_SIZE, RangeSet};
 use crate::site::SiteRule;
-use crate::stacks::{Names, StackRef, StackTable};
+use crate::stacks::{FrameName, Names, StackRef, StackTable};
 use crate::walk::{ChunkState, HeapWalk, MallocReport, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
@@ -1841,8 +1841,8 @@ impl Heap {
         self.stacks.add(id, frames, cut);
     }
 
-    /// Names the frames of stack `id`, innermost first.
-    pub fn name_stack(&mut self, id: StackId, names: &[Arc<str>]) {
+    /// Names the frames of stack `id`, innermost first, each by its source.
+    pub fn name_stack(&mut self, id: StackId, names: &[FrameName]) {
         self.stacks.name(id, names);
     }
 

@@ -3,12 +3,20 @@
 //!
 //! # Names
 //!
+//! The symbolizer names a frame by its source ([`FrameName`]): the
+//! functions whose code is at the frame's address, innermost first, each at
+//! its file and line where the debug information says. Functions the
+//! compiler inlined there come first; the last is the function whose code
+//! holds the address.
+//!
 //! A program's stacks share most of their names: a compiler's 324 443
-//! stacks held 4.8 million named frames, of 10 720 functions. So the table
-//! keeps each name once, in [`Names`], and a stack holds its frames' names
-//! as places in it ([`NameId`]): 4 bytes a frame, against the 16 of a
-//! pointer to a shared string. A stack's names are read through
-//! [`StackRef`], which pairs it with the table.
+//! stacks held 4.8 million named frames, of 10 720 functions, and in a
+//! compile of C++ 5.17 million frames had 18 810 addresses. So the table
+//! keeps each string, a function's name or a file's path, once, in
+//! [`Names`], and each frame's source once too, as places among those
+//! strings. A stack holds its frames' sources as places ([`SourceId`]): 4
+//! bytes a frame, against the 16 of a pointer to a shared source. A stack's
+//! names are read through [`StackRef`], which pairs it with the table.
 //!
 //! The places are the table's own. Events carry names as text, and each
 //! model places them in its own table as it applies them, so two models of
@@ -16,45 +24,144 @@
 //!
 //! # Keyframes
 //!
-//! A keyframe holds the names once, then each stack with its frames' places
-//! among them: a frame's name costs about two bytes there. Reading one makes
-//! one string for each name, which every stack through it shares. Each place
-//! read is checked against the names read, so a damaged or crafted keyframe
-//! is refused rather than read into stacks whose names are not there.
+//! A keyframe holds the strings once, then the sources as places among
+//! them, then each stack with its frames' places among the sources: a
+//! frame's name costs about two bytes there. Reading one makes one string
+//! for each name, which every source through it shares. Each place read is
+//! checked against what was read before it, so a damaged or crafted
+//! keyframe is refused rather than read into stacks whose names are not
+//! there.
 
 use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::de::Error as _;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::heap::{FastMap, StackId};
 use crate::site::SiteRule;
 
-/// The place of a name in a table of names ([`Names`]).
+/// The place of a string, a function's name or a file's path, in a table of
+/// names ([`Names`]).
 pub type NameId = u32;
 
-/// The names of a model's stack frames, each held once, in the order they
-/// came. A name keeps its place for as long as the table lasts.
+/// The place of a frame's source in a table of names ([`Names`]).
+pub type SourceId = u32;
+
+/// One function of a frame's source (see [`FrameName`]): its name, and the
+/// file and line of its code at the frame's address, where the debug
+/// information says.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SourceLine {
+    pub function: Arc<str>,
+    /// The source file's path, as the debug information gives it.
+    pub file: Option<Arc<str>>,
+    /// From 1; 0 where the line is not known.
+    pub line: u32,
+}
+
+/// What the symbolizer named a frame by: its source, the functions whose
+/// code is at the frame's address, innermost first. Those the compiler
+/// inlined there come first, each at the line of its code there; the last
+/// is the function whose code holds the address, at the line of the call
+/// to the first inlined one, or of the address itself. Never empty: a frame
+/// nothing names has its address, written as `0x…`, for function.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FrameName(Arc<[SourceLine]>);
+
+impl FrameName {
+    /// The source `lines`, innermost first; `None` if there are none.
+    pub fn new(lines: Vec<SourceLine>) -> Option<FrameName> {
+        (!lines.is_empty()).then(|| FrameName(lines.into()))
+    }
+
+    /// The functions of the source, innermost first.
+    pub fn lines(&self) -> &[SourceLine] {
+        &self.0
+    }
+
+    /// The function whose code holds the frame's address: the last of the
+    /// source.
+    pub fn function(&self) -> &Arc<str> {
+        &self.0[self.0.len() - 1].function
+    }
+}
+
+impl From<Arc<str>> for FrameName {
+    /// A frame named by its function alone, with no file or line.
+    fn from(function: Arc<str>) -> FrameName {
+        FrameName(Arc::new([SourceLine { function, file: None, line: 0 }]))
+    }
+}
+
+impl From<&str> for FrameName {
+    fn from(function: &str) -> FrameName {
+        FrameName::from(Arc::<str>::from(function))
+    }
+}
+
+impl From<String> for FrameName {
+    fn from(function: String) -> FrameName {
+        FrameName::from(Arc::<str>::from(function))
+    }
+}
+
+impl Serialize for FrameName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FrameName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        FrameName::new(Vec::deserialize(deserializer)?).ok_or_else(|| D::Error::custom("a frame named by nothing"))
+    }
+}
+
+/// A function of a frame's source as a table holds it: the places of its
+/// name and of its file among the strings, and its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct Spot {
+    function: NameId,
+    /// [`NO_FILE`] where the file is not known.
+    file: NameId,
+    line: u32,
+}
+
+/// The place of the file of a [`Spot`] whose file is not known.
+const NO_FILE: NameId = NameId::MAX;
+
+/// The strings of a model's stack frames, each held once, in the order they
+/// came, and the sources of the frames, each held once as places among the
+/// strings. A string or a source keeps its place for as long as the table
+/// lasts.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
     list: Vec<Arc<str>>,
     places: FastMap<Arc<str>, NameId>,
+    sources: Vec<Arc<[Spot]>>,
+    source_places: FastMap<Arc<[Spot]>, SourceId>,
 }
 
 impl Names {
-    /// The name at `place`.
+    /// The string at `place`.
     pub fn get(&self, place: NameId) -> Option<&Arc<str>> {
         self.list.get(place as usize)
     }
 
-    /// How many names the table holds.
+    /// How many strings the table holds.
     pub fn len(&self) -> usize {
         self.list.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// How many frame sources the table holds.
+    pub fn sources(&self) -> usize {
+        self.sources.len()
     }
 
     /// The place of `name`, added at the end if it is new.
@@ -68,48 +175,128 @@ impl Names {
         place
     }
 
-    /// A table of `list`, each name at its index. A name listed twice keeps
-    /// both places, and is found at the first.
-    fn of_list(list: Vec<Arc<str>>) -> Names {
+    /// The place of the source `name`, added at the end if it is new, its
+    /// strings too.
+    fn place_source(&mut self, name: &FrameName) -> SourceId {
+        let spots: Vec<Spot> = name
+            .lines()
+            .iter()
+            .map(|l| Spot {
+                function: self.place(&l.function),
+                file: l.file.as_ref().map_or(NO_FILE, |f| self.place(f)),
+                line: l.line,
+            })
+            .collect();
+        if let Some(&place) = self.source_places.get(spots.as_slice()) {
+            return place;
+        }
+        let place = self.sources.len() as SourceId;
+        let spots: Arc<[Spot]> = spots.into();
+        self.sources.push(spots.clone());
+        self.source_places.insert(spots, place);
+        place
+    }
+
+    /// The functions of the source at `place`, innermost first, as frame
+    /// `frame` of a stack has them.
+    fn source(&self, place: SourceId, frame: usize) -> impl Iterator<Item = SourceRef<'_>> + '_ {
+        let spots = self.sources.get(place as usize).map_or(&[][..], |s| &s[..]);
+        spots.iter().enumerate().filter_map(move |(i, spot)| {
+            Some(SourceRef {
+                frame,
+                function: self.list.get(spot.function as usize)?,
+                file: self.list.get(spot.file as usize),
+                line: spot.line,
+                inlined: i + 1 < spots.len(),
+            })
+        })
+    }
+
+    /// The function whose code holds the address of a frame of source
+    /// `place`: the last of the source.
+    fn function(&self, place: SourceId) -> Option<&Arc<str>> {
+        let spot = self.sources.get(place as usize)?.last()?;
+        self.list.get(spot.function as usize)
+    }
+
+    /// A table of the strings `list` and the sources `sources`, each at its
+    /// index, as a keyframe holds them; an error if a source names a string
+    /// the list does not hold, or none. A string or a source listed twice
+    /// keeps both places, and is found at the first.
+    fn of_lists(list: Vec<Arc<str>>, sources: Vec<Vec<Spot>>) -> Result<Names, String> {
         let mut places = FastMap::with_capacity_and_hasher(list.len(), Default::default());
         for (place, name) in list.iter().enumerate() {
             places.entry(name.clone()).or_insert(place as NameId);
         }
-        Names { list, places }
+        let within = |spot: &Spot| {
+            (spot.function as usize) < list.len() && (spot.file == NO_FILE || (spot.file as usize) < list.len())
+        };
+        let mut source_places = FastMap::with_capacity_and_hasher(sources.len(), Default::default());
+        let mut kept = Vec::with_capacity(sources.len());
+        for (place, spots) in sources.into_iter().enumerate() {
+            if spots.is_empty() || !spots.iter().all(within) {
+                return Err(format!("frame source {place} names a string outside the table of names, or none"));
+            }
+            let spots: Arc<[Spot]> = spots.into();
+            source_places.entry(spots.clone()).or_insert(place as SourceId);
+            kept.push(spots);
+        }
+        Ok(Names { list, places, sources: kept, source_places })
     }
+}
+
+/// One function of a frame's source (see [`FrameName`]), as a stack reads
+/// it from its table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceRef<'a> {
+    /// The frame whose source it is, innermost first.
+    pub frame: usize,
+    pub function: &'a Arc<str>,
+    pub file: Option<&'a Arc<str>>,
+    /// From 1; 0 where the line is not known.
+    pub line: u32,
+    /// The compiler inlined it into the next function of the frame's
+    /// source.
+    pub inlined: bool,
 }
 
 /// A captured call stack, innermost frame first, starting at the caller of
 /// the allocation function. Names arrive later from the symbolizer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stack {
     pub frames: Vec<u64>,
-    /// Each frame's name, as its place in the table's [`Names`]: empty until
-    /// the symbolizer has named the stack. [`StackRef`] reads them.
-    pub(crate) names: Vec<NameId>,
-    /// Index of the first frame outside the allocator (the allocation
-    /// site), once names are known, by the heap's [`SiteRule`].
-    pub site_frame: Option<usize>,
+    /// Each frame's source, as its place in the table's [`Names`]: empty
+    /// until the symbolizer has named the stack. [`StackRef`] reads them.
+    pub(crate) names: Vec<SourceId>,
+    /// The allocation site, once names are known, by the heap's
+    /// [`SiteRule`]: the place of its function among the functions of the
+    /// frames' sources, innermost first (see [`StackRef::lines`]).
+    pub site_line: Option<usize>,
     /// The stack went deeper than the frames kept: its outer callers are
     /// missing.
     pub cut: bool,
 }
 
-/// A stack as keyframes hold it. The site stored is the one its writer's
-/// rule chose: a stack read chooses it again, by the process's rule (see
-/// [`crate::site`]), once its names are read.
+/// A stack as keyframes hold it. Its site is not held: a stack read chooses
+/// it by the process's rule (see [`crate::site`]), once its names are read.
 #[derive(Deserialize)]
 struct StoredStack {
     frames: Vec<u64>,
-    names: Vec<NameId>,
-    #[serde(rename = "site_frame")]
-    _written_site: Option<usize>,
+    names: Vec<SourceId>,
+    cut: bool,
+}
+
+/// A stack as a keyframe writes it (see [`StoredStack`]).
+#[derive(Serialize)]
+struct StoredStackOut<'a> {
+    frames: &'a [u64],
+    names: &'a [SourceId],
     cut: bool,
 }
 
 /// A call stack with the table that holds its names, as
 /// [`crate::heap::Heap::stack`] gives it. It reads as the [`Stack`] itself
-/// for the frames, the site's frame and whether it was cut.
+/// for the frames, the site and whether it was cut.
 #[derive(Clone, Copy, Debug)]
 pub struct StackRef<'a> {
     stack: &'a Stack,
@@ -130,26 +317,61 @@ impl<'a> StackRef<'a> {
         !self.stack.names.is_empty()
     }
 
-    /// The name of frame `i`, innermost first, once named.
+    /// The function whose code holds frame `i`, innermost first, once
+    /// named: the last of the frame's source.
     pub fn name(&self, i: usize) -> Option<&'a Arc<str>> {
-        self.stack.names.get(i).and_then(|&place| self.table.get(place))
+        self.stack.names.get(i).and_then(|&place| self.table.function(place))
     }
 
-    /// The frames' names, innermost first; none until they are named.
+    /// For each frame, innermost first, the function whose code holds it;
+    /// none until they are named.
     pub fn names(&self) -> impl Iterator<Item = &'a Arc<str>> + 'a {
         let table = self.table;
-        self.stack.names.iter().filter_map(move |&place| table.get(place))
+        self.stack.names.iter().filter_map(move |&place| table.function(place))
     }
 
-    /// The name of the allocation site, if known.
+    /// The functions of frame `i`'s source, innermost first (see
+    /// [`FrameName`]); none until named.
+    pub fn source(&self, i: usize) -> impl Iterator<Item = SourceRef<'a>> + 'a {
+        let table = self.table;
+        self.stack.names.get(i).into_iter().flat_map(move |&place| table.source(place, i))
+    }
+
+    /// The functions of every frame's source, the stack's innermost first:
+    /// each frame's inlined functions, then its own.
+    pub fn lines(&self) -> impl Iterator<Item = SourceRef<'a>> + 'a {
+        let table = self.table;
+        self.stack.names.iter().enumerate().flat_map(move |(i, &place)| table.source(place, i))
+    }
+
+    /// Each frame's name as the event that named the stack carried it (see
+    /// [`FrameName`]); none until named.
+    pub fn frame_names(&self) -> Vec<FrameName> {
+        let owned = |l: SourceRef<'_>| SourceLine { function: l.function.clone(), file: l.file.cloned(), line: l.line };
+        (0..self.stack.names.len()).filter_map(|i| FrameName::new(self.source(i).map(owned).collect())).collect()
+    }
+
+    /// The function of the allocation site, if known.
     pub fn site(&self) -> Option<&'a str> {
-        self.site_id().and_then(|place| self.table.get(place)).map(|name| &**name)
+        self.site_line().map(|l| &**l.function)
     }
 
-    /// The allocation site's name as its place in the table: every stack
-    /// through that site has it, and no other name does.
+    /// The allocation site, if known, as a function of a frame's source.
+    pub fn site_line(&self) -> Option<SourceRef<'a>> {
+        self.stack.site_line.and_then(|i| self.lines().nth(i))
+    }
+
+    /// The frame that holds the allocation site, if known.
+    pub fn site_frame(&self) -> Option<usize> {
+        self.site_line().map(|l| l.frame)
+    }
+
+    /// The function of the allocation site as its place in the table: every
+    /// stack through that function has it, and no other name does.
     pub fn site_id(&self) -> Option<NameId> {
-        self.stack.site_frame.and_then(|i| self.stack.names.get(i)).copied()
+        let (i, table) = (self.stack.site_line?, self.table);
+        let spots = self.stack.names.iter().filter_map(|&place| table.sources.get(place as usize));
+        spots.flat_map(|s| s.iter()).nth(i).map(|spot| spot.function)
     }
 }
 
@@ -159,9 +381,10 @@ impl<'a> StackRef<'a> {
 /// mostly of them; the writer spaces keyframes by this count as well as by
 /// heap blocks.
 ///
-/// It is stored as the names and the stacks (see [`StoredTable`]); the
-/// count is made again when a keyframe is read. A table read takes the
-/// process's rule, by which its stacks choose their sites again.
+/// It is stored as the strings, the sources and the stacks (see
+/// [`StoredTable`]); the count is made again when a keyframe is read. A
+/// table read takes the process's rule, by which its stacks choose their
+/// sites again.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StackTable {
     by_id: FastMap<StackId, Stack>,
@@ -171,43 +394,62 @@ pub(crate) struct StackTable {
     rule: SiteRule,
 }
 
-/// A table as keyframes hold it: each name once, then the stacks, their
-/// frames named by places among those names.
-#[derive(Serialize)]
-struct StoredTableOut<'a> {
-    names: &'a [Arc<str>],
-    stacks: &'a FastMap<StackId, Stack>,
+/// The stacks of a table as a keyframe writes them, by id.
+struct StoredStacksOut<'a>(&'a FastMap<StackId, Stack>);
+
+impl Serialize for StoredStacksOut<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0.iter().map(|(id, st)| (id, StoredStackOut { frames: &st.frames, names: &st.names, cut: st.cut })),
+        )
+    }
 }
 
+/// A table as keyframes hold it: each string once, then each frame source
+/// once as places among the strings, then the stacks, their frames named by
+/// places among the sources.
 #[derive(Deserialize)]
 struct StoredTable {
     names: Vec<Arc<str>>,
+    sources: Vec<Vec<Spot>>,
     stacks: FastMap<StackId, StoredStack>,
 }
 
 impl Serialize for StackTable {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        StoredTableOut { names: &self.names.list, stacks: &self.by_id }.serialize(serializer)
+        let mut out = serializer.serialize_struct("StoredTable", 3)?;
+        out.serialize_field("names", &self.names.list)?;
+        out.serialize_field("sources", &self.names.sources)?;
+        out.serialize_field("stacks", &StoredStacksOut(&self.by_id))?;
+        out.end()
     }
 }
 
 impl<'de> Deserialize<'de> for StackTable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let stored = StoredTable::deserialize(deserializer)?;
-        let names = Names::of_list(stored.names);
+        let names = Names::of_lists(stored.names, stored.sources).map_err(D::Error::custom)?;
         let rule = SiteRule::default();
         let mut by_id = FastMap::with_capacity_and_hasher(stored.stacks.len(), Default::default());
         let mut frames = 0;
         for (id, st) in stored.stacks {
-            if st.names.iter().any(|&place| names.get(place).is_none()) {
+            if st.names.iter().any(|&place| place as usize >= names.sources.len()) {
                 return Err(D::Error::custom(format!("call stack {id} names a frame outside the table of names")));
             }
-            let site_frame = rule.site_frame(st.names.iter().filter_map(|&place| names.get(place)));
-            frames += st.frames.len() as u64;
-            by_id.insert(id, Stack { frames: st.frames, names: st.names, site_frame, cut: st.cut });
+            let mut stack = Stack { frames: st.frames, names: st.names, site_line: None, cut: st.cut };
+            stack.site_line = site_line(&rule, &names, &stack);
+            frames += stack.frames.len() as u64;
+            by_id.insert(id, stack);
         }
         Ok(StackTable { by_id, names, frames, rule })
     }
+}
+
+/// The site of `stack` by `rule`, among the functions of its frames' sources
+/// in `names`.
+fn site_line(rule: &SiteRule, names: &Names, stack: &Stack) -> Option<usize> {
+    let lines = stack.names.iter().enumerate().flat_map(|(i, &place)| names.source(place, i));
+    rule.site_frame(lines.map(|l| l.function))
 }
 
 impl StackTable {
@@ -240,11 +482,11 @@ impl StackTable {
     }
 
     /// Gives stack `id` the names of its frames, innermost first.
-    pub(crate) fn name(&mut self, id: StackId, names: &[Arc<str>]) {
+    pub(crate) fn name(&mut self, id: StackId, names: &[FrameName]) {
         let StackTable { by_id, names: table, rule, .. } = self;
         let st = by_id.entry(id).or_default();
-        st.site_frame = rule.site_frame(names);
-        st.names = names.iter().map(|name| table.place(name)).collect();
+        st.names = names.iter().map(|name| table.place_source(name)).collect();
+        st.site_line = site_line(rule, table, st);
     }
 
     pub(crate) fn rule(&self) -> &SiteRule {
@@ -257,7 +499,7 @@ impl StackTable {
         self.rule = rule;
         let StackTable { by_id, names, rule, .. } = self;
         for st in by_id.values_mut() {
-            st.site_frame = rule.site_frame(st.names.iter().filter_map(|&place| names.get(place)));
+            st.site_line = site_line(rule, names, st);
         }
     }
 }
@@ -269,7 +511,12 @@ mod tests {
     fn named(table: &mut StackTable, id: StackId, names: &[&str]) {
         let frames = (0..names.len() as u64).map(|i| 0x1000 * u64::from(id) + i).collect();
         table.add(id, frames, false);
-        table.name(id, &names.iter().map(|&n| Arc::from(n)).collect::<Vec<_>>());
+        table.name(id, &names.iter().map(|&n| FrameName::from(n)).collect::<Vec<_>>());
+    }
+
+    /// A function of a frame's source, at `file`:`line`.
+    fn at(function: &str, file: &str, line: u32) -> SourceLine {
+        SourceLine { function: function.into(), file: Some(file.into()), line }
     }
 
     fn names_of(table: &StackTable, id: StackId) -> Vec<&str> {
@@ -314,7 +561,67 @@ mod tests {
         let mut back = back;
         named(&mut back, 1001, &["malloc", "main"]);
         assert_eq!(back.names().len(), 4);
-        assert_eq!(back.get(1001).unwrap().site_id(), Some(back.get(1).unwrap().names[3]));
+        assert_eq!(back.get(1001).unwrap().site_id(), back.names.places.get("main").copied());
+    }
+
+    /// A frame's source lists the functions inlined at its address before
+    /// its own; the site is chosen among them all, so the program's inlined
+    /// helper is a site, and the standard library's inlined code is passed
+    /// over as the library is.
+    #[test]
+    fn a_site_is_chosen_among_the_functions_inlined_at_a_frame() {
+        let mut table = StackTable::default();
+        let inner = FrameName::new(vec![
+            at("std::__new_allocator<int>::allocate(unsigned long, void const*)", "new_allocator.h", 151),
+            at("std::vector<int>::_M_realloc_append<int>(int&&)", "vector.tcc", 596),
+            at("make_node(int)", "/src/node.h", 12),
+            at("build()", "/src/tree.cc", 57),
+        ])
+        .unwrap();
+        let outer = FrameName::new(vec![at("main", "/src/main.cc", 3)]).unwrap();
+        table.add(1, vec![0x1000, 0x2000], false);
+        table.name(1, &[inner.clone(), outer]);
+        let st = table.get(1).unwrap();
+        assert_eq!((st.name(0).map(|n| &**n), st.name(1).map(|n| &**n)), (Some("build()"), Some("main")));
+        let site = st.site_line().unwrap();
+        assert_eq!((&**site.function, site.file.map(|f| &**f), site.line), ("make_node(int)", Some("/src/node.h"), 12));
+        assert!(site.inlined);
+        assert_eq!((st.site(), st.site_frame(), st.site_line), (Some("make_node(int)"), Some(0), Some(2)));
+        let inlined: Vec<bool> = st.lines().map(|l| l.inlined).collect();
+        assert_eq!(inlined, [true, true, true, false, false]);
+        assert_eq!(st.source(1).map(|l| l.line).collect::<Vec<_>>(), [3]);
+        // The program's helper skipped too: the function it was inlined
+        // into is the site, at the line of the call.
+        table.set_rule(SiteRule::skipping(["make_node"]));
+        let st = table.get(1).unwrap();
+        assert_eq!((st.site(), st.site_line().map(|l| l.line)), (Some("build()"), Some(57)));
+        // A source is held once, and its strings once.
+        table.add(2, vec![0x1000], false);
+        table.name(2, &[inner]);
+        assert_eq!((table.names().sources(), table.names().len()), (2, 10));
+    }
+
+    /// The files and lines of the sources come back from a keyframe, each
+    /// file once whatever the number of frames in it.
+    #[test]
+    fn a_keyframe_holds_each_file_once_and_reads_back_the_lines() {
+        let mut table = StackTable::default();
+        let file = "/home/someone/project/src/a_long_directory_name/loader.cc";
+        for id in 1..=100 {
+            let frame = |line| FrameName::new(vec![at("load(int)", file, line)]).unwrap();
+            table.add(id, vec![0x10, 0x20 + u64::from(id)], false);
+            table.name(id, &[FrameName::from("malloc"), frame(id)]);
+        }
+        let raw = postcard::to_stdvec(&table).unwrap();
+        assert_eq!(raw.windows(file.len()).filter(|w| *w == file.as_bytes()).count(), 1);
+        let back: StackTable = postcard::from_bytes(&raw).unwrap();
+        let st = back.get(42).unwrap();
+        let site = st.site_line().unwrap();
+        assert_eq!(
+            (&**site.function, site.file.map(|f| &**f), site.line, site.inlined),
+            ("load(int)", Some(file), 42, false)
+        );
+        assert_eq!(back.names().sources(), 101);
     }
 
     /// A keyframe whose stacks name places it does not hold, damaged or
@@ -328,6 +635,9 @@ mod tests {
         assert!(postcard::from_bytes::<StackTable>(&raw).is_err());
         table.by_id.get_mut(&1).unwrap().names[1] = 1;
         assert!(postcard::from_bytes::<StackTable>(&postcard::to_stdvec(&table).unwrap()).is_ok());
+        // A source naming a string the table does not hold.
+        table.names.sources[1] = Arc::new([Spot { function: 1, file: 9, line: 4 }]);
+        assert!(postcard::from_bytes::<StackTable>(&postcard::to_stdvec(&table).unwrap()).is_err());
     }
 
     /// A new rule tells the sites of stacks named already, from the table.

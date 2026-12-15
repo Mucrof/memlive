@@ -3,7 +3,10 @@
 //! Stacks are interned by the translator; each new one is sent here, and the
 //! names come back later as a `StackNames` event. Resolving goes through
 //! blazesym, which reads the ELF symbols (and debug information, when
-//! present) of each binary, and demangles C++ and Rust names. A frame in a
+//! present) of each binary, and demangles C++ and Rust names. Where the
+//! debug information says, a frame is named by its source: the functions
+//! the compiler inlined at its address, then its own, each at its file and
+//! line ([`FrameName`]). A frame in a
 //! file the target maps is named from that file, opened here as the very
 //! file mapped; blazesym's own reading of the process names the others. The
 //! names are recorded like any other event, so a recording can be replayed with
@@ -56,9 +59,9 @@ use std::time::{Duration, Instant};
 use blazesym::Pid;
 use blazesym::symbolize::cache::{self, Cache};
 use blazesym::symbolize::source::{Elf, Process, Source};
-use blazesym::symbolize::{Input, Symbolized, Symbolizer};
+use blazesym::symbolize::{CodeInfo, Input, Sym, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
-use mlv_core::{Body, Collector, Event, Layer, Layers, Message, Source as EventSource};
+use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource, SourceLine};
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
@@ -243,14 +246,14 @@ fn read_identified(pid: u32) -> Option<(Vec<Mapping>, Identity)> {
 /// Names for `frames`, which are return addresses: the call instruction is
 /// just before each one, so the byte before is what gets looked up (the
 /// return address itself can already belong to the next function).
-pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Arc<str>> {
+pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<FrameName> {
     let addrs: Vec<u64> = frames.iter().map(|a| a.saturating_sub(1)).collect();
     match symbolizer.symbolize(src, Input::AbsAddr(&addrs)) {
         Ok(syms) => syms
             .iter()
             .zip(frames)
             .map(|(s, &a)| match s {
-                Symbolized::Sym(sym) => Arc::from(&*sym.name),
+                Symbolized::Sym(sym) => source_of(sym),
                 Symbolized::Unknown(_) => address(a),
             })
             .collect(),
@@ -259,8 +262,25 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Arc<s
 }
 
 /// How a frame that nothing names reads: as its return address.
-fn address(a: u64) -> Arc<str> {
+fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()
+}
+
+/// A frame's source from blazesym's answer for its address: the functions
+/// inlined there, innermost first, then `sym`'s own. blazesym lists the
+/// inlined ones outermost first, and gives each function the location of
+/// its own code at the address: for an inlined one, the call to the next
+/// inlined one, or the address itself for the innermost; for `sym`'s, the
+/// call to the first inlined one.
+fn source_of(sym: &Sym<'_>) -> FrameName {
+    let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
+        function: function.into(),
+        file: code.map(|c| c.to_path().to_string_lossy().into()),
+        line: code.and_then(|c| c.line).unwrap_or(0),
+    };
+    let mut lines: Vec<SourceLine> = sym.inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref())).collect();
+    lines.push(line(&sym.name, sym.code_info.as_deref()));
+    FrameName::new(lines).unwrap_or_else(|| FrameName::from(&*sym.name))
 }
 
 /// The most files kept open to name frames; past it, all are closed.
@@ -290,12 +310,13 @@ struct OpenFile {
 
 /// How the frames at an offset of a file are named.
 enum Named {
-    /// By the function the file has there.
-    Function(Arc<str>),
+    /// By the source the file has there: the functions at the offset, with
+    /// their files and lines where its debug information says.
+    Function(FrameName),
     /// By the return address `at`, as the file has no function there: a
     /// stripped binary keeps no names for its local functions. The same
     /// offset mapped at another address stands as that address.
-    Address { at: u64, text: Arc<str> },
+    Address { at: u64, text: FrameName },
 }
 
 impl Files {
@@ -341,7 +362,7 @@ fn names_from_files(
     maps: &[Mapping],
     files: &mut Files,
     frames: &[u64],
-    names: &mut [Option<Arc<str>>],
+    names: &mut [Option<FrameName>],
 ) {
     for (i, &a) in frames.iter().enumerate() {
         if names[i].is_some() {
@@ -374,7 +395,7 @@ fn names_elsewhere(
     src: &Source,
     maps: &[Mapping],
     frames: &[u64],
-    names: &mut [Option<Arc<str>>],
+    names: &mut [Option<FrameName>],
 ) {
     let rest: Vec<usize> = (0..frames.len())
         .filter(|&i| names[i].is_none() && !mapping_at(maps, frames[i].saturating_sub(1)).is_some_and(Mapping::is_file))
@@ -396,7 +417,7 @@ fn names_elsewhere(
 /// and in a small program the first functions too, such as `_start`, which
 /// has no debug information of its own. Such an answer is asked again of
 /// the symbol table alone, which names only code the file holds.
-fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>> {
+fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
     match symbol_at(symbolizer, path, offset, true)? {
         (0, _) => symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0).map(|(_, name)| name),
         (_, name) => Some(name),
@@ -404,13 +425,13 @@ fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<Arc<str>
 }
 
 /// The address in the file at `path` where the function holding `offset`
-/// starts, and its name, from the symbol table and, with `debug_syms`, the
-/// debug information too.
-fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<(u64, Arc<str>)> {
+/// starts, and the source there, from the symbol table and, with
+/// `debug_syms`, the debug information too.
+fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<(u64, FrameName)> {
     let mut elf = Elf::new(path);
     elf.debug_syms = debug_syms;
     match symbolizer.symbolize_single(&Source::Elf(elf), Input::FileOffset(offset)) {
-        Ok(Symbolized::Sym(sym)) => Some((sym.addr, Arc::from(&*sym.name))),
+        Ok(Symbolized::Sym(sym)) => Some((sym.addr, source_of(&sym))),
         _ => None,
     }
 }
@@ -507,7 +528,7 @@ fn run(
                 }
                 let now = clock();
                 let mut name = |frames: &[u64], by_pid: bool| {
-                    let mut n: Vec<Option<Arc<str>>> = vec![None; frames.len()];
+                    let mut n: Vec<Option<FrameName>> = vec![None; frames.len()];
                     names_from_files(&symbolizer, by_pid.then_some(pid), &program.maps, &mut files, frames, &mut n);
                     // blazesym reads the process as it is now, which is this
                     // program's no longer once it has been replaced.
@@ -517,7 +538,7 @@ fn run(
                     n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| address(a))).collect::<Vec<_>>()
                 };
                 let by_pid = !over;
-                let mut named: Vec<Vec<Arc<str>>> = stacks.iter().map(|(_, frames)| name(frames, by_pid)).collect();
+                let mut named: Vec<Vec<FrameName>> = stacks.iter().map(|(_, frames)| name(frames, by_pid)).collect();
                 if by_pid && ended() {
                     over = true;
                     named = stacks.iter().map(|(_, frames)| name(frames, false)).collect();
@@ -574,7 +595,7 @@ mod tests {
         let mut n = vec![None];
         // As a return address: one byte past the start of the function.
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut Files::default(), &[here + 1], &mut n);
-        let name = n[0].as_deref().unwrap_or("(none)");
+        let name = n[0].as_ref().map_or("(none)", |n| &**n.function());
         assert!(name.contains("functions_of_this_test_binary"), "{name}");
     }
 
@@ -595,11 +616,12 @@ mod tests {
         let (mut first, mut second) = (vec![None; 2], vec![None; 2]);
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut first);
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut second);
-        let first: Vec<Arc<str>> = first.into_iter().map(|n| n.expect("named")).collect();
-        assert!(first[0].contains("an_address_shared_by_stacks_is_named_once"), "{}", first[0]);
-        assert_eq!(*first[1], format!("{:#x}", frames[1]));
+        let first: Vec<FrameName> = first.into_iter().map(|n| n.expect("named")).collect();
+        let function = first[0].function();
+        assert!(function.contains("an_address_shared_by_stacks_is_named_once"), "{function}");
+        assert_eq!(**first[1].function(), format!("{:#x}", frames[1]));
         for (a, b) in first.iter().zip(second) {
-            assert!(Arc::ptr_eq(a, &b.expect("named")), "named twice: {a}");
+            assert!(Arc::ptr_eq(a.function(), b.expect("named").function()), "named twice: {a:?}");
         }
         files.keep(&[]);
         assert!(files.0.is_empty(), "files kept, with their names, after their mappings went");
@@ -623,10 +645,11 @@ mod tests {
         // What the debug information alone says of both.
         for offset in [0x10, start] {
             let said = symbol_at(&symbolizer, path, offset, true);
+            let said = said.map(|(at, name)| (at, name.function().to_string()));
             assert_eq!(said, Some((0, "never_called".into())), "at {offset:#x}");
         }
         assert_eq!(name_at(&symbolizer, path, 0x10), None);
-        assert_eq!(name_at(&symbolizer, path, start).as_deref(), Some("_start"));
+        assert_eq!(name_at(&symbolizer, path, start).as_ref().map(|n| &**n.function()), Some("_start"));
     }
 
     #[test]
@@ -642,7 +665,7 @@ mod tests {
         for pid in [Some(gone), None] {
             let mut n = vec![None];
             names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
-            let name = n[0].as_deref().unwrap_or("(none)");
+            let name = n[0].as_ref().map_or("(none)", |n| &**n.function());
             assert!(name.contains("named_from_the_paths_of_its_files"), "{pid:?}: {name}");
         }
     }

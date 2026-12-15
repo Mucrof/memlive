@@ -611,7 +611,7 @@ fn the_inspector_says_that_a_stack_was_cut() {
     let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
     let arena = 0x7f00_0000_0000u64;
     let frames: Vec<u64> = (0..16).map(|i| 0x5555_5555_7000 + 0x10 * i).collect();
-    let mut names: Vec<std::sync::Arc<str>> = vec!["malloc".into(), "PyMem_Malloc".into()];
+    let mut names: Vec<mlv_core::FrameName> = vec!["malloc".into(), "PyMem_Malloc".into()];
     names.extend((2..16).map(|i| format!("eval_frame_{i}").into()));
     app.ingest(Message::Events(vec![
         agent(Body::HeapTraced { from_start: false }),

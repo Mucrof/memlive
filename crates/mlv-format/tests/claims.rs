@@ -145,35 +145,35 @@ fn a_small_file_of_chunks_claiming_a_gigabyte_each_reads_none() {
 fn a_payload_decompresses_to_what_its_chunk_claims() {
     let path = temp_path("sizes");
     let empty = codec::encode_events(&[], 0).unwrap();
-    assert_eq!(empty.len(), 2, "no names, no events");
+    assert_eq!(empty.len(), 3, "no strings, no sources, no events");
     let said = codec::compress(&empty).unwrap();
-    // The same two bytes, in a frame that does not say how many it holds.
+    // The same three bytes, in a frame that does not say how many it holds.
     let mut unsaid = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
     unsaid.include_contentsize(false).unwrap();
     unsaid.write_all(&empty).unwrap();
     let unsaid = unsaid.finish().unwrap();
-    // The frame of the two bytes, made to say it holds `n`: in a frame
+    // The frame of the three bytes, made to say it holds `n`: in a frame
     // this small, its size is the byte after the magic number and the
     // frame's descriptor.
     let lying = |n: u8| {
         let mut frame = said.clone();
-        assert_eq!(frame[5], 2, "the size of a small frame follows its descriptor");
+        assert_eq!(frame[5], 3, "the size of a small frame follows its descriptor");
         frame[5] = n;
         frame
     };
     let chunks = [
         (ChunkKind::Events, 0, 1000, said.clone()),
         (ChunkKind::Events, 0, 1, said.clone()),
-        (ChunkKind::Events, 0, 2, unsaid),
-        (ChunkKind::Events, 0, 3, lying(3)),
+        (ChunkKind::Events, 0, 3, unsaid),
+        (ChunkKind::Events, 0, 4, lying(4)),
         (ChunkKind::Events, 0, 1, lying(1)),
-        (ChunkKind::Events, 0, 2, said),
+        (ChunkKind::Events, 0, 3, said),
     ];
     let metas = write(&path, &chunks);
     let mut reader = Reader::open(&path).unwrap();
     let mut refused = |i: usize| format!("{:#}", reader.read_events(&metas[i]).unwrap_err());
-    assert!(refused(0).contains("is damaged (its frame holds 2 bytes, not the 1000 it claims)"));
-    assert!(refused(1).contains("is damaged (its frame holds 2 bytes, not the 1 it claims)"));
+    assert!(refused(0).contains("is damaged (its frame holds 3 bytes, not the 1000 it claims)"));
+    assert!(refused(1).contains("is damaged (its frame holds 3 bytes, not the 1 it claims)"));
     assert!(refused(2).contains("is damaged (its frame does not say how many bytes it holds)"));
     assert!(refused(3).contains("is damaged (it does not decompress"));
     assert!(refused(4).contains("is damaged (it does not decompress"));

@@ -385,8 +385,9 @@ fn the_stacks_of_a_program_that_executed_another_keep_its_names() {
             let (at, n) = names.get(stack).unwrap_or_else(|| panic!("run {run}: stack {stack} was not named"));
             let after = if *at > starts[1] { "after" } else { "before" };
             eprintln!("run {run}: the stack of execs' blocks, named {after} the exec: {n:?}");
-            assert!(n.iter().any(|f| &**f == "main"), "run {run}: execs' main is not named: {n:?}");
-            assert!(n.iter().any(|f| f.starts_with("__libc_start")), "run {run}: the C library is not named: {n:?}");
+            assert!(n.iter().any(|f| &**f.function() == "main"), "run {run}: execs' main is not named: {n:?}");
+            let libc = |f: &mlv_core::FrameName| f.function().starts_with("__libc_start");
+            assert!(n.iter().any(libc), "run {run}: the C library is not named: {n:?}");
         }
     }
 }

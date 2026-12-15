@@ -444,12 +444,8 @@ pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> R
     player.seek_time(from)?;
     let mut n = 0u64;
     let mut lines = JsonLines::default();
-    let mut stacks: Vec<_> = player
-        .model()
-        .heap()
-        .stacks()
-        .map(|(id, st)| (id, st.frames.clone(), st.cut, st.names().cloned().collect::<Vec<_>>()))
-        .collect();
+    let mut stacks: Vec<_> =
+        player.model().heap().stacks().map(|(id, st)| (id, st.frames.clone(), st.cut, st.frame_names())).collect();
     stacks.sort_by_key(|&(id, ..)| id);
     for (id, frames, cut, names) in stacks {
         let at = Event { ts_ns: from, tid: 0, src: mlv_core::Source::Launcher, body: Body::Stack { id, frames, cut } };

@@ -394,7 +394,7 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
     let mut lines = vec![kv("stack", which)];
     for (i, &pc) in st.frames.iter().enumerate().take(INSPECTOR_FRAMES) {
         let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
-        let style = match st.site_frame {
+        let style = match st.site_frame() {
             Some(site) if i == site => Style::new().bold(),
             Some(site) if i < site => dim(),
             _ => Style::new(),
@@ -450,7 +450,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
     if st.cut {
         lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
     }
-    let site = view.call_site(o.stack);
+    let site = view.call_site(o.stack).map(|l| l.frame);
     for (i, &pc) in st.frames.iter().enumerate().take(ORIGIN_FRAMES) {
         let name = st.name(i).map_or_else(|| format!("{pc:#x}"), |n| short_name(n).to_string());
         let style = match site {

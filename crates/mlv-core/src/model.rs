@@ -11,6 +11,7 @@ use crate::heap::{Heap, StackId};
 use crate::ledger::{Collector, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::site::SiteRule;
+use crate::stacks::SourceRef;
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
@@ -1109,8 +1110,11 @@ impl Model {
         before.into_iter().chain(self.origins.range(start..end.max(start)).map(|(_, o)| o))
     }
 
-    /// The frame of `stack` that made a change of the address space on its
-    /// own account: the first that is neither in the C library, the
+    /// The function of `stack` that made a change of the address space on
+    /// its own account, among the functions of its frames' sources
+    /// innermost first (those inlined at a frame's address before the
+    /// frame's own, see [`crate::stacks::FrameName`]): the first that is
+    /// neither in the C library, the
     /// dynamic loader or memlive's agent (the system call's wrapper, the
     /// allocator's own mappings, a thread's stack made by `pthread_create`,
     /// a library mapped by `dlopen`; see [`crate::heap::is_system_library`])
@@ -1118,18 +1122,16 @@ impl Model {
     /// [`Model::set_site_rule`]). `None` while the frames have no names
     /// yet, or when every frame is the C library's: the dynamic loader
     /// mapping the program's libraries as it starts.
-    pub fn call_site(&self, stack: StackId) -> Option<usize> {
+    pub fn call_site(&self, stack: StackId) -> Option<SourceRef<'_>> {
         let st = self.heap.stack(stack)?;
-        if !st.is_named() {
-            return None;
-        }
         let rule = self.heap.site_rule();
-        st.frames.iter().zip(st.names()).position(|(&pc, name)| {
+        st.lines().find(|l| {
+            let pc = st.frames.get(l.frame).copied().unwrap_or_default();
             let system = self
                 .vma_at(pc.saturating_sub(1))
                 .and_then(|v| v.name.as_deref())
                 .is_some_and(crate::heap::is_system_library);
-            !system && !crate::heap::is_mapping_call(name) && !rule.skips(name)
+            !system && !crate::heap::is_mapping_call(l.function) && !rule.skips(l.function)
         })
     }
 
@@ -2172,30 +2174,41 @@ mod tests {
             m.apply(ev(Body::Stack { id, frames, cut: false }));
             m.apply(ev(Body::StackNames { id, names: names.iter().map(|&n| n.into()).collect() }));
         };
+        let call_site = |m: &Model, id: StackId| m.call_site(id).map(|l| l.frame);
         // mmap's wrapper, the allocator's unnamed insides, malloc, then the
         // program: the program's function made the mapping.
         named(&mut m, 1, vec![0x7010, 0x7020, 0x7030, 0x9010, 0x9020], &["mmap", "0x7020", "malloc", "grab", "main"]);
-        assert_eq!(m.call_site(1), Some(3));
+        assert_eq!(call_site(&m, 1), Some(3));
         // The agent's stacks start in the caller.
         named(&mut m, 2, vec![0x9030, 0x9020], &["map_region", "main"]);
-        assert_eq!(m.call_site(2), Some(0));
+        assert_eq!(call_site(&m, 2), Some(0));
         // Only the loader and the C library: no site in the program.
         named(&mut m, 3, vec![0x7010, 0x7040], &["mmap", "0x7040"]);
-        assert_eq!(m.call_site(3), None);
+        assert_eq!(call_site(&m, 3), None);
         // Names not known yet.
         m.apply(ev(Body::Stack { id: 4, frames: vec![0x9030], cut: false }));
-        assert_eq!(m.call_site(4), None);
+        assert_eq!(call_site(&m, 4), None);
         // A thread's stack, mapped by the C library's pthread_create, which
         // the program called through memlive's agent.
         let frames = vec![0x7010, 0x7050, 0xb010, 0x9040];
         named(&mut m, 5, frames, &["mmap", "0x7050", "pthread_create", "start_workers"]);
-        assert_eq!(m.call_site(5), Some(3));
+        assert_eq!(call_site(&m, 5), Some(3));
         // The program's own wrapper that maps for its callers, which the
         // site rule names.
         named(&mut m, 6, vec![0x7010, 0x9050, 0x9060], &["mmap", "xmap", "load_tiles"]);
-        assert_eq!(m.call_site(6), Some(1));
+        assert_eq!(call_site(&m, 6), Some(1));
         m.set_site_rule(crate::site::SiteRule::skipping(["xmap"]));
-        assert_eq!(m.call_site(6), Some(2));
+        assert_eq!(call_site(&m, 6), Some(2));
+        // A helper of the program inlined where the wrapper was called: the
+        // helper made the mapping.
+        m.set_site_rule(crate::site::SiteRule::builtin());
+        m.apply(ev(Body::Stack { id: 7, frames: vec![0x7010, 0x9070], cut: false }));
+        let line =
+            |function: &str, line| crate::SourceLine { function: function.into(), file: Some("tiles.c".into()), line };
+        let inlined = crate::FrameName::new(vec![line("map_region", 12), line("load_tiles", 40)]).unwrap();
+        m.apply(ev(Body::StackNames { id: 7, names: vec!["mmap".into(), inlined] }));
+        let site = m.call_site(7).unwrap();
+        assert_eq!((&**site.function, site.line, site.inlined, site.frame), ("map_region", 12, true, 1));
     }
 
     /// A model read from outside must hold together: what applying events

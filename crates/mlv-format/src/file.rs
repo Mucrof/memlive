@@ -104,12 +104,16 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   stacks naming their frames by places among those names.
 /// - 30: chunks of events that hold each name of a stack frame once too,
 ///   before their events.
+/// - 31: each stack frame named by its source, the functions at its address
+///   innermost first (those the compiler inlined there, then the frame's
+///   own), each at its file and line; the strings, then the sources, held
+///   once in keyframes and in chunks of events.
 ///
 /// Files of an older version cannot be read: neither their keyframes nor
 /// their events decode with the newer model. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 31;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.

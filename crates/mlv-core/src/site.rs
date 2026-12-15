@@ -101,9 +101,10 @@ impl SiteRule {
         ALLOCATOR_FRAMES.iter().any(|p| name.starts_with(p)) || self.added.iter().any(|p| name.starts_with(&**p))
     }
 
-    /// The site of a stack whose frames are named `names`, innermost
-    /// first: the first frame not skipped, or the outermost when every
-    /// frame is; `None` without names.
+    /// The site among `names`, the functions of a stack innermost first
+    /// (those inlined at a frame's address before the frame's own, see
+    /// [`crate::stacks::FrameName`]): the place of the first not skipped,
+    /// or of the outermost when every one is; `None` without names.
     pub fn site_frame<S: AsRef<str>>(&self, names: impl IntoIterator<Item = S>) -> Option<usize> {
         let mut last = None;
         for (i, name) in names.into_iter().enumerate() {

@@ -16,6 +16,7 @@ use crate::contents::Capture;
 use crate::heap::{NO_STACK, StackId};
 use crate::ledger::{Collector, Layers, Loss};
 use crate::pages::PageRun;
+use crate::stacks::FrameName;
 use crate::vma::{Perms, Vma};
 use crate::walk::HeapWalk;
 
@@ -439,10 +440,12 @@ pub enum Body {
         frames: Vec<u64>,
         cut: bool,
     },
-    /// Function names for a stack's frames, from the symbolizer.
+    /// What the symbolizer named a stack's frames by, innermost first: each
+    /// frame's source, the functions at its address with their files and
+    /// lines (see [`FrameName`]).
     StackNames {
         id: StackId,
-        names: Vec<Arc<str>>,
+        names: Vec<FrameName>,
     },
     /// What tracing allocations costs the program, counted since tracing
     /// started: allocator calls, how many of them had their cost measured

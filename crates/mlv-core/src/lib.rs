@@ -35,4 +35,5 @@ pub use event::{
 };
 pub use ledger::{Collector, Layer, Layers, Ledger, Loss};
 pub use model::{ChildProcess, Model};
+pub use stacks::{FrameName, SourceLine};
 pub use vma::{Perms, Vma, VmaKind};
