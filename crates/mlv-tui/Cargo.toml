@@ -10,7 +10,9 @@ license.workspace = true
 mlv-core.workspace = true
 mlv-format.workspace = true
 anyhow.workspace = true
-ratatui.workspace = true
+# The rows a paragraph's lines take once wrapped, which the inspector
+# counts to fit a call stack and the line that ends it in its panel.
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 serde.workspace = true
 postcard = { version = "1", features = ["use-std"] }
 # The pixel minimap, where the terminal says it can show images.

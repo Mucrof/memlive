@@ -28,6 +28,15 @@ use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
 /// when the legend is long.
 const INSPECTOR_MIN_LINES: u16 = 16;
 
+/// The rows `lines` take in a panel `width` columns wide, wrapped as the
+/// inspector draws them.
+fn rows(lines: &[Line<'static>], width: usize) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }).line_count(width.min(u16::MAX as usize) as u16)
+}
+
 fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(value.into())])
 }
@@ -57,6 +66,10 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
     }
 
     let mut lines: Vec<Line> = Vec::new();
+    let width = inner.width as usize;
+    // The rows of the panel left below `lines`: a section with a call stack
+    // shows as much of it as fits there (see `call_stack_lines`).
+    let left = |lines: &[Line<'static>]| (top.height as usize).saturating_sub(rows(lines, width));
     let geom = app.geometry();
     // With the hex view open, describe the byte under the hex cursor.
     let (cursor, cell_bytes) = match &app.hex {
@@ -83,7 +96,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
         }
         lines.extend(error_lines(app, cursor, cell_end, inner.width as usize));
         lines.extend(page_lines(app, cursor, cell_end));
-        let blocks = block_lines(app, cursor, cell_end, inner.width as usize);
+        let blocks = block_lines(app, cursor, cell_end, width, left(&lines));
         let no_blocks = blocks.is_empty();
         lines.extend(blocks);
         lines.push(Line::raw(""));
@@ -101,7 +114,8 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                 lines.push(kv("range", format!("{:#x}", v.start)));
                 lines.push(kv("", format!("…{:#x}", v.end)));
                 lines.push(kv("size", format!("{}  {}  {}", format_size(v.len()), v.perms, v.kind.label())));
-                lines.extend(origin_lines(app, cursor, cell_end, no_blocks, inner.width as usize));
+                let room = left(&lines);
+                lines.extend(origin_lines(app, cursor, cell_end, no_blocks, width, room));
                 lines.extend(stack_lines(app, cursor, v));
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
@@ -278,8 +292,9 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
 
 /// The traced heap blocks in the cursor's cell: for a small cell each block
 /// with its size, age, thread and site, and the call stack of the one picked
-/// with `i`; for a large one the totals.
-fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
+/// with `i`, in the `room` rows the panel has left; for a large one the
+/// totals.
+fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     if heap.since_ns.is_none() {
         return Vec::new();
@@ -344,7 +359,8 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
         lines.push(Line::styled(format!("… and {after} more blocks"), dim()));
     }
     if let Some(b) = blocks.get(picked) {
-        lines.extend(call_stack_lines(heap, b, blocks.len(), width));
+        let room = room.saturating_sub(rows(&lines, width));
+        lines.extend(call_stack_lines(heap, b, blocks.len(), width, room));
     }
     // Where glibc keeps the free memory here, as the latest walk found it.
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
@@ -388,15 +404,24 @@ const INSPECTOR_FRAMES: usize = 12;
 /// the frames' sources (those the compiler inlined marked so, each with its
 /// file and line where known): the rows inside the allocator dimmed, the
 /// site bold, then its callers. A stack not named yet has a row for each
-/// frame, its address.
-fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width: usize) -> Vec<Line<'static>> {
+/// frame, its address. At most [`INSPECTOR_FRAMES`] rows, fewer where the
+/// panel has fewer `room` rows left (see [`stack_shown`]).
+fn call_stack_lines(
+    heap: &mlv_core::heap::Heap,
+    b: &CellBlock,
+    of: usize,
+    width: usize,
+    room: usize,
+) -> Vec<Line<'static>> {
     let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
     // Said here too: the inspector may lack the rows to reach the stack's end.
     let cut = if st.cut { format!(", cut at {}", st.frames.len()) } else { String::new() };
     let which = if of > 1 { format!("{:#x}{cut} (i: next)", b.addr) } else { format!("{:#x}{cut}", b.addr) };
     let mut lines = vec![kv("stack", which)];
     let rows = stack_rows(&st);
-    for (i, row) in rows.iter().enumerate().take(INSPECTOR_FRAMES) {
+    let ends = |shown| stack_end(&st, rows.len(), shown).is_some() || !st.is_named();
+    let shown = stack_shown(rows.len(), INSPECTOR_FRAMES, room.saturating_sub(self::rows(&lines, width)), ends);
+    for (i, row) in rows.iter().enumerate().take(shown) {
         let style = match st.site_line {
             Some(site) if i == site => Style::new().bold(),
             Some(site) if i < site => dim(),
@@ -404,12 +429,22 @@ fn call_stack_lines(heap: &mlv_core::heap::Heap, b: &CellBlock, of: usize, width
         };
         lines.push(Line::styled(clip(&format!("  {row}"), width), style));
     }
-    if let Some(end) = stack_end(&st, rows.len(), INSPECTOR_FRAMES) {
+    if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));
     } else if !st.is_named() {
         lines.push(Line::styled("  (naming the frames…)", dim()));
     }
     lines
+}
+
+/// How many of a stack's `rows` to show: at most `most`, and within the
+/// `room` rows the panel has left, with a row kept for the line that ends
+/// the stack, if one follows when `shown` rows are (`ends(shown)`). Cut at
+/// the panel's bottom instead, the stack would lose that line, which says
+/// how many callers follow, and look whole.
+fn stack_shown(rows: usize, most: usize, room: usize, ends: impl Fn(usize) -> bool) -> usize {
+    let shown = rows.min(most);
+    if shown + usize::from(ends(shown)) <= room { shown } else { room.saturating_sub(1) }
 }
 
 /// The rows of a call stack, innermost first: each function of the frames'
@@ -444,8 +479,9 @@ const ORIGIN_FRAMES: usize = 8;
 /// Who made the memory under the cursor: the traced call, the function that
 /// made it, its thread and time; and the call stack, innermost first, the C
 /// library's and the allocator's frames dimmed and the call site bold, unless
-/// the cell holds blocks whose own stacks the inspector shows.
-fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize) -> Vec<Line<'static>> {
+/// the cell holds blocks whose own stacks the inspector shows. The stack
+/// takes at most the `room` rows the panel has left (see [`stack_shown`]).
+fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize, room: usize) -> Vec<Line<'static>> {
     let view = app.view();
     let Some(o) = view.origin_at(start).or_else(|| view.origins_in(start, end).next()) else { return Vec::new() };
     let mut lines = vec![
@@ -468,7 +504,9 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
     // The call site's row: the place of its function among the stack's.
     let site = view.call_site(o.stack).and_then(|site| st.lines().position(|l| l == site));
     let rows = stack_rows(&st);
-    for (i, row) in rows.iter().enumerate().take(ORIGIN_FRAMES) {
+    let ends = |shown| stack_end(&st, rows.len(), shown).is_some();
+    let shown = stack_shown(rows.len(), ORIGIN_FRAMES, room.saturating_sub(self::rows(&lines, width)), ends);
+    for (i, row) in rows.iter().enumerate().take(shown) {
         let style = match site {
             Some(s) if i == s => Style::new().bold(),
             Some(s) if i < s => dim(),
@@ -477,7 +515,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize)
         };
         lines.push(Line::styled(clip(&format!("  {row}"), width), style));
     }
-    if let Some(end) = stack_end(&st, rows.len(), ORIGIN_FRAMES) {
+    if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));
     }
     lines

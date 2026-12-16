@@ -633,6 +633,63 @@ fn the_inspector_says_that_a_stack_was_cut() {
     assert!(screen.contains("(cut) ← eval_frame_2 ← eval_frame_3"), "{screen}");
 }
 
+/// A block whose stack has more rows than the inspector's panel has left,
+/// and a mapping whose stack has: the panel shows as many rows as fit, and
+/// the line that ends the stack says how many callers follow. Cut at the
+/// panel's bottom, a stack would look whole.
+#[test]
+fn a_stack_longer_than_the_inspector_says_how_many_callers_follow() {
+    // The stack's rows on `screen` and the callers said to follow are all
+    // 16, fewer rows than the inspector shows at most (`most`): the panel's
+    // height cut the stack. `row` is the text of a row.
+    let check = |screen: &str, most: usize, row: &dyn Fn(usize) -> String| {
+        let at = screen.find(" more callers").unwrap_or_else(|| panic!("the line that ends the stack: {screen}"));
+        let more: usize = screen[..at].rsplit(' ').next().and_then(|n| n.parse().ok()).expect("a count");
+        let shown = 16 - more;
+        assert!((2..most).contains(&shown), "{shown} rows shown: {screen}");
+        assert!(screen.contains(&row(shown - 1)) && !screen.contains(&row(shown)), "{shown} rows: {screen}");
+    };
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let frames: Vec<u64> = (0..16).map(|i| 0x5555_5555_7000 + 0x10 * i).collect();
+    let mut names: Vec<mlv_core::FrameName> = vec!["malloc".into()];
+    names.extend((1..16).map(|i| format!("level_{i}").into()));
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: false }),
+        agent(Body::Stack { id: 2, frames, cut: false }),
+        agent(Body::StackNames { id: 2, names }),
+        agent(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(arena);
+    let row = |i: usize| if i == 0 { "malloc ".to_string() } else { format!("level_{i} ") };
+    check(&render(&mut app, 160, 32), 12, &row);
+
+    // The code that made a mapping, shown where the cell holds no block.
+    let perms = Perms::parse("rw-p").unwrap();
+    let region = Vma {
+        start: 0x7f00_2000_0000,
+        end: 0x7f00_2010_0000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    };
+    let frames: Vec<u64> = (0..16).map(|i| 0x5555_5556_7000 + 0x10 * i).collect();
+    let names: Vec<mlv_core::FrameName> = (0..16).map(|i| format!("mapper_{i}").into()).collect();
+    app.ingest(Message::Events(vec![
+        agent(Body::Stack { id: 4, frames, cut: false }),
+        agent(Body::StackNames { id: 4, names }),
+        agent(Body::Map { vma: Box::new(region), stack: 4 }),
+    ]));
+    app.jump_to(0x7f00_2000_0000);
+    check(&render(&mut app, 160, 38), 8, &|i| format!("mapper_{i} "));
+}
+
 /// A block allocated by a helper the compiler inlined: the inspector shows
 /// the helper as its site, marked inlined, and each function at its file's
 /// line; the site's call paths name the function it was inlined into.
