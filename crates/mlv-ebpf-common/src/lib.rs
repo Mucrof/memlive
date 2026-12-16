@@ -602,7 +602,9 @@ pub mod agent {
     ///   a thread looks for a free one ([`Header::free_hint`]).
     /// - 15: the reader says it sleeps until woken ([`Header::sleeping`]),
     ///   and the first record written since wakes it.
-    pub const VERSION: u32 = 15;
+    /// - 16: the reader says how far it has handled each ring
+    ///   ([`RingHeader::handled`]), which a program waits for at its exit.
+    pub const VERSION: u32 = 16;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -810,9 +812,17 @@ pub mod agent {
         pub tail: AtomicU64,
         /// Set to 1 by the writer when it finds the ring full, and waited on
         /// (a futex); the reader sets it back to 0, and wakes the writer, once
-        /// it has moved the tail.
+        /// it has moved the tail. A program that waits for `handled` at its
+        /// exit waits on it too.
         pub waiting: AtomicU32,
-        pub _reader_pad: [u32; 13],
+        pub _reader_pad0: u32,
+        /// Bytes handled so far (reader): the records before it are not only
+        /// read, as the tail says, but turned into events, and the mappings of
+        /// a program whose start record is among them were read then. The
+        /// tail moves before a record is handled, since handling it can read
+        /// other rings.
+        pub handled: AtomicU64,
+        pub _reader_pad: [u32; 10],
     }
 
     /// Size of [`Header`], rounded up so that rings start on a cache line.

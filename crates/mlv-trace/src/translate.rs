@@ -16,7 +16,7 @@ use mlv_core::{Body, Event, Loss, PendingChange, Perms, Source, Vma, VmaKind};
 use mlv_ebpf_common::arch::native;
 use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
 
-use crate::symbols::{Ask, Identity};
+use crate::symbols::{Ask, Identity, Reading};
 
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
@@ -296,18 +296,20 @@ impl Translator {
     /// programs' record of an exec): its first, or one it executed, whose
     /// addresses hold other code. The stacks first seen before it must not
     /// be reused. Their ids are not reused either, since the model still
-    /// knows them. The symbolizer is told, in order with the stacks.
+    /// knows them. The symbolizer is told, in order with the stacks, with
+    /// the program's mappings when they were read as its start was taken
+    /// (`reading`).
     ///
     /// Stacks first seen at `exec_ns` or later are the new program's, and
     /// are kept. The agent's reader reads one ring at a time, so the new
     /// program's first records in other rings can be read before the
     /// exec's own record. Forgotten, their stacks would be announced again
     /// under new ids, and named twice.
-    pub fn program_started(&mut self, exec_ns: u64, id: Option<Identity>) {
+    pub fn program_started(&mut self, exec_ns: u64, id: Option<Identity>, reading: Option<Reading>) {
         self.stacks.retain(|_, &mut (_, first)| first >= exec_ns);
         self.cut_stacks.retain(|_, &mut (_, first)| first >= exec_ns);
         if self.symbolize.is_some() {
-            self.to_name.push((exec_ns, Ask::Program(id)));
+            self.to_name.push((exec_ns, Ask::Program(id, reading.map(Box::new))));
         }
     }
 
@@ -392,8 +394,15 @@ impl Translator {
     /// after the fork, so the child's symbolizer is asked for them again. New
     /// stacks take new ids in each process, which never meet in one model.
     /// The child runs its parent's program, of identity `id` when known,
-    /// until it executes another.
-    pub fn fork(&self, fork_ns: u64, symbolize: Option<Sender<Ask>>, id: Option<Identity>) -> Translator {
+    /// until it executes another; `reading` holds the child's mappings when
+    /// they were read as its fork was taken.
+    pub fn fork(
+        &self,
+        fork_ns: u64,
+        symbolize: Option<Sender<Ask>>,
+        id: Option<Identity>,
+        reading: Option<Reading>,
+    ) -> Translator {
         type Stacks = HashMap<Vec<u64>, (StackId, u64), BuildHasherDefault<FrameHasher>>;
         let before = |stacks: &Stacks| -> Stacks {
             stacks.iter().filter(|(_, (_, ts))| *ts < fork_ns).map(|(f, v)| (f.clone(), *v)).collect()
@@ -402,7 +411,7 @@ impl Translator {
         let mut to_name = Vec::new();
         if symbolize.is_some() {
             // The program first: the stacks asked for again are its.
-            to_name.push((0, Ask::Program(id)));
+            to_name.push((0, Ask::Program(id, reading.map(Box::new))));
             for (frames, &(stack, ts)) in stacks.iter().chain(&cut_stacks) {
                 if fork_ns - ts < NAMES_LATE_NS {
                     to_name.push((ts, Ask::Stack(stack, frames.clone())));
@@ -965,7 +974,7 @@ mod tests {
             piece(3, at + 0x6000, at + 0x6000, at + 0x8000, "rw-s"),
         ];
         let mut t = Translator::new(None, |_, _| None).with_attached(&maps);
-        let mut child = t.fork(50, None, None);
+        let mut child = t.fork(50, None, None, None);
         let pieces = [(100, at, at + 0x4000, "unmap".into()), (100, at + 0x5000, at + 0x6000, "unmap".into())];
         assert_eq!(told(&run(&mut t, shmdt(100, at))), pieces);
         assert_eq!(told(&run(&mut child, shmdt(100, at))), pieces);
@@ -985,7 +994,7 @@ mod tests {
         // Forked between the two: the second stack is not in the child's
         // model (it comes after the fork in the parent's stream).
         let id = Identity { vdso: 0x7000, exe_inode: 42 };
-        let mut c = t.fork(3_000_000_000, Some(tx), Some(id));
+        let mut c = t.fork(3_000_000_000, Some(tx), Some(id), None);
         out.clear();
         assert_eq!(c.intern(&[0x401000, 0x402000], 3_000_000_100, &mut out), old, "the same id, announced already");
         assert!(out.is_empty());
@@ -996,7 +1005,10 @@ mod tests {
         // reached the parent's model in time and are not asked for again.
         // The child's symbolizer is told of the program first.
         c.send_names(None);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Ask::Program(Some(id)), Ask::Stack(again, vec![0x403000])]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![Ask::Program(Some(id), None), Ask::Stack(again, vec![0x403000])]
+        );
         assert_eq!(c.brk, Some(0x55_0000_9000));
     }
 
@@ -1024,7 +1036,7 @@ mod tests {
             (t.intern(&[0x401000], 10, &mut out), t.intern_capped(&[0x401000, 0x402000], 1, 20, &mut out));
         let (new, new_cut) =
             (t.intern(&[0x403000], 50, &mut out), t.intern_capped(&[0x403000, 0x404000], 1, 60, &mut out));
-        t.program_started(50, None);
+        t.program_started(50, None, None);
         out.clear();
         assert_eq!(t.intern(&[0x403000], 70, &mut out), new);
         assert_eq!(t.intern_capped(&[0x403000, 0x404000], 1, 70, &mut out), new_cut);
@@ -1057,14 +1069,14 @@ mod tests {
         let early = t.intern(&[0x403000], 60, &mut out);
         let start = 50;
         let late = t.intern(&[0x401000], 40, &mut out);
-        t.program_started(start, Some(id));
+        t.program_started(start, Some(id), None);
         let later = t.intern(&[0x405000], 80, &mut out);
         // A record of time 70 is still unread.
         t.send_names(Some(70));
         let asked: Vec<Ask> = rx.try_iter().collect();
         assert_eq!(
             asked,
-            vec![Ask::Stack(late, vec![0x401000]), Ask::Program(Some(id)), Ask::Stack(early, vec![0x403000])]
+            vec![Ask::Stack(late, vec![0x401000]), Ask::Program(Some(id), None), Ask::Stack(early, vec![0x403000])]
         );
         t.send_names(None);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![Ask::Stack(later, vec![0x405000])]);

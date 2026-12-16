@@ -155,6 +155,17 @@ static EXIT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 static BEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static BEAT_MOVED_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Where the process's first record lies, the one that says it started a
+/// program or was forked, which memlive reads the program's mappings for
+/// (see [`hold_for_reader`]): the ring's index ([`NO_FIRST_RECORD`] until
+/// written), the ring's head just past the record, and the thread and the
+/// process that wrote it.
+static FIRST_RECORD_RING: AtomicU32 = AtomicU32::new(NO_FIRST_RECORD);
+static FIRST_RECORD_END: AtomicU64 = AtomicU64::new(0);
+static FIRST_RECORD_TID: AtomicU32 = AtomicU32::new(0);
+static FIRST_RECORD_PID: AtomicU32 = AtomicU32::new(0);
+const NO_FIRST_RECORD: u32 = u32::MAX;
+
 /// `ThreadState::ring` before the thread has a ring.
 const NO_RING_YET: u32 = 0;
 /// `ThreadState::ring` when the thread uses the fallback ring (no ring was
@@ -263,6 +274,78 @@ static UNWIND: AtomicU32 = AtomicU32::new(0);
 #[used]
 #[unsafe(link_section = ".init_array")]
 static ON_LOAD: extern "C" fn() = on_load;
+
+/// Runs as the process exits through `exit`, or a return from `main`:
+/// with the destructors of the loaded objects, after the exit handlers the
+/// program registered. See [`hold_for_reader`].
+extern "C" fn on_exit() {
+    // SAFETY: called by the C library as the process exits.
+    unsafe { hold_for_reader() };
+}
+
+#[used]
+#[unsafe(link_section = ".fini_array")]
+static ON_EXIT: extern "C" fn() = on_exit;
+
+/// Waits, as the process exits, until memlive has handled its first record
+/// ([`RingHeader::handled`]). memlive reads the program's mappings as it
+/// handles that record, and names the program's stacks from them, also
+/// after the program has ended. A program that ends a few milliseconds
+/// after it started can otherwise be gone before memlive's reader, on a
+/// busy machine, comes to the record: its mappings go with it, and its
+/// stacks are named by their addresses alone. A program that ran longer
+/// waits for nothing, memlive having handled the record long before.
+///
+/// It waits as a thread waits for room in a full ring: while the agent
+/// records, memlive is attached and its heartbeat moved in the last
+/// [`MEMLIVE_THERE_NS`]; and on the ring's `waiting` word, which the reader
+/// clears and wakes once it has handled what it read. A ring given back
+/// since was read whole. A process that ends otherwise, through `_exit`, a
+/// signal or by executing another program, is not held.
+unsafe fn hold_for_reader() {
+    if STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    let index = FIRST_RECORD_RING.load(Ordering::Acquire);
+    let pid = PID.load(Ordering::Relaxed);
+    if index == NO_FIRST_RECORD || FIRST_RECORD_PID.load(Ordering::Relaxed) != pid {
+        return;
+    }
+    let (end, tid) = (FIRST_RECORD_END.load(Ordering::Relaxed), FIRST_RECORD_TID.load(Ordering::Relaxed));
+    let fallback = index == SLOTS.load(Ordering::Relaxed);
+    let r = ring_header(index);
+    let mut woken = false;
+    while STATE.load(Ordering::Acquire) == ACTIVE && header().detached.load(Ordering::Relaxed) == 0 {
+        let given_back = !fallback
+            && (r.pid.load(Ordering::Relaxed) != pid
+                || r.tid.load(Ordering::Relaxed) != tid
+                || !matches!(r.state.load(Ordering::Acquire), RING_OWNED | RING_RETIRED));
+        if given_back {
+            break;
+        }
+        // The word is set before `handled` is read, and the reader reads
+        // the word after it moves `handled`, each with a full fence between,
+        // as for room (see [`wait_for_room`]).
+        r.waiting.store(1, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if r.handled.load(Ordering::Acquire) >= end
+            || beat_still_ns(header().heartbeat_ns.load(Ordering::Relaxed), now()) >= MEMLIVE_THERE_NS
+        {
+            break;
+        }
+        // Once, in case the reader went back to sleep since the record.
+        if !woken {
+            wake_reader();
+            woken = true;
+        }
+        let ts = libc::timespec { tv_sec: 0, tv_nsec: ROOM_WAIT_NS as libc::c_long };
+        // SAFETY: a futex wait on a valid, aligned word of the shared
+        // mapping, with a valid timespec. An early return (a signal, the
+        // word changed) is harmless: the loop looks again.
+        libc::syscall(libc::SYS_futex, r.waiting.as_ptr(), libc::FUTEX_WAIT, 1, &ts);
+    }
+    after_writing();
+}
 
 #[cold]
 fn start() -> bool {
@@ -443,6 +526,7 @@ unsafe fn setup_fd(fd: c_int) -> bool {
         rec.h.ret = exe_inode();
         with_name(&mut rec, 0);
         write_now(t, &mut rec);
+        note_first_record(t);
     });
     wake_reader();
     true
@@ -479,6 +563,22 @@ unsafe fn write_now(t: &ThreadState, rec: &mut Local) {
     call.finish(rec, ts, ts, 1);
 }
 
+/// Notes where the process's first record, which thread `t` has just
+/// written, lies (see [`FIRST_RECORD_RING`]). The ring's head is past it,
+/// and in the shared fallback ring maybe past other processes' records
+/// too: waiting for those as well costs no more than a round of the reader.
+unsafe fn note_first_record(t: &ThreadState) {
+    let index = match t.ring.get() {
+        NO_RING_YET => return,
+        FALLBACK => SLOTS.load(Ordering::Relaxed),
+        ring => ring - 1,
+    };
+    FIRST_RECORD_END.store(ring_header(index).head.load(Ordering::Relaxed), Ordering::Relaxed);
+    FIRST_RECORD_TID.store(t.tid.get(), Ordering::Relaxed);
+    FIRST_RECORD_PID.store(PID.load(Ordering::Relaxed), Ordering::Relaxed);
+    FIRST_RECORD_RING.store(index, Ordering::Release);
+}
+
 /// Wakes memlive's reader, which may be sleeping on the `wake` word (a
 /// futex in shared memory, hence not process-private).
 fn wake_reader() {
@@ -491,6 +591,12 @@ fn wake_reader() {
 /// How long a thread waits for room in a full ring before it looks at
 /// memlive's heartbeat again, unless the reader wakes it first.
 const ROOM_WAIT_NS: i64 = 50_000_000;
+
+/// How recently memlive's heartbeat must have moved for a thread to wait
+/// for memlive's reader: longer than the reader sleeps between rounds at
+/// most (half a second), shorter than the agent waits before it stops by
+/// itself ([`SILENT_NS`]).
+const MEMLIVE_THERE_NS: u64 = 1_000_000_000;
 
 /// Waits until memlive's reader has moved ring `r`'s tail from `tail`, or
 /// for [`ROOM_WAIT_NS`]: on the ring's `waiting` word, a futex in the shared
@@ -567,6 +673,7 @@ extern "C" fn after_fork_in_child() {
         unsafe {
             with_name(&mut rec, 0);
             write_now(t, &mut rec);
+            note_first_record(t);
         }
     });
 }
@@ -750,7 +857,7 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
         let t = now();
         let still = beat_still_ns(beat, t);
         if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0
-            || still >= 1_000_000_000
+            || still >= MEMLIVE_THERE_NS
             || STATE.load(Ordering::Relaxed) != ACTIVE
         {
             r.lost.fetch_add(1, Ordering::Relaxed);

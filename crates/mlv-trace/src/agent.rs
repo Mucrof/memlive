@@ -36,7 +36,7 @@ use mlv_ebpf_common::agent::{
 use mlv_ebpf_common::{Record, kind};
 
 use crate::grace::Grace;
-use crate::symbols::{Identity, Symbols};
+use crate::symbols::{Identity, Reading, Symbols};
 use crate::translate::{Translator, glibc_usable_size};
 
 /// The most frames of a call stack the agent keeps (see
@@ -484,7 +484,10 @@ impl Agent {
         clock: fn() -> u64,
         streams: Option<Arc<dyn crate::Streams>>,
     ) -> Result<AgentReader> {
-        let symbols = Symbols::spawn(pid, self.pin.clone(), tx.clone(), clock, Source::Agent);
+        // Pinned here when the caller did not: the reader reads its mappings
+        // by its pid at the record of its start, and its symbolizer later.
+        let pin = self.pin.clone().or_else(|| mlv_proc::target::Pin::new(pid).ok().map(Arc::new));
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), clock, Source::Agent);
         let translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
@@ -502,7 +505,7 @@ impl Agent {
         let fault_streams = streams.clone();
         // The target's start time, to tell it from a process given its pid
         // after its end.
-        let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t));
+        let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t), pin.clone());
         let reader = Reader {
             shared: self.shared,
             stop: stop.clone(),
@@ -528,12 +531,13 @@ impl Agent {
             round: 0,
             unknown: 0,
             draining: Vec::new(),
-            pin: self.pin.clone(),
+            pin,
             grace: {
                 let shared = shared.clone();
                 Grace::new("mlv-agent-grace", move || wake(&shared))
             },
             quiet: Quiet::Reading,
+            start_readings: StartReadings::new(Instant::now()),
         };
         let thread = thread::Builder::new()
             .name("mlv-agent".into())
@@ -1182,10 +1186,19 @@ struct Proc {
     started: Option<u64>,
     /// A child's own symbolizer; the target's belongs to the reader.
     symbols: Option<Symbols>,
+    /// The process, pinned as its first record was taken: what is read by
+    /// its pid is its own only while the pin holds (see [`Reading::take`]).
+    pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
 impl Proc {
-    fn new(tx: SyncSender<Message>, translator: Translator, symbols: Option<Symbols>, started: Option<u64>) -> Proc {
+    fn new(
+        tx: SyncSender<Message>,
+        translator: Translator,
+        symbols: Option<Symbols>,
+        started: Option<u64>,
+        pin: Option<Arc<mlv_proc::target::Pin>>,
+    ) -> Proc {
         Proc {
             tx,
             translator,
@@ -1198,6 +1211,7 @@ impl Proc {
             id: None,
             started,
             symbols,
+            pin,
         }
     }
 }
@@ -1369,6 +1383,59 @@ struct Reader {
     grace: Option<Grace>,
     /// How far the reader is in going to sleep until a record comes.
     quiet: Quiet,
+    /// What the readings of mappings at programs' starts may still take.
+    start_readings: StartReadings,
+}
+
+/// The time the reader may give to reading a process's mappings as it takes
+/// the record of its start (see [`Reading::take`]): a tenth of its time, and
+/// a tenth of a second at once. The program writes those records, and one
+/// that writes start after start would otherwise have the reader read its
+/// mappings for each, behind its other records. A start beyond the share
+/// goes without the reading, as the symbolizer's own reading of the
+/// mappings stays.
+struct StartReadings {
+    /// Nanoseconds the readings may still take: below 0 after one that took
+    /// more than was left, and refilled as time passes.
+    credit_ns: i64,
+    /// When it was last refilled.
+    at: Instant,
+}
+
+impl StartReadings {
+    /// The share of the reader's time: one part in this many.
+    const SHARE: i64 = 10;
+    /// The most the credit holds: a tenth of a second.
+    const MOST_NS: i64 = 100_000_000;
+
+    fn new(now: Instant) -> StartReadings {
+        StartReadings { credit_ns: Self::MOST_NS, at: now }
+    }
+
+    /// Whether a reading may start at `now`, the credit refilled first.
+    fn allows(&mut self, now: Instant) -> bool {
+        let earned = i64::try_from(now.saturating_duration_since(self.at).as_nanos()).unwrap_or(i64::MAX) / Self::SHARE;
+        self.credit_ns = self.credit_ns.saturating_add(earned).min(Self::MOST_NS);
+        self.at = now;
+        self.credit_ns > 0
+    }
+
+    /// A reading took `took`.
+    fn spend(&mut self, took: Duration) {
+        self.credit_ns = self.credit_ns.saturating_sub(i64::try_from(took.as_nanos()).unwrap_or(i64::MAX));
+    }
+
+    /// The mappings of process `pid`, pinned by `pin`, if the credit allows
+    /// reading them now (see [`Reading::take`]).
+    fn take(&mut self, pid: u32, pin: Option<&mlv_proc::target::Pin>) -> Option<Reading> {
+        let start = Instant::now();
+        if !self.allows(start) {
+            return None;
+        }
+        let reading = Reading::take(pid, pin);
+        self.spend(start.elapsed());
+        reading
+    }
 }
 
 /// How far the reader is in going to sleep until a record comes.
@@ -1752,7 +1819,7 @@ impl Reader {
         if let Some(p) = self.procs.get_mut(&r.pid.load(Ordering::Relaxed)) {
             p.retired.add_ring(r);
         }
-        for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail] {
+        for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail, &r.handled] {
             c.store(0, Ordering::Relaxed);
         }
         r.tid.store(0, Ordering::Relaxed);
@@ -1845,7 +1912,15 @@ impl Reader {
             read += len as u64;
         }
         self.draining.pop();
-        if records > 0 {
+        // What was read is handled now: a program that waits at its exit
+        // for its first record to be handled goes on. Only the reader writes
+        // the word, and only when it changes.
+        let handled = r.tail.load(Ordering::Relaxed);
+        let moved = r.handled.load(Ordering::Relaxed) != handled;
+        if moved {
+            r.handled.store(handled, Ordering::Release);
+        }
+        if records > 0 || moved {
             wake_writer(r);
         }
         records
@@ -1877,6 +1952,8 @@ impl Reader {
             }
         }
         r.tail.store(head, Ordering::Release);
+        r.handled.store(head, Ordering::Release);
+        wake_writer(r);
         self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentBroken, lost.max(1));
     }
 
@@ -2046,11 +2123,15 @@ impl Reader {
             self.ignore(child);
             return;
         };
-        let symbols = Symbols::spawn(child, None, tx.clone(), self.clock, Source::Agent);
+        // Its mappings, read now: the child may end at once, and waits at
+        // its exit only until this record is handled.
+        let pin = mlv_proc::target::Pin::new(child).ok().map(Arc::new);
+        let reading = self.start_readings.take(child, pin.as_deref());
+        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent);
         let id = self.procs[&parent].id;
-        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id);
+        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id, reading);
         let started = process_state(child).map(|(t, _)| t);
-        let mut p = Proc::new(tx, translator, Some(symbols), started);
+        let mut p = Proc::new(tx, translator, Some(symbols), started, pin);
         p.id = id;
         self.procs.insert(child, p);
     }
@@ -2076,7 +2157,10 @@ impl Reader {
             let Some(p) = self.procs.get_mut(&pid) else { return };
             p.images += 1;
             p.id = id;
-            p.translator.program_started(h.ts_ns, id);
+            // Its mappings, read now: the program may end at once, and
+            // waits at its exit only until this record is handled.
+            let reading = self.start_readings.take(pid, p.pin.as_deref());
+            p.translator.program_started(h.ts_ns, id, reading);
             if pid == self.pid && p.images == 1 {
                 return;
             }
@@ -2103,14 +2187,16 @@ impl Reader {
             self.ignore(pid);
             return;
         };
-        let symbols = Symbols::spawn(pid, None, tx.clone(), self.clock, Source::Agent);
+        let pin = mlv_proc::target::Pin::new(pid).ok().map(Arc::new);
+        let reading = self.start_readings.take(pid, pin.as_deref());
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), self.clock, Source::Agent);
         let mut translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
             .with_symbolizer(symbols.sender());
-        translator.program_started(h.ts_ns, id);
+        translator.program_started(h.ts_ns, id, reading);
         let started = process_state(pid).map(|(t, _)| t);
-        let mut p = Proc::new(tx, translator, Some(symbols), started);
+        let mut p = Proc::new(tx, translator, Some(symbols), started, pin);
         p.images = 1;
         p.id = id;
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
@@ -2498,6 +2584,27 @@ pub fn self_test() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Readings of mappings at programs' starts take a tenth of the reader's
+    /// time at most: a tenth of a second at once, then as much as a tenth of
+    /// the time since. A reading that took more than was left is paid for
+    /// by the time after it.
+    #[test]
+    fn readings_at_programs_starts_take_a_tenth_of_the_time() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = StartReadings::new(t);
+        assert!(r.allows(t));
+        r.spend(ms(250));
+        // 150 ms in debt: paid off by 1.5 s, not before.
+        assert!(!r.allows(t + ms(1400)));
+        assert!(r.allows(t + ms(1510)));
+        r.spend(ms(11));
+        // The credit holds a tenth of a second however long the reader waits.
+        assert!(r.allows(t + ms(100_000)));
+        r.spend(ms(100));
+        assert!(!r.allows(t + ms(100_000)));
+    }
 
     /// The program can name a new process in every record of the agent's
     /// memory: the processes set apart that are gone are forgotten past the

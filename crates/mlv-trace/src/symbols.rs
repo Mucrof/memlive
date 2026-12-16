@@ -31,6 +31,11 @@
 //!   reading is kept only if it shows the program last started: its
 //!   [`Identity`] (the vDSO's address and the executable) as its start
 //!   said it, or else as the program's first reading showed it.
+//! - The preload agent's reader reads them too, as it takes the record of
+//!   the program's start, and that [`Reading`] comes with the start: a
+//!   program that has ended by the time the symbolizer looks is named from
+//!   it. The agent holds a program at its exit until its reader has taken
+//!   that record.
 //! - A reading that shows another program means that the process has
 //!   executed one, whose start the translator has not passed on yet. The
 //!   stacks of the program before are still to come: they are named from its
@@ -72,8 +77,26 @@ pub enum Ask {
     /// Name this stack, used by the program started last.
     Stack(StackId, Vec<u64>),
     /// The process started a program: the first one traced, or one it
-    /// executed. Its identity, when its start said it.
-    Program(Option<Identity>),
+    /// executed. Its identity, when its start said it, and its mappings, when
+    /// they were read as memlive took its start.
+    Program(Option<Identity>, Option<Box<Reading>>),
+}
+
+/// The mappings of a process, read by its pid while it ran, and who they
+/// show the program is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    maps: Vec<Mapping>,
+    id: Identity,
+}
+
+impl Reading {
+    /// Reads the mappings of process `pid`, pinned by `pin`: none once it
+    /// has ended, or without a pin, since its pid may then name another
+    /// process.
+    pub fn take(pid: u32, pin: Option<&Pin>) -> Option<Reading> {
+        refresh(pid, pin, &mut false).map(|(maps, id)| Reading { maps, id })
+    }
 }
 
 /// What tells one program a process runs from the next one it executes:
@@ -535,14 +558,14 @@ fn run(
         // through blazesym's reading of the process by its pid while it runs
         // that program.
         let asks: Vec<Ask> = std::iter::once(first).chain(rx.try_iter()).collect();
-        let mut later = asks.iter().filter(|a| matches!(a, Ask::Program(_))).count();
+        let mut later = asks.iter().filter(|a| matches!(a, Ask::Program(..))).count();
         let mut asks = asks.into_iter().peekable();
         let mut events = Vec::new();
         loop {
             let stacks: Vec<(StackId, Vec<u64>)> =
                 std::iter::from_fn(|| match asks.next_if(|a| matches!(a, Ask::Stack(..)))? {
                     Ask::Stack(id, frames) => Some((id, frames)),
-                    Ask::Program(_) => None,
+                    Ask::Program(..) => None,
                 })
                 .collect();
             if !stacks.is_empty() {
@@ -580,11 +603,19 @@ fn run(
             // stacks may reach the symbolizer only after it has executed
             // another program in turn. Unless a program it started is known
             // already: the process runs that one, or a later one, by now.
+            // The mappings read as its start was taken, if they show it,
+            // stand until a reading of its own: the process may have
+            // ended since.
             match asks.next() {
-                Some(Ask::Program(id)) => {
+                Some(Ask::Program(id, reading)) => {
                     later -= 1;
                     program = Program::new(id);
                     program.replaced = later > 0;
+                    if let Some(Reading { maps, id }) = reading.map(|r| *r)
+                        && program.take(maps, id)
+                    {
+                        files.keep(&program.maps);
+                    }
                     read(&mut program, &mut files, &mut over, true);
                 }
                 Some(Ask::Stack(..)) => unreachable!("stacks are taken above"),

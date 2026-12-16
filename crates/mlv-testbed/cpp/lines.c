@@ -7,16 +7,13 @@
  *   build      allocates on two lines of its own as well, 1000 bytes on the
  *              first and 3000 on the second, twice each: 8000 bytes.
  *
- * It holds every block until it is ended, as memlive record --duration
- * ends it: memlive names a stack from the mappings it read while the
- * program ran, and a program gone before they could be read has its frames
- * named by their addresses alone. build keeps its own name (noipa: no
+ * It holds every block until it ends, at once: a few milliseconds after
+ * its start, which leaves memlive no time to read its mappings unless the
+ * program waits for that at its exit. build keeps its own name (noipa: no
  * inlining, no clone such as build.constprop.0). The tests find the lines
  * of the three calls to malloc in this file.
  */
-#include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 #define KEEP(p) __asm__ volatile("" : : "r"(p) : "memory")
 
@@ -48,8 +45,5 @@ __attribute__((noipa)) void build(void)
 int main(void)
 {
 	build();
-	printf("ready\n");
-	fflush(stdout);
-	for (;;)
-		pause();
+	return 0;
 }

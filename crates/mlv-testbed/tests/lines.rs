@@ -1,22 +1,26 @@
 //! Source lines and inlined functions: `lines` (`cpp/lines.c`), built with
 //! `-O2 -g`, whose blocks only lines tell apart, recorded with `memlive
 //! record` without root, then replayed once its binary is gone, its names
-//! and lines coming from the recording. It runs until the recording's end,
-//! so that memlive reads its mappings while it runs, however loaded the
-//! machine. Its helper the compiler inlined is
+//! and lines coming from the recording. Its helper the compiler inlined is
 //! the site of its blocks, at the helper's line; split by line, the two
 //! lines that allocate in `build` are sites of their own; and `go tool pprof
 //! -list` shows each line with its bytes from memlive's pprof export.
+//!
+//! The program ends a few milliseconds after its start: its stacks are
+//! named because it waits at its exit until memlive has read its mappings,
+//! which the second test checks with a reader that comes late.
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use mlv_core::Model;
 use mlv_core::site::SiteRule;
+use mlv_core::{Body, FrameName, Message, Model};
 use mlv_testkit::{Need, built, skip};
+use mlv_trace::agent::{Agent, AgentConfig};
 
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);
@@ -63,7 +67,7 @@ fn lines_and_inlined_helpers_tell_sites_apart_in_a_replay_and_in_pprof() {
     std::fs::copy(program, &copy).unwrap();
     let recording = dir.0.join("lines.mlvr");
     let out = Command::new(common::memlive())
-        .args(["record", "--duration", "3s", "-o"])
+        .args(["record", "-o"])
         .arg(&recording)
         .arg("--")
         .arg(&copy)
@@ -126,5 +130,68 @@ fn lines_and_inlined_helpers_tell_sites_apart_in_a_replay_and_in_pprof() {
         let row = text.lines().find(|r| r.split_whitespace().nth(2) == Some(&format!("{line}:")));
         let columns: Vec<&str> = row.map(|r| r.split_whitespace().take(2).collect()).unwrap_or_default();
         assert_eq!(columns, [bytes, bytes], "line {line} in:\n{text}");
+    }
+}
+
+/// A program that ends before memlive's reader has come to the record of
+/// its start, as on a busy machine: here the reader starts 200 ms after the
+/// program, which needs a few milliseconds. The program waits at its exit
+/// until the reader has read its mappings, and the stacks of its blocks are
+/// named from them, by `build` and the helper inlined in it. Without the
+/// wait, it is gone by then, and its frames are named by their addresses.
+#[test]
+fn a_program_waits_at_its_exit_until_memlive_has_read_its_mappings() {
+    let Some(program) = built!("MLV_LINES") else { return };
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    for (k, v) in agent.env() {
+        cmd.env(k, v);
+    }
+    let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
+    let pid = held.pid();
+    agent.set_target(pid);
+    let mut child = held.release().expect("starting the program");
+    // Less than the second of memlive's silence after which the program
+    // waits no more.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(child.try_wait().unwrap().is_none(), "the program ended before memlive came to its start");
+    let (tx, rx) = mlv_core::pipeline();
+    let _reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < until, "the program still waits at its exit");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "{status}");
+    // The stack of each size of block, and the names of the stacks, until
+    // all three are named.
+    let (mut stacks, mut names) = (HashMap::new(), HashMap::<u32, Vec<FrameName>>::new());
+    while !(stacks.len() == 3 && stacks.values().all(|s| names.contains_key(s))) {
+        let left = until.checked_duration_since(Instant::now()).expect("every stack named in time");
+        let Ok(Message::Events(batch)) = rx.recv_timeout(left) else { continue };
+        for e in batch {
+            match e.body {
+                Body::Alloc { size: size @ (48 | 1000 | 3000), stack, .. } => {
+                    stacks.insert(size, stack);
+                }
+                Body::StackNames { id, names: n } => {
+                    names.insert(id, n);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (size, stack) in stacks {
+        let frames = &names[&stack];
+        let functions: Vec<&str> = frames[0].lines().iter().map(|l| &*l.function).collect();
+        let expected: &[&str] = if size == 48 { &["make_node", "build"] } else { &["build"] };
+        assert_eq!(functions, expected, "the block of {size} bytes, of stack {frames:?}");
     }
 }

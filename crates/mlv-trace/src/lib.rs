@@ -1729,7 +1729,7 @@ impl Followed {
                 self.owners.remove(&r.tgid);
                 self.follow(owner, r.tgid, r.ts_ns, false);
                 if let Some(p) = self.procs.get_mut(&r.tgid) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
                     let name = translate::comm_name([a[2], a[3]]);
                     p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::Exec { name }));
                 }
@@ -1740,7 +1740,7 @@ impl Followed {
                 // addresses hold other code.
                 let traced = self.heap_traced;
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
                     if traced {
                         p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
                     }
@@ -1751,7 +1751,7 @@ impl Followed {
                 // code too. Its new epoch is marked once the records read
                 // with this one are translated (`after_exec`).
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a));
+                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
                 }
             }
             kind::TASK_EXIT => {
@@ -1778,7 +1778,7 @@ impl Followed {
         };
         let symbols = Symbols::spawn(child, None, tx.clone(), mlv_core_clock, Source::Ebpf);
         let translator = match self.procs.get(&parent) {
-            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None),
+            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None, None),
             _ => Translator::new(None, resolve_fd)
                 .with_segments(mlv_proc::segments::attached_segment)
                 .with_symbolizer(symbols.sender()),
