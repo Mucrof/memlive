@@ -39,9 +39,11 @@ fn per_site(model: &Model) -> BTreeMap<String, (u64, u64)> {
     sites
 }
 
-/// The line of `cpp/lines.c` that holds `text`.
+/// The line of `cpp/lines.c` that holds `text`. The file is taken in when
+/// the test is built: the test can run where the sources are not, as in
+/// another machine that has only the build.
 fn line_of(text: &str) -> u32 {
-    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/cpp/lines.c")).unwrap();
+    let source = include_str!("../cpp/lines.c");
     let at = source.lines().position(|l| l.contains(text));
     at.map(|i| i as u32 + 1).unwrap_or_else(|| panic!("no {text} in lines.c"))
 }
