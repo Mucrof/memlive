@@ -838,6 +838,13 @@ mod tests {
     /// time to scan, and ends where its last call stopped, past the region's
     /// start. Times are this thread's processor time, which a scan of its
     /// own process's pages is.
+    ///
+    /// A kernel built without steal time accounting
+    /// (`CONFIG_PARAVIRT_TIME_ACCOUNTING`, as the development machine's is)
+    /// charges the time its host takes the processor away to the thread that
+    /// was running. A round can then seem to take milliseconds. Ten rounds of
+    /// which one ran over are tried again, three times at most: a round that
+    /// keeps running over fails every try.
     #[test]
     fn a_background_round_keeps_its_budget() {
         let region = Anon::new(512 << 20, &[]);
@@ -850,17 +857,28 @@ mod tests {
             one = one.max(thread_cpu() - before);
         }
         let (tx, _rx) = std::sync::mpsc::sync_channel(1 << 16);
-        let mut st = State::default();
         let budget = one * 4;
         let all = [(region.0, region.1)];
-        for round in 0..10 {
-            let before = thread_cpu();
-            scan_background(&mut scanner, &all, &all, None, budget, &tx, &mut st, None);
-            let took = thread_cpu() - before;
-            assert!(took < budget + one * 2, "round {round} took {took:?}: budget {budget:?}, a call {one:?}");
-            let pos = st.background_pos;
-            assert!(pos > region.0, "round {round} ended at {pos:#x}, before the region at {:#x}", region.0);
+        let mut tries = Vec::new();
+        for _ in 0..3 {
+            let mut st = State::default();
+            let mut over = Vec::new();
+            for round in 0..10 {
+                let before = thread_cpu();
+                scan_background(&mut scanner, &all, &all, None, budget, &tx, &mut st, None);
+                let took = thread_cpu() - before;
+                if took >= budget + one * 2 {
+                    over.push(format!("round {round} took {took:?}"));
+                }
+                let pos = st.background_pos;
+                assert!(pos > region.0, "round {round} ended at {pos:#x}, before the region at {:#x}", region.0);
+            }
+            if over.is_empty() {
+                return;
+            }
+            tries.push(over.join(", "));
         }
+        panic!("every try ran over, the budget {budget:?} and a call {one:?}: {tries:?}");
     }
 
     /// A slice of the background ends where it ended in the last pass: a
