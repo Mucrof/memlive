@@ -663,19 +663,26 @@ fn scan_background(
         if left.is_zero() || (called && left < st.call_time) {
             break;
         }
-        if st.rest.pass.is_none() {
-            st.rest.pass = Some((Instant::now(), st.background_pos, false));
-        }
-        // The piece containing the current position, or the next one.
-        let idx = targets.partition_point(|&(_, e)| e <= st.background_pos);
-        let Some(&(s, mut e)) = targets.get(idx) else {
-            if wrapped {
-                break; // went all the way round within one budget
+        // The piece containing the current position, or the next one. Past
+        // the last piece the background goes on from the first, once a
+        // round, without looking at the time again: a wrap takes none, so
+        // the check above still holds. Looking again could end the round
+        // right after the wrap, at position 0, short of the first piece.
+        let piece = loop {
+            if st.rest.pass.is_none() {
+                st.rest.pass = Some((Instant::now(), st.background_pos, false));
             }
-            wrapped = true;
-            st.wrap();
-            continue;
+            let idx = targets.partition_point(|&(_, e)| e <= st.background_pos);
+            match targets.get(idx) {
+                Some(&piece) => break Some(piece),
+                None if wrapped => break None, // went all the way round within one budget
+                None => {
+                    wrapped = true;
+                    st.wrap();
+                }
+            }
         };
+        let Some((s, mut e)) = piece else { break };
         let mut from = st.background_pos.max(s);
         let next = mappings.partition_point(|&(_, end)| end <= from);
         if let Some(&(start, _)) = mappings.get(next)
@@ -828,8 +835,9 @@ mod tests {
 
     /// A round of the background ends within a call of its budget, on memory
     /// a single call of `MAX_PAGES_A_CALL` pages would take sixteen calls'
-    /// time to scan. Times are this thread's processor time, which a scan of
-    /// its own process's pages is.
+    /// time to scan, and ends where its last call stopped, past the region's
+    /// start. Times are this thread's processor time, which a scan of its
+    /// own process's pages is.
     #[test]
     fn a_background_round_keeps_its_budget() {
         let region = Anon::new(512 << 20, &[]);
@@ -850,8 +858,9 @@ mod tests {
             scan_background(&mut scanner, &all, &all, None, budget, &tx, &mut st, None);
             let took = thread_cpu() - before;
             assert!(took < budget + one * 2, "round {round} took {took:?}: budget {budget:?}, a call {one:?}");
+            let pos = st.background_pos;
+            assert!(pos > region.0, "round {round} ended at {pos:#x}, before the region at {:#x}", region.0);
         }
-        assert!(st.background_pos > region.0, "no progress");
     }
 
     /// A slice of the background ends where it ended in the last pass: a
