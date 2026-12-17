@@ -841,18 +841,38 @@ pub(crate) mod tests {
     /// let go, that one, still attached, would stop once its wait ends, and
     /// stay stopped as long as the thread that attached to it lives (the
     /// heap walker's, for the whole session).
+    ///
+    /// A stop counts its time from before it starts its tracer thread. Given
+    /// 50 ms for one thread, it gives up before attaching it once about 15 ms
+    /// have passed: that time, 5 ms of letting go and twice that time again
+    /// must fit in the 50. A loaded machine can stall the new thread, or its
+    /// reads of /proc, that long. The stop then fails with [`TooLong`], which
+    /// a stop of a program of one thread says only before attaching it, and
+    /// the thread under test is never reached. The test tries again with a
+    /// new child, three times at most.
     #[test]
     fn a_thread_that_does_not_stop_in_time_is_let_go() {
-        let child = child_in_vfork(Duration::from_millis(300));
-        let begun = Instant::now();
-        let result = Stopped::all(child.0, Duration::from_millis(50)).map(|_| ());
-        let text = format!("{:#}", result.expect_err("a thread in a wait nothing interrupts was stopped"));
-        assert!(text.contains("did not stop in time"), "{text}");
-        assert!(begun.elapsed() < Duration::from_millis(250), "the stop took {:?}", begun.elapsed());
-        until("the wait for the grandchild ends", || thread_state(child.0, child.0) != Some('D'));
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(thread_state(child.0, child.0), Some('S'), "the thread goes on");
-        assert_eq!(traced_by(child.0, child.0), Some(0), "the thread is traced still");
+        let mut tries = Vec::new();
+        for _ in 0..3 {
+            let child = child_in_vfork(Duration::from_millis(300));
+            let begun = Instant::now();
+            let Err(e) = Stopped::all(child.0, Duration::from_millis(50)) else {
+                panic!("a thread in a wait nothing interrupts was stopped")
+            };
+            let text = format!("{e:#}");
+            if e.is::<TooLong>() {
+                tries.push(text);
+                continue;
+            }
+            assert!(text.contains("did not stop in time"), "{text}");
+            assert!(begun.elapsed() < Duration::from_millis(250), "the stop took {:?}", begun.elapsed());
+            until("the wait for the grandchild ends", || thread_state(child.0, child.0) != Some('D'));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(thread_state(child.0, child.0), Some('S'), "the thread goes on");
+            assert_eq!(traced_by(child.0, child.0), Some(0), "the thread is traced still");
+            return;
+        }
+        panic!("every stop gave up before attaching the thread: {tries:?}");
     }
 
     /// A program killed while its threads are stopped: its threads end
