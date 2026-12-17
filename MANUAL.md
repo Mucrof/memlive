@@ -440,6 +440,11 @@ switches between them.
 - A child of a program started with `memlive run`, or of one attached as
   root, is traced from its fork, and starts with its parent's memory and
   heap blocks. Other children are followed from when they are first seen.
+- A child traced from its fork that ends before memlive comes to follow
+  it, a tenth of a second or so after the fork, still gets a session, and a
+  recording with `--record`: what was traced of it. Its page residency, the
+  mappings the kernel made itself (as at an exec) and how it ended are
+  unknown, which its session says. `serve -f` does not show such a child.
 - At most 16 processes are shown. The oldest that have ended make room for
   new ones.
 - All processes share one clock: pausing, moving in time or playing moves

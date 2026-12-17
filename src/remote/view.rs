@@ -300,7 +300,7 @@ struct RemoteFollow<'a> {
 }
 
 impl mlv_tui::Follow for RemoteFollow<'_> {
-    fn follow(&mut self, child: u32, parent: u32, _inherited: Option<Model>) {
+    fn follow(&mut self, child: u32, parent: u32, _name: &str, _inherited: Option<Model>) {
         // The collector keeps its own copy of the parent's model at the
         // fork, which the child's session starts from.
         self.ctx.client.send(&ToServer::Follow { child, parent });

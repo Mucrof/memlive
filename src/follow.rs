@@ -125,9 +125,16 @@ impl Follower {
         let mut app = App::new(target.clone())
             .with_clock(monotonic_ns)
             .with_focus(c.focus.clone())
-            .with_memory(Box::new(ProcessMemory::new(child)))
-            .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(child)))
             .with_fork_snapshots(move |grandchild| family.copies(grandchild));
+        // The pid of a child that had ended may name another process by now:
+        // its memory and its files are not read.
+        if c.traced_only {
+            app.traced_only = true;
+        } else {
+            app = app
+                .with_memory(Box::new(ProcessMemory::new(child)))
+                .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(child)));
+        }
         if let Some(log) = &self.log {
             app = app.with_log(log.clone());
         }
@@ -180,9 +187,10 @@ impl Follower {
 }
 
 impl mlv_tui::Follow for Follower {
-    fn follow(&mut self, child: u32, parent: u32, inherited: Option<mlv_core::Model>) {
+    fn follow(&mut self, child: u32, parent: u32, name: &str, inherited: Option<mlv_core::Model>) {
         let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
         let family = self.family.clone();
+        let name = name.to_string();
         // A child followed from its fork has its events collected already,
         // and starts from its parent's model if it is a copy of it.
         let mut feed = family.take(child);
@@ -193,6 +201,16 @@ impl mlv_tui::Follow for Follower {
         let start = move || {
             let info = match target::inspect(child) {
                 Ok(info) => info,
+                // Gone from /proc: it ended, and its parent reaped it. What
+                // was traced of it from its fork is all there is to show.
+                Err(_) if feed.is_some() && !target::is_alive(child) => {
+                    let feed = feed.take().expect("checked above");
+                    let info = target::TargetInfo { pid: child, name, cmdline: String::new(), exe: None };
+                    let mut target = summary(&info, false);
+                    target.parent = Some(parent);
+                    let c = Collectors::traced_only(child, feed, &family, &mut target);
+                    return anyhow::Ok((c, target, inherited));
+                }
                 Err(e) => {
                     family.close(child);
                     return Err(e);

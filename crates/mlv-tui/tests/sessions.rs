@@ -48,7 +48,7 @@ impl FakeFollow {
 }
 
 impl Follow for FakeFollow {
-    fn follow(&mut self, child: u32, parent: u32, _inherited: Option<mlv_core::Model>) {
+    fn follow(&mut self, child: u32, parent: u32, _name: &str, _inherited: Option<mlv_core::Model>) {
         self.asked.push((child, parent));
     }
 

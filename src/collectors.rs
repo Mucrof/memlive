@@ -48,6 +48,30 @@ fn page_size() -> u64 {
 /// of a program with 20 000 mappings takes 20 ms.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long the session of a child that had ended when memlive came to
+/// follow it waits before it sends the child's end (see
+/// [`Collectors::traced_only`]), stamped when memlive found the child gone.
+/// The readers of its parent's tracer and agent may still hold records of
+/// the child: the eBPF reader collects every 10 ms, later with a backlog. A
+/// record that reaches the sequencer after the end has gone on is applied
+/// after it, out of order.
+const ENDED_GRACE: Duration = Duration::from_millis(250);
+
+/// The end of child `pid`, which had ended when memlive came to follow it
+/// and was found gone at `gone`: why its session holds only what was traced,
+/// then the end, how it ended unknown (see [`Collectors::traced_only`]).
+fn traced_only_end(pid: u32, gone: u64) -> Message {
+    let why = format!(
+        "process {pid} had ended when memlive came to follow it: its session holds what was traced from its fork, \
+         and what only /proc tells is unknown (mappings the kernel made itself, as at an exec, page residency, how \
+         it ended); its end is marked where memlive found it gone"
+    );
+    Message::Events(vec![
+        mlv_core::Event::warning(gone, mlv_core::Collector::Setup, why),
+        mlv_core::Event::new(gone, mlv_core::Source::Launcher, mlv_core::Body::Exit(Default::default())),
+    ])
+}
+
 /// Said when the agent traces the allocations and `--min-alloc` was given:
 /// only uprobes leave the small ones out.
 const MIN_ALLOC_WITH_THE_AGENT: &str =
@@ -629,6 +653,9 @@ pub(super) struct Collectors {
     /// A child followed from its fork: its stream belongs to the family,
     /// which forgets it when the collectors stop.
     family: Option<(Arc<Family>, u32)>,
+    /// Only the sequencer runs, on what was traced of a child that had
+    /// ended (see [`Collectors::traced_only`]).
+    pub(super) traced_only: bool,
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
     _pin: Option<Arc<mlv_proc::target::Pin>>,
@@ -927,8 +954,63 @@ impl Collectors {
             agent_reader,
             tracer,
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
+            traced_only: false,
             _pin: pin,
         })
+    }
+
+    /// The collectors of a child followed from its fork that had ended, its
+    /// parent having reaped it, when its session came to start. Only the
+    /// sequencer runs, on what the parent's tracer and agent traced of the
+    /// child (`feed`). Nothing reads the child by its pid, which may name
+    /// another process by now, and nothing stops it: no polling, no page
+    /// residency, no heap walk, pointer scan or copy of memory. `target`
+    /// and the ledger say so. The end is stamped when memlive found the
+    /// child gone, and sent [`ENDED_GRACE`] later; how it ended is unknown.
+    pub(super) fn traced_only(pid: u32, feed: Feed, family: &Arc<Family>, target: &mut TargetSummary) -> Collectors {
+        let gone = monotonic_ns();
+        let (sorted_tx, collected) = mlv_core::pipeline();
+        let reconciler = feed.seed.map(mlv_core::reconcile::Reconciler::with_shadow).unwrap_or_default();
+        let window = mlv_core::sequencer::window_ns();
+        let maps = Arc::new(SharedMaps::default());
+        let (sequencer, _) = mlv_proc::sequencer::spawn_from(feed.events, sorted_tx, window, reconciler, maps);
+        let by = match (feed.ebpf, feed.agent) {
+            (true, true) => "eBPF + agent",
+            (true, false) => "eBPF",
+            _ => "agent",
+        };
+        target.events = format!("{by} from the fork (it had ended when memlive came to follow it)");
+        target.residency = "unknown: the process had ended when memlive came to follow it".into();
+        let tx = feed.tx;
+        let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
+        send_unblocked(&tx, Message::Events(vec![mlv_core::Event::new(gone, mlv_core::Source::Launcher, method)]));
+        let end_tx = tx.clone();
+        let spawned = std::thread::Builder::new().name("mlv-ended".into()).spawn(move || {
+            std::thread::sleep(ENDED_GRACE);
+            let _ = end_tx.send(traced_only_end(pid, gone));
+        });
+        // Without a thread to wait in, the end goes at once.
+        if spawned.is_err() {
+            send_unblocked(&tx, traced_only_end(pid, gone));
+        }
+        Collectors {
+            tx: Some(tx),
+            collected: Some(collected),
+            sequencer,
+            focus: Arc::default(),
+            walker: None,
+            capturer: None,
+            pointers: None,
+            residency: None,
+            access: None,
+            sharing: None,
+            poller: None,
+            agent_reader: None,
+            tracer: None,
+            family: Some((family.clone(), pid)),
+            traced_only: true,
+            _pin: None,
+        }
     }
 
     pub(super) fn sender(&self) -> mpsc::SyncSender<Message> {

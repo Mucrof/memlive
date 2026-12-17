@@ -413,6 +413,10 @@ pub struct App {
     /// This is a child's session, followed from its fork: it started from
     /// its parent's model.
     pub from_fork: bool,
+    /// This is the session of a child that had ended when memlive came to
+    /// follow it: it holds only what was traced from the child's fork. Its
+    /// pid may name another process by then, so nothing reads it.
+    pub traced_only: bool,
     pub quit: bool,
 }
 
@@ -502,6 +506,7 @@ impl App {
             fork_copies: None,
             forks: Vec::new(),
             from_fork: false,
+            traced_only: false,
             quit: false,
         }
     }

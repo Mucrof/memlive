@@ -744,6 +744,43 @@ fn a_program_that_ends_as_the_session_stops_has_its_end_recorded() {
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
 }
 
+/// A shell's children that end before memlive follows them, three runs of
+/// `/bin/true`, and one that lives on, `sleep`: under `run -f --record`,
+/// each gets a recording, which opens and holds the child's end. memlive
+/// follows a child a tenth of a second or more after its fork, and a run of
+/// `true` lasts milliseconds. A child gone from /proc by then is shown from
+/// what was traced of it since its fork, and its recording says so.
+/// Without that session, such a child would be shown nowhere, and its
+/// events dropped.
+#[test]
+fn children_that_end_before_they_are_followed_are_recorded() {
+    let dir = Dir::new("children");
+    let path = dir.join("r.mlvr");
+    let script = "/bin/true; /bin/true; /bin/true; sleep 1; exit 0";
+    let mut args = vec![OsStr::new("run"), OsStr::new("-f"), OsStr::new("--record"), path.as_os_str()];
+    args.extend(["--", "sh", "-c", script].map(OsStr::new));
+    let mut session = Session::start(&args, interface_up);
+    session.program_gone("its children ended");
+    // A child found gone has its end marked a moment after.
+    std::thread::sleep(Duration::from_secs(1));
+    session.keys("q");
+    let status = session.ended("q");
+    assert!(status.success(), "memlive ended with {status}: {}", session.screen());
+    let children: Vec<u32> = replayed(&path).children().iter().map(|c| c.pid).collect();
+    assert_eq!(children.len(), 4, "the shell's children: {children:?}");
+    let mut found_gone = 0;
+    for pid in children {
+        let recording = dir.join(&format!("r-{pid}.mlvr"));
+        assert!(recording.exists(), "child {pid} has no recording: {}", session.screen());
+        let model = replayed(&recording);
+        assert!(model.exited().is_some(), "child {pid} has no end in its recording");
+        if noted(&model, NoteKind::Warning(Collector::Setup), "had ended when memlive came to follow it") {
+            found_gone += 1;
+        }
+    }
+    assert!(found_gone > 0, "every child still ran when memlive came to follow it: {}", session.screen());
+}
+
 /// Ctrl+S saves the rewind buffer under the name it offers, in the
 /// directory memlive started in. Quitting at once after, memlive waits for
 /// the copy, lists it as it ends, and the copy replays.

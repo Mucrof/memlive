@@ -40,10 +40,12 @@ pub trait Follow {
     /// Starts collecting for `child`, a child process of `parent`, in the
     /// background: starting collectors takes tens of milliseconds with
     /// eBPF, which the interface does not wait for. The session arrives
-    /// through [`Follow::started`]. `inherited` is the parent's model at
-    /// the fork, for a child whose events are collected from its fork: its
-    /// session starts from it.
-    fn follow(&mut self, child: u32, parent: u32, inherited: Option<Model>);
+    /// through [`Follow::started`]. `name` is the child's name as its
+    /// parent's events reported it (see `ChildProcess::name`), for a child
+    /// that is gone before anything reads its own. `inherited` is the
+    /// parent's model at the fork, for a child whose events are collected
+    /// from its fork: its session starts from it.
+    fn follow(&mut self, child: u32, parent: u32, name: &str, inherited: Option<Model>);
     /// `child` is not followed (there is no room for it): whatever was
     /// made ready for it goes.
     fn decline(&mut self, child: u32);
@@ -331,7 +333,7 @@ impl Processes {
                 }
                 continue;
             }
-            follow.follow(p.child, p.parent, inherited);
+            follow.follow(p.child, p.parent, &p.name, inherited);
             self.pending.push(p);
         }
     }
@@ -356,9 +358,18 @@ impl Processes {
                 } else {
                     format!("from {late:.2} s after it was reported")
                 };
+                let traced_only = app.traced_only;
                 self.list.push(Process::new(app, rx));
                 self.sync_focus();
-                format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
+                if traced_only {
+                    format!(
+                        "child process {pid} ({}) had ended when memlive came to follow it: its session shows what \
+                         was traced from its fork (P switches between processes)",
+                        p.name
+                    )
+                } else {
+                    format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
+                }
             }
             Err(why) => format!("cannot follow child process {pid} ({}): {why}", p.name),
         };
