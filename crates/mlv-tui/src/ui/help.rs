@@ -295,6 +295,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Mappings / Threads / Events / Help"),
         key("j k PgUp PgDn Home End", "move / scroll"),
+        key("", "where the screen has no room for every column of a table, the border under it gives what the"),
+        key("", "columns left out say of the selected row"),
         key("f (Events)", "filter the log or the biography shown: kinds (map unmap prot remap discard thread stack"),
         key("", "process mark lost alloc free realloc pool walk contents; vm, heap), t TID, a range (0xA-0xB,"),
         key("", "0xA+16K), cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to"),

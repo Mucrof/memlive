@@ -209,6 +209,12 @@ The Help tab (`?`) starts with this session: how memlive collects, what it
 lost, and its messages, warnings included. Then it explains every color and
 key.
 
+### On a narrow terminal
+
+Where the screen has no room for every column of a table, the table leaves
+out whole columns, the least useful first. The border under it gives what
+they say of the selected row, so moving the selection reaches every value.
+
 ## Keys
 
 ### Moving and zooming

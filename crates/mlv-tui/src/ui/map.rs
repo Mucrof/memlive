@@ -16,9 +16,7 @@ use crate::app::{App, screen_rows};
 use crate::flashes::{Change, Recent};
 use crate::paint::{FillOf, Look, Painter, Seen};
 use crate::palette::{mix, to_color};
-use crate::ui::{CURSOR_RGB, cursor_style, dim, faint, put};
-
-const KERNEL_HALF: u64 = 1 << 63;
+use crate::ui::{CURSOR_RGB, KERNEL_HALF, cursor_style, dim, faint, put};
 
 /// The watched cell's yellow, from which it flashes white when it changes.
 const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);

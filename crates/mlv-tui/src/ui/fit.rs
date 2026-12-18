@@ -3,11 +3,17 @@
 //! number loses its last digits and reads as another number.
 
 /// Leaves out of `parts`, each with its rank, what has no room in `width`
-/// columns: the part of the highest rank first, and of several the last. A
-/// part of rank 0 always stays. `wide` gives the columns the parts left
+/// columns, as [`drop_until`] does. `wide` gives the columns the parts left
 /// take.
 pub(super) fn drop_to_fit<T>(parts: &mut Vec<(u8, T)>, width: usize, wide: impl Fn(&[(u8, T)]) -> usize) {
-    while wide(parts) > width {
+    drop_until(parts, |parts| wide(parts) <= width);
+}
+
+/// Leaves out of `parts`, each with its rank, as many as it takes for the
+/// rest to fit: the part of the highest rank first, and of several the last.
+/// A part of rank 0 always stays.
+pub(super) fn drop_until<T>(parts: &mut Vec<(u8, T)>, mut fits: impl FnMut(&[(u8, T)]) -> bool) {
+    while !fits(parts) {
         let droppable = (0..parts.len()).filter(|&i| parts[i].0 > 0);
         let Some(i) = droppable.max_by_key(|&i| (parts[i].0, i)) else { break };
         parts.remove(i);

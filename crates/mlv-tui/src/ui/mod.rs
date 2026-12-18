@@ -17,10 +17,11 @@
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
 //!   `help`: the other tabs, with `findings` for the pointer scans and the
 //!   biographies the Events tab shows.
-//! - `fit`: what a line leaves out where it has no room for all of it.
+//! - `fit` and `table`: what a line, and what a table, leaves out where it
+//!   has no room for all of it.
 
 use mlv_core::layout::cells_per_row_for;
-use mlv_core::units::format_size_short;
+use mlv_core::units::{addr_width, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -61,6 +62,7 @@ mod mappings;
 mod minimap;
 mod sites;
 mod stats;
+mod table;
 mod tabline;
 mod threads;
 
@@ -292,10 +294,23 @@ pub(crate) fn clip(text: &str, width: usize) -> String {
     out
 }
 
+/// The upper half of the address space is the kernel's. A process has its
+/// `[vsyscall]` page mapped there, on x86-64, and nothing else.
+const KERNEL_HALF: u64 = 1 << 63;
+
+/// The digits that show every address in the program's half of the address
+/// space whole, and those that show every mapped one whole.
+fn address_digits(app: &App) -> (usize, usize) {
+    let last = |v: &mlv_core::Vma| v.end - 1;
+    let digits = |last: Option<u64>| addr_width(last.unwrap_or(0));
+    (
+        digits(app.view().vmas().rev().find(|v| v.start < KERNEL_HALF).map(last)),
+        digits(app.view().vmas().next_back().map(last)),
+    )
+}
+
 /// `addr` in `digits` hex digits: one that takes more keeps its last ones,
-/// after an ellipsis. Addresses of a program take twelve, but with
-/// five-level page tables; the `[vsyscall]` page, in the kernel's half,
-/// takes sixteen.
+/// after an ellipsis, as `…fffff600000` for the `[vsyscall]` page.
 pub(crate) fn addr_text(addr: u64, digits: usize) -> String {
     let text = format!("{addr:0digits$x}");
     let more = text.len().saturating_sub(digits);
@@ -309,10 +324,18 @@ fn table_block(title: String) -> Block<'static> {
 /// 1234567 as "1.2M", for rates.
 pub(crate) fn format_count(v: f64) -> String {
     match v {
+        v if v >= 1e9 => format!("{:.1}G", v / 1e9),
         v if v >= 1e6 => format!("{:.1}M", v / 1e6),
         v if v >= 1e3 => format!("{:.1}k", v / 1e3),
         v => format!("{v:.0}"),
     }
+}
+
+/// `n` in full where that takes at most `digits` columns, else as
+/// [`format_count`] writes it: cut to them, it would read as another number.
+fn count_text(n: u64, digits: usize) -> String {
+    let text = n.to_string();
+    if text.len() <= digits { text } else { format_count(n as f64) }
 }
 
 fn signed_size(v: i64) -> String {
@@ -398,5 +421,12 @@ mod tests {
         assert_eq!(addr_text(0x1000, 12), "000000001000");
         assert_eq!(addr_text(0xffff_ffff_ff60_0000, 16), "ffffffffff600000");
         assert_eq!(addr_text(0xffff_ffff_ff60_0000, 12), "…fffff600000");
+    }
+
+    #[test]
+    fn a_count_too_long_for_its_column_is_rounded() {
+        assert_eq!(count_text(99_999_999, 8), "99999999");
+        assert_eq!(count_text(100_000_000, 8), "100.0M");
+        assert_eq!(count_text(123_456_789_012, 8), "123.5G");
     }
 }

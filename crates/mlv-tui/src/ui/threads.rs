@@ -2,18 +2,43 @@
 
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Span;
-use ratatui::widgets::{Cell, Row, Table, TableState};
+use ratatui::text::Line;
 
 use crate::app::App;
-use crate::ui::{dim, format_count, signed_size, table_block};
+use crate::ui::table::{Column, ListRow, Listing, draw_listing};
+use crate::ui::{count_text, format_count, signed_size};
 
 /// Columns of a thread's sparkline, and the recorded time each covers.
 pub(super) const SPARK_COLUMNS: usize = 16;
 
 pub(super) const SPARK_STEP_NS: u64 = 2_000_000_000;
+
+/// Columns of a count of allocations or frees.
+const COUNT_COLUMNS: u16 = 8;
+
+/// The columns. A thread's name has 15 characters at most, after which the
+/// main thread's says that it is; a thread's id has 7 digits at most.
+fn columns() -> Vec<Column> {
+    vec![
+        Column::new(0, "tid", 8, 7),
+        Column::new(0, "name", 20, 15),
+        Column::new(1, "live heap", 9, 7),
+        Column::new(4, "growth", 8, 8),
+        Column::new(2, "alloc/s", 8, 7),
+        Column::new(5, "free/s", 8, 7),
+        Column::new(3, "allocations, 32s", SPARK_COLUMNS as u16, SPARK_COLUMNS as u16),
+        Column::new(7, "arena of its bytes", 18, 17),
+        Column::new(9, "x-free", 6, 4),
+        Column::new(10, "allocs", COUNT_COLUMNS, COUNT_COLUMNS),
+        Column::new(12, "frees", COUNT_COLUMNS, COUNT_COLUMNS),
+        Column::new(13, "seen for", 8, 8),
+        Column::new(8, "stack", 7, 7),
+        Column::new(11, "sp depth", 8, 7),
+        Column::new(6, "deepest", 8, 7),
+    ]
+}
 
 pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
@@ -59,7 +84,8 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         cache.as_ref().map(|(_, a, _)| a.clone()).unwrap_or_default()
     };
     const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    let rows: Vec<Row> = view
+    let count = |n: u64| if traced { count_text(n, COUNT_COLUMNS as usize) } else { String::new() };
+    let rows: Vec<ListRow> = view
         .threads()
         .values()
         .map(|t| {
@@ -109,44 +135,27 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
                 let before = b.heap.threads().get(&t.tid).map_or(0, |bt| bt.tally.live_bytes);
                 signed_size(h.tally.live_bytes as i64 - before as i64)
             });
-            Row::new(vec![
-                Cell::from(t.tid.to_string()),
-                Cell::from(format!("{}{}", t.name, if main { " (main)" } else { "" })),
-                Cell::from(if traced { size(h.tally.live_bytes) } else { String::new() }),
-                Cell::from(growth.unwrap_or_default()),
-                Cell::from(rate(alloc_rate)),
-                Cell::from(rate(free_rate)),
-                Cell::from(Span::styled(sparkline, Style::new().fg(Color::Magenta))),
-                Cell::from(arena),
-                Cell::from(xfree),
-                Cell::from(if traced { h.tally.allocs.to_string() } else { String::new() }),
-                Cell::from(if traced { h.frees_done.to_string() } else { String::new() }),
-                Cell::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
-                Cell::from(stack.map(|(s, e)| size(e - s)).unwrap_or_default()),
-                Cell::from(used(t.sp)),
-                Cell::from(used(t.sp_lowest)),
-            ])
+            let cells = vec![
+                Line::from(t.tid.to_string()),
+                Line::from(format!("{}{}", t.name, if main { " (main)" } else { "" })),
+                Line::from(if traced { size(h.tally.live_bytes) } else { String::new() }),
+                Line::from(growth.unwrap_or_default()),
+                Line::from(rate(alloc_rate)),
+                Line::from(rate(free_rate)),
+                Line::styled(sparkline, Style::new().fg(Color::Magenta)),
+                Line::from(arena),
+                Line::from(xfree),
+                Line::from(count(h.tally.allocs)),
+                Line::from(count(h.frees_done)),
+                Line::from(format!("{:.1}s", now.saturating_sub(t.first_seen_ns) as f64 / 1e9)),
+                Line::from(stack.map(|(s, e)| size(e - s)).unwrap_or_default()),
+                Line::from(used(t.sp)),
+                Line::from(used(t.sp_lowest)),
+            ];
+            ListRow { cells, style: Style::new() }
         })
         .collect();
     let n = rows.len();
-    let header = Row::new([
-        "tid",
-        "name",
-        "live heap",
-        "growth",
-        "alloc/s",
-        "free/s",
-        "allocations, 32s",
-        "arena of its bytes",
-        "x-free",
-        "allocs",
-        "frees",
-        "seen for",
-        "stack",
-        "sp depth",
-        "deepest",
-    ])
-    .style(dim().bold());
     let baseline = match &app.diff {
         Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
         None if traced => " · d: baseline".to_string(),
@@ -159,28 +168,5 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
     };
-    let mut state = TableState::default().with_selected(Some(app.threads.selected.min(n.saturating_sub(1))));
-    *state.offset_mut() = app.threads.selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
-    let widths = [
-        Constraint::Length(8),
-        Constraint::Length(20),
-        Constraint::Length(9),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(SPARK_COLUMNS as u16),
-        Constraint::Length(18),
-        Constraint::Length(6),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(8),
-        Constraint::Length(7),
-        Constraint::Length(8),
-        Constraint::Length(8),
-    ];
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(table_block(title))
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    f.render_stateful_widget(table, area, &mut state);
+    draw_listing(f, area, Listing { title, columns: columns(), rows, selected: app.threads.selected });
 }
