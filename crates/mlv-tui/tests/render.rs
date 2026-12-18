@@ -213,41 +213,43 @@ fn a_busy_header_at_120_columns_shows_the_cost_per_call() {
     assert!(header.contains("tracing 180 ns/call") && !header.contains("VSZ"), "{header}");
 }
 
-/// At 80×24 and at 120×44, the hint line of every tab, of the hex view and
-/// of the full-screen timeline ends with the way to Help: hints are left
-/// out, least useful first, until the line fits. On Help it ends with the
-/// way back.
+/// At 80×24, 120×44 and 250×70, the hint line of every tab, of the hex
+/// view and of the full-screen timeline ends with the way to Help: hints are
+/// left out, least useful first, until the line fits. On Help it ends with
+/// the way back. The tab line shows Help's title, and that of the tab shown.
 #[test]
-fn every_hint_line_ends_with_the_way_to_help() {
+fn every_tab_shows_the_way_to_help() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
-    let last = |app: &mut App, w: u16, h: u16| {
+    let draw = |app: &mut App, w: u16, h: u16| -> (String, String) {
         app.clear_status();
-        render(app, w, h).lines().last().unwrap().trim_end().to_string()
+        let screen = render(app, w, h);
+        let row = |line: Option<&str>| line.unwrap().trim_end().to_string();
+        (row(screen.lines().nth(2)), row(screen.lines().last()))
     };
-    for (w, h) in [(80, 24), (120, 44)] {
+    for (w, h) in [(80, 24), (120, 44), (250, 70)] {
         for tab in Tab::ALL {
             let mut app = sample_app();
             app.tab = tab;
-            let line = last(&mut app, w, h);
+            let (tabs, hints) = draw(&mut app, w, h);
             let end = if tab == Tab::Help { "? Esc back" } else { "? help" };
-            assert!(line.ends_with(end), "{tab:?} at {w}×{h}: {line:?}");
-            assert!(line.chars().count() <= w as usize, "{tab:?} at {w}×{h}: {line:?}");
+            assert!(hints.ends_with(end), "{tab:?} at {w}×{h}: {hints:?}");
+            assert!(hints.chars().count() <= w as usize, "{tab:?} at {w}×{h}: {hints:?}");
+            assert!(tabs.ends_with("8 Help") && tabs.contains(tab.title()), "{tab:?} at {w}×{h}: {tabs:?}");
         }
         let mut app = sample_app().with_memory(Box::new(Counting));
         app.jump_to(0x5555_5555_4000);
         app.handle_key(KeyEvent::from(KeyCode::Char('x')));
         assert!(app.hex.is_some());
-        let line = last(&mut app, w, h);
-        assert!(line.ends_with("? help") && line.contains("follow pointer"), "hex view at {w}×{h}: {line:?}");
+        let (_, hints) = draw(&mut app, w, h);
+        assert!(hints.ends_with("? help") && hints.contains("follow pointer"), "hex view at {w}×{h}: {hints:?}");
         let mut app = sample_app();
         app.handle_key(KeyEvent::from(KeyCode::Char('t')));
-        let line = last(&mut app, w, h);
-        assert!(line.ends_with("? help") && line.contains("cursor"), "timeline at {w}×{h}: {line:?}");
+        let (_, hints) = draw(&mut app, w, h);
+        assert!(hints.ends_with("? help") && hints.contains("cursor"), "timeline at {w}×{h}: {hints:?}");
     }
     // Wide enough, the map's hints are all there.
-    let mut app = sample_app();
-    let line = last(&mut app, 250, 70);
-    assert!(line.contains("# hilbert") && line.ends_with("? help"), "{line:?}");
+    let (_, hints) = draw(&mut sample_app(), 250, 70);
+    assert!(hints.contains("# hilbert"), "{hints:?}");
 }
 
 /// The timeline panel's title names the keys that move in time, as many

@@ -142,6 +142,19 @@ impl Tab {
         }
     }
 
+    /// The title on a tab line too narrow for every whole one.
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Tab::Mappings => "Maps",
+            Tab::Sites => "Site",
+            Tab::Threads => "Thr",
+            Tab::Events => "Ev",
+            Tab::Stats => "Stat",
+            Tab::Malloc => "Mal",
+            Tab::Map | Tab::Help => self.title(),
+        }
+    }
+
     fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }

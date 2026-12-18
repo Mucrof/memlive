@@ -3,10 +3,11 @@
 //! `App::prepare_grid`), the rows each table shows, and that Help's
 //! messages were read.
 //!
-//! This module draws the frame, the tabs' row and the status line, and
-//! holds the helpers several panels use. Each panel and tab has a module:
+//! This module draws the frame and the status line, and holds the helpers
+//! several panels use. Each panel and tab has a module:
 //!
 //! - `header`: the two lines at the top.
+//! - `tabline`: the tabs' titles under it.
 //! - `hints`: the keys on the status line, when no message takes it.
 //! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
 //!   take its place, and the minimap under the inspector.
@@ -25,7 +26,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Tabs};
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::{App, BodyPlan, PromptKind, Tab};
 use crate::history::Mode;
@@ -42,6 +43,7 @@ use crate::ui::map::{draw_grid, gutter_width};
 use crate::ui::mappings::draw_mappings;
 use crate::ui::sites::draw_sites;
 use crate::ui::stats::draw_stats;
+use crate::ui::tabline::draw_tabs;
 use crate::ui::threads::draw_threads;
 
 pub(crate) mod corefile;
@@ -59,6 +61,7 @@ mod mappings;
 mod minimap;
 mod sites;
 mod stats;
+mod tabline;
 mod threads;
 
 pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
@@ -261,18 +264,6 @@ fn inspector_width(app: &App, body_width: u16) -> u16 {
     let cells = body_width.saturating_sub(INSPECTOR_WIDTH + fixed) / cell_w;
     let grid = fixed + cells_per_row_for(cells as u64) as u16 * cell_w;
     body_width.saturating_sub(grid).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH)
-}
-
-fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
-    let titles = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title()));
-    let selected = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
-    f.render_widget(
-        Tabs::new(titles)
-            .select(selected)
-            .style(dim())
-            .highlight_style(Style::new().fg(Color::White).bold().underlined()),
-        area,
-    );
 }
 
 pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
