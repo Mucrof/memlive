@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::contents::Capture;
 use crate::event::{AccessRound, Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
+use crate::leaks::ExitScan;
 use crate::ledger::{Collector, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::site::SiteRule;
@@ -226,6 +227,8 @@ pub struct Model {
     counters: Counters,
     mapped_bytes: u64,
     exited: Option<ExitInfo>,
+    /// The leak scan at the program's exit, as far as it got.
+    exit_scan: Option<Arc<ExitScan>>,
     #[serde(with = "trimmed_log")]
     log: VecDeque<Event>,
     last_ts_ns: u64,
@@ -330,6 +333,8 @@ impl Model {
         // The child's recording holds no contents of its parent's.
         m.captures.clear();
         m.exited = None;
+        m.exit_scan = None;
+        m.heap.fork(ts_ns);
         m.log.clear();
         m.cost = [None, None];
         (m.syncs, m.drift_bytes) = (0, 0);
@@ -638,6 +643,14 @@ impl Model {
                     self.captures.insert(at, (ts, described.clone()));
                 }
                 logged = Some(Event { body: Body::Contents(described), ..event.clone() });
+                true
+            }
+            Body::ExitScan(scan) => {
+                // Without the copy: the log keeps thousands of events, and
+                // whoever looks through the copy takes it from the event.
+                let kept = if scan.image().is_none() { scan.clone() } else { Arc::new(scan.without_image()) };
+                logged = Some(Event { body: Body::ExitScan(kept.clone()), ..event.clone() });
+                self.exit_scan = Some(kept);
                 true
             }
             Body::Exec { name } => {
@@ -1292,6 +1305,13 @@ impl Model {
     /// `Some` once the target is gone.
     pub fn exited(&self) -> Option<ExitInfo> {
         self.exited
+    }
+
+    /// The leak scan at the program's exit, as far as it got: `None` until
+    /// the program exits, or for one that ended in a way memlive does not
+    /// hold it at.
+    pub fn exit_scan(&self) -> Option<&Arc<ExitScan>> {
+        self.exit_scan.as_ref()
     }
 
     /// The programs the target executed while it was watched, with when,

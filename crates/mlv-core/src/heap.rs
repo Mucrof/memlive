@@ -167,6 +167,34 @@ impl Tally {
     }
 }
 
+/// The most bytes that were live at once, and since when.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peak {
+    pub bytes: u64,
+    pub ts_ns: u64,
+}
+
+/// A program that ended by executing another, which took its place in the
+/// process: what it had allocated went with its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub ts_ns: u64,
+    /// Its figures as it ended: what was live then.
+    pub total: Tally,
+}
+
+/// Programs replaced whose figures a heap keeps, the latest.
+pub const MAX_REPLACED: usize = 8;
+
+/// What the heap had done by the moment the process was forked from its
+/// parent, whose heap it copied: the rest is its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct AtFork {
+    ts_ns: u64,
+    total: Tally,
+    errors: u64,
+}
+
 /// Per-thread figures: what the thread allocated, and how its blocks were
 /// freed. A producer/consumer pattern shows up as frees by other threads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1722,6 +1750,15 @@ pub struct Heap {
     unmapped: Parked,
     newest_free_ns: u64,
     total: Tally,
+    peak: Peak,
+    /// The figures before and after the ranges forgotten since the last
+    /// allocator call (see [`Heap::total_before_unmaps`]).
+    unmaps: (Tally, Tally),
+    /// The programs this process ran before this one, the latest at most
+    /// [`MAX_REPLACED`].
+    replaced: VecDeque<Replaced>,
+    /// The process was forked, and runs its parent's program still.
+    at_fork: Option<AtFork>,
     /// When allocation tracing started; mappings older than this may hold
     /// blocks nobody told us about ("attach blind spot").
     pub since_ns: Option<u64>,
@@ -1767,9 +1804,78 @@ impl Heap {
     /// executed a new one): every block it allocates will be seen, and
     /// whatever an earlier program had is gone. Stacks are kept, because
     /// their ids stay valid.
+    ///
+    /// The figures of an earlier program are kept (see [`Heap::replaced`]),
+    /// unless it was a forked child's copy of its parent.
     pub fn restart(&mut self, ts: u64) {
+        let total = self.total_before_unmaps();
+        let mut replaced = std::mem::take(&mut self.replaced);
+        if self.at_fork.is_none() && total.allocs > 0 {
+            if replaced.len() == MAX_REPLACED {
+                replaced.pop_front();
+            }
+            replaced.push_back(Replaced { ts_ns: ts, total });
+        }
         let stacks = std::mem::take(&mut self.stacks);
-        *self = Heap { stacks, since_ns: Some(ts), all_known: true, checking: true, ..Heap::default() };
+        *self = Heap { stacks, replaced, since_ns: Some(ts), all_known: true, checking: true, ..Heap::default() };
+    }
+
+    /// The process was forked at `ts`: what this heap holds is a copy of its
+    /// parent's, and what it does from here on is its own.
+    pub fn fork(&mut self, ts: u64) {
+        self.at_fork = Some(AtFork { ts_ns: ts, total: self.total, errors: self.error_count });
+        self.peak = Peak { bytes: self.total.live_bytes, ts_ns: ts };
+        self.replaced.clear();
+    }
+
+    /// The programs this process ran before this one, oldest first: the
+    /// latest at most [`MAX_REPLACED`].
+    pub fn replaced(&self) -> impl ExactSizeIterator<Item = &Replaced> {
+        self.replaced.iter()
+    }
+
+    /// The figures before what was unmapped since the last allocator call. An
+    /// exec takes away all of a program's memory, and may show as that
+    /// before it shows as an exec.
+    pub fn total_before_unmaps(&self) -> Tally {
+        if self.total == self.unmaps.1 { self.unmaps.0 } else { self.total }
+    }
+
+    /// What the process itself did: [`Heap::total`], less the calls its
+    /// parent had made when it was forked.
+    pub fn own_total(&self) -> Tally {
+        let before = self.at_fork.unwrap_or_default().total;
+        Tally {
+            allocs: self.total.allocs.saturating_sub(before.allocs),
+            frees: self.total.frees.saturating_sub(before.frees),
+            allocated_bytes: self.total.allocated_bytes.saturating_sub(before.allocated_bytes),
+            ..self.total
+        }
+    }
+
+    /// Whether the process was forked with the block `al` in its memory.
+    pub fn forked_with(&self, al: &Allocation) -> bool {
+        self.at_fork.is_some_and(|f| al.born_ns <= f.ts_ns)
+    }
+
+    /// The wrong frees the process made itself, of all that
+    /// [`Heap::error_count`] counts.
+    pub fn own_errors(&self) -> u64 {
+        self.error_count.saturating_sub(self.at_fork.unwrap_or_default().errors)
+    }
+
+    /// The most bytes that were live at once: of a forked process, since its
+    /// fork.
+    pub fn peak(&self) -> Peak {
+        self.peak
+    }
+
+    /// Notes a new most of live bytes.
+    #[inline]
+    fn note_peak(&mut self, ts: u64) {
+        if self.total.live_bytes > self.peak.bytes {
+            self.peak = Peak { bytes: self.total.live_bytes, ts_ns: ts };
+        }
     }
 
     /// Whether tracing started with the program, so that nothing is unknown.
@@ -2247,6 +2353,16 @@ impl Heap {
         self.overlapping(start, end).map(|(a, al)| (a + al.size).min(end) - a.max(start)).sum()
     }
 
+    /// The memory known to be free in the allocator, `[start, end)` each, in
+    /// no particular order.
+    pub fn free_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let in_pages = self.pages.range(..).flat_map(|(p, page)| {
+            let base = p * PAGE_SIZE;
+            page.free().iter().map(move |&(s, e)| (base + u64::from(s), base + u64::from(e)))
+        });
+        self.free_pages.iter().chain(in_pages)
+    }
+
     /// Bytes of `[start, end)` known to be free in the allocator.
     pub fn known_free_in(&self, start: u64, end: u64) -> u64 {
         if start >= end {
@@ -2350,6 +2466,12 @@ impl Heap {
         if self.since_ns.is_some() {
             self.fresh.insert(start, end);
         }
+    }
+
+    /// Where everything the allocator did is known, in address order, when
+    /// that is not everywhere (see [`Heap::all_known`]).
+    pub fn known_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.fresh.iter()
     }
 
     /// Whether everything in `[start, end)` was mapped while tracing.
@@ -2469,6 +2591,7 @@ impl Heap {
             self.forget_walked_free(addr, end);
         }
         self.total.add(size);
+        self.note_peak(ts);
         self.sites.entry(stack).or_default().add(size);
         self.threads.entry(tid).or_default().tally.add(size);
         // Through the entry, which is inlined, where `insert` is a call.
@@ -2699,12 +2822,16 @@ impl Heap {
         if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
             return;
         }
+        if self.total != self.unmaps.1 {
+            self.unmaps.0 = self.total;
+        }
         let inside: Vec<u64> = self.overlapping(start, end).map(|(a, _)| a).collect();
         for a in inside {
             if let Some(al) = self.take(a) {
                 self.unmapped.push(a, al, ts);
             }
         }
+        self.unmaps.1 = self.total;
         self.remove_free(start, end);
         self.fresh.remove(start, end);
         self.forget_walked_free(start, end);
@@ -2889,6 +3016,7 @@ impl Heap {
             self.threads.entry(tid).or_default().tally.add_live(al.size);
             summary.found += (stack == WALKED) as u64;
         }
+        self.note_peak(ts);
         // The walked regions become known only now: memory tracing knew
         // whole before is told apart above.
         for &(start, end) in &walk.regions {
@@ -2990,6 +3118,53 @@ mod tests {
         h.stop_checks();
         h.free_with(0x5000, None, 1, 30, 5, false);
         assert_eq!(h.error_count(), 0);
+    }
+
+    /// The most that was live at once is kept, with when. A forked process
+    /// starts from what it got, and only what it did since is its own.
+    #[test]
+    fn the_peak_is_kept_and_a_forks_own_figures_start_at_the_fork() {
+        let mut h = Heap::default();
+        h.restart(1);
+        h.alloc(0x1000, 100, 1, 7, 10);
+        h.alloc(0x2000, 50, 1, 7, 20);
+        h.free_with(0x1000, None, 1, 30, 9, false);
+        h.alloc(0x3000, 100, 1, 7, 40);
+        assert_eq!(h.peak(), Peak { bytes: 150, ts_ns: 20 }, "as much again is no new peak");
+        h.fork(50);
+        assert_eq!(h.peak(), Peak { bytes: 150, ts_ns: 50 });
+        h.free_with(0x2000, None, 1, 60, 9, false);
+        h.free_with(0x2000, None, 1, 70, 9, false);
+        h.alloc(0x4000, 10, 1, 7, 80);
+        let own = h.own_total();
+        assert_eq!((own.allocs, own.frees, own.live_bytes, h.own_errors()), (1, 1, 110, 1));
+        let forked_with: Vec<bool> = h.allocations().map(|(_, al)| h.forked_with(al)).collect();
+        assert_eq!(forked_with, [true, false]);
+        // The program it runs next took its parent's place, not its own.
+        h.restart(90);
+        assert_eq!(h.replaced().len(), 0);
+    }
+
+    /// What a program held as another took its place is kept, also when its
+    /// memory is seen to go first; the latest few are.
+    #[test]
+    fn what_a_program_held_as_another_replaced_it_is_kept() {
+        let mut h = Heap::default();
+        h.restart(1);
+        h.alloc(0x1000, 100, 1, 7, 10);
+        h.alloc(0x200000, 50, 1, 7, 20);
+        h.forget_range(0, 0x100000, 30);
+        h.forget_range(0x100000, u64::MAX, 30);
+        h.restart(31);
+        let first = *h.replaced().next().expect("the first program");
+        assert_eq!((first.ts_ns, first.total.live_bytes, first.total.live_count), (31, 150, 2));
+        assert_eq!((h.total().allocs, h.peak()), (0, Peak::default()));
+        for ts in 40..60 {
+            h.alloc(0x1000, ts, 1, 7, ts);
+            h.restart(ts);
+        }
+        let kept: Vec<u64> = h.replaced().map(|r| r.total.live_bytes).collect();
+        assert_eq!(kept, (60 - MAX_REPLACED as u64..60).collect::<Vec<_>>());
     }
 
     #[test]

@@ -115,11 +115,13 @@ pub struct Process {
 /// version 18, the model's call stacks with each name of their frames once;
 /// version 19, events sent as recordings store them, each name of a stack
 /// frame once a batch; version 20, each frame named by its source, the
-/// functions at its address with their files and lines.
+/// functions at its address with their files and lines; version 21, the leak
+/// scan at the program's exit, which the collector makes, as events and in the
+/// model, and the heap's peak there.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

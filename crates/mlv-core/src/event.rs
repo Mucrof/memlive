@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contents::Capture;
 use crate::heap::{NO_STACK, StackId};
+use crate::leaks::ExitScan;
 use crate::ledger::{Collector, Layers, Loss};
 use crate::pages::PageRun;
 use crate::stacks::FrameName;
@@ -517,6 +518,11 @@ pub enum Body {
     /// way. In a recording the stream keeps only its description, and the bytes
     /// lie in a chunk of their own.
     Contents(Arc<Capture>),
+    /// The leak scan at the program's exit: its memory was copied, or why it
+    /// was not, stamped when its threads stopped; then, at the same time or
+    /// later, what the copy held. Shared, since it carries the copy until it
+    /// is looked through (see [`crate::leaks`]).
+    ExitScan(Arc<ExitScan>),
 }
 
 impl Body {

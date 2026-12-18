@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use mlv_core::leaks::Outcome;
 use mlv_core::{Body, ExitInfo};
 use mlv_format::file::VERSION;
 use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Writer, WriterConfig, origin};
@@ -178,6 +179,11 @@ fn the_golden_recording_of_this_version_replays_what_the_program_did() {
     // The freed block started at 112 (100 bytes rounded up to 16) and took
     // 208, so the third starts at 320.
     assert_eq!(blocks, [(0, 100), (320, 300)]);
+    // Its memory was copied as it exited, and it points at all of its blocks.
+    let scan = m.exit_scan().expect("a leak scan at its exit");
+    let Outcome::Found(found) = &scan.outcome else { panic!("{scan:?}") };
+    assert_eq!((found.leaked.blocks, found.complete), (0, true));
+    assert!(found.live.bytes >= 1 << 16 && scan.copied_bytes > 0 && scan.stopped_ns > 0, "{scan:?}");
 }
 
 /// Every golden recording says who wrote it, which every build reads; this

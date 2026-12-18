@@ -114,6 +114,7 @@ pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::HeapTraced { from_start: true } => {
             ("heap  ", Color::Yellow, "allocation tracing started with the program".into())
         }
+        Body::ExitScan(scan) => ("heap  ", Color::Yellow, scan.describe()),
     };
     // While tracing, a change found only by comparing with /proc is either
     // something events cannot see (a file name, the main stack growing) or

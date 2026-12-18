@@ -95,7 +95,7 @@ impl Kind {
             Body::Mark { .. } => Kind::Mark,
             Body::Lost { .. } => Kind::Lost,
             Body::Warning { .. } | Body::Fault { .. } | Body::Collection { .. } => Kind::Message,
-            Body::HeapTraced { .. } => Kind::Tracing,
+            Body::HeapTraced { .. } | Body::ExitScan(_) => Kind::Tracing,
             Body::Alloc { .. } => Kind::Alloc,
             Body::Free { .. } => Kind::Free,
             Body::Realloc { .. } => Kind::Realloc,

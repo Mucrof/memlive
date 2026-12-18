@@ -108,12 +108,16 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   innermost first (those the compiler inlined there, then the frame's
 ///   own), each at its file and line; the strings, then the sources, held
 ///   once in keyframes and in chunks of events.
+/// - 32: the leak scan at the program's exit, what it found or why there was
+///   none, as events and in the model; and in the model's heap, the most
+///   bytes live at once, what the process did itself since its fork, and what
+///   the programs it ran before its last one left.
 ///
 /// Files of an older version cannot be read: neither their keyframes nor
 /// their events decode with the newer model. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -1376,11 +1380,16 @@ impl Writer {
 
     /// Records one event. The bytes of a capture of memory contents go
     /// into a chunk of their own, after the events before it, and the
-    /// stream keeps its description.
+    /// stream keeps its description. The copy a leak scan looks through is
+    /// not recorded, and not kept until the chunk is written.
     pub fn push(&mut self, event: Event) -> Result<()> {
         let event = match &event.body {
             Body::Contents(capture) if !capture.bytes.is_empty() => {
                 let body = self.set_aside(capture, event.ts_ns)?;
+                Event { body, ..event }
+            }
+            Body::ExitScan(scan) if scan.image().is_some() => {
+                let body = Body::ExitScan(Arc::new(scan.without_image()));
                 Event { body, ..event }
             }
             _ => event,

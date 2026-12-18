@@ -835,6 +835,7 @@ pub fn describe(e: &Event) -> String {
         Body::Realloc { old, new, size, .. } => {
             format!("thread {} reallocated {old:#x} to {size} bytes at {new:#x}", e.tid)
         }
+        Body::ExitScan(scan) => scan.describe(),
         other => format!("{other:?}").chars().take(60).collect(),
     }
 }

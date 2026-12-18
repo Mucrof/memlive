@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use crate::event::{Body, Event};
 use crate::heap::{NO_STACK, StackId};
+use crate::leaks::ExitScan;
 use crate::symbols::{MappedFile, SymbolFinder, SymbolKind};
 use crate::units::format_size;
 use crate::vma::Vma;
@@ -297,6 +298,12 @@ impl Filtering {
             Body::HeapWalk(_) => {
                 self.dropped.walks += 1;
                 return;
+            }
+            // What points at a block kept may be one that is not.
+            Body::ExitScan(scan) if scan.image().is_some() => {
+                let why =
+                    format!("only {} are kept, and what the others point to is not known", self.filter.describe());
+                e.body = Body::ExitScan(Arc::new(ExitScan::nothing(why)));
             }
             _ => {}
         }

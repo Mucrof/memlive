@@ -14,6 +14,7 @@ pub mod filter;
 pub mod focus;
 pub mod heap;
 pub mod layout;
+pub mod leaks;
 pub mod ledger;
 pub mod memory;
 pub mod model;
