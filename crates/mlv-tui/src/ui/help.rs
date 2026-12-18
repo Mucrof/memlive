@@ -107,7 +107,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     // Every tab with its number, as the tab line shows them.
     let tabs: Vec<String> = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title())).collect();
     let tabs = format!("switch tabs: {}", tabs.join(", "));
-    let text = Text::from(vec![
+    let mut lines = vec![
         section("Reading the map (the legend under the inspector explains every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
         Line::raw("  column × cell size. Long stretches that hold nothing of the program's fold into one ┄ line"),
@@ -203,6 +203,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
         ),
         key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+    ];
+    // The program of a core file has ended already.
+    if app.core.is_none() {
+        lines.extend([
+            key("", "One is made by itself as the program exits, unless --no-leak-scan: the Sites tab then"),
+            key("", "shows what each site leaked"),
+        ]);
+    }
+    lines.extend([
         key("E", "the latest wrong free (double or invalid), with the stacks of the frees: launch mode, nothing lost"),
         key(
             "/  n  N",
@@ -303,7 +312,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Esc", "cancel a prompt, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
     ]);
-    let text = Text::from(session.into_iter().chain(text.lines).collect::<Vec<_>>());
+    let text = Text::from(session.into_iter().chain(lines).collect::<Vec<_>>());
     let total = text.lines.len() as u16;
     let last = total.saturating_sub(area.height.saturating_sub(2));
     app.help.scroll = app.help.scroll.min(last);

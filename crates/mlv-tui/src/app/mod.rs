@@ -36,6 +36,7 @@ use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::timeview::TimeView;
 
 mod corefile;
+mod exit_scan;
 mod grid;
 mod hex;
 mod jobs;
@@ -272,6 +273,9 @@ pub struct App {
     /// time)`, for the Sites tab's leaked column; a block counts as long as
     /// it lives.
     pub leaks: Option<(u64, Vec<(u64, u64)>)>,
+    /// The copy made at the program's exit, while a thread looks through it
+    /// for leaks.
+    judging: Option<Receiver<Event>>,
     /// The minimap of the whole address space under the inspector, toggled with
     /// `M`.
     pub minimap: bool,
@@ -452,6 +456,7 @@ impl App {
             symbols: None,
             findings: None,
             leaks: None,
+            judging: None,
             minimap: false,
             minimap_image: Default::default(),
             search: None,
@@ -650,6 +655,7 @@ impl App {
     /// recorder is told, passes nothing more on, and waits for
     /// [`App::hand_over`]. True if there is one to hand over to.
     pub fn leave(&mut self) -> bool {
+        self.finish_judging();
         let kept = self.recording.as_ref().is_some_and(|r| r.kept);
         kept && self.keyframes.as_ref().is_some_and(|tx| tx.send(mlv_format::FromViewer::Leaving).is_ok())
     }
@@ -672,10 +678,19 @@ impl App {
         // which a replay sets for itself.
         timeline.marks.retain(|m| !m.session);
         timeline.origin = None;
+        // The copy of the program's memory may have come with the last of
+        // the stream.
+        self.finish_judging();
         self.exit_ledger = Some(self.live.ledger().clone());
         let model = Box::new(std::mem::take(&mut self.live));
         let summary = crate::history::summarizer_from(timeline, model.site_rule().clone());
         let _ = tx.send(mlv_format::FromViewer::Model(model, summary));
+        // The recorder goes on now, and what the interface found goes into
+        // the recording after the events its model has.
+        let rest = std::mem::take(&mut self.outbox);
+        if let Some(stream) = self.marks_tx.as_ref().filter(|_| !rest.is_empty()) {
+            let _ = stream.send(Message::Events(rest));
+        }
     }
 
     pub fn ingest(&mut self, msg: Message) {
@@ -748,6 +763,7 @@ impl App {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
                         Body::Contents(c) => self.announce_capture(c),
+                        Body::ExitScan(_) => self.exit_scanned(&e),
                         _ => {}
                     }
                     let heap = self.live.heap();
@@ -813,7 +829,8 @@ impl App {
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
         self.flush_outbox();
-        let read = self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save();
+        let read =
+            self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();
@@ -1011,6 +1028,7 @@ impl App {
         let reading = matches!(&self.findings, Some(f) if matches!(f.state, FindingsState::Working(_)))
             || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
             || self.samples.is_some()
+            || self.judging.is_some()
             || self.saving();
         if playing || reading || !self.outbox.is_empty() {
             return Some(now + BUSY_POLL);

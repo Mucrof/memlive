@@ -22,6 +22,7 @@ pub mod frameless;
 mod grace;
 pub mod inherit;
 pub mod inspect;
+mod keeper;
 mod mapped_array;
 mod ring;
 pub mod skips;

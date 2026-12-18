@@ -42,6 +42,10 @@ pub mod x86_64 {
     /// The frame pointer's number in the call frame information (rbp).
     pub const DWARF_FRAME_POINTER: u16 = 6;
 
+    /// The registers a function keeps for its caller, by their numbers in
+    /// the call frame information: rbx, rbp and r12 to r15.
+    pub const DWARF_CALLEE_SAVED: [u16; 6] = [3, 6, 12, 13, 14, 15];
+
     /// Where the kernel's `struct pt_regs` holds the stack pointer, in
     /// bytes: its 20th register slot.
     pub const PT_REGS_STACK_POINTER: u32 = 19 * 8;
@@ -96,6 +100,10 @@ pub mod aarch64 {
 
     /// The frame pointer's number in the call frame information (x29).
     pub const DWARF_FRAME_POINTER: u16 = 29;
+
+    /// The registers a function keeps for its caller, by their numbers in
+    /// the call frame information: x19 to x29.
+    pub const DWARF_CALLEE_SAVED: [u16; 11] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
 
     /// Where the kernel's `struct pt_regs` holds the stack pointer, in
     /// bytes: after x0 to x30.

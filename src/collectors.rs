@@ -72,6 +72,10 @@ fn traced_only_end(pid: u32, gone: u64) -> Message {
     ])
 }
 
+/// Why there is no leak scan at the exit of a program the agent is not in.
+const UPROBES_HOLD_NOTHING: &str = "its allocations were traced with uprobes, and only the agent holds a program at \
+                                    its exit";
+
 /// Said when the agent traces the allocations and `--min-alloc` was given:
 /// only uprobes leave the small ones out.
 const MIN_ALLOC_WITH_THE_AGENT: &str =
@@ -172,7 +176,8 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         warn(linked_untraced(&linked.probed));
     }
     // Stacks are walked with the call frame information.
-    let cfg = mlv_trace::agent::AgentConfig { max_frames: poll.frames, ..Default::default() };
+    let cfg =
+        mlv_trace::agent::AgentConfig { max_frames: poll.frames, exit_scan: !poll.no_leak_scan, ..Default::default() };
     // A program under a seccomp filter is refused, the agent asked for by name
     // or not: the filter could kill the program.
     match mlv_trace::agent::Agent::inject(pid, &cfg) {
@@ -554,6 +559,7 @@ pub(super) fn prepare_launch(
             unwind: args.unwind == Unwind::Auto,
             free_stacks: !args.no_free_stacks,
             max_frames: poll.frames,
+            exit_scan: !poll.no_leak_scan,
             ..Default::default()
         };
         Some(mlv_trace::agent::Agent::create(&cfg)?)
@@ -846,6 +852,14 @@ impl Collectors {
                 _ => "agent",
             };
             sources.push(format!("{by} from the fork"));
+        }
+        // Why there will be no figure of leaks, where nothing holds the
+        // program at its exit to look for them.
+        let agent_there = agent_reader.is_some() || fed.is_some_and(|(_, agent)| agent);
+        if !agent_there && (tracer.is_some() || fed.is_some()) {
+            let body = mlv_core::Body::ExitScan(Arc::new(mlv_core::leaks::ExitScan::nothing(UPROBES_HOLD_NOTHING)));
+            let event = mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, body);
+            send_unblocked(&tx, Message::Events(vec![event]));
         }
         let hz = 1000 / cfg.interval.as_millis().max(1);
         // When the eBPF reader fails, polling takes over what it traced,

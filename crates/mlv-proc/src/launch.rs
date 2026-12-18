@@ -182,9 +182,13 @@ impl Held {
 /// children of a process that ignores SIGCHLD) has ended, and its pid may
 /// be another process's already, which no signal is to reach.
 pub fn terminate(child: &mut Child) {
-    // No thread of the child is held stopped while this waits (see `stop`).
-    let _lock = crate::stop::wait_lock();
-    let runs = |child: &mut Child| matches!(child.try_wait(), Ok(None));
+    // No thread of the child is held stopped while this looks (see `stop`).
+    // Between the looks one can be: a program that exits on SIGTERM waits
+    // while its memory is copied (see `exit_copy`).
+    let runs = |child: &mut Child| {
+        let _lock = crate::stop::wait_lock();
+        matches!(child.try_wait(), Ok(None))
+    };
     if !runs(child) {
         return;
     }
@@ -197,6 +201,7 @@ pub fn terminate(child: &mut Child) {
         }
         thread::sleep(Duration::from_millis(20));
     }
+    let _lock = crate::stop::wait_lock();
     let _ = child.kill();
     let _ = child.wait();
 }

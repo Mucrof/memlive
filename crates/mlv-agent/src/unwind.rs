@@ -71,7 +71,7 @@ use mlv_ebpf_common::arch::native;
 
 /// The stack pointer and the frame pointer in the machine's call frame
 /// information.
-const SP: Register = Register(native::DWARF_STACK_POINTER);
+pub(crate) const SP: Register = Register(native::DWARF_STACK_POINTER);
 const FP: Register = Register(native::DWARF_FRAME_POINTER);
 
 /// How a function keeps its frame at one of its instructions.
@@ -294,7 +294,7 @@ unsafe fn found(table: &[Entry], at: u64) -> u64 {
 
 /// Room for the register rules of one row: the few a function saves, on
 /// either machine (gimli's own default holds 192, on the heap).
-struct Store;
+pub(crate) struct Store;
 
 impl<T: ReaderOffset> UnwindContextStorage<T> for Store {
     type Rules = [(Register, RegisterRule<T>); 32];
@@ -347,23 +347,34 @@ unsafe fn find(at: u64) -> Rule {
 /// loaded object at `base` whose program headers are `phdrs`, which holds
 /// it.
 unsafe fn rule_in(at: u64, base: u64, phdrs: &[libc::Elf64_Phdr]) -> Rule {
-    let Some(hdr) = phdrs.iter().find(|p| p.p_type == libc::PT_GNU_EH_FRAME && p.p_memsz != 0) else {
-        return Rule::Unknown;
-    };
+    with_row(at, base, phdrs, |row, ra_register, signal| if signal { Rule::End } else { convert(row, ra_register) })
+        .unwrap_or(Rule::Unknown)
+}
+
+/// What `f` makes of the row of call frame information at the address `at`,
+/// of the register that holds the return address there, and of whether the
+/// code is a signal's trampoline. The row is that of the loaded object at
+/// `base` whose program headers are `phdrs`, which holds the address; `None`
+/// if it has none there.
+pub(crate) unsafe fn with_row<T>(
+    at: u64,
+    base: u64,
+    phdrs: &[libc::Elf64_Phdr],
+    f: impl FnOnce(&UnwindTableRow<usize, Store>, Register, bool) -> T,
+) -> Option<T> {
+    let hdr = phdrs.iter().find(|p| p.p_type == libc::PT_GNU_EH_FRAME && p.p_memsz != 0)?;
     let hdr_at = base.wrapping_add(hdr.p_vaddr);
     // SAFETY: the segment is loaded, hence mapped and readable, for as long
     // as the object is; the slices bound every read gimli makes.
     let hdr_bytes = core::slice::from_raw_parts(hdr_at as *const u8, hdr.p_memsz as usize);
     let bases = BaseAddresses::default().set_eh_frame_hdr(hdr_at);
-    let Ok(hdr) = EhFrameHdr::new(hdr_bytes, NativeEndian).parse(&bases, 8) else { return Rule::Unknown };
-    let Pointer::Direct(eh_at) = hdr.eh_frame_ptr() else { return Rule::Unknown };
+    let hdr = EhFrameHdr::new(hdr_bytes, NativeEndian).parse(&bases, 8).ok()?;
+    let Pointer::Direct(eh_at) = hdr.eh_frame_ptr() else { return None };
     // `.eh_frame` up to the end of the segment that holds it: its own length
     // is not recorded anywhere loaded, and reads go only where the binary
     // search table points.
     let span = |p: &libc::Elf64_Phdr| base.wrapping_add(p.p_vaddr)..base.wrapping_add(p.p_vaddr + p.p_memsz);
-    let Some(end) = phdrs.iter().filter(|p| p.p_type == libc::PT_LOAD).map(span).find(|r| r.contains(&eh_at)) else {
-        return Rule::Unknown;
-    };
+    let end = phdrs.iter().filter(|p| p.p_type == libc::PT_LOAD).map(span).find(|r| r.contains(&eh_at))?;
     let eh_bytes = core::slice::from_raw_parts(eh_at as *const u8, (end.end - eh_at) as usize);
     #[allow(unused_mut)]
     let mut eh_frame = EhFrame::new(eh_bytes, NativeEndian);
@@ -372,16 +383,10 @@ unsafe fn rule_in(at: u64, base: u64, phdrs: &[libc::Elf64_Phdr]) -> Rule {
     #[cfg(target_arch = "aarch64")]
     eh_frame.set_vendor(gimli::Vendor::AArch64);
     let bases = bases.set_eh_frame(eh_at);
-    let Some(table) = hdr.table() else { return Rule::Unknown };
-    let Ok(fde) = table.fde_for_address(&eh_frame, &bases, at, EhFrame::cie_from_offset) else {
-        return Rule::Unknown;
-    };
+    let fde = hdr.table()?.fde_for_address(&eh_frame, &bases, at, EhFrame::cie_from_offset).ok()?;
     let mut ctx = UnwindContext::<usize, Store>::new_in();
-    let Ok(row) = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at) else { return Rule::Unknown };
-    if fde.cie().is_signal_trampoline() {
-        return Rule::End;
-    }
-    convert(row, fde.cie().return_address_register())
+    let row = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at).ok()?;
+    Some(f(row, fde.cie().return_address_register(), fde.cie().is_signal_trampoline()))
 }
 
 /// The rule of a row of call frame information, if this walk follows it.

@@ -18,12 +18,15 @@
  * rings and writes bad sizes and garbage into their header (rings of 7
  * and 0 bytes, four billion of them); bytes that are no record into its
  * thread's ring and into the fallback ring, past their heads; and into a
- * free ring a head far past its tail, as if its thread had exited. It
- * tries to shrink the memory file to nothing and to grow it to twice its
- * size, printing "truncate 0: RESULT" and "truncate twice: RESULT"
- * (strerror's text, or "done"); then allocates and frees ten blocks of
- * 12345 bytes, which the test looks for, prints "done", and waits for its
- * input to close.
+ * free ring a head far past its tail, as if its thread had exited. Fifty
+ * times, a millisecond apart, it asks for a copy of its memory as a program
+ * does at its exit, at every place there is for that, with a stack pointer
+ * and registers that point nowhere; then it writes garbage into the word
+ * held by the thread of memlive's that makes the copies. It tries to shrink
+ * the memory file to nothing and to grow it to twice its size, printing
+ * "truncate 0: RESULT" and "truncate twice: RESULT" (strerror's text, or
+ * "done"); then allocates and frees ten blocks of 12345 bytes, which the
+ * test looks for, prints "done", and waits for its input to close.
  *
  * `forge` names other processes as its children in the agent's memory. It
  * forks a child at once, and another once it has found its ring as above,
@@ -90,6 +93,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -100,11 +104,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 /* The layout of mlv_ebpf_common::agent. */
+struct exit_place {
+    uint32_t pid, state, tid, pad;
+    uint64_t sp, regs[12], pad2;
+};
 struct header {
     uint64_t magic;
     uint32_t version, slots, ring_bytes, fallback_bytes, target_pid, flags, max_frames, sample_every;
@@ -115,11 +124,17 @@ struct header {
     uint64_t stopped_ns, unread, ring_lost;
     uint32_t skipped_slots, foreign_slots;
     uint32_t large_rings, small_ring_bytes, free_hint;
+    uint32_t keeper, exit_wake, exit_pad;
+    struct exit_place exits[16];
 };
 _Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
-_Static_assert(sizeof(struct header) == 128, "the agent's header");
+/* The header takes whole cache lines. */
+#define HEADER_BYTES 2240
+_Static_assert((sizeof(struct header) + 63) / 64 * 64 == HEADER_BYTES, "the agent's header");
 /* mlv_ebpf_common::agent::SILENT, in `detached`: the agent stopped by itself. */
 #define SILENT 2
+/* mlv_ebpf_common::agent::EXIT_ASKED: a process waits to be copied. */
+#define EXIT_ASKED 1
 struct ring {
     uint64_t head;
     uint32_t state, tid;
@@ -129,7 +144,6 @@ struct ring {
     uint64_t reader_pad[7];
 };
 _Static_assert(sizeof(struct ring) == 128, "the agent's ring header");
-#define HEADER_BYTES 128
 #define RING_OWNED 1
 #define RING_RETIRED 2
 /* mlv_ebpf_common::agent::RecordHeader, and the kinds of records forged. */
@@ -328,6 +342,21 @@ static void rings(void) {
             break;
         }
     }
+    /* Every place asks for a copy as at an exit, again and again. */
+    const struct timespec apart = {0, 1000 * 1000};
+    for (int k = 0; k < 50; k++) {
+        for (size_t i = 0; i < sizeof h->exits / sizeof *h->exits; i++) {
+            struct exit_place *p = &h->exits[i];
+            p->tid = gettid();
+            p->sp = UINT64_MAX;
+            memset(p->regs, 0xa5, sizeof p->regs);
+            __atomic_store_n(&p->state, EXIT_ASKED, __ATOMIC_SEQ_CST);
+        }
+        __atomic_fetch_add(&h->exit_wake, 1, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, &h->exit_wake, FUTEX_WAKE, 1, NULL, NULL, 0);
+        nanosleep(&apart, NULL);
+    }
+    h->keeper = UINT32_MAX;
     /* Shrink the memory file under memlive's mapping, then grow it. */
     const char *names[2] = {"0", "twice"};
     off_t sizes[2] = {0, (off_t)size * 2};

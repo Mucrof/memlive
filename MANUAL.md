@@ -423,6 +423,40 @@ nothing lost, every free is checked. A double free, or a free of the inside
 of a block or of no block at all, is reported even when glibc then ends the
 program. `E` shows the latest one with the call stacks of the frees.
 
+### Leaks at the program's exit
+
+As the program exits, memlive looks for the blocks it could not reach any
+more: no word in its data, on its stacks, in its registers or in a block it
+can reach points at them. The status line says how much leaked, and the Sites
+tab has the leaked bytes of each site and call path, from then on and in a
+replay of the recording.
+
+- **How.** As the program calls `exit` or returns from `main`, after its
+  own exit handlers, memlive stops its threads, copies the memory it wrote,
+  and lets it go. It looks for the leaks in the copy, once the program has
+  gone on; the copy is neither recorded nor sent to a viewer. The exit takes
+  about 8 ms longer for a heap of 24 MiB, 30 ms for one of 100 MiB. The
+  threads stand still for 100 ms at most: a heap that cannot be copied in
+  that time is left out, and the Events tab says how large. However busy
+  the machine is, the program waits for memlive for a quarter of a second at
+  most, and not at all for one that was killed.
+- **`--no-leak-scan`** turns it off.
+- **Where there is no leak scan**, the Events tab says why, if the program
+  came to its exit. None is made where the program ended by `_exit`,
+  `quick_exit` or a signal; it executed another program, which left nothing
+  to look through; uprobes traced its allocations, where only the preload
+  agent can hold a program; a debugger had its threads; a recording keeps
+  only some of the blocks.
+- **Children.** With `-f`, those memlive follows are looked at too, at most
+  16 processes at once, and their copies take a tenth of the time at most.
+  Any other child ends without waiting.
+- **The limits.** A number that happens to look like an address can hide a
+  leak. A block whose only pointer is kept in another form (with other bits
+  in it, or as a distance) or only by the kernel, as `epoll` does, counts as
+  leaked although it is not. With an allocator other than glibc's, that
+  allocator's own records can point at blocks that leaked: jemalloc's hide
+  most of the small ones.
+
 ### Contents
 
 A hex view (`x`) with pointer following, who points at a block (`p`), and a
@@ -793,6 +827,7 @@ These apply to `attach`, `top`, `run`, `record` and `serve`:
 | `--smaps-every N` | every how many seconds each mapping's RSS, PSS and swap are read (2) |
 | `--no-smaps`, `--no-pages` | leave out those figures, and the page scans |
 | `--no-heap-walk` | skip the heap walk when attaching |
+| `--no-leak-scan` | do not hold the program at its exit to look for leaks; see [Leaks at the program's exit](#leaks-at-the-programs-exit) |
 
 ### What a session keeps, and its children
 

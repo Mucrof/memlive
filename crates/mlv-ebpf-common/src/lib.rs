@@ -604,7 +604,10 @@ pub mod agent {
     ///   and the first record written since wakes it.
     /// - 16: the reader says how far it has handled each ring
     ///   ([`RingHeader::handled`]), which a program waits for at its exit.
-    pub const VERSION: u32 = 16;
+    /// - 17: the places where a program asks, at its exit, for its memory to
+    ///   be copied ([`ExitPlace`]), and the thread of memlive's it waits for
+    ///   there ([`Header::keeper`]).
+    pub const VERSION: u32 = 17;
 
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
@@ -659,6 +662,30 @@ pub mod agent {
     /// another stops the ring and takes a new one; memlive reads nothing more
     /// from it, counts what it holds as lost, and never gives it out again.
     pub const RING_BROKEN: u32 = 3;
+
+    /// Values of [`ExitPlace::state`]: the process has not asked yet.
+    pub const EXIT_READY: u32 = 0;
+    /// Its exiting thread waits for memlive to copy its memory.
+    pub const EXIT_ASKED: u32 = 1;
+    /// memlive has seen the request, and stops the threads for the copy.
+    pub const EXIT_TAKEN: u32 = 2;
+    /// memlive is done with the process, which goes on: it has the copy, or
+    /// made none.
+    pub const EXIT_DONE: u32 = 3;
+    /// The process went on without having been copied: it had waited for
+    /// [`EXIT_WAIT_NS`], or memlive stood still as it came to its exit.
+    pub const EXIT_LEFT: u32 = 4;
+
+    /// How many processes can ask at their exit at once: as many as memlive
+    /// follows.
+    pub const EXIT_PLACES: usize = 16;
+
+    /// How long a process waits at its exit for its memory to be copied, at
+    /// most. memlive takes a tenth of a second for it, its threads stopped;
+    /// the rest is for memlive to come to it, on a busy machine or after
+    /// another process. A memlive that has ended is not waited for (see
+    /// [`Header::keeper`]).
+    pub const EXIT_WAIT_NS: u64 = 250_000_000;
 
     /// Most frames of a call stack memlive keeps through the agent
     /// (`--frames`).
@@ -785,7 +812,49 @@ pub mod agent {
         /// taken before it: a thread that finds no free ring from there
         /// looks from the first.
         pub free_hint: AtomicU32,
+
+        // For a process that exits (see [`ExitPlace`]).
+        /// The thread of memlive's that copies the memory of processes that
+        /// exit, by its id, with the bit the kernel calls `FUTEX_WAITERS`
+        /// while a process waits: a futex, which that thread clears the bit
+        /// of and wakes once it is done with a process. It is a robust one:
+        /// when that thread ends, however memlive ends, the kernel puts
+        /// `FUTEX_OWNER_DIED` in its place and wakes the process, which then
+        /// goes on at once. 0 when memlive copies nothing.
+        pub keeper: AtomicU32,
+        /// Bumped by a process that asks, which then wakes that thread,
+        /// asleep on this word (a futex).
+        pub exit_wake: AtomicU32,
+        pub _exit_pad: u32,
+        pub exits: [ExitPlace; EXIT_PLACES],
     }
+
+    /// Where a process asks, at its exit, for its memory to be copied, from
+    /// which memlive tells its leaks. memlive gives a place to each process
+    /// it follows and would copy; a process that finds none goes on at once.
+    /// The process writes what its exiting thread knows, then
+    /// [`EXIT_ASKED`], and waits until the state is [`EXIT_DONE`].
+    #[repr(C)]
+    pub struct ExitPlace {
+        /// The process the place is for; 0 when it is free (memlive).
+        pub pid: AtomicU32,
+        pub state: AtomicU32,
+        /// The thread that exits.
+        pub tid: AtomicU32,
+        pub _pad: u32,
+        /// Where that thread's frames that are the program's begin: the
+        /// stack pointer as `exit` was called, or as `main` was once it
+        /// returned. Below are the frames of `exit` itself, over what calls
+        /// that have returned left. 0 when the agent could not tell.
+        pub sp: AtomicU64,
+        /// The registers those frames had then that a call keeps (see
+        /// `arch::native::DWARF_CALLEE_SAVED`), where `sp` is known.
+        pub regs: [AtomicU64; EXIT_REGISTERS],
+        pub _pad2: u64,
+    }
+
+    /// Room for the registers a call keeps, on either machine.
+    pub const EXIT_REGISTERS: usize = 12;
 
     /// The control block of a ring, followed by its data. Fields written by
     /// the reader and by the writer are on separate cache lines.
@@ -826,7 +895,7 @@ pub mod agent {
     }
 
     /// Size of [`Header`], rounded up so that rings start on a cache line.
-    pub const HEADER_BYTES: usize = 128;
+    pub const HEADER_BYTES: usize = core::mem::size_of::<Header>().next_multiple_of(64);
     pub const RING_HEADER_BYTES: usize = core::mem::size_of::<RingHeader>();
 
     /// One call. `kind` is [`super::kind::ALLOC`] (with `func` from
@@ -908,6 +977,8 @@ pub mod agent {
     }
 
     const _: () = assert!(core::mem::size_of::<Header>() <= HEADER_BYTES);
+    // One page: the mapping that stays once the rings are given back.
+    const _: () = assert!(HEADER_BYTES <= 4096);
     const _: () = assert!(RING_HEADER_BYTES == 128);
     const _: () = assert!(RECORD_HEADER_BYTES == 64);
 }

@@ -424,6 +424,8 @@ impl Processes {
         for (p, left) in self.list.iter_mut().zip(leaving) {
             if left {
                 p.app.hand_over(&p.rx);
+            } else {
+                p.app.send_rest(&p.rx);
             }
         }
     }

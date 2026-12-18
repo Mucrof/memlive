@@ -11,6 +11,7 @@ pub mod clock;
 pub mod corefile;
 pub mod doctor;
 pub mod exit;
+pub mod exit_copy;
 pub mod heapwalk;
 pub mod idle;
 pub mod inject;

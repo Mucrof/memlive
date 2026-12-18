@@ -105,19 +105,20 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     let playhead = app.playhead();
     // Columns that would be empty: growth without a baseline, leaked
     // without a leak scan.
-    let (show_growth, show_leaked) = (app.diff.is_some(), app.leaks.is_some());
+    let scanned = app.leaked_stacks();
+    let (show_growth, show_leaked) = (app.diff.is_some(), scanned.is_some());
     let total = heap.total();
     let size = |b: u64| format_size_short(b);
     let share = |b: u64| if total.live_bytes > 0 { 100.0 * b as f64 / total.live_bytes as f64 } else { 0.0 };
     // What the latest leak scan found unreachable and still lives, per
     // stack, and so per site and per call path.
-    let leaked = app.leaks.as_ref().map(|(_, blocks)| crate::heapview::leaked_by_stack(heap, blocks));
+    let leaked = scanned.as_ref().map(|(by_stack, _)| by_stack);
     let mut leaked_sites: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    for (stack, (bytes, _)) in leaked.iter().flatten() {
+    for (stack, (bytes, _)) in leaked.into_iter().flatten() {
         *leaked_sites.entry(site_name(heap, *stack)).or_default() += bytes;
     }
     let leaked_path = |stacks: &[StackId]| -> String {
-        let Some(l) = &leaked else { return String::new() };
+        let Some(l) = leaked else { return String::new() };
         let bytes: u64 = stacks.iter().filter_map(|s| l.get(s)).map(|t| t.0).sum();
         if bytes == 0 { String::new() } else { size(bytes) }
     };
@@ -222,8 +223,8 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
         None => " · d: baseline".into(),
     };
-    let leaks = match &app.leaks {
-        Some((ts, _)) => format!(" · leaked: scan at +{:.1}s", app.timeline.rel(*ts)),
+    let leaks = match &scanned {
+        Some((_, which)) => format!(" · leaked: {which}"),
         None => " · R: leak scan".into(),
     };
     let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };

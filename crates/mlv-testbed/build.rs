@@ -209,6 +209,13 @@ fn main() {
             lacks: None,
         },
         c("MLV_POINTERS", "pointers", &["-O0", "-g", "-fno-omit-frame-pointer"], "cpp/pointers.c"),
+        // Leaks it counts itself, and every way to end.
+        c(
+            "MLV_LEAKS",
+            "leaks",
+            &["-O1", "-g", "-pthread", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"],
+            "cpp/leaks.c",
+        ),
         c("MLV_HEAP_ERRORS", "heap-errors", &["-O0", "-g", "-fno-omit-frame-pointer"], "cpp/heap_errors.c"),
         c("MLV_THREADS", "threads", &["-O2", "-pthread", "-fno-omit-frame-pointer"], "cpp/threads.c"),
         // More threads than the agent has rings, then an exec.

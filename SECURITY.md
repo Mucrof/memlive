@@ -25,7 +25,8 @@ others too: under sudo it reads what they hold as root.
 
 ### The program's memory
 
-Read as data (heap walks, pointer scans, the hex view), never run.
+Read as data (heap walks, pointer scans, the hex view, the copy made at its
+exit), never run.
 
 A heap walk checks every size and address it reads. It has a time limit,
 counted from the moment it starts to stop the program's threads to the
@@ -34,6 +35,14 @@ attaching, and one second when asked for with `W`. A damaged or crafted
 heap, or one too large, ends the walk early, saying where, and the threads
 go on. `A` walks the whole heap however long that takes; a damaged heap
 still ends it at the first record that cannot be valid.
+
+As a program with the preload agent exits, memlive copies the memory it
+wrote, contents included, and looks for leaks in the copy (`--no-leak-scan`
+turns that off). The threads stand still for 100 ms at most, and a process
+is copied once, whatever it asks for. A copy of more than 64 MiB takes at
+most half of the memory available, and never more than 2 GiB. It is kept
+only until memlive has looked through it, and is neither recorded nor sent
+to a viewer.
 
 ### Text from the program and its `/proc` files
 
@@ -188,12 +197,17 @@ Two gaps remain until the collectors hold a process by more than its pid:
 ## If memlive itself dies
 
 memlive can be killed at any moment (`kill -9`, the out-of-memory killer, a
-closed terminal). Two mechanisms keep that from harming the program:
+closed terminal). Three mechanisms keep that from harming the program:
 
 - **An agent left behind stops itself.** It watches memlive's heartbeat,
   and once that has stood still for five seconds it stops recording and
   gives its rings' memory back. If it was loaded into a running program, it
   also unhooks itself so that no call reaches it.
+- **A program held at its exit goes on.** It waits there for memlive to copy
+  its memory, on a word in shared memory that the kernel changes, waking the
+  program, as soon as memlive's thread has ended. Threads that memlive had
+  stopped for the copy are let go by the kernel as well. A memlive that is
+  there but does not answer is waited for a quarter of a second at most.
 - **An interrupted injection leaves the program running.** While loading
   the agent into a running program (attaching as root), memlive borrows
   one of its threads. Each call it makes there returns into a small stub

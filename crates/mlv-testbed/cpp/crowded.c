@@ -28,6 +28,10 @@
 #include <unistd.h>
 
 /* The layout of mlv_ebpf_common::agent, as far as it is read here. */
+struct exit_place {
+    uint32_t pid, state, tid, pad;
+    uint64_t sp, regs[12], pad2;
+};
 struct header {
     uint64_t magic;
     uint32_t version, slots, ring_bytes, fallback_bytes, target_pid, flags, max_frames, sample_every;
@@ -38,8 +42,12 @@ struct header {
     uint64_t stopped_ns, unread, ring_lost;
     uint32_t skipped_slots, foreign_slots;
     uint32_t large_rings, small_ring_bytes, free_hint;
+    uint32_t keeper, exit_wake, exit_pad;
+    struct exit_place exits[16];
 };
-_Static_assert(sizeof(struct header) == 128, "the agent's header");
+/* The header takes whole cache lines. */
+#define HEADER_BYTES 2240
+_Static_assert((sizeof(struct header) + 63) / 64 * 64 == HEADER_BYTES, "the agent's header");
 struct ring {
     uint64_t head;
     uint32_t state, tid;
@@ -49,7 +57,6 @@ struct ring {
     uint64_t reader_pad[7];
 };
 _Static_assert(sizeof(struct ring) == 128, "the agent's ring header");
-#define HEADER_BYTES 128
 #define RING_OWNED 1
 
 /* Where ring `i` starts: the large rings first, then the small ones. */

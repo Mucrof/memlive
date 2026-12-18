@@ -489,6 +489,17 @@ fn help_starts_with_the_core_file() {
     assert!(s.contains("who allocated a ") && s.contains("                 block and when"), "wrapped, not cut:\n{s}");
 }
 
+/// The program of a core file does not exit any more: Help tells of no leak
+/// scan at its exit, only of the one the user can ask for.
+#[test]
+fn help_tells_of_no_exit() {
+    let mut app = session();
+    press(&mut app, KeyCode::Char('?'));
+    let s = render(&mut app, 120, 300);
+    assert!(s.contains("leak scan: live blocks no pointer reaches"), "{s}");
+    assert!(!s.contains("--no-leak-scan") && !s.contains("what each site leaked"), "{s}");
+}
+
 /// Small terminals draw every tab, the hex view included.
 #[test]
 fn tiny_terminals_draw_a_core_file() {

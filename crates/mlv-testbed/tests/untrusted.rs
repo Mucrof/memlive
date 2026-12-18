@@ -3,10 +3,11 @@
 //! The preload agent's shared memory is the program's to write, and to
 //! truncate if it can. `untrusted rings` writes bad sizes and garbage into the
 //! header of the agent's rings, bytes that are no record into its thread's ring
-//! and into the fallback ring, a head far past its tail into a free ring, and
-//! then tries to shrink and grow the memory file. memlive, launching the
-//! program (`run`) or loading the agent into it (`attach`), goes on reading the
-//! agent, and counts what it could not read as lost. `untrusted forge` writes
+//! and into the fallback ring, a head far past its tail into a free ring; asks
+//! again and again to have its memory copied as at its exit; and then tries to
+//! shrink and grow the memory file. memlive, launching the program (`run`) or
+//! loading the agent into it (`attach`), goes on reading the agent, counts what
+//! it could not read as lost, and makes one copy. `untrusted forge` writes
 //! records that name processes as its children which are not, or not as the
 //! records say: memlive follows only the children the kernel confirms, and
 //! counts the records of the others as lost, also when a later process has the
@@ -40,6 +41,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Loss, Message, Source};
+use mlv_ebpf_common::agent::{HEADER_BYTES, RING_HEADER_BYTES};
 use mlv_proc::mapped::{self, Mapping};
 use mlv_testkit::{Need, built, skip};
 use mlv_trace::agent::{Agent, AgentConfig, AgentReader};
@@ -47,6 +49,10 @@ use mlv_trace::agent::{Agent, AgentConfig, AgentReader};
 /// The size of the blocks the program allocates once it has done its
 /// damage, which the test looks for.
 const MARKER: u64 = 12345;
+
+/// Each program that looks into the agent's memory (`untrusted.c`, `crowded.c`
+/// and `many_threads.c`) has a copy of its layout.
+const _: () = assert!(HEADER_BYTES == 2240 && RING_HEADER_BYTES == 128, "the layout changed: so must the copies");
 
 /// The program, built by this crate's build script from `cpp/untrusted.c`.
 /// Each test that runs it first asks `built!`, which skips the test when the
@@ -89,6 +95,8 @@ struct Seen {
     warnings: Vec<String>,
     /// Allocations of the marker's size.
     markers: usize,
+    /// Copies of the program's memory made, or given up, as at its exit.
+    copies: usize,
 }
 
 /// Reads the program's lines and memlive's messages until the program is
@@ -116,6 +124,7 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
                             seen.kinds.push(loss);
                         }
                         Body::Alloc { size: MARKER, .. } => seen.markers += 1,
+                        Body::ExitScan(_) => seen.copies += 1,
                         Body::Warning { text, .. } => seen.warnings.push(text.to_string()),
                         _ => {}
                     }
@@ -129,8 +138,9 @@ fn watch(lines: &Receiver<String>, rx: &Receiver<Message>) -> Seen {
 }
 
 /// The checks common to `run` and `attach`, once the reader has seen what
-/// [`watch`] waits for: the memory file kept its size, and the reader read
-/// the program's calls after the damage, each once. Then the reader stops
+/// [`watch`] waits for: the memory file kept its size, the reader read the
+/// program's calls after the damage, each once, and the program was stopped
+/// for a copy of its memory once, however often it asked. Then the reader stops
 /// (detaching the agent, when it was loaded into the program), and the
 /// program ends as it would have.
 fn check(seen: &Seen, mut child: Reap, stdin: ChildStdin, reader: AgentReader) {
@@ -141,6 +151,7 @@ fn check(seen: &Seen, mut child: Reap, stdin: ChildStdin, reader: AgentReader) {
         assert!(said.ends_with("Operation not permitted"), "the memory file was resized: {said}");
     }
     assert_eq!(seen.markers, 10, "the program's blocks after the damage: {seen:?}");
+    assert_eq!(seen.copies, 1, "copies of the program's memory: {seen:?}");
     drop(reader);
     drop(stdin);
     let status = child.0.wait().expect("waiting for the program");
@@ -156,7 +167,7 @@ fn a_program_that_damages_the_agents_memory_leaves_run_going() {
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
-    let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
+    let agent = Agent::create(&AgentConfig { exit_scan: true, ..AgentConfig::default() }).expect("creating the agent");
     let mut cmd = Command::new(untrusted_program());
     cmd.arg("rings").stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
@@ -267,7 +278,8 @@ fn a_program_that_damages_the_agents_memory_leaves_attach_going() {
     let lines = lines_of(&mut child.0);
     assert_eq!(lines.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("waiting"));
     let pid = child.0.id();
-    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
+    let agent = Agent::inject(pid, &AgentConfig { exit_scan: true, ..AgentConfig::default() })
+        .expect("loading the agent into the program");
     let (tx, rx) = mlv_core::pipeline();
     let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let seen = watch(&lines, &rx);

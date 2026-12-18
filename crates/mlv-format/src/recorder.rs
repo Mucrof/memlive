@@ -18,6 +18,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use mlv_core::leaks::Judge;
 use mlv_core::{Body, Collector, Event, Layers, Message, Model};
 
 /// A keyframe made outside the recorder, by whoever applies the events
@@ -376,15 +377,29 @@ fn run(
             match (&kept, &msg) {
                 (Some(_), _) => {
                     for e in kept.take().into_iter().flatten() {
+                        let copy = with_copy(&e);
                         result = writer.push(e);
+                        if let Some(copy) = copy.filter(|_| result.is_ok()) {
+                            result = push_found(&mut writer, &copy);
+                        }
                         if result.is_err() {
                             break;
                         }
                     }
                 }
                 (None, Some(Message::Events(events))) => {
+                    // An interface that is there looks through the copy of
+                    // a leak scan itself; one that left handed its model
+                    // over.
+                    let alone = output.borrow().is_none() && !writer.takes_keyframes_from_outside();
                     for e in events {
                         result = writer.push_ref(e);
+                        if alone
+                            && result.is_ok()
+                            && let Some(copy) = with_copy(e)
+                        {
+                            result = push_found(&mut writer, &copy);
+                        }
                         if result.is_err() {
                             break;
                         }
@@ -526,6 +541,21 @@ fn run(
         }
         .context("recording stopped")),
         None => finished,
+    }
+}
+
+/// `e`, if it carries the copy of the program's memory made at its exit.
+fn with_copy(e: &Event) -> Option<Event> {
+    matches!(&e.body, Body::ExitScan(scan) if scan.image().is_some()).then(|| e.clone())
+}
+
+/// Looks through the copy `e` carries, which `writer` has recorded, with the
+/// model it keeps, and records what the copy held: no one else has a model
+/// to do it with. The recording waits for it, with the program gone.
+fn push_found(writer: &mut Writer, e: &Event) -> Result<()> {
+    match Judge::of(writer.model().heap(), e) {
+        Some(judge) => writer.push(judge.run()),
+        None => Ok(()),
     }
 }
 

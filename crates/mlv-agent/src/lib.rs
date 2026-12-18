@@ -47,6 +47,7 @@ use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
 
 mod cxx;
+mod exit;
 mod got;
 mod next;
 mod unwind;
@@ -277,10 +278,15 @@ static ON_LOAD: extern "C" fn() = on_load;
 
 /// Runs as the process exits through `exit`, or a return from `main`:
 /// with the destructors of the loaded objects, after the exit handlers the
-/// program registered. See [`hold_for_reader`].
+/// program registered. The process is held until memlive has handled its
+/// first record ([`hold_for_reader`]), by which memlive knows it, and then
+/// while memlive copies its memory ([`exit::hold_for_copy`]).
 extern "C" fn on_exit() {
     // SAFETY: called by the C library as the process exits.
-    unsafe { hold_for_reader() };
+    unsafe {
+        hold_for_reader();
+        exit::hold_for_copy();
+    }
 }
 
 #[used]
@@ -330,6 +336,7 @@ unsafe fn hold_for_reader() {
         core::sync::atomic::fence(Ordering::SeqCst);
         if r.handled.load(Ordering::Acquire) >= end
             || beat_still_ns(header().heartbeat_ns.load(Ordering::Relaxed), now()) >= MEMLIVE_THERE_NS
+            || exit::memlive_ended()
         {
             break;
         }
@@ -1586,7 +1593,9 @@ extern "C" fn started(slot: *mut c_void) -> *mut c_void {
     while START_USED[slot].load(Ordering::Acquire) != 2 {
         core::hint::spin_loop();
     }
-    let (start, arg) = (START_FN[slot].load(Ordering::Relaxed), START_ARG[slot].load(Ordering::Relaxed));
+    // Taken out: the argument is often a block, which a leak scan would find
+    // a pointer to here once the thread is done with it.
+    let (start, arg) = (START_FN[slot].load(Ordering::Relaxed), START_ARG[slot].swap(0, Ordering::Relaxed));
     START_USED[slot].store(0, Ordering::Release);
     // SAFETY: stored from a StartRoutine by pthread_create above.
     let start = unsafe { core::mem::transmute::<usize, StartRoutine>(start) };

@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::leaks::Judge;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
 use mlv_core::{Body, Message, Model};
@@ -691,7 +692,11 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                 if let Some(text) = unsent.add(out.unsent, out.why) {
                     notes.push(ToViewer::Warning { pid: p.pid, text });
                 }
-                for e in &events {
+                // What the copy made at the program's exit held: serve's
+                // model is the one that knows the blocks, and the copy
+                // itself is not sent. Where each goes, after the copy's.
+                let mut found = Vec::new();
+                for (at, e) in events.iter().enumerate() {
                     // A child collected from its fork starts from its
                     // parent's model then, as the interface copies it
                     // without serve (see `App::with_fork_snapshots`).
@@ -704,6 +709,11 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                         _ => None,
                     };
                     s.model.apply_ref(e);
+                    if let Some(judge) = Judge::of(s.model.heap(), e) {
+                        let e = judge.run();
+                        s.model.apply_ref(&e);
+                        found.push((at + 1, e));
+                    }
                     if let Some(child) = fork {
                         let copy = s.model.inherit(child, e.tid, e.ts_ns);
                         // At most one copy a stream the family has open.
@@ -714,6 +724,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                         exit = Some(*info);
                     }
                 }
+                found.into_iter().rev().for_each(|(at, e)| events.insert(at, e));
                 Some(ToViewer::Events { pid: p.pid, events })
             }
             // A copy that failed, said to the viewer that asked for it alone,

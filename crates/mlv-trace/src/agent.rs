@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::heap::FastMap;
+use mlv_core::leaks::ExitScan;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
     DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND,
@@ -36,6 +37,7 @@ use mlv_ebpf_common::agent::{
 use mlv_ebpf_common::{Record, kind};
 
 use crate::grace::Grace;
+use crate::keeper::{Keeper, Places};
 use crate::symbols::{Identity, Reading, Symbols};
 use crate::translate::{Translator, glibc_usable_size};
 
@@ -80,6 +82,12 @@ pub struct AgentConfig {
     pub unwind: bool,
     /// Record the call stack of every free too (see [`FLAG_FREE_STACKS`]).
     pub free_stacks: bool,
+    /// Hold each program at its exit while its memory is copied, for the leak
+    /// scan there (see the module `keeper`). Off unless asked for: a thread of
+    /// this process then stops the program, and a wait for the program by
+    /// another returns such a stop as it does the exit, unless it holds
+    /// [`mlv_proc::stop::WAIT_LOCK`].
+    pub exit_scan: bool,
 }
 
 impl Default for AgentConfig {
@@ -100,6 +108,7 @@ impl Default for AgentConfig {
             unwind: true,
             // They cost 7 to 12% of the agent.
             free_stacks: true,
+            exit_scan: false,
         }
     }
 }
@@ -107,7 +116,7 @@ impl Default for AgentConfig {
 /// The shared memory, mapped into memlive. The program can write all of it:
 /// what memlive reads there never sizes or places a copy, whose bounds come
 /// from memlive's own configuration, kept here.
-struct Shared {
+pub(crate) struct Shared {
     ptr: *mut u8,
     len: usize,
     layout: Layout,
@@ -131,7 +140,7 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    fn header(&self) -> &Header {
+    pub(crate) fn header(&self) -> &Header {
         // SAFETY: the mapping starts with an initialized header.
         unsafe { &*(self.ptr as *const Header) }
     }
@@ -239,6 +248,8 @@ pub struct Agent {
     library: OwnedFd,
     shared: Arc<Shared>,
     injected: Option<Injected>,
+    /// See [`AgentConfig::exit_scan`].
+    exit_scan: bool,
     /// The program, pinned when collection started (see [`Agent::with_pin`]).
     pin: Option<Arc<mlv_proc::target::Pin>>,
 }
@@ -326,7 +337,8 @@ impl Agent {
             h.sample_every = cfg.sample_every.max(1);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
-        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None, pin: None })
+        let exit_scan = cfg.exit_scan;
+        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None, exit_scan, pin: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -498,6 +510,22 @@ impl Agent {
         let _ = tx.send(Message::Events(vec![Event::new(clock(), Source::Agent, Body::HeapTraced { from_start })]));
         // memlive is there from now on, before the reader's first round.
         self.shared.header().heartbeat_ns.store(clock(), Ordering::Relaxed);
+        // Whoever copies the program at its exit is there before the program
+        // runs, or why nobody is.
+        let keeper = match self.exit_scan {
+            true => Keeper::spawn(self.shared.clone(), clock, wake).map_err(|e| format!("{e:#}")),
+            false => Err(SCAN_OFF.to_string()),
+        };
+        let keeper = match keeper {
+            Ok(k) => {
+                k.places().follow(pid, pin.clone(), true);
+                Some(k)
+            }
+            Err(why) => {
+                let _ = tx.send(Message::Events(vec![no_scan(clock(), why)]));
+                None
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let shared = self.shared.clone();
         let detach = self.shared.clone();
@@ -537,7 +565,8 @@ impl Agent {
                 Grace::new("mlv-agent-grace", move || wake(&shared))
             },
             quiet: Quiet::Reading,
-            start_readings: StartReadings::new(Instant::now()),
+            start_readings: Share::new(Instant::now()),
+            places: keeper.as_ref().map(|k| k.places().clone()),
         };
         let thread = thread::Builder::new()
             .name("mlv-agent".into())
@@ -557,6 +586,7 @@ impl Agent {
         Ok(AgentReader {
             stop,
             thread: Some(thread),
+            keeper,
             shared,
             rings: self.rings,
             _library: self.library,
@@ -1050,6 +1080,9 @@ fn release_rings(rings: &OwnedFd) {
 pub struct AgentReader {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Copies programs at their exit. It stops first: the reader sends what
+    /// its last copy came to.
+    keeper: Option<Keeper>,
     shared: Arc<Shared>,
     rings: OwnedFd,
     _library: OwnedFd,
@@ -1067,6 +1100,7 @@ impl AgentReader {
 
 impl Drop for AgentReader {
     fn drop(&mut self) {
+        drop(self.keeper.take());
         self.stop.store(true, Ordering::Relaxed);
         // It may sleep until a record comes.
         wake(&self.shared);
@@ -1383,51 +1417,54 @@ struct Reader {
     grace: Option<Grace>,
     /// How far the reader is in going to sleep until a record comes.
     quiet: Quiet,
-    /// What the readings of mappings at programs' starts may still take.
-    start_readings: StartReadings,
+    /// The time the readings of mappings at programs' starts may take (see
+    /// [`Reading::take`]). The program writes the records of its starts, and
+    /// one that writes start after start would otherwise have the reader read
+    /// its mappings for each, behind its other records. A start beyond the
+    /// share goes without the reading, as the symbolizer's own reading of the
+    /// mappings stays.
+    start_readings: Share,
+    /// Where the processes followed ask to be copied at their exit, unless
+    /// nothing is copied.
+    places: Option<Places>,
 }
 
-/// The time the reader may give to reading a process's mappings as it takes
-/// the record of its start (see [`Reading::take`]): a tenth of its time, and
-/// a tenth of a second at once. The program writes those records, and one
-/// that writes start after start would otherwise have the reader read its
-/// mappings for each, behind its other records. A start beyond the share
-/// goes without the reading, as the symbolizer's own reading of the
-/// mappings stays.
-struct StartReadings {
-    /// Nanoseconds the readings may still take: below 0 after one that took
+/// A share of a thread's time for work that the program can ask for again and
+/// again: a tenth of it, and a tenth of a second at once.
+pub(crate) struct Share {
+    /// Nanoseconds the work may still take: below 0 after a piece that took
     /// more than was left, and refilled as time passes.
     credit_ns: i64,
     /// When it was last refilled.
     at: Instant,
 }
 
-impl StartReadings {
-    /// The share of the reader's time: one part in this many.
+impl Share {
+    /// The share of the time: one part in this many.
     const SHARE: i64 = 10;
     /// The most the credit holds: a tenth of a second.
     const MOST_NS: i64 = 100_000_000;
 
-    fn new(now: Instant) -> StartReadings {
-        StartReadings { credit_ns: Self::MOST_NS, at: now }
+    pub(crate) fn new(now: Instant) -> Share {
+        Share { credit_ns: Self::MOST_NS, at: now }
     }
 
-    /// Whether a reading may start at `now`, the credit refilled first.
-    fn allows(&mut self, now: Instant) -> bool {
+    /// Whether a piece of work may start at `now`, the credit refilled first.
+    pub(crate) fn allows(&mut self, now: Instant) -> bool {
         let earned = i64::try_from(now.saturating_duration_since(self.at).as_nanos()).unwrap_or(i64::MAX) / Self::SHARE;
         self.credit_ns = self.credit_ns.saturating_add(earned).min(Self::MOST_NS);
         self.at = now;
         self.credit_ns > 0
     }
 
-    /// A reading took `took`.
-    fn spend(&mut self, took: Duration) {
+    /// A piece of work took `took`.
+    pub(crate) fn spend(&mut self, took: Duration) {
         self.credit_ns = self.credit_ns.saturating_sub(i64::try_from(took.as_nanos()).unwrap_or(i64::MAX));
     }
 
     /// The mappings of process `pid`, pinned by `pin`, if the credit allows
     /// reading them now (see [`Reading::take`]).
-    fn take(&mut self, pid: u32, pin: Option<&mlv_proc::target::Pin>) -> Option<Reading> {
+    fn reading(&mut self, pid: u32, pin: Option<&mlv_proc::target::Pin>) -> Option<Reading> {
         let start = Instant::now();
         if !self.allows(start) {
             return None;
@@ -1436,6 +1473,21 @@ impl StartReadings {
         self.spend(start.elapsed());
         reading
     }
+}
+
+/// Why no program is copied when the user asked for that, in the words of
+/// [`ExitScan::nothing`].
+const SCAN_OFF: &str = "--no-leak-scan was given";
+
+/// Why a child is not: every place is taken.
+const NO_PLACE: &str = "memlive follows more programs at once than it can copy as they exit";
+
+/// Why no program is any more.
+const AGENT_STOPPED: &str = "the agent, which holds a program at its exit, had stopped before";
+
+/// The event that says that no leak scan will be made at the exit, and why.
+fn no_scan(ts: u64, why: impl Into<Arc<str>>) -> Event {
+    Event::new(ts, Source::Agent, Body::ExitScan(Arc::new(ExitScan::nothing(why))))
 }
 
 /// How far the reader is in going to sleep until a record comes.
@@ -1528,6 +1580,7 @@ impl Reader {
             self.shared.header().heartbeat_ns.store((self.clock)(), Ordering::Relaxed);
             self.round = 0;
             let records = self.drain();
+            self.take_copies();
             let more = self.behind;
             if stopping || last_report.elapsed() >= Duration::from_secs(1) {
                 last_report = Instant::now();
@@ -1628,6 +1681,8 @@ impl Reader {
         // up to a second of records of unknown processes, slots sealed, and
         // processes refused.
         self.report_losses();
+        let ts = (self.clock)();
+        self.procs.values_mut().for_each(|p| p.held.push(no_scan(ts, AGENT_STOPPED)));
         self.send(true);
         let h = self.shared.header();
         let (unread, ring_lost) = (h.unread.load(Ordering::Relaxed), h.ring_lost.load(Ordering::Relaxed));
@@ -1685,10 +1740,35 @@ impl Reader {
         true
     }
 
+    /// Puts what the copies made at programs' exits came to among the events
+    /// of each, which wait for the records older than them.
+    fn take_copies(&mut self) {
+        for (pid, event) in self.places.as_ref().map(Places::take).unwrap_or_default() {
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.held.push(event);
+            }
+        }
+    }
+
+    /// Child `pid`, whose first record is being handled, may ask to be copied
+    /// at its exit from now on: it waits there for that record first. The
+    /// event says why not, or that nothing is copied.
+    fn follow_to_exit(&mut self, pid: u32, pin: Option<Arc<mlv_proc::target::Pin>>) -> Option<Event> {
+        let why = match &self.places {
+            Some(places) if places.follow(pid, pin, false) => return None,
+            Some(_) => NO_PLACE,
+            None => SCAN_OFF,
+        };
+        Some(no_scan((self.clock)(), why))
+    }
+
     /// Stops following child `pid`: its events go nowhere from now on, and
     /// its symbolizer stops in the background (it may wait for room in the
     /// child's stream).
     fn unfollow(&mut self, pid: u32) {
+        if let Some(places) = &self.places {
+            places.leave(pid);
+        }
         let mut started = None;
         if let Some(mut p) = self.procs.remove(&pid) {
             started = p.started;
@@ -2126,13 +2206,14 @@ impl Reader {
         // Its mappings, read now: the child may end at once, and waits at
         // its exit only until this record is handled.
         let pin = mlv_proc::target::Pin::new(child).ok().map(Arc::new);
-        let reading = self.start_readings.take(child, pin.as_deref());
+        let reading = self.start_readings.reading(child, pin.as_deref());
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent);
         let id = self.procs[&parent].id;
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id, reading);
         let started = process_state(child).map(|(t, _)| t);
-        let mut p = Proc::new(tx, translator, Some(symbols), started, pin);
+        let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
         p.id = id;
+        p.held.extend(self.follow_to_exit(child, pin));
         self.procs.insert(child, p);
     }
 
@@ -2159,7 +2240,7 @@ impl Reader {
             p.id = id;
             // Its mappings, read now: the program may end at once, and
             // waits at its exit only until this record is handled.
-            let reading = self.start_readings.take(pid, p.pin.as_deref());
+            let reading = self.start_readings.reading(pid, p.pin.as_deref());
             p.translator.program_started(h.ts_ns, id, reading);
             if pid == self.pid && p.images == 1 {
                 return;
@@ -2188,7 +2269,7 @@ impl Reader {
             return;
         };
         let pin = mlv_proc::target::Pin::new(pid).ok().map(Arc::new);
-        let reading = self.start_readings.take(pid, pin.as_deref());
+        let reading = self.start_readings.reading(pid, pin.as_deref());
         let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), self.clock, Source::Agent);
         let mut translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
@@ -2196,10 +2277,11 @@ impl Reader {
             .with_symbolizer(symbols.sender());
         translator.program_started(h.ts_ns, id, reading);
         let started = process_state(pid).map(|(t, _)| t);
-        let mut p = Proc::new(tx, translator, Some(symbols), started, pin);
+        let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
         p.images = 1;
         p.id = id;
         p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: true }));
+        p.held.extend(self.follow_to_exit(pid, pin));
         self.procs.insert(pid, p);
     }
 
@@ -2298,6 +2380,8 @@ impl Reader {
         }
         let gone: Vec<u32> =
             self.procs.keys().copied().filter(|&p| p != self.pid && (dead.contains(&p) || !self.alive(p))).collect();
+        // What a copy at its exit came to is there before a process goes on.
+        self.take_copies();
         for pid in gone {
             // Its rings were given back above: their counters are in its
             // record now, with what it cost and lost since the last report.
@@ -2593,7 +2677,7 @@ mod tests {
     fn readings_at_programs_starts_take_a_tenth_of_the_time() {
         let t = Instant::now();
         let ms = Duration::from_millis;
-        let mut r = StartReadings::new(t);
+        let mut r = Share::new(t);
         assert!(r.allows(t));
         r.spend(ms(250));
         // 150 ms in debt: paid off by 1.5 s, not before.

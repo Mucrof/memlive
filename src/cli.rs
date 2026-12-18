@@ -525,6 +525,13 @@ pub(super) struct PollArgs {
     /// takes.
     #[arg(long)]
     pub(super) no_heap_walk: bool,
+    /// Do not look for leaks as the program exits. Otherwise memlive holds
+    /// the program at its exit while it copies the memory the program wrote,
+    /// its threads stopped for 100 ms at most, and tells which blocks nothing
+    /// pointed to any more. It needs the preload agent, and a program that
+    /// calls exit or returns from main.
+    #[arg(long)]
+    pub(super) no_leak_scan: bool,
 }
 
 /// The options of a session with the interface (`attach`, `top` and `run`):
