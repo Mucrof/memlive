@@ -297,7 +297,7 @@ pub fn names_in_file(file: &mapped::MappedFile, offsets: &[u64]) -> Vec<Option<F
 }
 
 /// How a frame that nothing names reads: as its return address.
-fn address(a: u64) -> FrameName {
+pub(crate) fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()
 }
 
@@ -467,7 +467,7 @@ fn names_elsewhere(
 /// answer stands, with its files, lines and inlined functions, under the
 /// table's name, which can be the fuller; elsewhere the symbol table's
 /// name, or none, is taken.
-fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
+pub(crate) fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
     match symbol_at(symbolizer, path, offset, true)? {
         (0, named) => {
             let (_, table) = symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0)?;

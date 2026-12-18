@@ -42,6 +42,16 @@ pub mod x86_64 {
     /// The frame pointer's number in the call frame information (rbp).
     pub const DWARF_FRAME_POINTER: u16 = 6;
 
+    /// The numbers of [`REGISTER_NAMES`] in the call frame information.
+    pub const DWARF_REGISTERS: [u16; 16] = [0, 3, 2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+    /// The number there of a function's return address, which is in no
+    /// register: the first one after them.
+    pub const DWARF_RETURN_ADDRESS: u16 = 16;
+
+    /// The number there of the instruction pointer.
+    pub const DWARF_INSTRUCTION_POINTER: u16 = 16;
+
     /// The registers a function keeps for its caller, by their numbers in
     /// the call frame information: rbx, rbp and r12 to r15.
     pub const DWARF_CALLEE_SAVED: [u16; 6] = [3, 6, 12, 13, 14, 15];
@@ -100,6 +110,18 @@ pub mod aarch64 {
 
     /// The frame pointer's number in the call frame information (x29).
     pub const DWARF_FRAME_POINTER: u16 = 29;
+
+    /// The numbers of [`REGISTER_NAMES`] in the call frame information.
+    pub const DWARF_REGISTERS: [u16; 32] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        30, 31,
+    ];
+
+    /// The number there of a function's return address: the link register's.
+    pub const DWARF_RETURN_ADDRESS: u16 = 30;
+
+    /// The number there of the instruction pointer.
+    pub const DWARF_INSTRUCTION_POINTER: u16 = 32;
 
     /// The registers a function keeps for its caller, by their numbers in
     /// the call frame information: x19 to x29.
@@ -195,6 +217,8 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(native::REGISTER_NAMES[native::STACK_POINTER], sp);
+        assert_eq!(native::DWARF_REGISTERS[native::STACK_POINTER], native::DWARF_STACK_POINTER);
+        assert!(native::DWARF_CALLEE_SAVED.contains(&native::DWARF_FRAME_POINTER));
         assert_eq!(register_names(native::NAME), &native::REGISTER_NAMES[..]);
     }
 

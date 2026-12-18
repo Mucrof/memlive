@@ -16,6 +16,7 @@ pub mod btf;
 pub mod calibrate;
 mod calls;
 pub mod cfi;
+pub mod corestack;
 mod demangle;
 mod exits;
 pub mod frameless;

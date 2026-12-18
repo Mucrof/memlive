@@ -27,3 +27,4 @@ rustc-demangle = "0.1"
 [dev-dependencies]
 mlv-proc.workspace = true
 mlv-testkit.workspace = true
+proptest = "1"

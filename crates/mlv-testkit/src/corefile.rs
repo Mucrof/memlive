@@ -2,9 +2,16 @@
 //! write them, of a program of two threads that a null pointer ended. A test
 //! changes what it needs, or writes the file cut short or damaged.
 
+use std::path::Path;
+
 pub const PAGE: u64 = 4096;
 /// This machine's number in an ELF header.
 pub const MACHINE: u16 = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
+/// The numbers of the stack pointer, the frame pointer and a function's return
+/// address in the call frame information.
+pub const SP: u8 = if cfg!(target_arch = "aarch64") { 31 } else { 7 };
+pub const FP: u8 = if cfg!(target_arch = "aarch64") { 29 } else { 6 };
+pub const RETURNS: u8 = if cfg!(target_arch = "aarch64") { 30 } else { 16 };
 /// The flags of a program header: readable, writable, executable.
 pub const R: u32 = 4;
 pub const W: u32 = 2;
@@ -113,6 +120,37 @@ impl Image {
         }
         out
     }
+
+    /// The bytes it has of the program's memory at `addr`, to be changed.
+    pub fn at(&mut self, addr: u64) -> &mut [u8] {
+        let load = self.loads.iter_mut().find(|l| (l.start..l.start + l.bytes.len() as u64).contains(&addr));
+        let load = load.expect("memory the file holds");
+        &mut load.bytes[(addr - load.start) as usize..]
+    }
+
+    /// Sets register `n` of thread `tid`, by its number in the kernel's `struct
+    /// user_regs_struct`.
+    pub fn set_register(&mut self, tid: u32, n: usize, value: u64) {
+        let of_thread = |b: &[u8]| b[32..36] == tid.to_le_bytes();
+        let (.., b) = self.notes.iter_mut().find(|(_, kind, b)| *kind == 1 && of_thread(b)).expect("the thread's note");
+        put(b, 112 + 8 * n, &value.to_le_bytes());
+    }
+}
+
+/// Calls `f` with the path of a file that holds `bytes`, and removes it.
+pub fn with_file<T>(bytes: &[u8], f: impl FnOnce(&Path) -> T) -> T {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    struct Temp(std::path::PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let name = format!("memlive-made-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
+    let file = Temp(std::env::temp_dir().join(name));
+    std::fs::write(&file.0, bytes).expect("writing a file for the test");
+    f(&file.0)
 }
 
 /// `struct elf_prstatus` of thread `tid` that got `signal`, with its
@@ -203,6 +241,115 @@ pub fn program(id: u8, code: u8) -> Vec<u8> {
     b.resize(2 * PAGE as usize, code);
     b.resize(4 * PAGE as usize, 0xdd);
     b
+}
+
+/// A function of a made program, for its call frame information.
+#[derive(Clone)]
+pub struct Function {
+    /// Where its code is, in the file's own addresses.
+    pub start: u32,
+    pub len: u32,
+    /// How it keeps its frame: the instructions of its entry.
+    pub keeps: Vec<u8>,
+    /// It is the code that a signal's handler returns to.
+    pub signal: bool,
+}
+
+/// How a function keeps its frame whose caller's stack pointer is `size` bytes
+/// above its own, with its return address in the last eight of them.
+pub fn frame(size: u8) -> Vec<u8> {
+    vec![0x0c, SP, size, 0x80 | RETURNS, 1]
+}
+
+/// How a function does that keeps a frame pointer: it points to the caller's,
+/// which lies below the return address.
+pub fn frame_by_pointer() -> Vec<u8> {
+    vec![0x0c, FP, 16, 0x80 | FP, 2, 0x80 | RETURNS, 1]
+}
+
+/// How a thread's first function does: it has no return address.
+pub fn first_frame() -> Vec<u8> {
+    vec![0x0c, SP, 8, 0x07, RETURNS]
+}
+
+/// Puts the call frame information of `functions`, given in address order, into
+/// the first page of the program `file` (see [`program`]): with the table of
+/// them that linkers make, or with section headers that name it, as programs
+/// linked statically have it.
+pub fn add_functions(file: &mut Vec<u8>, functions: &[Function], table: bool) {
+    const TABLE: usize = 0x400;
+    const ENTRIES: usize = 0x600;
+    let mut entries: Vec<u8> = Vec::new();
+    let mut add = |id: u32, contents: &[u8]| {
+        let at = entries.len();
+        let len = (4 + contents.len()).next_multiple_of(8) + 4;
+        entries.extend((len as u32).to_le_bytes());
+        // An entry names its common one by the distance back to it.
+        entries.extend(if id == u32::MAX { 0 } else { at as u32 + 4 - id }.to_le_bytes());
+        entries.extend(contents);
+        entries.resize(at + 4 + len, 0);
+        at
+    };
+    // Addresses relative to where they stand, in four bytes.
+    let common = |extends: &[u8]| {
+        let mut b = vec![1];
+        b.extend(extends);
+        b.extend([0, 1, 0x78, RETURNS, 1, 0x1b, 0x0c, SP, if cfg!(target_arch = "aarch64") { 0 } else { 8 }]);
+        b
+    };
+    let common = [add(u32::MAX, &common(b"zR")), add(u32::MAX, &common(b"zRS"))];
+    let mut pairs = Vec::new();
+    for f in functions {
+        let mut b = vec![0; 4];
+        b.extend(f.len.to_le_bytes());
+        b.push(0);
+        b.extend(&f.keeps);
+        let at = add(common[usize::from(f.signal)] as u32, &b);
+        pairs.push((f.start, at));
+    }
+    for &(start, at) in &pairs {
+        put(&mut entries, at + 8, &start.wrapping_sub((ENTRIES + at + 8) as u32).to_le_bytes());
+    }
+    // An entry of no length ends them.
+    entries.extend([0; 4]);
+    assert!(ENTRIES + entries.len() <= PAGE as usize, "more functions than the first page has room for");
+    put(file, ENTRIES, &entries);
+    // The first part then reaches to its page's end.
+    let first = program_header(1, R, 0, 0, PAGE, PAGE);
+    put(file, 64 + 56, &first);
+    if table {
+        let mut b = vec![1, 0x1b, 0x03, 0x3b];
+        b.extend(((ENTRIES - TABLE - 4) as u32).to_le_bytes());
+        b.extend((pairs.len() as u32).to_le_bytes());
+        for (start, at) in pairs {
+            b.extend(start.wrapping_sub(TABLE as u32).to_le_bytes());
+            b.extend(((ENTRIES - TABLE + at) as u32).to_le_bytes());
+        }
+        put(file, TABLE, &b);
+        put(file, 56, &6u16.to_le_bytes());
+        put(
+            file,
+            64 + 5 * 56,
+            &program_header(0x6474_e550, R, TABLE as u64, TABLE as u64, b.len() as u64, b.len() as u64),
+        );
+        return;
+    }
+    let names = file.len() as u64;
+    file.extend(b"\0.eh_frame\0.shstrtab\0");
+    file.resize(file.len().next_multiple_of(8), 0);
+    let headers = file.len() as u64;
+    put(file, 40, &headers.to_le_bytes());
+    for v in [(58, 64u16), (60, 3), (62, 2)] {
+        put(file, v.0, &v.1.to_le_bytes());
+    }
+    for (name, address, at, len) in
+        [(0u32, 0, 0, 0), (1, ENTRIES as u64, ENTRIES as u64, entries.len() as u64), (11, 0, names, 21)]
+    {
+        let mut b = vec![0; 64];
+        put(&mut b, 0, &name.to_le_bytes());
+        put(&mut b, 16, &words(&[address, at, len]));
+        file.extend(b);
+    }
 }
 
 /// A core file as the kernel writes it, of a program of two threads killed by a

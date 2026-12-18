@@ -1,0 +1,34 @@
+//! Prints the call stack of every thread of a core file, with the place and the
+//! function of each frame, and where a stack ends, why.
+//!
+//! Usage: corestack FILE
+
+use std::io::{BufWriter, Write};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use mlv_proc::corefile::CoreFile;
+use mlv_trace::corestack::{CoreNames, CoreUnwinder};
+
+fn main() -> Result<()> {
+    let path = std::env::args_os().nth(1).context("usage: corestack FILE")?;
+    let core = CoreFile::open(path.as_ref())?;
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let t0 = Instant::now();
+    let mut unwinder = CoreUnwinder::new(&core);
+    let stacks: Vec<_> = core.threads.iter().map(|t| unwinder.walk(t)).collect();
+    eprintln!("followed in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+    let mut names = CoreNames::new(&core);
+    for (t, stack) in core.threads.iter().zip(&stacks) {
+        writeln!(out, "thread {}", t.tid)?;
+        for (i, f) in stack.frames.iter().enumerate() {
+            let place = core.mapping(f.ip).map(|m| format!("{}+{:#x}", m.file_name(), f.ip.wrapping_sub(m.bias)));
+            let (size, place) = (f.end.saturating_sub(f.sp), place.as_deref().unwrap_or("nowhere"));
+            let function = names.name(f);
+            writeln!(out, "frame {i} {:#x} {:#x} {:?} {size} {place} {}", f.ip, f.sp, f.kind, function.function())?;
+        }
+        writeln!(out, "end {}", stack.cut.as_deref().unwrap_or("outermost"))?;
+    }
+    eprintln!("and named in {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+    Ok(())
+}

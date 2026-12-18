@@ -149,6 +149,14 @@ pub struct CoreMapping {
     /// this core file from 1, as it does not give their own, and `perms` has
     /// `access`'s unknown ones as they most likely were.
     pub vma: Vma,
+    /// Where the file it is of was loaded: the address of that file's first
+    /// byte, the nearest at or below this mapping. None for a mapping of no
+    /// file, or of one whose start is not mapped.
+    pub loaded: Option<u64>,
+    /// What was added to the file's own addresses, those that `addr2line` and
+    /// a disassembler have, when it was loaded: nothing for a program built
+    /// for a fixed address.
+    pub bias: u64,
     pub access: Access,
     /// Bytes whose contents are in the core file.
     pub held: u64,
@@ -156,6 +164,15 @@ pub struct CoreMapping {
     pub from_file: u64,
     /// Why the others are not known, if there are others.
     pub missing: Option<Missing>,
+}
+
+impl CoreMapping {
+    /// The last part of its name, as messages have it: `libc.so.6`, `[vdso]`,
+    /// `[anon]`.
+    pub fn file_name(&self) -> &str {
+        let name = self.vma.display_name();
+        name.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(name)
+    }
 }
 
 /// An open core file.
@@ -182,6 +199,9 @@ pub struct CoreFile {
     pub missing: Vec<String>,
     /// glibc's malloc in the program, or why its heap cannot be walked.
     pub glibc: Result<Glibc, String>,
+    /// The bits of a return address that sign it, which are no part of the
+    /// address: some 64-bit ARM processors sign them (pointer authentication).
+    pub signature: u64,
     memory: CoreMemory,
 }
 
@@ -356,6 +376,7 @@ fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes) -> CoreFile {
     // The files it mapped, known by the first page each has in the core file.
     let bare = CoreMemory::new(src.clone(), Arc::default(), parts.clone());
     let bases = Bases::find(&bare, &notes.files);
+    bases.give_places(&mut mappings);
     bases.give_access(&mut mappings);
     let mut open = 0;
     let on_disk: Vec<Result<MappedFile, OnDisk>> = notes
@@ -413,6 +434,7 @@ fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes) -> CoreFile {
         files,
         missing,
         glibc,
+        signature: notes.signature,
         memory,
     }
 }
@@ -442,7 +464,7 @@ fn mappings(segments: &[Segment], notes: &Notes, names: &[Arc<str>], read_told: 
         let kind = classify(perms, inode, name.as_deref());
         let offset = f.map_or(0, |f| f.offset + (start - f.start));
         let vma = Vma { start, end, perms, offset, dev: (0, 0), inode, name, kind };
-        out.push(CoreMapping { vma, access, held: 0, from_file: 0, missing: None });
+        out.push(CoreMapping { vma, loaded: None, bias: start, access, held: 0, from_file: 0, missing: None });
     };
     let (mut segments, mut files) = (segments.iter().peekable(), notes.files.iter().peekable());
     let mut at = 0;
@@ -575,12 +597,22 @@ fn remove(parts: &mut Vec<Part>, holes: &[(u64, u64)]) {
     }
 }
 
-/// Where the core file has the first bytes of the files the program had mapped,
-/// and what tells each file from another there.
+/// Where the first bytes of the files the program had mapped were, and what
+/// the core file has there.
 struct Bases {
-    at: BTreeMap<u32, Vec<(u64, Option<Identity>)>>,
+    /// By the file's number, in address order.
+    at: BTreeMap<u32, Vec<Base>>,
     /// The programs and libraries whose first bytes it has.
     elf: BTreeSet<u32>,
+}
+
+/// One place where a file was loaded.
+struct Base {
+    start: u64,
+    /// What was added to the file's own addresses.
+    bias: u64,
+    /// What tells the file from another, where the core file has it.
+    identity: Option<Identity>,
 }
 
 impl Bases {
@@ -591,7 +623,8 @@ impl Bases {
                 let inside = at.checked_add(buf.len() as u64).is_some_and(|end| end <= f.end - f.start);
                 inside && mem.read(f.start + at, buf) == Ok(buf.len())
             };
-            out.at.entry(f.file).or_default().push((f.start, Identity::read(&read)));
+            let bias = f.start.wrapping_sub(elf::first_address(&read).unwrap_or(0));
+            out.at.entry(f.file).or_default().push(Base { start: f.start, bias, identity: Identity::read(&read) });
             let mut magic = [0u8; 4];
             if read(0, &mut magic) && &magic == b"\x7fELF" {
                 out.elf.insert(f.file);
@@ -602,7 +635,23 @@ impl Bases {
 
     /// What tells `file` from another, where the core file has it.
     fn identity(&self, file: u32) -> Option<&Identity> {
-        self.at.get(&file)?.iter().find_map(|(_, id)| id.as_ref())
+        self.at.get(&file)?.iter().find_map(|base| base.identity.as_ref())
+    }
+
+    /// The place that the part of `file` mapped at `addr` belongs to: of a file
+    /// loaded twice, the copy that begins right below.
+    fn of(&self, file: u32, addr: u64) -> Option<&Base> {
+        let bases = self.at.get(&file)?;
+        bases[..bases.partition_point(|base| base.start <= addr)].last()
+    }
+
+    /// Notes for each part of a file where that was loaded.
+    fn give_places(&self, mappings: &mut [CoreMapping]) {
+        for m in mappings.iter_mut().filter(|m| m.vma.inode != 0) {
+            let base = self.of(m.vma.inode as u32 - 1, m.vma.start);
+            m.loaded = base.map(|base| base.start);
+            m.bias = base.map_or(m.vma.start.wrapping_sub(m.vma.offset), |base| base.bias);
+        }
     }
 
     /// Whether `file` is a program or a library. The writer of a core file
@@ -617,10 +666,9 @@ impl Bases {
     /// headers, which the core file has.
     fn give_access(&self, mappings: &mut [CoreMapping]) {
         for m in mappings.iter_mut().filter(|m| m.vma.inode != 0 && !m.access.is_known()) {
-            let Some(bases) = self.at.get(&(m.vma.inode as u32 - 1)) else { continue };
-            // A file loaded twice: the copy that begins right below.
-            let Some((base, Some(id))) = bases.iter().rev().find(|(b, _)| *b <= m.vma.start) else { continue };
-            let Some(loaded) = id.permissions(*base, m.vma.start, m.vma.offset) else { continue };
+            let Some(base) = self.of(m.vma.inode as u32 - 1, m.vma.start) else { continue };
+            let Some(id) = &base.identity else { continue };
+            let Some(loaded) = id.permissions(base.start, m.vma.start, m.vma.offset) else { continue };
             let known = &mut m.access;
             known.read.get_or_insert(loaded.read);
             known.write.get_or_insert(loaded.write);

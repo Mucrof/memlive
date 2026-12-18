@@ -1292,6 +1292,7 @@ dependencies = [
  "mlv-proc",
  "mlv-testkit",
  "object 0.40.0",
+ "proptest",
  "rustc-demangle",
 ]
 

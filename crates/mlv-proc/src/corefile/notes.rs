@@ -23,6 +23,8 @@ const NT_SIGINFO: u32 = 0x5349_4749;
 const NT_FILE: u32 = 0x4649_4c45;
 #[cfg(target_arch = "aarch64")]
 const NT_ARM_TLS: u32 = 0x401;
+#[cfg(target_arch = "aarch64")]
+const NT_ARM_PAC_MASK: u32 = 0x406;
 
 /// Threads read at most: Linux has at most 4 million processes and threads in
 /// all, and 32 768 by default; a file can claim any number.
@@ -71,6 +73,8 @@ pub(super) struct Notes {
     /// page, gdb's a byte.
     pub(super) file_unit: Option<u64>,
     auxv: Vec<(u64, u64)>,
+    /// The bits of a return address that sign it, the same for every thread.
+    pub(super) signature: u64,
     /// gdb left a note of its own.
     pub(super) gdb: bool,
     /// The notes were read to their end.
@@ -130,6 +134,12 @@ impl Notes {
                     if let Some(t) = out.threads.last_mut().filter(|_| b.len() >= 8) {
                         t.regs.tp = u64_at(&b, 0);
                     }
+                }
+                // The mask of data addresses, then that of code's.
+                #[cfg(target_arch = "aarch64")]
+                (b"LINUX", NT_ARM_PAC_MASK) if out.signature == 0 => {
+                    let b = note.contents(src, 16)?;
+                    out.signature = if b.len() == 16 { u64_at(&b, 8) } else { 0 };
                 }
                 (b"GDB", _) => out.gdb = true,
                 _ => {}

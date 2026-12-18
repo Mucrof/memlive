@@ -422,23 +422,37 @@ pub(super) struct Identity {
 /// Program headers of a program or library read at most.
 const MAX_FILE_SEGMENTS: usize = 256;
 
+/// The program headers of a program or library, read through `read`, which
+/// fills a buffer from an offset of the file and says whether it could. `None`
+/// for a file that is not ELF, or whose headers cannot be read.
+fn program_headers(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Vec<u8>> {
+    let mut h = [0u8; HEADER];
+    if !read(0, &mut h) || &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
+        return None;
+    }
+    let (at, entry, count) = (u64_at(&h, 32), u16_at(&h, 54) as usize, u16_at(&h, 56) as usize);
+    if entry != PROGRAM_HEADER || count == 0 || count > MAX_FILE_SEGMENTS {
+        return None;
+    }
+    let mut program_headers = vec![0u8; count * PROGRAM_HEADER];
+    read(at, &mut program_headers).then_some(program_headers)
+}
+
+/// The address that a program or library itself gives its first page: 0, but
+/// for a program built for a fixed address. `read` is as [`program_headers`]
+/// takes it.
+pub(super) fn first_address(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64> {
+    let headers = program_headers(read)?;
+    let mut headers = headers.as_chunks::<PROGRAM_HEADER>().0.iter();
+    let first = headers.find(|p| u32_at(*p, 0) == PT_LOAD && u64_at(*p, 8) < 4096)?;
+    Some(u64_at(first, 16) & !4095)
+}
+
 impl Identity {
-    /// Reads it through `read`, which fills a buffer from an offset of the
-    /// file and says whether it could. `None` for a file that is not ELF, or
-    /// has no build ID, or not where it can be read.
+    /// Reads it through `read`, as [`program_headers`] takes it. `None` for a
+    /// file that is not ELF, or has no build ID, or not where it can be read.
     pub(super) fn read(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Identity> {
-        let mut h = [0u8; HEADER];
-        if !read(0, &mut h) || &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
-            return None;
-        }
-        let (at, entry, count) = (u64_at(&h, 32), u16_at(&h, 54) as usize, u16_at(&h, 56) as usize);
-        if entry != PROGRAM_HEADER || count == 0 || count > MAX_FILE_SEGMENTS {
-            return None;
-        }
-        let mut program_headers = vec![0u8; count * PROGRAM_HEADER];
-        if !read(at, &mut program_headers) {
-            return None;
-        }
+        let program_headers = program_headers(read)?;
         let build_id = program_headers
             .as_chunks::<PROGRAM_HEADER>()
             .0
