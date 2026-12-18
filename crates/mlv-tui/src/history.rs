@@ -572,13 +572,13 @@ impl Timeline {
                 }
                 let first = (c0 - start as u128) / bw;
                 let last = ((c1 - start as u128).div_ceil(bw)).min(self.events.len() as u128);
-                let events: f64 = (first..last)
-                    .map(|b| {
-                        let (b0, b1) = (start as u128 + b * bw, start as u128 + (b + 1) * bw);
-                        let overlap = b1.min(c1).saturating_sub(b0.max(c0));
-                        self.events[b as usize] as f64 * overlap as f64 / bw as f64
-                    })
-                    .sum();
+                let shares = (first..last).map(|b| {
+                    let (b0, b1) = (start as u128 + b * bw, start as u128 + (b + 1) * bw);
+                    let overlap = b1.min(c1).saturating_sub(b0.max(c0));
+                    self.events[b as usize] as f64 * overlap as f64 / bw as f64
+                });
+                // Not `sum`, which gives -0 for no bucket at all.
+                let events = shares.fold(0.0, |sum, share| sum + share);
                 events / ((c1 - c0) as f64 / 1e9)
             })
             .collect()
@@ -869,6 +869,10 @@ mod tests {
         let rates = tl.event_rates(0, 2 * b, 4);
         assert_eq!(rates, [10.0, 10.0, 30.0, 30.0].map(per_second), "per second, a bucket shared by two columns");
         assert_eq!(tl.event_rates(0, 2 * b, 1), [per_second(20.0)]);
+        // Past the last bucket there are none: 0, and not -0, which would
+        // show its sign.
+        let after = tl.event_rates(4 * b, 6 * b, 1)[0];
+        assert!(after == 0.0 && after.is_sign_positive(), "{after}");
         // A session longer than the buckets can count doubles them.
         tl.observe(&free(FIRST_BUCKET_NS * MAX_BUCKETS as u64));
         assert_eq!(tl.bucket_ns, 2 * FIRST_BUCKET_NS);
