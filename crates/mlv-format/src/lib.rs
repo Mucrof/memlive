@@ -1,6 +1,6 @@
 //! The `.mlvr` recording format.
 //!
-//! - [`file`]: the on-disk layout, the [`Writer`] and the [`Reader`],
+//! - [`mod@file`]: the on-disk layout, the [`Writer`] and the [`Reader`],
 //!   including recovery of files whose writer crashed;
 //! - [`codec`]: how events and keyframes are encoded and compressed;
 //! - [`origin`]: who wrote a recording, which every build reads whatever
