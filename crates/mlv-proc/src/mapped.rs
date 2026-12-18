@@ -142,9 +142,10 @@ pub fn parse(maps: &[u8]) -> Vec<Mapping> {
 }
 
 /// The mappings of process `pid`, through a thread that shows them (see
-/// [`crate::target::memory_thread`]).
+/// [`crate::target::memory_thread`]): all of them, or none once the process
+/// has exited (see [`crate::target::read_whole`]).
 pub fn read(pid: u32) -> io::Result<Vec<Mapping>> {
-    Ok(parse(&std::fs::read(crate::target::memory_file(pid, "maps"))?))
+    Ok(parse(&crate::target::read_whole(crate::target::memory_file(pid, "maps"))?))
 }
 
 /// Whether a file of this name is a C library: glibc's (`libc.so.6`, or

@@ -37,8 +37,44 @@ pub enum MapsRead {
 /// named in Latin-1, a thread renamed by the program): bytes that are not
 /// become U+FFFD, rather than the whole file failing to read.
 pub fn read_text(path: impl AsRef<std::path::Path>) -> io::Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    fs::read(path).map(into_text)
+}
+
+fn into_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Reads `path`, the `maps` or `smaps` of a thread, whole or not at all.
+///
+/// The kernel gives these files out about a page at a time. When the memory
+/// they show goes meanwhile, as the process exits or executes another
+/// program, they end there, without an error. What was read is then the
+/// start of the list, its lowest addresses, and looks like all of it: taken
+/// for whole, it says that every mapping after it is gone.
+///
+/// An open file stays with the memory it was opened on. A read from its
+/// start that still gives something, made after the last one, so tells that
+/// the memory was there throughout. Where it gives nothing, the file is
+/// opened again, twice at most: it shows the program executed since, or is
+/// empty once the process has exited.
+pub fn read_whole(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
+    for _ in 0..3 {
+        if let Some(list) = rest_if_whole(&fs::File::open(&path)?, Vec::new())? {
+            return Ok(list);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// `list`, what was read of `file` so far, with the rest of it; `None` if the
+/// memory the file shows went before the last of it was read (see
+/// [`read_whole`]).
+fn rest_if_whole(mut file: &fs::File, mut list: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+    file.read_to_end(&mut list)?;
+    let whole = list.is_empty() || file.read_at(&mut [0], 0).is_ok_and(|n| n > 0);
+    Ok(whole.then_some(list))
 }
 
 fn proc_path(pid: u32, file: &str) -> PathBuf {
@@ -94,24 +130,36 @@ pub fn memory_dir(pid: u32) -> PathBuf {
 }
 
 /// Reads `file`, one of the files of process `pid` in /proc that show its
-/// memory: the main thread's first, which costs nothing more while the main
-/// thread runs. While what was read does not `show` the memory, the same
-/// file of the thread [`memory_thread`] chooses is read. That thread may
-/// exit in turn: then another is chosen, twice at most. Returns what was
-/// read last.
-fn read_memory_file(pid: u32, file: &str, shows: impl Fn(&str) -> bool) -> io::Result<String> {
-    let mut read = read_text(proc_path(pid, file));
+/// memory, with `read`: the main thread's first, which costs nothing more
+/// while the main thread runs. While what was read does not `show` the
+/// memory, the same file of the thread [`memory_thread`] chooses is read.
+/// That thread may exit in turn: then another is chosen, twice at most.
+/// Returns what was read last.
+fn read_memory_file(
+    pid: u32,
+    file: &str,
+    read: impl Fn(PathBuf) -> io::Result<String>,
+    shows: impl Fn(&str) -> bool,
+) -> io::Result<String> {
+    let mut text = read(proc_path(pid, file));
     for _ in 0..3 {
-        if read.as_deref().is_ok_and(&shows) {
+        if text.as_deref().is_ok_and(&shows) {
             break;
         }
         let tid = memory_thread(pid);
         if tid == pid {
             break;
         }
-        read = read_text(thread_path(pid, tid, file));
+        text = read(thread_path(pid, tid, file));
     }
-    read
+    text
+}
+
+/// The text of `file`, the `maps` or `smaps` of process `pid`, through a
+/// thread that shows them (see [`memory_thread`]) and whole (see
+/// [`read_whole`]); empty once the process has exited.
+fn read_list(pid: u32, file: &str) -> io::Result<String> {
+    read_memory_file(pid, file, |path| read_whole(path).map(into_text), |text| !text.trim().is_empty())
 }
 
 /// Explains an I/O error from `/proc/<pid>/...` in terms of what the user
@@ -136,7 +184,8 @@ pub fn read_status(pid: u32) -> Result<Status> {
 /// [`memory_thread`] chooses once the main thread's status has none (see
 /// there). Its name and state are then that thread's.
 pub fn read_memory_status(pid: u32) -> Result<Status> {
-    let text = read_memory_file(pid, "status", |s| s.contains("\nVmRSS:")).map_err(|e| explain(pid, "status", e))?;
+    let text = read_memory_file(pid, "status", read_text, |s| s.contains("\nVmRSS:"))
+        .map_err(|e| explain(pid, "status", e))?;
     Ok(parse_status(&text))
 }
 
@@ -163,9 +212,8 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
     if status.tgid != 0 && status.tgid != pid {
         bail!("{pid} is a thread of process {}; attach to the process instead", status.tgid);
     }
-    let shows = |text: &str| !text.trim().is_empty();
-    let maps = read_memory_file(pid, "maps", shows).map_err(|e| explain(pid, "maps", e))?;
-    if !shows(&maps) && !matches!(status.state, 'Z' | 'X') {
+    let maps = read_list(pid, "maps").map_err(|e| explain(pid, "maps", e))?;
+    if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
         bail!("{pid} ({}) is a kernel thread and has no user address space", status.name);
     }
     // The arguments are in the program's memory: read through a thread
@@ -193,10 +241,16 @@ pub fn read_exe(pid: u32) -> Option<PathBuf> {
     })
 }
 
+/// The text of process `pid`'s `maps`: every mapping, or nothing once the
+/// process has exited (see [`read_list`]).
+pub fn read_maps_text(pid: u32) -> io::Result<String> {
+    read_list(pid, "maps")
+}
+
 /// The mappings of process `pid`, through a thread that shows them (see
 /// [`memory_thread`]).
 pub fn read_maps(pid: u32) -> Result<MapsRead> {
-    match read_memory_file(pid, "maps", |text| !text.trim().is_empty()) {
+    match read_maps_text(pid) {
         Ok(text) if text.trim().is_empty() => Ok(MapsRead::Gone),
         Ok(text) => parse_maps(&text).map(MapsRead::Live),
         Err(e) if matches!(e.raw_os_error(), Some(libc::ESRCH) | Some(libc::ENOENT)) => Ok(MapsRead::Gone),
@@ -205,9 +259,9 @@ pub fn read_maps(pid: u32) -> Result<MapsRead> {
 }
 
 /// What each mapping of process `pid` uses, through a thread that shows
-/// it (see [`memory_thread`]).
+/// it (see [`memory_thread`]); nothing once the process has exited.
 pub fn read_smaps(pid: u32) -> Result<Vec<VmaUsage>> {
-    let text = read_memory_file(pid, "smaps", |text| !text.trim().is_empty()).map_err(|e| explain(pid, "smaps", e))?;
+    let text = read_list(pid, "smaps").map_err(|e| explain(pid, "smaps", e))?;
     Ok(parse_smaps(&text))
 }
 
@@ -732,8 +786,8 @@ pub fn can_read_memory(pid: u32) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
 
-    /// `leader-exits`, killed and reaped however the test ends: its other
-    /// thread rests for ever.
+    /// `leader-exits`, or another program a test starts, killed and reaped
+    /// however the test ends: the first's other thread rests for ever.
     pub(crate) struct LeaderExits(pub(crate) std::process::Child);
 
     impl Drop for LeaderExits {
@@ -772,6 +826,56 @@ pub(crate) mod tests {
             while !zombie() {
                 assert!(std::time::Instant::now() < deadline, "the main thread did not end");
                 std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// A list of mappings is read whole or not at all. The kernel ends it
+    /// early, without an error, when the program exits while it is read, or
+    /// executes another one, whose own list is read then.
+    #[test]
+    fn a_list_of_mappings_cut_short_is_not_taken_for_whole() {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (line, then) in [("", "runs on"), ("exit\n", "exits"), ("exec sleep 1000\n", "executes another")] {
+            for file in ["maps", "smaps"] {
+                let mut command = std::process::Command::new("sh");
+                command.args(["-c", "read line; eval \"$line\"; read line"]).stdin(std::process::Stdio::piped());
+                let mut child = LeaderExits(command.spawn().expect("starting sh"));
+                let pid = child.0.id();
+                let state = |c: &str| read_text(proc_path(pid, "stat")).is_ok_and(|s| s.contains(&format!(") {c} ")));
+                wait("sh waits for its line", &|| {
+                    state("S") && std::env::current_exe().is_ok_and(|test| read_exe(pid).is_some_and(|exe| exe != test))
+                });
+                let sh = read_exe(pid);
+                let all = read_text(proc_path(pid, file)).unwrap();
+                // The start of the list, then the rest once the program did
+                // what the line says.
+                let list = fs::File::open(proc_path(pid, file)).unwrap();
+                let mut start = vec![0; 100];
+                (&list).read_exact(&mut start).unwrap();
+                child.0.stdin.as_mut().unwrap().write_all(line.as_bytes()).unwrap();
+                match then {
+                    "exits" => wait("sh exits", &|| state("Z")),
+                    "executes another" => wait("sh executes sleep", &|| state("S") && read_exe(pid) != sh),
+                    _ => {}
+                }
+                let read = rest_if_whole(&list, start).unwrap().map(into_text);
+                let expected = (then == "runs on").then(|| all.clone());
+                assert_eq!(read, expected, "{file} of a program that {then}");
+                // Read from here on: what the process maps now.
+                let now = read_list(pid, file).unwrap();
+                match then {
+                    "runs on" => assert_eq!(now, all),
+                    "exits" => assert_eq!(now, ""),
+                    _ => assert!(now != all && now.contains("[stack]"), "{now}"),
+                }
             }
         }
     }

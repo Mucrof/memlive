@@ -752,7 +752,10 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         });
         if !rests {
             st.smaps_read = Some((signs, Instant::now()));
+            // None is read once the process has exited: the model keeps the
+            // last sample, rather than take every mapping to use nothing.
             if let Ok(usage) = target::read_smaps(pid)
+                && !usage.is_empty()
                 && st.usage_due(&usage, cpu, remapped)
             {
                 events.push(ev(Body::Usage(usage)));

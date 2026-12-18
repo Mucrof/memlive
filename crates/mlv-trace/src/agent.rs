@@ -797,7 +797,7 @@ fn load(
 /// are read through a thread that shows them (see
 /// `mlv_proc::target::memory_thread`), as everywhere in this file.
 fn agent_mapped_at(pid: u32, addr: u64) -> bool {
-    let Ok(maps) = crate::read_text(mlv_proc::target::memory_file(pid, "maps")) else { return false };
+    let Ok(maps) = mlv_proc::target::read_maps_text(pid) else { return false };
     maps.lines().any(|l| {
         let Some((s, e)) = l.split_whitespace().next().and_then(|r| r.split_once('-')) else { return false };
         let (Ok(s), Ok(e)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else { return false };
@@ -847,7 +847,7 @@ fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<V
 
 /// The dynamic loader's code in process `pid`.
 fn loader_code(pid: u32) -> Option<(u64, u64)> {
-    let maps = crate::read_text(mlv_proc::target::memory_file(pid, "maps")).ok()?;
+    let maps = mlv_proc::target::read_maps_text(pid).ok()?;
     maps.lines().find_map(|l| {
         let mut f = l.split_whitespace();
         let (range, perms) = (f.next()?, f.next()?);
@@ -2329,7 +2329,7 @@ impl Reader {
         // are empty once it has exited while others run on. Empty maps
         // tell no exec, which leaves the new program's: the process is
         // ending, its memory let go.
-        let Ok(maps) = crate::read_text(mlv_proc::target::memory_file(self.pid, "maps")) else { return };
+        let Ok(maps) = mlv_proc::target::read_maps_text(self.pid) else { return };
         if maps.trim().is_empty() || maps.contains("memlive-agent-rings") {
             return;
         }

@@ -786,7 +786,7 @@ fn trampoline_due(read: &mut StdHashMap<u32, u64>, pid: u32, cpu: Option<u64>) -
 /// The page holding the kernel's return trampoline for uprobes in `pid`
 /// (`[uprobes]` in its maps), once the kernel made it (at the first hit).
 fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
-    let maps = read_text(format!("/proc/{pid}/maps")).ok()?;
+    let maps = mlv_proc::target::read_maps_text(pid).ok()?;
     let line = maps.lines().find(|l| l.ends_with("[uprobes]"))?;
     let (s, e) = line.split_whitespace().next()?.split_once('-')?;
     Some([u64::from_str_radix(s, 16).ok()?, u64::from_str_radix(e, 16).ok()?])
