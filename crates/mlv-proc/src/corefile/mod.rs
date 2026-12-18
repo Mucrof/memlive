@@ -48,7 +48,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ use mlv_core::units::format_size;
 use mlv_core::vma::{Perms, Vma, classify};
 
 use self::elf::{Headers, Identity, Segment, Source};
+use self::files::Search;
 pub use self::files::{FileInfo, OnDisk};
 pub use self::memory::CoreMemory;
 use self::memory::{Part, Place};
@@ -210,6 +211,12 @@ impl CoreFile {
     /// this machine's 64-bit programs, saying what it is, and for a compressed
     /// one, with the command that unpacks it.
     pub fn open(path: &Path) -> Result<CoreFile> {
+        CoreFile::open_with(path, &[])
+    }
+
+    /// The same, with the directories in `named` looked through for the program
+    /// and its libraries before the paths they had.
+    pub fn open_with(path: &Path, named: &[PathBuf]) -> Result<CoreFile> {
         // Looked at before it is opened: opening a FIFO waits for its writer.
         if !std::fs::metadata(path)?.is_file() {
             bail!("not a regular file");
@@ -223,7 +230,7 @@ impl CoreFile {
         if let Some(size) = notes.aux(AT_PAGESZ).filter(|&s| s != 4096) {
             bail!("the program's pages have {size} bytes, and memlive reads programs with pages of 4096 bytes only");
         }
-        Ok(build(Arc::new(src), &headers, notes))
+        Ok(build(Arc::new(src), &headers, notes, Search::new(named, path)))
     }
 
     /// The program's memory, as far as it is known.
@@ -263,7 +270,7 @@ impl CoreFile {
     /// The file that a mapping's `vma.inode` numbers, when the one here is the
     /// very file the program had; the error says why it is not taken.
     pub fn file(&self, number: u64) -> std::io::Result<MappedFile> {
-        match self.file_info(number).map(|info| info.on_disk.why_not()) {
+        match self.file_info(number).map(FileInfo::why_not) {
             Some(Some(why)) => Err(std::io::Error::other(why)),
             Some(None) => self.memory.file(number as usize - 1).expect("it was opened").try_clone(),
             None => Err(std::io::Error::other("the core file names no such file")),
@@ -343,7 +350,7 @@ fn mapping_at(mappings: &[CoreMapping], addr: u64) -> Option<&CoreMapping> {
 }
 
 /// Puts together what the headers and notes say.
-fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes) -> CoreFile {
+fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes, mut search: Search<'_>) -> CoreFile {
     let writer = match notes.file_unit {
         _ if notes.gdb || headers.sections => Writer::Gdb,
         Some(4096) => Writer::Kernel,
@@ -378,25 +385,20 @@ fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes) -> CoreFile {
     let bases = Bases::find(&bare, &notes.files);
     bases.give_places(&mut mappings);
     bases.give_access(&mut mappings);
-    let mut open = 0;
-    let on_disk: Vec<Result<MappedFile, OnDisk>> = notes
-        .names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| match bases.identity(i as u32) {
-            Some(identity) => files::open_same(name, identity, &mut open),
-            None if bases.is_program(i as u32) => Err(OnDisk::NoBuildId),
-            None => Err(OnDisk::Data),
-        })
-        .collect();
+    let mut on_disk: Vec<Option<MappedFile>> = Vec::with_capacity(names.len());
+    let mut files: Vec<FileInfo> = Vec::with_capacity(names.len());
+    for (i, path) in notes.names.iter().enumerate() {
+        let (file, is, elsewhere) = match bases.identity(i as u32) {
+            Some(identity) => search.find(path, identity),
+            None if bases.is_program(i as u32) => (None, OnDisk::NoBuildId, None),
+            None => (None, OnDisk::Data, None),
+        };
+        on_disk.push(file);
+        files.push(FileInfo { name: names[i].clone(), on_disk: is, elsewhere });
+    }
+    let on_disk = Arc::new(on_disk);
     add_file_parts(&mut parts, &mappings, &headers.segments, &on_disk);
     count_parts(&mut mappings, &parts, &lost, &headers.segments, src.size());
-    let files = names
-        .iter()
-        .zip(&on_disk)
-        .map(|(name, d)| FileInfo { name: name.clone(), on_disk: d.as_ref().err().cloned().unwrap_or(OnDisk::Same) })
-        .collect();
-    let on_disk: Arc<Vec<Option<MappedFile>>> = Arc::new(on_disk.into_iter().map(Result::ok).collect());
     let memory = CoreMemory::new(src.clone(), on_disk.clone(), parts);
 
     let program = [AT_PHDR, AT_ENTRY]
@@ -414,7 +416,7 @@ fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes) -> CoreFile {
         Some(info) if info.number == t.signal => info.clone(),
         _ => Signal::bare(t.signal),
     });
-    let missing = missing(&src, headers, &notes, &mappings, &lost);
+    let missing = missing(&src, headers, &notes, &mappings, &lost, &files);
     let threads: Vec<StoppedThread> = notes.threads.iter().map(|t| t.regs).collect();
     let (pid, name) = notes.process.take().unwrap_or_default();
     let name = match (name.is_empty(), program) {
@@ -718,7 +720,7 @@ fn add_file_parts(
     parts: &mut Vec<Part>,
     mappings: &[CoreMapping],
     segments: &[Segment],
-    on_disk: &[Result<MappedFile, OnDisk>],
+    on_disk: &[Option<MappedFile>],
 ) {
     // The writer leaves out a file's pages the program changed, too, where it is
     // told to leave out private memory (`/proc/PID/coredump_filter`). Then no
@@ -732,7 +734,7 @@ fn add_file_parts(
     }
     for m in mappings.iter().filter(|m| m.vma.inode != 0 && m.access.write == Some(false)) {
         let v = &m.vma;
-        let Some(Ok(file)) = on_disk.get(v.inode as usize - 1) else { continue };
+        let Some(Some(file)) = on_disk.get(v.inode as usize - 1) else { continue };
         // What its segment says the core file has of it is the core file's to
         // give, though it may end before that.
         let held = segment_of(segments, v.start).map_or(v.start, |s| s.start + s.file_len);
@@ -818,6 +820,7 @@ fn missing(
     notes: &Notes,
     mappings: &[CoreMapping],
     lost: &[(u64, u64)],
+    files: &[FileInfo],
 ) -> Vec<String> {
     let mut out = Vec::new();
     // Bytes of each reason, and the mappings they are in.
@@ -870,6 +873,23 @@ fn missing(
         out.push("it holds no threads: their registers and the signal are not known".into());
     } else if !notes.whole {
         out.push("its notes end early: some threads or files may be missing".into());
+    }
+    // Programs and libraries alone: a file of data has no code to miss.
+    let mut not_here =
+        files.iter().filter(|f| matches!(f.on_disk, OnDisk::Another | OnDisk::Gone | OnDisk::NotRead(_)));
+    if let Some(first) = not_here.next() {
+        let name = String::from_utf8_lossy(files::file_name(first.name.as_bytes()));
+        out.push(match not_here.count() {
+            0 => format!(
+                "the code of {name} is not known: {}; --files DIR looks for it in DIR",
+                first.why_not().unwrap_or_default()
+            ),
+            n => format!(
+                "the code of {name} and {n} other{} is not known: their files here are others, or not there; --files DIR \
+                 looks for them in DIR",
+                if n == 1 { "" } else { "s" }
+            ),
+        });
     }
     out
 }

@@ -6,6 +6,7 @@
 //! write.
 #![cfg(feature = "collect")]
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -60,6 +61,10 @@ impl Drop for Session {
 
 impl Session {
     fn open(file: &Path) -> Session {
+        Session::open_with(file, &[])
+    }
+
+    fn open_with(file: &Path, options: &[&OsStr]) -> Session {
         let (mut master, mut slave) = (0, 0);
         let size = libc::winsize { ws_row: 44, ws_col: 140, ws_xpixel: 0, ws_ypixel: 0 };
         // SAFETY: valid out-pointers; the descriptors are owned below. Both
@@ -77,6 +82,7 @@ impl Session {
             .env("MEMLIVE_GRAPHICS", "off")
             .arg("core")
             .arg(file)
+            .args(options)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
@@ -139,7 +145,7 @@ fn the_first_screen_says_what_happened() {
     let mut session = Session::open(&file);
     session.wait_for(&["SIGSEGV", "(11)", "0x10", "SEGV_MAPERR", "12", "prog+0x1008", "0x7f0000002000", "core.11"]);
     // Its program is not there to say where the stack goes on.
-    session.wait_for(&["called", "known:", "prog:", "read:"]);
+    session.wait_for(&["called", "known:", "prog:", "path", "here"]);
     session.leave();
 }
 
@@ -177,6 +183,31 @@ fn a_cut_file_and_one_without_a_signal_open_too() {
     let mut session = Session::open(&dir.file("gdb", &image.bytes()));
     session.wait_for(&["signal:", "gdb", "stopped"]);
     session.leave();
+}
+
+/// A program that is not at its path is found in a directory given with
+/// `--files`, which the first screen names where it is missing, and Help says
+/// where it was. What is no directory is refused.
+#[test]
+fn the_program_is_looked_for_where_the_user_says() {
+    let dir = Dir::new("files");
+    let core = dir.file("core", &kernel(b"/no/such/prog").bytes());
+    let mut session = Session::open(&core);
+    session.wait_for(&["SIGSEGV", "--files"]);
+    session.leave();
+    let build = dir.0.join("build");
+    std::fs::create_dir(&build).unwrap();
+    let there = dir.file("build/prog", &program(1, 0xc3));
+    let mut session = Session::open_with(&core, &["--files".as_ref(), build.as_ref()]);
+    session.wait_for(&["SIGSEGV"]);
+    session.terminal.write_all(b"8").unwrap();
+    session.wait_for(&["code", "read", there.to_str().unwrap()]);
+    session.leave();
+    let options = [core.as_os_str(), "--files".as_ref(), there.as_ref()];
+    let refused = Command::new(MEMLIVE).arg("core").args(options).stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{said}");
+    assert!(said.contains("--files takes directories, and ") && said.contains("build/prog is none"), "{said}");
 }
 
 /// Clears the signal of every thread.

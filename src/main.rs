@@ -233,7 +233,7 @@ fn run_command() -> Result<()> {
             remote::view(&socket, record, no_dvr, rewind_limit)
         }
         #[cfg(feature = "collect")]
-        Command::Core { file } => corefile::open(&file),
+        Command::Core { file, files } => corefile::open(&file, &files),
         Command::Replay { files, site_rule: _ } => replay(&files),
         Command::Export { file, format, at, range, output, site_rule: _ } => export(&file, format, at, range, output),
         #[cfg(feature = "collect")]

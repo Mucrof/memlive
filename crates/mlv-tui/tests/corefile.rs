@@ -174,6 +174,7 @@ fn session() -> App {
             "r15",
         ],
         missing: vec!["cut short: the file ends at 10 MiB of the 72 MiB its headers name".into()],
+        elsewhere: vec!["demo: /home/me/cores/demo".into()],
     })
 }
 
@@ -1177,7 +1178,14 @@ fn help_starts_with_the_core_file() {
     let mut app = session();
     press(&mut app, KeyCode::Char('?'));
     let s = render(&mut app, 100, 60);
-    for text in ["This core file", "core.4242, written by the kernel", "what happened", "cut short", "?? on the map"] {
+    for text in [
+        "This core file",
+        "core.4242, written by the kernel",
+        "what happened",
+        "cut short",
+        "code read from demo: /home/me/cores/demo",
+        "?? on the map",
+    ] {
         assert!(s.contains(text), "{text:?} in\n{s}");
     }
     assert!(s.contains("who allocated a ") && s.contains("                 block and when"), "wrapped, not cut:\n{s}");

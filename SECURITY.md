@@ -104,13 +104,17 @@ an entry of the unwind information they come from. Of what glibc said before
 it ended the program, at most 1 KiB is read, and shown as the program's other
 text is.
 
-A core file names the program and the libraries it had mapped, and `memlive
-core` looks those paths up on this machine, for the code the core file
-leaves out and the names of functions. A path can lead anywhere you may
+A core file names the program and the libraries it had mapped. For the code
+the core file leaves out and the names of functions, `memlive core` looks
+those paths up on this machine, and their names in the core file's own
+directory and in those given with `--files`. A path can lead anywhere you may
 read. Only a regular file of at most 1 GiB is opened, and only its ELF
 headers are read unless its build ID and program headers are those the core
-file holds. `memlive core` needs no root: there is no reason to run it with
-sudo.
+file holds. That tells one build from another, but not a genuine file from
+one made to look like it: a library that someone sends along with a core file
+is as much their data as the core file is, and is read with the same care.
+
+`memlive core` needs no root: there is no reason to run it with sudo.
 
 ## What memlive writes as root
 

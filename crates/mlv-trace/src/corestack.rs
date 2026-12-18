@@ -915,7 +915,7 @@ impl<'a> CoreUnwinder<'a> {
         }
         // The file's own reason, if it is not the very one, is why its parts
         // cannot be read.
-        let why_not = self.core.file_info(mapping.vma.inode).and_then(|f| f.on_disk.why_not());
+        let why_not = self.core.file_info(mapping.vma.inode).and_then(|f| f.why_not());
         let why_not =
             why_not.map_or_else(|| format!("{name} has no unwind information"), |why| format!("{name}: {why}"));
         let module = Module::with_table(&self.pages, base, mapping.bias);
@@ -1251,7 +1251,7 @@ mod tests {
         assert_eq!(stack.cut, None);
         assert_eq!(places(&stack), [(CODE, TOP, TOP + 24), (inside(2), TOP + 24, TOP + 32)]);
         let stack = walk(&image(Path::new("/no/such/prog")));
-        assert!(stack.cut.unwrap().starts_with("prog: the file at its path was not read"));
+        assert!(stack.cut.unwrap().starts_with("prog: no file is at its path here"));
         assert_eq!(stack.frames.len(), 1);
     }
 

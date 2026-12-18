@@ -7,15 +7,15 @@
 //! up already: all that takes longer the larger the program is.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use mlv_core::heap::StackId;
 use mlv_core::{Body, Collector, Event, Layers, Message, Source, fault};
-use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, Missing, Writer};
+use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, FileInfo, Missing, OnDisk, Writer};
 use mlv_proc::heapwalk;
 use mlv_proc::stop::REGISTER_NAMES;
 use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
@@ -41,9 +41,13 @@ const CHUNKS_BY_DEFAULT: u64 = 1 << 24;
 /// pointer is in no mapping: a thread out of stack has it below its last page.
 const NEAR_THE_STACK: u64 = 1 << 20;
 
-/// Opens the core file at `path` and shows it until the user leaves.
-pub(super) fn open(path: &Path) -> Result<()> {
-    let core = CoreFile::open(path).with_context(|| format!("opening {}", path.display()))?;
+/// Opens the core file at `path` and shows it until the user leaves. The
+/// program and its libraries are looked for in the directories `named` too.
+pub(super) fn open(path: &Path, named: &[PathBuf]) -> Result<()> {
+    if let Some(other) = named.iter().find(|dir| !dir.is_dir()) {
+        bail!("--files takes directories, and {} is none", other.display());
+    }
+    let core = CoreFile::open_with(path, named).with_context(|| format!("opening {}", path.display()))?;
     mlv_tui::run_with(Processes::new(vec![session(Arc::new(core), path)]), None)
 }
 
@@ -236,7 +240,14 @@ fn view(core: &CoreFile, path: &Path) -> CoreView {
         threads: threads.collect(),
         registers: &REGISTER_NAMES,
         missing: core.missing.clone(),
+        elsewhere: core.files.iter().filter_map(read_from).collect(),
     }
+}
+
+/// Where the code of `file` is read from, if that is not its own path.
+fn read_from(file: &FileInfo) -> Option<String> {
+    let place = file.elsewhere.as_ref().filter(|_| file.on_disk == OnDisk::Same)?;
+    Some(format!("{}: {}", file.name.rsplit('/').next().unwrap_or_default(), place.display()))
 }
 
 /// The signal, the address it names, and what that means.
@@ -347,7 +358,7 @@ impl Reasons {
             Missing::LeftOut => {
                 // A program's code can be read from its file, if that is there.
                 let file = core.file_info(m.vma.inode).filter(|_| !m.vma.perms.write);
-                match file.and_then(|f| f.on_disk.why_not()) {
+                match file.and_then(|f| f.why_not()) {
                     Some(why) => format!("left out; {why}"),
                     None => "left out of the core file".into(),
                 }
@@ -534,7 +545,7 @@ mod tests {
         assert_eq!(view.file, "core.1");
         let code = view.mapping(CODE).unwrap();
         assert_eq!((code.bias, code.access()), (PROGRAM, "r-x"));
-        let why = "left out; the file at its path was not read: No such file or directory (os error 2)";
+        let why = "left out; no file is at its path here";
         assert_eq!(code.missing.as_deref(), Some(why));
         assert_eq!(view.mapping(HEAP + 8).unwrap().bias, HEAP);
     }

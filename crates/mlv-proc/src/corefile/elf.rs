@@ -448,6 +448,28 @@ pub(super) fn first_address(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64
     Some(u64_at(first, 16) & !4095)
 }
 
+/// Whether a file holds the debug information of a program or library without
+/// its code: its section headers then say that the code has no contents there.
+/// Some tools leave the program headers in it as the program has them. `read`
+/// is as [`program_headers`] takes it.
+pub(super) fn is_debug_information_alone(read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
+    const SECTION_HEADER: usize = 64;
+    const NO_CONTENTS: u32 = 8;
+    const CODE: u64 = 4;
+    let mut h = [0u8; HEADER];
+    if !read(0, &mut h) || u16_at(&h, 58) as usize != SECTION_HEADER {
+        return false;
+    }
+    let (at, count) = (u64_at(&h, 40), u64::from(u16_at(&h, 60)));
+    let section = |i: u64| {
+        let mut b = [0u8; SECTION_HEADER];
+        at.checked_add(i * SECTION_HEADER as u64).is_some_and(|at| read(at, &mut b)).then_some(b)
+    };
+    // Code comes before all that can be left out, so among the first sections.
+    let mut code = (0..count.min(256)).map_while(section).filter(|s| u64_at(s, 8) & CODE != 0);
+    code.any(|s| u32_at(&s, 4) == NO_CONTENTS)
+}
+
 impl Identity {
     /// Reads it through `read`, as [`program_headers`] takes it. `None` for a
     /// file that is not ELF, or has no build ID, or not where it can be read.

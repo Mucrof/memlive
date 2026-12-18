@@ -501,6 +501,7 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     story.extend(core.start_text());
     field("what happened", story);
     field("messages", app.session_ledger().notes().iter().map(|n| n.text.to_string()).collect());
+    field("code read from", core.elsewhere.clone());
     let texts = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect();
     field("not known", texts(&[NEVER_HELD]));
     if core.omits {

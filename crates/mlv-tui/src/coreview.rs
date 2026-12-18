@@ -55,6 +55,9 @@ pub struct CoreView {
     pub registers: &'static [&'static str],
     /// What the file lacks though it should have it, each in a sentence.
     pub missing: Vec<String>,
+    /// The program's files that were found at other paths than it had them at,
+    /// each with where: "libz.so.1.3.1: /home/me/cores/libz.so.1".
+    pub elsewhere: Vec<String>,
 }
 
 /// What a core file tells of a mapping.

@@ -269,10 +269,21 @@ Examples:
   gcore -o dump 1234; memlive core dump.1234
                                           a running program, as it is now
   coredumpctl dump -o core; memlive core core
-                                          the latest crash systemd kept")]
+                                          the latest crash systemd kept
+  memlive core core --files ~/build       the program and its libraries are there")]
     Core {
         /// The core file.
         file: PathBuf,
+        /// Look in DIR for the program and its libraries, which hold the code
+        /// and the names that the core file lacks: for a crash on another
+        /// machine, or of a program that was rebuilt, or whose debug
+        /// information is in another copy. They can be right in DIR, or under
+        /// the paths they had, as in a copy of that machine's file system.
+        /// Repeat it for several. The paths they had and the core file's own
+        /// directory are looked through without it. Only the very files are
+        /// taken: their build IDs tell.
+        #[arg(long, value_name = "DIR")]
+        files: Vec<PathBuf>,
     },
     /// Replay recordings made with --record or `memlive record`.
     ///

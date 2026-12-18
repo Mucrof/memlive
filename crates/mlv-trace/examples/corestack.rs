@@ -2,9 +2,11 @@
 //! function of each frame, and where a stack ends, why; first what glibc said
 //! before it ended the program, if it did.
 //!
-//! Usage: corestack FILE
+//! Usage: corestack FILE [DIR...]
+//! The program and its libraries are looked for in each DIR too.
 
 use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -13,8 +15,9 @@ use mlv_trace::corestack::{CoreNames, CoreUnwinder};
 use mlv_trace::lastwords::last_words;
 
 fn main() -> Result<()> {
-    let path = std::env::args_os().nth(1).context("usage: corestack FILE")?;
-    let core = CoreFile::open(path.as_ref())?;
+    let mut args = std::env::args_os().skip(1).map(PathBuf::from);
+    let path = args.next().context("usage: corestack FILE [DIR...]")?;
+    let core = CoreFile::open_with(&path, &args.collect::<Vec<_>>())?;
     let mut out = BufWriter::new(std::io::stdout().lock());
     if let Some(words) = last_words(&core) {
         writeln!(out, "glibc said {words}")?;

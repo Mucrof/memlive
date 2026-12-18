@@ -899,13 +899,29 @@ nothing. Three things are shown as they are known:
   says ("from its file's headers").
 - **Contents that are not known** are drawn `??`, and the inspector and the
   hex view say why. Core files leave out the code and constants of programs
-  and libraries. memlive reads those from the file at the same path, but
-  only if it is the very one: with the build ID and the program headers that
-  the core file holds. After an upgrade, or on another machine, they stay
-  unknown.
+  and libraries, and memlive reads those from the files themselves, as the
+  next part says.
 - **Addresses** where a file of gdb's lists no mapping are called *unlisted*,
   not unmapped: gdb leaves out the kernel's own pages (`[vvar]`) and memory
   the program marked not to be dumped, without a word.
+
+**The program's and libraries' files** hold the code, the names of functions
+and the unwind information. memlive looks for them at the paths they had, and
+beside the core file, and takes only the very ones: with the build ID and the
+program headers that the core file holds. After an upgrade, or on another
+machine, name the directories that have them:
+
+```
+memlive core core.1234 --files ~/build --files ~/rootfs
+```
+
+A file can be right in such a directory, by its name or the shorter one that
+programs ask for it by (`libz.so.1` for `libz.so.1.3.1`), or under the path it
+had, as in a copy of that machine's file system. These directories come before
+the paths: a copy of the same build that was not stripped is the very file too,
+and names functions and lines that the installed one cannot. Where a file is
+not here, or is another, the panel and Help say so, and what needs it stays
+unknown.
 
 **Where core files come from:**
 

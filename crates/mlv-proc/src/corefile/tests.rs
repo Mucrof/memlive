@@ -38,6 +38,12 @@ impl Drop for Temp {
     }
 }
 
+/// What the file itself lacks: the program it is of has no file here in most
+/// tests, which it says too.
+fn lacks(core: &CoreFile) -> Vec<&str> {
+    core.missing.iter().map(String::as_str).filter(|text| !text.starts_with("the code of prog is not known")).collect()
+}
+
 fn line(m: &CoreMapping) -> String {
     format!("{:x}-{:x} {} {}", m.vma.start, m.vma.end, m.access, m.vma.name.as_deref().unwrap_or("-"))
 }
@@ -51,7 +57,8 @@ fn a_kernels_core_file_is_read_as_it_is() {
     assert_eq!(core.writer, Writer::Kernel);
     assert_eq!((core.pid, &*core.name, core.arguments.as_deref()), (11, "prog", Some("prog --crash")));
     assert_eq!(core.program.as_deref(), Some("/no/such/prog"));
-    assert_eq!(core.missing, Vec::<String>::new());
+    let missing = "the code of prog is not known: no file is at its path here; --files DIR looks for it in DIR";
+    assert_eq!(core.missing, [missing]);
     let lines: Vec<String> = core.mappings.iter().map(line).collect();
     assert_eq!(
         lines,
@@ -92,7 +99,7 @@ fn a_kernels_core_file_is_read_as_it_is() {
     let mut whole = vec![0u8; 4 * PAGE as usize];
     assert_eq!(mem.read(HEAP + PAGE, &mut whole), Ok(PAGE as usize), "up to the mapping's end");
     assert_eq!(core.mapping(PROGRAM + PAGE).unwrap().missing, Some(Missing::LeftOut));
-    assert_eq!(core.files[0].on_disk, OnDisk::NotRead("No such file or directory (os error 2)".into()));
+    assert_eq!(core.files[0].on_disk, OnDisk::Gone);
 }
 
 /// Bytes the core file leaves out come from the program's file only while that
@@ -116,6 +123,74 @@ fn a_mapped_file_is_read_only_if_it_is_the_very_one() {
     put(&mut moved, 64 + 2 * 56 + 8, &(2 * PAGE).to_le_bytes());
     assert_eq!(code(&moved), (OnDisk::Another, None), "its code at another place");
     assert_eq!(code(b"not a program"), (OnDisk::Another, None));
+}
+
+/// The very file is found in a directory named for it, right there or under the
+/// path the program had it at, and beside the core file, by the name a library
+/// is linked under too. One of its name that is another is passed over, and
+/// told where none is the right one.
+#[test]
+fn a_mapped_file_is_looked_for_in_other_directories() {
+    let root = std::env::temp_dir().join(format!("mlv-core-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let file = |path: &str, bytes: &[u8]| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    };
+    let (right, wrong) = (program(1, 0xc3), program(2, 0xcc));
+    file("cores/core", &kernel(b"/gone/lib/libdemo.so.1.2 (deleted)").bytes());
+    let open = |named: &[&str]| {
+        let named: Vec<PathBuf> = named.iter().map(|dir| root.join(dir)).collect();
+        let core = CoreFile::open_with(&root.join("cores/core"), &named).unwrap();
+        let mut b = [0u8; 1];
+        let code = core.memory().read(PROGRAM + PAGE, &mut b).map(|_| b[0]).ok();
+        let info = &core.files[0];
+        let place = info.elsewhere.as_ref().map(|p| p.strip_prefix(&root).unwrap().to_str().unwrap().to_string());
+        assert_eq!(core.file(1).is_ok(), code.is_some());
+        assert_eq!(core.missing.is_empty(), code.is_some(), "{:?}", core.missing);
+        (info.on_disk.clone(), place, code, info.why_not())
+    };
+    let found = |place: &str| (OnDisk::Same, Some(place.to_string()), Some(0xc3), None);
+
+    assert_eq!(open(&[]), (OnDisk::Gone, None, None, Some("no file is at its path here".into())));
+    file("cores/libdemo.so.1.2", &wrong);
+    let why = format!("no file is at its path here, and {} is another", root.join("cores/libdemo.so.1.2").display());
+    assert_eq!(open(&["none"]), (OnDisk::Gone, Some("cores/libdemo.so.1.2".into()), None, Some(why)));
+    // Beside the core file, under the name programs ask for.
+    file("cores/libdemo.so.1", &right);
+    assert_eq!(open(&[]), found("cores/libdemo.so.1"));
+    // A directory that is named goes first, and the next one after one with
+    // another file.
+    file("flat/libdemo.so.1.2", &right);
+    file("old/libdemo.so.1.2", &wrong);
+    assert_eq!(open(&["old", "none", "flat"]), found("flat/libdemo.so.1.2"));
+    // A copy of the program's file system, whose links lead to places in it.
+    file("root/usr/lib/libdemo.so.1.2", &right);
+    std::os::unix::fs::symlink("/usr", root.join("root/gone")).unwrap();
+    assert_eq!(open(&["root", "flat"]), found("root/gone/lib/libdemo.so.1.2"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A file of debug information split off a program is not taken for it, though
+/// some tools leave the program headers in it as they were: its code is not
+/// there.
+#[test]
+fn debug_information_alone_is_not_the_program() {
+    let with_section = |kind: u32| {
+        let mut file = program(1, 0xc3);
+        let at = file.len();
+        let mut code = [0u8; 64];
+        put(&mut code, 4, &kind.to_le_bytes());
+        put(&mut code, 8, &6u64.to_le_bytes());
+        file.extend([0; 64]);
+        file.extend(code);
+        put(&mut file, 40, &(at as u64).to_le_bytes());
+        put(&mut file, 58, &[64, 0, 2, 0]);
+        let on_disk = Temp::new(&file);
+        Temp::new(&kernel(on_disk.0.to_str().unwrap().as_bytes()).bytes()).open().files[0].on_disk.clone()
+    };
+    assert_eq!((with_section(1), with_section(8)), (OnDisk::Same, OnDisk::Another));
 }
 
 /// A file of data is told from a program by what the core file has of them, the
@@ -215,13 +290,13 @@ fn stacks_gdb_could_not_read_are_missing_not_zeros() {
     assert_eq!(core.memory().read(THREADS + PAGE, &mut b), Ok(4));
     assert!(core.memory().read(THREADS + PAGE + GDB_PIECE, &mut b).is_err());
     assert_eq!(
-        core.missing,
+        lacks(&core),
         ["gdb could not read 2 MiB of the program and wrote zeros instead: the stack of one thread among them"]
     );
     assert_eq!(core.signal, None, "a program that gdb only looked at got no signal");
     // With its control block there, the zeros are zeros.
     let core = with(THREADS + PAGE + 0x100);
-    assert_eq!((core.missing.len(), core.mapping(tp).unwrap().missing), (0, None));
+    assert_eq!((lacks(&core).len(), core.mapping(tp).unwrap().missing), (0, None));
 }
 
 /// A file cut short opens with what it has, and says what is missing; memory
@@ -234,13 +309,13 @@ fn a_core_file_cut_short_opens_with_what_it_has() {
     let stack = core.mapping(STACK).unwrap();
     assert_eq!((stack.missing, stack.held), (Some(Missing::CutOff), 0));
     assert!(core.memory().read(STACK, &mut [0u8; 8]).is_err());
-    assert_eq!(core.missing.len(), 1, "{:?}", core.missing);
-    assert!(core.missing[0].contains("cut short") && core.missing[0].contains("missing"), "{:?}", core.missing);
+    let [lack] = lacks(&core)[..] else { panic!("{:?}", core.missing) };
+    assert!(lack.contains("cut short") && lack.contains("missing"), "{lack}");
     // Wherever it ends, it opens or is refused in words.
     for end in (0..whole.len()).step_by(97) {
         let file = Temp::new(&whole[..end]);
         match CoreFile::open(&file.0) {
-            Ok(core) => assert!(!core.missing.is_empty(), "cut at {end}"),
+            Ok(core) => assert!(!lacks(&core).is_empty(), "cut at {end}"),
             Err(e) => assert!(end < 64 + 56, "cut at {end}: {e:#}"),
         }
     }
@@ -317,14 +392,15 @@ fn mappings_that_cannot_be_are_left_out() {
         let mut bad = bytes.clone();
         put(&mut bad, heap + field, &value.to_le_bytes());
         let core = Temp::new(&bad).open();
-        assert!(core.mappings.len() >= sane - 1 && core.missing.len() == 1, "{field} {value:#x}: {:?}", core.missing);
-        assert!(core.missing[0].contains("damaged"), "{:?}", core.missing);
+        assert!(core.mappings.len() >= sane - 1, "{field} {value:#x}");
+        let [lack] = lacks(&core)[..] else { panic!("{field} {value:#x}: {:?}", core.missing) };
+        assert!(lack.contains("damaged"), "{lack}");
         assert!(core.mappings.windows(2).all(|w| w[0].vma.end <= w[1].vma.start));
     }
     // More program headers than the file can hold: those it has are read.
     put(&mut bytes, 56, &0xfffeu16.to_le_bytes());
     let core = Temp::new(&bytes).open();
-    assert!(core.mappings.len() >= sane && !core.missing.is_empty());
+    assert!(core.mappings.len() >= sane && !lacks(&core).is_empty());
 }
 
 /// Notes that claim more than the file holds are not believed: neither their
