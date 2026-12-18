@@ -537,7 +537,7 @@ impl App {
             footprint: Default::default(),
             served: false,
             mappings: MappingsTab { selected: 0, sort: SortKey::Address },
-            threads: ThreadsTab { selected: 0, arenas: Default::default() },
+            threads: ThreadsTab { selected: 0, in_stack: None, registers: false, arenas: Default::default() },
             sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },
             malloc: MallocTab { selected: 0 },
             inspector: InspectorView::default(),

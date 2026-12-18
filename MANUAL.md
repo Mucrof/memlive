@@ -832,11 +832,19 @@ the program nor gdb.
 
 **What happened comes first.** In the timeline's place, a panel says which
 signal ended the program, the address it names and what that means, which
-thread got it, and the code that thread was in, with its file and line
-where the program has debug information. The map starts at that address if
-memory is mapped there. Nothing is at a null or wild pointer: the map then
-starts at the thread's stack, which holds the variables and callers that
-led to it (`x` shows the bytes). `E` goes back there.
+thread got it, the code that thread was in, and what had called that, with
+files and lines where the program has debug information. Where a library
+ended the program, its own functions are counted, and the one the program had
+called is named, then the program's:
+
+```
+called by 7 functions of libc.so.6 ← __assert_fail ← load config.c:24 ← main app.c:31
+```
+
+The map starts at the signal's address if memory is mapped there. Nothing is at
+a null or wild pointer: the map then starts at the thread's stack, which
+holds the variables and callers that led to it (`x` shows the bytes). `E`
+goes back there.
 
 **What works as on a live program:**
 
@@ -849,9 +857,30 @@ led to it (`x` shows the bytes). `E` goes back there.
 - who points at a block (`p`) and the leak scan (`R`);
 - `g`, for addresses, mappings and functions.
 
-The Threads tab lists every thread with the code it was in, the one that
-got the signal first, and the registers of the one selected with what they
-point to.
+**The Threads tab** lists every thread, the one that got the signal first,
+with the function it was in and the first of the program's own that had
+called it. Below are the call stack and the registers of the thread
+selected, with what those point to.
+
+- The stack has a row for each function, inlined ones too, numbered as gdb
+  numbers them, with the place in the program or library (`libc.so.6+0x9cf2`,
+  as `addr2line` takes it), the instruction's address, and the size of its
+  frame. The program's first own function is bold, those of the C and C++
+  libraries are dim. A recursion is one row with its rounds
+  (`2031 × parse_list json.c:80`), so what led to a full stack is in sight.
+  *a signal* stands where the kernel had called a handler for one.
+- `l` goes into the stack, `j` and `k` choose a function, Enter shows its
+  frame on the map, `h` goes back. Where the terminal has no room for both,
+  `r` shows the registers in the stack's place.
+- On a stack, the inspector says whose frame the cursor is in, on the map and
+  in the hex view, and whether its return address is there. On a narrow
+  terminal the lines under the map name the function.
+
+The stacks are exact, not guessed: memlive follows them with the unwind
+information that compilers put into programs and libraries, through signal
+handlers and from a call of a bad pointer too. Where that or a part of the
+stack is missing, the stack ends with the reason, such as a library that was
+replaced since, and the panel's line of callers with a `?`.
 
 **What no core file says**, memlive does not show: which pages were in RAM,
 the names of the threads but for the main one, which code allocated a

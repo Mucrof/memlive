@@ -3,13 +3,13 @@
 //!
 //! The reader (`mlv_proc::corefile`) says what the file holds; here that is put
 //! into the events and words the interface takes. The heap is walked, and the
-//! code the threads were in is named, with the interface up already: both take
-//! longer the larger the program is.
+//! threads' stacks are followed and their functions named, with the interface
+//! up already: all that takes longer the larger the program is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use anyhow::{Context, Result};
@@ -18,6 +18,8 @@ use mlv_core::{Body, Collector, Event, Layers, Message, Source, fault};
 use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, Missing, Writer};
 use mlv_proc::heapwalk;
 use mlv_proc::stop::REGISTER_NAMES;
+use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
+use mlv_tui::corestack::{CoreFrame, CoreStack};
 use mlv_tui::coreview::{CoreMap, CoreThread, CoreView};
 use mlv_tui::{App, Processes, TargetSummary};
 
@@ -64,9 +66,13 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
         .with_pointer_scanner(Arc::new(core.pointers()))
         .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_core(core.clone())));
     app.ingest(Message::Events(events(&core)));
-    let app = app.with_core(view(&core, path));
+    let view = view(&core, path);
+    let walked: Vec<_> = view.threads.iter().map(|t| t.walked.clone()).collect();
+    let app = app.with_core(view);
     let (tx, rx) = mpsc::sync_channel(mlv_core::event::PIPELINE_DEPTH);
-    beside(Collector::Symbols, "mlv-names", core.clone(), tx.clone(), name_code);
+    beside(Collector::Symbols, "mlv-stacks", core.clone(), tx.clone(), move |core, out| {
+        follow_stacks(core, &walked, out);
+    });
     beside(Collector::Walker, "mlv-walk", core, tx, walk);
     (app, rx)
 }
@@ -79,7 +85,7 @@ fn beside(
     name: &str,
     core: Arc<CoreFile>,
     out: SyncSender<Message>,
-    work: fn(&CoreFile, &SyncSender<Message>),
+    work: impl FnOnce(&CoreFile, &SyncSender<Message>) + Send + 'static,
 ) {
     let failed = out.clone();
     let run = move || {
@@ -90,22 +96,21 @@ fn beside(
     }
 }
 
-/// What the model is made of: the mappings, the threads with their stack
-/// pointers, and the code each was in as a call stack of one frame.
+/// What the model is made of: the mappings, and the threads with their stack
+/// pointers.
 fn events(core: &CoreFile) -> Vec<Event> {
     let event = |body| Event::new(MOMENT, Source::ProcPoll, body);
     let mut out: Vec<Event> = core.mappings.iter().map(|m| event(Body::map(m.vma.clone()))).collect();
-    for (i, t) in core.threads.iter().enumerate() {
+    for t in &core.threads {
         // The main thread's name is the only one a core file has.
         let name = if t.tid == core.pid { core.name.clone() } else { "".into() };
         out.push(event(Body::ThreadStart { tid: t.tid, name }));
         out.push(event(Body::StackPointer { tid: t.tid, sp: t.sp() }));
-        out.push(event(Body::Stack { id: stack_id(i), frames: vec![t.ip], cut: true }));
     }
     out
 }
 
-/// The number of the stack that stands for the code thread `i` was in.
+/// The number of the call stack of thread `i`.
 fn stack_id(i: usize) -> StackId {
     i as StackId + 1
 }
@@ -125,28 +130,49 @@ fn walk(core: &CoreFile, out: &SyncSender<Message>) {
     });
 }
 
-/// Names the code the threads were in, from the files that are the very ones
-/// the program had: that of the thread with the signal first.
-fn name_code(core: &CoreFile, out: &SyncSender<Message>) {
-    let mut files: Vec<(u64, Vec<(StackId, u64)>)> = Vec::new();
-    let mut at: HashMap<u64, usize> = HashMap::new();
-    for (i, t) in core.threads.iter().enumerate() {
-        let Some(v) = core.mapping(t.ip).map(|m| &m.vma).filter(|v| v.inode != 0) else { continue };
-        let n = *at.entry(v.inode).or_insert_with(|| {
-            files.push((v.inode, Vec::new()));
-            files.len() - 1
-        });
-        files[n].1.push((stack_id(i), t.ip - v.start + v.offset));
-    }
-    for (number, places) in files {
-        let Ok(file) = core.file(number) else { continue };
-        let offsets: Vec<u64> = places.iter().map(|&(_, offset)| offset).collect();
-        let names = mlv_trace::symbols::names_in_file(&file, &offsets);
-        let named = places.iter().zip(names).filter_map(|(&(id, _), name)| {
-            Some(Event::new(MOMENT, Collector::Symbols.source(), Body::StackNames { id, names: vec![name?] }))
-        });
-        if out.send(Message::Events(named.collect())).is_err() {
-            return;
+/// Threads whose stacks are sent in one message at most.
+const STACKS_AT_ONCE: usize = 256;
+
+/// Follows the threads' stacks and names their functions, that of the thread
+/// with the signal before all others. Each stack goes into its place among
+/// `walked`, before the event that has its return addresses is sent.
+fn follow_stacks(core: &CoreFile, walked: &[Arc<OnceLock<CoreStack>>], out: &SyncSender<Message>) {
+    let (mut unwinder, mut names) = (CoreUnwinder::new(core), CoreNames::new(core));
+    let event = |body| Event::new(MOMENT, Collector::Symbols.source(), body);
+    let first = core.threads.len().min(1);
+    for threads in [0..first, first..core.threads.len()] {
+        let mut stacks = Vec::new();
+        for (i, walked) in threads.clone().zip(&walked[threads]) {
+            let stack = unwinder.walk(&core.threads[i]);
+            let frame = |f: &mlv_trace::corestack::CoreFrame| CoreFrame {
+                ip: f.ip,
+                sp: f.sp,
+                end: f.end,
+                returns_at: f.returns_at,
+                signal: f.kind == FrameKind::Signal,
+            };
+            let _ = walked.set(CoreStack::new(stack.frames.iter().map(frame).collect(), stack.cut.clone()));
+            stacks.push((stack_id(i), stack));
+        }
+        // They are there in a moment; the files with the names can be large.
+        for stacks in stacks.chunks(STACKS_AT_ONCE) {
+            let frames = |(id, stack): &(StackId, mlv_trace::corestack::CoreStack)| {
+                let frames = stack.frames.iter().map(|f| f.ip).collect();
+                event(Body::Stack { id: *id, frames, cut: stack.cut.is_some() })
+            };
+            if out.send(Message::Events(stacks.iter().map(frames).collect())).is_err() {
+                return;
+            }
+        }
+        for stacks in stacks.chunks(STACKS_AT_ONCE) {
+            let mut named = Vec::new();
+            for (id, stack) in stacks {
+                let names = stack.frames.iter().map(|f| names.name(f)).collect();
+                named.push(event(Body::StackNames { id: *id, names }));
+            }
+            if out.send(Message::Events(named)).is_err() {
+                return;
+            }
         }
     }
 }
@@ -154,12 +180,12 @@ fn name_code(core: &CoreFile, out: &SyncSender<Message>) {
 /// What the interface shows of `core` besides its model.
 fn view(core: &CoreFile, path: &Path) -> CoreView {
     let mut reasons = Reasons::default();
-    let places = Places::of(core);
     let mappings = core.mappings.iter().map(|m| {
         let text = m.access.to_string();
         CoreMap {
             start: m.vma.start,
             end: m.vma.end,
+            bias: m.bias,
             access: text.as_bytes().try_into().expect("three letters"),
             as_loaded: m.access.as_loaded,
             held: m.held,
@@ -170,9 +196,9 @@ fn view(core: &CoreFile, path: &Path) -> CoreView {
     let threads = core.threads.iter().enumerate().map(|(i, t)| CoreThread {
         tid: t.tid,
         ip: t.ip,
-        place: places.name(core, t.ip),
-        stack: stack_id(i),
         sp: t.sp(),
+        stack: stack_id(i),
+        walked: Arc::default(),
         regs: t.regs.to_vec(),
     });
     CoreView {
@@ -306,55 +332,18 @@ impl Reasons {
     }
 }
 
-/// Where each file the program had mapped begins in its memory.
-struct Places {
-    /// For each mapping, in the core file's order, where the file it is of was
-    /// loaded: the nearest place below that has the file's first byte.
-    loaded: BTreeMap<u64, u64>,
-}
-
-impl Places {
-    fn of(core: &CoreFile) -> Places {
-        let mut first: HashMap<u64, u64> = HashMap::new();
-        let mut loaded = BTreeMap::new();
-        for v in core.mappings.iter().map(|m| &m.vma).filter(|v| v.inode != 0) {
-            if v.offset == 0 {
-                first.insert(v.inode, v.start);
-            }
-            if let Some(&base) = first.get(&v.inode) {
-                loaded.insert(v.start, base);
-            }
-        }
-        Places { loaded }
-    }
-
-    /// `addr` as the file mapped there and how far it is from where that was
-    /// loaded, which is what `addr2line` takes: "libc.so.6+0x9cf2".
-    fn name(&self, core: &CoreFile, addr: u64) -> String {
-        let Some(v) = core.mapping(addr).map(|m| &m.vma) else { return "no mapping".into() };
-        let base = self.loaded.get(&v.start).copied().unwrap_or(v.start);
-        let name = v.display_name();
-        let name = name.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(name);
-        format!("{name}+{:#x}", addr - base)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use mlv_testkit::corefile::{HEAP, Image, PAGE, PROGRAM, STACK, THREADS, gdb, kernel, siginfo, thread};
+    use mlv_testkit::corefile::{
+        Function, HEAP, Image, PAGE, PROGRAM, STACK, THREADS, add_functions, first_frame, frame, gdb, kernel, program,
+        put, siginfo, thread, with_file,
+    };
 
     use super::*;
 
     /// `image` opened, from a file removed at once.
     fn open(image: &Image) -> CoreFile {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
-        let name = format!("memlive-core-words-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, image.bytes()).unwrap();
-        let core = CoreFile::open(&path);
-        std::fs::remove_file(&path).unwrap();
-        core.unwrap()
+        with_file(&image.bytes(), |path| CoreFile::open(path).unwrap())
     }
 
     /// The kernel's file of a program that got the signal `info` says, its one
@@ -465,21 +454,62 @@ mod tests {
         assert_eq!((start(&core), full_stack(&core)), (None, None));
     }
 
-    /// Where a thread was is named as `addr2line` takes it: from where its file
-    /// was loaded.
+    /// Each thread's stack comes as it lies in memory and as the model's, that of
+    /// the thread with the signal first, then the names of its functions: here
+    /// their addresses, as no file has them.
     #[test]
-    fn code_is_placed_from_where_its_file_was_loaded() {
-        let core = ended((11, 1, 0x10), CODE, SP);
-        let places = Places::of(&core);
-        assert_eq!(places.name(&core, CODE), "prog+0x1008");
-        assert_eq!(places.name(&core, PROGRAM + 3 * PAGE), "prog+0x3000");
-        assert_eq!(places.name(&core, HEAP + 0x20), "[anon]+0x20");
-        assert_eq!(places.name(&core, 0x10), "no mapping");
-        let view = view(&core, Path::new("/tmp/core.1"));
-        assert_eq!((view.file.as_str(), view.threads[0].place.as_str()), ("core.1", "prog+0x1008"));
+    fn the_stacks_come_with_the_crashed_threads_first() {
+        let function = |i: u32, keeps| Function { start: 0x1000 + 0x100 * i, len: 0x100, keeps, signal: false };
+        let mut file = program(1, 0xc3);
+        add_functions(&mut file, &[function(0, frame(16)), function(1, first_frame())], true);
+        let mut image = kernel(b"/no/such/prog");
+        image.loads[0].bytes = file[..PAGE as usize].to_vec();
+        image.notes.retain(|n| ![1, 0x401].contains(&n.1));
+        let caller = PROGRAM + PAGE + 0x120;
+        for (tid, sp) in [(12, SP), (11, SP + 0x100), (13, SP + 0x200)] {
+            thread(&mut image, tid, 11, CODE, sp, HEAP);
+            put(image.at(sp + 8), 0, &if tid == 13 { 0 } else { caller }.to_le_bytes());
+        }
+        let core = open(&image);
+        let walked: Vec<Arc<OnceLock<CoreStack>>> = core.threads.iter().map(|_| Arc::default()).collect();
+        let (tx, rx) = mpsc::sync_channel(100);
+        follow_stacks(&core, &walked, &tx);
+        drop(tx);
+        let bodies: Vec<Vec<Body>> = rx
+            .iter()
+            .map(|m| match m {
+                Message::Events(events) => events.into_iter().map(|e| e.body).collect(),
+                _ => panic!("only events"),
+            })
+            .collect();
+        let stack = |id, frames: &[u64], cut| Body::Stack { id, frames: frames.to_vec(), cut };
+        let names = |id, frames: &[u64]| Body::StackNames {
+            id,
+            names: frames.iter().map(|f| format!("{f:#x}").into()).collect(),
+        };
+        let expected = [
+            vec![stack(1, &[CODE, caller], false)],
+            vec![names(1, &[CODE, caller])],
+            vec![stack(2, &[CODE, caller], false), stack(3, &[CODE], true)],
+            vec![names(2, &[CODE, caller]), names(3, &[CODE])],
+        ];
+        assert_eq!(bodies, expected);
+        let first = walked[0].get().unwrap();
+        let frame = |ip, sp, end, returns_at| CoreFrame { ip, sp, end, returns_at, signal: false };
+        assert_eq!(first.frames(), [frame(CODE, SP, SP + 16, SP + 8), frame(caller, SP + 16, SP + 24, 0)]);
+        assert!(walked[2].get().unwrap().cut().unwrap().contains("the return address is 0"));
+    }
+
+    /// What the interface has of a mapping: where its file's own addresses
+    /// begin, its permissions, and why contents are not known.
+    #[test]
+    fn a_mapping_is_described_as_the_file_has_it() {
+        let view = view(&ended((11, 1, 0x10), CODE, SP), Path::new("/tmp/core.1"));
+        assert_eq!(view.file, "core.1");
         let code = view.mapping(CODE).unwrap();
-        assert_eq!(code.access(), "r-x");
+        assert_eq!((code.bias, code.access()), (PROGRAM, "r-x"));
         let why = "left out; the file at its path was not read: No such file or directory (os error 2)";
         assert_eq!(code.missing.as_deref(), Some(why));
+        assert_eq!(view.mapping(HEAP + 8).unwrap().bias, HEAP);
     }
 }

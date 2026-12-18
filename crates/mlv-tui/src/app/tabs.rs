@@ -60,6 +60,12 @@ pub type FoundArenas = (Instant, heapview::ThreadArenas, (u64, u64));
 /// The Threads tab's state.
 pub struct ThreadsTab {
     pub selected: usize,
+    /// The row of the selected thread's call stack the cursor is at, while it
+    /// is in there (`l`), in a core file's session.
+    pub in_stack: Option<usize>,
+    /// The registers stand in the stack's place, where there is no room for
+    /// both (`r`).
+    pub registers: bool,
     /// The arenas last found: they are found again at most twice a second,
     /// once the model shown changed.
     pub arenas: RefCell<Option<FoundArenas>>,

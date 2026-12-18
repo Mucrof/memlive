@@ -287,15 +287,6 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Frame
     }
 }
 
-/// The code at each of `offsets` in `file`, by its source, as [`names`] gives
-/// a frame's; `None` where the file names none. The offsets are those of the
-/// instructions themselves, not of return addresses.
-pub fn names_in_file(file: &mapped::MappedFile, offsets: &[u64]) -> Vec<Option<FrameName>> {
-    let symbolizer = symbolizer();
-    let path = file.path();
-    offsets.iter().map(|&at| name_at(&symbolizer, &path, at)).collect()
-}
-
 /// How a frame that nothing names reads: as its return address.
 pub(crate) fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()

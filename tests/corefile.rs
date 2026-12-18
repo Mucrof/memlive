@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use mlv_testkit::corefile::{Image, STACK, gdb, kernel, put};
+use mlv_testkit::corefile::{
+    Function, HEAP, Image, PAGE, PROGRAM, STACK, add_functions, first_frame, frame, gdb, kernel, program, put, thread,
+};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -136,6 +138,28 @@ fn the_first_screen_says_what_happened() {
     let file = dir.file("core.11", &kernel(b"/no/such/prog").bytes());
     let mut session = Session::open(&file);
     session.wait_for(&["SIGSEGV", "(11)", "0x10", "SEGV_MAPERR", "12", "prog+0x1008", "0x7f0000002000", "core.11"]);
+    // Its program is not there to say where the stack goes on.
+    session.wait_for(&["called", "known:", "prog:", "read:"]);
+    session.leave();
+}
+
+/// Where the program's unwind information is known, what had called the code
+/// the thread was in is on the first screen too.
+#[test]
+fn the_first_screen_says_what_had_called_it() {
+    let function = |i: u32, keeps| Function { start: 0x1000 + 0x100 * i, len: 0x100, keeps, signal: false };
+    let mut file = program(1, 0xc3);
+    add_functions(&mut file, &[function(0, frame(16)), function(1, frame(32)), function(2, first_frame())], true);
+    let mut image = kernel(b"/no/such/prog");
+    image.loads[0].bytes = file[..PAGE as usize].to_vec();
+    image.notes.retain(|n| ![1, 0x401].contains(&n.1));
+    thread(&mut image, 12, 11, PROGRAM + PAGE + 8, STACK + 0x1000, HEAP);
+    for (at, code) in [(8, 0x1120u64), (40, 0x1220)] {
+        put(image.at(STACK + 0x1000 + at), 0, &(PROGRAM + code).to_le_bytes());
+    }
+    let dir = Dir::new("called");
+    let mut session = Session::open(&dir.file("core", &image.bytes()));
+    session.wait_for(&["prog+0x1008", "called", "prog+0x1120", "prog+0x1220"]);
     session.leave();
 }
 

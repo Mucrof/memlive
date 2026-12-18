@@ -176,7 +176,11 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     }
     // The timeline's three curves when there is room for them and a map.
-    let timeline_rows = if area.height >= TALL_TIMELINE_FROM { 6 } else { 4 };
+    let timeline_rows = match &app.core {
+        _ if area.height < TALL_TIMELINE_FROM => 4,
+        Some(core) => corefile::panel_rows(app, core, area),
+        None => 6,
+    };
     let [header, tabs, body, timeline, status] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(1),

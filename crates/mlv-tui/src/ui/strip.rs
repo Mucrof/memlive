@@ -19,6 +19,7 @@ use crate::heapview::{BLOCK_LIST_MAX_CELL, cell_blocks, error_summary, settled_e
 use crate::legend;
 use crate::paint::Seen;
 use crate::palette::to_color;
+use crate::ui::corefile::frames_in_short;
 use crate::ui::fit::{Part, joined};
 use crate::ui::inspector::{ERROR, little_endian, look_reasons, look_swatch, mostly, page_state, selection_totals};
 use crate::ui::{CURSOR_RGB, clip, dim, mapping_name};
@@ -131,6 +132,10 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
     for (rank, reason) in [(1, contents), (1, in_ram), (3, fill)] {
         parts.extend(reason.map(|reason| part(rank, "", reason)));
     }
+    if let Some((name, which, functions)) = frames_in_short(app, cursor, end) {
+        parts.push(part(1, name, clip(&which, NAME)));
+        parts.extend(functions.map(|functions| part(2, "", functions)));
+    }
     if heap.since_ns.is_none() {
         return parts;
     }
@@ -164,6 +169,9 @@ fn byte_place(app: &App, cursor: u64) -> Vec<Part> {
     let in_block = app.view().heap().at(cursor).is_some();
     if let Some((_, what)) = app.pointer_target(cursor).filter(|_| in_block) {
         parts.push(part(1, "in", clip(&what, 2 * NAME)));
+    }
+    if let Some((name, whose, _)) = frames_in_short(app, cursor, cursor.saturating_add(1)) {
+        parts.push(part(1, name, clip(&whose, NAME)));
     }
     match app.view().vma_at(cursor) {
         Some(v) => {

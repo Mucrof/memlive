@@ -54,19 +54,24 @@ pub(super) fn cuts_a_number(text: &str, width: usize) -> bool {
 
 /// `line` as it stands in `width` columns: with an ellipsis at its end if it
 /// is cut inside a number.
-pub(super) fn numbers_whole(mut line: Line<'static>, width: usize) -> Line<'static> {
-    if line.width() <= width || !cuts_a_number(&line.to_string(), width) {
+pub(super) fn numbers_whole(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() > width && cuts_a_number(&line.to_string(), width) { cut_marked(line, width) } else { line }
+}
+
+/// `line` in `width` columns, with an ellipsis at its end if it is cut.
+pub(super) fn cut_marked(mut line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
         return line;
     }
-    let mut left = width.saturating_sub(1);
+    // What is left for the spans to come; none once one was cut.
+    let mut left = Some(width.saturating_sub(1));
     line.spans.retain_mut(|span| {
-        let chars = span.content.chars().count();
-        if chars > left {
-            span.content = span.content.chars().take(left).chain(['…']).collect::<String>().into();
+        let Some(room) = left else { return false };
+        left = room.checked_sub(span.content.chars().count());
+        if left.is_none() {
+            span.content = span.content.chars().take(room).chain(['…']).collect::<String>().into();
         }
-        let kept = left > 0 || chars == 0;
-        left = left.saturating_sub(chars);
-        kept
+        true
     });
     line
 }
@@ -208,6 +213,11 @@ mod tests {
         assert_eq!(text(10), "free a.c:…");
         assert_eq!(text(9), "free a.c:572 b", "before one");
         assert_eq!(text(0), "free a.c:572 b");
+        let text = |width| cut_marked(line(), width).to_string();
+        assert_eq!(text(14), "free a.c:572 b");
+        assert_eq!(text(12), "free a.c:57…");
+        assert_eq!(text(9), "free a.c…");
+        assert_eq!(text(1), "…");
     }
 
     #[test]

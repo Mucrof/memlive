@@ -37,9 +37,9 @@ describes each key as it is pressed; it is not part of memlive.*
   all of the program's memory: each match is named by the block that holds it,
   with its size and the code that allocated it.
 - **Looking at a crash.** Open a core file: which signal ended the program,
-  at what address, in which thread, and all of its memory on the same map,
-  with the hex view, the search for contents, the heap walk and the pointer
-  scans.
+  at what address, in which thread, how every thread came to be where it was,
+  and all of its memory on the same map, with the hex view, the search for
+  contents, the heap walk and the pointer scans.
 - **Learning how malloc works.** Watch glibc lay out its arenas, bins and
   thread caches in a real program.
 

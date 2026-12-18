@@ -22,6 +22,7 @@ use crate::heapview::{
 use crate::legend;
 use crate::paint::{FillOf, Look, Seen};
 use crate::palette::{ColorMode, to_color};
+use crate::ui::corefile;
 use crate::ui::fit::drop_to_fit;
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_image, minimap_lines};
@@ -50,7 +51,8 @@ struct Limits {
     origin_frames: usize,
     /// Blocks of the cell, the picked one among them.
     blocks: usize,
-    /// Mappings that share the cell.
+    /// Mappings that share the cell, and functions of a core file's threads
+    /// whose frames on a stack do.
     mappings: usize,
 }
 
@@ -228,7 +230,13 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
                 let room = left(&lines);
                 let frames = if no_blocks { limits.origin_frames } else { 0 };
                 lines.extend(origin_lines(app, cursor, cell_end, frames, width, room));
-                lines.extend(stack_lines(app, cursor, v));
+                lines.extend(match &app.core {
+                    Some(core) => {
+                        let room = left(&lines);
+                        corefile::frame_lines(app, core, v, (cursor, cell_end), limits.mappings, width, room)
+                    }
+                    None => stack_lines(app, cursor, v),
+                });
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
                     // A core file does not say which file it was.
@@ -675,8 +683,7 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
         let t = app.view().threads().get(&tid)?;
         let now = t.sp.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp))?;
         let deepest = t.sp_lowest.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp)).unwrap_or_default();
-        // One moment of it, in a core file.
-        Some(kv("depth", if app.core.is_some() { now } else { format!("{now} now, {deepest} deepest") }))
+        Some(kv("depth", format!("{now} now, {deepest} deepest")))
     };
     if v.name.as_deref() == Some("[stack]") {
         lines.push(kv("thread", format!("{} (main)", thread_label(app, app.target.pid))));
@@ -693,8 +700,7 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
     } else if st.exact {
         lines.push(kv("part", format!("thread stack, {}", format_size_short(st.end - st.start))));
     } else {
-        // Created before tracing started, or seen in a core file: bounds are
-        // the whole mapping.
+        // Created before tracing started: bounds are the whole mapping.
         lines.push(kv("part", format!("thread stack, {} mapping", format_size_short(st.end - st.start))));
     }
     lines.push(kv("thread", who));

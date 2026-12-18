@@ -29,6 +29,14 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
         if app.tab == Tab::Map && app.hex.is_none() && !app.inspector.open && core.start.is_some() {
             list.insert(0, (2, "E", "crash"));
         }
+        if app.tab == Tab::Threads {
+            list = match app.threads.in_stack {
+                Some(_) => {
+                    vec![(1, "j k", "select"), (2, "Enter", "its frame on the map"), (3, "h", "leave the stack")]
+                }
+                None => [&list[..2], &[(2, "l", "into its stack"), (5, "r", "registers")], &list[2..]].concat(),
+            };
+        }
     }
     list
 }

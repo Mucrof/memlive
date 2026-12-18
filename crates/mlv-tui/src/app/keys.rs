@@ -497,7 +497,7 @@ impl App {
             return self.unbound(key);
         }
         if key.code != KeyCode::Enter {
-            let n = self.core.as_ref().map_or(self.view().threads().len(), |c| c.threads.len());
+            let n = self.view().threads().len();
             self.threads.selected = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
             return;
         }
@@ -632,7 +632,7 @@ impl App {
 
 /// Whether `key` moves through a list or a text: the arrows, `j` `k`,
 /// PgUp, PgDn, Home and End.
-fn is_scroll_key(key: KeyEvent) -> bool {
+pub(super) fn is_scroll_key(key: KeyEvent) -> bool {
     matches!(
         key.code,
         KeyCode::Up
@@ -660,7 +660,7 @@ fn scrolled(key: KeyEvent, from: u16, page: u16) -> u16 {
 }
 
 /// Up/down/page/home/end navigation in a list of `len` items.
-fn list_nav(key: KeyEvent, selected: usize, len: usize, page: usize) -> usize {
+pub(super) fn list_nav(key: KeyEvent, selected: usize, len: usize, page: usize) -> usize {
     if len == 0 {
         return 0;
     }

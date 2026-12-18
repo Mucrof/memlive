@@ -97,7 +97,10 @@ one place, are left out and counted; at most 1 048 576 program headers,
 131 072 threads and 64 MiB of a note are read; and nothing is set aside for
 what the file only claims to hold, so that a small file that claims
 terabytes opens in little memory. The walk of its heap takes at most half of
-the memory available when it starts.
+the memory available when it starts. A thread's call stack is followed only
+upwards, for at most 524 288 frames, all threads' for at most 1 048 576 and
+for 20 seconds, with at most 1000 operations for an expression and 1 MiB for
+an entry of the unwind information they come from.
 
 A core file names the program and the libraries it had mapped, and `memlive
 core` looks those paths up on this machine, for the code the core file

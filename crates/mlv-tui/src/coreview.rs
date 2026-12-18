@@ -8,13 +8,17 @@
 //! wherever a live session's words would claim what no core file says, such as
 //! which pages were in RAM.
 
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use mlv_core::heap::StackId;
 use mlv_core::{Collector, Event, Message, Vma};
 
 use crate::app::App;
-use crate::heapview::line_text;
+use crate::corestack::CoreStack;
+
+/// What the line of the functions that had called a thread's code begins with.
+const CALLED: &str = "called by ";
 
 /// What a core file says besides the events its model is made of.
 #[derive(Clone, Debug, Default)]
@@ -52,6 +56,9 @@ pub struct CoreView {
 pub struct CoreMap {
     pub start: u64,
     pub end: u64,
+    /// What was added to the addresses of the file mapped when it was loaded
+    /// there; its start, for a mapping of no file.
+    pub bias: u64,
     /// Read, write and execute as `/proc` writes them, `?` for one not told:
     /// "rw-", "?--".
     pub access: [u8; 3],
@@ -93,14 +100,12 @@ impl CoreMap {
 #[derive(Clone, Debug, Default)]
 pub struct CoreThread {
     pub tid: u32,
-    /// Its instruction pointer, and where that is in the file mapped there
-    /// ("libc.so.6+0x9cf2").
     pub ip: u64,
-    pub place: String,
-    /// The stack of the model whose one frame is the instruction, named once
-    /// its file was read.
-    pub stack: StackId,
     pub sp: u64,
+    /// Its call stack in the model, which has the names of its functions once
+    /// their files were read, and as it lies in memory, once it was followed.
+    pub stack: StackId,
+    pub walked: Arc<OnceLock<CoreStack>>,
     /// Its general registers, in the order of [`CoreView::registers`].
     pub regs: Vec<u64>,
 }
@@ -132,6 +137,30 @@ impl CoreView {
     /// contents are not known.
     pub fn pointers_not_known(&self) -> u64 {
         self.mappings.iter().filter(|m| m.access[1] != b'-').map(CoreMap::unknown).sum()
+    }
+
+    /// Where the map starts, in a sentence; `None` where it is shown from its
+    /// beginning.
+    pub fn start_text(&self) -> Option<String> {
+        let (addr, what) = self.start.as_ref()?;
+        Some(format!("the map starts at {addr:#x}, {what} · E goes back"))
+    }
+
+    /// The frames that lie in `[start, end)` of a stack, or partly: each thread
+    /// with those that follow each other in its call stack, by their places
+    /// there.
+    pub fn frames_in(&self, start: u64, end: u64) -> Vec<(&CoreThread, Range<usize>)> {
+        let mut runs: Vec<(&CoreThread, Range<usize>)> = Vec::new();
+        for t in &self.threads {
+            let frames = t.walked.get().map_or(&[][..], CoreStack::frames);
+            for (i, _) in frames.iter().enumerate().filter(|(_, f)| f.sp < end && start < f.end) {
+                match runs.last_mut().filter(|(of, run)| of.tid == t.tid && run.end == i) {
+                    Some((_, run)) => run.end += 1,
+                    None => runs.push((t, i..i + 1)),
+                }
+            }
+        }
+        runs
     }
 
     /// Whether the program could use memory in `[start, end)`, of which
@@ -182,36 +211,75 @@ impl App {
         if self.mapped() == "listed" { "unlisted" } else { "unmapped" }
     }
 
+    /// The name of the file mapped at `addr`, or of the mapping: `libc.so.6`,
+    /// `[vdso]`.
+    pub fn file_text(&self, addr: u64) -> String {
+        let name = self.view().vma_at(addr).map_or("no mapping", Vma::display_name);
+        name.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(name).to_string()
+    }
+
+    /// Where `addr` is in the file mapped there, by the file's own addresses,
+    /// as `addr2line` takes them: "libc.so.6+0x9cf2".
+    pub fn place_text(&self, addr: u64) -> String {
+        let bias = self.core.as_ref().and_then(|c| c.mapping(addr)).map(|m| m.bias);
+        match bias {
+            Some(bias) => format!("{}+{:#x}", self.file_text(addr), addr.wrapping_sub(bias)),
+            None => format!("{addr:#x}"),
+        }
+    }
+
     /// The code a core file's thread was in: its function with its file and
     /// line, once known ("read_null crash.c:12"), and the place in the file
     /// mapped.
     pub fn code_text(&self, t: &CoreThread) -> String {
-        let named = self.view().heap().stack(t.stack).filter(|st| st.is_named());
-        match named.and_then(|st| st.lines().next()) {
-            Some(line) => format!("{} ({})", line_text(line, true), t.place),
-            None => t.place.clone(),
+        let place = self.place_text(t.ip);
+        match self.stack_rows(t).next().map(|row| self.row_text(t, &row)) {
+            Some(function) if function != place => format!("{function} ({place})"),
+            _ => place,
         }
     }
 
     /// What a core file says happened, in sentences: the signal, the thread and
-    /// the code it was in, what follows, and where the map starts.
-    pub fn core_story(&self, core: &CoreView) -> Vec<String> {
+    /// the code it was in, what had called that, as many functions as fit in
+    /// `width` columns, and what follows.
+    pub fn core_story(&self, core: &CoreView, width: usize) -> Vec<String> {
         let mut out = vec![core.what.clone()];
-        if let Some(t) = core.threads.first().filter(|_| core.signal.is_some()) {
-            let whose = match t.tid == self.target.pid {
-                true => format!("the main thread, {},", t.tid),
-                false => format!("thread {}", t.tid),
-            };
+        if let Some((t, whose)) = self.crashed_thread(core) {
             out.push(match self.view().vma_at(t.ip) {
                 Some(_) => format!("{whose} was in {}, at {:#x}", self.code_text(t), t.ip),
                 None => format!("{whose} was at {:#x}, where nothing is {}", t.ip, self.mapped()),
             });
+            let callers = self.functions_text(t, 1, width.saturating_sub(CALLED.len()));
+            let cut = t.walked.get().and_then(CoreStack::cut);
+            out.extend(match (callers, cut) {
+                (Some(callers), _) => Some(format!("{CALLED}{callers}")),
+                (None, Some(why)) => Some(format!("what called it is not known: {why}")),
+                // The line has its place while the stack is being followed.
+                (None, None) => t.walked.get().is_none().then(|| format!("{CALLED}…")),
+            });
         }
         out.extend(core.more.iter().cloned());
-        if let Some((addr, what)) = &core.start {
-            out.push(format!("the map starts at {addr:#x}, {what} · E goes back"));
+        out
+    }
+
+    /// The same for a panel of two lines: the code the thread was in and what
+    /// had called it take one.
+    pub fn short_core_story(&self, core: &CoreView, width: usize) -> Vec<String> {
+        let mut out = self.core_story(core, width);
+        out.retain(|line| !line.starts_with(CALLED));
+        if let Some((t, whose)) = self.crashed_thread(core)
+            && let Some(functions) = self.functions_text(t, 0, width.saturating_sub(whose.len() + 2))
+        {
+            out[1] = format!("{whose}: {functions}");
         }
         out
+    }
+
+    /// The thread that got the signal, and what a sentence calls it.
+    fn crashed_thread<'a>(&self, core: &'a CoreView) -> Option<(&'a CoreThread, String)> {
+        let t = core.threads.first().filter(|_| core.signal.is_some())?;
+        let main = if t.tid == self.target.pid { "main " } else { "" };
+        Some((t, format!("{main}thread {}", t.tid)))
     }
 }
 
@@ -220,7 +288,7 @@ mod tests {
     use super::*;
 
     fn map(start: u64, end: u64, access: &[u8; 3]) -> CoreMap {
-        CoreMap { start, end, access: *access, as_loaded: false, held: 0, from_file: 0, missing: None }
+        CoreMap { start, end, bias: start, access: *access, as_loaded: false, held: 0, from_file: 0, missing: None }
     }
 
     /// A cell lacks contents when none of its bytes is known and the program

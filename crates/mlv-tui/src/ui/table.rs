@@ -8,9 +8,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Row, Table, TableState};
+use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
-use crate::ui::fit::{drop_until, joined, numbers_whole};
+use crate::ui::fit::{cut_marked, drop_until, joined, numbers_whole};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, table_block};
 
 /// A column of a table.
@@ -25,13 +25,15 @@ pub(super) struct Column {
     /// What its title takes too, or a name that can be recognized. Once some
     /// columns are left out, the others have at least this.
     wants: u16,
+    /// Whatever is cut in it ends with an ellipsis, a name too.
+    marked: bool,
 }
 
 impl Column {
     /// A column of `width`, whose longest value takes `needs`.
     pub(super) fn new(rank: u8, title: &'static str, width: u16, needs: u16) -> Self {
         let wants = needs.max(title.chars().count() as u16);
-        Self { rank, title, width: Constraint::Length(width), needs, wants }
+        Self { rank, title, width: Constraint::Length(width), needs, wants, marked: false }
     }
 
     /// A column that takes what the others leave, at least `least`.
@@ -42,7 +44,13 @@ impl Column {
     /// The column of names, which takes what the others leave, at least
     /// `least`, and reads well from `wants` on.
     pub(super) fn names(title: &'static str, least: u16, wants: u16) -> Self {
-        Self { rank: 0, title, width: Constraint::Min(least), needs: least, wants }
+        Self { rank: 0, title, width: Constraint::Min(least), needs: least, wants, marked: false }
+    }
+
+    /// The same column, where a name that is cut says so as a number does: its
+    /// values end with what tells them apart, as a line number.
+    pub(super) fn marked(self) -> Self {
+        Self { marked: true, ..self }
     }
 }
 
@@ -59,6 +67,15 @@ pub(super) struct Listing {
     pub rows: Vec<ListRow>,
     /// The selected row, in a table that has one; past the end, the last one.
     pub selected: Option<usize>,
+}
+
+/// What a table has besides the rows it is given.
+#[derive(Default)]
+pub(super) struct Rest {
+    /// Lines under the rows, inside the border.
+    pub notes: Vec<Line<'static>>,
+    /// Rows that come after them, for the border to count.
+    pub more: usize,
 }
 
 /// The rank of a column without a value in any row, which tells nothing.
@@ -123,8 +140,19 @@ fn left_out(columns: &[Column], shown: &[(usize, u16)], row: &ListRow, width: us
     joined(" selected: ", parts, width)
 }
 
+/// The rows that a table `height` rows high has room for, between its header
+/// and the bottom border, over so many `notes`.
+pub(super) fn rows_shown(height: u16, notes: usize) -> usize {
+    (height.saturating_sub(3) as usize).saturating_sub(notes)
+}
+
 pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
+    draw_listing_with(f, area, listing, Rest::default());
+}
+
+pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, listing: Listing, rest: Rest) {
     let Listing { title, mut columns, mut rows, selected } = listing;
+    let Rest { notes, more } = rest;
     let width = area.width.saturating_sub(2);
     for (i, column) in columns.iter_mut().enumerate() {
         // Nothing in it can be cut, and nothing is lost without it.
@@ -134,14 +162,14 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
     }
     let shown = shown(&columns, width);
     let selected = selected.map(|selected| selected.min(rows.len().saturating_sub(1)));
-    // The rows between the header and the bottom border.
-    let visible = area.height.saturating_sub(3) as usize;
+    let visible = rows_shown(area.height, notes.len());
     let mut block = table_block(title, area.width);
     let under = match selected {
         Some(selected) => rows.get(selected).and_then(|r| left_out(&columns, &shown, r, width as usize)),
-        // A wide terminal's table says it only once columns are left out.
-        None if f.area().width < MIN_WIDTH_FOR_INSPECTOR || shown.len() < columns.len() => {
-            not_shown(rows.len().saturating_sub(visible), &columns, &shown, width as usize)
+        // A wide terminal's table says it only once columns are left out, or if
+        // it was not given all rows.
+        None if f.area().width < MIN_WIDTH_FOR_INSPECTOR || shown.len() < columns.len() || more > 0 => {
+            not_shown(rows.len().saturating_sub(visible) + more, &columns, &shown, width as usize)
         }
         None => None,
     };
@@ -150,7 +178,10 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
     }
     // A name may be cut, but not the number in one.
     let cells = |row: &mut ListRow| -> Vec<Cell<'static>> {
-        let cell = |&(i, width): &(usize, u16)| numbers_whole(std::mem::take(&mut row.cells[i]), width as usize);
+        let cell = |&(i, width): &(usize, u16)| {
+            let value = std::mem::take(&mut row.cells[i]);
+            if columns[i].marked { cut_marked(value, width as usize) } else { numbers_whole(value, width as usize) }
+        };
         shown.iter().map(cell).map(Cell::from).collect()
     };
     let table = Table::new(
@@ -158,13 +189,16 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
         shown.iter().map(|&(_, width)| Constraint::Length(width)),
     )
     .header(Row::new(shown.iter().map(|&(i, _)| columns[i].title)).style(dim().bold()))
-    .block(block)
     .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     // The selected row is the last one visible at most.
     let mut state = TableState::default()
         .with_offset(selected.unwrap_or(0).saturating_sub(visible.saturating_sub(1)))
         .with_selected(selected);
-    f.render_stateful_widget(table, area, &mut state);
+    let heights = [Constraint::Min(0), Constraint::Length(notes.len() as u16)];
+    let [list, under] = Layout::vertical(heights).areas(block.inner(area));
+    f.render_widget(block, area);
+    f.render_stateful_widget(table, list, &mut state);
+    f.render_widget(Paragraph::new(notes), under);
 }
 
 #[cfg(test)]

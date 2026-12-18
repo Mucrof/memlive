@@ -5,26 +5,33 @@
 //! programs.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::search::{ContentSearcher, Hit, Pattern, Step};
 use mlv_core::vma::classify;
 use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
-use mlv_core::{Body, Event, Message, Perms, Source, Vma};
+use mlv_core::{Body, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
 use mlv_tui::app::Tab;
+use mlv_tui::corestack::{CoreFrame, CoreStack};
 use mlv_tui::coreview::{CoreMap, CoreThread, CoreView};
 use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::style::Color;
 
 const EXE: u64 = 0x5555_5555_4000;
 const HEAP: u64 = 0x5555_5557_0000;
 const LOST: u64 = 0x7f00_0000_0000;
 const CRASHED: u64 = 0x7f00_0080_0000;
 const LIBC: u64 = 0x7f00_1000_0000;
+const LIBSTDCPP: u64 = 0x7f00_1040_0000;
+const VDSO: u64 = 0x7f00_1060_0000;
 const STACK: u64 = 0x7ffc_0000_0000;
 const SP: u64 = CRASHED + 0x7f_ee60;
 
@@ -47,7 +54,7 @@ const fn map(start: u64, len: u64, access: &'static [u8; 3], name: &'static str,
 
 const ANOTHER: Option<&str> = Some("left out; another file is at its path now");
 
-const MAPS: [Map; 8] = [
+const MAPS: [Map; 10] = [
     map(EXE, 0x2000, b"r--", "/usr/bin/demo", 0x1000, 0x1000),
     map(EXE + 0x2000, 0x3000, b"r-x", "/usr/bin/demo", 0, 0x3000),
     map(HEAP, 0x21000, b"rw-", "[heap]", 0x21000, 0),
@@ -55,6 +62,8 @@ const MAPS: [Map; 8] = [
     map(CRASHED, 8 << 20, b"rw-", "", 8 << 20, 0),
     map(CRASHED + (8 << 20), 64 << 20, b"?--", "", 64 << 20, 0),
     Map { missing: ANOTHER, ..map(LIBC, 0x18_0000, b"r-x", "/usr/lib/libc.so.6", 0, 0) },
+    map(LIBSTDCPP, 0x10_0000, b"r-x", "/usr/lib/libstdc++.so.6.0.35", 0, 0x10_0000),
+    map(VDSO, 0x2000, b"r-x", "[vdso]", 0x2000, 0),
     map(STACK, 0x21000, b"rw-", "[stack]", 0x21000, 0),
 ];
 
@@ -122,16 +131,17 @@ fn session() -> App {
         events.push(event(Body::map(Vma { start, end, perms, offset: 0, dev: (0, 0), inode, name, kind })));
     }
     let threads = [(4243, EXE + 0x2345, SP), (4242, LIBC + 0x1234, STACK + 0x20000)];
-    for (i, &(tid, ip, sp)) in threads.iter().enumerate() {
+    for (tid, _, sp) in threads {
         let name = if tid == 4242 { "demo" } else { "" };
         events.push(event(Body::ThreadStart { tid, name: name.into() }));
         events.push(event(Body::StackPointer { tid, sp }));
-        events.push(event(Body::Stack { id: i as u32 + 1, frames: vec![ip], cut: true }));
     }
     app.ingest(Message::Events(events));
     let mappings = MAPS.iter().map(|m| CoreMap {
         start: m.start,
         end: m.end,
+        // The file's first byte is at `EXE`, as its addresses have it.
+        bias: if m.name == "/usr/bin/demo" { EXE } else { m.start },
         access: *m.access,
         as_loaded: m.start == EXE,
         held: m.held,
@@ -141,10 +151,10 @@ fn session() -> App {
     let threads = threads.iter().enumerate().map(|(i, &(tid, ip, sp))| CoreThread {
         tid,
         ip,
-        place: if ip < LIBC { "demo+0x2345".into() } else { "libc.so.6+0x1234".into() },
-        stack: i as u32 + 1,
         sp,
-        regs: vec![0x10, HEAP + 0x18],
+        stack: i as u32 + 1,
+        walked: Arc::default(),
+        regs: (0..16).map(|i| if i == 1 { HEAP + 0x18 } else { 0x10 }).collect(),
     });
     app.with_memory(Box::new(Held)).with_pointer_scanner(Arc::new(Scans)).with_core(CoreView {
         file: "core.4242".into(),
@@ -157,7 +167,10 @@ fn session() -> App {
         omits: false,
         known: known(),
         threads: threads.collect(),
-        registers: &["rax", "rbx"],
+        registers: &[
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+            "r15",
+        ],
         missing: vec!["cut short: the file ends at 10 MiB of the 72 MiB its headers name".into()],
     })
 }
@@ -175,6 +188,54 @@ fn walk() -> Message {
     Message::Events(vec![Event::new(1, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
 }
 
+/// The functions at an instruction, innermost first: name, file and line.
+type Functions = &'static [(&'static str, &'static str, u32)];
+
+/// Gives the thread at `i` the call stack `frames`, as the command does once it
+/// has followed it: the instruction of each, its size, with the return address
+/// in its last eight bytes, and its functions: a signal's frame by the name of
+/// the code its handler returns to. `cut` is why it ends early.
+fn follow(app: &mut App, i: usize, frames: &[(u64, u64, Functions)], cut: Option<&str>) {
+    let t = &app.core.as_ref().unwrap().threads[i];
+    let (mut sp, id) = (t.sp, t.stack);
+    let on_stack = frames.iter().enumerate().map(|(i, &(ip, size, functions))| {
+        let frame = CoreFrame {
+            ip,
+            sp,
+            end: sp + size,
+            returns_at: if i + 1 < frames.len() { sp + size - 8 } else { 0 },
+            signal: matches!(functions, [("__restore_rt", ..)]),
+        };
+        sp += size;
+        frame
+    });
+    t.walked.set(CoreStack::new(on_stack.collect(), cut.map(String::from))).expect("followed once");
+    let name = |&(ip, _, functions): &(u64, u64, Functions)| {
+        let line = |&(function, file, line): &(&str, &str, u32)| SourceLine {
+            function: function.into(),
+            file: Some(file.into()),
+            line,
+        };
+        FrameName::new(functions.iter().map(line).collect()).unwrap_or_else(|| format!("{ip:#x}").into())
+    };
+    let ips = frames.iter().map(|f| f.0).collect();
+    let bodies = [
+        Body::Stack { id, frames: ips, cut: cut.is_some() },
+        Body::StackNames { id, names: frames.iter().map(name).collect() },
+    ];
+    app.ingest(Message::Events(bodies.map(|body| Event::new(1, Source::ProcPoll, body)).into()));
+}
+
+/// The stack of the thread that crashed: a function with one inlined in it, its
+/// caller, and the C library's start of a thread, the first of which no file
+/// names.
+const FRAMES: [(u64, u64, Functions); 4] = [
+    (EXE + 0x2345, 0x30, &[("Node::set(int)", "src/node.h", 12), ("read_null(int)", "src/demo.c", 18)]),
+    (EXE + 0x2400, 0x10, &[("load(char const*)", "src/demo.c", 31)]),
+    (LIBC + 0x9000, 0xe0, &[]),
+    (LIBC + 0x1_3000, 8, &[("clone3", "clone3.S", 78)]),
+];
+
 fn render(app: &mut App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
@@ -187,6 +248,26 @@ fn render(app: &mut App, w: u16, h: u16) -> String {
         out.push('\n');
     }
     out
+}
+
+/// The color of `text` on the screen.
+fn color(app: &mut App, text: &str) -> Color {
+    let mut term = Terminal::new(TestBackend::new(120, 44)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    let cells = buf.content().windows(text.chars().count());
+    let at = cells.map(|w| w.iter().map(|c| c.symbol()).collect::<String>()).position(|shown| shown == text);
+    buf.content()[at.unwrap_or_else(|| panic!("{text:?} is not on the screen"))].fg
+}
+
+/// The background of the first row of a table that starts with `text`.
+fn background(app: &mut App, text: &str) -> Color {
+    let mut term = Terminal::new(TestBackend::new(120, 44)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer();
+    let starts = |y: &u16| text.chars().zip(1..).all(|(c, x)| buf[(x, *y)].symbol() == c.to_string());
+    let y = (0..44).find(starts).unwrap_or_else(|| panic!("no row starts with {text:?}"));
+    buf[(1, y)].bg
 }
 
 fn press(app: &mut App, key: KeyCode) {
@@ -214,23 +295,150 @@ fn a_crash_is_on_the_first_screen() {
     press(&mut app, KeyCode::Char('2'));
     press(&mut app, KeyCode::Char('E'));
     assert_eq!((app.tab, app.cursor_cell()), (Tab::Map, Some(cell)));
-    // Named, the code the thread was in comes with its file and line.
-    let line = mlv_core::SourceLine { function: "read_null(int)".into(), file: Some("src/demo.c".into()), line: 18 };
-    let names = vec![mlv_core::FrameName::new(vec![line]).unwrap()];
-    app.ingest(Message::Events(vec![Event::new(1, Source::ProcPoll, Body::StackNames { id: 1, names })]));
+    // Followed and named, the code the thread was in comes with its file and
+    // line, and with what had called it.
+    follow(&mut app, 0, &FRAMES, None);
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("thread 4243 was in read_null demo.c:18 (demo+0x2345), at 0x555555556345"), "{s}");
+    assert!(s.contains("thread 4243 was in Node::set (inlined) node.h:12 (demo+0x2345), at 0x555555556345"), "{s}");
+    assert!(s.contains("called by read_null demo.c:18 ← load demo.c:31 ← libc.so.6+0x9000 ← clone3  "), "{s}");
+    // On two lines, the stack has the thread's.
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("│ thread 4243: Node::set node.h:12 ← read_null demo.c:18 ← … "), "{s}");
 }
 
-/// What the file lacks is in the panel, where it has room, and counted where it
-/// has none; the header counts it as a message until Help was opened.
+/// A program that glibc ends itself has the C library's functions on top of its
+/// own: where there is no room for all, those are counted, and the program's
+/// own code is there at every width.
+#[test]
+fn the_programs_own_code_is_among_the_callers() {
+    let mut app = session();
+    let libc = |i: u64, name: Functions| (LIBC + 0x100 * i, 0x20, name);
+    let frames = [
+        libc(1, &[("__pthread_kill_implementation", "nptl/pthread_kill.c", 44)]),
+        libc(2, &[("raise", "raise.c", 26)]),
+        libc(3, &[("abort", "abort.c", 77)]),
+        libc(4, &[("malloc_printerr", "malloc.c", 5341)]),
+        (
+            EXE + 0x2345,
+            0x30,
+            &[("std::vector<int>::~vector()", "stl_vector.h", 733), ("drop(Node*)", "src/node.c", 24)],
+        ),
+        (EXE + 0x2400, 0x10, &[("main", "src/demo.c", 31)]),
+    ];
+    follow(&mut app, 0, &frames, None);
+    for (width, callers) in [
+        (200, "raise ← abort ← malloc_printerr ← std::vector<int>::~vector ← drop node.c:24 ← main demo.c:31 "),
+        (90, "3 functions of libc.so.6 ← std::vector<int>::~vector ← drop node.c:24 ← … "),
+        (80, "4 functions of libraries ← drop node.c:24 ← main demo.c:31 "),
+        (60, "4 functions of libraries ← drop node.c:24 ← … "),
+    ] {
+        let s = render(&mut app, width, 44);
+        assert!(s.contains(&format!("called by {callers}")), "{callers:?} at {width} in\n{s}");
+    }
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("thread 4243: 5 functions of libraries ← drop node.c:24 ← … (and 1 more: ?)"), "{s}");
+    // With nothing more to say, the line has room for one more.
+    app.core.as_mut().unwrap().missing.clear();
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("thread 4243: 5 functions of libraries ← drop node.c:24 ← main demo.c:31 "), "{s}");
+    // An exception that nothing caught: C++'s library has functions without a
+    // name, and some of its code is in the program, inlined or not.
+    let mut app = session();
+    let uncaught = [
+        frames[0],
+        frames[2],
+        (LIBSTDCPP + 0x3275, 0x20, &[][..]),
+        (LIBSTDCPP + 0x4901, 0x20, &[("__cxa_throw", "", 0)]),
+        (EXE + 0x2100, 0x20, &[("__throw_it<int>(int)", "/usr/include/c++/15/bits/throw.h", 8)]),
+        (EXE + 0x2400, 0x10, &[("check(int)", "src/demo.c", 31)]),
+    ];
+    follow(&mut app, 0, &uncaught, None);
+    let s = render(&mut app, 90, 44);
+    assert!(s.contains("called by 3 functions of libraries ← __throw_it<int> ← check demo.c:31 "), "{s}");
+    press(&mut app, KeyCode::Char('4'));
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("check demo.c:31"), "{s}");
+    let libraries = color(&mut app, "abort abort.c:77");
+    for theirs in ["libstdc++.so.6.0.35+0x3275", "__cxa_throw", "__throw_it<int> throw.h:8"] {
+        assert_eq!(color(&mut app, theirs), libraries, "{theirs}");
+    }
+    assert_ne!(color(&mut app, "check demo.c:31"), libraries);
+    // Where a function does not fit, one sees that its name goes on; narrower
+    // still, the border says who had called it. In the stack it has its place
+    // before the addresses.
+    let s = render(&mut app, 80, 44);
+    assert!(s.contains(" __pthread_kill_implemen… check demo.c:31 "), "{s}");
+    assert!(s.contains("│0  __pthread_kill_implementation pthread_kill.c:44 "), "{s}");
+    assert!(s.contains("└ not shown: in · instruction ─"), "{s}");
+    let s = render(&mut app, 66, 44);
+    assert!(s.contains("└ selected: called from check demo.c:31 ─"), "{s}");
+    // Without its own code there is nothing to count them for, and what called
+    // the last one is not known.
+    let mut app = session();
+    follow(&mut app, 0, &frames[..4], Some("libc.so.6 has no unwind information for this code"));
+    assert!(render(&mut app, 120, 44).contains("called by raise ← abort ← malloc_printerr ← ? "));
+    app.tab = Tab::Threads;
+    let s = render(&mut app, 120, 44);
+    assert!(panel(&s, "threads · 2")[1].ends_with(" ?"), "the program's own code was not reached:\n{s}");
+    // Where not even the first caller is known, the reason is there instead.
+    let mut app = session();
+    follow(&mut app, 0, &frames[..1], Some("the stack at 0x7f0000ffee80 is not in the core file"));
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("what called it is not known: the stack at 0x7f0000ffee80 is not in the core file"), "{s}");
+    // No code of the program's is where a bad pointer led: what called it is.
+    let mut app = session();
+    app.core.as_mut().unwrap().threads[0].ip = 0x1234;
+    follow(&mut app, 0, &[(0x1234, 8, &[]), FRAMES[1], FRAMES[3]], None);
+    assert!(render(&mut app, 80, 24).contains("thread 4243: 0x1234 ← load demo.c:31 ← clone3 "));
+    app.tab = Tab::Threads;
+    let s = render(&mut app, 120, 44);
+    let row = words(panel(&s, "threads · 2")[1]).join(" ");
+    assert!(row.ends_with("nothing is mapped there load demo.c:31"), "{s}");
+}
+
+/// The kernel calls a signal's handler: its frame is a signal in the chain and
+/// in the stack, whatever the code is called that the handler returns to, and
+/// what the signal interrupted follows.
+#[test]
+fn a_signal_is_among_the_callers() {
+    let mut app = session();
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("│ called by …  "), "the line has its place before the stack is known:\n{s}");
+    let crashed: [(u64, u64, Functions); 4] = [
+        (LIBC + 0x300, 0x20, &[("abort", "abort.c", 77)]),
+        (EXE + 0x2100, 0x20, &[("on_signal(int)", "src/demo.c", 40)]),
+        (LIBC + 0x200, 0x100, &[("__restore_rt", "libc_sigaction.c", 0)]),
+        (EXE + 0x2345, 0x20, &[("read_null(int)", "src/demo.c", 18)]),
+    ];
+    follow(&mut app, 0, &crashed, None);
+    // The other thread asks the kernel's own code for the time.
+    let asks: [(u64, u64, Functions); 2] =
+        [(VDSO + 0x900, 0x10, &[("__vdso_gettimeofday", "", 0)]), (EXE + 0x2400, 0x10, &[("main", "src/demo.c", 60)])];
+    follow(&mut app, 1, &asks, None);
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("│ called by on_signal demo.c:40 ← a signal ← read_null demo.c:18  "), "{s}");
+    press(&mut app, KeyCode::Char('4'));
+    let s = render(&mut app, 120, 44);
+    let stack = panel(&s, "call stack of thread 4243");
+    assert!(stack[3].starts_with("2  a signal: the kernel called the function above "), "{s}");
+    assert!(panel(&s, "threads · 2")[2].ends_with(" main demo.c:60"), "{s}");
+}
+
+/// What the file lacks is in the panel, before where the map starts, and counted
+/// where there is no room; the header counts it as a message until Help was
+/// opened.
 #[test]
 fn what_is_missing_is_said() {
     let mut app = session();
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("cut short: the file ends at 10 MiB of the 72 MiB"), "{s}");
+    let place = |text: &str| s.find(text).unwrap_or_else(|| panic!("{text:?} in\n{s}"));
+    assert!(place("cut short: the file ends at 10 MiB of the 72 MiB") < place("the map starts at 0x7f0000ffee60"));
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("(and 2 more: ?)"), "{s}");
+    assert!(s.contains("(and 1 more: ?)"), "{s}");
+    // The callers are in the thread's line, and no line of their own is missed.
+    follow(&mut app, 0, &[(EXE + 0x2345, 0x20, &[("read_null(int)", "src/demo.c", 18)])], None);
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("│ thread 4243: read_null demo.c:18 (and 1 more: ?)"), "{s}");
     press(&mut app, KeyCode::Char('6'));
     let s = render(&mut app, 120, 44);
     assert!(s.contains("what the core file lacks"), "{s}");
@@ -360,6 +568,17 @@ fn the_lines_under_a_narrow_map_say_what_is_known() {
         let what = if omits { "listed" } else { "mapped" };
         assert_eq!(lines(&mut app, LIBC - 1), [format!("0x7f000fffffff · nothing {what} here"), String::new()]);
     }
+    // Whose frames lie on a stack: of the byte, of a small cell and of a large
+    // one, which names the first and the last where there is room.
+    follow(&mut app, 0, &FRAMES, None);
+    let [place, _] = lines(&mut app, SP + 0x38);
+    assert_eq!(place, "0x7f0000ffee98 · frame #2 load demo.c:31 · [anon] · 8 MiB rw-");
+    press(&mut app, KeyCode::Char('x'));
+    let [_, contents] = lines(&mut app, SP);
+    assert_eq!(contents, "looks ██ stack · frames #1 to #4 · read_null demo.c:18 to clone3 clone3.S:78");
+    app.grid.bytes_per_cell = 16;
+    let [_, contents] = lines(&mut app, SP + 0x38);
+    assert_eq!(contents, "looks ██ stack · all mapped · frame #2 load demo.c:31");
 }
 
 /// A mapping shows what of it is known and why the rest is not; on the map a
@@ -484,31 +703,47 @@ fn the_mappings_say_where_their_contents_are_from() {
     assert!(render(&mut app, 160, 44).contains("by address"));
 }
 
-/// At every width, the two tables show no value that a wide terminal does not,
-/// which one cut short would be. The columns that do not fit are on the border,
-/// of the selected row, and a place in the code cut inside a number says so.
+/// At every width, the tables of the mappings, of the threads and of a call
+/// stack show no value that a wide terminal does not, which one cut short would
+/// be. The columns that do not fit are on the border, of the selected row, and a
+/// function's name that is cut says so.
 #[test]
 fn a_core_files_tables_cut_no_value_short() {
     let words = |text: &str| -> BTreeSet<String> {
         text.split([' ', '│']).filter(|w| !w.is_empty()).map(String::from).collect()
     };
     let mut app = session();
-    let place = "a_function_with_a_long_name+0x1234 (a-library.so.6+0x98765)";
-    app.core.as_mut().unwrap().threads[0].place = place.into();
+    let crashed: [(u64, u64, Functions); 2] = [
+        (LIBC + 0x9000, 0x1000, &[("a_function_with_a_name_as_long_as_they_get", "src/a_long_file_name.c", 98765)]),
+        (EXE + 0x2400, 0xfffe0, &[("main", "src/demo.c", 60)]),
+    ];
+    follow(&mut app, 0, &crashed, None);
+    let said = [
+        "end 7f0010180000, kind code",
+        "instruction 0x555555556345, stack pointer 0x7f0000ffee60, called from main demo.c:60",
+        "instruction 0x7f0010009000, in libc.so.6+0x9000, frame 4K",
+    ];
     for (tab, key, columns) in [
-        (Tab::Mappings, "7f0010000000", ["end 7f0010180000", "kind code"]),
-        (Tab::Threads, "got the signal", ["instruction 0x555555556345", "stack pointer 0x7f0000ffee60"]),
+        (Tab::Mappings, "7f0010000000", said[0]),
+        (Tab::Threads, "got the signal", said[1]),
+        (Tab::Threads, "│0  ", said[2]),
     ] {
         app.tab = tab;
         (0..6).for_each(|_| press(&mut app, KeyCode::Down));
         if tab == Tab::Threads {
             press(&mut app, KeyCode::Home);
         }
+        if key == "│0  " {
+            press(&mut app, KeyCode::Char('l'));
+        }
         let look = |app: &mut App, w: u16| -> (String, String) {
             let s = render(app, w, 30);
-            let row = s.lines().find(|l| l.contains(key)).unwrap_or_else(|| panic!("no {key} at {w}:\n{s}"));
-            let border = s.lines().skip(4).find(|l| l.starts_with('└')).expect("the table's bottom border");
-            (row.to_string(), border.to_string())
+            let rows = s.lines().skip_while(|l| !l.contains(key));
+            let row = rows.clone().next().unwrap_or_else(|| panic!("no {key} at {w}:\n{s}"));
+            let border = rows.clone().find(|l| l.starts_with('└')).expect("the table's bottom border");
+            // Beside a stack are the registers.
+            let alone = |line: &str| line.split("││").next().unwrap().split('┘').next().unwrap().to_string();
+            (alone(row), alone(border))
         };
         let (whole, border) = look(&mut app, 300);
         assert!(!border.contains("selected:"), "nothing is left out at 300 columns: {border}");
@@ -516,29 +751,27 @@ fn a_core_files_tables_cut_no_value_short() {
         // directories.
         let name = "/usr/lib/libc.so.6";
         let is_name = |word: &str| name.starts_with(word) && word.len() > 15 || name.ends_with(word);
-        // A place may end anywhere but inside a number.
-        let is_place = |word: &str| place.contains(word) && (!word.contains("+0") || word.ends_with("98765"));
         let mut marked = 0;
         for w in 60..=200 {
             let (shown, border) = look(&mut app, w);
-            let known = |word: &String| words(&whole).contains(word) || is_name(word) || is_place(word);
+            let known = |word: &String| words(&whole).contains(word) || is_name(word);
             let cut = words(&shown).into_iter().filter(|word| !known(word)).collect::<Vec<_>>();
             assert!(cut.iter().all(|word| word.ends_with('…')), "cut at {w} columns: {cut:?}");
             marked += usize::from(shown.contains('…'));
             if w >= 80 {
-                for column in columns {
+                for column in columns.split(", ") {
                     let value = column.rsplit(' ').next().unwrap();
                     assert!(shown.contains(value) || border.contains(column), "{column:?} at {w}: {shown} {border}");
                 }
             }
         }
-        assert!(tab == Tab::Mappings || marked > 0, "the place was never cut inside a number");
+        assert!(tab == Tab::Mappings || marked > 0, "the function's name was never cut");
     }
 }
 
-/// On a terminal of 80 by 24, every register of x86-64 is there, and three
-/// threads. Where the screen is too low for that, the border says how many
-/// registers are not shown.
+/// On a terminal of 80 by 24, `r` shows every register of x86-64 in the call
+/// stack's place, under two threads. Where the screen is too low for that, the
+/// border says how many registers are not shown.
 #[test]
 fn registers_without_a_row_are_counted() {
     const REGISTERS: [&str; 16] =
@@ -556,6 +789,11 @@ fn registers_without_a_row_are_counted() {
         let s = render(&mut app, w, 60);
         assert!((0..16).all(|i| s.contains(&format!("{:#x}", value(i)))), "at {w} columns:\n{s}");
     }
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("call stack of thread 4243") && s.contains("r: registers") && !s.contains("rax"), "{s}");
+    press(&mut app, KeyCode::Char('r'));
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("┌ registers of thread 4243 · r: its call stack ─"), "the key back:\n{s}");
     for (h, threads, hidden) in [(44, 2, 0), (24, 2, 0), (20, 2, 6), (17, 2, 12), (15, 2, 16)] {
         let s = render(&mut app, 80, h);
         let shown = (0..16).filter(|&i| s.contains(&format!("{:#x}", value(i)))).count();
@@ -565,25 +803,295 @@ fn registers_without_a_row_are_counted() {
     }
 }
 
-/// The threads' table starts with the one that got the signal, and shows the
-/// registers of the one selected with what they point to; Enter goes to the
-/// stack of that very thread.
+/// The rows of the panel whose title has `title`, without its border.
+fn panel<'a>(s: &'a str, title: &str) -> Vec<&'a str> {
+    let at = s.lines().position(|l| l.contains(title)).unwrap_or_else(|| panic!("{title:?} in\n{s}"));
+    s.lines().skip(at + 1).take_while(|l| l.starts_with('│')).map(|l| l.trim_matches(['│', ' '])).collect()
+}
+
+fn words(row: &str) -> Vec<&str> {
+    row.split_whitespace().collect()
+}
+
+/// The threads' table starts with the one that got the signal, and says of each
+/// the function it was in and the program's own that had called it. Under it
+/// are the call stack and the registers of the one selected, with what those
+/// point to; Enter goes to the stack of that very thread.
 #[test]
-fn the_threads_come_with_their_registers() {
+fn the_threads_come_with_their_stacks_and_registers() {
     let mut app = session();
     app.ingest(walk());
     app.tab = Tab::Threads;
-    let s = render(&mut app, 160, 44);
-    let rows: Vec<&str> = s.lines().filter(|l| l.contains("+0x2345") || l.contains("+0x1234")).collect();
-    assert!(rows[0].contains("4243") && rows[0].contains("got the signal"), "{s}");
-    assert!(rows[1].contains("4242") && rows[1].contains("main"), "{s}");
-    assert!(s.contains("registers of thread 4243,"), "{s}");
-    assert!(s.contains("24 B block +0x8"), "{s}");
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("being followed"), "{s}");
+    assert_eq!(words(panel(&s, "threads · 2")[1]), ["4243", "got", "the", "signal", "demo+0x2345", "…"], "{s}");
+    follow(&mut app, 0, &FRAMES, None);
+    let of_main = [
+        (LIBC + 0x1234, 0x80, &[("pthread_join", "pthread_join.c", 24)][..]),
+        (EXE + 0x2500, 0x1c0, &[("main", "src/demo.c", 60)]),
+    ];
+    follow(&mut app, 1, &of_main, Some("libc.so.6: another file is at its path now"));
+    for (w, h) in [(120, 44), (160, 44)] {
+        let s = render(&mut app, w, h);
+        let threads = panel(&s, "threads · 2");
+        assert!(threads[1].starts_with("4243") && threads[1].contains("got the signal"), "{s}");
+        assert!(threads[1].contains("Node::set (inlined) node.h:12"), "{s}");
+        assert!(threads[2].starts_with("4242") && threads[2].contains("main "), "{s}");
+        assert!(threads[2].contains("pthread_join") && threads[2].contains("main demo.c:60"), "{s}");
+        // Beside the stack on the wide terminal.
+        let rows: Vec<String> = panel(&s, "call stack of thread 4243 · 5 functions")
+            .iter()
+            .map(|row| words(row.split('│').next().unwrap()).join(" "))
+            .collect();
+        let expected = [
+            "0 Node::set (inlined) node.h:12",
+            "1 read_null demo.c:18 demo+0x2345 0x555555556345 48B",
+            "2 load demo.c:31 demo+0x2400 0x555555556400 16B",
+            "3 libc.so.6+0x9000 libc.so.6+0x9000 0x7f0010009000 224B",
+            "4 clone3 clone3.S:78 libc.so.6+0x13000 0x7f0010013000 8B",
+        ];
+        assert_eq!(rows[1..6], expected, "{s}");
+        assert!(s.contains("24 B block +0x8"), "{s}");
+    }
     press(&mut app, KeyCode::Char('j'));
-    assert!(render(&mut app, 160, 44).contains("registers of thread 4242 demo,"));
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("registers of thread 4242 demo,"), "{s}");
+    let stack = panel(&s, "call stack of thread 4242 demo · 2 functions");
+    assert!(stack.iter().any(|row| row.contains("no further: libc.so.6: another file is at its path now")), "{s}");
     press(&mut app, KeyCode::Enter);
     let cell = app.cursor_cell().unwrap();
     assert!(app.tab == Tab::Map && (cell.0..cell.1).contains(&(STACK + 0x20000)), "{cell:x?}");
+}
+
+/// `l` goes into the selected thread's stack, where the keys choose a function,
+/// Enter shows its frame on the map, and `h` comes back. On a small terminal
+/// `r` puts the registers in the stack's place.
+#[test]
+fn a_stack_is_gone_through_function_by_function() {
+    let mut app = session();
+    app.tab = Tab::Threads;
+    render(&mut app, 120, 44);
+    press(&mut app, KeyCode::Char('l'));
+    assert!(app.status().unwrap().contains("being followed still"), "{:?}", app.status());
+    follow(&mut app, 0, &FRAMES, None);
+    // The thread whose stack it is stays marked, less than what is selected.
+    let (selected, less) = (Color::Indexed(237), Color::Indexed(235));
+    assert_eq!(["4243", "0  "].map(|row| background(&mut app, row)), [selected, Color::Reset]);
+    press(&mut app, KeyCode::Char('l'));
+    assert_eq!(["4243", "0  "].map(|row| background(&mut app, row)), [less, selected]);
+    for key in ['j', 'j', 'j', 'j', 'j', 'k', 'k'] {
+        press(&mut app, KeyCode::Char(key));
+    }
+    assert_eq!((app.threads.in_stack, app.threads.selected), (Some(2), 0));
+    render(&mut app, 120, 44);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.tab, Tab::Map);
+    assert!(app.status().unwrap().contains("the frame of load demo.c:31"), "{:?}", app.status());
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.hex.as_ref().map(|h| h.cursor), Some(SP + 0x30));
+    press(&mut app, KeyCode::Char('4'));
+    assert_eq!(app.threads.in_stack, Some(2), "it is where it was");
+    for leave in [KeyCode::Char('h'), KeyCode::Esc, KeyCode::Left] {
+        app.threads.in_stack = Some(1);
+        press(&mut app, leave);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!((app.threads.in_stack, app.threads.selected), (None, 1));
+        press(&mut app, KeyCode::Char('k'));
+    }
+    // A stack pointer that was overwritten leads nowhere.
+    let mut lost = session();
+    lost.core.as_mut().unwrap().threads[0].sp = 0x10;
+    follow(&mut lost, 0, &FRAMES[..1], Some("the stack at 0x38 is not in the core file"));
+    lost.tab = Tab::Threads;
+    for key in [KeyCode::Char('l'), KeyCode::Enter] {
+        press(&mut lost, key);
+    }
+    let said = "the frame of Node::set (inlined) node.h:12 is at 0x10, where nothing is mapped";
+    assert_eq!((lost.tab, lost.status()), (Tab::Threads, Some(said)));
+    let shown = |app: &mut App| {
+        let s = render(app, 80, 24);
+        (s.contains("call stack of thread 4243"), s.contains("registers of thread 4243"))
+    };
+    assert_eq!(shown(&mut app), (true, false));
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(shown(&mut app), (false, true));
+    press(&mut app, KeyCode::Char('r'));
+    assert_eq!(shown(&mut app), (true, false));
+}
+
+/// A stack longer than its place says how many functions have no row, under the
+/// reason it ends, which stays in sight; the last function can be gone to. The
+/// inspector counts those it does not name, also where it has little room.
+#[test]
+fn a_long_stack_says_what_has_no_row() {
+    let mut app = session();
+    let step = |i: u64| (EXE + 0x2340 + i, 0x10, &[("step(int)", "src/demo.c", 9)][..]);
+    let frames: Vec<(u64, u64, Functions)> = (0..40).map(step).collect();
+    follow(&mut app, 0, &frames, Some("the stack at 0x7f0000fff0e0 is not in the core file"));
+    let mut fewest = usize::MAX;
+    for h in 24..=60 {
+        // The cells of another size take the cursor elsewhere.
+        render(&mut app, 120, h);
+        press(&mut app, KeyCode::Char('E'));
+        let s = render(&mut app, 120, h);
+        let rows: Vec<Vec<&str>> = s.lines().filter_map(|l| l.split("││").nth(1)).map(words).collect();
+        let Some(at) = rows.iter().position(|row| row.starts_with(&["frames", "40"])) else { continue };
+        let named = rows[at + 1..].iter().take_while(|row| row[0].starts_with('#')).count();
+        if named > 0 {
+            let more = format!("… and {} more", 40 - named);
+            assert!(rows[at + 1 + named].join(" ").starts_with(&more), "{more:?} at {h} rows:\n{s}");
+            fewest = fewest.min(named);
+        }
+    }
+    assert!(fewest < 8, "it always had the rows for as many as it names: {fewest}");
+    app.tab = Tab::Threads;
+    let stack = |app: &mut App, w: u16, h: u16| {
+        let s = render(app, w, h);
+        let rows = panel(&s, "call stack of thread 4243 · 40 functions");
+        assert!(rows.iter().any(|row| row.starts_with("no further: the stack at 0x7f0000fff0e0 ")), "{s}");
+        let numbers = rows.iter().filter_map(|row| words(row).first()?.parse().ok()).collect::<Vec<usize>>();
+        (numbers, s)
+    };
+    for (w, h) in [(80, 24), (120, 44)] {
+        let (numbers, s) = stack(&mut app, w, h);
+        assert!(s.contains(&format!("└ not shown: {} rows ", 40 - numbers.len())), "{}:\n{s}", numbers.len());
+    }
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::End);
+    let (numbers, s) = stack(&mut app, 80, 24);
+    assert_eq!((app.threads.in_stack, numbers.last()), (Some(39), Some(&39)), "{s}");
+}
+
+/// `/` looks for contents from the Threads tab as from any other: what is typed
+/// there is no key of the tab, `n` goes to a match from inside a stack, which
+/// stays gone into, and `Esc` stops the search under way before it leaves one.
+#[test]
+fn the_search_and_the_keys_of_the_threads_do_not_meet() {
+    let (tx, rx) = channel();
+    let mut app = session().with_contents(Arc::new(Given(Mutex::new(rx))));
+    follow(&mut app, 0, &FRAMES, None);
+    app.tab = Tab::Threads;
+    render(&mut app, 80, 24);
+    let keys = |app: &mut App, text: &str| text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    let state = |app: &App| (app.tab, app.threads.selected, app.threads.in_stack, app.threads.registers);
+    keys(&mut app, "lj/\"rlnh");
+    assert_eq!(state(&app), (Tab::Threads, 0, Some(1), false), "typed, not obeyed");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.status(), Some("looking for \"rlnh\"…"));
+    // While it runs, the keys are the tab's, and the line tells how far it is.
+    keys(&mut app, "nj");
+    assert_eq!((state(&app), app.status()), ((Tab::Threads, 0, Some(2), false), Some("looking for \"rlnh\"…")));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(state(&app), (Tab::Threads, 0, Some(2), false));
+    assert_eq!(app.status(), Some("nothing found for \"rlnh\"; stopped after 0 B"));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(state(&app), (Tab::Threads, 0, None, false));
+    // What it finds is shown on the map, and from inside a stack `n` goes on.
+    let hits = [SP + 0x34, STACK + 0x20_000].map(|at| Hit { at, len: 4 }).to_vec();
+    for _ in 0..2 {
+        tx.send(Ok(Step { hits: hits.clone(), read: 4096, ..Step::default() })).unwrap();
+    }
+    app.grid.cursor = None;
+    keys(&mut app, "/\"rlnh");
+    press(&mut app, KeyCode::Enter);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.tick(Duration::ZERO) {
+        assert!(Instant::now() < deadline, "the search never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let shows = |app: &App, at: u64, place: &str| {
+        let cell = app.cursor_cell().unwrap();
+        assert!(app.tab == Tab::Map && (cell.0..cell.1).contains(&at), "{at:#x} in {cell:x?}");
+        assert!(app.status().unwrap().starts_with(place), "{:?}", app.status());
+    };
+    shows(&app, SP + 0x34, "match 1 of 2 for \"rlnh\": 0x7f0000ffee94 [anon] +0x7fee94 (n, N: next, previous)");
+    keys(&mut app, "4lj");
+    assert_eq!(state(&app), (Tab::Threads, 0, Some(1), false));
+    keys(&mut app, "n");
+    shows(&app, STACK + 0x20_000, "match 2 of 2 for \"rlnh\": 0x7ffc00020000 [stack] +0x20000 ");
+    keys(&mut app, "4");
+    assert_eq!(state(&app), (Tab::Threads, 0, Some(1), false), "the stack stays gone into");
+    // `r` and `l` are what they were, with the matches marked.
+    keys(&mut app, "r");
+    assert_eq!(state(&app), (Tab::Threads, 0, None, true));
+    keys(&mut app, "l");
+    assert_eq!(state(&app), (Tab::Threads, 0, Some(0), false));
+    keys(&mut app, "N");
+    shows(&app, SP + 0x34, "match 1 of 2 ");
+}
+
+/// A searcher whose steps the test gives.
+struct Given(Mutex<Receiver<Result<Step, String>>>);
+
+impl ContentSearcher for Given {
+    fn look(&self, _: &Pattern, _: u64, _: usize) -> Result<Step, String> {
+        self.0.lock().unwrap().recv().unwrap_or(Err("no more steps given".into()))
+    }
+}
+
+/// A recursion that filled a stack is one row with its number of rounds, and
+/// what had begun it is in sight, numbered as gdb numbers it; also in the
+/// panel.
+#[test]
+fn a_recursion_is_shown_once() {
+    let mut app = session();
+    let deeper = |ip| (ip, 0x1000, &[("deeper(int)", "src/demo.c", 9)][..]);
+    let mut frames = vec![deeper(EXE + 0x2340)];
+    frames.extend(vec![deeper(EXE + 0x2360); 2000]);
+    frames.push((EXE + 0x2400, 0x10, &[("main", "src/demo.c", 31)]));
+    follow(&mut app, 0, &frames, None);
+    app.tab = Tab::Threads;
+    let s = render(&mut app, 120, 44);
+    let stack = panel(&s, "call stack of thread 4243 · 2002 functions");
+    let rows: Vec<String> = stack[1..4].iter().map(|row| words(row)[..5].join(" ")).collect();
+    let expected = ["0 deeper demo.c:9 demo+0x2340 0x555555556340", "1 2000 × deeper demo.c:9", "2001 main demo.c:31"];
+    assert!(rows.iter().zip(expected).all(|(row, expected)| row.starts_with(expected)), "{rows:?}");
+    assert!(s.contains("called by 2000 × deeper demo.c:9 ← main demo.c:31"), "{s}");
+}
+
+/// On a stack the inspector says whose frame the cursor is in, how large it is
+/// and whether its return address is there, in the hex view too; a cell that
+/// holds several names them, and beside the stack in use nothing is claimed.
+#[test]
+fn the_inspector_says_whose_frame_the_cursor_is_in() {
+    let mut app = session();
+    let lines = |app: &mut App| {
+        let s = render(app, 160, 44);
+        let inside = s.lines().skip_while(|l| !l.contains("inspect")).map(|l| l.rsplit('│').nth(1).unwrap_or(""));
+        inside.map(|l| words(l).join(" ")).collect::<Vec<_>>().join("\n")
+    };
+    let has = |app: &mut App, texts: &[&str]| {
+        let s = lines(app);
+        assert!(s.contains(&texts.join("\n")), "{texts:?} in\n{s}");
+    };
+    render(&mut app, 160, 44);
+    assert!(!lines(&mut app).contains("frame "), "not followed yet");
+    follow(&mut app, 0, &FRAMES, None);
+    press(&mut app, KeyCode::Char('x'));
+    has(&mut app, &["thread 4243", "stack 296B in use", "frame #1 read_null demo.c:18", "48B, up to 0x7f0000ffee90"]);
+    assert!(!lines(&mut app).contains("return address"));
+    app.hex.as_mut().unwrap().cursor = SP + 0x2f;
+    has(&mut app, &["frame #1 read_null demo.c:18", "48B, up to 0x7f0000ffee90", "its return address is here"]);
+    app.hex.as_mut().unwrap().cursor = SP + 0x30;
+    has(&mut app, &["frame #2 load demo.c:31", "16B, up to 0x7f0000ffeea0"]);
+    for beside in [SP - 8, SP + 0x200] {
+        app.hex.as_mut().unwrap().cursor = beside;
+        has(&mut app, &["thread 4243", "stack 296B in use", "frame none: outside the stack in use"]);
+    }
+    press(&mut app, KeyCode::Esc);
+    app.grid.bytes_per_cell = 4096;
+    app.grid.fit = false;
+    app.jump_to(SP);
+    let frames =
+        ["frames 4", "#1 read_null demo.c:18", "#2 load demo.c:31", "#3 libc.so.6+0x9000", "#4 clone3 clone3.S:78"];
+    has(&mut app, &frames);
+    // A stack that ends early can have gone on.
+    let of_main = [(LIBC + 0x1234, 0x80, &[("pthread_join", "pthread_join.c", 24)][..])];
+    follow(&mut app, 1, &of_main, Some("libc.so.6: another file is at its path now"));
+    app.jump_to(STACK + 0x20000 + 0x100);
+    press(&mut app, KeyCode::Char('x'));
+    app.hex.as_mut().unwrap().cursor = STACK + 0x20100;
+    has(&mut app, &["thread 4242 demo (main)", "stack 128B followed", "frame not known: the stack ends early"]);
 }
 
 /// The keys that move in time, watch for changes or read a running program say

@@ -11,6 +11,8 @@ use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Collector, Event, Message, Perms, Source, Vma, VmaUsage};
 use mlv_tui::app::Tab;
+use mlv_tui::corestack::{CoreFrame, CoreStack};
+use mlv_tui::coreview::{CoreThread, CoreView};
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -192,6 +194,51 @@ fn with_blocks() -> App {
     app.grid.bytes_per_cell = 4096;
     app.jump_to(ARENA + 0x1000);
     app
+}
+
+/// The same program as a core file has it: its thread in a call stack of more
+/// functions than a screen has rows, the last of which nothing tells, with
+/// names of more characters than most screens have columns.
+fn crashed() -> App {
+    const STACK: u32 = 3;
+    let mut app = with_blocks();
+    let frame = |i: u64| CoreFrame {
+        ip: EXE + 0x10 * i,
+        sp: ARENA + 0x2000 + 0x40 * i,
+        end: ARENA + 0x2040 + 0x40 * i,
+        returns_at: ARENA + 0x2038 + 0x40 * i,
+        signal: i == 2,
+    };
+    let frames: Vec<CoreFrame> = (0..400).map(frame).collect();
+    let names = (0..400).map(|i| format!("a_function_{}{i}", "with_a_long_name_".repeat(i % 12)).into());
+    let bodies = [
+        Body::Stack { id: STACK, frames: frames.iter().map(|f| f.ip).collect(), cut: true },
+        Body::StackNames { id: STACK, names: names.collect() },
+    ];
+    app.ingest(Message::Events(bodies.map(|body| Event::new(3 * S, Source::ProcPoll, body)).into()));
+    let t = CoreThread {
+        tid: 4242,
+        ip: frames[0].ip,
+        sp: frames[0].sp,
+        stack: STACK,
+        regs: (0..16).map(|i| ARENA + 0x1100 + i).collect(),
+        ..CoreThread::default()
+    };
+    let why = "the stack at 0x7f0000008400 is not in the core file, which ends before it";
+    t.walked.set(CoreStack::new(frames, Some(why.into()))).expect("followed once");
+    app.with_core(CoreView {
+        file: "core.4242".into(),
+        writer: "the kernel",
+        signal: Some("SIGSEGV at 0x10".into()),
+        what: "SIGSEGV (11) at 0x10 ended the program: no memory is mapped there (SEGV_MAPERR)".into(),
+        start: Some((ARENA + 0x2000, "the thread's stack pointer: nothing is mapped at 0x10".into())),
+        threads: vec![t],
+        registers: &[
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+            "r15",
+        ],
+        ..CoreView::default()
+    })
 }
 
 /// Memory that reads as "memlive " over and over.
@@ -603,7 +650,7 @@ fn help_says_the_same_at_every_width() {
 fn no_size_of_the_terminal_panics() {
     let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
     let map = || with_blocks().with_memory(Box::new(Text));
-    let views: [(&str, &dyn Fn() -> App); 16] = [
+    let views: [(&str, &dyn Fn() -> App); 20] = [
         ("map", &map),
         ("dense Hilbert map with the minimap", &|| with(map(), |app| press(app, "D#M"))),
         ("map at true scale", &|| with(map(), |app| press(app, "u0"))),
@@ -620,6 +667,10 @@ fn no_size_of_the_terminal_panics() {
         ("events", &|| with(map(), |app| press(app, "5"))),
         ("stats", &|| with(long_values(true), |app| press(app, "6"))),
         ("help", &|| with(map(), |app| press(app, "8"))),
+        ("map of a core file", &crashed),
+        ("whole inspector of a core file's stack", &|| with(crashed(), |app| press(app, "Ee"))),
+        ("call stack in a core file", &|| with(crashed(), |app| press(app, "4ljjjj"))),
+        ("registers in a core file", &|| with(crashed(), |app| press(app, "4r"))),
     ];
     let widths = [1, 2, 3, 5, 10, 19, 20, 29, 30, 39, 45, 79, 80, 89, 90, 119, 120, 128, 129, 179, 180, 187, 235, 1000];
     let heights = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17, 24, 39, 40, 70, 300];

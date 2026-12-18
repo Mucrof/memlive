@@ -1,6 +1,7 @@
 //! What a core file's session draws of its own: the panel that says what ended
-//! the program, in the timeline's place, and the tables of its mappings and
-//! threads, whose columns are what a core file tells.
+//! the program, in the timeline's place; the tables of its mappings and
+//! threads, whose columns are what a core file tells; the threads' call stacks
+//! and registers; and whose frame the inspector's cursor is in.
 
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
@@ -10,10 +11,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::App;
+use crate::corestack::{CoreFrame, StackRow};
 use crate::coreview::{CoreThread, CoreView};
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::fit::wrapped;
-use crate::ui::table::{Column, ListRow, Listing, draw_listing, shows_all};
+use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
     MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, table_block, thread_label,
 };
@@ -26,6 +28,43 @@ pub(super) const NEVER_HELD: &str =
 pub(super) const NOT_WALKED: &str =
     "The heap in the core file is being walked, or could not be: the Help tab says why.";
 
+/// Columns that the hint takes that there is more to say.
+const MORE: usize = " (and 9 more: ?)".len();
+
+/// Rows of the panel on a tall terminal of size `area`: as many as it has lines,
+/// at least the timeline's that it takes the place of, and at most a fifth of
+/// the screen.
+pub(super) fn panel_rows(app: &App, core: &CoreView, area: Rect) -> u16 {
+    let (lines, _) = panel_lines(app, core, area.width.saturating_sub(3) as usize, usize::MAX);
+    (lines.len() as u16 + 2).clamp(6, (area.height / 5).max(6))
+}
+
+/// The panel's lines, each of at most `width` columns where it can be told in
+/// fewer words, if it has room for `rows` of them: what happened, then what the
+/// file lacks. They end with what goes without saying, and the number is that of
+/// the lines before.
+fn panel_lines(app: &App, core: &CoreView, width: usize, rows: usize) -> (Vec<(String, Style)>, usize) {
+    let story = match rows {
+        0..=2 => {
+            let story = app.short_core_story(core, width);
+            // The end of the second line says that there is more, where there is.
+            let more = story.len() + core.missing.len() > rows;
+            if more { app.short_core_story(core, width.saturating_sub(MORE)) } else { story }
+        }
+        _ => app.core_story(core, width),
+    };
+    let mut lines: Vec<(String, Style)> = story.into_iter().map(|text| (text, Style::new())).collect();
+    if core.signal.is_some() {
+        lines[0].1 = Style::new().fg(Color::Red).bold();
+    }
+    lines.extend(core.missing.iter().map(|text| (text.clone(), Style::new().fg(Color::Yellow))));
+    let telling = lines.len();
+    // The map shows the one itself, and the other is true of every core file.
+    lines.extend(core.start_text().map(|text| (text, Style::new())));
+    lines.push((NEVER_HELD.into(), dim()));
+    (lines, telling)
+}
+
 /// What ended the program, then what the file lacks, as many lines as fit; Help
 /// has them all.
 pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) {
@@ -34,16 +73,9 @@ pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) 
     let block = table_block(title, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let mut lines: Vec<(String, Style)> = Vec::new();
-    for text in app.core_story(core) {
-        let first = lines.is_empty() && core.signal.is_some();
-        lines.push((text, if first { Style::new().fg(Color::Red).bold() } else { Style::new() }));
-    }
-    lines.extend(core.missing.iter().map(|text| (text.clone(), Style::new().fg(Color::Yellow))));
     let rows = inner.height as usize;
-    let more = lines.len().saturating_sub(rows);
-    // True of every core file, so nothing to count when there is no room.
-    lines.push((NEVER_HELD.into(), dim()));
+    let (mut lines, telling) = panel_lines(app, core, inner.width.saturating_sub(1) as usize, rows);
+    let more = telling.saturating_sub(rows);
     lines.truncate(rows);
     let last = lines.len().saturating_sub(1);
     let drawn: Vec<Line> = lines
@@ -117,27 +149,68 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     draw_listing(f, area, Listing { title, columns, rows, selected: Some(selected - first) });
 }
 
-/// The most registers side by side under the threads, and the columns that the
+/// The most registers side by side under a call stack, and the columns that the
 /// name and the value of one can take.
 const REGISTER_COLUMNS: usize = 2;
 const REGISTER_WIDTH: usize = 24;
 
-/// The rows the list of threads keeps where the screen is too low for it and
-/// for every register: two threads, under the header and inside the border.
+/// From this width on, the registers stand beside the stack, in one column of
+/// this many columns of the screen, with what each points to.
+const REGISTERS_BESIDE_FROM: u16 = 150;
+const REGISTERS_BESIDE_WIDTH: u16 = 60;
+
+/// Rows the stack keeps before the registers get any: its border, its header
+/// and a few functions.
+const STACK_ROWS: u16 = 8;
+
+/// The rows the list of threads keeps where the screen is low: two threads,
+/// under the header and inside the border.
 const THREADS_ROWS: u16 = 5;
 
-/// The threads, each with the code it was in, and the registers of the one
-/// selected with what they point to.
+/// Where the panels of the Threads tab are.
+struct ThreadPanels {
+    threads: Rect,
+    stack: Option<Rect>,
+    /// With the number of registers side by side.
+    registers: Option<(Rect, usize)>,
+}
+
+impl ThreadPanels {
+    /// In `area`, for so many `threads` of so many `registers`. Where there is
+    /// no room for both the stack and the registers, the stack has it, or the
+    /// registers where `swapped`.
+    fn of(area: Rect, threads: usize, registers: usize, swapped: bool) -> ThreadPanels {
+        let rows = (threads.min(1000) as u16 + 3).min((area.height / 3).max(THREADS_ROWS));
+        let [threads, under] = Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(area);
+        let columns = (area.width as usize / REGISTER_WIDTH).clamp(1, REGISTER_COLUMNS);
+        let rows = |columns: usize| registers.div_ceil(columns) as u16 + 2;
+        if area.width >= REGISTERS_BESIDE_FROM && under.height >= rows(1) {
+            let widths = [Constraint::Min(0), Constraint::Length(REGISTERS_BESIDE_WIDTH)];
+            let [stack, beside] = Layout::horizontal(widths).areas(under);
+            ThreadPanels { threads, stack: Some(stack), registers: Some((beside, 1)) }
+        } else if under.height >= rows(columns) + STACK_ROWS {
+            let heights = [Constraint::Min(0), Constraint::Length(rows(columns))];
+            let [stack, registers] = Layout::vertical(heights).areas(under);
+            ThreadPanels { threads, stack: Some(stack), registers: Some((registers, columns)) }
+        } else if swapped {
+            ThreadPanels { threads, stack: None, registers: Some((under, columns)) }
+        } else {
+            ThreadPanels { threads, stack: Some(under), registers: None }
+        }
+    }
+}
+
+/// The threads, each with the code it was in and where the program's own code
+/// had called that; the call stack of the one selected; and its registers, with
+/// what they point to.
 pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(core) = &app.core else { return };
-    let beside = (area.width as usize / REGISTER_WIDTH).clamp(1, REGISTER_COLUMNS);
-    let rows_of_registers = core.registers.len().div_ceil(beside);
-    let registers_height = (rows_of_registers as u16 + 2).min(area.height.saturating_sub(THREADS_ROWS));
-    let [list, registers] = Layout::vertical([Constraint::Min(0), Constraint::Length(registers_height)]).areas(area);
-    let rows_visible = list.height.saturating_sub(3).max(1) as usize;
     let total = core.threads.len();
     let selected = app.threads.selected.min(total.saturating_sub(1));
-    let first = selected.saturating_sub(rows_visible - 1);
+    let panels = ThreadPanels::of(area, total, core.registers.len(), app.threads.registers);
+    let in_stack = app.threads.in_stack.is_some();
+    let mut page = rows_shown(panels.threads.height, 0).max(1);
+    let first = selected.saturating_sub(page - 1);
     let row = |(i, t): (usize, &CoreThread)| {
         let crashed = i == 0 && core.signal.is_some();
         let what = match (crashed, t.tid == app.target.pid) {
@@ -147,9 +220,18 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             (false, false) => "",
         };
         let style = if crashed { Style::new().fg(Color::Red).bold() } else { Style::new() };
-        let code = match app.view().vma_at(t.ip) {
-            Some(_) => app.code_text(t),
-            None => format!("nothing is {} there", app.mapped()),
+        let code = match (app.view().vma_at(t.ip), app.stack_rows(t).next()) {
+            (None, _) => format!("nothing is {} there", app.mapped()),
+            (_, Some(row)) => app.row_text(t, &row),
+            (_, None) => app.place_text(t.ip),
+        };
+        let named = app.view().heap().stack(t.stack).is_some_and(|st| st.is_named());
+        let from = match (t.walked.get().filter(|_| named), app.own_row(t)) {
+            // The column has its place while the stack is followed and named.
+            (None, _) => "…".into(),
+            (_, Some(row)) if row.number > 0 => app.row_text(t, &row),
+            (Some(stack), None) if stack.cut().is_some() => "?".into(),
+            _ => String::new(),
         };
         let cells = vec![
             Line::from(t.tid.to_string()),
@@ -157,32 +239,131 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             Line::from(format!("{:#x}", t.ip)),
             Line::from(format!("{:#x}", t.sp)),
             Line::from(code),
+            Line::from(from),
         ];
-        ListRow { cells, style: Style::new() }
+        // The row stays marked while the cursor is in its stack.
+        let style = if in_stack && i == selected { Style::new().bg(Color::Indexed(235)) } else { Style::new() };
+        ListRow { cells, style }
     };
-    let rows = core.threads.iter().enumerate().skip(first).take(rows_visible).map(row).collect();
+    let rows = core.threads.iter().enumerate().skip(first).take(page).map(row).collect();
+    // Both columns of functions have half of what the first two leave. Once
+    // that is enough for most functions, the other columns get a place.
+    let function = (area.width.saturating_sub(2 + 8 + 20 + 3) / 2).clamp(20, 36);
     let columns = vec![
         Column::new(0, "tid", 8, 7),
-        Column::new(0, "", 20, 20),
-        Column::new(1, "instruction", 18, 18),
-        Column::new(2, "stack pointer", 18, 18),
-        Column::names("in", 20, 36),
+        Column::new(0, "", 20, 20).marked(),
+        Column::new(2, "instruction", 18, 18),
+        Column::new(3, "stack pointer", 18, 18),
+        Column::names("in", function, function).marked(),
+        Column::rest(1, "called from", function).marked(),
     ];
     let title = format!(" threads · {total} · Enter shows the stack on the map ");
-    draw_listing(f, list, Listing { title, columns, rows, selected: Some(selected - first) });
+    let listing = Listing { title, columns, rows, selected: (!in_stack).then_some(selected - first) };
+    draw_listing(f, panels.threads, listing);
     if let Some(t) = core.threads.get(selected) {
-        let title = format!(" registers of thread {}, and what they point to ", thread_label(app, t.tid));
-        let mut block = table_block(title, area.width);
-        let inner = block.inner(registers);
-        let has_no_row = |i: &usize| i % rows_of_registers >= inner.height as usize;
-        let hidden = (0..core.registers.len()).filter(has_no_row).count();
-        if hidden > 0 {
-            block = block.title_bottom(Line::styled(format!(" not shown: {hidden} of them "), dim()));
+        if let Some(area) = panels.stack {
+            let rows = draw_stack(f, area, app, t, panels.registers.is_none());
+            if in_stack {
+                page = rows;
+            }
         }
-        f.render_widget(block, registers);
-        f.render_widget(Paragraph::new(register_lines(app, core, t, beside, inner.width as usize)), inner);
+        if let Some((area, columns)) = panels.registers {
+            let of = thread_label(app, t.tid);
+            let title = match panels.stack {
+                None => format!(" registers of thread {of} · r: its call stack "),
+                Some(_) if columns == 1 && area.width == REGISTERS_BESIDE_WIDTH => {
+                    " its registers, and what they point to ".into()
+                }
+                Some(_) => format!(" registers of thread {of}, and what they point to "),
+            };
+            let mut block = table_block(title, area.width);
+            let inner = block.inner(area);
+            let has_no_row = |i: &usize| i % core.registers.len().div_ceil(columns) >= inner.height as usize;
+            let hidden = (0..core.registers.len()).filter(has_no_row).count();
+            if hidden > 0 {
+                block = block.title_bottom(Line::styled(format!(" not shown: {hidden} of them "), dim()));
+            }
+            f.render_widget(block, area);
+            f.render_widget(Paragraph::new(register_lines(app, core, t, columns, inner.width as usize)), inner);
+        }
     }
-    app.grid.rows_visible = rows_visible as u64;
+    app.grid.rows_visible = page as u64;
+}
+
+/// The call stack of thread `t`, function by function, and why it ends where it
+/// does not reach the thread's first function. Returns how many functions it
+/// has room for. `alone` says that the registers have no place beside it.
+fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool) -> usize {
+    let (rows, total) = app.stack_rows(t).fold((0usize, 0), |(rows, _), row| (rows + 1, row.number + row.times));
+    let keys = match (app.threads.in_stack, alone) {
+        (Some(_), _) => " · Enter shows a frame on the map · h leaves",
+        (None, true) => " · r: registers · l moves in it",
+        (None, false) => " · l moves in it",
+    };
+    let functions = if total == 1 { "1 function".into() } else { format!("{total} functions") };
+    let title = format!(" call stack of thread {} · {functions}{keys} ", thread_label(app, t.tid));
+    let width = area.width.saturating_sub(2);
+    let Some(stack) = t.walked.get() else {
+        let block = table_block(title, area.width);
+        f.render_widget(Paragraph::new(Line::styled(" being followed…", dim())).block(block), area);
+        return 1;
+    };
+    let notes = match stack.cut() {
+        Some(why) => {
+            let line = Line::styled(format!(" no further: {why}"), Style::new().fg(Color::Yellow));
+            wrapped(line, width as usize)
+        }
+        None => Vec::new(),
+    };
+    let visible = rows_shown(area.height, notes.len()).max(1);
+    let at = app.threads.in_stack.map(|row| row.min(rows.saturating_sub(1)));
+    let first = at.map_or(0, |row| row.saturating_sub(visible - 1));
+    let own = app.own_row(t).map(|row| row.number);
+    let shown: Vec<StackRow<'_>> = app.stack_rows(t).skip(first).take(visible).collect();
+    // What is the frame's stands with the function whose frame it is.
+    let of_frame = |row: &StackRow<'_>, text: &dyn Fn(&CoreFrame) -> String| {
+        if row.own { text(&stack.frames()[row.frame]) } else { String::new() }
+    };
+    let place = |row: &StackRow<'_>| of_frame(row, &|frame| app.place_text(frame.ip));
+    let instruction = |row: &StackRow<'_>| of_frame(row, &|frame| format!("{:#x}", frame.ip));
+    // Of the rows that come first too, so that the columns hardly ever move.
+    const MEASURED: usize = 1000;
+    let longest = |text: &dyn Fn(&StackRow<'_>) -> String| {
+        let first = app.stack_rows(t).take(MEASURED).map(|row| text(&row).chars().count());
+        first.chain(shown.iter().map(|row| text(row).chars().count())).max().unwrap_or(0) as u16
+    };
+    let (places, instructions) = (longest(&place), longest(&instruction));
+    let digits = (total.to_string().len() as u16).max(2);
+    // Most functions take no more with their file and line. What else is told of
+    // a frame has the rest.
+    let function = width.saturating_sub(digits + 1).min(48);
+    let columns = vec![
+        Column::new(0, "#", digits, digits),
+        Column::names("function", function, function).marked(),
+        Column::new(2, "in", places, places),
+        Column::new(3, "instruction", instructions, instructions),
+        Column::new(1, "frame", 6, 6),
+    ];
+    let list = shown.iter().map(|row| {
+        let is_signal = stack.frames()[row.frame].signal;
+        let style = match own {
+            _ if is_signal || app.is_library_row(t, row) => dim(),
+            Some(own) if own == row.number => Style::new().bold(),
+            _ => Style::new(),
+        };
+        let function = match is_signal {
+            true => "a signal: the kernel called the function above".into(),
+            false => app.row_text(t, row),
+        };
+        // The rounds of a recursion come first, where they are never cut.
+        let rounds = if row.times > 1 { format!("{} × ", row.times) } else { String::new() };
+        let size = of_frame(row, &|frame| frame.size().map_or("?".into(), format_size_short));
+        let cells = [row.number.to_string(), rounds + &function, place(row), instruction(row), size];
+        ListRow { cells: cells.map(Line::from).to_vec(), style }
+    });
+    let listing = Listing { title, columns, rows: list.collect(), selected: at.map(|row| row - first) };
+    draw_listing_with(f, area, listing, Rest { notes, more: rows.saturating_sub(first + shown.len()) });
+    visible
 }
 
 /// A thread's registers in so many `columns`, read down each, with what each
@@ -207,6 +388,100 @@ fn register_lines(app: &App, core: &CoreView, t: &CoreThread, columns: usize, wi
     (0..rows).map(|r| Line::from((0..columns).flat_map(|c| one(c * rows + r)).collect::<Vec<_>>())).collect()
 }
 
+/// What the inspector says of `[start, end)` of mapping `v` where that is a
+/// stack: whose it is, how much of it was in use, and whose frames lie there,
+/// at most `most` of them and in no more than the `room` rows that the panel has
+/// left. Nothing where no thread had its stack.
+pub(super) fn frame_lines(
+    app: &App,
+    core: &CoreView,
+    v: &mlv_core::Vma,
+    (start, end): (u64, u64),
+    most: usize,
+    width: usize,
+    room: usize,
+) -> Vec<Line<'static>> {
+    let kv = |key: &str, text: String| {
+        Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(clip(&text, width.saturating_sub(8)))])
+    };
+    let whose = |t: &CoreThread| {
+        let main = if t.tid == app.target.pid { " (main)" } else { "" };
+        kv("thread", format!("{}{main}", thread_label(app, t.tid)))
+    };
+    // How much of the stack is followed, if any of it is.
+    let used = |t: &CoreThread| {
+        let stack = t.walked.get()?;
+        let last = stack.frames().iter().rev().find(|f| f.end != 0)?;
+        let of = last.end.checked_sub(t.sp).filter(|_| v.start <= t.sp && last.end <= v.end)?;
+        let known = if stack.cut().is_some() { "followed" } else { "in use" };
+        Some(kv("stack", format!("{} {known}", format_size_short(of))))
+    };
+    let runs = core.frames_in(start, end);
+    let Some((t, frames)) = runs.first() else {
+        let here: Vec<&CoreThread> = core.threads.iter().filter(|t| v.start <= t.sp && t.sp < v.end).collect();
+        let mut lines = Vec::new();
+        if let [t] = here[..] {
+            lines.push(whose(t));
+            lines.extend(used(t));
+        }
+        // A stack that ends early can have gone on up to here.
+        let short = |t: &&CoreThread| t.sp <= start && t.walked.get().is_some_and(|s| s.cut().is_some());
+        if here.iter().any(short) {
+            lines.push(kv("frame", "not known: the stack ends early".into()));
+        } else if !here.is_empty() && here.iter().all(|t| t.walked.get().is_some()) {
+            lines.push(kv("frame", "none: outside the stack in use".into()));
+        }
+        return lines;
+    };
+    let mut lines = vec![whose(t)];
+    lines.extend(used(t));
+    let total: usize = runs.iter().map(|(_, frames)| frames.len()).sum();
+    let functions = runs.iter().flat_map(|(t, frames)| app.frame_names(t, frames.clone()));
+    let mut named: Vec<String> = functions.take(most).map(|(number, name)| format!("#{number} {name}")).collect();
+    let frame = t.walked.get().map(|stack| stack.frames()[frames.start]);
+    if let (1, Some(f)) = (total, frame) {
+        lines.push(kv("frame", named.remove(0)));
+        lines.extend(f.size().map(|size| kv("", format!("{}, up to {:#x}", format_size_short(size), f.end))));
+        if f.returns_at != 0 && f.returns_at < end && start < f.returns_at + 8 {
+            lines.push(kv("", "its return address is here".into()));
+        }
+        return lines;
+    }
+    let threads = runs.iter().map(|(t, _)| t.tid).collect::<std::collections::BTreeSet<_>>().len();
+    let of = if threads > 1 { format!(" of {threads} threads") } else { String::new() };
+    lines.push(kv("frames", format!("{total}{of}")));
+    // A row is kept for how many more there are.
+    let room = room.saturating_sub(lines.len());
+    if total > named.len() || total > room {
+        named.truncate(room.saturating_sub(1));
+    }
+    let more = total - named.len();
+    lines.extend(named.into_iter().map(|text| kv("", text)));
+    if more > 0 {
+        lines.push(kv("", format!("… and {more} more")));
+    }
+    lines
+}
+
+/// Whose frames lie in `[start, end)` of a stack, in a few words, for the lines
+/// under a narrow map: "frame", "#6 load config.c:24"; or of several "frames",
+/// "#2 to #6", and the functions of the first and the last one, which a line may
+/// lack the room for.
+pub(super) fn frames_in_short(app: &App, start: u64, end: u64) -> Option<(&'static str, String, Option<String>)> {
+    let runs = app.core.as_ref()?.frames_in(start, end);
+    let (t, frames) = runs.first()?;
+    let named = |i: usize| app.frame_names(t, i..i + 1).next();
+    let (first, name) = named(frames.start)?;
+    if let [_, _, ..] = runs[..] {
+        return Some(("frames", runs.iter().map(|(_, frames)| frames.len()).sum::<usize>().to_string(), None));
+    }
+    if frames.len() == 1 {
+        return Some(("frame", format!("#{first} {name}"), None));
+    }
+    let (last, last_name) = named(frames.end - 1)?;
+    Some(("frames", format!("#{first} to #{last}"), Some(format!("{name} to {last_name}"))))
+}
+
 /// Help's first section: what the file says happened, what it lacks, what
 /// memlive said while it read it, and what differs from a live program's
 /// session. `width` columns are there for it.
@@ -221,7 +496,10 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
         }
     };
     field("file", vec![format!("{}, written by {}", core.file, core.writer)]);
-    field("what happened", app.core_story(core));
+    // The callers in three lines, more than most panels have room for.
+    let mut story = app.core_story(core, 3 * (width as usize).saturating_sub(NAME));
+    story.extend(core.start_text());
+    field("what happened", story);
     field("messages", app.session_ledger().notes().iter().map(|n| n.text.to_string()).collect());
     let texts = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect();
     field("not known", texts(&[NEVER_HELD]));
@@ -248,7 +526,9 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     field(
         "keys",
         texts(&[
-            "E goes back to the crash; those of time, recordings and heap walks have nothing to do here, and say so",
+            "E goes back to the crash; in the Threads tab l goes into the call stack of the thread selected, where Enter \
+             shows a function's frame on the map and h leaves, and r shows the registers where there is no room for both; \
+             those of time, recordings and heap walks have nothing to do here, and say so",
         ]),
     );
     lines.push(Line::raw(""));

@@ -29,6 +29,7 @@
 pub mod app;
 mod bell;
 pub mod chunks;
+pub mod corestack;
 pub mod coreview;
 pub mod eventfilter;
 pub mod flashes;
