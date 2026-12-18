@@ -31,6 +31,12 @@ pub struct CoreView {
     pub signal: Option<String>,
     /// What happened: the signal, the address it names and what it means.
     pub what: String,
+    /// The same without what it means, for a program that ended itself with
+    /// `abort()`: what glibc said says it better, if it did.
+    pub aborted: Option<String>,
+    /// What glibc said before it ended the program, if anything, once that was
+    /// looked for.
+    pub said: Arc<OnceLock<String>>,
     /// What else follows from it, each in a sentence.
     pub more: Vec<String>,
     /// Where the map starts and `E` goes, and what is there: the address the
@@ -243,7 +249,11 @@ impl App {
     /// the code it was in, what had called that, as many functions as fit in
     /// `width` columns, and what follows.
     pub fn core_story(&self, core: &CoreView, width: usize) -> Vec<String> {
-        let mut out = vec![core.what.clone()];
+        let said = core.said.get();
+        let mut out = vec![match (&core.aborted, said) {
+            (Some(ended), Some(said)) => format!("{ended}: \"{said}\""),
+            _ => core.what.clone(),
+        }];
         if let Some((t, whose)) = self.crashed_thread(core) {
             out.push(match self.view().vma_at(t.ip) {
                 Some(_) => format!("{whose} was in {}, at {:#x}", self.code_text(t), t.ip),
@@ -259,6 +269,9 @@ impl App {
             });
         }
         out.extend(core.more.iter().cloned());
+        // It ended by another signal, in a handler of SIGABRT perhaps.
+        let before = said.filter(|_| core.aborted.is_none());
+        out.extend(before.map(|said| format!("before that, glibc had said \"{said}\"")));
         out
     }
 

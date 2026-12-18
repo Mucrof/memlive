@@ -161,6 +161,8 @@ fn session() -> App {
         writer: "the kernel",
         signal: Some("SIGSEGV at 0x10".into()),
         what: "SIGSEGV (11) at 0x10 ended the program: no memory is mapped there (SEGV_MAPERR)".into(),
+        aborted: None,
+        said: Arc::default(),
         more: Vec::new(),
         start: Some((SP, "the thread's stack pointer: nothing is mapped at 0x10".into())),
         mappings: mappings.collect(),
@@ -422,6 +424,30 @@ fn a_signal_is_among_the_callers() {
     let stack = panel(&s, "call stack of thread 4243");
     assert!(stack[3].starts_with("2  a signal: the kernel called the function above "), "{s}");
     assert!(panel(&s, "threads · 2")[2].ends_with(" main demo.c:60"), "{s}");
+}
+
+/// What glibc said before it ended the program takes the place of the usual
+/// reasons, as soon as it is known. Before another signal, it is a line of its
+/// own.
+#[test]
+fn glibcs_own_message_says_why() {
+    const SAID: &str = "free(): double free detected in tcache 2";
+    let mut app = session();
+    let core = app.core.as_mut().unwrap();
+    core.what = "SIGABRT (6) ended the program: it called abort() (a damaged heap, perhaps)".into();
+    core.aborted = Some("SIGABRT (6) ended the program".into());
+    let said = core.said.clone();
+    assert!(render(&mut app, 80, 24).contains("ended the program: it called abort() (a damaged heap, perhaps) "));
+    said.set(SAID.into()).unwrap();
+    for (w, h) in [(80, 24), (120, 44)] {
+        let s = render(&mut app, w, h);
+        assert!(s.contains(&format!("│ SIGABRT (6) ended the program: \"{SAID}\" ")), "{s}");
+    }
+    let mut app = session();
+    app.core.as_ref().unwrap().said.set(SAID.into()).unwrap();
+    let s = render(&mut app, 120, 44);
+    assert!(s.contains("SIGSEGV (11) at 0x10 ended the program: no memory is mapped there"), "{s}");
+    assert!(s.contains(&format!("before that, glibc had said \"{SAID}\"")), "{s}");
 }
 
 /// What the file lacks is in the panel, before where the map starts, and counted

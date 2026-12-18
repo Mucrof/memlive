@@ -29,6 +29,7 @@ use mlv_proc::pointers::ProcessPointers;
 use mlv_proc::stop::Stopped;
 use mlv_testkit::{Need, built, skip, skip_part};
 use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
+use mlv_trace::lastwords::last_words;
 
 /// A directory of the test's own, removed with what is in it.
 struct Dir(PathBuf);
@@ -518,7 +519,7 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said, gdb: Option
         "jump" => (libc::SIGSEGV, Some(0x1234)),
         "stack" => (libc::SIGSEGV, signal.address()),
         "wild" => (libc::SIGSEGV, None),
-        "abort" | "handler" => (libc::SIGABRT, None),
+        "abort" | "handler" | "assert" | "free" => (libc::SIGABRT, None),
         _ => unreachable!(),
     };
     assert_eq!((signal.number, signal.address()), (number, address), "{kind}: {signal:?}");
@@ -529,10 +530,21 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said, gdb: Option
             assert!(at.abs_diff(first.sp()) < 64 << 10, "{at:#x} is not at the stack pointer {:#x}", first.sp());
         }
         "jump" => assert_eq!(first.ip, 0x1234),
-        "abort" | "handler" => assert!(signal.from_itself(core.pid), "{signal:?}"),
+        "abort" | "handler" | "assert" | "free" => assert!(signal.from_itself(core.pid), "{signal:?}"),
         _ => {}
     }
-    same_mappings(&core, &said.maps);
+    let glibc_said = last_words(&core);
+    let words = match kind {
+        "assert" => ": end: Assertion `none != NULL' failed.",
+        "free" => "double free detected",
+        _ => "",
+    };
+    assert_eq!(glibc_said.is_some(), !words.is_empty(), "{kind}: {glibc_said:?}");
+    assert!(glibc_said.as_deref().is_none_or(|said| said.contains(words)), "{kind}: {glibc_said:?}");
+    // glibc maps memory for what it says, after the program listed its own.
+    if glibc_said.is_none() {
+        same_mappings(&core, &said.maps);
+    }
     // The variable on its stack, unless gdb could not read the stack.
     let mut word = [0; 8];
     match core.memory().read(said.word.0, &mut word) {
@@ -559,9 +571,9 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said, gdb: Option
 /// address for one that no program can have.
 fn kinds() -> &'static [&'static str] {
     if cfg!(target_arch = "x86_64") {
-        &["null", "constant", "stack", "jump", "abort", "handler", "wild"]
+        &["null", "constant", "stack", "jump", "abort", "handler", "assert", "free", "wild"]
     } else {
-        &["null", "constant", "stack", "jump", "abort", "handler"]
+        &["null", "constant", "stack", "jump", "abort", "handler", "assert", "free"]
     }
 }
 

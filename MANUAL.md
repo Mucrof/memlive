@@ -838,8 +838,13 @@ ended the program, its own functions are counted, and the one the program had
 called is named, then the program's:
 
 ```
-called by 7 functions of libc.so.6 ← __assert_fail ← load config.c:24 ← main app.c:31
+SIGABRT (6) ended the program: "free(): double free detected in tcache 2"
+called by 7 functions of libc.so.6 ← tcache_double_free_verify ← boom crash.c:24 ← worker crash.c:28 ← …
 ```
+
+The words in quotes are glibc's own. It leaves them in the program's memory
+when malloc finds its heap damaged, an assertion fails, or a function notices
+that it would write past the end of what it was given.
 
 The map starts at the signal's address if memory is mapped there. Nothing is at
 a null or wild pointer: the map then starts at the thread's stack, which

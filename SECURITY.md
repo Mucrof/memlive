@@ -100,7 +100,9 @@ terabytes opens in little memory. The walk of its heap takes at most half of
 the memory available when it starts. A thread's call stack is followed only
 upwards, for at most 524 288 frames, all threads' for at most 1 048 576 and
 for 20 seconds, with at most 1000 operations for an expression and 1 MiB for
-an entry of the unwind information they come from.
+an entry of the unwind information they come from. Of what glibc said before
+it ended the program, at most 1 KiB is read, and shown as the program's other
+text is.
 
 A core file names the program and the libraries it had mapped, and `memlive
 core` looks those paths up on this machine, for the code the core file

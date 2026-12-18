@@ -512,16 +512,8 @@ fn core_view() -> CoreView {
     CoreView {
         file: "core".into(),
         writer: "the kernel",
-        signal: None,
-        what: String::new(),
-        more: Vec::new(),
-        start: None,
-        mappings: Vec::new(),
-        omits: false,
         known: vec![(ARENA, ARENA + 0x3000), (STACK + 0x1e000, STACK + 0x21000)],
-        threads: Vec::new(),
-        registers: &[],
-        missing: Vec::new(),
+        ..CoreView::default()
     }
 }
 

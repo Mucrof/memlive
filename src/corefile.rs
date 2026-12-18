@@ -19,6 +19,7 @@ use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, Missing, Writer};
 use mlv_proc::heapwalk;
 use mlv_proc::stop::REGISTER_NAMES;
 use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
+use mlv_trace::lastwords::last_words;
 use mlv_tui::corestack::{CoreFrame, CoreStack};
 use mlv_tui::coreview::{CoreMap, CoreThread, CoreView};
 use mlv_tui::{App, Processes, TargetSummary};
@@ -68,10 +69,11 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
     app.ingest(Message::Events(events(&core)));
     let view = view(&core, path);
     let walked: Vec<_> = view.threads.iter().map(|t| t.walked.clone()).collect();
+    let said = view.said.clone();
     let app = app.with_core(view);
     let (tx, rx) = mpsc::sync_channel(mlv_core::event::PIPELINE_DEPTH);
     beside(Collector::Symbols, "mlv-stacks", core.clone(), tx.clone(), move |core, out| {
-        follow_stacks(core, &walked, out);
+        follow_stacks(core, &walked, &said, out);
     });
     beside(Collector::Walker, "mlv-walk", core, tx, walk);
     (app, rx)
@@ -135,12 +137,19 @@ const STACKS_AT_ONCE: usize = 256;
 
 /// Follows the threads' stacks and names their functions, that of the thread
 /// with the signal before all others. Each stack goes into its place among
-/// `walked`, before the event that has its return addresses is sent.
-fn follow_stacks(core: &CoreFile, walked: &[Arc<OnceLock<CoreStack>>], out: &SyncSender<Message>) {
+/// `walked`, before the event that has its return addresses is sent, and what
+/// glibc said into `said`.
+fn follow_stacks(
+    core: &CoreFile,
+    walked: &[Arc<OnceLock<CoreStack>>],
+    said: &OnceLock<String>,
+    out: &SyncSender<Message>,
+) {
     let (mut unwinder, mut names) = (CoreUnwinder::new(core), CoreNames::new(core));
     let event = |body| Event::new(MOMENT, Collector::Symbols.source(), body);
-    let first = core.threads.len().min(1);
-    for threads in [0..first, first..core.threads.len()] {
+    let crashed = core.threads.len().min(1);
+    for threads in [0..crashed, crashed..core.threads.len()] {
+        let is_crashed = threads.start == 0;
         let mut stacks = Vec::new();
         for (i, walked) in threads.clone().zip(&walked[threads]) {
             let stack = unwinder.walk(&core.threads[i]);
@@ -163,6 +172,10 @@ fn follow_stacks(core: &CoreFile, walked: &[Arc<OnceLock<CoreStack>>], out: &Syn
             if out.send(Message::Events(stacks.iter().map(frames).collect())).is_err() {
                 return;
             }
+        }
+        // It is in one of those files, and shown with the first names.
+        if is_crashed && let Some(words) = last_words(core) {
+            let _ = said.set(words);
         }
         for stacks in stacks.chunks(STACKS_AT_ONCE) {
             let mut named = Vec::new();
@@ -213,6 +226,8 @@ fn view(core: &CoreFile, path: &Path) -> CoreView {
             None => s.short_name().into(),
         }),
         what: what_happened(core),
+        aborted: aborted(core),
+        said: Arc::default(),
         more: full_stack(core).or_else(|| bad_jump(core)).into_iter().collect(),
         start: start(core),
         mappings: mappings.collect(),
@@ -233,11 +248,10 @@ fn what_happened(core: &CoreFile) -> String {
             _ => "no signal: the program was stopped for this file alone".into(),
         };
     };
-    let name = signal.name();
-    let did = match core.writer {
-        Writer::Gdb => "had stopped the program when gdb wrote this file",
-        _ => "ended the program",
-    };
+    if let Some(ended) = aborted(core) {
+        return format!("{ended}: it called abort() (a failed assertion, an uncaught exception, or a damaged heap)");
+    }
+    let (name, did) = (signal.name(), what_it_did(core));
     match &signal.cause {
         Cause::At { addr, why, code } if signal.at_instruction() => {
             format!("{name} {did}, at the instruction {addr:#x}: {why} ({code})")
@@ -249,9 +263,6 @@ fn what_happened(core: &CoreFile) -> String {
         }
         Cause::At { addr, why, code } => format!("{name} at {addr:#x} {did}: {why} ({code})"),
         Cause::Kernel { why } => format!("{name} {did}: {why}"),
-        Cause::Sent { .. } if signal.from_itself(core.pid) && signal.is_abort() => {
-            format!("{name} {did}: it called abort() (a failed assertion, an uncaught exception, or a damaged heap)")
-        }
         Cause::Sent { .. } if signal.from_itself(core.pid) => format!("{name} {did}, which had sent it to itself"),
         // Its sender is in no process the program could have named.
         Cause::Sent { pid: 0, .. } => format!("{name} {did}: it came from outside the program's container"),
@@ -259,6 +270,20 @@ fn what_happened(core: &CoreFile) -> String {
         Cause::Seccomp { call } => format!("{name} {did}: a seccomp filter refused its system call {call}"),
         Cause::NotSaid => format!("{name} {did}; why it came is not in the file"),
     }
+}
+
+/// What the signal did to the program, as far as the file's writer saw.
+fn what_it_did(core: &CoreFile) -> &'static str {
+    match core.writer {
+        Writer::Gdb => "had stopped the program when gdb wrote this file",
+        _ => "ended the program",
+    }
+}
+
+/// What happened to a program that ended itself with `abort()`, without why.
+fn aborted(core: &CoreFile) -> Option<String> {
+    let signal = core.signal.as_ref().filter(|s| s.from_itself(core.pid) && s.is_abort())?;
+    Some(format!("{} {}", signal.name(), what_it_did(core)))
 }
 
 /// Says that the thread with the signal has no stack left, if it could not use
@@ -399,6 +424,7 @@ mod tests {
         for (info, said, at) in cases {
             let core = ended(info, CODE, SP);
             assert_eq!(what_happened(&core), said);
+            assert_eq!(aborted(&core).is_some_and(|ended| said.starts_with(&ended)), info.0 == 6, "{said}");
             assert_eq!(start(&core).map(|(at, _)| at), Some(at), "{said}");
             assert_eq!(full_stack(&core), None, "{said}");
         }
@@ -473,7 +499,7 @@ mod tests {
         let core = open(&image);
         let walked: Vec<Arc<OnceLock<CoreStack>>> = core.threads.iter().map(|_| Arc::default()).collect();
         let (tx, rx) = mpsc::sync_channel(100);
-        follow_stacks(&core, &walked, &tx);
+        follow_stacks(&core, &walked, &OnceLock::new(), &tx);
         drop(tx);
         let bodies: Vec<Vec<Body>> = rx
             .iter()

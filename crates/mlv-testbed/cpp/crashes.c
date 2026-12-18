@@ -12,8 +12,11 @@
 // "constant" to memory that can only be read, "wild" to an address no program
 // can have; "stack" calls itself without end, "jump" calls an address where
 // nothing is, "abort" calls abort(), and "handler" does that in a signal's
-// handler, on a stack of its own, after a write to address 0.
+// handler, on a stack of its own, after a write to address 0. "assert" fails an
+// assertion and "free" frees a block twice: glibc then says so and calls
+// abort() itself.
 
+#include <assert.h>
 #include <malloc.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -91,6 +94,13 @@ static void *end(void *unused) {
         deeper(0);
     } else if (!strcmp(kind, "jump")) {
         ((void (*)(void))(uintptr_t)0x1234)();
+    } else if (!strcmp(kind, "assert")) {
+        struct node *none = NULL;
+        assert(none != NULL);
+    } else if (!strcmp(kind, "free")) {
+        void *volatile block = malloc(24);
+        free(block);
+        free(block);
     } else {
         abort();
     }

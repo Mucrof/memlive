@@ -24,6 +24,7 @@ mod grace;
 pub mod inherit;
 pub mod inspect;
 mod keeper;
+pub mod lastwords;
 mod mapped_array;
 mod ring;
 pub mod skips;
