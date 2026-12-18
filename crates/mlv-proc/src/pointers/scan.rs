@@ -1,7 +1,5 @@
-//! Scanning a live program's memory for pointers, with its threads stopped (see
-//! `stop`) so that nothing moves meanwhile: who points into an address range,
-//! and which live blocks nothing reachable points at (see
-//! `mlv_core::pointers`).
+//! The scans for pointers themselves, over any reader of a program's memory,
+//! its mappings and its threads' registers, whoever holds the program still.
 //!
 //! The memory scanned is every mapping the program can write: its data and
 //! zero-initialized data, the heap, thread stacks, anonymous memory. Of a
@@ -11,16 +9,11 @@
 //! of memlive's own preload agent are left out: they hold the addresses of
 //! blocks the program allocated, and would keep every block reachable.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use mlv_core::memory::MemoryReader;
-use mlv_core::pointers::{Holder, PointerHit, PointerScanner, Reachability, block_containing, mark};
+use mlv_core::pointers::{Holder, PointerHit, Reachability, block_containing, mark};
 use mlv_core::vma::Vma;
 
-use crate::ProcessMemory;
-use crate::stop::{Stopped, StoppedThread};
-use crate::target::Pin;
+use crate::stop::StoppedThread;
 
 /// Memory is read in pieces of this size.
 const PIECE: usize = 1 << 20;
@@ -29,45 +22,6 @@ const MAX_HEAP_BYTES: u64 = 1 << 30;
 /// Below the stack pointer, functions may use this much without moving it
 /// (the red zone of the x86-64 System V ABI).
 const RED_ZONE: u64 = 128;
-
-pub struct ProcessPointers {
-    pid: u32,
-    pin: Option<Arc<Pin>>,
-}
-
-impl ProcessPointers {
-    pub fn new(pid: u32) -> ProcessPointers {
-        ProcessPointers { pid, pin: None }
-    }
-
-    /// The program is pinned by `pin`: once it has ended, a scan neither
-    /// stops nor reads anything by its pid, which may name another process
-    /// by then, and a scan it ended during is no scan.
-    pub fn with_pin(mut self, pin: Option<Arc<Pin>>) -> ProcessPointers {
-        self.pin = pin;
-        self
-    }
-
-    /// Whether the pinned program has ended; checked before a scan stops
-    /// it, and after the scan's reads, which are the program's only if it
-    /// had not ended then.
-    fn ended(&self) -> Result<(), String> {
-        match self.pin.as_deref().is_some_and(Pin::ended) {
-            true => Err("the program has ended".into()),
-            false => Ok(()),
-        }
-    }
-
-    fn stop_and_map(&self) -> Result<(Stopped, Vec<Vma>), String> {
-        self.ended()?;
-        let stopped = Stopped::all(self.pid, Duration::from_secs(2)).map_err(|e| format!("{e:#}"))?;
-        match crate::target::read_maps(self.pid) {
-            Ok(crate::target::MapsRead::Live(maps)) => self.ended().map(|()| (stopped, maps)),
-            Ok(_) => Err("the process has exited".into()),
-            Err(e) => Err(format!("{e:#}")),
-        }
-    }
-}
 
 /// Mappings that may hold pointers: those the program can write, except
 /// the kernel's pages and the agent's rings.
@@ -128,38 +82,64 @@ fn read_all(mem: &dyn MemoryReader, start: u64, end: u64) -> Vec<u8> {
     out
 }
 
-impl PointerScanner for ProcessPointers {
-    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String> {
-        let (stopped, maps) = self.stop_and_map()?;
-        let mem = ProcessMemory::new(self.pid);
-        let mut hits = Vec::new();
-        for t in stopped.threads() {
-            for (i, &r) in t.regs.iter().enumerate() {
-                if (start..end).contains(&r) {
-                    hits.push(PointerHit { holder: Holder::Register { tid: t.tid, reg: i as u8 }, value: r });
-                }
+/// Every register of `threads`, and every word of the writable memory of
+/// `maps`, that points into `[start, end)`: the registers first, then at
+/// most `limit` in all.
+pub fn who_points(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    start: u64,
+    end: u64,
+    limit: usize,
+) -> Vec<PointerHit> {
+    let mut hits = Vec::new();
+    for t in threads {
+        for (i, &r) in t.regs.iter().enumerate() {
+            if (start..end).contains(&r) {
+                hits.push(PointerHit { holder: Holder::Register { tid: t.tid, reg: i as u8 }, value: r });
             }
         }
-        for v in writable(&maps) {
-            if hits.len() >= limit {
-                break;
-            }
-            for_each_word(&mem, v.start, v.end, |at, w| {
-                if (start..end).contains(&w) && hits.len() < limit {
-                    hits.push(PointerHit { holder: Holder::Memory(at), value: w });
-                }
-            });
-        }
-        drop(stopped);
-        self.ended().map(|()| hits)
     }
+    for v in writable(maps) {
+        if hits.len() >= limit {
+            break;
+        }
+        for_each_word(mem, v.start, v.end, |at, w| {
+            if (start..end).contains(&w) && hits.len() < limit {
+                hits.push(PointerHit { holder: Holder::Memory(at), value: w });
+            }
+        });
+    }
+    hits
+}
 
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        let (stopped, maps) = self.stop_and_map()?;
-        let mem = ProcessMemory::new(self.pid);
+/// What a leak scan reads of a program while nothing changes it. What it
+/// makes of that ([`LeakScan::reachability`]) reads nothing of the program,
+/// which may go on by then.
+pub struct LeakScan {
+    /// The words of the roots that point between the first block and the
+    /// last, and every register.
+    roots: Vec<u64>,
+    root_bytes: u64,
+    /// The mappings that hold blocks, read whole, by where each starts.
+    images: Vec<(u64, Vec<u8>)>,
+}
+
+impl LeakScan {
+    /// Reads the roots, and the memory that holds `blocks` (`[start, end)`,
+    /// sorted and disjoint), through `mem`. Refuses a heap too large to
+    /// hold in memory.
+    pub fn read(
+        mem: &dyn MemoryReader,
+        maps: &[Vma],
+        threads: &[StoppedThread],
+        blocks: &[(u64, u64)],
+    ) -> Result<LeakScan, String> {
+        let mut out = LeakScan { roots: Vec::new(), root_bytes: 0, images: Vec::new() };
         let (lo, hi) = match (blocks.first(), blocks.last()) {
             (Some(f), Some(l)) => (f.0, l.1),
-            _ => return Ok(Reachability::default()),
+            _ => return Ok(out),
         };
         // Mappings holding blocks are read whole, to follow the pointers
         // inside reachable blocks; the others are roots.
@@ -167,26 +147,30 @@ impl PointerScanner for ProcessPointers {
             let i = blocks.partition_point(|&(_, e)| e <= v.start);
             blocks.get(i).is_some_and(|&(s, _)| s < v.end)
         };
-        let heap: Vec<&Vma> = writable(&maps).filter(|v| holds_blocks(v)).collect();
+        let heap: Vec<&Vma> = writable(maps).filter(|v| holds_blocks(v)).collect();
         let heap_bytes: u64 = heap.iter().map(|v| v.len()).sum();
         if heap_bytes > MAX_HEAP_BYTES {
             return Err(format!("the heap is too large for a leak scan ({} MiB)", heap_bytes >> 20));
         }
-        let mut out = Reachability { blocks: blocks.len(), ..Reachability::default() };
-        let mut roots: Vec<u64> = stopped.threads().iter().flat_map(|t| t.regs).collect();
-        for v in writable(&maps).filter(|v| !holds_blocks(v)) {
-            let (s, e) = live_part(v, stopped.threads());
+        out.roots = threads.iter().flat_map(|t| t.regs).collect();
+        for v in writable(maps).filter(|v| !holds_blocks(v)) {
+            let (s, e) = live_part(v, threads);
             out.root_bytes += e - s;
-            for_each_word(&mem, s, e, |_, w| {
+            for_each_word(mem, s, e, |_, w| {
                 if w >= lo && w < hi {
-                    roots.push(w);
+                    out.roots.push(w);
                 }
             });
         }
-        let images: Vec<(u64, Vec<u8>)> = heap.iter().map(|v| (v.start, read_all(&mem, v.start, v.end))).collect();
-        out.stopped_ns = stopped.elapsed().as_nanos() as u64;
-        drop(stopped);
-        self.ended()?;
+        out.images = heap.iter().map(|v| (v.start, read_all(mem, v.start, v.end))).collect();
+        Ok(out)
+    }
+
+    /// Which of `blocks`, those given to [`LeakScan::read`], the roots
+    /// reach.
+    pub fn reachability(self, blocks: &[(u64, u64)]) -> Reachability {
+        let LeakScan { roots, root_bytes, images } = self;
+        let mut out = Reachability { blocks: blocks.len(), root_bytes, ..Reachability::default() };
         let starts: Vec<u64> = images.iter().map(|(s, _)| *s).collect();
         let mut block_bytes = 0u64;
         let reached = mark(blocks, roots, |i| {
@@ -204,6 +188,6 @@ impl PointerScanner for ProcessPointers {
         out.reachable = reached.iter().filter(|r| **r).count();
         out.unreachable = blocks.iter().zip(&reached).filter(|(_, r)| !**r).map(|(b, _)| *b).collect();
         debug_assert!(out.unreachable.iter().all(|b| block_containing(blocks, b.0).is_some()));
-        Ok(out)
+        out
     }
 }
