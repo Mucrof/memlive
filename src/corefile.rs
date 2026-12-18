@@ -60,6 +60,7 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
     };
     let mut app = App::new(target)
         .with_memory(Box::new(core.memory()))
+        .with_contents(Arc::new(core.contents()))
         .with_pointer_scanner(Arc::new(core.pointers()))
         .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_core(core.clone())));
     app.ingest(Message::Events(events(&core)));

@@ -186,6 +186,9 @@ pub struct Seen {
     pub stack_pointers: bool,
     /// `<>`: the watched cell.
     pub watched: bool,
+    /// [`crate::ui::HIT`]: a cell, or in the hex view bytes, that held what `/`
+    /// looked for.
+    pub hits: bool,
 }
 
 /// Decides the color of cells for one frame.

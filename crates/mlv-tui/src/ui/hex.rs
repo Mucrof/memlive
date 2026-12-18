@@ -9,6 +9,7 @@
 //! - glibc's chunk headers are dimmed (`crate::chunks`).
 //! - A word that points into a mapping is underlined, in the color of the
 //!   byte it points to: `f` follows it.
+//! - Bytes of the contents that `/` looked for are black on gray.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -16,6 +17,7 @@ use std::collections::hash_map::Entry;
 use mlv_core::cells::{CellSummary, summarize_row};
 use mlv_core::layout::Geometry;
 use mlv_core::pages::PAGE_SIZE;
+use mlv_core::search::Pattern;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -95,6 +97,13 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     wanted.extend(chunks::header_pages(app.view().heap(), hex.top, bottom));
     let last = hex.cursor.saturating_add(CURSOR_BYTES - 1);
     wanted.push(last - last % PAGE_SIZE);
+    // What `/` looked for may begin above the lines shown, or end below.
+    let looked_for = app.marked_contents().map(|found| found.pattern().clone());
+    if let Some(what) = &looked_for {
+        let around = what.longest() as u64 - 1;
+        let ends = [hex.top.saturating_sub(around), bottom.saturating_add(around) - 1].map(|a| a - a % PAGE_SIZE);
+        wanted.extend(ends.into_iter().filter(|a| app.view().vma_at(*a).is_some()));
+    }
     let mut pages: HashMap<u64, Result<Vec<u8>, String>> = HashMap::new();
     for page in wanted {
         if let Entry::Vacant(e) = pages.entry(page) {
@@ -121,6 +130,11 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     };
     let headers = chunks::chunk_headers(view, hex.top, bottom, word);
+    let found = looked_for.map_or(Vec::new(), |what| parts_of(&what, &pages));
+    let is_found = |addr: u64| {
+        let i = found.partition_point(|&(_, end)| end <= addr);
+        found.get(i).is_some_and(|&(start, _)| start <= addr)
+    };
     seen.hex_bytes = bytes_from(&pages, hex.cursor, CURSOR_BYTES);
     let mut colors = Colors { painter: Painter::with_cells_of(app, 1), cells: Vec::new(), behind: HashMap::new() };
     let truecolor = app.truecolor;
@@ -154,6 +168,8 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 // the space between them, while they are of one block.
                 let joined: [bool; 15] =
                     std::array::from_fn(|b| behind[b].is_some() && behind[b + 1] == behind[b] && colors.same_block(b));
+                let hits: [bool; 16] = std::array::from_fn(|b| is_found(addr + b as u64));
+                seen.hits |= hits.contains(&true);
                 for w in 0..2 {
                     let w_addr = addr + w as u64 * 8;
                     let bytes = &line[w * 8..w * 8 + 8];
@@ -183,14 +199,25 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     for (j, byte) in bytes.iter().enumerate() {
                         let b = w * 8 + j;
                         let x = x0 + w as u16 * 25 + j as u16 * 3;
-                        let style = if addr + b as u64 == hex.cursor { cursor_style(truecolor) } else { on_block(b) };
+                        let style = match () {
+                            _ if addr + b as u64 == hex.cursor => cursor_style(truecolor),
+                            _ if hits[b] => text.patch(hit_style()),
+                            _ => on_block(b),
+                        };
                         put(x, sy, &format!("{byte:02x}"), style);
                         if j < 7 {
-                            put(x + 2, sy, " ", if joined[b] { on_block(b) } else { text });
+                            let between = match () {
+                                _ if hits[b] && hits[b + 1] => text.patch(hit_style()),
+                                _ if joined[b] => on_block(b),
+                                _ => text,
+                            };
+                            put(x + 2, sy, " ", between);
                         }
                     }
                 }
-                if joined[7] {
+                if hits[7] && hits[8] {
+                    put(x0 + 23, sy, "  ", hit_style());
+                } else if joined[7] {
                     put(x0 + 23, sy, "  ", Style::new().bg(behind[7].expect("joined")));
                 }
                 put(x0 + 51, sy, "|", dim());
@@ -198,6 +225,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     let ch = if byte.is_ascii_graphic() || byte == b' ' { byte as char } else { '.' };
                     let style = match behind[b] {
                         _ if addr + b as u64 == hex.cursor => cursor_style(truecolor),
+                        _ if hits[b] => hit_style(),
                         Some(bg) => dim().bg(bg),
                         None => dim(),
                     };
@@ -226,6 +254,24 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         buf.set_stringn(inner.x, inner.bottom() - 1, footer, inner.width as usize, Style::new().fg(Color::Yellow));
     }
     seen
+}
+
+/// Bytes that `/` looked for: as a pager shows them, in no color that a block
+/// has.
+fn hit_style() -> Style {
+    Style::new().fg(Color::Black).bg(Color::Gray)
+}
+
+/// Which of the bytes read are part of `what`, as ranges in address order.
+fn parts_of(what: &Pattern, pages: &HashMap<u64, Result<Vec<u8>, String>>) -> Vec<(u64, u64)> {
+    let mut read: Vec<(u64, &Vec<u8>)> = pages.iter().filter_map(|(at, b)| Some((*at, b.as_ref().ok()?))).collect();
+    read.sort_unstable_by_key(|r| r.0);
+    let mut out = Vec::new();
+    for pages in read.chunk_by(|a, b| a.0 + PAGE_SIZE == b.0) {
+        let bytes: Vec<u8> = pages.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect();
+        out.extend(what.covers(pages[0].0, &bytes));
+    }
+    out
 }
 
 /// The colors of the hex view's bytes, as the map colors cells of one byte.

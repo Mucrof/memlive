@@ -25,8 +25,8 @@ others too: under sudo it reads what they hold as root.
 
 ### The program's memory
 
-Read as data (heap walks, pointer scans, the hex view, the copy made at its
-exit), never run.
+Read as data (heap walks, pointer scans, searches, the hex view, the copy
+made at its exit), never run.
 
 A heap walk checks every size and address it reads. It has a time limit,
 counted from the moment it starts to stop the program's threads to the

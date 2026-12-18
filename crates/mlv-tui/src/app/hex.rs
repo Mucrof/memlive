@@ -17,6 +17,11 @@ use crate::history::Mode;
 /// Bytes per line of the hex view.
 pub const HEX_ROW_BYTES: u64 = 16;
 
+/// What a look at contents says at a moment of the recording before any were
+/// kept.
+pub(super) const NOTHING_KEPT: &str =
+    "no memory contents were kept up to this moment: in the present, X keeps a range's at a mark ($ returns to live)";
+
 /// The highest line the hex view's window may start at, for `rows` rows:
 /// it stops a page short of the end of the address space (kernel memory,
 /// never a process's), so that no address the view computes overflows.
@@ -56,10 +61,7 @@ impl App {
         let Some(cursor) = self.grid.cursor else { return };
         let past = matches!(self.mode, Mode::History { .. });
         if past && self.view().captures().is_empty() {
-            self.set_status(
-                "no memory contents were kept up to this moment: in the present, X keeps a range's at a mark \
-                 ($ returns to live)",
-            );
+            self.set_status(NOTHING_KEPT);
             return;
         }
         if !past && self.memory.is_none() {

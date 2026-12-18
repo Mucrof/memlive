@@ -59,7 +59,7 @@ mod sites;
 mod stats;
 mod threads;
 
-pub use map::{GHOST, flash_rgb, ghost_rgb};
+pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -362,10 +362,13 @@ pub(crate) fn time_state(app: &App) -> String {
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(p) = &app.prompt {
+        // A narrow terminal keeps its columns for what is typed.
+        let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
         let label = match p.kind {
             PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ".into(),
-            PromptKind::Search => "look for (size 1K-4K, >1M, <64; tid N; a site, pool or mapping name): ".into(),
+            PromptKind::Search if narrow => "look for (name, size, tid N, \"text\", x:ff, =42): ".into(),
+            PromptKind::Search => "look for (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
             PromptKind::EventFilter => "show events: ".into(),
             PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
         };

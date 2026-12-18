@@ -256,11 +256,12 @@ Examples:
     ///
     /// Reads what the kernel wrote when a signal ended a program, or what
     /// `gcore` wrote of a running one, and needs no root: the mappings, the
-    /// threads with their registers, the hex view, the blocks of glibc's heap,
-    /// what points to an address, and the blocks nothing points to. The map
-    /// starts at the crash, and the panel below says which signal it was, at
-    /// what address and in which thread. What a core file does not hold is said
-    /// to be unknown. It must be of a 64-bit program of this kind of machine.
+    /// threads with their registers, the hex view, a search for text, bytes and
+    /// numbers, the blocks of glibc's heap, what points to an address, and the
+    /// blocks nothing points to. The map starts at the crash, and the panel
+    /// below says which signal it was, at what address and in which thread.
+    /// What a core file does not hold is said to be unknown. It must be of a
+    /// 64-bit program of this kind of machine.
     #[command(after_help = "\
 Examples:
   memlive core core.1234                  a core file the kernel wrote (ulimit -c unlimited)

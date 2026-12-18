@@ -28,9 +28,10 @@ glibc. memlive counts memory in 4 KiB pages, so it does not watch programs
 on a kernel built with 16 or 64 KiB pages (it says so). Replaying works
 anywhere.
 
-**Reading a program's memory.** Heap walks, pointer scans and the hex view
-read the program's memory, which needs the kernel's permission to trace it.
-That permission is set by `kernel.yama.ptrace_scope`:
+**Reading a program's memory.** Heap walks, pointer scans, searches for
+contents and the hex view read the program's memory, which needs the
+kernel's permission to trace it. That permission is set by
+`kernel.yama.ptrace_scope`:
 
 | `ptrace_scope` | Who memlive may read without root |
 |---|---|
@@ -248,6 +249,7 @@ key.
 | `v` | select a range (an array, a run of blocks): the inspector totals it, `Z` fits it, `B` and `p` work on it; `v` or Esc ends it |
 | `s` | solo: only the blocks of the site holding most of the cursor's cell (or its thread, when coloring by thread); every cell holding any of them keeps its color, its bar showing their share |
 | `/`, `n` `N` | find blocks by size (`1K-4K`, `>1M`, `<64`), thread (`tid N`), or site, pool or mapping name; next, previous |
+| `/` with `"text"`, `x:de ad` or `=42` | find what memory holds (see [Contents](#contents)); `n` `N`: the next, previous match |
 | `W` | walk the heap, stopping the program's threads for a second at most |
 | `A` | walk the whole heap, however long the program then stands still |
 | `B` | biography: every recorded event that changed the cursor's cell, or the selection |
@@ -284,6 +286,7 @@ is.
 | `H` `J` `K` `L`, Shift+arrows | move by an 8-byte word, 8 lines |
 | `f` or Enter | follow the pointer the cursor is on, to the byte it names; Backspace comes back |
 | `g` | go to an address, a function or a variable |
+| `/`, `n` `N` | find contents, whose bytes are then black on gray, or a block; next, previous |
 | `X` | keep the lines on screen in the recording, at a new mark |
 | `x` or Esc | close |
 
@@ -378,14 +381,14 @@ mapping, and the site color mode colors mapped memory by that code too.
 
 A program that does not run is read less. While its processor time, its
 resident and swapped memory, the system's huge page changes and memlive's
-own reads of its memory (the hex view, pointer scans, captures) all stand
-still, memlive stops scanning its pages and reading its smaps, and reads it
-whole every 10 seconds instead. What the program does itself, and memory the
-kernel reclaims, still show at once. What another process does to a program
-that does not run may show up to 10 seconds late: another process reading
-its untouched memory makes those pages present (the kernel maps its zero
-page there), and the proportional sizes (PSS) of the pages it shares change
-as other processes map and unmap them.
+own reads of its memory (the hex view, searches, pointer scans, captures)
+all stand still, memlive stops scanning its pages and reading its smaps, and
+reads it whole every 10 seconds instead. What the program does itself, and
+memory the kernel reclaims, still show at once. What another process does to
+a program that does not run may show up to 10 seconds late: another process
+reading its untouched memory makes those pages present (the kernel maps its
+zero page there), and the proportional sizes (PSS) of the pages it shares
+change as other processes map and unmap them.
 
 ### Allocations
 
@@ -476,8 +479,40 @@ frees, and what collection lost, if it lost anything of the heap.
 
 ### Contents
 
-A hex view (`x`) with pointer following, who points at a block (`p`), and a
-conservative leak scan (`R`).
+A hex view (`x`) with pointer following, a search (`/`), who points at a
+block (`p`), and a conservative leak scan (`R`).
+
+**`/` finds what memory holds:**
+
+| Typed | Finds |
+|---|---|
+| `"user="` | the text, as UTF-8, in upper and lower case as typed; the closing quote may be left out |
+| `x:de ad be ef` | these bytes; the spaces may be left out |
+| `=42`, `=-1`, `=0x7f3a2c04c010` | the number, as an aligned word of 8 bytes, or of 4 if it fits |
+| `=2.5`, `=1e9` | with a point or an exponent: the number as a double, or as the float nearest to it |
+
+The view goes to the first match from the cursor on, `n` and `N` to the
+next and the previous one. The status line names what holds it: the block,
+by size, site and offset (`24 B make_name +0x8`), or else the mapping. A `•`
+marks every cell of the map that held a match, though not in dense mode,
+and the hex view shows the bytes black on gray. While a search runs, the
+status line says how far it is. Esc stops it; then Esc ends the marks, and
+`n` brings them back.
+
+A search reads only what is in RAM, at about 3 GiB a second. So it changes
+nothing that the map and the header show. It says how much is swapped out,
+which it leaves alone. Parts of mapped files that the program never read are
+left out too. At most 100,000 matches are kept.
+
+The program is not stopped, so a search is no picture of one moment: what
+the program writes meanwhile may be found or not, and what it moves can be
+missed, or found twice. A match that has changed by the time you go to it
+is said to have. To search one moment, keep it: `X`, then pause, or a core
+file. At a moment of the past, and in a replay, `/` searches what `X` had
+kept by then, and of each address the latest copy, as the hex view shows it.
+
+What you look for goes into no recording and no log. memlive does not search
+its own memory, where every copy it makes would be a match.
 
 Contents are never recorded unless you ask. `X` keeps those of a range, up
 to 64 MiB, in the recording at a new mark, copied while the program's
@@ -777,6 +812,8 @@ led to it (`x` shows the bytes). `E` goes back there.
 
 - the map by kind, permissions, backing object, arena and block size;
 - the hex view, with `f` to follow a pointer;
+- `/`, also for contents: in all that the file holds, saying how much of the
+  program's memory it lacks;
 - the heap: memlive walks it once, as it opens the file, for the blocks on
   the map and the Stats and Malloc tabs;
 - who points at a block (`p`) and the leak scan (`R`);
@@ -966,10 +1003,10 @@ tab (`?`) of a session lists what it lost and why. Common cases:
 - **No eBPF as root.** `sudo memlive doctor` says whether this memlive was
   built with its eBPF programs, whether kernel lockdown blocks them, and
   whether the kernel accepts them.
-- **The hex view, a heap walk or a pointer scan is refused.** Reading a
-  program's memory needs the kernel's permission to trace it (see
-  `ptrace_scope` under [Requirements](#requirements-in-detail)). A heap
-  walk, a pointer scan or a copy with `X` also stops the program's threads.
+- **The hex view, a search for contents, a heap walk or a pointer scan is
+  refused.** Reading a program's memory needs the kernel's permission to
+  trace it (see `ptrace_scope` under [Requirements](#requirements-in-detail)).
+  A heap walk, a pointer scan or a copy with `X` also stops its threads.
   A debugger or strace already tracing them prevents that, since a thread
   can have only one tracer.
 - **Part of the heap is not walked.** The walk when attaching has 100 ms;

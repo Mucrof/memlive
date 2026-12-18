@@ -20,6 +20,7 @@ pub const BIG_STEP: i64 = 8;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.touch_contents();
         self.handle_key_inner(key);
         self.sync_focus(true);
     }
@@ -104,6 +105,7 @@ impl App {
             }
             _ => return false,
         }
+        self.touch_contents();
         self.sync_focus(true);
         true
     }
@@ -114,6 +116,10 @@ impl App {
         }
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
+            return;
+        }
+        // Before anything else that Esc ends: the status line says so.
+        if key.code == KeyCode::Esc && self.stop_search() {
             return;
         }
         // On every tab and in every view, as quitting is.
@@ -192,7 +198,10 @@ impl App {
                 self.selection = None;
                 self.set_status("selection ended");
             }
-            KeyCode::Esc => self.status = None,
+            KeyCode::Esc => {
+                self.status = None;
+                self.unmark_contents();
+            }
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
                 Tab::Mappings => self.handle_mappings_key(key),

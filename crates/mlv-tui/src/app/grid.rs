@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use mlv_core::Vma;
 use mlv_core::layout::{Fold, Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL, Span};
+use mlv_core::search::Pattern;
 use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 
@@ -313,10 +314,12 @@ fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 
 
 impl App {
     /// What the search matches in the model shown, `(address, length,
-    /// what)`, in address order.
+    /// what)`, in address order. Contents are no part of the model: none.
     pub fn matches(&self, query: &Query) -> Vec<(u64, u64, String)> {
-        if let Query::Places(places) = query {
-            return places.clone();
+        match query {
+            Query::Places(places) => return places.clone(),
+            Query::Contents(_) => return Vec::new(),
+            _ => {}
         }
         let view = self.view();
         let heap = view.heap();
@@ -328,7 +331,7 @@ impl App {
                 Query::Size { lo, hi } => (*lo..=*hi).contains(&al.size),
                 Query::Thread(t) => al.tid == *t,
                 Query::Text(t) => site(al.stack).to_lowercase().contains(t.as_str()),
-                Query::Places(_) => false,
+                Query::Places(_) | Query::Contents(_) => false,
             };
             if hit {
                 out.push((a, al.size.max(1), format!("{} {}", format_size(al.size), site(al.stack))));
@@ -339,7 +342,7 @@ impl App {
                 Query::Size { lo, hi } => (*lo..=*hi).contains(&b.size),
                 Query::Thread(t) => b.tid == *t,
                 Query::Text(t) => b.pool.to_lowercase().contains(t.as_str()),
-                Query::Places(_) => false,
+                Query::Places(_) | Query::Contents(_) => false,
             };
             if hit {
                 out.push((a, b.size.max(1), format!("{} of pool {}", format_size(b.size), b.pool)));
@@ -356,7 +359,7 @@ impl App {
                     out.push((s, e - s, format!("stack of thread {t}")));
                 }
             }
-            Query::Size { .. } | Query::Places(_) => {}
+            Query::Size { .. } | Query::Places(_) | Query::Contents(_) => {}
         }
         out.sort_by_key(|m| m.0);
         out.dedup_by_key(|m| m.0);
@@ -364,10 +367,16 @@ impl App {
     }
 
     /// `/`: looks for `input` and goes to the first match at or after the
-    /// cursor.
+    /// cursor; for contents, once they are found.
     pub(super) fn start_search(&mut self, input: &str) {
-        match Query::parse(input) {
+        let query = match Pattern::parse(input) {
+            Some(Ok(pattern)) => return self.search_contents(pattern, input),
+            Some(Err(e)) => Err(e),
+            None => Query::parse(input),
+        };
+        match query {
             Ok(query) => {
+                self.contents = None;
                 self.search = Some(Search { query, text: input.trim().to_string() });
                 self.go_to_match(true, true);
             }
@@ -377,11 +386,20 @@ impl App {
 
     /// `n` and `N`: the next or previous match, around the end.
     pub(super) fn next_match(&mut self, forward: bool) {
-        if self.search.is_none() {
-            self.set_status("no search yet: / looks for a size (size 1K-4K, >1M), a thread (tid N) or a name");
+        let Some(search) = &self.search else {
+            self.set_status(
+                "no search yet: / looks for a size (size 1K-4K, >1M), a thread (tid N), a name or contents \
+                 (\"text\", x:de ad, =42)",
+            );
             return;
+        };
+        match &search.query {
+            Query::Contents(pattern) => {
+                let (pattern, text) = (pattern.clone(), search.text.clone());
+                self.next_hit(pattern, &text, forward)
+            }
+            _ => self.go_to_match(forward, false),
         }
-        self.go_to_match(forward, false);
     }
 
     fn go_to_match(&mut self, forward: bool, here_too: bool) {
@@ -981,6 +999,7 @@ impl App {
                 (s.addr, s.size.max(1), format!("{} {} ({}{size})", s.kind.word(), s.name, short_path(&s.path)))
             })
             .collect();
+        self.contents = None;
         self.search = Some(Search { query: Query::Places(places), text: input.to_string() });
         self.go_to_match(true, true);
         let mut notes = String::new();

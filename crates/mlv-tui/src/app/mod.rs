@@ -6,6 +6,7 @@
 //!
 //! - `playback`: time, from the present to a moment of the recording.
 //! - `corefile`: what the keys do in a session opened from a core file.
+//! - `contents`: the search for contents of memory, and its hits.
 //! - `grid`: the map's place and scale, selections, jumps and search.
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
@@ -20,6 +21,7 @@ use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
+use mlv_core::search::{ContentSearcher, Pattern};
 use mlv_core::symbols::SymbolFinder;
 use mlv_core::units::parse_size;
 use mlv_core::walk::WalkBound;
@@ -35,6 +37,7 @@ use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::timeview::TimeView;
 
+mod contents;
 mod corefile;
 mod exit_scan;
 mod grid;
@@ -47,6 +50,7 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 
+pub use contents::ContentSearch;
 pub use grid::{
     GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,
 };
@@ -167,6 +171,9 @@ pub enum Query {
     /// Blocks whose site, and pool blocks whose pool, and mappings whose
     /// name contain this (lowercase).
     Text(String),
+    /// Contents of memory, looked for beside the interface: its hits are in
+    /// [`App::marked_contents`]'s search.
+    Contents(Pattern),
 }
 
 impl Query {
@@ -284,6 +291,11 @@ pub struct App {
     pub minimap_image: crate::graphics::MinimapImage,
     /// The latest search (`/`), which `n` and `N` move through.
     pub search: Option<Search>,
+    /// Looks for contents in the program's memory, or its core file's, when
+    /// this session can read it.
+    pub searcher: Option<Arc<dyn ContentSearcher>>,
+    /// The latest search for contents, under way or done.
+    contents: Option<ContentSearch>,
     /// Where a range selection (`v`) started: it reaches from this cell to
     /// the cursor's, both included.
     pub selection: Option<u64>,
@@ -465,6 +477,8 @@ impl App {
             minimap: false,
             minimap_image: Default::default(),
             search: None,
+            searcher: None,
+            contents: None,
             selection: None,
             grid_hits: None,
             layouts: Default::default(),
@@ -838,6 +852,7 @@ impl App {
         self.flush_outbox();
         let read =
             self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
+        let read = read | self.poll_contents();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();
@@ -929,10 +944,13 @@ impl App {
         self.changes += 1;
     }
 
-    /// The message on the status line, until it expires. Asked while
-    /// drawing, it has the next frame drawn when it expires.
+    /// The message on the status line, until it expires; then how far a search
+    /// for contents is, while one is under way. Asked while drawing, it has the
+    /// next frame drawn when the message expires.
     pub fn status(&self) -> Option<&str> {
-        let (text, at) = self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL)?;
+        let Some((text, at)) = self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL) else {
+            return self.search_progress();
+        };
         self.chrome_by(*at + STATUS_TTL);
         Some(text.as_str())
     }
@@ -1037,6 +1055,7 @@ impl App {
             || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
             || self.samples.is_some()
             || self.judging.is_some()
+            || self.is_searching()
             || self.saving();
         if playing || reading || !self.outbox.is_empty() {
             return Some(now + BUSY_POLL);

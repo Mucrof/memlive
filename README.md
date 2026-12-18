@@ -33,9 +33,13 @@ describes each key as it is pressed; it is not part of memlive.*
 - **Going back in time.** Pause, step event by event, and see every recorded
   event that ever touched an address. Double frees and frees of invalid
   pointers are caught with the call stacks involved.
+- **Finding where something is kept.** Look for a text, bytes or a number in
+  all of the program's memory: each match is named by the block that holds it,
+  with its size and the code that allocated it.
 - **Looking at a crash.** Open a core file: which signal ended the program,
   at what address, in which thread, and all of its memory on the same map,
-  with the hex view, the heap walk and the pointer scans.
+  with the hex view, the search for contents, the heap walk and the pointer
+  scans.
 - **Learning how malloc works.** Watch glibc lay out its arenas, bins and
   thread caches in a real program.
 
@@ -112,7 +116,7 @@ cmd` in one terminal and `memlive view` in another.
 | Mappings, threads | `run`: the program's own calls, with call stacks; the rest polled from `/proc` 10 times a second | every change traced with eBPF, with its call stack |
 | Allocations | `run` only (about 0.2 µs a call) | `attach` too, through the agent loaded into the program (about 0.2 µs a call), or uprobes (about 6 µs) where it cannot be loaded |
 | Page residency | yes | also how many mappings share each page |
-| Hex view, heap walk, pointer scans | programs memlive started¹ | any process |
+| Hex view, search in memory, heap walk, pointer scans | programs memlive started¹ | any process |
 | Write heat / access heat | yes / no | yes / yes |
 
 ¹ Any process of yours where `kernel.yama.ptrace_scope` is 0.
@@ -148,6 +152,7 @@ it is and what: unmapped, reserved without access, or memlive's own.
 | `W`, `R`, `p` | walk the heap, scan for leaks, find who points at a block |
 | `B` | biography: every recorded event that changed this cell |
 | `x` | hex view, with pointer following |
+| `/`, `n` `N` | find what memory holds (`"text"`, `x:de ad`, `=42`), or blocks by size or site; next, previous |
 | `d` | take a baseline; then green is what grew since, orange what shrank |
 | `1`–`8`, `?`, `q` | switch tabs, help, quit |
 

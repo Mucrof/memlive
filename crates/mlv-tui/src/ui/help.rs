@@ -218,6 +218,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",
         ),
         key(
+            "/ for contents",
+            "find what memory holds: \"text\" (the closing quote may be left out), x:de ad be ef bytes,",
+        ),
+        key("", "=42 =-1 =0x7f00 a number, as an aligned word of 4 or 8 bytes, =2.5 (with a point) a double or a"),
+        key("", "float. The status names each match by the block or mapping that holds it; a • marks its cell on"),
+        key("", "the map, and the hex view shows its bytes black on gray. Esc stops a search, then ends the marks."),
+        key("", "Only what is in RAM is read. The program runs on meanwhile: what it moves can be missed. In the"),
+        key("", "past, the contents kept with X up to the moment shown are searched"),
+        key(
             "M",
             "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM",
         ),
@@ -270,6 +279,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "points into a mapping, drawn in the color of what it points to"),
         key("Backspace", "return from a followed pointer"),
         key("g <addr|name>", "go to an address, a function or a variable"),
+        key(
+            "/  n  N",
+            "find contents (\"text\", x:de ad, =42), whose bytes are then black on gray, or a block; next, previous",
+        ),
         key("X", "keep the lines on screen in the recording, at a new mark (see X above)"),
         key("x  Esc", "close the hex view"),
         key("", "each byte of a live block has the block's color behind it, darker, as the map colors it (c);"),
@@ -309,7 +322,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("1-8, Tab, Shift+Tab", &tabs),
         key("?", "this help; on it, ? or Esc goes back to the tab it was opened from"),
         key("space", "pause the display (data keeps being collected)"),
-        key("Esc", "cancel a prompt, clear the message"),
+        key("Esc", "cancel a prompt, stop a search, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
     ]);
     let text = Text::from(session.into_iter().chain(lines).collect::<Vec<_>>());

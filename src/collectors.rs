@@ -1031,6 +1031,12 @@ impl Collectors {
         self.tx.clone().expect("present until stopped")
     }
 
+    /// Looks for contents in the memory of `pid`, the process collected from,
+    /// for as long as it has not ended.
+    pub(super) fn searcher(&self, pid: u32) -> Arc<mlv_proc::search::ProcessContents> {
+        Arc::new(mlv_proc::search::ProcessContents::new(pid).with_pin(self.pin.clone()))
+    }
+
     /// Stops what collects from the program: tracing, scans and polling,
     /// which hold kernel resources (an eBPF tracer about a hundred file
     /// descriptors). What the interface can still ask for, heap walks,
@@ -1091,6 +1097,7 @@ pub(super) fn watch(
         .with_clock(monotonic_ns)
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
+        .with_contents(c.searcher(pid))
         .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
     if let Some(log) = &log {
         app = app.with_log(log.clone());

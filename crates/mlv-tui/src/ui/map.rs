@@ -48,6 +48,10 @@ struct RowCache {
 /// its two sides.
 pub const GHOST: (&str, &str) = ("▏", "▕");
 
+/// The mark of a cell that held the contents `/` looked for, in the first of
+/// its two characters: the second still shows the cell's color, shade and bar.
+pub const HIT: &str = "•";
+
 const WHITE: (u8, u8, u8) = (255, 255, 255);
 
 /// The ghost's color where nothing is mapped any more.
@@ -266,6 +270,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     // Cells holding a thread's latest stack pointer.
     let sp_cells: std::collections::HashSet<u64> =
         app.view().threads().values().filter_map(|t| t.sp).map(|sp| geom.cell_base(sp)).collect();
+    let found = app.marked_contents();
     let borders = app.grid.borders;
     let truecolor = app.truecolor;
     let top = app.grid.top_line;
@@ -316,6 +321,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     break;
                 }
                 let look = painter.look(*addr, cell);
+                let hit = look.is_some()
+                    && found.is_some_and(|found| found.is_in(*addr, addr.saturating_add(geom.bytes_per_cell)));
+                painter.seen.hits |= hit;
                 if cursor == Some(*addr) {
                     let style = cursor_style(truecolor);
                     put(buf, x, sy, "[", style);
@@ -353,7 +361,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 if sp_cells.contains(addr) {
                     painter.seen.stack_pointers = true;
                     let style = Style::new().fg(Color::White).bg(look.color).bold();
-                    put(buf, x, sy, "▸", style);
+                    put(buf, x, sy, if hit { HIT } else { "▸" }, style);
                     put(buf, x + 1, sy, "◂", style);
                     continue;
                 }
@@ -364,7 +372,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     // Heap memory freed where no block lives now: its ghost.
                     if r.change == Change::Freed && cell.heap_like && cell.heap.count == 0 {
                         let style = Style::new().fg(to_color(ghost_rgb(rgb, k), truecolor));
-                        put(buf, x, sy, GHOST.0, style);
+                        put(buf, x, sy, if hit { HIT } else { GHOST.0 }, style);
                         put(buf, x + 1, sy, GHOST.1, style);
                         continue;
                     }
@@ -389,7 +397,13 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 } else {
                     (glyph, glyph)
                 };
-                put(buf, x, sy, a, style);
+                if hit {
+                    // On the cell's color where that fills the character.
+                    let behind = style.fg.filter(|_| glyph == "█").unwrap_or(Color::Reset);
+                    put(buf, x, sy, HIT, Style::new().fg(Color::White).bg(behind));
+                } else {
+                    put(buf, x, sy, a, style);
+                }
                 put(buf, x + 1, sy, b, style);
             }
             above = owners(&first);

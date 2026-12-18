@@ -21,11 +21,11 @@ use mlv_core::cells::BLOCK_EDGE_MAX_BYTES;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::app::{App, HexSource};
+use crate::app::{App, ContentSearch, HexSource};
 use crate::heapview::{Solo, short_name};
 use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
 use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label};
-use crate::ui::{GHOST, clip, dim, thread_label};
+use crate::ui::{GHOST, HIT, clip, dim, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
 /// stays where it is. The C++ testbed's phases each free and allocate
@@ -293,7 +293,14 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         if seen.chunk_headers {
             footer.push(note("dim: glibc's chunk headers"));
         }
+        if let Some(found) = app.marked_contents().filter(|_| seen.hits) {
+            footer.push(note(&format!("black on gray: {}", found.text())));
+        }
         return footer;
+    }
+    // First, as it is there for as long as the user wants it.
+    if let Some(found) = app.marked_contents().filter(|_| seen.hits) {
+        footer.push(note(&hits_note(app, found, width)));
     }
     // Shades and bars are shown in a color on screen, the first listed
     // that has shades.
@@ -375,6 +382,17 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         }
     }
     footer
+}
+
+/// What the mark of a hit means, in `width` characters: that the cell held the
+/// contents looked for, and when, where the program has gone on since.
+fn hits_note(app: &App, found: &ContentSearch, width: usize) -> String {
+    let (holds, when) = match found.asked_at() {
+        Some(ts) => ("held", format!(" at +{:.1}s", app.timeline.rel(ts))),
+        None => ("holds", String::new()),
+    };
+    let room = width.saturating_sub(HIT.chars().count() + holds.len() + when.len() + " ".len() * 2 + " (Esc)".len());
+    format!("{HIT} {holds} {}{when} (Esc)", clip(found.text(), room))
 }
 
 #[cfg(test)]
