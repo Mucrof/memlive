@@ -35,6 +35,18 @@ impl ProcessMemory {
         ProcessMemory { pid, pages: Mutex::new(None), thread: Mutex::new(None) }
     }
 
+    /// Reads as [`MemoryReader::read`], with the kernel's error, which
+    /// [`explain`] puts in words.
+    pub(crate) fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match read_by(self.pid, addr, buf) {
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => self.read_by_thread(addr, buf),
+            read => read,
+        }
+    }
+
     /// Reads by the id of a thread that holds the memory, once the read by
     /// the pid failed as the process had ended or its main thread had let
     /// go of the memory (see [`target::memory_thread`]). An id names its
@@ -81,28 +93,21 @@ fn read_by(id: u32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
     if n >= 0 { Ok(n as usize) } else { Err(io::Error::last_os_error()) }
 }
 
+/// What an error of reading a program's memory means.
+pub(crate) fn explain(err: &io::Error) -> String {
+    match err.raw_os_error() {
+        Some(libc::EPERM) => {
+            "memory contents are not readable: this needs root, or starting the program with `memlive run`".to_string()
+        }
+        Some(libc::EFAULT) => "address not readable".to_string(),
+        Some(libc::ESRCH) => "the process has exited".to_string(),
+        _ => err.to_string(),
+    }
+}
+
 impl MemoryReader for ProcessMemory {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let read = match read_by(self.pid, addr, buf) {
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => self.read_by_thread(addr, buf),
-            read => read,
-        };
-        let err = match read {
-            Ok(n) => return Ok(n),
-            Err(err) => err,
-        };
-        Err(match err.raw_os_error() {
-            Some(libc::EPERM) => {
-                "memory contents are not readable: this needs root, or starting the program with `memlive run`"
-                    .to_string()
-            }
-            Some(libc::EFAULT) => "address not readable".to_string(),
-            Some(libc::ESRCH) => "the process has exited".to_string(),
-            _ => err.to_string(),
-        })
+        self.read_bytes(addr, buf).map_err(|e| explain(&e))
     }
 
     /// From the program's page map, which reports pages without touching

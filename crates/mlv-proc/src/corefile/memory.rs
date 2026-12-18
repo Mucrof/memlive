@@ -77,6 +77,11 @@ impl CoreMemory {
         out
     }
 
+    /// How many bytes of `[start, end)` are known.
+    pub(crate) fn known_in(&self, start: u64, end: u64) -> u64 {
+        self.parts_in(start, end).iter().map(|p| p.end.min(end) - p.start.max(start)).sum()
+    }
+
     /// The file of number `i`, if it is the very one the program mapped.
     pub(super) fn file(&self, i: usize) -> Option<&MappedFile> {
         self.files.get(i)?.as_ref()

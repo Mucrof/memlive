@@ -67,6 +67,7 @@ pub use self::signal::{Cause, Signal};
 use crate::heapwalk::{self, Glibc};
 use crate::mapped::{self, MappedFile};
 use crate::pointers::scan;
+use crate::search::CoreContents;
 use crate::stop::StoppedThread;
 
 /// How long finding the heap may take while the file is opened: glibc's data is
@@ -252,6 +253,11 @@ impl CoreFile {
     /// The pointer scans over this file.
     pub fn pointers(&self) -> CorePointers {
         CorePointers { memory: self.memory(), maps: self.vmas(), threads: self.threads.clone() }
+    }
+
+    /// The search for contents in this file.
+    pub fn contents(&self) -> CoreContents {
+        CoreContents::new(self.memory(), &self.vmas())
     }
 }
 

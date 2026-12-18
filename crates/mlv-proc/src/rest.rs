@@ -6,8 +6,8 @@
 //! the kernel reclaims or swaps them, which the resident and swapped lines of
 //! its status count; as the kernel collapses or splits its huge pages, which
 //! the system's huge page events in /proc/vmstat count; and as memlive reads
-//! or writes its memory (the hex view, pointer scans, captures), which
-//! memlive counts ([`touched`]). These are the signs ([`Signs`]).
+//! or writes its memory (the hex view, searches, pointer scans, captures),
+//! which memlive counts ([`touched`]). These are the signs ([`Signs`]).
 //!
 //! What the program does itself, and memory the kernel reclaims, show at
 //! once. What another process does to a program that does not run may show
