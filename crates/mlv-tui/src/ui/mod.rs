@@ -53,7 +53,7 @@ use crate::ui::threads::draw_threads;
 pub(crate) mod corefile;
 mod events;
 mod findings;
-mod fit;
+pub(crate) mod fit;
 mod header;
 mod help;
 mod hex;

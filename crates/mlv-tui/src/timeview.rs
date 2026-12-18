@@ -16,6 +16,7 @@ use ratatui::widgets::Block;
 use crate::app::App;
 use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
+use crate::ui::fit::{Part, first_parts, fitted};
 use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, put, time_state};
 
 /// The narrowest window the full-screen timeline zooms in to.
@@ -244,32 +245,33 @@ fn curves(tl: &Timeline, cols: Columns, until: u64) -> Vec<Curve> {
     curves
 }
 
-/// The recording being written or read, for the panel's title; and
-/// whether it holds memory contents, which it must say.
-fn recording_note(app: &App) -> String {
+/// Whether the recording being written or read holds memory contents, which
+/// the panel's title must say.
+fn contents_note(app: &App) -> String {
     let held = match (&app.recording, &app.player) {
         (Some(r), _) => r.stats.captures.load(std::sync::atomic::Ordering::Relaxed) as usize,
         (None, Some(p)) if app.replay => p.contents_held().0,
         _ => 0,
     };
-    let contents = match held {
+    match held {
         0 => String::new(),
         1 => " · holds memory contents (1 mark)".to_string(),
         n => format!(" · holds memory contents ({n} marks)"),
-    };
-    recording_size(app) + &contents
+    }
 }
 
+/// The recording being written or read, and its size, for that title. The
+/// name of one that the user asked for goes after "REC".
 fn recording_size(app: &App) -> String {
     let tl = &app.timeline;
     match &app.recording {
         Some(r) => {
             let bytes = r.stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let what = if r.kept { format!("REC {name}") } else { "rewind buffer".to_string() };
+            let what = if r.kept { format!(" {name}") } else { " · rewind buffer".to_string() };
             // A held timeline holds still: the size would keep growing.
             if app.timeline_held() {
-                return format!(" · {what}, still recording");
+                return format!("{what}, still recording");
             }
             // Once the buffer reached its size limit, it keeps the latest
             // part: say how far back it goes.
@@ -281,7 +283,7 @@ fn recording_size(app: &App) -> String {
                 (false, true) => " in RAM",
                 (false, false) => " on disk",
             };
-            format!(" · {what} {}{place}{back}", format_size_short(bytes))
+            format!("{what} {}{place}{back}", format_size_short(bytes))
         }
         None if app.replay => {
             app.player.as_ref().map(|p| format!(" · event {}/{}", p.position(), p.total_events())).unwrap_or_default()
@@ -312,19 +314,35 @@ const TIME_KEYS: [(&str, &str); 10] = [
 /// with its name, and a row of marks with the playhead.
 pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let tl = &app.timeline;
-    let watch =
-        app.watch.as_ref().map(|w| format!(" · watching {:#x} ({} changes)", w.addr, w.hits)).unwrap_or_default();
     // The session's length follows the present unless the timeline holds
     // still.
     let session = match tl.first() {
         Some(first) => clock(app, first, app.timeline_end(), app.time_moves() && !app.timeline_held()),
         None => "0.0s".to_string(),
     };
-    let mut title = format!(" timeline · {} · session {session}{}{watch} ", time_state(app), recording_note(app));
+    let part = |rank: u8, text: String| (rank, vec![Span::raw(text)]);
+    let asked_for = app.recording.as_ref().is_some_and(|r| r.kept);
+    let mut parts = vec![
+        part(0, format!(" timeline · {}", time_state(app))),
+        part(3, format!(" · session {session}")),
+        // Nothing else on screen says that it records.
+        part(1, if asked_for { " · REC" } else { "" }.to_string()),
+        part(4, recording_size(app)),
+        part(1, contents_note(app)),
+    ];
+    if let Some(w) = &app.watch {
+        // What the watch counts stays longer than where it looks.
+        let watch =
+            [(2, " · watching".to_string()), (5, format!(" {:#x}", w.addr)), (2, format!(" ({} changes)", w.hits))];
+        parts.extend(watch.map(|(rank, text)| part(rank, text)));
+    }
+    // Inside the corners.
+    let room = (area.width as usize).saturating_sub(2);
+    let mut title = format!("{} ", fitted(parts, room.saturating_sub(1)));
     // The keys that move in time, named, as many as fit on the border.
     for (keys, what) in TIME_KEYS {
         let more = format!("· {keys} {what} ");
-        if title.chars().count() + more.chars().count() > (area.width as usize).saturating_sub(2) {
+        if title.chars().count() + more.chars().count() > room {
             break;
         }
         title.push_str(&more);
@@ -339,7 +357,8 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let cols = Columns::new(start, present + 1, width);
     let mut curves = curves(tl, cols, app.present());
     curves.truncate((area.height.saturating_sub(3) as usize).max(1));
-    let block = Block::bordered().title(title).title_bottom(panel_legend(&curves, tl, cols)).border_style(faint());
+    let legend = panel_legend(&curves, tl, cols, room);
+    let block = Block::bordered().title(title).title_bottom(legend).border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
     if width < 2 || inner.height < 2 {
@@ -374,32 +393,31 @@ fn crowded(tl: &Timeline, cols: Columns) -> bool {
     program * 4 > cols.n as usize
 }
 
-/// The panel's bottom line: what the top of each row stands for, and how
-/// many marks there are, also those too close together to draw apart.
-fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns) -> Line<'static> {
-    let mut spans = vec![Span::styled(" peak ", dim())];
+/// The panel's bottom line, in `width` columns: what the top of each row
+/// stands for, and how many marks there are, also those too close together
+/// to draw apart.
+fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns, width: usize) -> Line<'static> {
+    let mut parts: Vec<Part> = Vec::new();
     for (i, c) in curves.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" · ", faint()));
-        }
-        spans.push(Span::styled(format!("{} ", c.name), Style::new().fg(c.color)));
-        spans.push(Span::styled(c.format(c.peak()), dim()));
+        let before = if i == 0 { Span::styled(" peak ", dim()) } else { Span::styled(" · ", faint()) };
+        let name = Span::styled(format!("{} ", c.name), Style::new().fg(c.color));
+        parts.push((i as u8, vec![before, name, Span::styled(c.format(c.peak()), dim())]));
     }
-    for (kind, n) in [
-        (Moment::Own, tl.own_marks()),
-        (Moment::Program, tl.marks.len() - tl.own_marks()),
-        (Moment::Exec, tl.execs.len()),
+    for (rank, kind, n) in [
+        (3, Moment::Own, tl.own_marks()),
+        (4, Moment::Program, tl.marks.len() - tl.own_marks()),
+        (5, Moment::Exec, tl.execs.len()),
     ] {
         if n > 0 {
             let (glyph, style) = kind.glyph();
-            spans.push(Span::styled(" · ", faint()));
-            spans.push(Span::styled(glyph, style));
             let hidden = if kind == Moment::Program && crowded(tl, cols) { ", too close to draw (t)" } else { "" };
-            spans.push(Span::styled(format!(" {}{hidden}", kind.count(n)), dim()));
+            let count = Span::styled(format!(" {}{hidden}", kind.count(n)), dim());
+            parts.push((rank, vec![Span::styled(" · ", faint()), Span::styled(glyph, style), count]));
         }
     }
-    spans.push(Span::raw(" "));
-    Line::from(spans)
+    let mut line = fitted(parts, width.saturating_sub(1));
+    line.push_span(Span::raw(" "));
+    line
 }
 
 /// What a moment on the timeline is, in the order they are named.
@@ -575,6 +593,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
         at(to.saturating_sub(start), step / 10),
         if view.fitted { " · scale fitted to the view (a)" } else { "" },
     );
+    let title = first_parts(&title, area.width.saturating_sub(2) as usize).to_string();
     let block = Block::bordered().title(title).border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -594,46 +613,45 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let x0 = inner.x + GUTTER;
     let buf = f.buffer_mut();
     // The cursor's line: where it is, and the nearest mark.
-    let mut line = vec![
-        Span::styled(" cursor ", dim()),
-        Span::styled(at(cursor_t.saturating_sub(start), step / 100), Style::new().fg(Color::White).bold()),
-    ];
-    if view.cursor.is_none() {
-        line.push(Span::styled(" (at the playhead: h l move it)", dim()));
+    let bold = Style::new().fg(Color::White).bold();
+    let moment = Span::styled(at(cursor_t.saturating_sub(start), step / 100), bold);
+    let what = if view.cursor.is_none() {
+        " (at the playhead: h l move it)".to_string()
     } else {
-        line.push(Span::styled(
-            format!(
-                " · the view shows {}: Enter shows the cursor's moment",
-                at(playhead_t.saturating_sub(start), step / 100)
-            ),
-            dim(),
-        ));
-    }
+        let shown = at(playhead_t.saturating_sub(start), step / 100);
+        format!(" · the view shows {shown}: Enter shows the cursor's moment")
+    };
+    let mut line: Vec<Part> =
+        vec![(0, vec![Span::styled(" cursor ", dim()), moment]), (2, vec![Span::styled(what, dim())])];
     let nearest = tl.marks.iter().map(|m| (m.t, &*m.label)).min_by_key(|(t, _)| t.abs_diff(cursor_t));
     if let Some((t, label)) = nearest {
-        line.push(Span::styled(" · nearest mark ", dim()));
-        line.push(Span::styled(clip(label, LABEL_MAX), Style::new().fg(Color::Yellow)));
-        line.push(Span::styled(format!(" at {}", at(t.saturating_sub(start), step / 100)), dim()));
+        let mark = vec![
+            Span::styled(" · nearest mark ", dim()),
+            Span::styled(clip(label, LABEL_MAX), Style::new().fg(Color::Yellow)),
+            Span::styled(format!(" at {}", at(t.saturating_sub(start), step / 100)), dim()),
+        ];
+        line.push((1, mark));
     }
-    buf.set_line(inner.x, inner.y, &Line::from(line), inner.width);
+    buf.set_line(inner.x, inner.y, &fitted(line, inner.width as usize), inner.width);
     for (i, c) in curves.iter().enumerate() {
         let top = inner.y + 1 + i as u16 * per;
         let rows = per - 1;
         let (low, high) = if view.fitted { (c.lowest(), c.peak()) } else { (0.0, c.peak()) };
-        // The band's title: what it measures, at the cursor, and its peak.
+        // The band's title: what it measures, at the cursor, and its peak,
+        // which the scale gives too.
         let value = match cursor.map(|x| c.cols[x as usize]) {
             Some(Some((lo, hi))) if c.format(lo) != c.format(hi) => format!("{} to {}", c.format(lo), c.format(hi)),
             Some(Some((_, hi))) => c.format(hi),
             Some(None) => "nothing yet".to_string(),
             None => "out of view".to_string(),
         };
-        let title = Line::from(vec![
-            Span::styled(format!(" {} ", c.name), Style::new().fg(c.color).bold()),
-            Span::styled(format!("{} · ", c.about), dim()),
-            Span::styled(value, Style::new().fg(Color::White)),
-            Span::styled(format!(" at the cursor · peak in view {}", c.format(high)), dim()),
-        ]);
-        buf.set_line(inner.x, top, &title, inner.width);
+        let title = vec![
+            (0, vec![Span::styled(format!(" {} ", c.name), Style::new().fg(c.color).bold())]),
+            (1, vec![Span::styled(format!("{} · ", c.about), dim())]),
+            (0, vec![Span::styled(value, Style::new().fg(Color::White)), Span::styled(" at the cursor", dim())]),
+            (2, vec![Span::styled(format!(" · peak in view {}", c.format(high)), dim())]),
+        ];
+        buf.set_line(inner.x, top, &fitted(title, inner.width as usize), inner.width);
         // The scale, on the left.
         let mut label = |y: u16, v: f64| {
             let text = format!("{:>w$} ┤", c.short(v), w = GUTTER as usize - 2);

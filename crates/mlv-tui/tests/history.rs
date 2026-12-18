@@ -197,6 +197,36 @@ fn live_app_named(name: &str) -> (App, Writer, std::path::PathBuf) {
     (app, writer, path)
 }
 
+/// The timeline's title says at every width that a recording the user asked
+/// for runs. Its name and its size stand there where they fit whole.
+#[test]
+fn the_timeline_says_rec_at_every_width() {
+    let path = temp(&format!("kept-{:?}", std::thread::current().id()));
+    let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
+    let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    let player = Player::new(Reader::open_live(&path, writer.index()).unwrap());
+    let info = RecordingInfo { path: path.clone(), stats: Default::default(), kept: true, limit: None, in_ram: false };
+    let (tx, _rx) = mpsc::sync_channel(16);
+    let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
+    let named = format!(" · REC {} 0B ", path.file_name().unwrap().to_string_lossy());
+    let mut widths_named = Vec::new();
+    for w in 45..=160 {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+        term.draw(|f| mlv_tui::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let rows = (0..buf.area.height).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>());
+        let title = rows.into_iter().find(|r| r.starts_with("┌ timeline ")).expect("the timeline's title");
+        if title.contains(&named) {
+            widths_named.push(w);
+        } else {
+            assert!(title.contains(" · REC ") && !title.contains("REC memlive"), "at {w} columns: {title}");
+        }
+    }
+    assert!(!widths_named.contains(&80) && widths_named.ends_with(&[159, 160]), "{widths_named:?}");
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The Stats tab says how large the rewind buffer may grow, and what set
 /// that: here its share, with the buffers of other processes, of an eighth
 /// of the memory available.

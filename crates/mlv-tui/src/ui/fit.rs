@@ -27,7 +27,7 @@ pub(super) fn drop_until<T>(parts: &mut Vec<(u8, T)>, mut fits: impl FnMut(&[(u8
 
 /// The first parts of `title`, which " · " separates, as many as fit in
 /// `width` columns; the first one always.
-pub(super) fn first_parts(title: &str, width: usize) -> &str {
+pub(crate) fn first_parts(title: &str, width: usize) -> &str {
     if Span::raw(title).width() <= width {
         return title;
     }
@@ -86,7 +86,14 @@ pub(super) fn first_parts_of(mut line: Line<'static>, width: usize) -> Line<'sta
 }
 
 /// A part of a line: its rank, as in [`drop_until`], and its text.
-pub(super) type Part = (u8, Vec<Span<'static>>);
+pub(crate) type Part = (u8, Vec<Span<'static>>);
+
+/// The `parts` that fit in `width` columns, one after the other. What stands
+/// between two is in the second one.
+pub(crate) fn fitted(mut parts: Vec<Part>, width: usize) -> Line<'static> {
+    drop_to_fit(&mut parts, width, |parts| parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum());
+    Line::from(parts.into_iter().flat_map(|(_, spans)| spans).collect::<Vec<_>>())
+}
 
 /// The `parts` that fit in `width` columns, after `lead`, with " · " between
 /// two, and a space at the end. None if there are none.

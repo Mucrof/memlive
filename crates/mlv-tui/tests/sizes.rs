@@ -461,6 +461,71 @@ fn a_narrow_terminal_shows_what_is_typed_and_whole_messages() {
     assert!(message.starts_with("true scale: ") && message.ends_with("(u folds it again)"), "{message}");
 }
 
+/// The timeline, under the tabs and over the whole screen, loses whole parts
+/// of its lines where they do not fit, and no number its end.
+#[test]
+fn the_timeline_cuts_no_number_short() {
+    let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
+    let mut app = with_blocks();
+    // More than 100 000 events a second, a mark with a long name, and a
+    // watched cell.
+    let block = ARENA + 0x20_0000;
+    let burst = (0..20_000u64).map(|i| {
+        let body = match i % 2 {
+            0 => Body::Alloc { addr: block, size: 64, stack: 1 },
+            _ => Body::Free { addr: block, size: None, stack: NO_STACK },
+        };
+        Event { ts_ns: 6 * S + i * 1000, tid: 4242, src: Source::Agent, body }
+    });
+    app.ingest(Message::Events(burst.collect()));
+    let mark = Body::Mark { label: "a phase with a long name".into() };
+    app.ingest(Message::Events(vec![Event::new(7 * S, Source::Launcher, mark)]));
+    rows(&mut app, 120, 44);
+    press(&mut app, "w");
+    // Its message would stand over the timeline's border.
+    app.clear_status();
+    let border = |row: &str, w: u16| {
+        let end = row.chars().rev().nth(1);
+        assert!(matches!(end, Some(' ' | '─')), "cut at {w} columns: {row}");
+    };
+    for w in 60..=130 {
+        let screen = rows(&mut app, w, 44);
+        let lines: Vec<&String> =
+            screen.iter().filter(|r| r.starts_with("┌ timeline") || r.starts_with("└ peak")).collect();
+        assert_eq!(lines.len(), 2, "at {w} columns: {screen:#?}");
+        lines.iter().for_each(|line| border(line, w));
+        // The watched cell's address goes before the changes counted there.
+        assert!(lines[0].contains(" · watching ") && lines[0].contains(" (0 changes) "), "at {w}: {}", lines[0]);
+        assert_eq!(lines[0].contains(" 0x7f0000001000 "), w >= 108, "at {w}: {}", lines[0]);
+    }
+    press(&mut app, "t");
+    app.clear_status();
+    let mut without_peak = Vec::new();
+    for w in 60..=130 {
+        let screen = rows(&mut app, w, 24);
+        border(screen.iter().find(|r| r.starts_with("┌ timeline")).expect("the timeline's title"), w);
+        let said = |row: &str| row.trim_matches(['│', ' ']).to_string();
+        let cursor = screen.iter().map(|r| said(r)).find(|r| r.starts_with("cursor ")).expect("the cursor's line");
+        // It ends with the moment of the cursor or of the mark, or the keys.
+        let end = cursor.rsplit(' ').next().unwrap_or_default();
+        assert!(end == "it)" || (end.starts_with('+') && end.ends_with('s')), "cut at {w} columns: {cursor}");
+        let bands: Vec<usize> = (0..screen.len()).filter(|&y| screen[y].contains(" at the cursor")).collect();
+        assert_eq!(bands.len(), 3, "at {w} columns: {screen:#?}");
+        for y in bands {
+            let title = said(&screen[y]);
+            match title.split_once(" · peak in view ") {
+                // The scale under the title starts at the peak.
+                Some((_, peak)) => assert_eq!(said(&screen[y + 1]).split(" ┤").next(), Some(peak), "at {w}: {title}"),
+                None => {
+                    assert!(title.ends_with(" at the cursor"), "cut at {w} columns: {title}");
+                    without_peak.push(w);
+                }
+            }
+        }
+    }
+    assert!(without_peak.contains(&70) && !without_peak.contains(&100), "{without_peak:?}");
+}
+
 /// Help says the same at every width: where one of its lines does not fit,
 /// they wrap, and no word of them is lost.
 #[test]
