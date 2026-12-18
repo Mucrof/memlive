@@ -7,6 +7,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::App;
+use crate::lists::List;
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::{count_text, format_count, signed_size};
 
@@ -169,6 +170,6 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
     };
-    let selected = Some(app.threads.selected);
-    draw_listing(f, area, Listing { title, columns: columns(), rows, selected });
+    let (list, selected) = (Some(List::Threads), Some(app.threads.selected));
+    draw_listing(f, area, app, Listing { title, list, columns: columns(), rows, selected });
 }

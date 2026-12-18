@@ -13,6 +13,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use crate::app::App;
 use crate::corestack::{CoreFrame, StackRow};
 use crate::coreview::{CoreThread, CoreView};
+use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::fit::wrapped;
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing, draw_listing_with, rows_shown, shows_all};
@@ -119,7 +120,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     let digits = if shows_all(&mapping_columns(all), area.width.saturating_sub(2)) { all } else { own };
     let total = app.view().vma_count();
     let selected = app.mappings.selected.min(total.saturating_sub(1));
-    let first = selected.saturating_sub(rows_visible - 1);
+    let first = app.lists.borrow_mut().first_row(List::Mappings, selected, rows_visible, total);
     let size = |bytes: u64| if bytes == 0 { "-".to_string() } else { format_size_short(bytes) };
     let row = |v: &mlv_core::Vma| {
         let color = to_color(kind_rgb(v.kind), app.truecolor);
@@ -146,7 +147,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         app.mappings.sort.label()
     );
     let columns = mapping_columns(digits);
-    draw_listing(f, area, Listing { title, columns, rows, selected: Some(selected - first) });
+    draw_listing(f, area, app, Listing { title, list: None, columns, rows, selected: Some(selected - first) });
 }
 
 /// The most registers side by side under a call stack, and the columns that the
@@ -210,7 +211,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let panels = ThreadPanels::of(area, total, core.registers.len(), app.threads.registers);
     let in_stack = app.threads.in_stack.is_some();
     let mut page = rows_shown(panels.threads.height, 0).max(1);
-    let first = selected.saturating_sub(page - 1);
+    let first = app.lists.borrow_mut().first_row(List::Threads, selected, page, total);
     let row = |(i, t): (usize, &CoreThread)| {
         let crashed = i == 0 && core.signal.is_some();
         let what = match (crashed, t.tid == app.target.pid) {
@@ -258,8 +259,8 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         Column::rest(1, "called from", function).marked(),
     ];
     let title = format!(" threads · {total} · Enter shows the stack on the map ");
-    let listing = Listing { title, columns, rows, selected: (!in_stack).then_some(selected - first) };
-    draw_listing(f, panels.threads, listing);
+    let listing = Listing { title, list: None, columns, rows, selected: (!in_stack).then_some(selected - first) };
+    draw_listing(f, panels.threads, app, listing);
     if let Some(t) = core.threads.get(selected) {
         if let Some(area) = panels.stack {
             let rows = draw_stack(f, area, app, t, panels.registers.is_none());
@@ -317,7 +318,7 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
     };
     let visible = rows_shown(area.height, notes.len()).max(1);
     let at = app.threads.in_stack.map(|row| row.min(rows.saturating_sub(1)));
-    let first = at.map_or(0, |row| row.saturating_sub(visible - 1));
+    let first = at.map_or(0, |row| app.lists.borrow_mut().first_row(List::Stack, row, visible, rows));
     let own = app.own_row(t).map(|row| row.number);
     let shown: Vec<StackRow<'_>> = app.stack_rows(t).skip(first).take(visible).collect();
     // What is the frame's stands with the function whose frame it is.
@@ -361,8 +362,9 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
         let cells = [row.number.to_string(), rounds + &function, place(row), instruction(row), size];
         ListRow { cells: cells.map(Line::from).to_vec(), style }
     });
-    let listing = Listing { title, columns, rows: list.collect(), selected: at.map(|row| row - first) };
-    draw_listing_with(f, area, listing, Rest { notes, more: rows.saturating_sub(first + shown.len()) });
+    let selected = at.map(|row| row - first);
+    let listing = Listing { title, list: None, columns, rows: list.collect(), selected };
+    draw_listing_with(f, area, app, listing, Rest { notes, more: rows.saturating_sub(first + shown.len()) });
     visible
 }
 

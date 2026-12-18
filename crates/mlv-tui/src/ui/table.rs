@@ -10,6 +10,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
+use crate::app::App;
+use crate::lists::List;
 use crate::ui::fit::{cut_marked, drop_until, joined, numbers_whole};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, table_block};
 
@@ -63,6 +65,10 @@ pub(super) struct ListRow {
 /// A table of a tab.
 pub(super) struct Listing {
     pub title: String,
+    /// The list that the rows given are all of: it scrolls as [`Lists`] says.
+    ///
+    /// [`Lists`]: crate::lists::Lists
+    pub list: Option<List>,
     pub columns: Vec<Column>,
     pub rows: Vec<ListRow>,
     /// The selected row, in a table that has one; past the end, the last one.
@@ -146,12 +152,12 @@ pub(super) fn rows_shown(height: u16, notes: usize) -> usize {
     (height.saturating_sub(3) as usize).saturating_sub(notes)
 }
 
-pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
-    draw_listing_with(f, area, listing, Rest::default());
+pub(super) fn draw_listing(f: &mut Frame, area: Rect, app: &App, listing: Listing) {
+    draw_listing_with(f, area, app, listing, Rest::default());
 }
 
-pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, listing: Listing, rest: Rest) {
-    let Listing { title, mut columns, mut rows, selected } = listing;
+pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: Listing, rest: Rest) {
+    let Listing { title, list, mut columns, mut rows, selected } = listing;
     let Rest { notes, more } = rest;
     let width = area.width.saturating_sub(2);
     for (i, column) in columns.iter_mut().enumerate() {
@@ -190,10 +196,11 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, listing: Listing, res
     )
     .header(Row::new(shown.iter().map(|&(i, _)| columns[i].title)).style(dim().bold()))
     .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    // The selected row is the last one visible at most.
-    let mut state = TableState::default()
-        .with_offset(selected.unwrap_or(0).saturating_sub(visible.saturating_sub(1)))
-        .with_selected(selected);
+    let first = match (list, selected) {
+        (Some(list), Some(selected)) => app.lists.borrow_mut().first_row(list, selected, visible, rows.len()),
+        _ => 0,
+    };
+    let mut state = TableState::default().with_offset(first).with_selected(selected);
     let heights = [Constraint::Min(0), Constraint::Length(notes.len() as u16)];
     let [list, under] = Layout::vertical(heights).areas(block.inner(area));
     f.render_widget(block, area);
@@ -207,6 +214,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::app::TargetSummary;
 
     /// The header and the bottom border of a table `width` columns wide, with
     /// its second row selected.
@@ -227,8 +235,9 @@ mod tests {
         };
         let rows = vec![row("first", ""), row("second", "8K"), row("third", "")];
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-        let listing = Listing { title: String::new(), columns, rows, selected };
-        term.draw(|f| draw_listing(f, f.area(), listing)).unwrap();
+        let app = App::new(TargetSummary::default());
+        let listing = Listing { title: String::new(), list: None, columns, rows, selected };
+        term.draw(|f| draw_listing(f, f.area(), &app, listing)).unwrap();
         let buf = term.backend().buffer();
         let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
         (line(1).trim_matches(['│', ' ']).to_string(), line(height - 1).trim_matches(['└', '─', '┘', ' ']).to_string())

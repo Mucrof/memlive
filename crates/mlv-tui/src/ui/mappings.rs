@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::App;
 use crate::heapview::call_site_name;
+use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing, shows_all};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, mapping_name};
@@ -70,8 +71,14 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
     let title =
         format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings.sort.label());
-    let selected = Some(app.mappings.selected);
-    draw_listing(f, area, Listing { title, columns: columns(digits, made), rows, selected });
+    let listing = Listing {
+        title,
+        list: Some(List::Mappings),
+        columns: columns(digits, made),
+        rows,
+        selected: Some(app.mappings.selected),
+    };
+    draw_listing(f, area, app, listing);
 }
 
 /// Width of the Mappings tab's "made by" column, and the narrowest tab

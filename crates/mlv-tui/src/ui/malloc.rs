@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::App;
+use crate::lists::List;
 use crate::ui::corefile::NOT_WALKED;
 use crate::ui::fit::{cuts_a_number, joined};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
@@ -238,11 +239,12 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     ];
     let listing = Listing {
         title: " arenas · ↑ ↓ choose the one whose bins are shown ".into(),
+        list: Some(List::Arenas),
         columns,
         rows,
         selected: Some(selected),
     };
-    draw_listing(f, arenas_area, listing);
+    draw_listing(f, arenas_area, app, listing);
     // The chosen arena's bins, and the threads' caches.
     let [bins_area, caches_area] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lower);
@@ -284,7 +286,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             true => format!(" bins: {free} · {} ", arena_name(a)),
             false => title,
         };
-        draw_listing(f, bins_area, Listing { title, columns, rows, selected: None });
+        draw_listing(f, bins_area, app, Listing { title, list: None, columns, rows, selected: None });
     }
     // The columns the first three leave the last, inside the border.
     let sizes_room = (caches_area.width as usize).saturating_sub(2 + 8 + 7 + 8 + 3);
@@ -314,7 +316,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         Column::rest(2, "chunks per size", 15),
     ];
     let title = format!(" threads' caches (tcache): {} ", report.caches.len());
-    draw_listing(f, caches_area, Listing { title, columns, rows, selected: None });
+    draw_listing(f, caches_area, app, Listing { title, list: None, columns, rows, selected: None });
     let text = vec![
         Line::styled(
             " bins: free chunks by size, to give out again · unsorted: freed lately · small: one size each · large: \

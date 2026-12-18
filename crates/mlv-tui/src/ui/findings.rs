@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found};
 use crate::heapview::{short_name, site_name};
+use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, thread_label};
@@ -120,7 +121,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             )
         }
     };
-    let first = view.selected.saturating_sub(height.saturating_sub(1));
+    let first = app.lists.borrow_mut().first_row(List::Findings, view.selected, height, view.len());
     let lines: Vec<Line> = lines
         .into_iter()
         .enumerate()
@@ -168,9 +169,8 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
                 b.total,
                 app.timeline.rel(b.scanned_to_ns)
             );
-            // Keep the selection in view, near the bottom like the log.
             let selected = view.selected.min(shown.len().saturating_sub(1));
-            let first = selected.saturating_sub(height.saturating_sub(1)).min(shown.len().saturating_sub(height));
+            let first = app.lists.borrow_mut().first_row(List::Biography, selected, height, shown.len());
             let mut lines: Vec<Line> = shown[first..(first + height).min(shown.len())]
                 .iter()
                 .enumerate()

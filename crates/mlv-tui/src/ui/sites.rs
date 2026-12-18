@@ -12,6 +12,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::heapview::{SitesLine, Solo, lifetime_range, site_name, temporary_percent};
 use crate::history::Trend;
+use crate::lists::List;
 use crate::ui::corefile::draw_nothing;
 use crate::ui::fit::{cuts_a_number, first_parts_of};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
@@ -248,9 +249,14 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
         format!(" sites · {n}{totals}{sort}{since}{leaked}{split} · l: call paths · Enter: on the map ")
     };
-    let listing =
-        Listing { title, columns: columns(narrow, show_growth, show_leaked), rows, selected: Some(app.sites.selected) };
-    draw_listing(f, area, listing);
+    let listing = Listing {
+        title,
+        list: Some(List::Sites),
+        columns: columns(narrow, show_growth, show_leaked),
+        rows,
+        selected: Some(app.sites.selected),
+    };
+    draw_listing(f, area, app, listing);
     let selected = lines.get(app.sites.selected.min(lines.len().saturating_sub(1)));
     let lifetimes = match selected {
         Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),

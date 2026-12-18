@@ -34,6 +34,7 @@ use crate::flashes::Flashes;
 use crate::heapview::{self, Baseline, SiteSort, Solo};
 use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
+use crate::lists::Lists;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::timeview::TimeView;
 
@@ -318,6 +319,8 @@ pub struct App {
     pub selection: Option<u64>,
     /// Where the map drew its cells, for the mouse.
     pub grid_hits: Option<GridHits>,
+    /// Which of their rows the tabs' lists show.
+    pub(crate) lists: std::cell::RefCell<Lists>,
     /// The map's layout and the overview's granularity, kept while what
     /// they come from stays the same.
     layouts: std::cell::RefCell<grid::LayoutMemo>,
@@ -514,6 +517,7 @@ impl App {
             contents: None,
             selection: None,
             grid_hits: None,
+            lists: Default::default(),
             layouts: Default::default(),
             drag_from: None,
             wheel_at: None,

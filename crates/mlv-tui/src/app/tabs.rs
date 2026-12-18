@@ -12,6 +12,7 @@ use mlv_core::{Event, Vma};
 use crate::app::{App, BiographyState, BiographyView, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SiteSort, SitesLine};
+use crate::lists::List;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
@@ -116,6 +117,44 @@ pub struct HelpTab {
 }
 
 impl App {
+    /// The list in which the keys that choose a row do so, if the tab shown has
+    /// one.
+    pub(super) fn list(&self) -> Option<List> {
+        let biography = || matches!(&self.biography, Some(BiographyView { state: BiographyState::Done(_), .. }));
+        match self.tab {
+            Tab::Mappings => Some(List::Mappings),
+            Tab::Sites => Some(List::Sites),
+            Tab::Threads if self.core.is_some() && self.threads.in_stack.is_some() => Some(List::Stack),
+            Tab::Threads => Some(List::Threads),
+            Tab::Events if self.findings.is_some() => Some(List::Findings),
+            Tab::Events if biography() => Some(List::Biography),
+            Tab::Malloc => Some(List::Arenas),
+            Tab::Map | Tab::Events | Tab::Stats | Tab::Help => None,
+        }
+    }
+
+    /// The selected row of `list`, while there is one.
+    fn selected_row(&mut self, list: List) -> Option<&mut usize> {
+        match list {
+            List::Mappings => Some(&mut self.mappings.selected),
+            List::Sites => Some(&mut self.sites.selected),
+            List::Threads => Some(&mut self.threads.selected),
+            List::Stack => self.threads.in_stack.as_mut(),
+            List::Findings => self.findings.as_mut().map(|view| &mut view.selected),
+            List::Biography => self.biography.as_mut().map(|view| &mut view.selected),
+            List::Arenas => Some(&mut self.malloc.selected),
+        }
+    }
+
+    /// Scrolls `list` by `rows`.
+    pub(super) fn scroll_list(&mut self, list: List, rows: isize) {
+        let Some(selected) = self.selected_row(list).map(|row| *row) else { return };
+        let to = self.lists.get_mut().scroll(list, selected, rows);
+        if let Some(row) = self.selected_row(list) {
+            *row = to;
+        }
+    }
+
     /// Mappings in the table's current sort order.
     pub fn sorted_mappings(&self) -> Vec<&Vma> {
         let mut v: Vec<&Vma> = self.view().vmas().collect();

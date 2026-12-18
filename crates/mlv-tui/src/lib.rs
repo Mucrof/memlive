@@ -40,6 +40,7 @@ pub mod heapview;
 pub mod history;
 mod input;
 pub mod legend;
+pub(crate) mod lists;
 pub mod messages;
 pub mod paint;
 pub mod palette;

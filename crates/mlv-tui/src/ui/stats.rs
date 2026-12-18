@@ -139,7 +139,7 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
             heap.inferred_frees
         ),
     };
-    draw_listing(f, table_area, Listing { title, columns, rows, selected: None });
+    draw_listing(f, table_area, app, Listing { title, list: None, columns, rows, selected: None });
     f.render_widget(Paragraph::new(notes), notes_area);
 }
 

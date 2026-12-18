@@ -27,9 +27,9 @@ impl App {
 
     /// The mouse: on the map, a click moves the cursor, onto a fold too, a
     /// drag selects a range as `v` does, and the wheel zooms in or out at the
-    /// cell under the pointer; elsewhere the wheel scrolls as `k` and `j` do,
-    /// and zooms in time in the full-screen timeline. Returns whether anything
-    /// changed.
+    /// cell under the pointer; elsewhere the wheel scrolls the rows of a list,
+    /// or a text as `k` and `j` do, and zooms in time in the full-screen
+    /// timeline. Returns whether anything changed.
     ///
     /// While the pointer stays still, the wheel keeps zooming at the cell it
     /// zoomed at first, as Enter and `-` keep zooming at the cursor. A zoom
@@ -93,6 +93,8 @@ impl App {
                         self.zoom_out()
                     }
                     self.wheel_at = self.grid.cursor.map(|c| (ev.column, ev.row, c));
+                } else if let Some(list) = self.list().filter(|_| self.time_view.is_none()) {
+                    self.scroll_list(list, if up { -1 } else { 1 });
                 } else {
                     let key = match (self.time_view.is_some(), up) {
                         (true, true) => '+',
