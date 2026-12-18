@@ -48,6 +48,8 @@ mod collectors;
 #[cfg(feature = "collect")]
 mod corefile;
 #[cfg(feature = "collect")]
+mod demo;
+#[cfg(feature = "collect")]
 mod doctor;
 #[cfg(feature = "collect")]
 mod follow;
@@ -234,6 +236,8 @@ fn run_command() -> Result<()> {
         }
         #[cfg(feature = "collect")]
         Command::Core { file, files } => corefile::open(&file, &files),
+        #[cfg(feature = "collect")]
+        Command::Demo { scenario } => demo::demo(scenario.as_deref()),
         Command::Replay { files, site_rule: _ } => replay(&files),
         Command::Export { file, format, at, range, output, site_rule: _ } => export(&file, format, at, range, output),
         #[cfg(feature = "collect")]

@@ -1,0 +1,75 @@
+//! The scenarios of `memlive demo`, and the program they lead through.
+//!
+//! The program is a small one in C (`program/`), which the build script
+//! compiles and memlive embeds ([`PROGRAM`]). It does what a scenario shows an
+//! act at a time, as the tour asks for it ([`mlv_tui::tour`]). Each scenario has
+//! a file here, with its steps, and one there, with its acts.
+
+use mlv_tui::tour::Scenario;
+
+mod leak;
+mod map;
+
+/// The program: an executable file, to be named as the scenario it is to run.
+/// Empty where memlive was built without it.
+pub static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo"));
+
+/// In the order of the list.
+pub static SCENARIOS: &[Scenario] = &[
+    map::SCENARIO,
+    leak::SCENARIO,
+];
+
+/// The scenario called `name`.
+pub fn scenario(name: &str) -> Option<&'static Scenario> {
+    SCENARIOS.iter().find(|s| s.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    use mlv_testkit::{Need, skip};
+    use mlv_tui::tour::{Ends, fits, keys, title_fits};
+
+    use super::*;
+
+    /// Each hint can be read whole on the narrowest screen. It names a key where
+    /// a key ends the step, and none where the user only goes on, which the
+    /// tour itself says how to do. The last one leaves.
+    #[test]
+    fn hints_fit_and_name_the_keys_that_end_their_steps() {
+        for s in SCENARIOS {
+            assert!(title_fits(s), "too long: {}", s.title);
+            for step in s.steps {
+                assert!(fits(step.hint), "{}: too long: {}", s.name, step.hint);
+                let pressed = matches!(step.ends, Ends::Done(_) | Ends::Until(_));
+                assert_eq!(keys(step.hint).count() > 0, pressed, "{}: {}", s.name, step.hint);
+            }
+            let last = s.steps.last().expect("steps").hint;
+            assert_eq!(keys(last).collect::<Vec<_>>(), ["q"], "{}: {last}", s.name);
+        }
+    }
+
+    /// The program knows every scenario, and ends once nobody can ask it for
+    /// more.
+    #[test]
+    fn the_program_has_every_scenario() {
+        if PROGRAM.is_empty() {
+            return skip(Need::Gcc, "the demo's program was not built");
+        }
+        let file = std::env::temp_dir().join(format!("mlv-demo-test-{}", std::process::id()));
+        std::fs::write(&file, PROGRAM).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |name: &str| {
+            let mut program = std::process::Command::new(&file);
+            program.arg0(name).stdin(std::process::Stdio::null()).status().unwrap().code()
+        };
+        let ended: Vec<_> = SCENARIOS.iter().map(|s| (s.name, run(s.name))).collect();
+        let unknown = run("no such scenario");
+        std::fs::remove_file(&file).unwrap();
+        assert!(ended.iter().all(|(_, code)| *code == Some(0)), "{ended:?}");
+        assert_eq!(unknown, Some(2));
+    }
+}

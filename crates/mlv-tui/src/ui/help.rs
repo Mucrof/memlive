@@ -367,6 +367,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("space", "pause the display (data keeps being collected)"),
         key("Esc", "cancel a prompt, stop a search, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
+        key("; :", "in `memlive demo`, a guided tour with programs of its own: go on, and the hint before"),
     ]);
     let width = area.width.saturating_sub(2) as usize;
     let lines = if lines.iter().all(|line| line.width() <= width) { lines } else { joined_lines(lines) };

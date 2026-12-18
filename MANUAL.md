@@ -130,6 +130,7 @@ there the full build stops at once with a message that says so.
 
 | Command | What it does |
 |---|---|
+| `demo [SCENARIO]` | Learn memlive with programs of its own (see [The guided tour](#the-guided-tour-demo)). |
 | `attach [PID]` | Watch a running process. Without a PID, pick it from the list `top` shows. |
 | `top` | List your processes (every process as root) with their resident memory and its growth over the last ten seconds. `s` sorts by memory or by growth, `/` filters, Enter watches the selected one. |
 | `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `--program-output FILE` says where to write it. Quitting memlive ends the program. |
@@ -140,6 +141,37 @@ there the full build stops at once with a message that says so.
 | `export FILE --format FORMAT` | Export a recording for other tools. |
 | `core FILE` | Look at a core file, a program's memory as a crash left it (see [Core files](#core-files)). |
 | `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched, and how attaching as root would trace its allocations (the agent, uprobes or nothing) and why: a static program, a malloc of its own, a Rust allocator crate, musl, a seccomp filter, a stop by job control, a debugger. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
+
+### The guided tour (demo)
+
+`memlive demo` shows a list of scenarios. Each starts a small program of
+memlive's own that does one thing with its memory, and leads you through what
+memlive shows of it. Nothing else is needed: no program of yours, no compiler,
+no root.
+
+| Scenario | What it shows |
+|---|---|
+| `map` | The map, and the difference between memory asked for and memory in RAM |
+| `leak` | The Sites tab, by growth rate, and the scan for blocks that nothing points to |
+
+The bottom rows of the screen say what to look at and which key to press. The
+next hint comes once that key has done its work, or when you ask for it:
+
+| Key | What it does |
+|---|---|
+| `;` | Go on: presses the keys the hint names for you, or lets the program do what comes next |
+| `:` | Read the hint before again |
+
+The program waits for you at each step, so you miss nothing while you look
+elsewhere, and every other key works as it always does. If a hint speaks of
+something that is not on screen any more, its place says how to get back there.
+`q` ends the scenario; the list is then back, with what memlive prints at the
+end of a run. `memlive demo SCENARIO` starts one at once.
+
+The program is built into memlive and runs from a directory of its own in your
+runtime directory (`/run/user/UID`), or in the temporary directory, or in your
+home directory, the first from which programs may be run. memlive removes it as
+it exits.
 
 ### serve and view
 

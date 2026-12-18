@@ -416,6 +416,13 @@ pub(super) struct Launch {
     notes: Vec<String>,
 }
 
+impl Launch {
+    /// Why the preload agent does not trace the program, if it does not.
+    pub(super) fn without_agent(&self) -> Option<String> {
+        self.agent.is_none().then(|| self.notes.join("; "))
+    }
+}
+
 /// The header's description of a program memlive started, `pid`. It has
 /// not executed yet, so /proc still shows a copy of memlive: it is
 /// described from its command line.
@@ -443,6 +450,9 @@ pub(super) enum ProgramIo<'a> {
     /// The terminal memlive was started from, which the program keeps:
     /// `memlive serve`, whose interface runs elsewhere.
     Terminal,
+    /// Input from this pipe, output discarded: the program of `memlive demo`,
+    /// which reads from it what it is asked to do.
+    Asked(&'a std::io::PipeReader),
 }
 
 /// Prepares `memlive run`: decides how the allocations will be traced,
@@ -598,6 +608,11 @@ pub(super) fn prepare_launch(
             launch::command(program, rest, file)?
         }
         ProgramIo::Terminal => launch::command_on_terminal(program, rest),
+        ProgramIo::Asked(input) => {
+            let mut cmd = launch::command(program, rest, None)?;
+            cmd.stdin(input.try_clone().context("handing the program its input")?);
+            cmd
+        }
     };
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
@@ -1074,14 +1089,34 @@ impl Collectors {
 
 /// Runs the interface on the collectors of `pid`, records the session if
 /// asked (or into a temporary rewind buffer), and stops everything when the
-/// user quits.
+/// user quits. What there is to say then goes to standard error.
 pub(super) fn watch(
+    pid: u32,
+    poll: &PollArgs,
+    session: &SessionArgs,
+    target: TargetSummary,
+    launch: Option<Launch>,
+) -> Result<()> {
+    let (result, report) = watch_with(pid, poll, session, target, launch, None)?;
+    // The terminal may hang up after it was looked at, as the collectors
+    // stop: a write that fails is no panic.
+    {
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), "{report}");
+    }
+    result
+}
+
+/// As [`watch`], with a tour through the session (`memlive demo`). Returns how
+/// the interface ended, and what there is to say then.
+pub(super) fn watch_with(
     pid: u32,
     poll: &PollArgs,
     session: &SessionArgs,
     mut target: TargetSummary,
     launch: Option<Launch>,
-) -> Result<()> {
+    tour: Option<mlv_tui::tour::Tour>,
+) -> Result<(Result<()>, String)> {
     let launched = launch.is_some();
     // Told to stop, or its terminal closed, memlive leaves as when the user
     // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
@@ -1135,6 +1170,7 @@ pub(super) fn watch(
     // its SIGHUP having asked to leave.
     let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
+    procs.tour = tour;
     if launched && let Some(pin) = c.pin.clone() {
         procs.signal_program = Some(Box::new(move |sig| drop(pin.signal(sig))));
     }
@@ -1176,23 +1212,17 @@ pub(super) fn watch(
     }
     let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or(unseen);
     drop(stopping);
-    // The terminal may hang up after it was looked at, as the collectors
-    // stop: a write that fails is no panic.
-    {
-        use std::io::Write as _;
-        let _ = write!(std::io::stderr(), "{}", mlv_tui::messages::exit_report(&ends));
-    }
-    for k in &kept {
-        say!("{}", k.report);
-    }
-    for line in ends.iter().flat_map(|e| &e.saved) {
-        say!("{line}");
+    let mut report = mlv_tui::messages::exit_report(&ends);
+    let kept_reports = kept.iter().map(|k| k.report.as_str());
+    for line in kept_reports.chain(ends.iter().flat_map(|e| &e.saved).map(String::as_str)) {
+        report.push_str(line);
+        report.push('\n');
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        say!("replay them together with: memlive replay {}", files.join(" "));
+        report.push_str(&format!("replay them together with: memlive replay {}\n", files.join(" ")));
     }
-    result
+    Ok((result, report))
 }
 
 #[cfg(test)]

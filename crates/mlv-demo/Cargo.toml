@@ -1,0 +1,18 @@
+[package]
+name = "mlv-demo"
+description = "The scenarios of `memlive demo`, and the program they lead through"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mlv-tui.workspace = true
+
+[dev-dependencies]
+mlv-testkit.workspace = true
+
+[build-dependencies]
+# Finds the C compiler of the machine memlive is built for; in the build
+# already, for the C code of zstd.
+cc = "1"

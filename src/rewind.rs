@@ -79,14 +79,18 @@ pub(super) fn remove_stale_rewind_files() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix("memlive-rewind-").and_then(|r| r.strip_suffix(".mlvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
-        // A buffer whose memlive is gone: its pid is free, or another
-        // program's now. Where there is no /proc, none is known to live.
-        let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
-        let comm = comm.unwrap_or_default();
-        if owner == std::process::id() || comm.trim() != "memlive" {
+        if is_gone(owner) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether the memlive that left a file with its pid, `owner`, in the name no
+/// longer runs: the pid is free, another program's, or this process's, which
+/// has made none yet. Where there is no /proc, none is known to live.
+pub(super) fn is_gone(owner: u32) -> bool {
+    let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
+    owner == std::process::id() || comm.unwrap_or_default().trim() != "memlive"
 }
 
 /// The most a rewind buffer takes by default.

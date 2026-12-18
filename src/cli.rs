@@ -15,6 +15,7 @@ use crate::rewind::invoking_user;
 /// Examples under `memlive --help`.
 const EXAMPLES: &str = "\
 Examples:
+  memlive demo                            learn memlive with programs of its own
   memlive run -- ./server --port 8080     start a program and watch it, without root
   memlive top                             pick a running process from a list
   sudo memlive attach 1234                watch a running process, its allocations too
@@ -24,6 +25,14 @@ Examples:
   memlive core core.1234                  look at a program's memory as a crash left it
   memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
   memlive doctor                          what memlive can see on this machine";
+
+/// The scenarios under `memlive demo --help`.
+#[cfg(feature = "collect")]
+fn demo_scenarios() -> String {
+    let width = mlv_demo::SCENARIOS.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    let lines = mlv_demo::SCENARIOS.iter().map(|s| format!("  {:width$}  {}", s.name, s.title));
+    format!("Scenarios:\n{}", lines.collect::<Vec<_>>().join("\n"))
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +48,21 @@ pub(super) struct Cli {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    #[cfg(feature = "collect")]
+    /// Learn memlive with programs of its own: a guided tour, without root.
+    ///
+    /// Shows a list of scenarios. Each starts a small program that does one
+    /// thing with its memory, such as leaking it, and leads through what
+    /// memlive shows of that. A hint says what to look at and which key to
+    /// press, and the program waits until you go on (`;`). Quitting a scenario
+    /// (`q`) brings the list back.
+    #[command(after_help = demo_scenarios())]
+    Demo {
+        /// The scenario to start with, rather than the list.
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(mlv_demo::SCENARIOS.iter().map(|s| s.name)),
+              hide_possible_values = true)]
+        scenario: Option<String>,
+    },
     #[cfg(feature = "collect")]
     /// Watch a running process.
     ///
@@ -628,7 +652,7 @@ impl Command {
                 &site_rule.site_skip
             }
             #[cfg(feature = "collect")]
-            Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } => &[],
+            Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } | Command::Demo { .. } => &[],
         }
     }
 }

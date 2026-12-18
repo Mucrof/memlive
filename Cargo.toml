@@ -9,6 +9,7 @@ members = [
     "crates/mlv-testbed",
     "crates/mlv-agent",
     "crates/mlv-testkit",
+    "crates/mlv-demo",
 ]
 # Built for the BPF target by mlv-trace's build script, with its own toolchain.
 exclude = ["crates/mlv-ebpf"]
@@ -27,6 +28,7 @@ mlv-proc = { path = "crates/mlv-proc" }
 mlv-trace = { path = "crates/mlv-trace" }
 mlv-tui = { path = "crates/mlv-tui" }
 mlv-testkit = { path = "crates/mlv-testkit" }
+mlv-demo = { path = "crates/mlv-demo" }
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 clap = { version = "4", features = ["derive"] }
@@ -46,17 +48,18 @@ edition.workspace = true
 rust-version.workspace = true
 
 [features]
-# The collectors: attach, run, record, serve and doctor, which need Linux.
+# The collectors: attach, run, record, serve, doctor and demo, which need Linux.
 # Without them the binary replays, views what serve sends, and exports:
 # what another system can do with a recording.
 default = ["collect"]
-collect = ["dep:mlv-proc", "dep:mlv-trace"]
+collect = ["dep:mlv-proc", "dep:mlv-trace", "dep:mlv-demo"]
 
 [dependencies]
 mlv-core.workspace = true
 mlv-format.workspace = true
 mlv-proc = { workspace = true, optional = true }
 mlv-trace = { workspace = true, optional = true }
+mlv-demo = { workspace = true, optional = true }
 mlv-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -64,3 +67,4 @@ libc.workspace = true
 
 [dev-dependencies]
 mlv-testkit.workspace = true
+ratatui.workspace = true

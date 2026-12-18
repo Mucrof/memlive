@@ -1132,11 +1132,13 @@ dependencies = [
  "clap",
  "libc",
  "mlv-core",
+ "mlv-demo",
  "mlv-format",
  "mlv-proc",
  "mlv-testkit",
  "mlv-trace",
  "mlv-tui",
+ "ratatui",
 ]
 
 [[package]]
@@ -1220,6 +1222,15 @@ dependencies = [
  "postcard",
  "proptest",
  "serde",
+]
+
+[[package]]
+name = "mlv-demo"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "mlv-testkit",
+ "mlv-tui",
 ]
 
 [[package]]
