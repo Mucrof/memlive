@@ -50,6 +50,9 @@ int main(int argc, char **argv) {
     } scenarios[] = {
         {"map", game},
         {"leak", shop},
+        {"rewind", notebook},
+        {"use-after-free", shop_counter},
+        {"secret", web_client},
     };
     struct sigaction action = {.sa_handler = on_term};
     sigset_t term;

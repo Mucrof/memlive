@@ -18,5 +18,8 @@ enum asked asked_within(int ms);
 /* What each scenario runs, in a file of its own. */
 void game(void);
 void shop(void);
+void notebook(void);
+void shop_counter(void);
+void web_client(void);
 
 #endif

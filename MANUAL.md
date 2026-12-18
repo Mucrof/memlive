@@ -153,6 +153,9 @@ no root.
 |---|---|
 | `map` | The map, and the difference between memory asked for and memory in RAM |
 | `leak` | The Sites tab, by growth rate, and the scan for blocks that nothing points to |
+| `rewind` | A peak that is over: the timeline, and the program as it was then |
+| `use-after-free` | The bytes of a block, its biography, and who points to it |
+| `secret` | The search for a text in all of memory, in freed blocks too |
 
 The bottom rows of the screen say what to look at and which key to press. The
 next hint comes once that key has done its work, or when you ask for it:

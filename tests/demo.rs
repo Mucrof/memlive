@@ -80,6 +80,41 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
             &[Text("leak scan"), Text("start_session")],
         ],
     ),
+    (
+        "rewind",
+        &[
+            &[Text("3.8M in 200 blocks"), RssUnder(16.0)],
+            &[Text("peak RSS 6"), RssUnder(16.0)],
+            &[Text("RSS memory in RAM")],
+            &[Text("the report is complete at")],
+            &[Text("PAST"), RssOver(60.0)],
+            &[Text("PAST"), Text("make_report"), Text("60M")],
+            &[Text("PAST"), Text(" event ")],
+            &[Text("LIVE"), RssUnder(16.0)],
+        ],
+    ),
+    (
+        "use-after-free",
+        &[
+            &[Text("48B in 1 blocks")],
+            &[Text("match 1 of 1 for log_in"), Text("48 B")],
+            &[Text("alice"), Text("u64 100"), Text("0x64")],
+            &[Text("alice"), Text("0B in 0 blocks")],
+            &[Text("a piano"), Text("48B in 1 blocks")],
+            &[Text("log_in"), Text("free"), Text("place_order")],
+            &[Text("2 pointers")],
+        ],
+    ),
+    (
+        "secret",
+        &[
+            &[Text("64B in 1 blocks")],
+            &[Text("of 2 for \"correct horse\""), Text("ask_password")],
+            &[Text("of 2 for \"correct horse\""), Text("[heap]")],
+            &[Text("0B in 0 blocks")],
+            &[Text("match 1 of 1 for \"correct horse\""), Text("[heap]")],
+        ],
+    ),
 ];
 
 /// Held while a test makes its terminal and starts memlive in it: openpty
@@ -417,6 +452,21 @@ fn leak() {
     on_both_screens("leak");
 }
 
+#[test]
+fn rewind() {
+    on_both_screens("rewind");
+}
+
+#[test]
+fn use_after_free() {
+    on_both_screens("use-after-free");
+}
+
+#[test]
+fn secret() {
+    on_both_screens("secret");
+}
+
 /// Each scenario of the list is led through by a test above.
 #[test]
 fn every_scenario_is_tested() {
@@ -455,6 +505,60 @@ fn the_list_comes_back_after_a_scenario() {
     assert!(!memlive.screen.text().contains('✓'), "not led through to its end:\n{}", memlive.screen.text());
     memlive.leave();
     assert!(runtime.holds().is_empty(), "left behind: {:?}", runtime.holds());
+}
+
+/// The tour's own key alone leads through, and from elsewhere back: to a tab, to
+/// the present, and to the moment of the past that a step is about.
+#[test]
+fn the_way_back_leads_to_where_a_hint_is_true() {
+    if !can_run() {
+        return;
+    }
+    let runtime = Dir::new("back");
+    let mut memlive = Session::start(&["rewind"], SMALL, &runtime.0);
+    let go_on = NEXT.to_string();
+    memlive.until_text("makes a report");
+    memlive.press("space");
+    memlive.until_text("This step goes on at the present: press $.");
+    memlive.press(&go_on);
+    memlive.until_text("makes a report");
+    for step in 2..=6 {
+        memlive.press(&go_on);
+        memlive.until_text(&format!("· {step} of"));
+    }
+    memlive.until_text("make_report held 60 MiB");
+    memlive.press("$");
+    memlive.until_text("This step is about an earlier moment: ; goes back to it.");
+    assert!(memlive.screen.text().contains("LIVE"), "{}", memlive.screen.text());
+    memlive.press(&go_on);
+    memlive.until_text("make_report held 60 MiB");
+    memlive.until_text("PAST");
+    memlive.press("5");
+    memlive.until_text("This step goes on at the Sites tab: press 3.");
+    memlive.press(&go_on);
+    memlive.until_text("make_report held 60 MiB");
+    memlive.press("q");
+    memlive.leave();
+}
+
+/// A search that finds nothing, as one that was mistyped does, leaves the tour
+/// where it is: the hint after it speaks of what was to be found.
+#[test]
+fn a_search_that_finds_nothing_ends_no_step() {
+    if !can_run() {
+        return;
+    }
+    let runtime = Dir::new("mistyped");
+    let mut memlive = Session::start(&["use-after-free"], SMALL, &runtime.0);
+    memlive.until_text("goes to the block");
+    ["/", "log_on", "Enter"].iter().for_each(|key| memlive.press(key));
+    memlive.until_text("nothing matches log_on");
+    let went_on = memlive.shows_within(Duration::from_millis(500), |screen| screen.text().contains("· 2 of"));
+    assert!(!went_on, "{}", memlive.screen.text());
+    ["/", "log_in", "Enter"].iter().for_each(|key| memlive.press(key));
+    memlive.until_text("· 2 of");
+    memlive.press("q");
+    memlive.leave();
 }
 
 /// A signal to end has memlive leave from the list and from a scenario alike,

@@ -5,10 +5,14 @@
 //! act at a time, as the tour asks for it ([`mlv_tui::tour`]). Each scenario has
 //! a file here, with its steps, and one there, with its acts.
 
+use mlv_tui::App;
 use mlv_tui::tour::Scenario;
 
 mod leak;
 mod map;
+mod rewind;
+mod secret;
+mod use_after_free;
 
 /// The program: an executable file, to be named as the scenario it is to run.
 /// Empty where memlive was built without it.
@@ -18,11 +22,20 @@ pub static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo"));
 pub static SCENARIOS: &[Scenario] = &[
     map::SCENARIO,
     leak::SCENARIO,
+    rewind::SCENARIO,
+    use_after_free::SCENARIO,
+    secret::SCENARIO,
 ];
 
 /// The scenario called `name`.
 pub fn scenario(name: &str) -> Option<&'static Scenario> {
     SCENARIOS.iter().find(|s| s.name == name)
+}
+
+/// Whether a search (`/`) has found `n` matches and gone to one of them. One
+/// that was mistyped finds none, and the hint after it would not be true.
+fn is_at_match(app: &App, n: usize) -> bool {
+    app.status().is_some_and(|s| s.starts_with("match ") && s.contains(&format!(" of {n} for ")))
 }
 
 #[cfg(test)]
