@@ -4,7 +4,6 @@ description = "The .mlvr recording format of memlive: writer, reader, crash reco
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 
 [dependencies]
 mlv-core.workspace = true
