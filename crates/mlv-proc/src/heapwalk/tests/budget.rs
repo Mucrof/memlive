@@ -2,7 +2,7 @@
 //! or its time running out, its deadline, and the walker dropped as the
 //! session ends.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,10 @@ use crate::heapwalk::memory::Window;
 /// over: one under way when the walker is dropped, one more asked for.
 #[test]
 fn a_walk_still_asked_for_when_the_walker_is_dropped_is_not_made() {
+    // The walker reads the clock for each walk that failed.
+    static FAILED: AtomicU64 = AtomicU64::new(0);
     let (out, results) = sync_channel(0);
-    let walker = HeapWalker::spawn(u32::MAX, true, out, || 0);
+    let walker = HeapWalker::spawn(u32::MAX, true, out, || FAILED.fetch_add(1, Ordering::Relaxed));
     results.recv().expect("the walk at the start");
     let requests = walker.requester();
     requests.send(WalkBound::Budget).expect("asking for a walk");
@@ -27,6 +29,11 @@ fn a_walk_still_asked_for_when_the_walker_is_dropped_is_not_made() {
     // most.
     requests.send(WalkBound::Whole).expect("asking for another");
     drop(requests);
+    // A request taken is not under way yet: dropped before that, the walker
+    // makes neither.
+    while FAILED.load(Ordering::Relaxed) < 2 {
+        std::thread::yield_now();
+    }
     let quitting = walker.quitting.clone();
     let dropping = std::thread::spawn(move || drop(walker));
     while !quitting.load(Ordering::Acquire) {
