@@ -258,6 +258,8 @@ pub struct TracerCost {
     pub calls_per_s: f64,
     /// Mean time the tracer adds to one allocator call.
     pub ns_per_call: f64,
+    /// How many calls were measured for that mean.
+    pub measured: u64,
     /// Time added per second of wall-clock time, in cores (0.1 = a tenth
     /// of one core's time), waiting for room in full rings included.
     pub cores: f64,
@@ -1254,6 +1256,7 @@ impl Model {
         Some(TracerCost {
             calls_per_s: calls / secs,
             ns_per_call,
+            measured: b.sampled,
             cores: calls * ns_per_call / 1e9 / secs + blocked,
             blocked_cores: blocked,
             estimated: b.estimated,

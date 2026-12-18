@@ -213,6 +213,34 @@ fn a_busy_header_at_120_columns_shows_the_cost_per_call() {
     assert!(header.contains("tracing 180 ns/call") && !header.contains("VSZ"), "{header}");
 }
 
+/// What a call costs is the mean of the calls measured: that of a few is no
+/// figure to show, as single ones cost a hundred times as much as the others.
+/// The time that the program waited for memlive is counted: it is shown at once.
+#[test]
+fn the_cost_per_call_waits_until_enough_calls_were_measured() {
+    let header = |measured: u64, blocked_ns: u64| {
+        let mut app = sample_app();
+        let agent = |ts_ns, body| Event { ts_ns, tid: 0, src: Source::Agent, body };
+        let cost = |ts_ns, calls, blocked_ns| {
+            agent(ts_ns, Body::TracerCost { calls, sampled: measured, sampled_ns: measured * 250, blocked_ns })
+        };
+        app.ingest(Message::Events(vec![
+            agent(2, Body::HeapTraced { from_start: true }),
+            cost(1_000_000_000, 0, 0),
+            cost(2_000_000_000, measured * 64, blocked_ns),
+        ]));
+        render(&mut app, 120, 44).lines().nth(1).unwrap().to_string()
+    };
+    for (measured, shown) in [(1, false), (299, false), (300, true)] {
+        let quick = header(measured, 0);
+        assert_eq!(quick.contains("tracing 250 ns/call"), shown, "{measured} calls measured: {quick}");
+        assert_eq!(quick.contains("tracing"), shown, "{measured} calls measured: {quick}");
+        let waited = header(measured, 30_000_000);
+        assert_eq!(waited.contains("tracing: 3.0% of a core waiting for memlive"), !shown, "{waited}");
+        assert_eq!(waited.contains("of a core + 3.0% waiting for memlive"), shown, "{waited}");
+    }
+}
+
 /// At 80×24, 120×44 and 250×70, the hint line of every tab, of the hex
 /// view and of the full-screen timeline ends with the way to Help: hints are
 /// left out, least useful first, until the line fits. On Help it ends with

@@ -262,11 +262,19 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
     spans
 }
 
+/// How many calls the agent has to have measured, one in 64, before the header
+/// says what one costs. Now and then one costs a hundred times as much as the
+/// others: with fewer measured, the mean hangs on whether one of those is among
+/// them. That of 300 is within about a fifth of what all the calls so far have
+/// cost, in most programs; that of 100 is not.
+const ENOUGH_MEASURED: u64 = 300;
+
 /// What tracing allocations costs the program: as measured by the agent,
 /// time per call, the share of a core that adds up to, and the time threads
 /// waited for memlive to make room in their rings; with eBPF, the cost of
 /// the uprobes as measured on this machine when tracing started, times the
-/// calls.
+/// calls. The time per call is shown once the agent has measured enough of
+/// them; the time waited is counted, and shown from the start.
 fn cost_text(app: &App) -> String {
     let Some(c) = app.view().tracer_cost() else { return String::new() };
     let pct = |cores: f64| {
@@ -279,11 +287,18 @@ fn cost_text(app: &App) -> String {
         }
         return format!(" · uprobes ≈ {:.1} µs/call = {} of a core", c.ns_per_call / 1e3, pct(c.cores));
     }
+    let waited = c.blocked_cores >= 0.001;
+    if c.measured < ENOUGH_MEASURED {
+        return match waited {
+            true => format!(" · tracing: {} of a core waiting for memlive", pct(c.blocked_cores)),
+            false => String::new(),
+        };
+    }
     if c.calls_per_s < 1.0 {
         return format!(" · tracing {:.0} ns/call", c.ns_per_call);
     }
     let mut text = format!(" · tracing {:.0} ns/call = {} of a core", c.ns_per_call, pct(c.cores - c.blocked_cores));
-    if c.blocked_cores >= 0.001 {
+    if waited {
         text.push_str(&format!(" + {} waiting for memlive", pct(c.blocked_cores)));
     }
     text

@@ -651,7 +651,8 @@ stopped with SIGSTOP or Ctrl-Z, for one, is left stopped. To load the
 agent, memlive borrows one thread of the program; a load takes about 20
 ms. If memlive is killed in the first millisecond of a load, that thread
 waits for ever; `--alloc-via uprobes` stops none of the program's threads.
-The cost per call is shown live in the header.
+The header shows the cost per call live: the mean of one call in 64, which the
+agent measures, once it has measured 300 of them.
 
 ### Call stacks
 
