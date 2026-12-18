@@ -21,6 +21,14 @@ pub trait MemoryReader: Send {
         None
     }
 
+    /// The parts of `[start, end)` to read to see every word there that is
+    /// not zero: all of it, unless the reader knows where there are none. Not
+    /// the same as [`MemoryReader::written`], which of a mapped file leaves out
+    /// the pages the program never touched, whatever the file holds there.
+    fn worth_reading(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        vec![(start, end)]
+    }
+
     /// The first page of `[start, end)` (whole pages, in one mapping) that
     /// the program touched: in RAM, the kernel's page of zeros included, or
     /// swapped out; and whether it can hold anything but zeros (as

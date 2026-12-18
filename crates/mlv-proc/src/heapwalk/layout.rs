@@ -177,7 +177,7 @@ impl Glibc {
 
     /// The C library `name`, whose file holds `contents`, if it is a glibc
     /// the walker knows.
-    fn of_library(name: &str, contents: &[u8]) -> Result<Glibc> {
+    pub(crate) fn of_library(name: &str, contents: &[u8]) -> Result<Glibc> {
         let Some(v) = glibc_version(contents) else { bail!("{name} does not say which glibc it is") };
         match layout_for(&v) {
             Some(layout) => {
@@ -189,7 +189,7 @@ impl Glibc {
 
     /// The program `name` that maps no C library, whose file is `file`, if
     /// it carries glibc's malloc.
-    fn of_program(name: &str, file: &MappedFile) -> Result<Glibc> {
+    pub(crate) fn of_program(name: &str, file: &MappedFile) -> Result<Glibc> {
         let mut at = 0;
         // Up to the size it had when it was opened, should it grow.
         let read = |buf: &mut [u8]| {
@@ -217,13 +217,14 @@ impl Glibc {
 }
 
 /// Why a program that uses musl's C library cannot be walked.
-fn uses_musl(name: &str) -> String {
+pub(crate) fn uses_musl(name: &str) -> String {
     format!("the program's C library is musl ({name}); the heap walker reads glibc's malloc")
 }
 
 /// Why a program that maps a dynamic loader but no C library known cannot be
 /// walked.
-const OTHER_C_LIBRARY: &str = "the program does not use glibc's C library; the heap walker reads glibc's malloc";
+pub(crate) const OTHER_C_LIBRARY: &str =
+    "the program does not use glibc's C library; the heap walker reads glibc's malloc";
 
 /// How well the records of a program linked statically fit layout `l`
 /// (its arenas were found with it): 2 for finding malloc's parameters, 1

@@ -104,6 +104,7 @@ mod tests;
 mod trim;
 
 pub use layout::{GLIBC, Glibc, Layout, check_glibc, glibc_version, layout_for};
+pub(crate) use layout::{OTHER_C_LIBRARY, uses_musl};
 
 /// Reserved size and alignment of a heap of a thread arena
 /// (`HEAP_MAX_SIZE`: twice the largest mmap threshold, 32 MiB).

@@ -40,6 +40,11 @@
 //! of those crates runs in every build of memlive, which links them, whereas
 //! this crate, only ever a dev-dependency, is built only with tests.
 //!
+//! # Core files
+//!
+//! [`corefile`] makes core files as the kernel and gdb write them, for the
+//! tests that read some, cut them short or damage them.
+//!
 //! # Expected needs
 //!
 //! `MLV_TEST_EXPECT` lists the needs the run expects to have, by
@@ -54,6 +59,8 @@
 
 use std::fmt::Display;
 use std::io::Write;
+
+pub mod corefile;
 
 /// What a test needs that a machine, or the way a run was started, may
 /// lack.

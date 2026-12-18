@@ -198,6 +198,11 @@ impl MappedFile {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
+    /// The same open file, with a descriptor of its own.
+    pub fn try_clone(&self) -> io::Result<MappedFile> {
+        Ok(MappedFile { file: self.file.try_clone()?, ..*self })
+    }
+
     /// Reads into `buf` from `offset` on, and returns how many bytes there
     /// were: fewer than asked at the file's end.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {

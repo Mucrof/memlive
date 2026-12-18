@@ -8,6 +8,7 @@
 
 pub mod capture;
 pub mod clock;
+pub mod corefile;
 pub mod doctor;
 pub mod exit;
 pub mod heapwalk;

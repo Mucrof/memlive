@@ -105,11 +105,13 @@ pub fn who_points(
         if hits.len() >= limit {
             break;
         }
-        for_each_word(mem, v.start, v.end, |at, w| {
-            if (start..end).contains(&w) && hits.len() < limit {
-                hits.push(PointerHit { holder: Holder::Memory(at), value: w });
-            }
-        });
+        for (s, e) in mem.worth_reading(v.start, v.end) {
+            for_each_word(mem, s, e, |at, w| {
+                if (start..end).contains(&w) && hits.len() < limit {
+                    hits.push(PointerHit { holder: Holder::Memory(at), value: w });
+                }
+            });
+        }
     }
     hits
 }
@@ -155,12 +157,14 @@ impl LeakScan {
         out.roots = threads.iter().flat_map(|t| t.regs).collect();
         for v in writable(maps).filter(|v| !holds_blocks(v)) {
             let (s, e) = live_part(v, threads);
-            out.root_bytes += e - s;
-            for_each_word(mem, s, e, |_, w| {
-                if w >= lo && w < hi {
-                    out.roots.push(w);
-                }
-            });
+            for (s, e) in mem.worth_reading(s, e) {
+                out.root_bytes += e - s;
+                for_each_word(mem, s, e, |_, w| {
+                    if w >= lo && w < hi {
+                        out.roots.push(w);
+                    }
+                });
+            }
         }
         out.images = heap.iter().map(|v| (v.start, read_all(mem, v.start, v.end))).collect();
         Ok(out)
