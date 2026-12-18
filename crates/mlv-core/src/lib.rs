@@ -21,6 +21,7 @@ pub mod model;
 pub mod pages;
 pub mod pointers;
 pub mod reconcile;
+pub mod search;
 pub mod sequencer;
 pub mod site;
 pub mod stacks;

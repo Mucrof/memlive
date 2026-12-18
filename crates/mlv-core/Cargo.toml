@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 foldhash = "0.2"
+# Finds bytes in memory many at a time, with the processor's vector instructions.
+memchr = "2"
 mlv-ebpf-common = { path = "../mlv-ebpf-common" }
 serde.workspace = true
 

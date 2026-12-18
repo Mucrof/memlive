@@ -1215,6 +1215,7 @@ name = "mlv-core"
 version = "0.1.0"
 dependencies = [
  "foldhash",
+ "memchr",
  "mlv-ebpf-common",
  "postcard",
  "proptest",
