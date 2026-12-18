@@ -254,9 +254,12 @@ fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 /// [`INSPECTOR_MAX_WIDTH`]. Beside the hex view, it takes what the hex
 /// view's lines leave.
 fn inspector_width(app: &App, body_width: u16) -> u16 {
-    // The hex view's lines have a width of their own.
+    // The hex view's lines have a width of their own, closed up where the
+    // inspector would otherwise cover their text.
     if app.hex.is_some() {
-        return body_width.saturating_sub(hex::HEX_VIEW_WIDTH).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH);
+        let roomy = body_width >= hex::ROOMY_WIDTH + INSPECTOR_WIDTH;
+        let view = if roomy { hex::ROOMY_WIDTH } else { hex::CLOSE_WIDTH };
+        return body_width.saturating_sub(view).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH);
     }
     let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
     // Borders and gutter.
@@ -287,6 +290,16 @@ pub(crate) fn clip(text: &str, width: usize) -> String {
     let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// `addr` in `digits` hex digits: one that takes more keeps its last ones,
+/// after an ellipsis. Addresses of a program take twelve, but with
+/// five-level page tables; the `[vsyscall]` page, in the kernel's half,
+/// takes sixteen.
+pub(crate) fn addr_text(addr: u64, digits: usize) -> String {
+    let text = format!("{addr:0digits$x}");
+    let more = text.len().saturating_sub(digits);
+    if more == 0 { text } else { format!("…{}", &text[more + 1..]) }
 }
 
 fn table_block(title: String) -> Block<'static> {
@@ -373,4 +386,17 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         Line::styled(hints, dim())
     };
     f.render_widget(Paragraph::new(line), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_with_too_many_digits_keeps_its_last_ones() {
+        assert_eq!(addr_text(0x5555_5555_4000, 12), "555555554000");
+        assert_eq!(addr_text(0x1000, 12), "000000001000");
+        assert_eq!(addr_text(0xffff_ffff_ff60_0000, 16), "ffffffffff600000");
+        assert_eq!(addr_text(0xffff_ffff_ff60_0000, 12), "…fffff600000");
+    }
 }

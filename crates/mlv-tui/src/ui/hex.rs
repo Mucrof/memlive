@@ -28,15 +28,39 @@ use crate::app::{App, HEX_ROW_BYTES, HexSource};
 use crate::chunks;
 use crate::paint::{CURSOR_BYTES, Painter, Seen};
 use crate::palette::{Hue, darken, to_color};
-use crate::ui::{cursor_style, dim, faint};
+use crate::ui::fit::drop_to_fit;
+use crate::ui::{addr_text, clip, cursor_style, dim, faint};
 
 /// The lightness of the color behind a block's bytes, as a share of the
 /// color's own: dark enough for the digits on it to read.
 const BEHIND: f64 = 0.45;
 
-/// Columns the hex view needs to show its lines whole: its borders, the
-/// address, sixteen bytes and their text.
-pub(super) const HEX_VIEW_WIDTH: u16 = 89;
+/// Where a line has its parts: the address from its first column on, the
+/// sixteen bytes, and their text.
+struct LineLayout {
+    /// Digits of the address.
+    digits: usize,
+    /// The column of the first byte.
+    bytes: u16,
+    /// The column of the text's first character.
+    text: u16,
+    /// Whether the text stands between bars.
+    bars: bool,
+}
+
+/// The columns sixteen bytes take: two digits each, a space between two, and
+/// one more between the two words of eight.
+const BYTES_WIDTH: u16 = 16 * 3;
+
+/// A line with room between its parts, and with none to spare: the
+/// addresses of a program take twelve digits (see [`addr_text`]).
+const ROOMY: LineLayout = LineLayout { digits: 16, bytes: 18, text: 18 + BYTES_WIDTH + 4, bars: true };
+const CLOSE: LineLayout = LineLayout { digits: 12, bytes: 13, text: 13 + BYTES_WIDTH + 1, bars: false };
+
+/// Columns the hex view takes to show its lines whole, its borders included:
+/// laid out with room between their parts, and closed up.
+pub(super) const ROOMY_WIDTH: u16 = 2 + ROOMY.text + 16 + 1;
+pub(super) const CLOSE_WIDTH: u16 = 2 + CLOSE.text + 16;
 
 /// How often the bytes of the program are read again while the hex view
 /// shows them: four times a second.
@@ -115,13 +139,21 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let app = &*app;
     // The word `f` follows: where it points, else its value.
     let at = hex.cursor & !7;
-    let footer = match under {
+    let mut footer = match under {
         Ok(v) => match app.pointer_target(v) {
-            Some((target, what)) => format!("{at:#x} → {target} {what}  (f follows it)"),
-            None => format!("{at:#x}: u64 {v}  i64 {}  f64 {}  hex {v:#x}", v as i64, float(v)),
+            Some((target, what)) => vec![(0, format!("{at:#x} → {target} {what}")), (1, "  (f follows it)".into())],
+            None => vec![
+                (0, format!("{at:#x}: u64 {v}")),
+                (3, format!("  i64 {}", v as i64)),
+                (2, format!("  f64 {}", float(v))),
+                (1, format!("  hex {v:#x}")),
+            ],
         },
-        Err(e) => format!("{:#x}: {e}", hex.cursor),
+        Err(e) => vec![(0, format!("{:#x}: {e}", hex.cursor))],
     };
+    let room = inner.width as usize;
+    drop_to_fit(&mut footer, room, |parts| parts.iter().map(|(_, text)| text.chars().count()).sum());
+    let footer = clip(&footer.into_iter().map(|(_, text)| text).collect::<String>(), room);
     let view = app.view();
     let word = |addr: u64| {
         let page = addr - addr % PAGE_SIZE;
@@ -138,9 +170,10 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     seen.hex_bytes = bytes_from(&pages, hex.cursor, CURSOR_BYTES);
     let mut colors = Colors { painter: Painter::with_cells_of(app, 1), cells: Vec::new(), behind: HashMap::new() };
     let truecolor = app.truecolor;
+    let layout = if area.width >= ROOMY_WIDTH { ROOMY } else { CLOSE };
     let buf = f.buffer_mut();
-    // Everything within the view: on a narrow screen, the ASCII column
-    // would run on into the inspector.
+    // Everything within the view: on a narrow screen, the text would run on
+    // into the inspector.
     let right = inner.right();
     let mut put = |x: u16, y: u16, text: &str, style: Style| {
         if x < right {
@@ -152,8 +185,8 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         let addr = hex.top + i * HEX_ROW_BYTES;
         let sy = inner.y + i as u16;
         let page = addr - addr % PAGE_SIZE;
-        put(inner.x, sy, &format!("{addr:016x}"), dim());
-        let x0 = inner.x + 18;
+        put(inner.x, sy, &addr_text(addr, layout.digits), dim());
+        let (x0, text_x) = (inner.x + layout.bytes, inner.x + layout.text);
         if view.vma_at(addr).is_none() {
             put(x0, sy, app.unmapped(), faint());
             continue;
@@ -220,7 +253,10 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 } else if joined[7] {
                     put(x0 + 23, sy, "  ", Style::new().bg(behind[7].expect("joined")));
                 }
-                put(x0 + 51, sy, "|", dim());
+                if layout.bars {
+                    put(text_x - 1, sy, "|", dim());
+                    put(text_x + 16, sy, "|", dim());
+                }
                 for (b, &byte) in line.iter().enumerate() {
                     let ch = if byte.is_ascii_graphic() || byte == b' ' { byte as char } else { '.' };
                     let style = match behind[b] {
@@ -229,15 +265,15 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                         Some(bg) => dim().bg(bg),
                         None => dim(),
                     };
-                    put(x0 + 52 + b as u16, sy, ch.encode_utf8(&mut [0; 4]), style);
+                    put(text_x + b as u16, sy, ch.encode_utf8(&mut [0; 4]), style);
                 }
-                put(x0 + 68, sy, "|", dim());
             }
             Err(msg) => {
                 put(x0, sy, "·· ".repeat(8).trim_end(), faint());
                 put(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
                 if last_note_page != Some(page) {
-                    put(x0 + 51, sy, msg.as_str(), dim());
+                    let x = if layout.bars { text_x - 1 } else { text_x };
+                    put(x, sy, &clip(msg, right.saturating_sub(x) as usize), dim());
                     last_note_page = Some(page);
                 }
                 if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {

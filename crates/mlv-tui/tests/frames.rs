@@ -776,6 +776,40 @@ fn the_hex_view_paints_blocks_behind_their_bytes_and_dims_chunk_headers() {
     assert!(screen.contains("string  \"record number 1\""), "{screen}");
 }
 
+/// From 120 columns on, the hex view shows all sixteen characters of a row's
+/// text beside the inspector: closed up, and from 129 with room between its
+/// parts. The line under it drops a value that does not fit, since one cut
+/// short reads as another value.
+#[test]
+fn the_hex_view_shows_its_text_beside_the_inspector_and_no_value_cut_short() {
+    let (mut app, base) = records();
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(base + 0x70);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    let mut screen = |w: u16| draw_on(&mut app, true, (w, 34)).rows;
+    for w in [120, 128, 129, 140, 200] {
+        let rows = screen(w).join("\n");
+        assert!(rows.contains("72 65 63 6f 72 64 20 6e  75 6d 62 65 72 20 31 00"), "{w}: {rows}");
+        assert!(rows.contains("record number 1.") && rows.contains(" inspect "), "{w}: {rows}");
+    }
+    // The word at 0x70 is the double 1.5.
+    let values = |rows: Vec<String>| -> Vec<String> {
+        let line = rows.iter().find(|r| r.contains("0x7f0040000070: u64")).expect("the line under the bytes");
+        let line = line.trim_matches('│').split('│').next().unwrap_or_default();
+        line.split("  ").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+    };
+    let all = values(screen(200));
+    let whole =
+        ["0x7f0040000070: u64 4609434218613702656", "i64 4609434218613702656", "f64 1.5", "hex 0x3ff8000000000000"];
+    assert_eq!(all, whole);
+    for w in 50..=130 {
+        for value in values(screen(w)) {
+            assert!(whole.contains(&value.as_str()), "{w} columns cut a value short: {value:?}");
+        }
+    }
+}
+
 /// A heap walk that read glibc's records: the main arena with a free chunk in
 /// the unsorted bin, small and large bins and what malloc_trim(0) would give
 /// back, a thread arena, a thread's cache, and malloc's parameters.
