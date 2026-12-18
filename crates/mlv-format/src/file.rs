@@ -44,6 +44,7 @@ use crate::biography::Touches;
 use crate::codec;
 use crate::origin::{self, Origin};
 use crate::output::{self, Existing};
+use crate::redact::Redaction;
 
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"MLVREC\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MLVC";
@@ -1630,6 +1631,8 @@ pub struct Reader {
     /// Bytes at the end of a recovered file that could not be read: a
     /// chunk cut short by the crash, or a damaged one and all after it.
     unread_bytes: u64,
+    /// What every string read goes through (see [`Reader::redacted`]).
+    redaction: Option<Arc<Redaction>>,
 }
 
 /// Writes the start of a recording: the magic number, the version, who
@@ -1681,6 +1684,7 @@ impl Reader {
             index: IndexSource::Fixed(Vec::new()),
             recovered: false,
             unread_bytes: 0,
+            redaction: None,
         };
         let chunks = match reader.read_footer_index(data_start) {
             Ok(Some(chunks)) => chunks,
@@ -1705,6 +1709,7 @@ impl Reader {
             index: IndexSource::Live(index),
             recovered: false,
             unread_bytes: 0,
+            redaction: None,
         })
     }
 
@@ -1723,7 +1728,24 @@ impl Reader {
             index,
             recovered: self.recovered,
             unread_bytes: self.unread_bytes,
+            redaction: self.redaction.clone(),
         })
+    }
+
+    /// This recording as it may be shown to others: without the program's
+    /// arguments, the names of home directories, labels and memory contents
+    /// (see `crate::redact`). All that is read from it from here on is so,
+    /// and what another reader of it reads ([`Reader::reopen`]).
+    pub fn redacted(mut self) -> Reader {
+        let redaction = Redaction::new();
+        self.header = redaction.header(&self.header);
+        self.redaction = Some(Arc::new(redaction));
+        self
+    }
+
+    /// Whether what is read is redacted.
+    pub fn is_redacted(&self) -> bool {
+        self.redaction.is_some()
     }
 
     pub fn header(&self) -> &Header {
@@ -1743,12 +1765,18 @@ impl Reader {
         self.unread_bytes
     }
 
-    /// Current chunk list (it grows while a live recording is written).
+    /// Current chunk list (it grows while a live recording is written). One
+    /// read for others lists no memory contents, nor the summary, whose names
+    /// and labels are the program's.
     pub fn chunks(&self) -> Vec<ChunkMeta> {
-        match &self.index {
+        let mut chunks = match &self.index {
             IndexSource::Fixed(c) => c.clone(),
             IndexSource::Live(shared) => shared.lock().map(|i| i.chunks.clone()).unwrap_or_default(),
+        };
+        if self.is_redacted() {
+            chunks.retain(|c| !matches!(c.kind, ChunkKind::Contents | ChunkKind::Summary));
         }
+        chunks
     }
 
     /// The chunks the index lists, if the file ends with one that holds
@@ -1897,7 +1925,8 @@ impl Reader {
     /// gives: as many, the first at its first time and none after its last.
     pub fn read_events(&mut self, meta: &ChunkMeta) -> Result<Vec<Event>> {
         let (raw, budget) = self.read_payload(meta)?;
-        let events = codec::decode_events(&raw, meta.t_first, budget).map_err(|e| damaged(meta, e))?;
+        let events = codec::decode_events_redacted(&raw, meta.t_first, budget, self.redaction.as_deref())
+            .map_err(|e| damaged(meta, e))?;
         if events.len() != meta.count as usize {
             return Err(damaged(meta, format_args!("it holds {} events, not {}", events.len(), meta.count)));
         }
@@ -1912,7 +1941,8 @@ impl Reader {
     /// after as many events, at its time.
     pub fn read_keyframe(&mut self, meta: &ChunkMeta) -> Result<Model> {
         let (raw, budget) = self.read_payload(meta)?;
-        let model = codec::decode_model(&raw, budget).map_err(|e| damaged(meta, e))?;
+        let model =
+            codec::decode_model_redacted(&raw, budget, self.redaction.as_deref()).map_err(|e| damaged(meta, e))?;
         let (applied, ts) = (model.events_applied(), model.last_ts_ns());
         if (applied, ts) != (meta.first_index, meta.t_last) {
             let said = format!("{} events, at {}", meta.first_index, meta.t_last);
@@ -1927,6 +1957,9 @@ impl Reader {
     /// The capture of memory contents a chunk of kind
     /// [`ChunkKind::Contents`] holds, with its bytes.
     pub fn read_contents(&mut self, meta: &ChunkMeta) -> Result<Capture> {
+        if self.is_redacted() {
+            bail!("memory contents are left out of a recording read for others");
+        }
         let (raw, budget) = self.read_payload(meta)?;
         codec::decode_capture(&raw, budget).map_err(|e| damaged(meta, e))
     }

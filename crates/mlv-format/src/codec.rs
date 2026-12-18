@@ -37,6 +37,7 @@ use mlv_core::{Body, Event, FrameName, Model, Source, SourceLine};
 use serde::{Deserialize, Serialize};
 
 use crate::budget;
+use crate::redact::Redaction;
 
 /// zstd level 2: on a keyframe of a million heap blocks, as small as level
 /// 3 in half the time (67 against 123 ms for 14.4 MiB); on events, 3.7%
@@ -479,8 +480,18 @@ impl EventEncoder {
 /// `budget` bytes of memory (see `crate::budget`), the events made from
 /// what is decoded included.
 pub fn decode_events(raw: &[u8], t_first: u64, budget: u64) -> Result<Vec<Event>> {
+    decode_events_redacted(raw, t_first, budget, None)
+}
+
+/// [`decode_events`], each string as `redaction` leaves it, if there is one.
+pub(crate) fn decode_events_redacted(
+    raw: &[u8],
+    t_first: u64,
+    budget: u64,
+    redaction: Option<&Redaction>,
+) -> Result<Vec<Event>> {
     let (stored, left): (StoredEvents, u64) =
-        budget::decode_leaving(raw, budget).map_err(anyhow::Error::msg).context("decoding events")?;
+        budget::decode_redacted(raw, budget, redaction).map_err(anyhow::Error::msg).context("decoding events")?;
     // The events are made while what they are made from is still held.
     if restored_size(&stored) > left {
         return Err(anyhow::anyhow!("it decodes into more than the {budget} bytes it may take"))
@@ -534,7 +545,13 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
 /// (see `crate::budget`), if it holds together (`Model::check`): a damaged
 /// or crafted one would replay what no program did, or panic.
 pub fn decode_model(raw: &[u8], budget: u64) -> Result<Model> {
-    let model: Model = budget::decode(raw, budget).map_err(anyhow::Error::msg).context("decoding a keyframe")?;
+    decode_model_redacted(raw, budget, None)
+}
+
+/// [`decode_model`], each string as `redaction` leaves it, if there is one.
+pub(crate) fn decode_model_redacted(raw: &[u8], budget: u64, redaction: Option<&Redaction>) -> Result<Model> {
+    let (model, _): (Model, u64) =
+        budget::decode_redacted(raw, budget, redaction).map_err(anyhow::Error::msg).context("decoding a keyframe")?;
     model.check().map_err(anyhow::Error::msg).context("decoding a keyframe")?;
     Ok(model)
 }

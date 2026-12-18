@@ -190,7 +190,9 @@ spreadsheet, or your own scripts.
 
 A recording holds the program's command line, the paths it maps and the
 names of its functions, and memory contents only where you asked for them
-(`X`). Look at what it holds before you share it.
+(`X`). Look at what it holds before you share it, or export with
+`--redact`, which leaves out the program's arguments, the names of home
+directories, labels and memory contents.
 
 ## Annotating your program
 

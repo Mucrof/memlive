@@ -209,7 +209,7 @@ fn report(path: &Path) -> String {
 
 fn report_at(path: &Path, at: Option<u64>) -> anyhow::Result<String> {
     let reader = Reader::open(path).unwrap();
-    let about = About { header: reader.header(), unread: None };
+    let about = About { header: reader.header(), unread: None, redacted: false };
     report::html(&mut replay(reader.reopen().unwrap()), &about, at)
 }
 
@@ -290,7 +290,7 @@ fn a_report_says_what_the_replay_shows() {
 fn a_report_lists_the_sites_of_the_moment_asked_for() {
     let dir = Dir::new("moment");
     let reader = Reader::open(&recording(&dir, "demo")).unwrap();
-    let about = About { header: reader.header(), unread: Some(5) };
+    let about = About { header: reader.header(), unread: Some(5), redacted: false };
     let html = report::html(&mut replay(reader.reopen().unwrap()), &about, Some(S + 10 * S)).unwrap();
     assert!(html.contains("By what was live at +10.0s"), "{html}");
     assert!(html.contains("<td>100 KiB</td>"), "a hundred of its blocks by then: {html}");

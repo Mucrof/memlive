@@ -52,7 +52,17 @@
 //! meter could not refuse whatever it holds, is decoded by postcard alone,
 //! as are all the events and keyframes of the recordings measured; it goes
 //! through the meter only if it is refused, for the meter's words.
+//!
+//! # Redacting
+//!
+//! A recording read for others to see (see `crate::redact`) goes through the
+//! meter whatever its size: every string passes there, and leaves as the
+//! redaction makes it. What a string may become depends on the field it is
+//! the value of, so the meter notes the name of each field of a structure
+//! before its value is decoded. The strings of a list inside it have its name
+//! too.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::mem::size_of;
@@ -60,6 +70,8 @@ use std::mem::size_of;
 use mlv_core::contents::MAX_CAPTURE_BYTES;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
+
+use crate::redact::Redaction;
 
 /// What a file may take for each of its bytes.
 pub(crate) const PER_BYTE: u64 = 1024;
@@ -108,9 +120,26 @@ pub(crate) fn decode_leaving<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u
     metered(raw, budget)
 }
 
+/// [`decode_leaving`], each string as `redaction` leaves it, if there is one.
+pub(crate) fn decode_redacted<'de, T: Deserialize<'de>>(
+    raw: &'de [u8],
+    budget: u64,
+    redaction: Option<&Redaction>,
+) -> Result<(T, u64), String> {
+    if redaction.is_none() { decode_leaving(raw, budget) } else { through_meter(raw, budget, redaction) }
+}
+
 /// [`decode_leaving`] through the meter.
 pub(crate) fn metered<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<(T, u64), String> {
-    let meter = Meter { budget, left: Cell::new(budget), why: RefCell::new(None) };
+    through_meter(raw, budget, None)
+}
+
+fn through_meter<'de, T: Deserialize<'de>>(
+    raw: &'de [u8],
+    budget: u64,
+    redaction: Option<&Redaction>,
+) -> Result<(T, u64), String> {
+    let meter = Meter { budget, left: Cell::new(budget), why: RefCell::new(None), redaction, field: Cell::new(None) };
     let mut de = postcard::Deserializer::from_bytes(raw);
     let value = T::deserialize(Metered { de: &mut de, meter: &meter }).map_err(|r| r.0.into_string())?;
     let rest = de.finalize().map_err(|e| e.to_string())?;
@@ -120,14 +149,27 @@ pub(crate) fn metered<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> 
     Ok((value, meter.left.get()))
 }
 
-/// What decoding may still take, and the first refusal's text.
-struct Meter {
+/// What decoding may still take, the first refusal's text, and what the
+/// strings go through.
+struct Meter<'r> {
     budget: u64,
     left: Cell<u64>,
     why: RefCell<Option<Box<str>>>,
+    redaction: Option<&'r Redaction>,
+    /// The field whose value is being decoded.
+    field: Cell<Option<&'static str>>,
 }
 
-impl Meter {
+impl Meter<'_> {
+    /// `text` as the redaction leaves it: `None` where it changes nothing.
+    #[inline]
+    fn redacted(&self, text: &str) -> Option<String> {
+        match self.redaction?.text(text, self.field.get()) {
+            Cow::Owned(left) => Some(left),
+            Cow::Borrowed(left) => (left != text).then(|| left.to_string()),
+        }
+    }
+
     #[inline]
     fn charge(&self, bytes: u64) -> Result<(), Refusal> {
         match self.left.get().checked_sub(bytes) {
@@ -179,7 +221,7 @@ impl de::Error for Refusal {
 /// A decoder that charges what it decodes to its meter.
 struct Metered<'m, D> {
     de: D,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
 }
 
 /// Methods that hand the decoder underneath a visitor that charges, for
@@ -189,7 +231,7 @@ macro_rules! metered {
         #[inline]
         fn $method<V: Visitor<'de>>(self, $($arg: $ty,)* visitor: V) -> Result<V::Value, Refusal> {
             let meter = self.meter;
-            let watch = Watch { visitor, meter, inline: $inline };
+            let watch = Watch { visitor, meter, inline: $inline, fields: &[] };
             self.de.$method($($arg,)* watch).map_err(|e| meter.back(e))
         }
     )*};
@@ -226,10 +268,21 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Metered<'_, D> {
         deserialize_tuple(len: usize) inline: true;
         deserialize_tuple_struct(name: &'static str, len: usize) inline: true;
         deserialize_map() inline: false;
-        deserialize_struct(name: &'static str, fields: &'static [&'static str]) inline: true;
         deserialize_enum(name: &'static str, variants: &'static [&'static str]) inline: true;
         deserialize_identifier() inline: true;
         deserialize_ignored_any() inline: true;
+    }
+
+    #[inline]
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Refusal> {
+        let meter = self.meter;
+        let watch = Watch { visitor, meter, inline: true, fields };
+        self.de.deserialize_struct(name, fields, watch).map_err(|e| meter.back(e))
     }
 
     fn is_human_readable(&self) -> bool {
@@ -240,9 +293,11 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Metered<'_, D> {
 /// A visitor that charges what it is shown, and hands it on.
 struct Watch<'m, V> {
     visitor: V,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
     /// Elements of a list or a map shown to it are inside a structure.
     inline: bool,
+    /// The names of those elements, if they are a structure's fields.
+    fields: &'static [&'static str],
 }
 
 /// Visits of plain values: handed on, their refusals with their text.
@@ -256,14 +311,31 @@ macro_rules! plain {
     )*};
 }
 
-/// Visits of strings and bytes: their length charged, then handed on.
-macro_rules! sized {
-    ($($method:ident($ty:ty) $extra:expr;)*) => {$(
+/// Visits of bytes: their length charged, then handed on.
+macro_rules! bytes {
+    ($($method:ident($ty:ty);)*) => {$(
         #[inline]
         fn $method<E: de::Error>(self, v: $ty) -> Result<V::Value, E> {
             let meter = self.meter;
-            meter.charge(v.len() as u64 + $extra).map_err(|r| meter.pass::<E>(r))?;
+            meter.charge(v.len() as u64).map_err(|r| meter.pass::<E>(r))?;
             self.visitor.$method::<Refusal>(v).map_err(|r| meter.pass(r))
+        }
+    )*};
+}
+
+/// Visits of strings: their length charged, then handed on as the redaction
+/// leaves them.
+macro_rules! strings {
+    ($($method:ident($ty:ty);)*) => {$(
+        #[inline]
+        fn $method<E: de::Error>(self, v: $ty) -> Result<V::Value, E> {
+            let meter = self.meter;
+            meter.charge(v.len() as u64 + STRING).map_err(|r| meter.pass::<E>(r))?;
+            match meter.redacted(&v) {
+                None => self.visitor.$method::<Refusal>(v),
+                Some(left) => self.visitor.visit_string::<Refusal>(left),
+            }
+            .map_err(|r| meter.pass(r))
         }
     )*};
 }
@@ -292,13 +364,16 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Watch<'_, V> {
         visit_char(char);
     }
 
-    sized! {
-        visit_str(&str) STRING;
-        visit_borrowed_str(&'de str) STRING;
-        visit_string(String) STRING;
-        visit_bytes(&[u8]) 0;
-        visit_borrowed_bytes(&'de [u8]) 0;
-        visit_byte_buf(Vec<u8>) 0;
+    strings! {
+        visit_str(&str);
+        visit_borrowed_str(&'de str);
+        visit_string(String);
+    }
+
+    bytes! {
+        visit_bytes(&[u8]);
+        visit_borrowed_bytes(&'de [u8]);
+        visit_byte_buf(Vec<u8>);
     }
 
     #[inline]
@@ -328,7 +403,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Watch<'_, V> {
     #[inline]
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<V::Value, A::Error> {
         let meter = self.meter;
-        let elements = Elements { seq, meter, charged: self.inline };
+        let elements = Elements { seq, meter, charged: self.inline, fields: self.fields.iter() };
         self.visitor.visit_seq(elements).map_err(|r| meter.pass(r))
     }
 
@@ -350,8 +425,10 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Watch<'_, V> {
 /// the fields of a structure.
 struct Elements<'m, A> {
     seq: A,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
     charged: bool,
+    /// The names of the elements left, if they are a structure's fields.
+    fields: std::slice::Iter<'static, &'static str>,
 }
 
 impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Elements<'_, A> {
@@ -360,6 +437,9 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Elements<'_, A> {
     #[inline]
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Refusal> {
         let meter = self.meter;
+        if let Some(&field) = self.fields.next() {
+            meter.field.set(Some(field));
+        }
         if !self.charged {
             let size = size_of::<T::Value>() as u64;
             // A count larger than the bytes left gives no hint, and fails
@@ -383,7 +463,7 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Elements<'_, A> {
 /// The entries of a map, each charged its key and its value.
 struct Entries<'m, A> {
     map: A,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for Entries<'_, A> {
@@ -411,7 +491,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Entries<'_, A> {
 /// An enum's variant, and what it holds.
 struct Variants<'m, A> {
     data: A,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
 }
 
 impl<'de, 'm, A: EnumAccess<'de>> EnumAccess<'de> for Variants<'m, A> {
@@ -428,7 +508,7 @@ impl<'de, 'm, A: EnumAccess<'de>> EnumAccess<'de> for Variants<'m, A> {
 
 struct Variant<'m, A> {
     variant: A,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
 }
 
 impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Variant<'_, A> {
@@ -449,20 +529,21 @@ impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Variant<'_, A> {
     #[inline]
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Refusal> {
         let meter = self.meter;
-        self.variant.tuple_variant(len, Watch { visitor, meter, inline: true }).map_err(|e| meter.back(e))
+        let watch = Watch { visitor, meter, inline: true, fields: &[] };
+        self.variant.tuple_variant(len, watch).map_err(|e| meter.back(e))
     }
 
     #[inline]
     fn struct_variant<V: Visitor<'de>>(self, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Refusal> {
         let meter = self.meter;
-        self.variant.struct_variant(fields, Watch { visitor, meter, inline: true }).map_err(|e| meter.back(e))
+        self.variant.struct_variant(fields, Watch { visitor, meter, inline: true, fields }).map_err(|e| meter.back(e))
     }
 }
 
 /// A seed whose value is decoded through the meter.
 struct Seeded<'m, S> {
     seed: S,
-    meter: &'m Meter,
+    meter: &'m Meter<'m>,
 }
 
 impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Seeded<'_, S> {

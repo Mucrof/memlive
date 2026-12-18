@@ -8,6 +8,7 @@
 //! - [`player`]: reconstructing the model at any time of a recording;
 //! - [`recorder`]: the thread that records a live session while passing
 //!   everything on to the viewer;
+//! - `redact`: what is left of a recording read for others to see;
 //! - [`output`]: how every file memlive writes is opened, safely under sudo.
 //!
 //! Like `mlv-core`, this crate has no Linux dependencies, so recordings made
@@ -23,6 +24,7 @@ pub mod origin;
 pub mod output;
 pub mod player;
 pub mod recorder;
+mod redact;
 pub mod wire;
 
 pub use file::{

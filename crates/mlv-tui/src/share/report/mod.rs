@@ -67,6 +67,9 @@ pub struct About<'a> {
     /// The file was not closed properly: the bytes at its end that could
     /// not be read.
     pub unread: Option<u64>,
+    /// It was read without what tells of the person who recorded it (see
+    /// `mlv_format::Reader::redacted`).
+    pub redacted: bool,
 }
 
 /// The report of the recording that `app` replays, whose sites are those
@@ -667,6 +670,12 @@ fn how(page: &mut Page, app: &App, about: &About, traced_from: Option<u64>) {
     row("Pages in RAM", h.residency.clone());
     row("Allocations", traced_from.map_or("not traced".into(), |t| format!("traced from {}", at(app, t))));
     row("Machine", format!("{}, pages of {}", h.host, format_size(h.origin.page_size)));
+    if about.redacted {
+        row(
+            "Left out",
+            "the program's arguments, the names of home directories (~), labels and memory contents".into(),
+        );
+    }
     page.raw("</table></div></section>\n");
 }
 

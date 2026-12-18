@@ -356,6 +356,12 @@ Examples:
         /// a cast plays it alone.
         #[arg(long, value_parser = parse_range)]
         range: Option<(Option<f64>, Option<f64>)>,
+        /// Leave out what tells of the person who recorded: the program's
+        /// arguments, the names of home directories, labels of marks and
+        /// memory contents. Names of programs, threads, functions and files
+        /// stay.
+        #[arg(long)]
+        redact: bool,
         #[command(flatten)]
         cast: CastArgs,
         /// Where to write (default: the recording's name with the format's

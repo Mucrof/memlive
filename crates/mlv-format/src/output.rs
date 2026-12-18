@@ -238,6 +238,19 @@ enum User<'a> {
 
 /// A user's user and group IDs, from the user database.
 fn user_ids(user: User) -> Option<(u32, u32)> {
+    from_entry(user, |pw| (pw.pw_uid, pw.pw_gid))
+}
+
+/// The home directory of the user `uid`, from the user database.
+pub(crate) fn home_of(uid: u32) -> Option<String> {
+    // SAFETY: the strings of an entry that was found end with a zero, and
+    // stay while it is read.
+    from_entry(User::Id(uid), |pw| unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }.to_str().ok().map(String::from))?
+}
+
+/// What `read` takes from the entry of `user` in the user database; `None`
+/// if it has none.
+fn from_entry<T>(user: User, read: impl FnOnce(&libc::passwd) -> T) -> Option<T> {
     // SAFETY: passwd is plain data, which the lookup fills.
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 16 << 10];
@@ -249,7 +262,7 @@ fn user_ids(user: User) -> Option<(u32, u32)> {
             User::Name(name) => libc::getpwnam_r(name.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found),
         }
     };
-    (status == 0 && !found.is_null()).then_some((pw.pw_uid, pw.pw_gid))
+    (status == 0 && !found.is_null()).then(|| read(&pw))
 }
 
 /// Runs `f` with the file-system identity of `owner` (user, group, and the
@@ -393,6 +406,12 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::path::PathBuf;
+
+    #[test]
+    fn the_user_database_knows_home_directories() {
+        assert!(home_of(0).is_some_and(|home| home.starts_with('/')), "root's");
+        assert_eq!(home_of(4_123_456_789), None, "nobody has this ID");
+    }
 
     /// A directory of the test's own, removed when dropped.
     struct Dir(PathBuf);

@@ -882,6 +882,23 @@ fast as it was recorded, or faster if that would take more than a minute.
 | `--tab sites` | the tab it shows (the map by default) |
 | `--color site` | what the map's colors mean, as `c` changes it |
 
+#### Leaving out what is yours
+
+`--redact` leaves out of any export what tells of the person who recorded
+and not of the program's memory:
+
+- the program's arguments: only its name stays of the command line;
+- the names of home directories, wherever a path is written: `/home/NAME`,
+  `/Users/NAME`, `/root` and your own become `~`. A name with a space in it
+  is only recognized as your own: of anyone else's, what follows the space
+  stays;
+- the labels of marks, which become `mark` (those memlive numbered stay);
+- memory contents kept with `X`.
+
+The names of programs, threads, functions, files and pools stay, as do the
+kernel's version and the times: without them an export would say nothing.
+Look at them before you send it.
+
 ### Ending
 
 Stopped by SIGTERM or by its terminal closing, memlive ends as when you

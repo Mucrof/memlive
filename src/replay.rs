@@ -19,11 +19,14 @@ pub(super) fn export(
     format: ExportFormat,
     at: Option<f64>,
     range: Option<(Option<f64>, Option<f64>)>,
+    redact: bool,
     drawn: &CastArgs,
     output: Option<PathBuf>,
 ) -> Result<()> {
     use std::io::Write as _;
-    let mut player = Player::new(Reader::open(file)?);
+    let reader = Reader::open(file)?;
+    // All that is read from here on is: no format has to leave anything out.
+    let mut player = Player::new(if redact { reader.redacted() } else { reader });
     let (first, last) = player.time_range().context("the recording is empty")?;
     let moment = |s: f64| (first + (s.max(0.0) * 1e9) as u64).min(last);
     let t = at.map_or(last, moment);
@@ -89,7 +92,7 @@ pub(super) fn export(
         (ExportFormat::Html, _) => {
             let reader = player.reader();
             let unread = reader.was_recovered().then(|| reader.unread_bytes());
-            let about = About { header: reader.header(), unread };
+            let about = About { header: reader.header(), unread, redacted: reader.is_redacted() };
             Some(report::html(&mut replaying(reader.reopen()?), &about, at.map(moment))?.into_bytes())
         }
         (ExportFormat::Csv, _) => {

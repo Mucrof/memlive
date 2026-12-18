@@ -239,8 +239,8 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Demo { scenario } => demo::demo(scenario.as_deref()),
         Command::Replay { files, site_rule: _ } => replay(&files),
-        Command::Export { file, format, at, range, cast, output, site_rule: _ } => {
-            export(&file, format, at, range, &cast, output)
+        Command::Export { file, format, at, range, redact, cast, output, site_rule: _ } => {
+            export(&file, format, at, range, redact, &cast, output)
         }
         #[cfg(feature = "collect")]
         Command::Doctor { pid } => {
