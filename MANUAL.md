@@ -155,6 +155,9 @@ no root.
 | `leak` | The Sites tab, by growth rate, and the scan for blocks that nothing points to |
 | `rewind` | A peak that is over: the timeline, and the program as it was then |
 | `use-after-free` | The bytes of a block, its biography, and who points to it |
+| `fragmentation` | The Stats tab, pages that cannot be given back, and what `malloc_trim` does |
+| `threshold` | malloc's mmap threshold: which blocks get a mapping of their own |
+| `arenas` | The arenas that malloc gives to threads, and what is left of them |
 | `secret` | The search for a text in all of memory, in freed blocks too |
 
 The bottom rows of the screen say what to look at and which key to press. The

@@ -8,10 +8,13 @@
 use mlv_tui::App;
 use mlv_tui::tour::Scenario;
 
+mod arenas;
+mod fragmentation;
 mod leak;
 mod map;
 mod rewind;
 mod secret;
+mod threshold;
 mod use_after_free;
 
 /// The program: an executable file, to be named as the scenario it is to run.
@@ -24,6 +27,9 @@ pub static SCENARIOS: &[Scenario] = &[
     leak::SCENARIO,
     rewind::SCENARIO,
     use_after_free::SCENARIO,
+    fragmentation::SCENARIO,
+    threshold::SCENARIO,
+    arenas::SCENARIO,
     secret::SCENARIO,
 ];
 

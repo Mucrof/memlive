@@ -20,6 +20,9 @@ void game(void);
 void shop(void);
 void notebook(void);
 void shop_counter(void);
+void mailbox(void);
+void photo_viewer(void);
+void warehouse(void);
 void web_client(void);
 
 #endif

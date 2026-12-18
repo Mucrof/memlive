@@ -52,6 +52,9 @@ int main(int argc, char **argv) {
         {"leak", shop},
         {"rewind", notebook},
         {"use-after-free", shop_counter},
+        {"fragmentation", mailbox},
+        {"threshold", photo_viewer},
+        {"arenas", warehouse},
         {"secret", web_client},
     };
     struct sigaction action = {.sa_handler = on_term};

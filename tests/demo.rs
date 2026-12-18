@@ -106,6 +106,39 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
         ],
     ),
     (
+        "fragmentation",
+        &[
+            &[Text("19.1M in 20000 blocks")],
+            &[Text("19.1M"), Text("19.2M"), RssOver(19.0)],
+            &[Text("1.9M live in 2001 blocks"), Text("19.2M"), RssOver(19.0)],
+            &[Text("[heap]")],
+            &[Text("128 B per cell")],
+            &[Text("color by page state"), RssOver(19.0)],
+            &[RssUnder(16.0), RssOver(8.0)],
+        ],
+    ),
+    (
+        "threshold",
+        &[
+            &[Text("2.8M in 9 blocks")],
+            &[Text("mappings")],
+            &[Text("sorted by RSS"), Text("2.0M")],
+            &[Text("800K in 8 blocks"), Text("[heap]")],
+            &[Text("2.8M in 9 blocks"), Text("2.9M"), Text("[heap]")],
+            &[Text("mmap threshold 2.0M")],
+        ],
+    ),
+    (
+        "arenas",
+        &[
+            &[Text("in 200 blocks")],
+            &[Text("threads · 1"), Text("brk")],
+            &[Text("threads · 4"), Text("brk")],
+            &[Text("main a"), Text("391.5K"), Text("390.6K")],
+            &[Text("in 203 blocks"), Text("0B")],
+        ],
+    ),
+    (
         "secret",
         &[
             &[Text("64B in 1 blocks")],
@@ -463,6 +496,21 @@ fn use_after_free() {
 }
 
 #[test]
+fn fragmentation() {
+    on_both_screens("fragmentation");
+}
+
+#[test]
+fn threshold() {
+    on_both_screens("threshold");
+}
+
+#[test]
+fn arenas() {
+    on_both_screens("arenas");
+}
+
+#[test]
 fn secret() {
     on_both_screens("secret");
 }
@@ -557,6 +605,37 @@ fn a_search_that_finds_nothing_ends_no_step() {
     assert!(!went_on, "{}", memlive.screen.text());
     ["/", "log_in", "Enter"].iter().for_each(|key| memlive.press(key));
     memlive.until_text("· 2 of");
+    memlive.press("q");
+    memlive.leave();
+}
+
+/// What `malloc_trim` gave back is what the last hint of `fragmentation` says,
+/// page by page, a row of the map each: the first page holds a letter, and the
+/// second none.
+#[test]
+fn the_pages_without_a_letter_went_back() {
+    if !can_run() {
+        return;
+    }
+    let runtime = Dir::new("trim");
+    let mut memlive = Session::start(&["fragmentation"], SMALL, &runtime.0);
+    for step in 1..7 {
+        // The key does nothing while the program starts, nor during an act.
+        memlive.until(&format!("step {step}, ready to go on"), |screen| {
+            let (_, band) = parts(screen);
+            band.contains(&format!("· {step} of 7")) && band.contains("; go on")
+        });
+        memlive.press(&NEXT.to_string());
+    }
+    memlive.until_text("The pages without a letter went back");
+    // The line under the map that says what the cursor's cell looks like.
+    let looks = |screen: &Screen, as_: &str| {
+        let text = screen.text();
+        text.lines().any(|line| line.starts_with(" looks ") && line.contains(as_))
+    };
+    memlive.until("the first page in RAM", |screen| looks(screen, " anon in RAM "));
+    memlive.press("j");
+    memlive.until("the second page out of RAM", |screen| looks(screen, " not in RAM "));
     memlive.press("q");
     memlive.leave();
 }
