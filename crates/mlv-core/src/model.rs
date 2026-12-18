@@ -336,6 +336,8 @@ impl Model {
         m.captures.clear();
         m.exited = None;
         m.exit_scan = None;
+        // The kernel starts a child's peak at the fork.
+        m.counters.rss_peak = 0;
         m.heap.fork(ts_ns);
         m.log.clear();
         m.cost = [None, None];
@@ -456,14 +458,20 @@ impl Model {
                 false
             }
             Body::Counters(c) => {
-                self.counters = **c;
+                // The kernel's own peak can fall: it is noted as memory is given
+                // back, from counters that lag behind.
+                let told = if self.is_before_the_last_exec(ts) { 0 } else { c.rss_peak };
+                self.counters = Counters { rss_peak: told.max(self.counters.rss_peak), ..**c };
                 false
             }
             Body::Rss { file, anon, swap, shmem } => {
+                let late = self.is_before_the_last_exec(ts);
                 let c = &mut self.counters;
                 (c.rss_file, c.rss_anon, c.swap, c.rss_shmem) = (*file, *anon, *swap, *shmem);
                 c.rss = file + anon + shmem;
-                c.rss_peak = c.rss_peak.max(c.rss);
+                if !late {
+                    c.rss_peak = c.rss_peak.max(c.rss);
+                }
                 false
             }
             Body::ThreadStart { tid, name } => {
@@ -661,6 +669,8 @@ impl Model {
                 let seen = self.execs.last().is_some_and(|(t, n)| n == name && ts.abs_diff(*t) < EXEC_REPORTS_NS);
                 if !seen {
                     self.execs.push((ts, name.clone()));
+                    // The peak was another program's.
+                    self.counters.rss_peak = 0;
                 }
                 !seen
             }
@@ -683,6 +693,12 @@ impl Model {
             }
             self.log.push_back(logged.unwrap_or_else(|| event.clone()));
         }
+    }
+
+    /// Whether what was read at `ts`, and comes only now, was read before the
+    /// last exec: it is of the program before.
+    fn is_before_the_last_exec(&self, ts: u64) -> bool {
+        self.execs.last().is_some_and(|(exec, _)| ts < *exec)
     }
 
     /// When the mapping starting at `start` was created (0 if unknown, for
@@ -1805,6 +1821,28 @@ mod tests {
         };
         m.apply(at(40, mv));
         assert_eq!(ranges(&m), vec![(0x1f000, 0x22000, "r--p".into()), (0x50000, 0x52000, "---p".into())]);
+    }
+
+    /// The kernel's peak of resident memory can say less than before: the
+    /// highest it told stays, until an exec or a fork starts another.
+    #[test]
+    fn the_peak_of_resident_memory_does_not_fall() {
+        let read = |rss, rss_peak| Body::Counters(Box::new(Counters { rss, rss_peak, ..Counters::default() }));
+        let mut m = Model::default();
+        m.apply(at(1, read(90, 100)));
+        m.apply(at(2, read(80, 95)));
+        assert_eq!((m.counters().rss, m.counters().rss_peak), (80, 100));
+        m.apply(at(3, Body::Rss { file: 0, anon: 120, swap: 0, shmem: 0 }));
+        m.apply(at(4, read(70, 110)));
+        assert_eq!(m.counters().rss_peak, 120, "what was told as it happened counts too");
+        let mut child = m.inherit(8, 7, 5);
+        child.apply(at(6, read(60, 65)));
+        assert_eq!(child.counters().rss_peak, 65);
+        m.apply(at(8, Body::Exec { name: "next".into() }));
+        m.apply(at(7, read(70, 110)));
+        m.apply(at(7, Body::Rss { file: 0, anon: 130, swap: 0, shmem: 0 }));
+        m.apply(at(9, read(10, 12)));
+        assert_eq!(m.counters().rss_peak, 12, "what was read before the exec is of another program");
     }
 
     /// An exec is an epoch; reported by eBPF and again by the next /proc

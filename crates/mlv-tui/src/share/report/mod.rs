@@ -182,8 +182,7 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
             (n, _) => tile(page, "Wrong frees", Mark::Bad, n.to_string(), "double or invalid".into()),
         }
     }
-    // The kernel's own peak, or the highest that was read: the kernel brings
-    // its peak up to date only as memory is given back, so it can fall.
+    // The peak, or the highest that was read: an exec starts the peak anew.
     let c = model.counters();
     let highest = app.timeline.rss.iter().map(|e| e.max).fold(c.rss_peak, u64::max);
     // Of the process's whole life, which the recording may hold a part of. The
