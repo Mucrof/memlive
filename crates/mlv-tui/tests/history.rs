@@ -229,7 +229,8 @@ fn the_timeline_says_rec_at_every_width() {
 
 /// The Stats tab says how large the rewind buffer may grow, and what set
 /// that: here its share, with the buffers of other processes, of an eighth
-/// of the memory available.
+/// of the memory available. On a narrow terminal the line takes several rows,
+/// each a column in.
 #[test]
 fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
     let path = temp(&format!("bounded-{:?}", std::thread::current().id()));
@@ -242,16 +243,23 @@ fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
     let (tx, _rx) = mpsc::sync_channel(16);
     let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
     app.handle_key(key('6'));
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(250, 40)).unwrap();
-    term.draw(|f| mlv_tui::ui::draw(f, &mut app)).unwrap();
-    let buf = term.backend().buffer();
-    let rows: Vec<String> =
-        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+    let mut drawn = |width| -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+        term.draw(|f| mlv_tui::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
+    };
+    let rows = drawn(250);
     let said = format!(
         "of at most {} (its share of an eighth of the memory available), in RAM",
         mlv_core::units::format_size_short(96 << 20)
     );
     assert!(rows.iter().any(|r| r.contains("rewind buffer") && r.contains(&said)), "{rows:#?}");
+    let rows = drawn(80);
+    let first = rows.iter().position(|r| r.contains("memlive itself:")).expect("the line");
+    for row in &rows[first..first + 2] {
+        assert!(row.starts_with(' ') && !row.starts_with("  "), "a margin of one column: {row:?}");
+    }
     drop(writer);
     std::fs::remove_file(&path).unwrap();
 }

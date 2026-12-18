@@ -30,9 +30,10 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         losses.pop();
     }
     let losses_height = (rows(&losses) + 2).clamp(3, most);
-    // What watching costs, on top: on as many lines as it takes, up to three.
+    // What watching costs, on top: on as many lines as it takes, up to three,
+    // each a column in, where the other lines' text starts.
     let own = own_line(app);
-    let own_height = wrapped_rows(&own, area.width).min(3);
+    let own_height = wrapped_rows(&own, area.width.saturating_sub(1)).min(3);
     let arenas = arena_rows(app.view());
     // Only the walk tells a core file's blocks.
     let unwalked = app.core.is_some() && heap.last_walk.is_none();
@@ -58,6 +59,7 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         notes_height,
     ])
     .areas(area);
+    let own_area = Rect { x: own_area.x + 1, width: own_area.width.saturating_sub(1), ..own_area };
     f.render_widget(Paragraph::new(own).wrap(Wrap { trim: false }), own_area);
     let title = match app.core {
         Some(_) => " what the core file lacks ",
@@ -198,7 +200,7 @@ fn column_notes() -> Vec<Line<'static>> {
 fn own_line(app: &App) -> Line<'static> {
     let f = &app.footprint;
     let mut spans = vec![Span::styled(
-        if app.served { " memlive view itself:" } else { " memlive itself:" },
+        if app.served { "memlive view itself:" } else { "memlive itself:" },
         Style::new().fg(Color::White),
     )];
     match (f.cpu_text(), f.rss_text()) {
