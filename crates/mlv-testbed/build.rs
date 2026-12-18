@@ -237,6 +237,9 @@ fn main() {
             libraries: &["-ldl"],
             ..c("MLV_UNTRUSTED", "untrusted", &["-O2", "-fno-omit-frame-pointer"], "cpp/untrusted.c")
         },
+        // Ends by a signal, for its core file. With debug information: its
+        // code is named by file and line.
+        c("MLV_CRASHES", "crashes", &["-O0", "-g", "-pthread"], "cpp/crashes.c"),
         // Heaps for the walker to read: linked dynamically, and statically
         // where the system has glibc's static library.
         c("MLV_HEAP_CASES", "heap-cases", &["-O2", "-pthread"], "cpp/heap_cases.c"),

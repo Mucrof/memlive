@@ -78,14 +78,14 @@ PY
     curl -sf -o base.tar.gz "https://cdimage.ubuntu.com/ubuntu-base/releases/$VERSION_ID/release/$base"
     sudo rm -rf root && sudo mkdir root && sudo tar -xzf base.tar.gz -C root && rm base.tar.gz
     sudo cp /etc/resolv.conf root/etc/resolv.conf
-    # What the tests use: python3 (fork tests), procps, and to build the
-    # testbed against this system (MLV_TESTBED_SYSROOT), glibc's development
-    # files, libstdc++'s of the cross compiler's version, and the other
-    # allocators.
+    # What the tests use: python3 (fork tests), procps, gdb (core files), and
+    # to build the testbed against this system (MLV_TESTBED_SYSROOT), glibc's
+    # development files, libstdc++'s of the cross compiler's version, and the
+    # other allocators.
     local gxx
     gxx=$(aarch64-linux-gnu-g++ -dumpversion | cut -d. -f1)
     sudo chroot root /bin/sh -c "apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
-        --no-install-recommends python3 procps libc6-dev libstdc++-$gxx-dev libjemalloc-dev libmimalloc-dev \
+        --no-install-recommends python3 procps gdb libc6-dev libstdc++-$gxx-dev libjemalloc-dev libmimalloc-dev \
         libgoogle-perftools-dev && apt-get clean && rm -rf /var/lib/apt/lists/*"
     # The first process: mounts what memlive uses and the disk of tests,
     # runs the disk's mlv-run.sh, which puts the disk at the path the tests

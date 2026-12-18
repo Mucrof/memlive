@@ -102,6 +102,8 @@ pub enum Need {
     /// Tracing one's own child with ptrace, which Yama's scope 3 and some
     /// containers forbid.
     Ptrace,
+    /// gdb, which writes core files of running programs (`gcore`).
+    Gdb,
     /// A feature of the running kernel.
     Kernel,
     /// Go's pprof tool (`go tool pprof`, in the golang-go package), which
@@ -118,7 +120,7 @@ pub enum Need {
 
 impl Need {
     /// Every need, in the order the scripts list them.
-    pub const ALL: [Need; 19] = [
+    pub const ALL: [Need; 20] = [
         Need::Root,
         Need::User,
         Need::Sudo,
@@ -134,6 +136,7 @@ impl Need {
         Need::Ebpf,
         Need::Agent,
         Need::Ptrace,
+        Need::Gdb,
         Need::Kernel,
         Need::Pprof,
         Need::Platform,
@@ -158,6 +161,7 @@ impl Need {
             Need::Ebpf => "ebpf",
             Need::Agent => "agent",
             Need::Ptrace => "ptrace",
+            Need::Gdb => "gdb",
             Need::Kernel => "kernel",
             Need::Pprof => "pprof",
             Need::Platform => "platform",

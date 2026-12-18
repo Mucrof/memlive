@@ -29,6 +29,7 @@ Some tests need more, and are skipped without it:
 - glibc's static library, for the walk of a static program;
 - jemalloc, mimalloc and tcmalloc's static library, for programs on other
   allocators;
+- gdb, which writes the core files compared with live programs;
 - network access at the first build, for the allocator crates of the Rust
   test programs.
 
@@ -76,7 +77,7 @@ leaves out only a part, as one allocator of three, says `, in part` after
 its name. The needs are `root`, `user` (a user other than root), `sudo`,
 `passwordless-sudo`, `gcc`, `g++`, `python3`, `static-libc`, `jemalloc`,
 `mimalloc`, `tcmalloc`, `rust-allocators`, `ebpf` and `agent` (memlive
-built with them), `ptrace`, `kernel`, `platform` and `system`.
+built with them), `ptrace`, `gdb`, `kernel`, `platform` and `system`.
 
 Two variables steer this, and the scripts here pass them through sudo:
 
