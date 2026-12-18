@@ -230,7 +230,13 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
         };
         procs.shown().set_status(text);
     }
-    mlv_tui::run_with(procs, None)
+    let mut stopping = mlv_tui::run_holding(procs, None)?;
+    let (result, ends) = (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends));
+    drop(stopping);
+    // What the programs left in their heaps, as after the run itself. What
+    // collection said then is in Help.
+    eprint!("{}", mlv_tui::messages::heap_reports(&ends));
+    result
 }
 
 /// When the machine that made a recording booted, in nanoseconds since

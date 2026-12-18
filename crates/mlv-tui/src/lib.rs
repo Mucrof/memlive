@@ -34,6 +34,7 @@ pub mod eventfilter;
 pub mod flashes;
 pub mod footprint;
 pub mod graphics;
+pub mod heap_end;
 pub mod heapview;
 pub mod history;
 mod input;

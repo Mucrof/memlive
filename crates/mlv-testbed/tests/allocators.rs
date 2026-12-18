@@ -393,9 +393,10 @@ fn rust_programs_on_allocator_crates_are_traced_as_memlive_chooses() {
         for attach in [false, true] {
             let how = if attach { "attached" } else { "launched" };
             let (printed, truth, (sites, lost)) = record_rust(program, attach);
-            eprintln!("{name}, {how}: {}", printed.lines().next().unwrap_or(""));
+            let recording = printed.lines().find(|l| l.contains("events:")).unwrap_or_default();
+            eprintln!("{name}, {how}: {recording}");
             // eBPF, not the agent, which would see none of the crate's calls.
-            assert!(printed.contains("events: eBPF") && !printed.contains("agent"), "{name}, {how}: {printed}");
+            assert!(recording.contains("events: eBPF") && !recording.contains("agent"), "{name}, {how}: {printed}");
             assert_eq!(lost, 0, "{name}, {how}: events were lost: {printed}");
             assert_eq!(sites, truth, "{name}, {how}: per-site live heap (bytes, blocks)");
         }

@@ -208,7 +208,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     if app.core.is_none() {
         lines.extend([
             key("", "One is made by itself as the program exits, unless --no-leak-scan: the Sites tab then"),
-            key("", "shows what each site leaked"),
+            key("", "shows what each site leaked, and memlive prints a report after you quit"),
         ]);
     }
     lines.extend([

@@ -1577,7 +1577,13 @@ impl Writer {
     /// state), the index and the footer, and waits for the writing thread
     /// to end. After writing failed, the file was ended already; this
     /// returns the [`Stopped`] that says how.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_and_model().0
+    }
+
+    /// As [`Writer::finish`], and the model the writer kept: the program's
+    /// end, which a caller without a model of its own tells the user of.
+    pub fn finish_and_model(mut self) -> (Result<()>, Model) {
         // The end is asked for even if this fails, so that the file ends
         // properly with what was written.
         let handed = self.hand_over_the_rest();
@@ -1590,7 +1596,7 @@ impl Writer {
             Err(_) => sink.state.check().and(Err(anyhow::anyhow!("the thread writing the recording stopped"))),
         };
         let _ = sink.thread.join();
-        result.and(handed)
+        (result.and(handed), std::mem::take(&mut self.model))
     }
 
     fn hand_over_the_rest(&mut self) -> Result<()> {

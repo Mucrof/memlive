@@ -29,6 +29,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::history::{Mode, Moment};
+use crate::messages::{SessionEnd, keep_heap};
 use crate::ui::{self, dim};
 
 /// A session: its interface and the stream it shows.
@@ -124,6 +125,9 @@ pub struct Processes {
     /// How long an ended process's session is kept before it can make room
     /// ([`KEEP_ENDED`]).
     pub keep_ended: Duration,
+    /// What the heaps held of those that made room, for the report at the
+    /// end.
+    made_room: Vec<SessionEnd>,
     /// The processes share one clock (see the module's documentation).
     /// Recordings made on different boots of a machine cannot: their
     /// clocks have nothing in common.
@@ -176,6 +180,7 @@ impl Processes {
             told_limit: false,
             told_follow: false,
             keep_ended: KEEP_ENDED,
+            made_room: Vec::new(),
             shared_clock: true,
             relayed: false,
             footprint: Default::default(),
@@ -389,6 +394,7 @@ impl Processes {
         if gone.app.leave() {
             gone.app.hand_over(&gone.rx);
         }
+        keep_heap(&mut self.made_room, gone.app.end());
         let pid = gone.app.target.pid;
         drop(gone);
         if self.active > k {
@@ -409,14 +415,17 @@ impl Processes {
         }
     }
 
-    /// What each session's ledger said at the end, and the copies of its
-    /// recording it saved, after [`Processes::leave`]. Copies still being
-    /// written are waited for (see [`App::finish_saving`]).
-    pub fn ends(&mut self) -> Vec<crate::messages::SessionEnd> {
+    /// What each session's ledger said at the end, what its program's heap
+    /// held, and the copies of its recording it saved, after
+    /// [`Processes::leave`]; then the heaps of the programs whose sessions
+    /// made room for others. Copies still being written are waited for (see
+    /// [`App::finish_saving`]).
+    pub fn ends(&mut self) -> Vec<SessionEnd> {
         for p in &mut self.list {
             p.app.finish_saving(&p.rx);
         }
-        self.list.iter().map(|p| p.app.end()).collect()
+        let shown = self.list.iter().map(|p| p.app.end());
+        shown.chain(std::mem::take(&mut self.made_room)).collect()
     }
 
     pub fn leave(&mut self) {

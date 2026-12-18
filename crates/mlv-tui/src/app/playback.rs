@@ -11,6 +11,7 @@ use mlv_format::Player;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, BIG_STEP, Tab};
+use crate::heap_end::HeapEnd;
 use crate::history::{Mark, Mode, Moment, Sample, Watch, describe};
 
 impl App {
@@ -82,6 +83,8 @@ impl App {
             self.set_status(format!("reading the recording: {e:#}"));
         }
         self.end_ledger = Some(player.model().ledger().clone());
+        let scan = player.model().exit_scan().map(Arc::as_ref);
+        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0));
         self.timeline = timeline;
         self.player = Some(player);
         self.replay = true;

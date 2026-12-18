@@ -2,11 +2,15 @@
 //! message as it comes, and the report printed after exit, once the collectors
 //! have stopped.
 
+use std::cmp::Reverse;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
+use mlv_core::leaks::Held;
 use mlv_core::text::printable;
 use mlv_core::{Event, Ledger};
+
+use crate::heap_end::{HeapEnd, LEAKED_MEANS};
 
 /// `--log FILE`: each message as it comes, a line with the time (UTC), the
 /// process and the message's source. Shared by every session of a run.
@@ -64,12 +68,69 @@ pub struct SessionEnd {
     /// What each copy of its recording saved with Ctrl+S holds, and where
     /// it is, or why saving it failed: one line each.
     pub saved: Vec<String>,
+    /// What the program's heap held as it ended, if it has ended and its
+    /// allocations were traced.
+    pub heap: Option<HeapEnd>,
+}
+
+/// Programs whose heaps are reported in full, those with the most leaked
+/// first: a run that follows children can end with thousands.
+const MOST_HEAPS: usize = 5;
+
+/// The order of the report: the heap that leaked most first, and those without
+/// leaks as they come.
+fn most_leaked(heap: &HeapEnd) -> Reverse<Option<Held>> {
+    Reverse(heap.leaks.map(|(leaked, _)| leaked))
+}
+
+/// Keeps in `ends` what the heap held of a program whose session is dropped
+/// before the end. Its messages go with the session, which showed them. A run
+/// can drop thousands of sessions, so the lines of a heap go too once
+/// [`MOST_HEAPS`] others leaked more: the report counts such a heap alone.
+pub(crate) fn keep_heap(ends: &mut Vec<SessionEnd>, end: SessionEnd) {
+    let order = |e: &SessionEnd| e.heap.as_ref().map(most_leaked);
+    if end.heap.is_none() {
+        return;
+    }
+    let at = ends.partition_point(|e| order(e) <= order(&end));
+    ends.insert(at, SessionEnd { ledger: Ledger::default(), ..end });
+    if let Some(heap) = ends.get_mut(MOST_HEAPS).and_then(|e| e.heap.as_mut()) {
+        heap.lines = Vec::new();
+    }
+}
+
+/// What the heap of each program in `ends` (its pid, its name and the heap)
+/// held at the end of a run, as `memlive record` prints it and the interface
+/// as it ends. The program's text is escaped.
+pub fn heap_report<'a>(ends: impl IntoIterator<Item = (u32, &'a str, &'a HeapEnd)>) -> String {
+    let mut ends: Vec<(u32, &str, &HeapEnd)> = ends.into_iter().collect();
+    ends.sort_by_key(|(_, _, h)| most_leaked(h));
+    let mut out = String::new();
+    for (pid, name, heap) in ends.iter().take(MOST_HEAPS) {
+        out.push_str(&format!("memlive: the heap of pid {pid} ({}), which {}:\n", printable(name), heap.ended));
+        heap.lines.iter().for_each(|l| out.push_str(&format!("  {l}\n")));
+    }
+    if let Some(rest) = ends.get(MOST_HEAPS..).filter(|r| !r.is_empty()) {
+        let leaked: Vec<_> = rest.iter().filter_map(|(_, _, h)| h.leaks).filter(|(l, _)| l.blocks > 0).collect();
+        let bytes = leaked.iter().map(|(l, _)| l.bytes).sum();
+        let n = rest.len();
+        out.push_str(&format!("memlive: the heaps of {n} more program{}", if n == 1 { "" } else { "s" }));
+        out.push_str(&match leaked.len() {
+            0 => ", none of which is known to have leaked\n".to_string(),
+            l => format!(", {l} of which leaked {} in all\n", mlv_core::units::format_size(bytes)),
+        });
+    }
+    if ends.iter().any(|(_, _, h)| h.leaks.is_some()) {
+        out.push_str(&format!("  {LEAKED_MEANS}\n"));
+    }
+    out
 }
 
 /// What memlive prints after exit: for each session that lost something or had
 /// something to say, its messages with their time since the start, their source
-/// and how often they came, and its losses. Empty when every session was whole
-/// and quiet. The program's text is escaped.
+/// and how often they came, and its losses; then what the heaps of the
+/// programs that ended held (see [`heap_report`]). Empty when every session was
+/// whole and quiet, and no program ended. The program's text is escaped.
 pub fn exit_report(ends: &[SessionEnd]) -> String {
     let mut out = String::new();
     for end in ends.iter().filter(|e| !e.ledger.is_empty()) {
@@ -96,7 +157,14 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
             out.push_str(&format!("  at the end, {}: {state}\n", layer.name()));
         }
     }
+    out.push_str(&heap_reports(ends));
     out
+}
+
+/// What the heaps of the programs of `ends` held, of those that have ended
+/// (see [`heap_report`]).
+pub fn heap_reports(ends: &[SessionEnd]) -> String {
+    heap_report(ends.iter().filter_map(|e| Some((e.pid, e.name.as_str(), e.heap.as_ref()?))))
 }
 
 #[cfg(test)]
@@ -121,8 +189,15 @@ mod tests {
         ledger.lost(3_500_000_000, Loss::AgentRing, 12);
         ledger.lost(4_000_000_000, Loss::AgentRing, 3);
         let ends = [
-            SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 500_000_000, saved: Vec::new() },
-            SessionEnd { pid: 8, name: "quiet".into(), ledger: Ledger::default(), start_ns: 0, saved: Vec::new() },
+            SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 500_000_000, saved: Vec::new(), heap: None },
+            SessionEnd {
+                pid: 8,
+                name: "quiet".into(),
+                ledger: Ledger::default(),
+                start_ns: 0,
+                saved: Vec::new(),
+                heap: None,
+            },
         ];
         let report = exit_report(&ends);
         let lines: Vec<&str> = report.lines().collect();
@@ -136,6 +211,34 @@ mod tests {
         assert!(exit_report(&ends[1..]).is_empty());
     }
 
+    /// The report of many heaps has those that leaked most in full and counts
+    /// the others. Kept one at a time, as sessions are dropped, the others
+    /// have no lines, and the report is the same.
+    #[test]
+    fn the_heaps_that_leaked_most_are_reported_in_full() {
+        let end = |pid: u32, leaked: u64| {
+            let held = |bytes| Held { bytes, blocks: u64::from(bytes > 0) };
+            let heap = HeapEnd {
+                ended: "exited with code 0".into(),
+                lines: vec![format!("{leaked} B leaked")],
+                leaks: Some((held(leaked), held(100))),
+            };
+            let ledger = Ledger::default();
+            SessionEnd { pid, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new(), heap: Some(heap) }
+        };
+        let ends: Vec<SessionEnd> = [3, 0, 9, 4, 7, 0, 8, 2].iter().zip(1..).map(|(&l, pid)| end(pid, l)).collect();
+        let report = heap_reports(&ends);
+        let said: Vec<&str> = report.lines().collect();
+        assert_eq!(said[..2], ["memlive: the heap of pid 3 (demo), which exited with code 0:", "  9 B leaked"]);
+        assert_eq!(said[8..10], ["memlive: the heap of pid 1 (demo), which exited with code 0:", "  3 B leaked"]);
+        assert_eq!(said[10], "memlive: the heaps of 3 more programs, 1 of which leaked 2 B in all");
+        assert_eq!(said.len(), 12, "and what leaked means: {report}");
+        let mut kept = Vec::new();
+        ends.into_iter().for_each(|e| keep_heap(&mut kept, e));
+        assert_eq!(kept.iter().filter(|e| e.heap.as_ref().is_some_and(|h| !h.lines.is_empty())).count(), MOST_HEAPS);
+        assert_eq!(heap_reports(&kept), report);
+    }
+
     /// A count of one is said in the singular: "1 record", not "1 records",
     /// and "1 child", not "1 children".
     #[test]
@@ -143,7 +246,7 @@ mod tests {
         let mut ledger = Ledger::default();
         ledger.lost(1_000_000_000, Loss::AgentRing, 1);
         ledger.lost(2_000_000_000, Loss::ChildNotFollowed, 1);
-        let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new() }];
+        let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new(), heap: None }];
         let report = exit_report(&ends);
         assert!(report.contains("\n  lost: 1 record: "), "{report}");
         assert!(report.contains("\n  lost: 1 child: "), "{report}");

@@ -97,8 +97,13 @@ pub struct SaveRequest {
     pub reply: Sender<Result<SavedCopy>>,
 }
 
+/// How recording ended, and the model of a recorder whose caller gets no
+/// more of the events than `WriterConfig::forward_exit_only` says: the
+/// program's end. `None` if the recording stopped before.
+type Ended = (Result<()>, Option<Model>);
+
 pub struct Recorder {
-    thread: Option<JoinHandle<Result<()>>>,
+    thread: Option<JoinHandle<Ended>>,
     index: SharedIndex,
     path: PathBuf,
     stats: Arc<RecordingStats>,
@@ -225,7 +230,8 @@ impl Recorder {
                     for m in input.iter() {
                         pass_on(&output, m);
                     }
-                    Err(anyhow::anyhow!("the recorder failed: the recording has neither its last events nor its index"))
+                    let why = "the recorder failed: the recording has neither its last events nor its index";
+                    (Err(anyhow::anyhow!(why)), None)
                 })
             })
             .expect("spawning the recorder thread");
@@ -256,10 +262,17 @@ impl Recorder {
     /// stopped early because writing failed holds a [`Stopped`] in its
     /// error, which says what the file holds and how many events after
     /// those it does not.
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_and_model().0
+    }
+
+    /// As [`Recorder::finish`], and the program's end, for a caller that
+    /// keeps no model (see `WriterConfig::forward_exit_only`), unless the
+    /// recording stopped before it.
+    pub fn finish_and_model(mut self) -> (Result<()>, Option<Model>) {
         match self.thread.take() {
-            Some(t) => t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the recorder thread panicked"))),
-            None => Ok(()),
+            Some(t) => t.join().unwrap_or_else(|_| (Err(anyhow::anyhow!("the recorder thread panicked")), None)),
+            None => (Ok(()), None),
         }
     }
 }
@@ -281,7 +294,7 @@ fn run(
     mut outside: Option<Receiver<FromViewer>>,
     mut flight: Option<Flight>,
     last_ts: &Cell<u64>,
-) -> Result<()> {
+) -> Ended {
     let Streams { input, output, saves } = streams;
     // The error that stopped the recording, which `finish` reports: the
     // file holds none of the events received after it, and ends without
@@ -532,15 +545,17 @@ fn run(
     // After a failure the writer ended the file already, and finishing
     // waits for that; after any other error, it ends it with what it has.
     // It waits for the saves being written too.
-    let finished = writer.finish();
+    let (finished, model) = writer.finish_and_model();
     saving.tell(stats, true);
     match failed {
-        Some(e) => Err(match e.downcast::<Stopped>() {
-            Ok(s) => anyhow::Error::new(Stopped { after: seen.saturating_sub(s.events), ..s }),
-            Err(e) => e,
+        Some(e) => {
+            let e = match e.downcast::<Stopped>() {
+                Ok(s) => anyhow::Error::new(Stopped { after: seen.saturating_sub(s.events), ..s }),
+                Err(e) => e,
+            };
+            (Err(e.context("recording stopped")), None)
         }
-        .context("recording stopped")),
-        None => finished,
+        None => (finished, exit_only.then_some(model)),
     }
 }
 

@@ -496,12 +496,10 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     } else {
         mlv_tui::run_holding(procs, None)
     };
-    // The copies saved with Ctrl+S, listed once the terminal is given back.
-    let (result, saved) = match held {
-        Ok(mut stopping) => {
-            let saved: Vec<String> = stopping.ends.iter().flat_map(|e| e.saved.clone()).collect();
-            (stopping.result.take().unwrap_or(Ok(())), saved)
-        }
+    // What the programs left in their heaps, and the copies saved with
+    // Ctrl+S, told once the terminal is given back.
+    let (result, ends) = match held {
+        Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends)),
         Err(e) => (Err(e), Vec::new()),
     };
     done.store(true, Ordering::Relaxed);
@@ -510,10 +508,11 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let _ = stream.shutdown(std::net::Shutdown::Both);
     lock(&routes).clear();
     let kept = ctx.finish();
+    eprint!("{}", mlv_tui::messages::heap_reports(&ends));
     for k in &kept {
         eprintln!("{}", k.report);
     }
-    for line in &saved {
+    for line in ends.iter().flat_map(|e| &e.saved) {
         eprintln!("{line}");
     }
     if kept.len() > 1 {

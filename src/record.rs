@@ -263,10 +263,10 @@ pub(super) fn record(
         drop(rx);
         c.stop();
     }
-    let kept = match &rolling {
+    let (kept, at_end) = match &rolling {
         // The flight recorder's saves are made; its rolling file goes.
         Some(rolling) => {
-            let finished = recorder.finish();
+            let (finished, at_end) = recorder.finish_and_model();
             let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
                 say!("{}", mlv_core::text::printable_lines(&note));
@@ -274,12 +274,17 @@ pub(super) fn record(
             if let Err(e) = finished {
                 say!("the flight recorder stopped: {e:#}");
             }
-            None
+            (None, at_end)
         }
-        None => finish_recording(Some(recorder), Some((path.to_path_buf(), true))),
+        None => finish_recording_and_model(recorder, path.to_path_buf(), true),
     };
     if !said.losses().is_empty() {
         say!("lost: {}", said.summary());
+    }
+    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, header.monotonic_at_creation_ns))
+    {
+        let report = mlv_tui::messages::heap_report([(pid, &*what, &heap)]);
+        say!("{}", report.trim_end());
     }
     match exit {
         Some(info) => say!("the program {}", info.sentence()),
@@ -557,11 +562,21 @@ pub(super) struct Kept {
 /// deletes a temporary rewind buffer.
 pub(super) fn finish_recording(recorder: Option<Recorder>, record: Option<(PathBuf, bool)>) -> Option<Kept> {
     let (Some(recorder), Some((path, kept))) = (recorder, record) else { return None };
+    finish_recording_and_model(recorder, path, kept).0
+}
+
+/// As [`finish_recording`], and the program's end, if the recorder kept a
+/// model (see [`Recorder::finish_and_model`]).
+fn finish_recording_and_model(
+    recorder: Recorder,
+    path: PathBuf,
+    kept: bool,
+) -> (Option<Kept>, Option<mlv_core::Model>) {
     let stats = recorder.stats();
-    let finished = recorder.finish();
+    let (finished, model) = recorder.finish_and_model();
     if !kept {
         let _ = std::fs::remove_file(&path);
-        return None;
+        return (None, model);
     }
     let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
     let events = stats.events.load(std::sync::atomic::Ordering::Relaxed);
@@ -612,5 +627,5 @@ pub(super) fn finish_recording(recorder: Option<Recorder>, record: Option<(PathB
     for note in stats.take_notes() {
         report.push_str(&format!("\n{}: {note}", path.display()));
     }
-    Some(Kept { path, report, complete: finished.is_ok() })
+    (Some(Kept { path, report, complete: finished.is_ok() }), model)
 }

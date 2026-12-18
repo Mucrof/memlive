@@ -274,8 +274,9 @@ pub struct App {
     /// it lives.
     pub leaks: Option<(u64, Vec<(u64, u64)>)>,
     /// The copy made at the program's exit, while a thread looks through it
-    /// for leaks.
+    /// for leaks, and what it held, until the stream brings it back.
     judging: Option<Receiver<Event>>,
+    judged: Option<Arc<mlv_core::leaks::ExitScan>>,
     /// The minimap of the whole address space under the inspector, toggled with
     /// `M`.
     pub minimap: bool,
@@ -360,6 +361,9 @@ pub struct App {
     /// The session's ledger when its model was handed over to the
     /// recording, at the end.
     exit_ledger: Option<mlv_core::Ledger>,
+    /// What the program's heap held when the model was handed over, or in a
+    /// replay, as of the recording's end.
+    exit_heap: Option<crate::heap_end::HeapEnd>,
     /// Where each message goes as it comes (`--log FILE`).
     log: Option<crate::messages::MessageLog>,
     /// The user quit: the collectors are stopping.
@@ -457,6 +461,7 @@ impl App {
             findings: None,
             leaks: None,
             judging: None,
+            judged: None,
             minimap: false,
             minimap_image: Default::default(),
             search: None,
@@ -491,6 +496,7 @@ impl App {
             messages_read: 0,
             end_ledger: None,
             exit_ledger: None,
+            exit_heap: None,
             log: None,
             stopping: false,
             changes: 0,
@@ -682,6 +688,7 @@ impl App {
         // the stream.
         self.finish_judging();
         self.exit_ledger = Some(self.live.ledger().clone());
+        self.exit_heap = self.heap_at_end();
         let model = Box::new(std::mem::take(&mut self.live));
         let summary = crate::history::summarizer_from(timeline, model.site_rule().clone());
         let _ = tx.send(mlv_format::FromViewer::Model(model, summary));
@@ -913,6 +920,7 @@ impl App {
             ledger: self.session_ledger().clone(),
             start_ns: self.timeline.start.unwrap_or(0),
             saved: self.saves_at_end(),
+            heap: self.exit_heap.clone().or_else(|| self.heap_at_end()),
         }
     }
 

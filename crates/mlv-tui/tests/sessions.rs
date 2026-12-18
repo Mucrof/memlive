@@ -220,9 +220,13 @@ fn an_ended_child_makes_room_for_a_new_one() {
     assert!(!follow.asked.iter().any(|&(c, _)| c == 200));
     // The second child exits: its session stays a while, then the next
     // child takes its place.
-    follow.feeds[1]
-        .send(Message::Events(vec![Event::new(9, Source::ProcPoll, Body::Exit(Default::default()))]))
-        .unwrap();
+    let ended = [
+        Body::HeapTraced { from_start: true },
+        Body::Alloc { addr: 0x1000, size: 24, stack: 0 },
+        Body::Exit(Default::default()),
+    ];
+    let ended = ended.map(|body| Event::new(9, Source::ProcPoll, body)).to_vec();
+    follow.feeds[1].send(Message::Events(ended)).unwrap();
     procs.ingest(Instant::now() + Duration::from_secs(1));
     tx.send(Message::Events(vec![fork(201)])).unwrap();
     procs.ingest(Instant::now() + Duration::from_secs(1));
@@ -238,4 +242,10 @@ fn an_ended_child_makes_room_for_a_new_one() {
     assert_eq!(follow.unfollowed, vec![102]);
     assert!(follow.asked.iter().any(|&(c, _)| c == 202));
     assert!(procs.list.iter().all(|p| p.app.target.pid != 102));
+    // What its heap held is in the report at the end all the same.
+    procs.leave();
+    let heaps: Vec<(u32, String)> =
+        procs.ends().into_iter().filter_map(|e| Some((e.pid, e.heap?.lines.swap_remove(0)))).collect();
+    let [(102, said)] = &heaps[..] else { panic!("{heaps:?}") };
+    assert!(said.starts_with("24 B in 1 block still live"), "{said}");
 }

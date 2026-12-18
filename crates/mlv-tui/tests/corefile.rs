@@ -500,6 +500,14 @@ fn help_tells_of_no_exit() {
     assert!(!s.contains("--no-leak-scan") && !s.contains("what each site leaked"), "{s}");
 }
 
+/// Nothing is reported of its heap after the user quits either.
+#[test]
+fn a_core_file_has_no_report() {
+    let mut app = session();
+    app.ingest(walk());
+    assert_eq!(app.end().heap, None);
+}
+
 /// Small terminals draw every tab, the hex view included.
 #[test]
 fn tiny_terminals_draw_a_core_file() {

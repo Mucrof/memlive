@@ -1,7 +1,7 @@
 //! The leak scan at the program's exit, as the interface takes part in it: it
-//! looks through the copy of the program's memory with its model, and puts
-//! what it finds into the stream for the recording; and the recorder does so
-//! itself where no interface is, or once it has left.
+//! looks through the copy of the program's memory with its model, puts what it
+//! finds into the stream for the recording, and says it after the run; and
+//! the recorder does so itself once the interface has left.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -65,6 +65,13 @@ fn target() -> TargetSummary {
     TargetSummary { pid: 7, name: "demo".into(), ..TargetSummary::default() }
 }
 
+/// The first line of what is said of the heap after the run.
+fn said(app: &App) -> Option<String> {
+    app.end().heap.map(|h| h.lines[0].clone())
+}
+
+const SAID: &str = "leaked: 200 B in 1 block that nothing points to any more, of 300 B in 2 blocks still live";
+
 /// The interface looks through the copy beside its frames, and puts what it
 /// found into the stream, whence its model takes it, as a replay's does.
 #[test]
@@ -84,9 +91,20 @@ fn the_interface_puts_what_it_finds_into_the_stream() {
             Err(_) => std::thread::sleep(Duration::from_millis(1)),
         }
     };
+    assert_eq!(said(&app).as_deref(), Some(SAID), "told though the stream has not brought it back");
     app.ingest(sent);
     assert_eq!(found(app.live()), Some(leaks()));
+    assert_eq!(said(&app).as_deref(), Some(SAID));
     assert!(app.status().is_some_and(|s| s.contains("200 B in 1 block leaked")), "{:?}", app.status());
+}
+
+/// A program that still runs when the interface leaves has nothing said of
+/// its heap.
+#[test]
+fn a_program_that_still_runs_is_not_reported() {
+    let mut app = App::new(target());
+    app.ingest(Message::Events(run()));
+    assert_eq!(said(&app), None);
 }
 
 fn temp(name: &str) -> PathBuf {
@@ -122,7 +140,8 @@ fn replayed(path: &Path) -> Model {
 }
 
 /// The user quits as the program ends: the interface waits for what the copy
-/// holds, and the recording has it, after the events the interface saw.
+/// holds, says it, and the recording has it, after the events the interface
+/// saw.
 #[test]
 fn an_interface_that_leaves_finishes_the_scan_first() {
     let path = temp("leaves");
@@ -134,6 +153,7 @@ fn an_interface_that_leaves_finishes_the_scan_first() {
     }
     assert!(app.leave());
     app.hand_over(&rx);
+    assert_eq!(said(&app).as_deref(), Some(SAID));
     drop((app, stream));
     relay.join().unwrap();
     recorder.finish().unwrap();
@@ -152,6 +172,7 @@ fn the_recorder_looks_through_the_copy_once_the_interface_has_left() {
     }
     assert!(app.leave());
     app.hand_over(&rx);
+    assert_eq!(said(&app), None, "the program still runs");
     stream.send(Message::Events(end())).unwrap();
     drop((app, stream));
     relay.join().unwrap();
@@ -160,9 +181,9 @@ fn the_recorder_looks_through_the_copy_once_the_interface_has_left() {
 }
 
 /// Without an interface (`memlive record`) the recorder looks through the
-/// copy, and records what it held.
+/// copy, records what it held, and hands back the model the report is made of.
 #[test]
-fn a_recorder_without_an_interface_looks_through_the_copy() {
+fn a_recorder_without_an_interface_hands_back_the_programs_end() {
     let path = temp("record");
     let origin = Origin { tool: "test".into(), ..Default::default() };
     let header = Header { version: mlv_format::file::VERSION, origin, target_pid: 7, ..Default::default() };
@@ -181,6 +202,13 @@ fn a_recorder_without_an_interface_looks_through_the_copy() {
         })
         .collect();
     assert!(matches!(passed[..], [Event { body: Body::Exit(_), .. }]), "{passed:?}");
-    recorder.finish().unwrap();
-    assert_eq!(found(&replayed(&path)), Some(leaks()));
+    let (finished, model) = recorder.finish_and_model();
+    finished.unwrap();
+    let model = model.expect("the recording has the program's end");
+    assert_eq!(found(&model), Some(leaks()));
+    let report = mlv_tui::heap_end::HeapEnd::of(&model, 0).expect("the heap was traced");
+    assert_eq!((report.ended.as_str(), report.lines[0].as_str()), ("exited with code 0", SAID));
+    let replay = replayed(&path);
+    assert_eq!(found(&replay), Some(leaks()));
+    assert_eq!(mlv_tui::heap_end::HeapEnd::of(&replay, 0), Some(report), "a replay says the same");
 }

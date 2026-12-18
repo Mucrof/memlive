@@ -4,6 +4,7 @@
 //! puts what the copy held into the stream, where the recording keeps it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use mlv_core::leaks::{Judge, Outcome};
 use mlv_core::{Body, Event, Message};
 
 use crate::app::App;
+use crate::heap_end::HeapEnd;
 
 /// The bytes and blocks that leaked, by the call stack that allocated them.
 pub(crate) type LeakedStacks = HashMap<StackId, (u64, u64)>;
@@ -26,6 +28,7 @@ impl App {
     pub(super) fn exit_scanned(&mut self, e: &Event) {
         let Body::ExitScan(scan) = &e.body else { return };
         if let Outcome::Found(_) = &scan.outcome {
+            self.judged = None;
             self.set_status(scan.describe());
             return;
         }
@@ -64,6 +67,9 @@ impl App {
 
     fn take_judged(&mut self, found: Event) {
         self.judging = None;
+        if let Body::ExitScan(scan) = &found.body {
+            self.judged = Some(scan.clone());
+        }
         self.report(found.body);
     }
 
@@ -79,6 +85,13 @@ impl App {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    /// What the program's heap held as it ended, for the report after exit:
+    /// `None` while it runs, or if its allocations were not traced.
+    pub(super) fn heap_at_end(&self) -> Option<HeapEnd> {
+        let scan = self.judged.as_deref().or(self.live.exit_scan().map(Arc::as_ref));
+        HeapEnd::once_ended(&self.live, scan, self.timeline.start.unwrap_or(0))
     }
 
     /// What leaked by the latest leak scan the view knows of, and which that

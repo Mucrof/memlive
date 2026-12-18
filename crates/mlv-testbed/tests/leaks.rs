@@ -1,9 +1,10 @@
-//! The leak scan at a program's exit, on a program that counts what it leaks
-//! and what it keeps: what memlive finds is what the program counted, site by
-//! site, in a replay of the recording; a program that ends in a way memlive
-//! does not hold it at has no scan. The program is never held longer than its
-//! memory takes to copy, nor when memlive is gone, nor when memlive does not
-//! follow it.
+//! The leak scan at a program's exit and the report after the run, on a
+//! program that counts what it leaks and what it keeps: what memlive finds is
+//! what the program counted, site by site, in what `record` prints and in a
+//! replay of the recording; a program that ends in a way memlive does not
+//! hold it at has the reason said instead. The program is never held longer
+//! than its memory takes to copy, nor when memlive is gone, nor when memlive
+//! does not follow it.
 //!
 //! The programs are memlive's children or the test's, which may stop them
 //! without root; attaching to one needs root. Needs gcc and the preload agent.
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use common::memlive;
 use mlv_core::leaks::{Leaks, Outcome};
+use mlv_core::units::format_size;
 use mlv_core::{Body, Message, Model, Source};
 use mlv_proc::clock::monotonic_ns;
 use mlv_proc::exit_copy::{self, ExitingThread};
@@ -168,6 +170,20 @@ impl Run {
         }
         sites
     }
+
+    /// The rows of the report that list a site that leaked: its function and
+    /// the leaked bytes as printed.
+    fn printed_leaks(&self) -> BTreeMap<String, String> {
+        let table = self.printed.lines().skip_while(|l| !l.trim_start().starts_with("leaked  ")).skip(1);
+        table
+            .take_while(|l| !l.contains("peak: "))
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                let leaks = f.len() > 5 && f[0] != "-";
+                leaks.then(|| (f[5].to_string(), format!("{} {}", f[0], f[1])))
+            })
+            .collect()
+    }
 }
 
 fn held(sites: &Sites) -> (u64, u64) {
@@ -175,8 +191,9 @@ fn held(sites: &Sites) -> (u64, u64) {
 }
 
 /// However the program comes to its exit, what leaked by memlive is what the
-/// program counted, site by site. The blocks it keeps, in its data, on its
-/// stacks and in its other blocks, are not among them.
+/// program counted, site by site: as `record` prints it, and in a replay. The
+/// blocks it keeps, in its data, on its stacks and in its other blocks, are
+/// not among them.
 #[test]
 fn what_leaked_is_what_the_program_counted() {
     let Some(program) = program() else { return };
@@ -185,6 +202,9 @@ fn what_leaked_is_what_the_program_counted() {
         let leaked = run.counted("leaked");
         assert!(leaked.len() >= 6, "{}", run.said);
         assert_eq!(run.leaked(), leaked, "{how}: the replay's\n{}", run.printed);
+        let printed: BTreeMap<String, String> =
+            leaked.iter().map(|(site, (bytes, _))| (site.clone(), format_size(*bytes))).collect();
+        assert_eq!(run.printed_leaks(), printed, "{how}\n{}", run.printed);
         let found = run.found();
         assert_eq!((found.leaked.bytes, found.leaked.blocks), held(&leaked), "{how}");
         let kept = held(&run.counted("kept"));
@@ -193,25 +213,46 @@ fn what_leaked_is_what_the_program_counted() {
     }
 }
 
-/// A program that frees what it allocates leaks nothing.
+/// A program that frees what it allocates leaks nothing, and the report says
+/// that rather than nothing.
 #[test]
 fn a_program_that_frees_everything_leaks_nothing() {
     let Some(program) = program() else { return };
     let run = Run::of("freed", program, &[], &["freed"]);
     assert_eq!(run.found(), &Leaks { complete: true, ..Leaks::default() });
+    assert!(run.printed.contains("nothing leaked: every block was freed"), "{}", run.printed);
 }
 
-/// A program that ends in a way memlive does not hold it at has no leak scan,
-/// and one memlive was told not to hold has the reason.
+/// A program that ends in a way memlive does not hold it at, or that it was
+/// told not to, has its live blocks listed, with the reason why there is no
+/// figure of leaks.
 #[test]
-fn a_program_is_held_where_it_can_be_and_may_be() {
+fn without_a_leak_scan_the_report_says_why() {
     let Some(program) = program() else { return };
-    for how in ["_exit", "quick_exit", "abort", "segv"] {
-        let run = Run::of(how.trim_start_matches('_'), program, &[], &[how]);
-        assert!(run.model.exit_scan().is_none(), "{how}: {:?}", run.model.exit_scan());
+    let off: &[&str] = &["--no-leak-scan"];
+    for (how, options, why) in [
+        ("_exit", &[][..], "it ended without its exit handlers, by _exit or quick_exit"),
+        ("quick_exit", &[], "it ended without its exit handlers, by _exit or quick_exit"),
+        ("abort", &[], "SIGABRT ended it"),
+        ("segv", &[], "SIGSEGV ended it"),
+        ("exit", off, "--no-leak-scan was given"),
+    ] {
+        let run = Run::of(how.trim_start_matches('_'), program, options, &[how]);
+        assert!(run.printed.contains(&format!("; no leak scan: {why}\n")), "{how}\n{}", run.printed);
+        let (all, leaked) = (held(&run.counted("kept")), held(&run.counted("leaked")));
+        let live = run.model.heap().total();
+        assert!(live.live_bytes >= all.0 + leaked.0, "{how}: {live:?}");
+        assert!(run.printed.contains(&format!("{} still live", run.model_live())), "{how}\n{}", run.printed);
+        assert!(!run.printed.contains("leaked:"), "{how}\n{}", run.printed);
     }
-    let run = Run::of("off", program, &["--no-leak-scan"], &["exit"]);
-    assert_eq!(run.why(), Some("--no-leak-scan was given"));
+}
+
+impl Run {
+    /// The live blocks of the replay's end, in the report's words.
+    fn model_live(&self) -> String {
+        let t = self.model.heap().total();
+        format!("{} in {} blocks", format_size(t.live_bytes), t.live_count)
+    }
 }
 
 /// A program memlive ends, its recording over, is looked through if it exits
@@ -272,6 +313,20 @@ fn a_program_attached_to_is_scanned_where_the_agent_is_in_it() {
     let (_, blocks) = held(&agent.counted("leaked"));
     let found = agent.found().leaked.blocks;
     assert!((blocks - 5..=blocks).contains(&found), "{found} of {blocks}: {}", agent.printed);
+}
+
+/// What a program held as it executed another is told with the other's end.
+#[test]
+fn a_program_replaced_by_another_is_told_too() {
+    let Some(program) = program() else { return };
+    let run = Run::of("exec", program, &[], &["exec"]);
+    assert_eq!(run.found().leaked.blocks, 0);
+    assert!(run.printed.contains("nothing leaked: every block was freed"), "{}", run.printed);
+    let counted = held(&run.counted("leaked")).0 + held(&run.counted("kept")).0;
+    let replaced: Vec<u64> = run.model.heap().replaced().map(|r| r.total.live_bytes).collect();
+    assert!(replaced.len() == 1 && replaced[0] >= counted, "{replaced:?} of {counted}");
+    let line = run.printed.lines().find(|l| l.trim_start().starts_with("before: ")).expect("the first program's line");
+    assert!(line.contains(&format_size(replaced[0])) && line.contains("as it executed"), "{line}");
 }
 
 /// The program waits for the copy of its memory, and for nothing else of

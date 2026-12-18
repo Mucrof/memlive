@@ -24,8 +24,9 @@ describes each key as it is pressed; it is not part of memlive.*
   tab ranks the code that allocates, and one sort order puts first the
   sites that only ever grow, the usual sign of a leak.
 - **Finding what leaked.** As the program exits, memlive looks for the
-  blocks nothing points to any more. `R` makes such a scan (a conservative
-  one) at any moment.
+  blocks nothing points to any more, and prints them by site after the run,
+  with the blocks still live, the peak and the wrong frees. `R` makes such a
+  scan (a conservative one) at any moment.
 - **Measuring heap bloat and fragmentation.** For each glibc arena: free
   memory still held in RAM, fragmentation, and how much `malloc_trim(0)`
   would give back.
