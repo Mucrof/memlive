@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
-use mlv_format::{Header, Player, Reader};
+use mlv_format::{Header, Player, Reader, WriterConfig};
 use mlv_tui::share::cast::{self, CastOptions, CastSummary};
 use mlv_tui::share::report::{self, About};
 use mlv_tui::{App, TargetSummary};
@@ -35,8 +35,12 @@ pub(super) fn export(
     let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
     if window.is_some() && !matches!(format, ExportFormat::Pprof | ExportFormat::Jsonl | ExportFormat::Cast) {
         bail!(
-            "--range applies to pprof, jsonl and cast: chrome and html export the whole session, csv one moment (--at)"
+            "--range applies to pprof, jsonl and cast: chrome, html and recording export the whole session, csv one \
+             moment (--at)"
         );
+    }
+    if format == ExportFormat::Recording && !redact {
+        bail!("a recording as it is needs no export: --redact makes one to send to others");
     }
     if drawn.any() && format != ExportFormat::Cast {
         bail!("--size, --speed, --tab and --color say how a cast is drawn: give them with --format cast");
@@ -51,10 +55,21 @@ pub(super) fn export(
         ExportFormat::Chrome => "json",
         ExportFormat::Csv => "csv",
         ExportFormat::Jsonl => "jsonl",
+        ExportFormat::Recording => "mlvr",
     };
     // `-o -`: standard output, for another program to read.
     let to_stdout = output.as_deref() == Some(Path::new("-"));
-    let out = output.unwrap_or_else(|| file.with_extension(ext));
+    let out = output.unwrap_or_else(|| match format {
+        // Beside the one it is made from.
+        ExportFormat::Recording => {
+            let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+            file.with_file_name(format!("{stem}-redacted.{ext}"))
+        }
+        _ => file.with_extension(ext),
+    });
+    if to_stdout && format == ExportFormat::Recording {
+        bail!("a recording is written to a file, not to standard output: name one with -o");
+    }
     if to_stdout {
         if format == ExportFormat::Pprof && std::io::stdout().is_terminal() {
             bail!("pprof is gzipped binary data: redirect standard output to a file, or name one with -o");
@@ -103,6 +118,9 @@ pub(super) fn export(
     };
     // Replaced if it is a file of the user's; under sudo, written as them.
     let owner = invoking_user();
+    if format == ExportFormat::Recording {
+        return write_recording(player.reader(), &out, owner);
+    }
     let sink: Box<dyn std::io::Write> = if to_stdout {
         Box::new(std::io::stdout().lock())
     } else {
@@ -131,6 +149,7 @@ pub(super) fn export(
                 let (from, to) = w.unwrap_or((first.saturating_sub(1), last));
                 events = Some(mlv_format::export::jsonl(&mut player, from, to, &mut writer)?);
             }
+            (ExportFormat::Recording, _) => unreachable!("written by the recording's own writer"),
         }
         writer.flush()?;
         Ok(())
@@ -165,6 +184,18 @@ pub(super) fn export(
         Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
         None => eprintln!("wrote {name} ({size}){when}"),
     }
+    Ok(())
+}
+
+/// Writes a recording to `out` from what `reader` reads of another.
+fn write_recording(reader: &Reader, out: &Path, owner: Option<(u32, u32)>) -> Result<()> {
+    let summarizer = Some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
+    let cfg = WriterConfig { owner, summarizer, ..WriterConfig::default() };
+    let kept = mlv_format::export::recording(&mut reader.reopen()?, out, cfg)
+        .with_context(|| format!("writing {}", out.display()))?;
+    let size = mlv_core::units::format_size(std::fs::metadata(out)?.len());
+    let what = if Player::new(reader.reopen()?).snapshots_only() { "snapshots" } else { "events" };
+    eprintln!("wrote {} ({size}, {kept} {what}); replay with: memlive replay {}", out.display(), out.display());
     Ok(())
 }
 

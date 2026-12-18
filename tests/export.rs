@@ -121,4 +121,18 @@ fn a_redacted_export_names_nobody() {
         // the whole command line.
         assert!(format == "cast" || names_them(&plain.stdout).is_some(), "{format}: nothing to leave out");
     }
+    // A recording, under a name of its own, which the other formats read.
+    let out = export(&session, &["--format", "recording", "--redact"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && said.contains("s-redacted.mlvr (") && said.contains("7 events"), "{said}");
+    let anew = dir.0.join("s-redacted.mlvr");
+    assert_eq!(names_them(&std::fs::read(&anew).unwrap()), None);
+    let (of_it, of_the_first) = (
+        export(&anew, &["--format", "jsonl", "-o", "-"]),
+        export(&session, &["--format", "jsonl", "-o", "-", "--redact"]),
+    );
+    assert!(of_it.stdout == of_the_first.stdout, "it holds the same events");
+    // As it is, a recording is a file to copy.
+    let refused = export(&session, &["--format", "recording"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--redact"));
 }

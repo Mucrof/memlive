@@ -1,8 +1,10 @@
-//! A recording read for others to see: nothing read from it names a home
-//! directory, an argument or a label, wherever the session had one.
+//! A recording read for others to see: nothing read from it, nor from the
+//! recording written anew, names a home directory, an argument or a label,
+//! wherever the session had one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use mlv_core::contents::Capture;
 use mlv_core::leaks::ExitScan;
@@ -173,4 +175,66 @@ fn a_redacted_reader_reads_no_name_and_no_argument() {
         reader.read_contents(&plain.chunks().into_iter().find(|c| c.kind == ChunkKind::Contents).unwrap()).is_err()
     );
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The recording written anew from it says nothing either, however it is
+/// read, and replays to the same state.
+#[test]
+fn a_redacted_recording_replays_as_the_one_it_is_made_from() {
+    let (path, out) = (temp_path("from"), temp_path("to"));
+    write(&path, WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() });
+    let mut reader = Reader::open(&path).unwrap().redacted();
+    let cfg = WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() };
+    assert_eq!(export::recording(&mut reader, &out, cfg).unwrap(), session().len() as u64);
+    let mut anew = Reader::open(&out).unwrap();
+    holds_nothing("the recording written anew", &everything(&mut anew));
+    let raw = std::fs::read(&out).unwrap();
+    GONE.iter().for_each(|g| assert!(!raw.windows(g.len()).any(|w| w == g.as_bytes()), "{g} in the file itself"));
+    let end = |reader: Reader| {
+        let mut p = Player::new(reader);
+        let events = p.total_events();
+        p.seek_index(events).unwrap();
+        let heap = p.model().heap();
+        (events, *heap.total(), heap.pools().clone(), p.model().vma_count(), p.time_range())
+    };
+    assert_eq!(end(anew), end(reader));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&out).unwrap();
+}
+
+/// A recording that begins with a snapshot, as a part of a longer one
+/// does, and one of snapshots alone, written anew, start and end where they
+/// did.
+#[test]
+fn recordings_that_begin_with_a_snapshot_are_written_anew_too() {
+    let (path, part, out) = (temp_path("whole"), temp_path("part"), temp_path("part-to"));
+    let mut writer =
+        Writer::create(&path, &header(), WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() })
+            .unwrap();
+    session().into_iter().try_for_each(|e| writer.push(e)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    writer.start_save_since(&part, S + 2 * S, tx).unwrap();
+    rx.recv().unwrap().unwrap();
+    writer.finish().unwrap();
+    let snapshots = temp_path("snapshots");
+    write(&snapshots, WriterConfig { snapshots_every: Some(Duration::from_millis(500)), ..WriterConfig::default() });
+    for from in [&part, &snapshots] {
+        let mut reader = Reader::open(from).unwrap().redacted();
+        assert_eq!(reader.chunks()[0].kind, ChunkKind::Keyframe);
+        export::recording(&mut reader, &out, WriterConfig::default()).unwrap();
+        let mut anew = Reader::open(&out).unwrap();
+        holds_nothing("a part written anew", &everything(&mut anew));
+        let (mut a, mut b) = (Player::new(anew), Player::new(reader));
+        assert_eq!((a.time_range(), a.snapshots_only()), (b.time_range(), b.snapshots_only()));
+        let (first, last) = b.time_range().unwrap();
+        for t in [first, (first + last) / 2, last] {
+            a.seek_time(t).unwrap();
+            b.seek_time(t).unwrap();
+            assert_eq!(a.model().heap().total(), b.model().heap().total(), "at {t}");
+            assert_eq!(a.model().heap().pools(), b.model().heap().pools(), "at {t}");
+        }
+    }
+    for p in [&path, &part, &out, &snapshots] {
+        std::fs::remove_file(p).unwrap();
+    }
 }

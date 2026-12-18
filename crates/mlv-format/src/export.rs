@@ -11,17 +11,78 @@
 //! - Chrome trace JSON: RSS and live heap as counters over time, one track
 //!   per thread and the marks, for the Perfetto UI or chrome://tracing.
 //! - CSV: the mappings and the live blocks at a moment, one per line.
+//! - A recording: what a reader reads of another, written anew, for one that
+//!   is redacted.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
 use mlv_core::{Body, Event, Model};
 
+use crate::file::{ChunkKind, ChunkMeta, Reader, Writer, WriterConfig};
 use crate::player::Player;
+use crate::{codec, output};
+
+/// Writes a recording to `path` from what `reader` reads, and returns how
+/// many events it holds, or snapshots if it holds nothing else.
+///
+/// The events go through a writer as when they were recorded, which makes
+/// the snapshots between them, the list of what they touched, and the
+/// summary anew. Nothing of the file read is copied as it is, so nothing is
+/// left of what a redacted reader leaves out. The part written is removed if
+/// not all of it could be: it would pass for the whole.
+pub fn recording(reader: &mut Reader, path: &Path, cfg: WriterConfig) -> Result<u64> {
+    let chunks = reader.chunks();
+    let first = chunks.first().context("the recording is empty")?;
+    let events = chunks.iter().any(|c| c.kind == ChunkKind::Events);
+    let cfg = match (events, first.kind) {
+        // Its snapshots are all it holds, and a replay makes its curves from
+        // them.
+        (false, _) => WriterConfig { snapshots_every: Some(Duration::MAX), summarizer: None, ..cfg },
+        // It begins with a snapshot (a window of a longer session, or a
+        // child's, which had its parent's memory): a summary would lack what
+        // came before the first event.
+        (true, ChunkKind::Keyframe) => WriterConfig { summarizer: None, ..cfg },
+        (true, _) => cfg,
+    };
+    let mut writer = Writer::create(path, reader.header(), cfg)?;
+    let copied =
+        if events { copy_events(reader, &chunks, &mut writer) } else { copy_snapshots(reader, &chunks, &mut writer) };
+    copied.and_then(|n| writer.finish().map(|()| n)).inspect_err(|_| {
+        let _ = output::as_owner(cfg.owner, || std::fs::remove_file(path));
+    })
+}
+
+/// Records the events of `chunks` from where the first of them begins.
+fn copy_events(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -> Result<u64> {
+    if let Some(first) = chunks.first().filter(|c| c.kind == ChunkKind::Keyframe) {
+        let mut model = reader.read_keyframe(first)?;
+        model.restart_count();
+        writer.start_from(model)?;
+    }
+    for c in chunks.iter().filter(|c| c.kind == ChunkKind::Events) {
+        reader.read_events(c)?.into_iter().try_for_each(|e| writer.push(e))?;
+    }
+    Ok(writer.events_written())
+}
+
+/// Writes the snapshots of `chunks`, which no events tell between.
+fn copy_snapshots(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -> Result<u64> {
+    let mut snapshots = 0;
+    for c in chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe) {
+        let model = reader.read_keyframe(c)?;
+        let (blocks, frames) = (model.heap().len() as u64, model.heap().stack_frames());
+        writer.add_keyframe(codec::encode_model(&model)?, c.first_index, c.t_last, blocks, frames)?;
+        snapshots += 1;
+    }
+    Ok(snapshots)
+}
 
 // ----- a minimal protocol buffer writer --------------------------------------
 

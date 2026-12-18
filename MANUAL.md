@@ -837,7 +837,8 @@ What memlive saw:
 
 It holds memory contents only where `X` kept them, and never the program's
 environment. A command line can carry a password or a token: look before
-you share a recording.
+you share a recording, or send one made without them (see [Leaving out what
+is yours](#leaving-out-what-is-yours)).
 
 ### Export
 
@@ -898,6 +899,9 @@ and not of the program's memory:
 The names of programs, threads, functions, files and pools stay, as do the
 kernel's version and the times: without them an export would say nothing.
 Look at them before you send it.
+
+`--format recording --redact` writes such a recording, to
+`out-redacted.mlvr`, which memlive replays and exports as any other.
 
 ### Ending
 

@@ -338,7 +338,9 @@ Examples:
   memlive export s.mlvr --format cast --color site    the replay, for asciinema or agg, in s.cast
   memlive export s.mlvr --format pprof                the live heap at the end, in s.pb.gz
   memlive export s.mlvr --format pprof --range 10..20 what seconds 10 to 20 allocated
-  memlive export s.mlvr --format jsonl -o - | less    the events, to another program")]
+  memlive export s.mlvr --format jsonl -o - | less    the events, to another program
+  memlive export s.mlvr --format recording --redact   a recording without arguments and home
+                                                      directories, in s-redacted.mlvr")]
     Export {
         /// The .mlvr file.
         file: PathBuf,
@@ -498,6 +500,9 @@ pub(super) enum ExportFormat {
     /// The events, one JSON object per line, after the call stacks known at
     /// the start (.jsonl).
     Jsonl,
+    /// A recording to send to someone, only with --redact: memlive replays it
+    /// as it does this one (NAME-redacted.mlvr).
+    Recording,
 }
 
 /// What a cast shows of a replay: options of `--format cast` alone.

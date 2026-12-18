@@ -16,7 +16,8 @@ says what it trusts, what it does with each input, and where the limits are.
 - **Recordings can hold sensitive data**: the program's command line, the
   paths it maps, and any memory contents you kept with `X`. Look before you
   share one (see [What a recording
-  holds](MANUAL.md#what-a-recording-holds)).
+  holds](MANUAL.md#what-a-recording-holds)), or make one without them (see
+  [Leaving out what is yours](MANUAL.md#leaving-out-what-is-yours)).
 
 ## What memlive reads, and what it does with it
 
